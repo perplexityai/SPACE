@@ -156,19 +156,22 @@ fn cleanup_orphans_tolerates_missing_dir() {
     // any submit_push has run).
     let missing = std::env::temp_dir().join(format!("volmgr-missing-{}", Uuid::now_v7()));
     let report = cleanup_orphans(&missing, &HashSet::new());
-    assert_eq!(report, SweepReport::default());
+    assert!(report.listing_failed);
+    assert_eq!((report.removed, report.kept, report.failed), (0, 0, 0));
 }
 
-/// One file of every kind, each named by the code that produces it, plus
-/// non-regular entries the sweep has always skipped.
-struct ProducerFixture {
+/// One file of every kind, named by the code that produces it, except the
+/// reflink temp: the reflink crate creates and renames that file internally,
+/// so the fixture builds its name from the crate's exported prefix. Also
+/// holds non-regular entries the sweep has always skipped.
+struct NamingFixture {
     root: PathBuf,
     staging: PathBuf,
     staged: PathBuf,
     by_kind: Vec<(StagingFileKind, PathBuf)>,
 }
 
-impl ProducerFixture {
+impl NamingFixture {
     async fn new() -> Self {
         let root = tempdir();
         let src = root.join("source");
@@ -179,7 +182,8 @@ impl ProducerFixture {
         let compress = compress_temp_path(&staged);
         let encrypt = pplx_space_aes_gcm_stream::encrypted_sibling(&staged);
         let (_, send) = send_temp_file(&staging).unwrap().keep().unwrap();
-        let shadow = sparse_shadow_source_path(&staging);
+        let shadow_source = sparse_shadow_source_path(&staging);
+        let shadow_output = sparse_shadow_output_path(&shadow_source);
         let reflink = tempfile::Builder::new()
             .prefix(pplx_space_reflink::TEMPORARY_PREFIX)
             .tempfile_in(&staging)
@@ -188,22 +192,33 @@ impl ProducerFixture {
             .unwrap()
             .1;
         let other = staging.join("operator-left-this.txt");
-        for path in [&compress, &encrypt, &shadow, &other] {
-            std::fs::write(path, b"temp").unwrap();
-        }
+        // A UUID in a form `stage` never writes is not a staged copy.
+        let simple_uuid = staging.join(Uuid::now_v7().simple().to_string());
         // A transform sibling of a name that is not a staged copy is not
         // attributable to a job.
         let foreign = compress_temp_path(&staging.join("not-a-staged-copy"));
-        std::fs::write(&foreign, b"temp").unwrap();
+        for path in [
+            &compress,
+            &encrypt,
+            &shadow_source,
+            &shadow_output,
+            &other,
+            &simple_uuid,
+            &foreign,
+        ] {
+            std::fs::write(path, b"temp").unwrap();
+        }
         std::fs::create_dir(staging.join("subdir")).unwrap();
         let by_kind = vec![
             (StagingFileKind::StagedCopy, staged.clone()),
             (StagingFileKind::CompressTemp, compress),
             (StagingFileKind::EncryptTemp, encrypt),
             (StagingFileKind::SendTemp, send),
-            (StagingFileKind::SparseShadowTemp, shadow),
+            (StagingFileKind::SparseShadowTemp, shadow_source),
+            (StagingFileKind::SparseShadowTemp, shadow_output),
             (StagingFileKind::ReflinkTemp, reflink),
             (StagingFileKind::Other, other),
+            (StagingFileKind::Other, simple_uuid),
             (StagingFileKind::Other, foreign),
         ];
         Self {
@@ -214,25 +229,36 @@ impl ProducerFixture {
         }
     }
 
-    fn set_age(&self, path: &Path, age: std::time::Duration) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(SystemTime::now() - age)
-            .unwrap();
+    fn expected(&self, kind: StagingFileKind) -> u64 {
+        self.by_kind.iter().filter(|(k, _)| *k == kind).count() as u64
     }
 }
 
-impl Drop for ProducerFixture {
+impl Drop for NamingFixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
+fn set_age(path: &Path, age: std::time::Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - age)
+        .unwrap();
+}
+
+fn entries(dir: &Path) -> HashSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
 #[tokio::test]
 async fn classify_recognizes_every_producer_name() {
-    let fixture = ProducerFixture::new().await;
+    let fixture = NamingFixture::new().await;
     for (kind, path) in &fixture.by_kind {
         assert_eq!(
             StagingFileKind::classify(path.file_name().unwrap()),
@@ -245,35 +271,38 @@ async fn classify_recognizes_every_producer_name() {
     assert_eq!(
         covered.len(),
         StagingFileKind::ALL.len(),
-        "every kind has a producer case"
+        "every kind has a case"
     );
 }
 
 #[tokio::test]
 async fn sweep_removes_every_unreferenced_regular_file_and_nothing_else() {
-    let fixture = ProducerFixture::new().await;
+    let fixture = NamingFixture::new().await;
     let keep: HashSet<PathBuf> = [fixture.staged.clone()].into_iter().collect();
     let report = cleanup_orphans(&fixture.staging, &keep);
 
     // The removal rule is unchanged: every regular file not in `keep` goes,
     // whatever its kind; kept files and directories stay.
-    let mut left: Vec<_> = std::fs::read_dir(&fixture.staging)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
+    let expected: HashSet<_> = [fixture.staged.clone(), fixture.staging.join("subdir")]
+        .into_iter()
         .collect();
-    left.sort();
-    let mut expected = vec![fixture.staged.clone(), fixture.staging.join("subdir")];
-    expected.sort();
-    assert_eq!(left, expected);
+    assert_eq!(entries(&fixture.staging), expected);
     let removed = fixture.by_kind.len() as u64 - 1;
     assert_eq!(
-        (report.removed, report.kept, report.failed),
-        (removed, 1, 0)
+        (
+            report.removed,
+            report.kept,
+            report.failed,
+            report.listing_failed
+        ),
+        (removed, 1, 0, false)
     );
-    assert_eq!(report.removed_by_kind.get(StagingFileKind::StagedCopy), 0);
-    assert_eq!(report.removed_by_kind.get(StagingFileKind::Other), 2);
-    for kind in &StagingFileKind::ALL[1..6] {
-        assert_eq!(report.removed_by_kind.get(*kind), 1, "{kind}");
+    for kind in StagingFileKind::ALL {
+        let expected = match kind {
+            StagingFileKind::StagedCopy => 0,
+            kind => fixture.expected(kind),
+        };
+        assert_eq!(report.removed_by_kind.get(kind), expected, "{kind}");
     }
 }
 
@@ -291,93 +320,101 @@ fn sweep_bounds_per_file_lines_and_counts_every_removal() {
     std::fs::remove_dir_all(&staging_dir).expect("remove owned staging fixture");
 }
 
-#[tokio::test]
-async fn census_never_removes_and_counts_only_old_unreferenced_job_files() {
-    let fixture = ProducerFixture::new().await;
-    let threshold = std::time::Duration::from_secs(600);
-    let old = threshold * 2;
-    // An old staged copy a live job references, with its transform temps.
-    for (kind, path) in &fixture.by_kind {
-        if *kind != StagingFileKind::Other {
-            fixture.set_age(path, old);
-        }
-    }
-    // An old orphaned staged copy and its compress temp.
-    let orphan = fixture.staging.join(Uuid::now_v7().to_string());
-    std::fs::write(&orphan, b"orphan").unwrap();
-    fixture.set_age(&orphan, old);
-    let orphan_temp = compress_temp_path(&orphan);
-    std::fs::write(&orphan_temp, b"orphan").unwrap();
-    fixture.set_age(&orphan_temp, old);
-    // A fresh unreferenced staged copy: its submission has not committed yet.
-    let fresh = fixture.staging.join(Uuid::now_v7().to_string());
-    std::fs::write(&fresh, b"fresh").unwrap();
+#[test]
+fn an_unlistable_directory_is_reported_as_unreadable_not_empty() {
+    let root = tempdir();
+    // A regular file where the directory should be: listing fails for any
+    // user, unlike a permission bit.
+    let not_a_dir = root.join("staging");
+    std::fs::write(&not_a_dir, b"not a directory").unwrap();
 
-    let before: HashSet<_> = std::fs::read_dir(&fixture.staging)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    let active: HashSet<PathBuf> = [fixture.staged.clone()].into_iter().collect();
-    let census = census(
-        &fixture.staging,
+    let report = cleanup_orphans(&not_a_dir, &HashSet::new());
+    assert!(report.listing_failed);
+    assert_eq!((report.removed, report.kept, report.failed), (0, 0, 0));
+    assert!(not_a_dir.exists());
+
+    let read = read_inventory(
+        &not_a_dir,
         SystemTime::now(),
-        threshold,
         &tokio_util::sync::CancellationToken::new(),
-        || Some(active),
-    )
-    .unwrap();
-    let after: HashSet<_> = std::fs::read_dir(&fixture.staging)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(before, after, "the census never changes the directory");
-
-    let unreferenced = census.unreferenced_files.unwrap();
-    assert_eq!(unreferenced.get(StagingFileKind::StagedCopy), 1);
-    assert_eq!(unreferenced.get(StagingFileKind::CompressTemp), 1);
-    assert_eq!(unreferenced.get(StagingFileKind::EncryptTemp), 0);
-    assert_eq!(census.files.get(StagingFileKind::StagedCopy), 3);
-    assert_eq!(census.files.get(StagingFileKind::Other), 2);
-    assert!(census.oldest_age_secs.get(StagingFileKind::SendTemp) >= old.as_secs());
-    assert!(census.oldest_age_secs.get(StagingFileKind::Other) < threshold.as_secs());
+    );
+    assert!(matches!(read, InventoryRead::Failed(_)), "{read:?}");
+    std::fs::remove_dir_all(&root).expect("remove owned staging fixture");
 }
 
 #[tokio::test]
-async fn census_reads_jobs_only_for_old_job_files_and_tolerates_a_busy_database() {
-    let fixture = ProducerFixture::new().await;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let threshold = std::time::Duration::from_secs(600);
-    let fresh = census(
+async fn inventory_counts_every_file_by_kind_and_changes_nothing() {
+    let fixture = NamingFixture::new().await;
+    let old = std::time::Duration::from_secs(3600);
+    set_age(&fixture.staged, old);
+    let before = entries(&fixture.staging);
+
+    let InventoryRead::Read(inventory) = read_inventory(
         &fixture.staging,
         SystemTime::now(),
-        threshold,
-        &cancel,
-        || panic!("a directory without old job-owned files must not read jobs"),
-    )
-    .unwrap();
-    assert_eq!(fresh.unreferenced_files, Some(KindCounts::default()));
+        &tokio_util::sync::CancellationToken::new(),
+    ) else {
+        panic!("a listable directory is read");
+    };
 
-    fixture.set_age(&fixture.staged, threshold * 2);
-    let busy = census(
-        &fixture.staging,
-        SystemTime::now(),
-        threshold,
-        &cancel,
-        || None,
-    )
-    .unwrap();
-    assert_eq!(busy.unreferenced_files, None);
-    assert_eq!(busy.files.get(StagingFileKind::StagedCopy), 1);
-
-    cancel.cancel();
-    assert!(
-        census(
-            &fixture.staging,
-            SystemTime::now(),
-            threshold,
-            &cancel,
-            || None
-        )
-        .is_none()
+    assert_eq!(
+        entries(&fixture.staging),
+        before,
+        "the inventory removes nothing"
     );
+    for kind in StagingFileKind::ALL {
+        assert_eq!(inventory.files.get(kind), fixture.expected(kind), "{kind}");
+    }
+    assert_eq!(
+        inventory.logical_bytes.get(StagingFileKind::StagedCopy),
+        b"source bytes".len() as u64
+    );
+    assert!(inventory.oldest_age_secs.get(StagingFileKind::StagedCopy) >= old.as_secs());
+    assert!(inventory.oldest_age_secs.get(StagingFileKind::Other) < old.as_secs());
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        read_inventory(&fixture.staging, SystemTime::now(), &cancelled),
+        InventoryRead::Cancelled
+    ));
+}
+
+#[tokio::test]
+async fn inventory_loop_finishes_only_after_its_read_returns() {
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let read_returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let returned = std::sync::Arc::clone(&read_returned);
+    let mut handle = tokio::spawn(run_inventory(
+        std::time::Duration::from_millis(1),
+        shutdown.clone(),
+        move |cancel| {
+            let _ = started_tx.send(());
+            release_rx.lock().unwrap().recv().unwrap();
+            returned.store(true, std::sync::atomic::Ordering::SeqCst);
+            if cancel.is_cancelled() {
+                InventoryRead::Cancelled
+            } else {
+                InventoryRead::Read(StagingInventory::default())
+            }
+        },
+    ));
+    tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+        .await
+        .unwrap();
+    shutdown.cancel();
+    // The read is blocked until released, so a loop that waits for it is
+    // still running however long this bounded wait lasts.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut handle)
+            .await
+            .is_err(),
+        "the loop returned while its read was still running"
+    );
+    release_tx.send(()).unwrap();
+    handle.await.unwrap();
+    assert!(read_returned.load(std::sync::atomic::Ordering::SeqCst));
 }

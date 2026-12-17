@@ -36,28 +36,28 @@
 //! `sparse_shadow_temp`, `reflink_temp`, `other`; see `StagingFileKind`):
 //! - `volume_manager.staging.startup_sweep.duration_ms` (no tags): wall time of
 //!   the startup orphan sweep, which runs before the service reports ready.
-//!   Emitted once per start, including a start with nothing to remove.
+//!   Emitted once per start whose job keep set was read (the sweep runs
+//!   only then), including a sweep with nothing to remove and one that
+//!   cannot list the directory.
 //! - `volume_manager.staging.startup_sweep.files` (tags `kind`, `outcome` =
 //!   `removed` | `failed`): files the startup sweep unlinked or failed to
-//!   unlink. Emitted once per start for each nonzero pair.
+//!   unlink, emitted at the end of a sweep that listed the directory for each
+//!   nonzero pair. The sweep is the authoritative record of which files no
+//!   pending or running job referenced.
 //! - `volume_manager.staging.files`, `volume_manager.staging.logical_bytes`,
 //!   `volume_manager.staging.allocated_bytes` and
 //!   `volume_manager.staging.oldest_age_seconds` (gauges, tag `kind`): the
-//!   running service's periodic read-only view of the directory. Every kind
-//!   is emitted each tick, zero when absent, so a drained kind reads 0.
-//!   Allocated bytes are `st_blocks` and count reflink-shared extents once
-//!   per file. Age is from mtime.
-//! - `volume_manager.staging.unreferenced_files` (gauge, tag `kind`): files of
-//!   a job-owned kind (`staged_copy`, `compress_temp`, `encrypt_temp`) older
-//!   than the unreferenced threshold whose staged copy no pending or running
-//!   job names. Nonzero means a leak the next restart's sweep will pay for.
-//!   Skipped for a tick when the job database is busy; other kinds have no
-//!   job reference and appear only in the age gauge.
+//!   running service's periodic staging inventory. Every kind is emitted on
+//!   each tick that lists the directory, zero when absent, so a cleared kind
+//!   reads 0; a tick that cannot list it emits nothing. Allocated bytes are
+//!   `st_blocks` summed per file. Staged copies are reflinks sharing extents
+//!   with their sources, so this is an upper bound on the space removing
+//!   the files would reclaim. Age is from mtime.
 
 use std::time::Instant;
 
 use crate::materialization::{MaterializationLayout, MaterializationMode};
-use crate::staging::{StagingCensus, StagingFileKind, SweepReport};
+use crate::staging::{StagingFileKind, StagingInventory, SweepReport};
 use pplx_space_metrics_emit::{counter, distribution, elapsed_ms, gauge, tag, timing_ms};
 
 #[derive(Clone, Copy)]
@@ -336,37 +336,28 @@ pub fn staging_startup_sweep(report: &SweepReport) {
     }
 }
 
-pub fn staging_census(census: &StagingCensus) {
+pub fn staging_inventory(inventory: &StagingInventory) {
     for kind in StagingFileKind::ALL {
         let tags = &[tag("kind", kind.as_str())];
         gauge(
             "volume_manager.staging.files",
-            census.files.get(kind) as f64,
+            inventory.files.get(kind) as f64,
             tags,
         );
         gauge(
             "volume_manager.staging.logical_bytes",
-            census.logical_bytes.get(kind) as f64,
+            inventory.logical_bytes.get(kind) as f64,
             tags,
         );
         gauge(
             "volume_manager.staging.allocated_bytes",
-            census.allocated_bytes.get(kind) as f64,
+            inventory.allocated_bytes.get(kind) as f64,
             tags,
         );
         gauge(
             "volume_manager.staging.oldest_age_seconds",
-            census.oldest_age_secs.get(kind) as f64,
+            inventory.oldest_age_secs.get(kind) as f64,
             tags,
         );
-        if let Some(unreferenced) = &census.unreferenced_files
-            && kind.is_job_owned()
-        {
-            gauge(
-                "volume_manager.staging.unreferenced_files",
-                unreferenced.get(kind) as f64,
-                tags,
-            );
-        }
     }
 }

@@ -236,6 +236,10 @@ const SEND_TEMP_SUFFIX: &str = ".zst.tmp";
 /// Name prefix and suffix of a [`sparse_shadow_source_path`] snapshot.
 const SPARSE_SHADOW_SOURCE_PREFIX: &str = "sparse-shadow-source-";
 const SPARSE_SHADOW_SOURCE_SUFFIX: &str = ".tmp";
+/// Fragment and suffix [`sparse_shadow_output_path`] appends to a snapshot's
+/// name.
+const SPARSE_SHADOW_OUTPUT_INFIX: &str = ".sparse-shadow-";
+const SPARSE_SHADOW_OUTPUT_SUFFIX: &str = ".tmp";
 
 /// Sibling path a push compresses `src` into before upload. A staged copy's
 /// sibling lives in the staging directory and is named after it.
@@ -261,6 +265,19 @@ pub(crate) fn sparse_shadow_source_path(staging_dir: &Path) -> PathBuf {
     ))
 }
 
+/// Sibling path a sparse shadow comparison writes its sparse rewrite of the
+/// `source` snapshot into.
+pub(crate) fn sparse_shadow_output_path(source: &Path) -> PathBuf {
+    let mut output = source.to_path_buf();
+    let mut name = output.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        "{SPARSE_SHADOW_OUTPUT_INFIX}{}{SPARSE_SHADOW_OUTPUT_SUFFIX}",
+        Uuid::now_v7()
+    ));
+    output.set_file_name(name);
+    output
+}
+
 /// What a file in the staging directory is, derived from its name. Each
 /// producer that writes into the directory has its own variant, so a leftover
 /// file points at the code path that left it.
@@ -275,7 +292,9 @@ pub enum StagingFileKind {
     EncryptTemp,
     /// A btrfs-send stream spool, from [`send_temp_file`].
     SendTemp,
-    /// A sparse shadow comparison snapshot, from [`sparse_shadow_source_path`].
+    /// A sparse shadow comparison's files: the source snapshot, from
+    /// [`sparse_shadow_source_path`], and its sparse rewrite, from
+    /// [`sparse_shadow_output_path`].
     SparseShadowTemp,
     /// An unfinished reflink or copy into the directory.
     ReflinkTemp,
@@ -305,15 +324,6 @@ impl StagingFileKind {
         }
     }
 
-    /// Whether a job row names a file of this kind, directly or through the
-    /// staged copy it was derived from.
-    pub const fn is_job_owned(self) -> bool {
-        matches!(
-            self,
-            Self::StagedCopy | Self::CompressTemp | Self::EncryptTemp
-        )
-    }
-
     /// Classify a staging-directory entry by its file name.
     pub fn classify(name: &std::ffi::OsStr) -> Self {
         let Some(name) = name.to_str() else {
@@ -321,13 +331,11 @@ impl StagingFileKind {
         };
         if name.starts_with(SEND_TEMP_PREFIX) && name.ends_with(SEND_TEMP_SUFFIX) {
             Self::SendTemp
-        } else if name.starts_with(SPARSE_SHADOW_SOURCE_PREFIX)
-            && name.ends_with(SPARSE_SHADOW_SOURCE_SUFFIX)
-        {
+        } else if is_sparse_shadow_name(name) {
             Self::SparseShadowTemp
         } else if name.starts_with(pplx_space_reflink::TEMPORARY_PREFIX) {
             Self::ReflinkTemp
-        } else if Uuid::parse_str(name).is_ok() {
+        } else if is_staged_copy_name(name) {
             Self::StagedCopy
         } else if let Some(stem) = staged_copy_stem(name) {
             if sibling_name(compress_temp_path, stem) == name {
@@ -341,17 +349,6 @@ impl StagingFileKind {
             Self::Other
         }
     }
-
-    /// The staged copy a job would reference for a file of this kind named
-    /// `name`: the file itself, or the copy a transform temp was derived
-    /// from. `None` for kinds no job row names.
-    fn owning_staged_copy(self, name: &str) -> Option<&str> {
-        match self {
-            Self::StagedCopy => Some(name),
-            Self::CompressTemp | Self::EncryptTemp => staged_copy_stem(name),
-            Self::SendTemp | Self::SparseShadowTemp | Self::ReflinkTemp | Self::Other => None,
-        }
-    }
 }
 
 impl std::fmt::Display for StagingFileKind {
@@ -360,11 +357,38 @@ impl std::fmt::Display for StagingFileKind {
     }
 }
 
-/// The staged-copy name a transform sibling was derived from: staged copies
-/// are bare UUIDs, so everything before the first `.` when that parses.
+/// [`StagingDir::stage`] names a staged copy with a UUID's hyphenated form;
+/// other UUID text forms are some other file.
+fn is_staged_copy_name(name: &str) -> bool {
+    Uuid::try_parse(name).is_ok_and(|id| id.hyphenated().to_string() == name)
+}
+
+/// The staged-copy name a transform sibling was derived from: everything
+/// before the first `.`, when that is a staged copy's name.
 fn staged_copy_stem(name: &str) -> Option<&str> {
     let (stem, _) = name.split_once('.')?;
-    Uuid::parse_str(stem).is_ok().then_some(stem)
+    is_staged_copy_name(stem).then_some(stem)
+}
+
+/// A sparse shadow source snapshot, `<prefix><uuid><suffix>`, or its output,
+/// that name followed by `<infix><uuid><suffix>`.
+fn is_sparse_shadow_name(name: &str) -> bool {
+    fn uuid_then<'a>(rest: &'a str, suffix: &str) -> Option<&'a str> {
+        let (id, rest) = rest.split_at_checked(uuid::fmt::Hyphenated::LENGTH)?;
+        is_staged_copy_name(id).then_some(())?;
+        rest.strip_prefix(suffix)
+    }
+    let Some(rest) = name
+        .strip_prefix(SPARSE_SHADOW_SOURCE_PREFIX)
+        .and_then(|rest| uuid_then(rest, SPARSE_SHADOW_SOURCE_SUFFIX))
+    else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix(SPARSE_SHADOW_OUTPUT_INFIX)
+            .and_then(|rest| uuid_then(rest, SPARSE_SHADOW_OUTPUT_SUFFIX))
+            .is_some_and(str::is_empty)
 }
 
 /// File name `sibling` derives for a staged copy named `stem`, so
@@ -439,6 +463,8 @@ pub struct SweepReport {
     /// Removed or failed files written as their own log line; the rest are
     /// counted only in the summary.
     pub files_logged: u64,
+    /// The directory could not be listed, so nothing was examined.
+    pub listing_failed: bool,
     pub duration: std::time::Duration,
 }
 
@@ -455,15 +481,27 @@ pub struct SweepReport {
 /// Unlinking a large file on btrfs can take seconds because the cost grows
 /// with the extents freed, and this pass runs before the service reports
 /// ready. Each removal is therefore logged with its kind, size, age and
-/// unlink time (up to [`SWEEP_LOGGED_FILES_LIMIT`] lines) and the pass emits
-/// startup-sweep metrics.
+/// unlink time (up to [`SWEEP_LOGGED_FILES_LIMIT`] lines) and every pass,
+/// including one that cannot list the directory, emits the startup-sweep
+/// duration.
 ///
 /// [`JobWorker::recover_and_log`]: pplx_space_volmgr_store::jobs::JobWorker::recover_and_log
 pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> SweepReport {
     let started_at = Instant::now();
     let mut report = SweepReport::default();
-    let Ok(entries) = std::fs::read_dir(staging_dir) else {
-        return report;
+    let entries = match std::fs::read_dir(staging_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(
+                path = %staging_dir.display(),
+                %error,
+                "could not list the staging directory for the orphan sweep"
+            );
+            report.listing_failed = true;
+            report.duration = started_at.elapsed();
+            crate::metrics::staging_startup_sweep(&report);
+            return report;
+        }
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
@@ -520,6 +558,7 @@ pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> SweepRepo
                 report.failed_by_kind.add(facts.kind, 1);
                 if log_this_file {
                     tracing::warn!(
+                        file = %entry.file_name().to_string_lossy(),
                         path = %path.display(),
                         kind = facts.kind.as_str(),
                         logical_bytes = facts.logical_bytes,
@@ -558,43 +597,42 @@ pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> SweepRepo
     report
 }
 
-/// Point-in-time view of the staging directory, from [`census`].
+/// Point-in-time contents of the staging directory, from [`read_inventory`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StagingCensus {
+pub struct StagingInventory {
     pub files: KindCounts,
     pub logical_bytes: KindCounts,
     pub allocated_bytes: KindCounts,
     /// Age in seconds of the oldest file of each kind; 0 with no files.
     pub oldest_age_secs: KindCounts,
-    /// Files of a job-owned kind older than the threshold whose staged copy no
-    /// pending or running job names. `None` when the job set was not read.
-    pub unreferenced_files: Option<KindCounts>,
 }
 
-/// Read the staging directory without changing it.
-///
-/// Files may appear or vanish while it reads: an entry that cannot be
-/// statted is skipped. `active_staged_paths` is called only when some
-/// job-owned file is older than `unreferenced_after`, so a healthy directory
-/// never reads the job set; it returns `None` when that set is unavailable
-/// right now. A staged copy legitimately exists unreferenced until its
-/// submission commits the job row, which is why only older files count.
-/// Returns `None` if `cancel` fires mid-read.
-pub fn census(
+/// Outcome of one [`read_inventory`].
+#[derive(Debug)]
+pub enum InventoryRead {
+    Read(StagingInventory),
+    /// The directory could not be listed; nothing is known about it.
+    Failed(std::io::Error),
+    /// `cancel` fired between entries.
+    Cancelled,
+}
+
+/// List the staging directory and stat each file, without changing it or
+/// touching any job state. Files may appear or vanish while it reads: an
+/// entry that cannot be statted is skipped.
+pub fn read_inventory(
     staging_dir: &Path,
     now: SystemTime,
-    unreferenced_after: std::time::Duration,
     cancel: &tokio_util::sync::CancellationToken,
-    active_staged_paths: impl FnOnce() -> Option<HashSet<PathBuf>>,
-) -> Option<StagingCensus> {
-    let mut census = StagingCensus::default();
-    let mut candidates = Vec::new();
-    let Ok(entries) = std::fs::read_dir(staging_dir) else {
-        return Some(census);
+) -> InventoryRead {
+    let entries = match std::fs::read_dir(staging_dir) {
+        Ok(entries) => entries,
+        Err(error) => return InventoryRead::Failed(error),
     };
+    let mut inventory = StagingInventory::default();
     for entry in entries.flatten() {
         if cancel.is_cancelled() {
-            return None;
+            return InventoryRead::Cancelled;
         }
         let Ok(metadata) = std::fs::metadata(entry.path()) else {
             continue;
@@ -602,37 +640,59 @@ pub fn census(
         if !metadata.is_file() {
             continue;
         }
-        let name = entry.file_name();
-        let facts = StagingFileFacts::of(StagingFileKind::classify(&name), &metadata, now);
-        let age_secs = facts.age.map_or(0, |age| age.as_secs());
-        census.files.add(facts.kind, 1);
-        census.logical_bytes.add(facts.kind, facts.logical_bytes);
-        census
+        let facts = StagingFileFacts::of(
+            StagingFileKind::classify(&entry.file_name()),
+            &metadata,
+            now,
+        );
+        inventory.files.add(facts.kind, 1);
+        inventory.logical_bytes.add(facts.kind, facts.logical_bytes);
+        inventory
             .allocated_bytes
             .add(facts.kind, facts.allocated_bytes);
-        census.oldest_age_secs.raise_to(facts.kind, age_secs);
-        if facts.age.is_some_and(|age| age > unreferenced_after)
-            && let Some(owner) = name
-                .to_str()
-                .and_then(|name| facts.kind.owning_staged_copy(name))
-        {
-            candidates.push((facts.kind, staging_dir.join(owner)));
-        }
+        inventory
+            .oldest_age_secs
+            .raise_to(facts.kind, facts.age.map_or(0, |age| age.as_secs()));
     }
-    census.unreferenced_files = if candidates.is_empty() {
-        Some(KindCounts::default())
-    } else {
-        active_staged_paths().map(|active| {
-            let mut unreferenced = KindCounts::default();
-            for (kind, owner) in candidates {
-                if !active.contains(&owner) {
-                    unreferenced.add(kind, 1);
+    InventoryRead::Read(inventory)
+}
+
+/// Publish the staging inventory every `interval` until `shutdown`. `read`
+/// runs on a blocking thread; it should return [`InventoryRead::Cancelled`]
+/// promptly once its token fires, and this returns only after it has. A
+/// tick whose directory cannot be listed publishes nothing, and the change
+/// from readable to unreadable is logged once.
+pub async fn run_inventory<F>(
+    interval: std::time::Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+    read: F,
+) where
+    F: Fn(&tokio_util::sync::CancellationToken) -> InventoryRead + Send + Sync + 'static,
+{
+    let read = std::sync::Arc::new(read);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut readable = true;
+    loop {
+        tokio::select! { biased; _ = shutdown.cancelled() => return, _ = tick.tick() => {} }
+        let read = std::sync::Arc::clone(&read);
+        let cancel = shutdown.clone();
+        // Awaited even after shutdown: the read stops between entries, so
+        // this waits for at most one stat and never leaves it running.
+        match tokio::task::spawn_blocking(move || read(&cancel)).await {
+            Ok(InventoryRead::Read(inventory)) => {
+                readable = true;
+                crate::metrics::staging_inventory(&inventory);
+            }
+            Ok(InventoryRead::Failed(error)) => {
+                if std::mem::replace(&mut readable, false) {
+                    tracing::warn!(%error, "could not list the staging directory for its inventory");
                 }
             }
-            unreferenced
-        })
-    };
-    Some(census)
+            Ok(InventoryRead::Cancelled) => return,
+            Err(error) => tracing::warn!(%error, "staging inventory read failed"),
+        }
+    }
 }
 
 #[cfg(test)]

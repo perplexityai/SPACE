@@ -37,14 +37,6 @@ pub(super) struct ShadowComparisonObservation {
     pub(super) candidate_hole_bytes: u64,
 }
 
-pub(super) fn sparse_shadow_path(path: &Path) -> PathBuf {
-    let mut shadow = path.to_path_buf();
-    let mut name = shadow.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".sparse-shadow-{}.tmp", uuid::Uuid::now_v7()));
-    shadow.set_file_name(name);
-    shadow
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(super) enum SparseShadowCmpError {
     #[error("sparse shadow comparison cancelled")]
@@ -183,7 +175,7 @@ pub(super) fn compare_sparse_shadow(
     shutdown_token: &CancellationToken,
     writeback_coordinator: Arc<StreamWritebackCoordinator>,
 ) -> Result<ShadowComparisonObservation, SparseShadowCmpError> {
-    let shadow = sparse_shadow_path(path);
+    let shadow = crate::staging::sparse_shadow_output_path(path);
     let result = (|| {
         if shutdown_token.is_cancelled() {
             return Err(SparseShadowCmpError::Cancelled);

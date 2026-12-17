@@ -253,63 +253,19 @@ impl VolumeManagerService {
         Ok(out)
     }
 
-    /// Publish a read-only view of the staging directory every `interval`
-    /// until `shutdown`: file counts, bytes and oldest age by kind, and
-    /// job-owned files older than `unreferenced_after` that no pending or
-    /// running job names. It never removes a file. The directory is read on
-    /// a blocking thread that stops between entries once `shutdown` fires.
-    /// The job set is read only when an old job-owned file exists, and only
-    /// if the shared database connection is free at that moment: the census
-    /// never waits for it and skips that count for the tick instead. While
-    /// it holds the connection for that one query, a submission waits for
-    /// the query just as it does for the worker's queue-metrics read.
-    pub async fn run_staging_census(
+    /// Publish the staging inventory every `interval` until `shutdown`; see
+    /// [`crate::staging::run_inventory`]. It reads only the directory, never
+    /// removes a file, and takes no database connection or lock.
+    pub async fn run_staging_inventory(
         self,
         interval: Duration,
-        unreferenced_after: Duration,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! { biased; _ = shutdown.cancelled() => return, _ = tick.tick() => {} }
-            let service = self.clone();
-            let cancel = shutdown.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                service.staging_census(unreferenced_after, &cancel)
-            });
-            let census = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                census = read => census,
-            };
-            match census {
-                Ok(Some(census)) => crate::metrics::staging_census(&census),
-                Ok(None) => return,
-                Err(error) => tracing::warn!(%error, "staging census task failed"),
-            }
-        }
-    }
-
-    pub(crate) fn staging_census(
-        &self,
-        unreferenced_after: Duration,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Option<crate::staging::StagingCensus> {
-        crate::staging::census(
-            self.staging.root(),
-            std::time::SystemTime::now(),
-            unreferenced_after,
-            cancel,
-            || {
-                let conn = self.db.try_lock()?;
-                Self::collect_active_staged_paths(&conn)
-                    .inspect_err(
-                        |error| tracing::warn!(%error, "staging census could not read active jobs"),
-                    )
-                    .ok()
-            },
-        )
+        let root = self.staging.root().to_path_buf();
+        crate::staging::run_inventory(interval, shutdown, move |cancel| {
+            crate::staging::read_inventory(&root, std::time::SystemTime::now(), cancel)
+        })
+        .await;
     }
 
     pub(crate) fn lock_db(&self) -> Result<ConnectionGuard<'_>, Status> {
