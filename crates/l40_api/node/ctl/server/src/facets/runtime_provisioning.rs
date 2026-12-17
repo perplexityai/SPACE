@@ -241,7 +241,9 @@ async fn apply_policy(
             default_environment_reference: policy.default_environment_ref,
             executing_environment_references: policy.executing_environment_refs,
             legacy_unbound_allowed: policy.legacy_unbound_allowed,
-            upgrade_on_restore_enabled: policy.upgrade_on_restore_enabled,
+            // Never forwarded yet, so node-manager keeps new attempt disks
+            // refused whatever the cluster setting says.
+            upgrade_on_restore_enabled: None,
         }),
     };
     let generation = request.policy.as_ref().map(|policy| policy.generation);

@@ -164,7 +164,7 @@ async fn every_response_policy_reaches_node_manager_in_full() {
         default_environment_reference: served.default_environment_ref.clone(),
         executing_environment_references: served.executing_environment_refs.clone(),
         legacy_unbound_allowed: served.legacy_unbound_allowed,
-        upgrade_on_restore_enabled: Some(true),
+        upgrade_on_restore_enabled: None,
     };
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].policy.as_ref(), Some(&expected));
@@ -177,10 +177,9 @@ async fn every_response_policy_reaches_node_manager_in_full() {
 }
 
 #[tokio::test]
-async fn the_upgrade_on_restore_permission_is_forwarded_as_served() {
+async fn the_upgrade_on_restore_permission_is_never_forwarded() {
     let manager = FakePolicyApplier::default();
-    // Absent (an older or unreadable cluster setting) stays absent, which
-    // node-manager reads as off; it's never filled in.
+    // Node-manager reads absent as off, so even a served true stays inert.
     for served in [Some(true), Some(false), None] {
         let policy = RuntimeEnvironmentDesiredPolicy {
             upgrade_on_restore_enabled: served,
@@ -195,7 +194,7 @@ async fn the_upgrade_on_restore_permission_is_forwarded_as_served() {
         .iter()
         .map(|request| request.policy.as_ref().unwrap().upgrade_on_restore_enabled)
         .collect();
-    assert_eq!(forwarded, [Some(true), Some(false), None]);
+    assert_eq!(forwarded, [None, None, None]);
 }
 
 #[tokio::test]
