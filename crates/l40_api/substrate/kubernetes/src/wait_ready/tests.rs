@@ -530,16 +530,16 @@ async fn degraded_watch_falls_back_to_bounded_get_and_stops_polling_once_healthy
     // longer than the 2 s this used to allow.
     let handoff = PreIpHandoff::default();
     let (ip, source) = substrate
-    .wait_for_pod_ip_assignment(
-        SandboxApiMetricIdentity::native("create"),
-        sandbox_id,
-        &target,
-        Instant::now() + Duration::from_secs(30),
-        None,
-        Some(&handoff),
-    )
-    .await?
-    .expect("pod IP resolved");
+        .wait_for_pod_ip_assignment(
+            SandboxApiMetricIdentity::native("create"),
+            sandbox_id,
+            &target,
+            Instant::now() + Duration::from_secs(30),
+            None,
+            Some(&handoff),
+        )
+        .await?
+        .expect("pod IP resolved");
     driver.await?;
 
     assert_eq!(
