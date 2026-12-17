@@ -593,7 +593,7 @@ async fn network_policy_resolution_honors_caller_and_service_deadlines() {
 }
 
 /// A valid policy with one forward rule.
-fn forward_rule_policy() -> NetworkPolicyV1 {
+pub(in crate::service) fn forward_rule_policy() -> NetworkPolicyV1 {
     use pplx_space_net_common::{
         EgressDestinationV1, EgressForwardRuleV1, EgressForwardTargetV1,
         NetworkCredentialDestinationV1, TlsInterception,

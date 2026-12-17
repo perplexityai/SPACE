@@ -328,4 +328,4 @@ impl HostControl for SandboxManagerService {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::service) mod tests;

@@ -2528,6 +2528,131 @@ async fn an_unparsable_expected_reference_is_invalid() {
     drain_service_tasks(&service).await;
 }
 
+/// A sandbox inheriting `default`, on a Sandbox Manager whose Template
+/// Manager refuses lookups.
+async fn inheriting_with_cached_default(
+    default: NetworkPolicyV1,
+) -> (
+    SandboxManagerService,
+    String,
+    Arc<crate::template_resolver::fake::FakeTemplateResolver>,
+) {
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
+            "template-manager is restarting",
+        )),
+    );
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager.clone(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let cached = EffectiveNetworkPolicy::new(default, 4, PolicyAuthority::Cluster, true);
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached) })
+        .await
+        .unwrap();
+    (service, id, template_manager)
+}
+
+/// A sandbox inheriting a default with forward rules can't be given an
+/// override by a request without an expected policy reference.
+#[tokio::test]
+async fn an_unguarded_update_is_refused_when_the_inherited_default_has_forward_rules() {
+    let (service, id, _) =
+        inheriting_with_cached_default(crate::service::host_control::tests::forward_rule_policy())
+            .await;
+    let before = service.lookup_sandbox(&id).unwrap();
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    let error = service
+        .set_network_policy(set_policy_request(
+            &id,
+            Some(Egress::Allow),
+            false,
+            3,
+            cluster,
+        ))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert_eq!(
+        error.message(),
+        "a network policy change involving forward rules needs an expected policy reference"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_override, None);
+    assert_eq!(
+        row.network_policy_generation,
+        before.network_policy_generation
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// Without an expected reference, an override for an inheriting sandbox waits
+/// on the template default it replaces: an unknown default refuses it.
+#[tokio::test]
+async fn an_unguarded_override_for_an_inheritor_needs_the_template_default() {
+    let (service, id, template_manager) =
+        inheriting_with_cached_default(NetworkPolicyV1::deny_all()).await;
+    service.template_network_policies.invalidate("seed").await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    let error = service
+        .set_network_policy(set_policy_request(
+            &id,
+            Some(Egress::Allow),
+            false,
+            3,
+            cluster,
+        ))
+        .await
+        .unwrap_err();
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(template_manager.lookups().len(), 1);
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        None
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// A request that names the policy it expects isn't refused for forward
+/// rules in the default it replaces.
+#[tokio::test]
+async fn a_guarded_update_is_not_checked_for_forward_rules_here() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox;
+    let (service, id, _) =
+        inheriting_with_cached_default(crate::service::host_control::tests::forward_rule_policy())
+            .await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    service
+        .set_network_policy(guarded(
+            set_policy_request(&id, Some(Egress::Allow), false, 3, cluster),
+            &cluster_reference(Sandbox, &id, 3, Egress::Allow),
+        ))
+        .await
+        .expect("a guarded update replaces the default");
+
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::allow_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// While the default Sandbox Manager can serve doesn't meet the one
 /// node-controller expects, the sandbox keeps its override and the answer is
 /// a template-policy dependency status.

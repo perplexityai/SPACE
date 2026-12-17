@@ -81,7 +81,7 @@ async fn policy_check_with_no_time_left_for_the_refresh_does_not_start() {
 // allow-all policy that a later `authority=cluster` reconcile could never override.
 #[tokio::test]
 async fn set_network_policy_rejects_local_authority_from_forwarded_service_peer() {
-    use crate::service::tests::service_tests::insert_test_sandbox;
+    use crate::service::tests::service_tests::{cache_template_default, insert_test_sandbox};
     use pplx_space_host_layout::identities::users;
     use pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest;
     use pplx_space_uds_peer_auth::PeerIdentity;
@@ -90,6 +90,7 @@ async fn set_network_policy_rejects_local_authority_from_forwarded_service_peer(
     let sandbox_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &sandbox_id, SandboxState::Paused);
     let service = SandboxManagerService::for_test(conn);
+    cache_template_default(&service).await;
 
     let allow_all = pplx_space_net_common::NetworkPolicyV1::allow_all();
     let make_request = |uid: u32, gid: u32| {

@@ -95,6 +95,7 @@ fn clearing_a_local_network_policy_hands_authority_back_to_the_cluster() {
                 "sandbox",
                 case.enqueue_live_gateway,
                 case.mark_dirty,
+                ForwardRulesWrite::Guarded,
             )
             .unwrap(),
             case.expected,
@@ -130,7 +131,7 @@ fn clearing_a_local_network_policy_hands_authority_back_to_the_cluster() {
 
     let conn = test_conn();
     assert!(matches!(
-        clear_local_network_policy(&conn, "missing", true, true),
+        clear_local_network_policy(&conn, "missing", true, true, ForwardRulesWrite::Guarded),
         Err(ref error) if error.is_no_rows()
     ));
 }
