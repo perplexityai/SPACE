@@ -436,7 +436,9 @@ message ClusterExecutionPolicy {
   // at whatever generation. A true from a generation lower than one already
   // applied is ignored, so a delayed delivery can't undo a newer disable;
   // anything else that's off applies at any generation, since off is safe.
-  // So while internal API replicas disagree, during a rollout or a transient
+  // So a delayed off from a lower generation closes the gate until the next
+  // delivery reapplies the current policy; that's fail-closed and intended.
+  // And while internal API replicas disagree, in a rollout or a transient
   // read failure, a node can flip between off and on at one generation; it's
   // never on without a true.
   optional bool upgrade_on_restore_enabled = 5;
