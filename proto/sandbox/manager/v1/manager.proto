@@ -1932,16 +1932,18 @@ message SetNetworkPolicyRequest {
   optional space.net.policy.v1.NetworkPolicyV1 template_network_policy = 7;
   uint64 template_network_policy_generation = 8;
   space.net.policy.v1.PolicyAuthority template_network_policy_authority = 9;
-  // The policy reference the caller expects the update to install, as
+  // The policy reference of the policy the caller asks for, as
   // `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
   // unless it matches the policy the request decodes to: the override with
   // the request's generation and authority, or for an inheriting sandbox the
-  // expected template default above. An inheriting sandbox still takes the
-  // default Sandbox Manager serves once it meets that one, which can be newer
-  // or owned locally, so the reference doesn't pin the default it inherits;
-  // applied_policy_ref reports what the gateway installed. Empty means
-  // unguarded: such an update is refused when the sandbox's current or
-  // proposed policy has forward rules, unless it changes nothing.
+  // expected template default above. A match admits the update; it doesn't
+  // mean that policy is kept. Sandbox Manager still keeps a newer cluster
+  // generation or a locally owned override, answering SKIP with that policy
+  // as effective_policy, and an inheriting sandbox takes the default Sandbox
+  // Manager serves once it meets the expected one, which can be newer or
+  // owned locally. applied_policy_ref reports what the gateway installed.
+  // Empty means unguarded: such an update is refused when the sandbox's
+  // current or proposed policy has forward rules, unless it changes nothing.
   string expected_policy_ref = 10;
 }
 

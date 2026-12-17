@@ -10881,16 +10881,18 @@ type SetNetworkPolicyRequest struct {
 	TemplateNetworkPolicy           *v11.NetworkPolicyV1 `protobuf:"bytes,7,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
 	TemplateNetworkPolicyGeneration uint64               `protobuf:"varint,8,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
 	TemplateNetworkPolicyAuthority  v11.PolicyAuthority  `protobuf:"varint,9,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
-	// The policy reference the caller expects the update to install, as
+	// The policy reference of the policy the caller asks for, as
 	// `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
 	// unless it matches the policy the request decodes to: the override with
 	// the request's generation and authority, or for an inheriting sandbox the
-	// expected template default above. An inheriting sandbox still takes the
-	// default Sandbox Manager serves once it meets that one, which can be newer
-	// or owned locally, so the reference doesn't pin the default it inherits;
-	// applied_policy_ref reports what the gateway installed. Empty means
-	// unguarded: such an update is refused when the sandbox's current or
-	// proposed policy has forward rules, unless it changes nothing.
+	// expected template default above. A match admits the update; it doesn't
+	// mean that policy is kept. Sandbox Manager still keeps a newer cluster
+	// generation or a locally owned override, answering SKIP with that policy
+	// as effective_policy, and an inheriting sandbox takes the default Sandbox
+	// Manager serves once it meets the expected one, which can be newer or
+	// owned locally. applied_policy_ref reports what the gateway installed.
+	// Empty means unguarded: such an update is refused when the sandbox's
+	// current or proposed policy has forward rules, unless it changes nothing.
 	ExpectedPolicyRef string `protobuf:"bytes,10,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
