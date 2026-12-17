@@ -1062,7 +1062,7 @@ impl NodeManagerService {
         .await
     }
 
-    async fn create_btrfs_snapshot_inner(
+    pub(super) async fn create_btrfs_snapshot_inner(
         &self,
         request: Request<CreateBtrfsSnapshotRequest>,
     ) -> Result<Response<CreateBtrfsSnapshotResponse>, Status> {
@@ -1099,6 +1099,9 @@ impl NodeManagerService {
         })
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
+        // Re-check after waiting for the locks, so a disable applied meanwhile
+        // still refuses a new attempt disk.
+        self.attempt_disk_gate.require_open(attempt)?;
         let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)

@@ -1082,3 +1082,120 @@ async fn wrong_launch_acknowledgement_refuses_and_stops_the_execution() {
         );
     }
 }
+
+const WAITING_ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
+const ATTEMPT_DISK_DISABLED: &str = "attempt-disk launch is disabled on this node";
+
+/// Polls `request` once while `held` blocks it, closes the gate when `close`
+/// says so, then releases `held` and returns the request's error.
+async fn refusal_after_waiting<T>(
+    service: &super::NodeManagerService,
+    held: impl Sized,
+    mut request: std::pin::Pin<Box<impl std::future::Future<Output = Result<T, tonic::Status>>>>,
+    close: bool,
+) -> tonic::Status {
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(request.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    if close {
+        service.attempt_disk_gate.set_open(false);
+    }
+    drop(held);
+    request
+        .await
+        .err()
+        .expect("the request can't complete in a unit test")
+}
+
+/// A disable applied while a launch from an attempt disk waits for its
+/// sandbox lock refuses it at the final re-check.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_attempt_disk_launch(
+    #[values(false, true)] close: bool,
+) {
+    use crate::service::tests::service_tests::root_request;
+    use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    let uid = admitted.lease.sandbox_uid;
+    service.attempt_disk_gate.set_open(true);
+    let held = service.lock_sandbox_vm_cgroup_launch(&id).await;
+    let launch = Box::pin(service.launch_sandbox_inner(root_request(
+        crate::proto::LaunchSandboxRequest {
+            sandbox_id: id,
+            uid,
+            gid: uid,
+            runtime: "firecracker".into(),
+            execution_selection_mode: Mode::NewColdBoot.into(),
+            execution_fence: Some(admitted.fence.clone()),
+            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                attempt_id: WAITING_ATTEMPT.into(),
+            }),
+            ..Default::default()
+        },
+    )));
+    let error = refusal_after_waiting(service, held, launch, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
+
+/// A disable applied while a preparation from an attempt disk waits for its
+/// ownership refuses it at the final re-check.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_attempt_disk_preparation(
+    #[values(false, true)] close: bool,
+) {
+    use crate::service::tests::service_tests::root_request;
+    use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    service.attempt_disk_gate.set_open(true);
+    let held = service.lock_sandbox_cgroups(&id).await;
+    let prepare = Box::pin(service.prepare_sandbox_inner(root_request(
+        crate::proto::PrepareSandboxRequest {
+            sandbox_id: id,
+            uid: admitted.lease.sandbox_uid,
+            runtime: "firecracker".into(),
+            execution_selection_mode: Mode::NewColdBoot.into(),
+            template: Some("base".into()),
+            execution_fence: Some(admitted.fence.clone()),
+            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                attempt_id: WAITING_ATTEMPT.into(),
+            }),
+            ..Default::default()
+        },
+    )));
+    let error = refusal_after_waiting(service, held, prepare, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
+
+/// A disable applied while a new attempt-disk clone waits for its locks
+/// refuses it before anything's captured.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disable_while_waiting_refuses_an_attempt_disk_clone(#[values(false, true)] close: bool) {
+    use crate::service::tests::service_tests::root_request;
+    let admitted = AdmittedSandbox::new().await;
+    let service = &admitted.service;
+    let id = admitted.lease.sandbox_id.clone();
+    service.attempt_disk_gate.set_open(true);
+    let held = service.lock_sandbox_cgroups(&id).await;
+    let snapshot_name = super::super::launch_source::AttemptDisk::parse(&id, WAITING_ATTEMPT)
+        .unwrap()
+        .snapshot_name();
+    let clone = Box::pin(service.create_btrfs_snapshot_inner(root_request(
+        crate::proto::CreateBtrfsSnapshotRequest {
+            sandbox_id: id,
+            snapshot_name,
+            writable: true,
+            execution_fence: Some(admitted.fence.clone()),
+        },
+    )));
+    let error = refusal_after_waiting(service, held, clone, close).await;
+    assert_eq!(error.message() == ATTEMPT_DISK_DISABLED, close, "{error:?}");
+}
