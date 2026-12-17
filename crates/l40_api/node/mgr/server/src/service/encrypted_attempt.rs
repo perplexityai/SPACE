@@ -384,18 +384,13 @@ fn lone_crypt_over(sandbox_id: &SandboxId, clone: &File) -> Result<bool, Status>
     }
 }
 
-/// A composite over the clone's origin must write the clone's `cow.luks`:
-/// one renamed over it after the build holds none of the trial's writes.
+/// A live composite must read the clone's origin and write its `cow.luks`:
+/// either one renamed over the clone's after the build isn't the trial's disk.
 pub(super) fn require_booted_cow(sandbox_id: &SandboxId, clone: &File) -> Result<(), Status> {
     match live_composite(sandbox_id)? {
-        LiveComposite::Encrypted(backings)
-            if Some(backings.origin) == commit_exchange::file_identity(clone, ROOTFS)?
-                && !backings.of(clone)? =>
-        {
-            Err(Status::failed_precondition(
-                "the running VM doesn't write this attempt disk's COW",
-            ))
-        }
+        LiveComposite::Encrypted(backings) if !backings.of(clone)? => Err(
+            Status::failed_precondition("the running VM doesn't use this attempt disk's files"),
+        ),
         _ => Ok(()),
     }
 }

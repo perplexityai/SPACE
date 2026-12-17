@@ -353,6 +353,14 @@ async fn an_encrypted_clone_boots_through_its_own_composite_and_commits() {
         tonic::Code::FailedPrecondition
     );
     std::fs::rename(&kept, &cow).unwrap();
+    // So is an origin renamed over the clone's.
+    let origin = fx.clone_path().join(ROOTFS);
+    std::fs::hard_link(&origin, &kept).unwrap();
+    std::fs::copy(&origin, &copy).unwrap();
+    std::fs::rename(&copy, &origin).unwrap();
+    let refused = require_booted_cow(&fx.id, &clone);
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    std::fs::rename(&kept, &origin).unwrap();
     fx.assert_e0("instance", "after refusing a commit over a replaced COW");
     assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
     assert_eq!(
