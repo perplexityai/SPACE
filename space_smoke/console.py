@@ -82,7 +82,7 @@ CANCEL_SETTLE_SECONDS = 3.0
 # How long the browser is given to report what it has seen before a judgement
 # that reads its events: an answer already on its way is then counted.
 BROWSER_SETTLE_SECONDS = 1.0
-# The rows the Operations card shows on its first page.
+# The rows the operations panel shows on its first page.
 OPERATIONS_PAGE_SIZE = 10
 
 # What the console shows when the page it was asked for did not resolve: a
@@ -177,7 +177,7 @@ class Expected:
 
 @dataclass(frozen=True)
 class RecordedOperation:
-    """One row of a sandbox's Operations card: what the admin API records, or what the page shows."""
+    """One row of a sandbox's operations panel: what the admin API records, or what the page shows."""
 
     id: str
     kind: str
@@ -904,11 +904,11 @@ class ConsoleAssertions:
 
         `state` is the admin API's lifecycle state: a running sandbox is `started`.
 
-        The header carries its ID and state; the Details card its template,
+        The header carries its ID and state; the page shows its template,
         node (or `unassigned` without one), organization by name and owner by
-        email, each linking to its page; the Controls card enables exactly the
-        lifecycle moves valid from that state; the Operations card lists every
-        operation the admin API records against it. Returns those operations.
+        email, each linking to its page; the controls toolbar enables exactly
+        the lifecycle moves valid from that state; the operations panel lists
+        every operation the admin API records against it. Returns those operations.
         The page is left at the end: its polls would otherwise read the
         sandbox while the next phase changes it.
         """
@@ -1004,12 +1004,12 @@ class ConsoleAssertions:
         operations = list(by_id.values())
         if len(operations) > OPERATIONS_PAGE_SIZE:
             raise SmokeConfigurationError(
-                f"the sandbox has {len(operations)} operations, more than the Operations card's first page shows"
+                f"the sandbox has {len(operations)} operations, more than the operations panel's first page shows"
             )
         return operations
 
     def expect_operations_listed(self, session: ConsoleSession, public_id: str, org_id: object) -> list[RecordedOperation]:
-        """The page's Operations card shows each operation the admin API records for the sandbox, once.
+        """The page's operations panel shows each operation the admin API records for the sandbox, once.
 
         Row by row: its ID (the row key), kind and state, as many times as
         the API records it, so a page that drops or repeats one record of a
@@ -1428,7 +1428,7 @@ def _button(scope: Locator, label: str) -> Locator:
 
 
 def _shown_operations(card: Locator) -> list[RecordedOperation]:
-    """The Operations card's rows: each row's key is its operation's ID."""
+    """The operations panel's rows: each row's key is its operation's ID."""
 
     rows = card.locator(".ant-table-tbody tr.ant-table-row").evaluate_all(
         """rows => rows.map(row => [
