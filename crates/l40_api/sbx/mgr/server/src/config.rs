@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use pplx_space_node_runtime_core::boot::EmptyDiskSlots;
 use serde::Deserialize;
 
 const CONFIG_PATH: &str = "/space/etc/sandbox.toml";
@@ -25,6 +26,12 @@ pub struct SandboxConfig {
     /// At most [`MAX_BALLOON_HINT_TIMEOUT_MS`]. Default: unset, which makes
     /// no balloon calls at suspend.
     pub balloon_hint_timeout_ms: Option<NonZeroU32>,
+    /// Empty placeholder drives a Firecracker sandbox cold-boots with after
+    /// its root disk, so a volume can back one later without a restart. At
+    /// most [`EmptyDiskSlots::MAX`]. Restores keep the drives their snapshot
+    /// recorded. Default: 0, which boots the root disk alone.
+    #[serde(default)]
+    pub empty_disk_slots: EmptyDiskSlots,
 }
 
 /// Upper bound on `balloon_hint_timeout_ms`: a suspend holds the sandbox's
@@ -32,6 +39,24 @@ pub struct SandboxConfig {
 pub const MAX_BALLOON_HINT_TIMEOUT_MS: u32 = 30_000;
 
 impl SandboxConfig {
+    /// The empty disk slots a cold boot renders. A builder boots none: it
+    /// produces a template's disk, which carries no drives. Every other owner,
+    /// including the template manager's pool donors and base-snapshot
+    /// producers, takes the node setting, because sandboxes restored from
+    /// their snapshots keep the drives those snapshots captured.
+    pub fn cold_boot_empty_disk_slots(
+        &self,
+        runtime: pplx_space_execution_spec::RuntimeKind,
+        owner: &pplx_space_accounts::SandboxOwnerKind,
+    ) -> EmptyDiskSlots {
+        if runtime != pplx_space_execution_spec::RuntimeKind::Firecracker
+            || *owner == pplx_space_accounts::SandboxOwnerKind::Builder
+        {
+            return EmptyDiskSlots::default();
+        }
+        self.empty_disk_slots
+    }
+
     pub fn disk_io_burst_secs(&self) -> NonZeroU32 {
         self.disk_io_burst_secs
             .unwrap_or(pplx_space_execution_spec::DEFAULT_DISK_IO_BURST_SECS)

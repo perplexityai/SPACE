@@ -25,7 +25,13 @@ pub struct GuestBoot<'a> {
     pub console: bool,
     pub builder: bool,
     pub source: BootSource,
+    /// Empty drives the guest boots with after its root disk, so a volume
+    /// can back one later without a restart. Firecracker only; zero renders
+    /// the same configuration as before slots existed.
+    pub empty_disk_slots: EmptyDiskSlots,
 }
+
+pub use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots, TooManyEmptyDiskSlots};
 
 pub use pplx_space_execution_catalog::guest::{BootSource, GuestProfile, GuestShutdown};
 

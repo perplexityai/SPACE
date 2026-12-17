@@ -161,8 +161,7 @@ mod published_state;
 pub use published_state::{publish_sandbox_states, publish_sandbox_states_with_retirement};
 mod sandbox_quarantine_store;
 use published_state::{
-    capture_host_cpu, project_ready_suspend_snapshot, publish_template_states,
-    snapshot_execution_metadata,
+    begin_backup_execution_metadata, project_ready_suspend_snapshot, publish_template_states,
 };
 
 const SUPPORTED_TEMPLATE_RUNTIMES: &[RuntimeKind] = &[RuntimeKind::Firecracker];
@@ -983,12 +982,7 @@ impl ClusterApiService {
                  prefix the node uploads under"
             )));
         }
-        let execution_metadata = snapshot_execution_metadata(req.execution.as_ref())?
-            .with_host_cpu(capture_host_cpu(
-                req.capture_host_cpu.as_deref(),
-                artifact_kind,
-                sandbox_id,
-            ));
+        let execution_metadata = begin_backup_execution_metadata(&req, artifact_kind, sandbox_id)?;
         let execution_generation = req
             .execution_generation
             .map(ExecutionGeneration::new)

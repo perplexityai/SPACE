@@ -2376,7 +2376,11 @@ impl SandboxManagerService {
         let vcpu_default = template_defaults.vcpu.unwrap_or(2);
         let vcpu = optional_positive_or_default("vcpu", req_vcpu, vcpu_default)
             .map_err(|error| activation_cleanup.failure(error))?;
-        let is_builder = sandbox.user.kind() == SandboxOwnerKind::Builder;
+        let owner_kind = sandbox.user.kind();
+        let is_builder = owner_kind == SandboxOwnerKind::Builder;
+        let empty_disk_slots = self
+            .config
+            .cold_boot_empty_disk_slots(prepare_source.execution.runtime().kind, &owner_kind);
         let guest_cid = alloc.slot.checked_add(3).ok_or_else(|| {
             activation_cleanup.failure(Status::internal("allocated guest CID overflows"))
         })?;
@@ -2406,6 +2410,7 @@ impl SandboxManagerService {
             .map_err(|error| {
                 activation_cleanup.failure(Status::failed_precondition(error.to_string()))
             })?,
+            empty_disk_slots,
         };
         let vm_config = pplx_space_node_runtime_core::boot::configuration(
             prepare_source.execution.runtime().kind,
@@ -2461,6 +2466,7 @@ impl SandboxManagerService {
                             pplx_space_byte_size::MemorySize::mib(u64::from(mem_mib))
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?,
                         ),
+                        empty_disk_slots,
                     )?,
                     runtime: sandbox.runtime.clone(),
                     template_dir: prepare_template_dir,
@@ -2729,6 +2735,7 @@ impl SandboxManagerService {
                 requested_execution: Some(resolved_execution),
                 execution_selection_mode: selection_mode as i32,
                 rootfs_block_device_path,
+                empty_disk_slots: empty_disk_slots.into(),
             })
             .instrument(tracing::info_span!(
                 "sbxmgr.start.node.launch_firecracker",

@@ -446,6 +446,34 @@ async fn launch_sandbox_refuses_invalid_requests_before_touching_the_jail() {
             unsupported_runtime.as_str(),
         ),
         (
+            "more empty disk slots than the maximum",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: 9,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "9 empty disk slots exceed the maximum of 8",
+        ),
+        (
+            "an empty disk slot count that wraps a byte",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: 257,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "257 empty disk slots exceed the maximum of 8",
+        ),
+        (
+            "empty disk slots on Cloud Hypervisor",
+            crate::proto::LaunchSandboxRequest {
+                runtime: "cloud-hypervisor".into(),
+                empty_disk_slots: 1,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "empty disk slots need Firecracker",
+        ),
+        (
             "unspecified selection mode",
             crate::proto::LaunchSandboxRequest {
                 execution_selection_mode: Mode::Unspecified.into(),
@@ -1081,4 +1109,33 @@ async fn wrong_launch_acknowledgement_refuses_and_stops_the_execution() {
                 .is_none()
         );
     }
+}
+
+#[tokio::test]
+async fn stage_empty_disk_slots_stages_only_nonzero_counts() {
+    let limiter = crate::lifecycle_limiter::LifecycleLimiter::from_env();
+    let permit = limiter
+        .acquire(crate::lifecycle_limiter::LifecycleMethod::LaunchSandbox)
+        .await
+        .unwrap();
+
+    let missing = tempfile::tempdir().unwrap().path().join("absent");
+    super::stage_empty_disk_slots(
+        &permit,
+        missing.to_str().unwrap(),
+        pplx_space_node_runtime_core::boot::EmptyDiskSlots::default(),
+    )
+    .await
+    .unwrap();
+
+    let jail = tempfile::tempdir().unwrap();
+    let slots = pplx_space_node_runtime_core::boot::EmptyDiskSlots::try_from(2u8).unwrap();
+    super::stage_empty_disk_slots(&permit, jail.path().to_str().unwrap(), slots)
+        .await
+        .unwrap();
+    for slot in slots.slots() {
+        assert!(jail.path().join(slot.file_name()).exists());
+    }
+    let staged_count = std::fs::read_dir(jail.path()).unwrap().count();
+    assert_eq!(staged_count, 2);
 }

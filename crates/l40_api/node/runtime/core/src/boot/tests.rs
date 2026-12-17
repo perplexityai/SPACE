@@ -29,6 +29,7 @@ pub(crate) fn input() -> GuestBoot<'static> {
         console: false,
         builder: false,
         source: BootSource::LinuxDirect,
+        empty_disk_slots: EmptyDiskSlots::default(),
     }
 }
 
@@ -526,4 +527,98 @@ fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
         // What Firecracker reports back for the device maps to the same mode.
         assert_eq!(firecracker::balloon_mode(reported), config.mode());
     }
+}
+
+fn firecracker_config(slots: u8) -> Value {
+    let mut boot = input();
+    boot.empty_disk_slots = EmptyDiskSlots::new(slots).unwrap();
+    serde_json::from_str(&configuration(RuntimeKind::Firecracker, &boot).unwrap()).unwrap()
+}
+
+fn slot_drive(index: u8) -> Value {
+    json!({
+        "drive_id": format!("slot_{index}"),
+        "path_on_host": format!("/slot_{index}.img"),
+        "is_root_device": false,
+        "is_read_only": false,
+    })
+}
+
+fn root_drive() -> Value {
+    json!({
+        "drive_id": "rootfs",
+        "path_on_host": "/rootfs.ext4",
+        "is_root_device": true,
+        "is_read_only": false,
+        "rate_limiter": {
+            "bandwidth": { "size": 1_048_576, "refill_time": 1000 },
+            "ops": { "size": 100, "refill_time": 1000 }
+        }
+    })
+}
+
+#[test]
+fn firecracker_boots_the_root_disk_first_then_each_empty_slot_in_order() {
+    for (slots, expected) in [
+        (0, json!([root_drive()])),
+        (1, json!([root_drive(), slot_drive(0)])),
+        (
+            8,
+            json!([
+                root_drive(),
+                slot_drive(0),
+                slot_drive(1),
+                slot_drive(2),
+                slot_drive(3),
+                slot_drive(4),
+                slot_drive(5),
+                slot_drive(6),
+                slot_drive(7)
+            ]),
+        ),
+    ] {
+        let mut config = firecracker_config(slots);
+        assert_eq!(config["drives"], expected, "{slots} slots");
+        // Slots change nothing but the drives list.
+        config["drives"] = json!([root_drive()]);
+        assert_eq!(config, firecracker_config(0), "{slots} slots");
+        let args = config["boot-source"]["boot_args"].as_str().unwrap();
+        assert!(args.contains("root=/dev/vda"));
+    }
+}
+
+#[test]
+fn default_slots_render_the_configuration_from_before_slots() {
+    assert_eq!(EmptyDiskSlots::default().count(), 0);
+    let config: Value =
+        serde_json::from_str(&configuration(RuntimeKind::Firecracker, &input()).unwrap()).unwrap();
+    assert_eq!(
+        config["drives"],
+        json!([{
+            "drive_id": "rootfs",
+            "path_on_host": "/rootfs.ext4",
+            "is_root_device": true,
+            "is_read_only": false,
+            "rate_limiter": {
+                "bandwidth": { "size": 1_048_576, "refill_time": 1000 },
+                "ops": { "size": 100, "refill_time": 1000 }
+            }
+        }]),
+        "{config}"
+    );
+}
+
+#[test]
+fn other_runtimes_ignore_empty_disk_slots() {
+    let mut boot = input();
+    let unslotted = configuration(RuntimeKind::CloudHypervisor, &boot).unwrap();
+    boot.empty_disk_slots = EmptyDiskSlots::new(EmptyDiskSlots::MAX).unwrap();
+    assert_eq!(
+        configuration(RuntimeKind::CloudHypervisor, &boot).unwrap(),
+        unslotted
+    );
+    assert!(matches!(
+        configuration(RuntimeKind::Gvisor, &boot),
+        Err(BootConfigError::UnsupportedRuntime(RuntimeKind::Gvisor))
+    ));
 }

@@ -790,6 +790,7 @@ mod cleanup_inspect;
 mod control;
 mod disk;
 pub(crate) mod disk_io_ceiling;
+mod empty_disk_slots;
 mod encrypted_volumes;
 mod endpoint_attestation;
 mod execution_fence;

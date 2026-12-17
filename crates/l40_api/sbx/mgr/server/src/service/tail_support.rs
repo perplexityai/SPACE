@@ -98,7 +98,8 @@ pub(super) fn sandbox_snapshot_execution_metadata_in(
     if let Some(metadata) = metadata {
         snapshot = snapshot
             .with_cpu_budget(metadata.cpu_budget)
-            .with_guest_memory(metadata.guest_memory);
+            .with_guest_memory(metadata.guest_memory)
+            .with_empty_disk_slots(metadata.empty_disk_slots);
     }
     Ok(snapshot)
 }
@@ -126,17 +127,26 @@ pub(super) fn codec_environment(
     }
 }
 
+/// `empty_disk_slots` is what the VM boots with: a cold boot's rendered count
+/// or a restore's captured count, so the next snapshot captures it again.
 pub(super) fn activation_metadata_json(
     sandbox: &crate::db::SandboxRow,
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     guest_memory: Option<pplx_space_byte_size::MemorySize>,
+    empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots,
 ) -> Result<String, Status> {
     let execution = match sandbox.execution_metadata.clone() {
         Some(execution) => execution,
         None => initial_firecracker_execution_metadata()
             .map_err(|error| Status::failed_precondition(error.to_string()))?,
     };
-    sandbox_artifact_metadata_json(sandbox, execution, cpu_budget, guest_memory)
+    sandbox_artifact_metadata_json(
+        sandbox,
+        execution,
+        cpu_budget,
+        guest_memory,
+        empty_disk_slots,
+    )
 }
 
 /// The sandbox's `metadata.json`, recording `execution` as its disk's.
@@ -145,6 +155,7 @@ pub(super) fn sandbox_artifact_metadata_json(
     execution: pplx_space_execution_spec::ExecutionMetadata,
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     guest_memory: Option<pplx_space_byte_size::MemorySize>,
+    empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots,
 ) -> Result<String, Status> {
     use pplx_space_artifact_model::SandboxArtifactMetadata;
     let invalid = |error: String| Status::failed_precondition(error);
@@ -170,6 +181,7 @@ pub(super) fn sandbox_artifact_metadata_json(
     }
     metadata.cpu_budget = cpu_budget;
     metadata.guest_memory = guest_memory;
+    metadata.empty_disk_slots = empty_disk_slots;
     serde_json::to_string(&metadata)
         .map_err(|error| Status::internal(format!("serialize activation metadata: {error}")))
 }

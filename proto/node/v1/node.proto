@@ -942,6 +942,10 @@ message LaunchSandboxRequest {
   // still exists as the dm-snapshot origin behind the mapper.
   optional string rootfs_block_device_path = 11;
   ExecutionFence execution_fence = 12;
+  // Empty Firecracker drives to stage in the jail, at most 8: the count a cold
+  // boot's VM config renders, or the count a restore's snapshot captured.
+  // 0, the default and all an older sender ever sends, stages nothing.
+  uint32 empty_disk_slots = 13;
 }
 
 message LaunchSandboxResponse {

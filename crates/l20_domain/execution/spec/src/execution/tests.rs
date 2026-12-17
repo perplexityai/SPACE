@@ -83,6 +83,39 @@ fn snapshot_allocation_round_trips_without_changing_legacy_shape() {
 
 #[cfg(feature = "serde")]
 #[test]
+fn snapshot_empty_disk_slots_default_to_zero_without_changing_legacy_shape() {
+    let legacy =
+        serde_json::to_value(ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])).unwrap();
+    // A snapshot from before slots existed captured none, and one without
+    // slots writes the same JSON it always did.
+    let parsed = serde_json::from_value::<SnapshotExecutionMetadata>(legacy.clone()).unwrap();
+    assert_eq!(parsed.empty_disk_slots(), EmptyDiskSlots::default());
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+    let mut zero = legacy.clone();
+    zero["empty_disk_slots"] = 0.into();
+    let parsed = serde_json::from_value::<SnapshotExecutionMetadata>(zero).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+
+    for count in [1, 8] {
+        let mut recorded = legacy.clone();
+        recorded["empty_disk_slots"] = count.into();
+        let parsed = serde_json::from_value::<SnapshotExecutionMetadata>(recorded.clone()).unwrap();
+        assert_eq!(parsed.empty_disk_slots().count(), count);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), recorded);
+    }
+    for invalid in [
+        serde_json::json!(9),
+        serde_json::json!(-1),
+        serde_json::json!("1"),
+    ] {
+        let mut recorded = legacy.clone();
+        recorded["empty_disk_slots"] = invalid;
+        serde_json::from_value::<SnapshotExecutionMetadata>(recorded).unwrap_err();
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
 fn snapshot_host_cpu_round_trips_without_changing_legacy_shape() {
     let legacy =
         serde_json::to_value(ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])).unwrap();
@@ -139,6 +172,26 @@ fn snapshot_artifact_identity_ignores_only_the_host_cpu() {
         .clone()
         .with_guest_memory(Some(MemorySize::mib(2048).unwrap()));
     assert!(!metadata.same_artifact_identity(&with_memory));
+
+    let with_slots = metadata
+        .clone()
+        .with_empty_disk_slots(EmptyDiskSlots::new(2).unwrap());
+    assert!(!metadata.same_artifact_identity(&with_slots));
+    assert!(!with_slots.same_artifact_identity(&metadata));
+    assert!(
+        !with_slots.same_artifact_identity(
+            &metadata
+                .clone()
+                .with_empty_disk_slots(EmptyDiskSlots::new(1).unwrap())
+        )
+    );
+    assert!(
+        metadata.same_artifact_identity(
+            &metadata
+                .clone()
+                .with_empty_disk_slots(EmptyDiskSlots::default())
+        )
+    );
 
     let other_execution = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
         Arch::Aarch64,

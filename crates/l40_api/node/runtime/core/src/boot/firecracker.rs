@@ -1,4 +1,4 @@
-use super::{GuestBoot, object};
+use super::{EmptyDiskSlots, GuestBoot, object};
 use pplx_space_execution_spec::{BalloonConfig, BalloonMode, RateLimiter};
 use pplx_space_firecracker_api::FirecrackerBalloon;
 use serde_json::{Value, json};
@@ -50,7 +50,7 @@ pub(super) fn configuration(input: &GuestBoot<'_>) -> Value {
             "boot-source",
             json!({"kernel_image_path": "/vmlinux.bin", "boot_args": super::command_line(input, &devices, &uart, "ttyS0")}),
         ),
-        ("drives", json!([drive])),
+        ("drives", json!(drives(drive, input.empty_disk_slots))),
         ("machine-config", json!(machine)),
         ("network-interfaces", json!([net])),
         (
@@ -62,6 +62,22 @@ pub(super) fn configuration(input: &GuestBoot<'_>) -> Value {
         config.insert("balloon".into(), balloon_json(balloon));
     }
     Value::Object(config)
+}
+
+/// The root disk, then each empty slot in order. Firecracker attaches the root
+/// device first and the others in list order, so the root stays `/dev/vda`.
+/// Slots have no rate limiter: a zero-capacity disk carries no I/O.
+fn drives(root: serde_json::Map<String, Value>, slots: EmptyDiskSlots) -> Vec<Value> {
+    std::iter::once(Value::Object(root))
+        .chain(slots.slots().map(|slot| {
+            json!({
+                "drive_id": slot.drive_id(),
+                "path_on_host": format!("/{}", slot.file_name()),
+                "is_root_device": false,
+                "is_read_only": false,
+            })
+        }))
+        .collect()
 }
 
 /// A Firecracker `rate_limiter` object, as a drive or network interface

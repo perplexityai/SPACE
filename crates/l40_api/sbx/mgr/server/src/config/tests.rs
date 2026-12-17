@@ -8,6 +8,7 @@ fn only_an_absent_config_uses_defaults() {
     assert_eq!(defaults.max_memory_mib, None);
     assert!(!defaults.hugepages);
     assert_eq!(defaults.balloon_hint_timeout_ms, None);
+    assert_eq!(defaults.empty_disk_slots.count(), 0);
     assert_eq!(
         defaults.disk_io_burst_secs(),
         pplx_space_execution_spec::DEFAULT_DISK_IO_BURST_SECS
@@ -30,6 +31,9 @@ fn present_invalid_config_is_never_replaced_with_defaults() {
         "hugepages = 'true'",
         "disk_io_burst_secs = 0",
         "balloon_hint_timeout_ms = 0",
+        "empty_disk_slots = 9",
+        "empty_disk_slots = 256",
+        "empty_disk_slots = -1",
     ] {
         std::fs::write(&path, content).unwrap();
         let error = load_from(&path).unwrap_err();
@@ -87,4 +91,65 @@ fn balloon_hint_timeout_is_bounded() {
         load_from(&path),
         Err(ConfigLoadError::InvalidBalloonHintTimeout { .. })
     ));
+}
+
+#[test]
+fn empty_disk_slots_load_up_to_the_maximum() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.toml");
+    for slots in [0, 1, 8] {
+        std::fs::write(&path, format!("empty_disk_slots = {slots}")).unwrap();
+        assert_eq!(load_from(&path).unwrap().empty_disk_slots.count(), slots);
+    }
+    std::fs::write(&path, "empty_disk_slots = 9").unwrap();
+    assert!(
+        load_from(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("9 empty disk slots exceed the maximum of 8")
+    );
+}
+
+#[test]
+fn only_firecracker_non_builder_cold_boots_take_empty_disk_slots() {
+    use pplx_space_accounts::{
+        BUILDER_SANDBOX_OWNER, SandboxOwner, TEMPLATE_MANAGER_SANDBOX_OWNER,
+    };
+    use pplx_space_execution_spec::RuntimeKind;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sandbox.toml");
+    std::fs::write(&path, "empty_disk_slots = 3").unwrap();
+    let config = load_from(&path).unwrap();
+    // The owners the build and template managers create their sandboxes with.
+    let builder = BUILDER_SANDBOX_OWNER
+        .to_string()
+        .parse::<SandboxOwner>()
+        .unwrap();
+    let donor = TEMPLATE_MANAGER_SANDBOX_OWNER
+        .to_string()
+        .parse::<SandboxOwner>()
+        .unwrap();
+    let root = pplx_space_accounts::ROOT_SANDBOX_OWNER.clone();
+    assert_eq!(
+        config
+            .cold_boot_empty_disk_slots(RuntimeKind::Firecracker, &builder.kind())
+            .count(),
+        0
+    );
+    for owner in [donor, root] {
+        assert_eq!(
+            config
+                .cold_boot_empty_disk_slots(RuntimeKind::Firecracker, &owner.kind())
+                .count(),
+            3,
+            "{owner}"
+        );
+        assert_eq!(
+            config
+                .cold_boot_empty_disk_slots(RuntimeKind::CloudHypervisor, &owner.kind())
+                .count(),
+            0,
+            "{owner}"
+        );
+    }
 }

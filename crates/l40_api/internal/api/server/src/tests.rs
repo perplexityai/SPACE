@@ -14,6 +14,7 @@ use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use super::metadata::*;
 use super::*;
+use crate::published_state::{begin_backup_execution_metadata, snapshot_execution_metadata};
 
 use crate::proto::{
     DataPlaneReconnectReason, DataPlaneRevocationStatus, PublishedSandboxState,
@@ -738,6 +739,55 @@ fn port_state(
         error: error.map(str::to_string),
         bridge_status: None,
         service_generation: None,
+    }
+}
+
+/// A registration records the empty disk slots its node captured, so the
+/// stored snapshot keeps the identity of the node's; a node that predates the
+/// count registers 0.
+#[test]
+fn backup_registration_keeps_the_captured_empty_disk_slots() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{EmptyDiskSlots, ExecutionMetadata, SnapshotExecutionMetadata};
+    let execution = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
+    let sandbox_id = SandboxId::new();
+    let register = |empty_disk_slots| {
+        begin_backup_execution_metadata(
+            &BeginArtifactBackupRequest {
+                execution: Some((&execution).into()),
+                empty_disk_slots,
+                ..Default::default()
+            },
+            ArtifactKind::Full,
+            sandbox_id,
+        )
+    };
+    let captured = |count| {
+        SnapshotExecutionMetadata::new(execution.clone())
+            .unwrap()
+            .with_empty_disk_slots(EmptyDiskSlots::new(count).unwrap())
+    };
+
+    let slotted = register(Some(3)).unwrap();
+    assert_eq!(slotted.empty_disk_slots().count(), 3);
+    assert!(slotted.same_artifact_identity(&captured(3)));
+    assert!(!slotted.same_artifact_identity(&captured(0)));
+    for legacy in [None, Some(0)] {
+        let registered = register(legacy).unwrap();
+        assert!(
+            registered.same_artifact_identity(&captured(0)),
+            "{legacy:?}"
+        );
+        assert!(
+            !registered.same_artifact_identity(&captured(3)),
+            "{legacy:?}"
+        );
+    }
+    for out_of_bounds in [9, u32::MAX] {
+        assert_eq!(
+            register(Some(out_of_bounds)).unwrap_err().code(),
+            Code::InvalidArgument
+        );
     }
 }
 
@@ -5835,6 +5885,7 @@ async fn begin_artifact_backup_from_node(
                 execution_generation: None,
                 execution_generation_names_capture: false,
                 fence_verdict_only: false,
+                empty_disk_slots: None,
             },
             node_ip,
         ))
@@ -5871,6 +5922,7 @@ async fn begin_artifact_backup_with_storage_uri(
                 execution_generation: None,
                 execution_generation_names_capture: false,
                 fence_verdict_only: false,
+                empty_disk_slots: None,
             },
             TEST_WORKER_IP,
         ))
@@ -6824,6 +6876,7 @@ async fn begin_artifact_backup_rejects_missing_execution_metadata() -> TestResul
             execution_generation: None,
             execution_generation_names_capture: false,
             fence_verdict_only: false,
+            empty_disk_slots: None,
         }))
         .await
         .expect_err("begin without execution metadata must be rejected");
@@ -6862,6 +6915,7 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
                 execution_generation: None,
                 execution_generation_names_capture: false,
                 fence_verdict_only: false,
+                empty_disk_slots: None,
             },
             TEST_WORKER_IP,
         ))

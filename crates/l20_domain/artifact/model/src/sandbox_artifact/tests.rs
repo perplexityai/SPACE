@@ -120,3 +120,36 @@ fn legacy_metadata_extensions_remain_readable_but_new_schema_is_strict() {
         );
     }
 }
+
+#[test]
+fn empty_disk_slots_default_to_zero_without_changing_legacy_shape() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    let metadata = SandboxArtifactMetadata::new(
+        SandboxId::from_str("019d84bd-280d-7331-99c6-b63377f3a3a2").unwrap(),
+        ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]),
+        TemplateName::parse("seed").unwrap(),
+        None,
+    );
+    let legacy = serde_json::to_value(&metadata).unwrap();
+    let parsed = serde_json::from_value::<SandboxArtifactMetadata>(legacy.clone()).unwrap();
+    assert_eq!(parsed.empty_disk_slots, EmptyDiskSlots::default());
+    assert_eq!(
+        serde_json::to_value(
+            metadata
+                .clone()
+                .with_empty_disk_slots(EmptyDiskSlots::default())
+        )
+        .unwrap(),
+        legacy
+    );
+    for version in [2, 4] {
+        let mut recorded = legacy.clone();
+        recorded["schema_version"] = version.into();
+        recorded["empty_disk_slots"] = 3.into();
+        let parsed = serde_json::from_value::<SandboxArtifactMetadata>(recorded.clone()).unwrap();
+        assert_eq!(parsed.empty_disk_slots.count(), 3, "schema {version}");
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), recorded);
+        recorded["empty_disk_slots"] = 9.into();
+        serde_json::from_value::<SandboxArtifactMetadata>(recorded).unwrap_err();
+    }
+}
