@@ -409,6 +409,13 @@ async fn a_discard_refuses_a_booted_clone_and_leaves_e0_after_removal() {
     });
     assert_eq!(code(refused), tonic::Code::FailedPrecondition);
     assert!(fx.clone_path().exists());
+    // DiscardAttemptDisk refuses it, booted or not; DeleteBtrfsSnapshot removes it.
+    let discard = |live| {
+        let booted = commit_exchange::jail_rootfs_at(&fx.root.join("jail")).unwrap();
+        let r = crate::service::attempt_discard::discard_in(&fx.sandbox, &fx.disk, booted, live);
+        r.unwrap_err().message().to_owned()
+    };
+    assert!(discard(true).starts_with("PENDING_BOOTED"));
     // Nor is a disk-only checkpoint of instance/ taken while the trial runs.
     let resident = || commit_exchange::refuse_resident_trial_at(&fx.root.join("jail"), &fx.root);
     let refused = crate::service::snapshots::capture_instance_snapshot(
@@ -430,6 +437,8 @@ async fn a_discard_refuses_a_booted_clone_and_leaves_e0_after_removal() {
         crate::service::cleanup_helpers::unmount_existing_path(fx.root.join("jail").join(ROOTFS))
             .unwrap()
     );
+    assert!(discard(false).starts_with("ENCRYPTED"));
+    fx.assert_e0("instance", "after refused discards");
 
     // With no VM, the composite over the clone closes, then the clone goes.
     assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
@@ -569,6 +578,35 @@ async fn a_lone_cow_crypt_device_closes_with_its_clone() {
 
 /// The composite is found by its kernel name: a node elsewhere doesn't count,
 /// and an entry that can't be read refuses rather than reading as absent.
+/// A build over a COW other than the clone's fails closed and closes both devices.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn a_build_over_a_replaced_cow_is_unwound() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let clone = fx.make_clone();
+    fx.open("clone").await.unwrap();
+    let (cow, displaced) = (fx.clone_path().join(COW), fx.clone_path().join("displaced"));
+    std::fs::rename(&cow, &displaced).unwrap();
+    std::fs::write(&cow, b"a replacement COW").unwrap();
+    let built = require_built_over(fx.id, clone, &fx.clone_path().join(ROOTFS)).await;
+    assert_eq!(code(built), tonic::Code::FailedPrecondition);
+    for name in [
+        format!("sbxroot-{}", fx.id),
+        format!("sbxroot-{}-cow", fx.id),
+    ] {
+        assert_eq!(dm_device_named(&name).unwrap(), None, "{name}");
+    }
+    let loops = std::process::Command::new("losetup")
+        .args(["-j", &displaced.to_string_lossy()])
+        .output()
+        .unwrap();
+    assert!(loops.status.success() && loops.stdout.is_empty());
+    fx.assert_e0("instance", "after a build over a replaced COW was unwound");
+    fx.remove_subvolumes();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_composite_is_found_by_its_sysfs_name() {
