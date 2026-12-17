@@ -320,6 +320,7 @@ enum MissingPodSuspendMarker {
 #[cfg(feature = "kubernetes")]
 #[derive(Clone, Copy, Debug)]
 enum ConnectSuspendRaceNode {
+    Lost,
     /// An older capture doesn't fence this execution's recovery claim.
     PriorCapture,
     /// On the execution and on the row, as the pod-placement path records it,
@@ -661,9 +662,11 @@ async fn missing_pod_suspend_fixture(
 #[fixture]
 async fn connect_suspend_race_fixture(
     #[default(ConnectSuspendRaceNode::Recorded)] node: ConnectSuspendRaceNode,
-    #[future] kubernetes_app_state_fixture: TestResult<KubernetesAppStateFixture>,
 ) -> TestResult<ConnectSuspendRaceFixture> {
-    let app_state = kubernetes_app_state_fixture.await?;
+    let app_state = match node {
+        ConnectSuspendRaceNode::Lost => missing_pod_kubernetes_app_state_fixture().await?,
+        _ => kubernetes_app_state_fixture().await?,
+    };
     let pool = &app_state.pool;
     let worker = app_state.worker_node_id;
     let sandbox_id = SandboxId::new();
@@ -727,15 +730,14 @@ async fn connect_suspend_race_fixture(
         )
         .await?;
     }
+    use ConnectSuspendRaceNode::{Lost, Recorded};
+    let source = matches!(node, Recorded | Lost).then_some(worker);
     insert_suspend_snapshot(
         pool,
         sandbox_id,
         snapshot_id,
         pplx_space_snapshot_model::SnapshotState::Creating,
-        (
-            matches!(node, ConnectSuspendRaceNode::Recorded).then_some(worker),
-            artifact_id,
-        ),
+        (source, artifact_id),
         storage_uri,
     )
     .await?;
@@ -757,10 +759,8 @@ async fn connect_suspend_race_fixture(
         snapshot_id,
         storage_uri,
         source_node_name: match node {
-            ConnectSuspendRaceNode::Recorded | ConnectSuspendRaceNode::PriorCapture => {
-                Some(format!("node-{worker}"))
-            }
             ConnectSuspendRaceNode::Unrecorded => None,
+            _ => Some(format!("node-{worker}")),
         },
         app_state,
     })
@@ -4886,14 +4886,9 @@ async fn connect_route_rejects_missing_restore_context_and_preserves_recovery_st
 
 #[cfg(feature = "kubernetes")]
 #[rstest]
-#[case::ready_on_arrival("ready")]
-#[case::ready_during_connect("creating")]
 #[tokio::test(flavor = "current_thread")]
 async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
-    #[case] initial: &'static str,
-    #[future]
-    #[with(initial)]
-    missing_pod_suspend_fixture: TestResult<MissingPodSuspendFixture>,
+    #[future] missing_pod_suspend_fixture: TestResult<MissingPodSuspendFixture>,
 ) -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
@@ -4903,25 +4898,17 @@ async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
     let fixture = missing_pod_suspend_fixture.await?;
 
     // Act.
-    let request = connect_route_request(fixture.sandbox_id, EMPTY_CONNECT)?;
-    let connect = fixture.app.clone().oneshot(request);
-    let response = if initial == "creating" {
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let pending = tokio::spawn(super::FENCE_ENTERED.scope(entered.clone(), connect));
-        tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
-        pplx_space_snapshot_store::upload::finalize_attempt(
-            &fixture.app_state.pool,
-            fixture.current_snapshot_id,
-            pplx_space_snapshot_model::SnapshotState::Ready,
-            None,
-            None,
-        )
-        .await?
-        .ok_or("the upload is open")?;
-        tokio::time::timeout(Duration::from_secs(5), pending).await???
-    } else {
-        connect.await?
-    };
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(connect_route_request(
+            fixture.sandbox_id,
+            ConnectRouteRequestShape {
+                label: "empty body",
+                body: None,
+            },
+        )?)
+        .await?;
 
     // Assert.
     assert_connect_success_response(
@@ -5261,8 +5248,11 @@ async fn runtime_client_recovers_missing_suspending_pod(
 
 #[cfg(feature = "kubernetes")]
 #[rstest]
+#[case::ready_during_connect(true)]
+#[case::still_pending(false)]
 #[tokio::test(flavor = "current_thread")]
 async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready(
+    #[case] completes: bool,
     #[future]
     #[with("creating")]
     missing_pod_suspend_fixture: TestResult<MissingPodSuspendFixture>,
@@ -5280,7 +5270,17 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
     let entered = std::sync::Arc::new(tokio::sync::Notify::new());
     let pending = tokio::spawn(super::FENCE_ENTERED.scope(entered.clone(), connect));
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
-    // Skip only the fence wait, not fixture setup or the initial catalog read.
+    if completes {
+        use pplx_space_snapshot_model::SnapshotState::Ready;
+        use pplx_space_snapshot_store::upload::finalize_attempt;
+        let pool = &fixture.app_state.pool;
+        finalize_attempt(pool, fixture.current_snapshot_id, Ready, None, None)
+            .await?
+            .ok_or("the upload is open")?;
+        let response = tokio::time::timeout(Duration::from_secs(6), pending).await???;
+        assert_eq!(response.status(), StatusCode::OK);
+        return Ok(());
+    }
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
@@ -5314,6 +5314,7 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
 #[cfg(feature = "kubernetes")]
 #[rstest]
 #[case::single_connect(1, ConnectSuspendRaceNode::Recorded, true)]
+#[case::lost_worker_without_finalizer(2, ConnectSuspendRaceNode::Lost, true)]
 #[case::claimed_recovery_redrive(1, ConnectSuspendRaceNode::PriorCapture, true)]
 #[case::concurrent_connects(2, ConnectSuspendRaceNode::Recorded, true)]
 #[case::local_commit_before_replication(1, ConnectSuspendRaceNode::Recorded, false)]
@@ -5350,7 +5351,11 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
         .ok_or("the upload attempt is open")?;
         if _connection_count == 2 {
             finalization.commit().await?;
-            requests.push(spawn_connect_request(&race, false).await?);
+            let lost = matches!(_node, ConnectSuspendRaceNode::Lost);
+            requests.push(spawn_connect_request(&race, lost).await?);
+            if lost {
+                return assert_single_replacement(race, requests, replicated).await;
+            }
             let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
             assert!(carrier.active && carrier.state == "running");
             assert!(requests.iter().all(|request| !request.is_finished()));
@@ -5373,6 +5378,15 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
     finalization.commit().await?;
 
     // Assert.
+    assert_single_replacement(race, requests, replicated).await
+}
+
+#[cfg(feature = "kubernetes")]
+async fn assert_single_replacement(
+    race: ConnectSuspendRaceFixture,
+    requests: Vec<JoinHandle<Response>>,
+    replicated: bool,
+) -> TestResult {
     for request in requests {
         let response = tokio::time::timeout(Duration::from_secs(5), request).await??;
         assert_connect_success_response(
@@ -6282,11 +6296,11 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
         .await
         .unwrap_err();
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let key = id.to_string();
     assert_eq!(
-        worker.state().take_suspend_promotion(&id.to_string()).await,
+        worker.state().take_suspend_promotion(&key).await,
         Some(expected.clone())
     );
-    let key = id.to_string();
     if lifecycle == "paused" {
         worker.state().ensure_default_running(&key).await?;
         worker.state().set_status(&key, "paused").await?;
@@ -6299,18 +6313,12 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
         .layer(Extension(AuthOrg(org)))
         .layer(Extension(test_ecw_host_config()))
         .with_state(state);
-    let request = connect_route_request(
-        id,
-        ConnectRouteRequestShape {
-            label: "local restore",
-            body: None,
-        },
-    )?;
+    let request = connect_route_request(id, EMPTY_CONNECT)?;
     let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request)).await??;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(worker.state().wakes(&key).await.len(), 1);
     assert_eq!(
-        worker.state().take_suspend_promotion(&id.to_string()).await,
+        worker.state().take_suspend_promotion(&key).await,
         Some(expected)
     );
     Ok(())

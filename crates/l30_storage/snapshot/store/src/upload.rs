@@ -47,7 +47,10 @@ pub async fn reconnect_upload(
             "SELECT sn.id, sn.local_artifact_id, sn.source_node_id
                FROM snapshots sn JOIN sandboxes s ON s.id = sn.sandbox_id
               WHERE sn.sandbox_id = $1 AND sn.type = 'full'
-                AND (sn.state = 'creating' OR (sn.state = 'ready' AND s.lifecycle = 'started'))
+                AND (sn.state = 'creating' OR (sn.state = 'ready' AND s.lifecycle = 'started'
+                     AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions carrier
+                                  WHERE carrier.sandbox_id = s.id AND carrier.active
+                                    AND carrier.state IN ('recovering', 'recovery_failed'))))
                 AND (sn.artifact_origin = 'suspend' OR sn.artifact_origin IS NULL)
                 AND CASE WHEN s.lifecycle IN ('suspended', 'restoring') THEN
                     s.current_local_artifact_id = sn.local_artifact_id

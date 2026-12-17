@@ -97,21 +97,29 @@ async fn wait_for_suspend(
             SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => break,
             SandboxLifecycle::Paused if current.lifecycle != sandbox.lifecycle => break,
             SandboxLifecycle::Started if current.active_execution_generation > generation => break,
-            SandboxLifecycle::Suspending => {
-                use pplx_space_snapshot_model::SnapshotState;
-                let status = pplx_space_snapshot_store::attempt::state(&state.pool, upload.id)
-                    .await
-                    .map_err(|_| suspend_pending())?;
-                match status.as_deref().and_then(|s| s.parse().ok()) {
-                    Some(SnapshotState::Ready) => break,
-                    Some(SnapshotState::Creating) => {}
-                    _ => return Err(suspend_pending()),
-                }
+            SandboxLifecycle::Suspending | SandboxLifecycle::Started | SandboxLifecycle::Paused => {
             }
-            SandboxLifecycle::Started | SandboxLifecycle::Paused => {}
             _ => return Err(suspend_pending()),
         }
         if tokio::time::Instant::now() >= next_hint {
+            use crate::controllers::substrate::SubstrateAdapter;
+            let status = pplx_space_snapshot_store::attempt::state(&state.pool, upload.id)
+                .await
+                .map_err(|_| suspend_pending())?;
+            if status.as_deref() == Some("ready") {
+                if lifecycle == SandboxLifecycle::Suspending {
+                    break;
+                }
+                // Only the substrate can confirm absence and retire the exact
+                // pod under lock. A failed dial never releases the fence.
+                if lifecycle == SandboxLifecycle::Started && current.active_pod_uid.is_some() {
+                    let substrate = state.sandbox_controller.substrate();
+                    let probe = substrate.reachable_runtime_client(current.id);
+                    let _ = tokio::time::timeout(Duration::from_secs(1), probe).await;
+                }
+            } else if status.as_deref() != Some("creating") {
+                return Err(suspend_pending());
+            }
             if let Some(proof) = state
                 .sandbox_controller
                 .promote_suspend_upload(&state.pool, &current, upload)
