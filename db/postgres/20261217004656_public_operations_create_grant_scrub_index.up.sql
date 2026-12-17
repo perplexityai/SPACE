@@ -1,0 +1,82 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- The create_sandbox rows that still carry a federated service grant, for the
+-- finished-payload scrub in public-operation retention. Operation owners
+-- register sensitive payload paths as (kind, json_path) scrub rules, and
+-- scrub_finished_payload_path (operations.rs) runs once per rule:
+--
+--   WHERE kind = $2 AND state IN (<terminal states>)
+--     AND payload_json #> $7::text[] IS NOT NULL
+--   ORDER BY updated_at, operation_id LIMIT $1 FOR UPDATE SKIP LOCKED
+--
+-- No index has the payload predicate, so the statement reads every row of the
+-- kind, almost all of them clean: terminal writes strip the grant themselves,
+-- and only cancellation or expiry without an executor leaves one behind. On a
+-- large table that read outgrows the statement timeout. This index serves the
+-- rule (create_sandbox, {federated_create,service_grant_base64}) registered in
+-- FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES (public_operations.rs). Its
+-- companion, 20261217004657, serves the fork_sandbox rule. A new scrub rule
+-- needs its own index of this shape: one keyed on another path does not match.
+--
+-- The key is (kind, whether the payload carries the path). The rows to scrub
+-- are one small range of it, which the statement reads, filters on state and
+-- sorts by updated_at before its LIMIT; the sort covers only rows still to
+-- scrub. Every clean row of a kind has the same key, so B-tree deduplication
+-- stores those entries as posting lists and the index stays a fraction of
+-- the size of an index with a distinct key per row. updated_at and
+-- operation_id are left out of the key for that reason, and because every
+-- update writes updated_at: keying on it would make claim renewals, which are
+-- HOT today, write here on every renewal. The index stores a boolean, never
+-- the grant itself.
+--
+-- Not partial on the payload predicate: the migration guard forbids partial
+-- indexes (see db/README.md). Clean rows therefore keep an entry until GC
+-- deletes them.
+--
+-- The planner matches the boolean key against the statement's payload
+-- predicate only once the bound path is folded into a constant, which a custom
+-- plan does. Under the default plan_cache_mode a cached statement keeps custom
+-- plans while the generic plan, which cannot match the expression, costs more,
+-- as it does here. Under plan_cache_mode = force_generic_plan the statement
+-- uses only the kind column and reads the kind's rows, as before this index.
+--
+-- kind never changes after INSERT. payload_json was not indexed before, so an
+-- update that changes the payload is no longer HOT. The terminal transitions
+-- that strip the grant also change state, which is indexed, so they were not
+-- HOT already; the in-flight payload rewrites (set_claimed_payload,
+-- set_active_fork_payload, the federated_create merge) and
+-- scrub_claimed_payload_path now add an entry here. Claim renewals and actor
+-- handovers leave payload_json unchanged and stay HOT.
+--
+-- CONCURRENTLY because public_operations takes a write on every public API
+-- mutation and operation state transition: a plain CREATE INDEX holds SHARE
+-- and stalls those writers for the build's duration, whereas CONCURRENTLY
+-- takes SHARE UPDATE EXCLUSIVE so DML continues. That makes this a
+-- single-statement `-- no-transaction` migration, which space-db-migrator
+-- doesn't retry.
+--
+-- IF NOT EXISTS is omitted on purpose: a failed or cancelled concurrent build
+-- can leave an INVALID index behind with no _sqlx_migrations row, and IF NOT
+-- EXISTS would let a rerun skip the broken index and record the migration as
+-- applied. The migrator logs each INVALID index when a run starts and when a
+-- `-- no-transaction` statement fails. To recover, quiesce any running
+-- space-db-migrator job, confirm through pg_stat_activity,
+-- pg_stat_progress_create_index and pg_locks that no session is still building
+-- or waiting for SHARE UPDATE EXCLUSIVE on public.public_operations, then run
+-- this migration's down statement by hand and rerun `space-db-migrator
+-- control-plane up`. Don't run `space-db-migrator control-plane down` for an
+-- unrecorded failed build: it rolls back the previous recorded migration.
+--
+-- Because `-- no-transaction` allows only one statement, this file can't set
+-- its own lock_timeout or statement_timeout and inherits the session's bounds
+-- (see db/README.md). A concurrent build waits for every transaction in the
+-- database whose snapshot is older than its second scan, whatever tables that
+-- transaction reads, so a long-running one can hold the build past the
+-- session's timeout and leave an INVALID index.
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_public_operations_create_grant_scrub
+    ON public.public_operations USING btree (
+        kind,
+        ((payload_json #> '{federated_create,service_grant_base64}'::text[]) IS NOT NULL)
+    );
