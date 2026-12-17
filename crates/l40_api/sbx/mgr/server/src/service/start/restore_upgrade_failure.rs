@@ -116,19 +116,20 @@ pub(crate) fn error_allows_ordinary_cleanup(error: &Status) -> bool {
 
 /// Settle a failed upgrading restore, keeping its suspend checkpoint.
 ///
-/// `cleanup_id` is the episode the activation armed, which completes to
-/// `suspended` and keeps its filesystem. This first validates the canonical
+/// `cleanup_id` is the episode the activation armed as a restore upgrade's,
+/// which keeps its filesystem and quarantines the row unless this call
+/// re-arms it to complete as `suspended`. This first validates the canonical
 /// suspend snapshot under `cache_dir`, without the database lock. Then, under
 /// one hold of that lock, it checks that the failed attempt still owns the
 /// row, that the row's registered full suspend artifact is
 /// `failure.checkpoint`, and that the snapshot is that artifact with the
-/// row's encryption and, when encrypted, the row's template. It then requests
-/// the episode with [`restore_upgrade_failure_reason_code`]. With every check
-/// and all of `evidence` confirmed, the result is
-/// [`RestoreUpgradeResolution::Compensating`], and the caller dispatches the
-/// cleanup as that variant says. Otherwise this quarantines the row in its
-/// place, before the cleanup executor can see the request, and the caller
-/// mustn't schedule it. Nothing on disk is touched.
+/// row's encryption and, when encrypted, the row's template. It then re-arms
+/// and requests the episode with [`restore_upgrade_failure_reason_code`] in
+/// one transaction. With every check and all of `evidence` confirmed, the
+/// result is [`RestoreUpgradeResolution::Compensating`], and the caller
+/// dispatches the cleanup as that variant says. Otherwise this quarantines
+/// the row in its place, before the cleanup executor can see the request, and
+/// the caller mustn't schedule it. Nothing on disk is touched.
 ///
 /// The result only says what happened to this row. It isn't the signal that
 /// an upgrade failed: the caller already holds `failure`, and must raise any
@@ -169,14 +170,11 @@ pub(crate) fn error_allows_ordinary_cleanup(error: &Status) -> bool {
 /// - owns `job_id` on every result but `Quarantined`, the only one that
 ///   finishes it.
 ///
-/// Wiring has two preconditions this helper can't enforce. Startup recovery
-/// must tell an interrupted upgrade from an ordinary restore: today it
-/// requests an interrupted activation's armed episode as ordinary cleanup,
-/// and completion returns the row to `suspended` on its registered artifact
-/// alone. And nothing else may request the episode before this call, since a
-/// request the cleanup executor already admitted can complete to `suspended`
-/// first, leaving this call `Superseded`, and quarantining doesn't recall
-/// work it already dispatched.
+/// Anything else that requests the episode first, such as startup recovery
+/// after a restart, requests the quarantine it was armed with, never a
+/// return to `suspended`; the store also clamps that request's reason to one
+/// without an automatic recovery policy. This call then reports
+/// `AlreadyCompensating` and changes nothing.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input the activation's failure path already holds"
@@ -204,10 +202,15 @@ pub(super) fn resolve_failed_restore_upgrade(
         if episode.activation_attempt_id != failure.activation_attempt_id {
             return Ok(RestoreUpgradeResolution::Superseded);
         }
-        if episode.completion != CleanupCompletion::MarkSuspended || !episode.keep_filesystem {
+        // Only a restore-upgrade episode, which quarantines unless this call
+        // re-arms it, or one this call already re-armed and requested.
+        let rearmed = episode.completion == CleanupCompletion::MarkSuspended
+            && episode.keep_filesystem
+            && episode.requested_at.is_some();
+        if !episode.is_restore_upgrade_armed() && !rearmed {
             return Err(Status::failed_precondition(format!(
                 "restore upgrade cleanup completes to {} with keep_filesystem={}, \
-                 which doesn't keep the suspend checkpoint",
+                 which isn't a restore upgrade's quarantine-armed episode",
                 episode.completion, episode.keep_filesystem,
             )));
         }
@@ -243,7 +246,7 @@ pub(super) fn resolve_failed_restore_upgrade(
             restore_upgrade_evidence(failure, &unsafe_reasons, episode.quarantine_reason_code);
         let reason_code = restore_upgrade_failure_reason_code(failure.stage);
         if unsafe_reasons.is_empty() {
-            let requested = crate::db::request_cleanup_episode(
+            let requested = crate::db::request_restore_upgrade_cleanup_episode(
                 &conn,
                 sandbox_id,
                 cleanup_id,

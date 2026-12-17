@@ -2169,6 +2169,7 @@ impl SandboxManagerService {
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: start_ctx.runtime_upgrade,
                     expected_node_execution: start_ctx.expected_node_execution,
+                    restore_upgrade: false,
                 },
             )
             .map_err(|error| {
