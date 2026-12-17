@@ -369,16 +369,25 @@ the last 5 minutes and nothing `blocked`, and only when the control plane shows
 nothing the sandbox needs is in the record: no active execution or live pod on
 this node, no active placement on this node, and for `restoring` no target
 anywhere; for `restoring`, a `suspended` sandbox whose stored capture is its
-newest capture, and a record whose own snapshot directory is absent or holds
-that capture; for `created`, no control-plane row, or one `created` with no
+newest capture; for `created`, no control-plane row, or one `created` with no
 recorded activity or pin, or one `suspended` whose stored capture is its newest
 capture. The stored capture is the newest capture when the sandbox's newest
 snapshot row, of any state, is a `ready` full snapshot with a location that
-isn't orphaned, none is `creating`, and any pin names it. This proves nothing
-about which snapshot a wake selects. A row flagged `wake_needs_pin` in the
-manifest needs that snapshot pinned before a wake; the tool does not pin. It
-never touches a record that may hold the only copy of data: other reasons,
-including these with a suffix, are skipped.
+isn't orphaned, none is `creating`, and any pin names it. For a `restoring`
+record, and a `created` one whose sandbox is `suspended`, the tool also reads
+the record's cache directory on the node through the sandbox-manager pod that
+then receives the delete: it must hold no local capture, or only the stored
+capture. A local capture is `snapshot/snapshot.json`, `snapshot/vmstate`
+(which a later start adopts even without metadata) or the suspend staging
+directory `snapshots/`; a `snapshot.json` must name the stored capture's
+`local_artifact_id`. A cache it can't read, or a `snapshot` directory holding
+neither file, skips the record. This proves nothing about which snapshot a wake
+selects. For a row flagged `stored_capture_predates_placement` in the manifest,
+the stored capture is older than the row's last placement change, a wake will
+not select it, and an operator must look at each flagged row before deleting
+its local record, because deleting removes the node's copy and leaves no wake
+path. The tool never touches a record that may hold the only copy of data:
+other reasons, including these with a suffix, are skipped.
 
 1. Drain the node with `engine: v2`.
 2. `plan --context <ctx> --node <node> --output-dir <dir>` writes `manifest.csv`
@@ -386,14 +395,23 @@ including these with a suffix, are skipped.
    skipped with its reasons and the evidence read) and `plan.json`. A skip
    means the tool found a reason the record may still matter; resolve it the
    ordinary way, by hand, not with this tool.
-3. A cluster administrator reviews and approves the manifest: the exact node
-   and sandbox ids are what gets approved.
+3. A cluster administrator reviews and approves the manifest. The approval
+   covers the exact node, drain generation and ids in the manifest, and also
+   the blast radius, the rollback (there is none for a deleted local record)
+   and the verification plan. Ids alone are not the approval.
 4. `apply --context <ctx> --plan <dir>/plan.json --run-id <id>` prints what it
    would run; add `--live` to delete. Before each delete it re-reads the drain
    and deletes the id only while it is planned and still selected with
    unchanged evidence. It deletes a canary of each shape first and waits for
-   the next stored report to drop them, stops at the first failure, and takes
-   its closing count from a report stored after the last delete.
+   the next stored report to drop them. A shape's batch is released only after
+   at least one of its canaries was deleted and then left the stored report;
+   a shape with no such canary is stopped, the other shape may continue on its
+   own, and the run exits non-zero. It stops at the first failure, always
+   writes `results-<run-id>.csv` with every delete it ran, and takes its
+   closing count from a report stored after the last delete. If the drain
+   finished, or was replaced, before that report, it says there is nothing
+   left to count and exits non-zero. The tool doesn't own the drain: an
+   undrain started while `apply` runs can race one delete.
 5. `verify --context <ctx> --node <node>` exits non-zero until the report's
    `pending`, `blocked` and `unrecorded` are empty; then `:terminate` once the
    drain is `drained`.

@@ -11,6 +11,8 @@ import csv
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -253,8 +255,16 @@ class FakeKubectl:
         self.calls: list[list[str]] = []
         self.sandbox_pods: list[tuple[str, str, str]] = []  # (sandbox_id, node, phase)
         self.manager_phase = "Running"
+        self.managers_present = True
+        # A new sandbox-manager pod name on every lookup, as after a restart.
+        self.rotate_manager = False
+        self.manager_lookups = 0
+        self.served: set[str] = {MANAGER_POD}
+        self.fail_psql = False
+        self.on_manager_lookup: Callable[[int], None] | None = None
         self.delete_exit: dict[str, int] = {}
-        self.local: dict[str, tuple[str, int]] = {}  # sandbox_id -> (stdout, exit)
+        # sandbox_id -> (stdout, exit) of the read; unlisted: no local capture.
+        self.local: dict[str, tuple[str, int]] = {}
         self.on_delete: Callable[[str], None] | None = None
         self.deleted: set[str] = set()
         self.scheduled = False
@@ -268,21 +278,30 @@ class FakeKubectl:
         assert cmd[:3] == ["kubectl", "--context", "example-cluster"], cmd
         rest = cmd[3:]
         if "psql" in rest:
+            if self.fail_psql:
+                raise RuntimeError("synthetic psql failure")
             return self._completed(self._psql(input_text or ""))
         if "get" in rest and "pods" in rest:
             if "-l" in rest:
-                items = [self._pod(MANAGER_POD, NODE_NAME, self.manager_phase, {})]
+                self.manager_lookups += 1
+                if self.on_manager_lookup is not None:
+                    self.on_manager_lookup(self.manager_lookups)
+                name = f"sandbox-manager-{self.manager_lookups}" if self.rotate_manager else MANAGER_POD
+                self.served.add(name)
+                items = [self._pod(name, NODE_NAME, self.manager_phase, {})] if self.managers_present else []
             else:
                 items = [
                     self._pod(f"sbx-{i}", node, phase, {prune.SANDBOX_ID_METADATA_KEY: sbx})
                     for i, (sbx, node, phase) in enumerate(self.sandbox_pods)
                 ]
             return self._completed(json.dumps({"items": items}))
-        if "exec" in rest and MANAGER_POD in rest and "sh" in rest:
-            sandbox_id = rest[-1].split("/")[-2]
-            stdout, code = self.local.get(sandbox_id, ("absent\n", 0))
+        if "exec" in rest:
+            assert rest[rest.index("exec") + 1] in self.served, cmd
+        if "exec" in rest and "sh" in rest:
+            assert rest[-2:] == [tool.SANDBOX_CACHE_DIR, rest[-1]], cmd
+            stdout, code = self.local.get(rest[-1], ("", 11))
             return self._completed(stdout, code)
-        if "exec" in rest and MANAGER_POD in rest:
+        if "exec" in rest:
             sandbox_id = rest[rest.index("delete") + 1]
             code = self.delete_exit.get(sandbox_id, 0)
             if code == 0:
@@ -311,6 +330,19 @@ class FakeKubectl:
 
     def execs(self) -> list[list[str]]:
         return [c for c in self.calls if "exec" in c]
+
+    def exec_log(self) -> list[tuple[str, str, str]]:
+        """(read|delete, pod, sandbox_id) for each exec, in order."""
+        log = []
+        for c in self.execs():
+            if "psql" in c:
+                continue
+            pod = c[c.index("exec") + 1]
+            if prune.SBXMGR_BIN in c:
+                log.append(("delete", pod, c[c.index("delete") + 1]))
+            else:
+                log.append(("read", pod, c[-1]))
+        return log
 
     def _psql(self, script: str) -> str:
         head = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;\nCOPY (\n"
@@ -359,6 +391,114 @@ class ArgumentTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(SystemExit), \
                     contextlib.redirect_stderr(io.StringIO()):
                 tool.parse_args([*base, bad])
+
+
+class LocalSnapshotScriptTests(unittest.TestCase):
+    """The real read script under `sh` against a temporary cache tree, and
+    what each answer means for selection."""
+
+    STORED = "019e0000-0000-7000-9000-00000000000a"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "sandboxes"
+        self.root.mkdir()
+        self.sandbox = self.root / sid(1)
+
+    def read(self, root: Path | None = None) -> tuple[int, dict[str, Any], list[str]]:
+        proc = subprocess.run(
+            ["sh", "-c", tool.READ_LOCAL_SNAPSHOT_SCRIPT, "sh", str(root or self.root), sid(1)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        seen = tool.classify_local_read(proc.returncode, proc.stdout)
+        if proc.returncode != 0:
+            self.assertEqual(proc.stdout, "")
+        return proc.returncode, seen, tool.local_capture_skips(seen, self.STORED)
+
+    def snapshot_dir(self) -> Path:
+        path = self.sandbox / "snapshot"
+        path.mkdir(parents=True)
+        return path
+
+    def test_cache_root_missing(self) -> None:
+        code, seen, skips = self.read(self.root / "missing")
+        self.assertEqual((code, seen["state"], skips), (10, "cache_root_not_a_directory", ["local_snapshot_not_read"]))
+
+    def test_sandbox_directory_missing(self) -> None:
+        self.assertEqual(self.read(), (11, {"state": "no_local_capture"}, []))
+
+    def test_directory_without_snapshot_or_vmstate(self) -> None:
+        self.sandbox.mkdir()
+        (self.sandbox / "rootfs").mkdir()
+        self.assertEqual(self.read(), (11, {"state": "no_local_capture"}, []))
+
+    def test_empty_snapshot_directory_is_not_read(self) -> None:
+        self.snapshot_dir()
+        code, seen, skips = self.read()
+        self.assertEqual((code, seen["state"], skips), (13, "snapshot_directory_without_capture", ["local_snapshot_not_read"]))
+
+    def test_vmstate_only_is_a_capture_start_would_adopt(self) -> None:
+        (self.snapshot_dir() / "vmstate").write_bytes(b"x")
+        code, seen, skips = self.read()
+        self.assertEqual((code, seen["state"], skips),
+                         (12, "capture_without_metadata", ["local_capture_is_not_the_stored_capture"]))
+
+    def test_suspend_staging_directory_is_a_capture(self) -> None:
+        (self.sandbox / "snapshots").mkdir(parents=True)
+        code, seen, skips = self.read()
+        self.assertEqual((code, seen["state"], skips),
+                         (12, "capture_without_metadata", ["local_capture_is_not_the_stored_capture"]))
+
+    def test_valid_snapshot_json(self) -> None:
+        (self.snapshot_dir() / "snapshot.json").write_text(local_meta(self.STORED.upper()))
+        code, seen, skips = self.read()
+        self.assertEqual((code, seen["state"], seen["local_artifact_id"], skips), (0, "present", self.STORED, []))
+        (self.sandbox / "snapshot" / "snapshot.json").write_text(local_meta(artifact(99)))
+        self.assertEqual(self.read()[2], ["local_capture_is_not_the_stored_capture"])
+
+    def test_snapshot_json_reading_absent(self) -> None:
+        (self.snapshot_dir() / "snapshot.json").write_text("absent\n")
+        code, seen, skips = self.read()
+        self.assertEqual((code, seen["state"], skips), (0, "metadata_not_json", ["local_snapshot_not_read"]))
+
+    def test_snapshot_json_not_json_or_not_an_object(self) -> None:
+        meta = self.snapshot_dir() / "snapshot.json"
+        for text, state in (("{not json", "metadata_not_json"), ("[1]", "metadata_not_an_object")):
+            meta.write_text(text)
+            with self.subTest(state):
+                self.assertEqual(self.read()[1:], ({"state": state}, ["local_snapshot_not_read"]))
+        meta.write_text(json.dumps({"version": 2}))  # no local_artifact_id
+        self.assertEqual(self.read()[2], ["local_capture_is_not_the_stored_capture"])
+
+    def test_unreadable_directory(self) -> None:
+        self.sandbox.write_text("")  # not a directory: never taken as absent
+        self.assertEqual(self.read()[:2], (14, {"state": "probe_failed"}))
+        self.sandbox.unlink()
+        self.snapshot_dir().chmod(0)
+        self.addCleanup((self.sandbox / "snapshot").chmod, 0o700)
+        if os.access(self.sandbox / "snapshot", os.R_OK):
+            self.skipTest("running as a user that permissions don't stop")
+        code, seen, skips = self.read()
+        self.assertEqual((code, seen["state"], skips), (14, "probe_failed", ["local_snapshot_not_read"]))
+
+    def test_exec_failures_skip_the_id(self) -> None:
+        args = tool.parse_args(["plan", "--context", "c", "--node", "n", "--output-dir", "d"])
+        answers: list[Any] = [
+            subprocess.TimeoutExpired(["kubectl"], 60),
+            RuntimeError("exec failed"),
+            subprocess.CompletedProcess([], 0, stdout="not json", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout='"a string"', stderr=""),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="error: container not found"),
+        ]
+        for answer in answers:
+            def run(*_a: Any, answer: Any = answer, **_k: Any) -> Any:
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            with self.subTest(answer=repr(answer)[:40]), mock.patch.object(prune, "run", run):
+                seen = tool.read_local_snapshot(args, MANAGER_POD, sid(1))
+                self.assertEqual(tool.local_capture_skips(seen, self.STORED), ["local_snapshot_not_read"])
 
 
 class ClearDrainUndrivenRecordsTests(unittest.TestCase):
@@ -609,8 +749,22 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.assert_twin(manifest, sid(1), sid(4), "control_plane_recorded_activity")
         self.assert_twin(manifest, sid(2), sid(4), "control_plane_pins_artifact")
         self.assert_twin(manifest, sid(3), sid(4), "newest_snapshot_has_no_live_location")
-        self.assertEqual((manifest[sid(5)]["decision"], manifest[sid(5)]["wake_needs_pin"]), ("select", "true"))
-        self.assertEqual(manifest[sid(4)]["wake_needs_pin"], "")
+        self.assertEqual((manifest[sid(5)]["decision"], manifest[sid(5)]["stored_capture_predates_placement"]), ("select", "true"))
+        self.assertEqual(manifest[sid(4)]["stored_capture_predates_placement"], "")
+
+    def test_created_suspended_reads_the_local_cache(self) -> None:
+        for n in (1, 2, 3):
+            self.restorable(n)
+        self.kubectl.local[sid(1)] = ("", 12)  # a vmstate a start would adopt
+        self.kubectl.local[sid(2)] = (local_meta(artifact(2)), 0)  # the stored capture
+        self.db.sandbox(sid(4), "created")
+        self.db.drain([self.e(sid(n)) for n in range(1, 5)])
+        _, manifest = self.plan()
+        self.assert_twin(manifest, sid(1), sid(2), "local_capture_is_not_the_stored_capture")
+        self.assertEqual(manifest[sid(3)]["decision"], "select")
+        self.assertEqual(json.loads(manifest[sid(3)]["evidence"])["local_snapshot"], {"state": "no_local_capture"})
+        self.assertNotIn("local_snapshot", json.loads(manifest[sid(4)]["evidence"]))
+        self.assertEqual(sorted(i for _, _, i in self.kubectl.exec_log()), [sid(1), sid(2), sid(3)])
 
     # -- plan: restoring -----------------------------------------------------
 
@@ -622,7 +776,7 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         code, manifest = self.plan()
         self.assertEqual(code, 0)
         self.assertEqual([manifest[sid(n)]["decision"] for n in (1, 2)], ["select", "select"])
-        self.assertEqual([manifest[sid(n)]["wake_needs_pin"] for n in (1, 2)], ["false", "true"])
+        self.assertEqual([manifest[sid(n)]["stored_capture_predates_placement"] for n in (1, 2)], ["false", "true"])
         evidence = json.loads(manifest[sid(2)]["evidence"])
         self.assertEqual(evidence["local_snapshot"],
                          {"state": "present", "local_artifact_id": artifact(2), "created_at": "2026-01-01T12:00:00Z"})
@@ -636,16 +790,8 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
             ["kubectl", "--context", "example-cluster", "-n", "space", "exec", MANAGER_POD,
              "-c", "sandbox-manager", "--", prune.SBXMGR_BIN, "delete", sid(1), "--blocking"],
         )
-        read = self.kubectl.reads()[0]
-        self.assertEqual(
-            read,
-            ["kubectl", "--context", "example-cluster", "-n", "space", "exec", MANAGER_POD,
-             "-c", "sandbox-manager", "--", "sh", "-c", tool.READ_LOCAL_SNAPSHOT_SCRIPT, "sh",
-             f"{tool.SANDBOX_CACHE_DIR}/{sid(1)}/snapshot"],
-        )
         # Read once by the run's selection and again by each delete's re-proof.
-        self.assertEqual(sorted(c[-1].split("/")[-2] for c in self.kubectl.reads()),
-                         [sid(1), sid(1), sid(2), sid(2)])
+        self.assertEqual(sorted(c[-1] for c in self.kubectl.reads()), [sid(1), sid(1), sid(2), sid(2)])
         self.assertIn("remaining pending: 0", out)
         with self.assertRaises(ValueError):
             tool.delete_command(tool.parse_args(["apply", "--context", "c", "--plan", "p", "--run-id", "r"]),
@@ -655,28 +801,30 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.db.sandbox(sid(1), "started")
         self.db.snapshot(sid(1), local_artifact=artifact(1))
         self.restorable(2, target_node_id=OTHER_NODE_ID)
-        self.restorable(3)
-        self.db.snapshot(sid(3), state="creating", storage=False, at="2026-01-02 00:00:00+00")
+        self.restorable(3)  # its newest is ready; an older one is still uploading
+        self.db.snapshot(sid(3), state="creating", storage=False, at="2026-01-01 06:00:00+00")
         self.restorable(4)
         self.db.snapshot(sid(4), kind="disk", at="2026-01-02 00:00:00+00")
         self.restorable(5, pinned=artifact(55))
         self.restorable(6)
         self.kubectl.local[sid(6)] = (local_meta(artifact(66), "2026-01-03T00:00:00Z"), 0)
         self.restorable(7)
-        self.kubectl.local[sid(7)] = ("", 1)  # a directory without snapshot.json
+        self.kubectl.local[sid(7)] = ("", 13)  # a snapshot directory holding neither file
         self.restorable(8)
-        self.db.drain([self.e(sid(n), RESTORING) for n in range(1, 9)] + [self.e(sid(9), RESTORING)])
+        self.restorable(10)
+        self.kubectl.local[sid(10)] = ("", 12)  # a vmstate without metadata
+        self.db.drain([self.e(sid(n), RESTORING) for n in range(1, 11)])
         _, manifest = self.plan()
         self.assert_twin(manifest, sid(1), sid(8), "restoring_control_plane_lifecycle:started")
         self.assert_twin(manifest, sid(2), sid(8), "restoring_control_plane_has_target")
-        self.assert_twin(manifest, sid(3), sid(8), "snapshot_upload_in_flight")
-        self.assert_twin(manifest, sid(3), sid(8), "newest_snapshot_not_ready_full")
+        self.assertEqual(manifest[sid(3)]["skip_reasons"], "snapshot_upload_in_flight")
         self.assert_twin(manifest, sid(4), sid(8), "newest_snapshot_not_ready_full")
         self.assert_twin(manifest, sid(5), sid(8), "pin_is_not_the_newest_snapshot")
         self.assert_twin(manifest, sid(6), sid(8), "local_capture_is_not_the_stored_capture")
         self.assertEqual(json.loads(manifest[sid(6)]["evidence"])["local_snapshot"]["local_artifact_id"], artifact(66))
         self.assert_twin(manifest, sid(7), sid(8), "local_snapshot_not_read")
         self.assert_twin(manifest, sid(9), sid(8), "no_snapshot_registered")
+        self.assert_twin(manifest, sid(10), sid(8), "local_capture_is_not_the_stored_capture")
 
     # -- plan: node gate ---------------------------------------------------
 
@@ -865,7 +1013,7 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         code, out, err = self.apply("--live")
         self.assertEqual(code, 0, err)
         self.assertEqual(self.kubectl.deletes(), [sid(1), sid(3), sid(2), sid(4)])
-        self.assertRegex(out, r"canary gate passed: report stored at \d+")
+        self.assertRegex(out, r"canary gate passed for created, restoring: report stored at \d+")
         self.assertLess(out.index(f"delete {sid(3)}"), out.index("canary gate passed"))
         self.assertLess(out.index("canary gate passed"), out.index(f"delete {sid(2)}"))
         self.assertIn("remaining pending: 0", out)
@@ -899,6 +1047,107 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no report stored after the canary", err)
         self.assertEqual(self.kubectl.deletes(), [sid(1)])
+
+    def test_the_pod_that_answered_the_read_receives_the_delete(self) -> None:
+        self.restorable(1)
+        self.restorable(2)
+        self.db.drain([self.e(sid(1), RESTORING), self.e(sid(2), RESTORING)])
+        self.assertEqual(self.plan()[0], 0)
+        self.kubectl.calls.clear()
+        self.kubectl.rotate_manager = True  # every lookup finds another pod name
+        code, out, err = self.apply("--live", "--canary", "5")
+        self.assertEqual(code, 0, err)
+        log = self.kubectl.exec_log()
+        deletes = [i for i, (kind, _, _) in enumerate(log) if kind == "delete"]
+        self.assertEqual([log[i][2] for i in deletes], [sid(1), sid(2)])
+        for i in deletes:
+            self.assertEqual(log[i - 1][::2], ("read", log[i][2]))
+            self.assertEqual(log[i - 1][1], log[i][1], log)
+            self.assertIn(f"read {log[i][2]} through {log[i][1]}", out)
+            self.assertIn(f"delete {log[i][2]} through {log[i][1]}: exit 0", out)
+        self.assertNotEqual(log[deletes[0]][1], log[deletes[1]][1])
+
+    def test_a_shape_without_a_successful_canary_is_stopped(self) -> None:
+        for stopped in ("created", "restoring"):
+            with self.subTest(stopped):
+                self.setUp()
+                self.db.sandbox(sid(1), "created")
+                self.db.sandbox(sid(2), "created")
+                self.restorable(3)
+                self.restorable(4)
+                self.db.drain([self.e(sid(1)), self.e(sid(2)), self.e(sid(3), RESTORING), self.e(sid(4), RESTORING)])
+                self.assertEqual(self.plan()[0], 0)
+                # Once the run chose its canaries, the shape's canary stops
+                # being selected, and leaves `pending` without this run's
+                # delete.
+                canary = {"created": sid(1), "restoring": sid(3)}[stopped]
+
+                def change(lookup: int, stopped: str = stopped) -> None:
+                    if lookup == 2:
+                        if stopped == "created":
+                            self.db.run("UPDATE sandboxes SET last_command_at = now() WHERE id = %s", (sid(1),))
+                        else:
+                            self.db.orphan_locations(sid(3))
+
+                self.kubectl.on_manager_lookup = change
+                self.kubectl.report_after_delete = lambda canary=canary: [
+                    p for p in self.db.pending() if p["sandbox_id"] not in self.kubectl.deleted | {canary}
+                ]
+                code, out, err = self.apply("--live")
+                self.assertEqual(code, 1, err)
+                kept = {"created": [sid(3), sid(4)], "restoring": [sid(1), sid(2)]}[stopped]
+                self.assertEqual(self.kubectl.deletes(), kept)
+                self.assertIn(f"left alone {canary}: no_longer_selected:", out)
+                self.assertIn(f"no {stopped} canary was deleted", err)
+                left = {"created": sid(2), "restoring": sid(4)}[stopped]
+                self.assertIn(f"left alone {left}: no_successful_{stopped}_canary", out)
+                other = {"created": "restoring", "restoring": "created"}[stopped]
+                self.assertRegex(out, rf"canary gate passed for {other}: report stored at \d+")
+
+    def test_a_failing_reproof_after_a_delete_still_writes_the_results(self) -> None:
+        self.planned([1, 2])
+
+        def fail(_deleted: str) -> None:
+            self.kubectl.fail_psql = True
+
+        self.kubectl.on_delete = fail
+        code, _, err = self.apply("--live", "--canary", "5")
+        self.assertEqual(code, 1)
+        self.assertIn("synthetic psql failure", err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+        self.assertEqual([(r["sandbox_id"], r["action"]) for r in self.results()], [(sid(1), "deleted")])
+
+    def test_a_missing_sandbox_manager_pod_stops(self) -> None:
+        self.planned([1, 2])
+        self.kubectl.managers_present = False
+        code, _, err = self.apply("--live")
+        self.assertEqual(code, 2)
+        self.assertIn(f"no sandbox-manager pod on {NODE_NAME}", err)
+        self.kubectl.managers_present = True
+        self.kubectl.on_delete = lambda _sid: setattr(self.kubectl, "managers_present", False)
+        code, _, err = self.apply("--live", "--canary", "5")
+        self.assertEqual(code, 1)
+        self.assertIn(f"re-proof refused before {sid(2)}: no sandbox-manager pod on {NODE_NAME}", err)
+        self.assertEqual(self.kubectl.deletes(), [sid(1)])
+        self.assertEqual([r["action"] for r in self.results()], ["deleted"])
+
+    def test_closing_wait_stops_when_the_drain_changes_or_ends(self) -> None:
+        for change, says in (
+            ({"generation": GENERATION + 1}, "the node is in another drain"),
+            ({"engine": None, "phase": None, "report_age": None}, "the node is no longer in the planned drain"),
+        ):
+            with self.subTest(says):
+                self.setUp()
+                self.planned([1])
+                self.kubectl.report_after_delete = None
+                self.kubectl.on_delete = lambda _sid, change=change: self.db.drain([], **change)
+                code, out, err = self.apply("--live")
+                self.assertEqual(code, 1)
+                self.assertEqual(self.kubectl.deletes(), [sid(1)])
+                self.assertIn(says, err)
+                self.assertIn("nothing", err)
+                self.assertNotIn("predates the last delete", err)
+                self.assertNotIn("remaining pending", out)
 
     # -- verify ------------------------------------------------------------
 

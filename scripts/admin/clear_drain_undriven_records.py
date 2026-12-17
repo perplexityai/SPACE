@@ -92,21 +92,41 @@ REPORT_MAX_AGE_SECONDS = 5 * DRAIN_NODE_TIMEOUT_SECONDS
 MIN_AGE_FLOOR_HOURS = 9
 DEFAULT_MIN_AGE_HOURS = 24
 
-# Where sandbox-manager keeps a sandbox's suspend capture or staged restore:
-# `<SANDBOX_CACHE_DIR>/<id>/snapshot` (host/layout `SANDBOX_CACHE_DIR`,
-# suspend_snapshot_publication.rs `LOCAL_SNAPSHOT_DIR`). Its `snapshot.json`
-# (snapshot_upload.rs `SnapshotMeta`) carries the capture's
-# `local_artifact_id`: a local capture writes it, and a remote staging pulls
-# the uploaded copy, which keeps it.
+# Where sandbox-manager keeps a sandbox's captures: `<SANDBOX_CACHE_DIR>/<id>`
+# (host/layout `SANDBOX_CACHE_DIR`). A local capture is any of
+#   snapshot/snapshot.json  the capture's metadata (snapshot_upload.rs
+#                           `SnapshotMeta`), whose `local_artifact_id` a local
+#                           capture writes and a remote staging keeps;
+#   snapshot/vmstate        what a later start adopts as a capture on its own
+#                           (service/start.rs, `adopt_suspended`), with or
+#                           without metadata;
+#   snapshots/              the suspend staging parent of a capture not yet
+#                           published (suspend_snapshot_publication.rs).
 SANDBOX_CACHE_DIR = "/space/cache/firecracker/sandboxes"
-LOCAL_SNAPSHOT_DIR = "snapshot"
-# Run in the sandbox-manager container with the directory as `$1`: print
-# `absent` when there is no snapshot directory, else the metadata file.
-# Anything else, including a directory without the file, fails the read.
-READ_LOCAL_SNAPSHOT_SCRIPT = (
-    'if [ -d "$1" ]; then exec cat -- "$1/snapshot.json"; '
-    'elif [ -e "$1" ]; then exit 3; else echo absent; fi'
-)
+# Run in the sandbox-manager container as `sh -c SCRIPT sh <root> <id>`. Only
+# exit 0 prints, and what it prints is snapshot.json's content. A path is
+# taken as absent only when its parent could be listed.
+READ_LOCAL_SNAPSHOT_SCRIPT = r"""
+root=$1; d=$1/$2; s=$1/$2/snapshot
+[ -d "$root" ] || exit 10
+[ -r "$root" ] && [ -x "$root" ] || exit 14
+if [ ! -e "$d" ] && [ ! -L "$d" ]; then exit 11; fi
+[ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || exit 14
+if [ -e "$d/snapshots" ] || [ -L "$d/snapshots" ]; then exit 12; fi
+if [ ! -e "$s" ] && [ ! -L "$s" ]; then exit 11; fi
+[ -d "$s" ] && [ -r "$s" ] && [ -x "$s" ] || exit 14
+if [ -e "$s/snapshot.json" ]; then exec cat -- "$s/snapshot.json"; fi
+if [ -e "$s/vmstate" ] || [ -L "$s/vmstate" ]; then exit 12; fi
+exit 13
+"""
+# The script's exit statuses, as the read's `state`.
+LOCAL_READ_STATES = {
+    10: "cache_root_not_a_directory",
+    11: "no_local_capture",
+    12: "capture_without_metadata",
+    13: "snapshot_directory_without_capture",
+    14: "probe_failed",
+}
 
 # Flags of `space-sbxmgr delete` this tool never passes.
 FORBIDDEN_DELETE_FLAGS = ("--all", "--template", "--discard-retained-filesystem", "--reason")
@@ -120,7 +140,7 @@ MANIFEST_FIELDS = [
     "shape",
     "decision",
     "skip_reasons",
-    "wake_needs_pin",
+    "stored_capture_predates_placement",
     "evidence",
 ]
 RESULT_FIELDS = [
@@ -319,10 +339,6 @@ def gate_node(state: dict[str, Any]) -> tuple[DrainIdentity, list[dict[str, Any]
     return identity, list(report.get("pending") or [])
 
 
-def local_snapshot_path(sandbox_id: str) -> str:
-    return f"{SANDBOX_CACHE_DIR}/{prune.parse_uuid(sandbox_id)}/{LOCAL_SNAPSHOT_DIR}"
-
-
 def read_local_snapshot_command(
     args: argparse.Namespace, manager_pod: str, sandbox_id: str
 ) -> list[str]:
@@ -339,35 +355,61 @@ def read_local_snapshot_command(
         "-c",
         READ_LOCAL_SNAPSHOT_SCRIPT,
         "sh",
-        local_snapshot_path(sandbox_id),
+        SANDBOX_CACHE_DIR,
+        prune.parse_uuid(sandbox_id),
     )
 
 
-def read_local_snapshot(args: argparse.Namespace, manager_pod: str, sandbox_id: str) -> dict[str, Any]:
-    """What the record's snapshot directory holds, read-only: `absent`, or
-    the capture its `snapshot.json` names, or `unreadable`."""
+def classify_local_read(returncode: int, stdout: str) -> dict[str, Any]:
+    """What the script's answer means: a `state`, and for `present` the
+    capture's id and creation time as snapshot.json names them."""
+    if returncode != 0:
+        return {"state": LOCAL_READ_STATES.get(returncode, f"exit_{returncode}")}
     try:
-        proc = prune.run(
-            read_local_snapshot_command(args, manager_pod, sandbox_id), timeout=60, check=False
-        )
-    except Exception as error:  # a timeout or exec failure reads as unreadable
-        return {"state": "unreadable", "error": str(error)[:200]}
-    if proc.returncode != 0:
-        return {"state": "unreadable", "error": f"exit {proc.returncode}"}
-    if proc.stdout.strip() == "absent":
-        return {"state": "absent"}
-    try:
-        meta = json.loads(proc.stdout)
+        meta = json.loads(stdout)
     except ValueError:
-        return {"state": "unreadable", "error": "snapshot.json is not JSON"}
+        return {"state": "metadata_not_json"}
     if not isinstance(meta, dict):
-        return {"state": "unreadable", "error": "snapshot.json is not an object"}
+        return {"state": "metadata_not_an_object"}
     artifact = meta.get("local_artifact_id")
     try:
         artifact = prune.parse_uuid(artifact) if isinstance(artifact, str) else artifact
     except ValueError:
         pass  # kept as read; it matches no stored id
     return {"state": "present", "local_artifact_id": artifact, "created_at": meta.get("created_at")}
+
+
+def read_local_snapshot(args: argparse.Namespace, manager_pod: str, sandbox_id: str) -> dict[str, Any]:
+    """Read-only: what the record's cache directory holds, through
+    `manager_pod`."""
+    try:
+        proc = prune.run(
+            read_local_snapshot_command(args, manager_pod, sandbox_id), timeout=60, check=False
+        )
+    except Exception as error:  # a timeout or exec failure: not read
+        return {"state": "exec_failed", "error": str(error)[:200]}
+    return classify_local_read(proc.returncode, proc.stdout)
+
+
+def local_capture_skips(seen: dict[str, Any], stored: str | None) -> list[str]:
+    """Why the record's local capture is not proven to be the stored one:
+    empty when there is none, or when its snapshot.json names `stored`."""
+    if seen["state"] == "no_local_capture":
+        return []
+    if seen["state"] == "present":
+        if stored and seen.get("local_artifact_id") == stored:
+            return []
+        return ["local_capture_is_not_the_stored_capture"]
+    if seen["state"] == "capture_without_metadata":
+        return ["local_capture_is_not_the_stored_capture"]
+    return ["local_snapshot_not_read"]
+
+
+def needs_local_read(shape: str, cp: dict[str, Any]) -> bool:
+    """Whether the record rests on a stored capture, so its own cache must
+    hold no other capture: `restoring`, or `created` whose sandbox is
+    `suspended`."""
+    return shape == "restoring" or (shape == "created" and cp.get("cp_lifecycle") == "suspended")
 
 
 def stored_capture_proof(cp: dict[str, Any]) -> list[str]:
@@ -461,17 +503,6 @@ def classify(
         if cp.get("cp_target_node_id"):
             skips.append("restoring_control_plane_has_target")
         skips.extend(stored_capture_proof(cp))
-        # The control plane can't show a newer capture the worker never
-        # registered, which a later start here would adopt: the record's own
-        # snapshot directory must be absent or hold the stored capture.
-        seen = local.get(sandbox_id, {"state": "not_read"})
-        facts["local_snapshot"] = seen
-        if seen["state"] == "present":
-            stored = cp.get("newest_local_artifact_id")
-            if not stored or seen.get("local_artifact_id") != stored:
-                skips.append("local_capture_is_not_the_stored_capture")
-        elif seen["state"] != "absent":
-            skips.append("local_snapshot_not_read")
     elif shape == "created" and cp.get("cp_exists"):
         # `target_node_id` isn't read for `created`: a created row keeps the
         # target of a placement whose create never started, and its local
@@ -492,14 +523,21 @@ def classify(
                 skips.append("control_plane_recorded_activity")
             if cp.get("cp_pinned_artifact_id"):
                 skips.append("control_plane_pins_artifact")
+    if needs_local_read(shape, cp):
+        # The control plane can't show a newer capture the worker never
+        # registered, which a later start here would adopt: the record's own
+        # cache must hold no capture, or the stored one.
+        seen = local.get(sandbox_id, {"state": "not_read"})
+        facts["local_snapshot"] = seen
+        skips.extend(local_capture_skips(seen, cp.get("newest_local_artifact_id")))
     return shape, skips, facts
 
 
-def wake_needs_pin(shape: str, facts: dict[str, Any]) -> str:
-    """For a row whose sandbox rests on its stored snapshot: whether a plain
-    wake won't select that snapshot, because it was registered before the
-    row's last placement change and nothing pins it. Empty otherwise."""
-    if shape == "restoring" or (shape == "created" and facts.get("cp_lifecycle") == "suspended"):
+def stored_capture_predates_placement(shape: str, facts: dict[str, Any]) -> str:
+    """For a row whose sandbox rests on its stored capture: whether that
+    capture was registered before the row's last placement change and the
+    row has no pin. Empty otherwise."""
+    if needs_local_read(shape, facts):
         return "true" if facts.get("newest_predates_placement") else "false"
     return ""
 
@@ -510,28 +548,34 @@ def select(
     *,
     min_age_hours: int,
     read_local_for: set[str] | None = None,
+    manager: str | None = None,
 ) -> tuple[DrainIdentity, list[dict[str, Any]]]:
-    """Gate the node and classify every pending entry. A `restoring` entry's
-    snapshot directory is read only for ids in `read_local_for` (None: all);
-    any other `restoring` entry is skipped unread."""
+    """Gate the node and classify every pending entry. The cache of an entry
+    that needs the local read is read through `manager` (resolved here when
+    None) only for ids in `read_local_for` (None: all); any other such entry
+    is skipped unread."""
     identity, pending = gate_node(state)
     live_ids = load_live_sandbox_ids_on_node(args, identity.k8s_node_name)
     counts = Counter(str(entry.get("sandbox_id", "")) for entry in pending)
     to_read = []
     for entry in pending:
         raw_id = str(entry.get("sandbox_id", ""))
-        if SHAPE_BY_REASON.get(entry.get("reason", "")) != "restoring":
-            continue
+        shape = SHAPE_BY_REASON.get(entry.get("reason", ""), "")
         try:
             sandbox_id = prune.parse_uuid(raw_id)
         except ValueError:
             continue
-        if sandbox_id == raw_id and (read_local_for is None or sandbox_id in read_local_for):
+        if sandbox_id != raw_id or not needs_local_read(shape, state["evidence"].get(sandbox_id) or {}):
+            continue
+        if read_local_for is None or sandbox_id in read_local_for:
             to_read.append(sandbox_id)
     local: dict[str, dict[str, Any]] = {}
     if to_read:
-        manager = manager_pod_for(args, identity.k8s_node_name, require_running=True)
-        local = {sandbox_id: read_local_snapshot(args, manager, sandbox_id) for sandbox_id in to_read}
+        if manager is None:
+            manager = manager_pod_for(args, identity.k8s_node_name, require_running=True)
+        for sandbox_id in to_read:
+            local[sandbox_id] = read_local_snapshot(args, manager, sandbox_id)
+            print(f"read {sandbox_id} through {manager}: {local[sandbox_id]['state']}")
     rows = []
     for entry in pending:
         shape, skips, facts = classify(
@@ -552,7 +596,7 @@ def select(
                 "shape": shape,
                 "decision": "skip" if skips else "select",
                 "skip_reasons": skips,
-                "wake_needs_pin": wake_needs_pin(shape, facts),
+                "stored_capture_predates_placement": stored_capture_predates_placement(shape, facts),
                 "evidence": facts,
             }
         )
@@ -723,6 +767,11 @@ def print_remaining(state: dict[str, Any]) -> None:
         print(f"  {count}\t{reason}")
 
 
+class DrainEnded(Refusal):
+    """The planned drain is gone from the node's row: finished and cleared,
+    or replaced by another drain."""
+
+
 def wait_for_report_after(
     args: argparse.Namespace, plan: dict[str, Any], done_at: int, *, draining: bool
 ) -> dict[str, Any]:
@@ -741,42 +790,24 @@ def wait_for_report_after(
         else:
             nodes = state["nodes"]
             if len(nodes) != 1:
-                raise Refusal(f"expected exactly one node to match, found {len(nodes)}")
+                raise DrainEnded(f"expected exactly one node to match, found {len(nodes)}")
             status = nodes[0]["drain_status"] or {}
-            if nodes[0]["drain_engine"] != "v2" or status.get("generation") != plan["generation"]:
-                raise Refusal("the node is no longer in the planned drain")
+            if nodes[0]["drain_engine"] != "v2" or "generation" not in status:
+                raise DrainEnded(
+                    "the node is no longer in the planned drain: its drain finished or was "
+                    "undrained and its status was cleared; nothing left to count"
+                )
+            if status.get("generation") != plan["generation"]:
+                raise DrainEnded(
+                    f"the node is in another drain (generation {status.get('generation')!r}, "
+                    f"the plan has {plan['generation']!r}); nothing of the planned drain to count"
+                )
             reported_at = (status.get("report") or {}).get("reported_at")
         if type(reported_at) is int and reported_at > done_at:
             return state
         if time.monotonic() >= deadline:
             raise Refusal(f"no report stored within {args.canary_wait_seconds}s")
         time.sleep(args.poll_seconds)
-
-
-def wait_for_canary(
-    args: argparse.Namespace,
-    plan: dict[str, Any],
-    canary_ids: list[str],
-    before: dict[str, str],
-) -> int:
-    """Wait for a report stored after the canary deletes, then require the
-    canary ids gone from `pending` and no other entry's reason changed;
-    returns that report's time."""
-    done_at = int(read_node_state(args, plan["node_id"])["db_now"])
-    try:
-        state = wait_for_report_after(args, plan, done_at, draining=True)
-    except Refusal as refusal:
-        raise Refusal(f"no report stored after the canary: {refusal}") from None
-    after = pending_by_id(state)
-    still = [sid for sid in canary_ids if sid in after]
-    if still:
-        raise Refusal(f"canary ids still pending after a newer report: {still}")
-    moved = [
-        sid for sid, reason in after.items() if sid in before and before[sid] != reason
-    ]
-    if moved:
-        raise Refusal(f"entries moved to a different reason after the canary: {moved}")
-    return int(stored_report(state)["reported_at"])
 
 
 def run_apply(args: argparse.Namespace) -> int:
@@ -817,7 +848,7 @@ def run_apply(args: argparse.Namespace) -> int:
             rest.append(item)
 
     results: list[dict[str, object]] = []
-    deleted_any = False
+    deleted: list[dict[str, Any]] = []
 
     def leave(items: list[dict[str, str]]) -> None:
         for item in items:
@@ -831,26 +862,29 @@ def run_apply(args: argparse.Namespace) -> int:
     leave(left)
 
     def reprove(item: dict[str, Any]) -> str | None:
-        """Re-run the node gates and the fresh selection for one id; the
-        sandbox-manager pod to delete it through, or None to leave it."""
+        """Re-run the node gates and the fresh selection for one id, reading
+        its cache through the one sandbox-manager pod resolved here; that pod,
+        to delete it through, or None to leave it."""
         fresh_state = read_node_state(args, plan["node_id"])
-        fresh_identity, fresh_rows = select(
+        fresh_identity, _ = gate_node(fresh_state)
+        gate_same_drain(plan, fresh_identity)
+        manager = manager_pod_for(args, fresh_identity.k8s_node_name, require_running=True)
+        _, fresh_rows = select(
             args,
             fresh_state,
             min_age_hours=plan["min_age_hours"],
             read_local_for={item["sandbox_id"]},
+            manager=manager,
         )
-        gate_same_drain(plan, fresh_identity)
         _still, gone = actionable({**plan, "selected": [item]}, fresh_rows)
         if gone:
             leave(gone)
             return None
-        return manager_pod_for(args, fresh_identity.k8s_node_name, require_running=True)
+        return manager
 
     def delete_all(items: list[dict[str, Any]]) -> bool:
         """Re-prove, then delete, one id at a time; stop at the first refusal
         or failure."""
-        nonlocal deleted_any
         for item in items:
             try:
                 manager = reprove(item)
@@ -866,51 +900,102 @@ def run_apply(args: argparse.Namespace) -> int:
                 status, message = proc.returncode, (proc.stdout + proc.stderr).strip()[:500]
             except Exception as error:  # a timeout or exec failure stops the run
                 status, message = -1, str(error)[:500]
-            deleted_any = True
             results.append(
                 {"sandbox_id": item["sandbox_id"], "shape": item["shape"],
                  "action": "deleted" if status == 0 else "delete_failed",
                  "exit_status": status, "message": message,
                  "started_at": started, "finished_at": now_utc()}
             )
-            print(f"delete {item['sandbox_id']}: exit {status}")
+            print(f"delete {item['sandbox_id']} through {manager}: exit {status}")
             if status != 0:
                 return False
+            deleted.append(item)
         return True
+
+    def canary_then_rest() -> int:
+        if not delete_all(canary):
+            return 1
+        if not rest:
+            return 0
+        succeeded: dict[str, list[str]] = {item["shape"]: [] for item in canary}
+        for item in deleted:
+            succeeded[item["shape"]].append(item["sandbox_id"])
+        code = 0
+        released = []
+        for shape in sorted({item["shape"] for item in rest}):
+            if succeeded.get(shape):
+                released.append(shape)
+            else:
+                print(
+                    f"canary gate: no {shape} canary was deleted; leaving the rest of the "
+                    f"{shape} batch",
+                    file=sys.stderr,
+                )
+                leave([{**item, "why": f"no_successful_{shape}_canary"}
+                       for item in rest if item["shape"] == shape])
+                code = 1
+        if not released:
+            return code
+        done_at = int(read_node_state(args, plan["node_id"])["db_now"])
+        try:
+            proof = wait_for_report_after(args, plan, done_at, draining=True)
+        except Refusal as refusal:
+            print(f"canary gate refused: no report stored after the canary: {refusal}",
+                  file=sys.stderr)
+            return 1
+        after = pending_by_id(proof)
+        still = [sid for ids in succeeded.values() for sid in ids if sid in after]
+        if still:
+            print(f"canary gate refused: canary ids still pending after a newer report: {still}",
+                  file=sys.stderr)
+            return 1
+        moved = [sid for sid, reason in after.items() if sid in before and before[sid] != reason]
+        if moved:
+            print(f"canary gate refused: entries moved to a different reason after the canary: "
+                  f"{moved}", file=sys.stderr)
+            return 1
+        print(f"canary gate passed for {', '.join(released)}: report stored at "
+              f"{stored_report(proof)['reported_at']}")
+        if not delete_all([item for item in rest if item["shape"] in released]):
+            return 1
+        return code
 
     def finish(code: int) -> int:
         out.mkdir(parents=True, exist_ok=True)
         path = out / f"results-{args.run_id}.csv"
         prune.write_csv(path, results, RESULT_FIELDS)
         print(f"wrote {path}")
-        state = read_node_state(args, plan["node_id"])
-        if not deleted_any:
-            print_remaining(state)
-            return code
-        # The count must come from a report stored after the last delete.
+        state: dict[str, Any] | None = None
         try:
+            state = read_node_state(args, plan["node_id"])
+            if not deleted:
+                print_remaining(state)
+                return code
+            # The count must come from a report stored after the last delete.
             state = wait_for_report_after(args, plan, int(state["db_now"]), draining=False)
+        except DrainEnded as ended:
+            print(f"no remaining count: {ended}", file=sys.stderr)
+            return code or 1
         except Refusal as refusal:
-            print_remaining(state)
-            print(
-                f"the remaining count predates the last delete: {refusal}", file=sys.stderr
-            )
+            print(f"the remaining count predates the last delete: {refusal}", file=sys.stderr)
+            if state is not None:
+                print_remaining(state)
+            return code or 1
+        except Exception as error:  # the read itself failed
+            print(f"no remaining count: {error}", file=sys.stderr)
             return code or 1
         print_remaining(state)
         return code
 
-    if not delete_all(canary):
-        return finish(1)
-    if canary and rest:
-        try:
-            proved_at = wait_for_canary(
-                args, plan, [item["sandbox_id"] for item in canary], before
-            )
-        except Refusal as refusal:
-            print(f"canary gate refused: {refusal}", file=sys.stderr)
-            return finish(1)
-        print(f"canary gate passed: report stored at {proved_at}")
-    return finish(0 if delete_all(rest) else 1)
+    code = 1
+    try:
+        code = canary_then_rest()
+    except Exception as error:  # a read or exec failure mid-run; record what was done
+        print(f"stopped: {error}", file=sys.stderr)
+        code = 1
+    finally:
+        code = finish(code)
+    return code
 
 
 def run_verify(args: argparse.Namespace) -> int:
