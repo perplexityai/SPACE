@@ -322,12 +322,12 @@ The counters live on the client rather than on each provider precisely so
 construction, so a tally owned by the providers would have shown the absence of
 a series both for "no backend on purpose" and for "the backend broke".
 
-The Eppo provider emits one more, `feature_flags.unassigned_diagnostic`, which
-the OpenFeature adapter does not. It carries Eppo's own reason for an
-unassignment, obtained from a second SDK call; OpenFeature reports a missing
-flag as one undifferentiated `FlagNotFound`, so there is no equivalent detail
-to report and inventing a mapping onto Eppo's vocabulary would misattribute it.
-That one stays with the provider because only a backend can produce it.
+External `FeatureFlagProvider` implementations may emit provider-specific
+diagnostic counters such as `feature_flags.unassigned_diagnostic`, which the
+OpenFeature adapter does not: OpenFeature reports a missing flag as one
+undifferentiated `FlagNotFound`, so there is no equivalent detail to report and
+inventing a synthetic reason would misattribute it. That stays with the provider
+because only a backend with richer diagnostics can produce it.
 
 `FeatureFlagClient::provider_state` answers the same question without a flag
 key: `absent`, `unready`, or `ready`. Through the adapter it is the OpenFeature

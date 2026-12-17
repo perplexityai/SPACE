@@ -21,7 +21,6 @@ space_rust_library(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
@@ -67,7 +66,6 @@ space_rust_test(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
@@ -106,7 +104,6 @@ space_rust_test(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
@@ -142,7 +139,6 @@ space_rust_test(
     compile_data = ["reference/flagd-space-flags.json"],
     crate_features = [
         "default",
-        "eppo",
         "flagd",
         "openfeature",
     ],
