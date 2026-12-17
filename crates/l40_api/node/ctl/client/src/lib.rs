@@ -51,9 +51,10 @@ pub async fn mark_node_status_dirty() -> Result<(), tonic::Status> {
     .map_err(|_| tonic::Status::deadline_exceeded("node-status notification timed out"))?
 }
 
-/// Ask node-ctl to refresh runtime provisioning now, which reapplies the
-/// cluster execution policy to node-manager. node-manager calls it after a
-/// start, since its in-memory policy state comes up empty.
+/// Ask node-ctl to queue a runtime provisioning refresh, whose pass reapplies
+/// the cluster execution policy to node-manager. `Ok` means queued, not
+/// applied. node-manager calls it after a start, since its in-memory policy
+/// state comes up empty.
 pub async fn refresh_runtime_provisioning() -> Result<(), tonic::Status> {
     tokio::time::timeout(Duration::from_secs(30), async {
         CLIENT

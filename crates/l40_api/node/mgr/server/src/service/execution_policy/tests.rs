@@ -805,8 +805,9 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
             &gate,
         )
         .unwrap();
-    // The earlier arrival is from a higher generation that turns it off, which
-    // would apply if it weren't superseded.
+    // The earlier arrival is from a higher generation that turns it off. Its
+    // policy is superseded, but its disable already applied on arrival.
+    state.refuse_if_off(Some((3, Some(false))), &gate);
     assert!(
         state
             .enforce(
@@ -820,7 +821,23 @@ fn a_superseded_application_changes_neither_policy_nor_verdict() {
     );
     assert!(Arc::ptr_eq(&state.effective(), &later));
     assert_eq!(*state.verified_default.lock().unwrap(), Some(e1()));
-    assert!(gate.is_open());
+    assert!(!gate.is_open());
+    // A superseded enable never opens it, even from a higher generation.
+    assert!(
+        state
+            .enforce(
+                1,
+                Arc::new(startup(BOTH)),
+                None,
+                Some((9, Some(true))),
+                &gate
+            )
+            .is_none()
+    );
+    assert!(!gate.is_open());
+    // Nor does arriving at all: only enforcement opens it.
+    state.refuse_if_off(Some((9, Some(true))), &gate);
+    assert!(!gate.is_open());
 }
 
 /// What the cluster served between verifying E1 and checking it again.
@@ -1225,4 +1242,51 @@ async fn settling_a_trial_is_served_while_the_gate_is_closed() {
             assert_ne!(error.message(), DISABLED, "{rpc} is gated");
         }
     }
+}
+
+/// A disable that arrives first and is still checking its default when a
+/// later, stale enable enforces stays applied.
+#[tokio::test]
+async fn a_disable_overtaken_by_a_stale_enable_still_closes_the_gate() {
+    let (_root, mut service, _) = policy_service(BOTH).await;
+    let (_fixture, paths) = crate::service::tests::service_tests::installed_runtime();
+    service.runtime_paths = paths;
+    assert_eq!(
+        apply_permission(&service, Some(permitting(2, Some(true)))).await,
+        Some(true)
+    );
+    // The disable's default check stalls for its whole budget.
+    let discovery = service
+        .runtime_inventory_refresh_lock
+        .clone()
+        .lock_owned()
+        .await;
+    let disable = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .apply_execution_policy(apply_request(Some(crate::proto::ClusterExecutionPolicy {
+                    upgrade_on_restore_enabled: Some(false),
+                    ..wire(3, Some(e1()), &[e0(), e1()], None)
+                })))
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Closed on arrival, before its check finishes.
+    assert!(!service.upgrade_on_restore_enabled());
+    // A delayed enable from before the disable enforces first.
+    assert_eq!(
+        apply_permission(&service, Some(permitting(2, Some(true)))).await,
+        Some(false)
+    );
+    let disable = disable.await.unwrap().unwrap_err();
+    assert_eq!(
+        disable.code(),
+        tonic::Code::Aborted,
+        "its policy is superseded"
+    );
+    drop(discovery);
+    assert!(!service.upgrade_on_restore_enabled());
+    assert!(!advertised(&service).await);
 }

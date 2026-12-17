@@ -256,7 +256,8 @@ impl ExecutionPolicyState {
     /// [`UpgradeOnRestore::apply`]), and record its default `verdict` if it
     /// reached one, unless a later arrival already enforced. Returns the
     /// previously enforced policy and the permission before and after, or
-    /// `None` when superseded, which changes none of them.
+    /// `None` when superseded, which changes none of them: a superseded
+    /// disable already applied in [`Self::refuse_if_off`].
     fn enforce(
         &self,
         arrival: u64,
@@ -288,6 +289,34 @@ impl ExecutionPolicyState {
         // Under both locks, so the gate follows arrival order too.
         gate.set_open(permission.enabled());
         Some((self.effective.swap(policy), before, *permission))
+    }
+
+    /// Apply `upgrade_on_restore` now if it turns the permission off (see
+    /// [`UpgradeOnRestore::apply`]), whatever happens to the rest of its
+    /// application. Only [`Self::enforce`] turns it on, and only for the
+    /// latest arrival, so neither a superseded nor a failed application ever
+    /// opens the gate, and neither loses a disable.
+    fn refuse_if_off(
+        &self,
+        upgrade_on_restore: Option<(u64, Option<bool>)>,
+        gate: &AttemptDiskGate,
+    ) {
+        let mut permission = self
+            .upgrade_on_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = permission.apply(upgrade_on_restore);
+        if next.enabled() {
+            return;
+        }
+        if permission.enabled() {
+            tracing::info!(
+                generation = ?upgrade_on_restore.map(|(generation, _)| generation),
+                "new attempt disks are now refused"
+            );
+        }
+        *permission = next;
+        gate.set_open(false);
     }
 
     /// The policy every admission decision reads. Each check loads it whole,
@@ -585,6 +614,9 @@ impl NodeManagerService {
             .map(|policy| (policy.generation, policy.upgrade_on_restore_enabled));
         let cluster = policy.map(parse_cluster_policy);
         let state = &self.execution_policy;
+        // Before anything that can wait, fail or be superseded: off applies
+        // even if the rest of this application doesn't.
+        state.refuse_if_off(upgrade_on_restore, &self.attempt_disk_gate);
         let arrival = state
             .arrivals
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
