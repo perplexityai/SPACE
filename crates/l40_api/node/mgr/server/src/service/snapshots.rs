@@ -1079,6 +1079,7 @@ impl NodeManagerService {
         })
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
+        super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
         let create_id = req.sandbox_id.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)
@@ -1123,23 +1124,16 @@ impl NodeManagerService {
         let sandbox_id = req.sandbox_id.clone();
         self.off_runtime("delete btrfs snapshot", move || {
             let _ownership = (guard, claim);
-            let checked =
-                super::commit_exchange::refuse_if_booted(&sandbox_id, Path::new(&snapshot_path))?;
-            if !std::path::Path::new(&snapshot_path).exists() {
-                return Err(Status::not_found(format!(
-                    "snapshot not found: {snapshot_path}"
-                )));
-            }
-
-            // Under a running VM, delete only through the checked snapshot.
-            let deleted = match &checked {
-                Some(checked) => {
-                    super::commit_exchange::remove_checked(checked, Path::new(&snapshot_path))
-                }
-                None => delete_cache_artifact_at(&snapshot_path).map_err(|error| {
-                    Status::internal(format!("delete snapshot {snapshot_path}: {error}"))
-                }),
-            };
+            let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
+            let deleted = super::commit_exchange::delete_unless_booted(
+                &jail,
+                Path::new(&snapshot_path),
+                |_| {
+                    delete_cache_artifact_at(&snapshot_path).map_err(|error| {
+                        Status::internal(format!("delete snapshot {snapshot_path}: {error}"))
+                    })
+                },
+            );
             match deleted? {
                 true => Ok(Response::new(DeleteBtrfsSnapshotResponse {})),
                 false => Err(Status::not_found(format!(

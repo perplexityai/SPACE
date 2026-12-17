@@ -115,3 +115,13 @@ fn only_attempt_disks_carry_an_attempt_name() {
         assert!(!is_attempt_name(OsStr::new(other)), "{other}");
     }
 }
+
+#[test]
+fn a_failed_snapshots_lookup_refuses_an_ordinary_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    // ENOTDIR stands in for EIO: neither is a confirmed absence.
+    assert!(refuse_pending_trial_at(&file.join(SNAPSHOTS)).is_err());
+    refuse_pending_trial_at(&temp.path().join(SNAPSHOTS)).unwrap();
+}

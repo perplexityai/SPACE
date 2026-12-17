@@ -334,18 +334,22 @@ pub(super) fn refuse_other_trial_clones(sandbox: &File, disk: &AttemptDisk) -> R
 /// refused while a trial clone is pending: the trial's launch would read it.
 pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status> {
     let snapshots = format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR);
-    if !std::path::Path::new(&snapshots).exists() {
+    tokio::task::spawn_blocking(move || refuse_pending_trial_at(snapshots.as_ref()))
+        .await
+        .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+/// Only a confirmed absence of `snapshots/` passes: a lookup that fails for
+/// another reason, such as EIO, refuses instead of reading as "no trial".
+pub(super) fn refuse_pending_trial_at(snapshots: &std::path::Path) -> Result<(), Status> {
+    if !snapshots.try_exists().map_err(artifact_fs::error)? {
         return Ok(());
     }
-    tokio::task::spawn_blocking(
-        move || match trusted_paths::open_directory(snapshots.as_ref()) {
-            Ok(snapshots) => refuse_trial_clones_except(&snapshots, None),
-            Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
-            Err(error) => Err(error),
-        },
-    )
-    .await
-    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+    match trusted_paths::open_directory(snapshots) {
+        Ok(snapshots) => refuse_trial_clones_except(&snapshots, None),
+        Err(error) if error.code() == tonic::Code::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn refuse_trial_clones_except(

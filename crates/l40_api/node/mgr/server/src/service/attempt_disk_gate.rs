@@ -46,5 +46,17 @@ pub(super) fn refuse_live_clone(
     Ok(())
 }
 
+/// An encrypted capture publishes a snapshot of an intermediate subvolume,
+/// so its lineage never matches `instance/`, and its writable attempt name
+/// would block ordinary start. It's refused before anything's published.
+pub(super) fn refuse_encrypted_clone(attempt: bool, encrypted: bool) -> Result<(), Status> {
+    if attempt && encrypted {
+        return Err(Status::failed_precondition(
+            "attempt disks aren't supported for encrypted sandboxes",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

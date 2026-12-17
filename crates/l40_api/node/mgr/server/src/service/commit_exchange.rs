@@ -33,12 +33,16 @@ pub(super) fn file_identity(directory: &File, name: &str) -> Result<Option<FileI
 
 /// The identity of the rootfs bound into the sandbox's VM jail, if any.
 pub(super) fn jail_rootfs(sandbox_id: &str) -> Result<Option<FileIdentity>, Status> {
-    let root = pplx_space_host_layout::paths::jail_root(sandbox_id);
-    // No jail means no VM, wherever the host's privileged root is missing.
-    if !root.exists() {
+    jail_rootfs_at(&pplx_space_host_layout::paths::jail_root(sandbox_id))
+}
+
+/// Only a confirmed absence means no VM: a lookup that fails for another
+/// reason, such as EIO, is an error rather than "no jail".
+fn jail_rootfs_at(root: &Path) -> Result<Option<FileIdentity>, Status> {
+    if !root.try_exists().map_err(artifact_fs::error)? {
         return Ok(None);
     }
-    match trusted_paths::open_directory(&root) {
+    match trusted_paths::open_directory(root) {
         Ok(jail) => file_identity(&jail, ROOTFS),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -219,6 +223,24 @@ fn refuse_if_booted_from(
         dir: snapshot_dir.to_path_buf(),
         identity: Some((checked.dev(), checked.ino())),
     }))
+}
+
+/// DeleteBtrfsSnapshot's decision: refuse the running VM's disk, delete a
+/// snapshot under a running VM only through its checked identity, and keep
+/// everything when the jail lookup fails. Returns whether it deleted.
+pub(super) fn delete_unless_booted(
+    jail: &Path,
+    snapshot: &Path,
+    delete: impl FnOnce(&Path) -> Result<bool, Status>,
+) -> Result<bool, Status> {
+    let checked = refuse_if_booted_from(jail_rootfs_at(jail)?, snapshot)?;
+    if !snapshot.try_exists().map_err(artifact_fs::error)? {
+        return Ok(false);
+    }
+    match &checked {
+        Some(checked) => remove_checked(checked, snapshot),
+        None => delete(snapshot),
+    }
 }
 
 /// [`refuse_if_booted`] for a generic cache-artifact delete, which can name

@@ -542,3 +542,34 @@ fn a_cache_delete_inside_a_snapshot_checks_that_snapshot() {
 fn unmount(jail: &Path) {
     assert!(crate::service::cleanup_helpers::unmount_existing_path(jail).unwrap());
 }
+
+/// A lookup that fails with something other than ENOENT; ENOTDIR stands in
+/// for EIO, which `Path::exists` would also have read as "absent".
+fn failing_lookup(temp: &tempfile::TempDir) -> PathBuf {
+    let file = temp.path().join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    file.join("jail")
+}
+
+#[test]
+fn a_failed_jail_lookup_keeps_the_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let snapshot = temp.path().join("snapshot");
+    std::fs::create_dir(&snapshot).unwrap();
+    std::fs::write(snapshot.join(ROOTFS), "disk").unwrap();
+    let delete = |path: &Path| Ok(std::fs::remove_dir_all(path).is_ok());
+
+    let refused = delete_unless_booted(&failing_lookup(&temp), &snapshot, |_| {
+        unreachable!("a failed lookup never deletes")
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    jail_rootfs_at(&failing_lookup(&temp)).unwrap_err();
+    assert_eq!(std::fs::read(snapshot.join(ROOTFS)).unwrap(), b"disk");
+
+    // A confirmed absence means no VM, so the delete goes ahead.
+    let absent = temp.path().join("no-jail");
+    assert_eq!(jail_rootfs_at(&absent).unwrap(), None);
+    assert!(delete_unless_booted(&absent, &snapshot, delete).unwrap());
+    assert!(!snapshot.exists());
+    assert!(!delete_unless_booted(&absent, &snapshot, delete).unwrap());
+}
