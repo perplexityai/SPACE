@@ -29,8 +29,11 @@ use super::metrics::normalized_route_segments;
 use crate::e2b::errors::E2bApiError;
 
 const KEY_PREFIX: &str = "space:rate_limit";
-/// A take slower than this fails open.
-const TAKE_TIMEOUT: Duration = Duration::from_millis(50);
+/// A take slower than this fails open. A take is normally well under a
+/// millisecond, but one packet lost on its connection holds it for the
+/// kernel's retransmission timeout, at least 200 ms on Linux, so a shorter
+/// bound turns every lost packet into a burst of unlimited requests.
+const TAKE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// space-api's request-rate limiter. Off unless the mode is set and the
 /// store URL is.

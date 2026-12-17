@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -26,6 +26,17 @@ const CONSUME_TIMEOUT: Duration = Duration::from_millis(500);
 /// timeout must not cut off. The setup runs in its own task under this bound,
 /// so a take that gives up waiting leaves it running for the next take.
 const CLUSTER_SETUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Independent cluster connections a cluster bucket spreads its takes over.
+///
+/// Each one is its own set of TCP connections. One lost packet on a
+/// request/response connection carrying little data cannot trigger a fast
+/// retransmit, so the kernel waits out the retransmission timeout (at least
+/// 200 ms on Linux) and every command multiplexed on that connection waits
+/// with it. Several connections, with each take sent to the one with the
+/// fewest takes in flight, confine a stall to the takes already on the
+/// stalled connection: new takes go to the others, whose counts stay low.
+const DEFAULT_CLUSTER_CONNECTIONS: usize = 8;
 
 /// Outcome of a single atomic token-bucket consume against Redis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,13 +81,65 @@ pub struct RedisTokenBucket {
 enum Backend {
     /// A standalone or replication-group primary, through a pool.
     Standalone(Pool),
-    /// A cluster-mode-enabled cluster. Each key's slot picks its shard; the
-    /// one multiplexed connection is opened on first use and shared.
-    Cluster(Arc<ClusterState>),
+    /// A cluster-mode-enabled cluster. Each key's slot picks its shard. The
+    /// takes spread over a few independent multiplexed connections, each
+    /// opened on first use.
+    Cluster(Arc<ClusterPool>),
 }
 
-/// The cluster client and its one multiplexed connection, opened by a setup
-/// task that a take's timeout cannot cancel.
+/// The cluster connections a bucket's takes spread over.
+struct ClusterPool {
+    client: ClusterClient,
+    connections: Box<[Arc<ClusterState>]>,
+    /// Where the least-loaded scan starts, so ties rotate.
+    next: AtomicUsize,
+}
+
+impl ClusterPool {
+    fn new(client: &ClusterClient, size: usize) -> Self {
+        Self {
+            client: client.clone(),
+            connections: (0..size.max(1))
+                .map(|_| Arc::new(ClusterState::new(client.clone())))
+                .collect(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// The connection with the fewest takes in flight, counted as in flight
+    /// until the returned guard drops. A stalled connection keeps its takes
+    /// until they finish or time out, so its count stays high and new takes
+    /// pick another connection.
+    fn least_loaded(&self) -> InFlight<'_> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let size = self.connections.len();
+        let state = self
+            .connections
+            .iter()
+            .cycle()
+            .skip(start % size)
+            .take(size)
+            .min_by_key(|state| state.in_flight.load(Ordering::Relaxed))
+            .expect("a cluster pool has at least one connection");
+        state.in_flight.fetch_add(1, Ordering::Relaxed);
+        InFlight { state }
+    }
+}
+
+/// One take in flight on a cluster connection; dropping it, including when
+/// the take times out, ends the count.
+struct InFlight<'a> {
+    state: &'a Arc<ClusterState>,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.state.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A cluster client and one multiplexed connection from it, opened by a
+/// setup task that a take's timeout cannot cancel.
 struct ClusterState {
     client: ClusterClient,
     connection: OnceCell<ClusterConnection>,
@@ -87,9 +150,23 @@ struct ClusterState {
     /// Why the last setup failed, for the takes that waited on it.
     last_setup_error: std::sync::Mutex<Option<String>>,
     setup_timeout: Duration,
+    /// Takes using this connection now.
+    in_flight: AtomicUsize,
 }
 
 impl ClusterState {
+    fn new(client: ClusterClient) -> Self {
+        Self {
+            client,
+            connection: OnceCell::new(),
+            connecting: AtomicBool::new(false),
+            setup_done: Notify::new(),
+            last_setup_error: std::sync::Mutex::new(None),
+            setup_timeout: CLUSTER_SETUP_TIMEOUT,
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
     /// The connection, opening it first if needed. The opening runs in a
     /// spawned task bounded by `setup_timeout`, so a caller that times out
     /// while waiting does not cancel it: the next take finds it connected
@@ -172,23 +249,30 @@ impl RedisTokenBucket {
     /// Like [`Self::from_url`], for a cluster-mode-enabled cluster reached
     /// through its configuration endpoint (or any one node). The client
     /// discovers the shards and follows `MOVED`/`ASK` redirections, so each
-    /// bucket key is served by the shard owning its slot. The connection is
-    /// opened on first use.
+    /// bucket key is served by the shard owning its slot. Takes spread over
+    /// a few independent connections (see [`Self::with_cluster_connections`]),
+    /// each opened on first use.
     pub fn from_cluster_url(url: &str) -> Result<Self, BucketError> {
         let endpoint = RedisEndpoint::from_url(url).map_err(BucketError::Endpoint)?;
         let client = ClusterClient::new([url]).map_err(BucketError::Endpoint)?;
         Ok(Self {
-            backend: Backend::Cluster(Arc::new(ClusterState {
-                client,
-                connection: OnceCell::new(),
-                connecting: AtomicBool::new(false),
-                setup_done: Notify::new(),
-                last_setup_error: std::sync::Mutex::new(None),
-                setup_timeout: CLUSTER_SETUP_TIMEOUT,
-            })),
+            backend: Backend::Cluster(Arc::new(ClusterPool::new(
+                &client,
+                DEFAULT_CLUSTER_CONNECTIONS,
+            ))),
             endpoint,
             timeout: CONSUME_TIMEOUT,
         })
+    }
+
+    /// The same cluster bucket spreading its takes over `count` independent
+    /// connections (at least one) instead of eight. A standalone bucket is
+    /// unchanged: its pool already holds a connection per concurrent take.
+    pub fn with_cluster_connections(mut self, count: usize) -> Self {
+        if let Backend::Cluster(pool) = &self.backend {
+            self.backend = Backend::Cluster(Arc::new(ClusterPool::new(&pool.client, count)));
+        }
+        self
     }
 
     /// The same bucket with each consume bounded by `timeout` instead of
@@ -212,8 +296,9 @@ impl RedisTokenBucket {
                 let mut conn = pool.get().await?;
                 command.query_async::<()>(&mut conn).await?;
             }
-            Backend::Cluster(state) => {
-                let mut conn = state.connection().await?;
+            Backend::Cluster(pool) => {
+                let taken = pool.least_loaded();
+                let mut conn = taken.state.connection().await?;
                 command.query_async::<()>(&mut conn).await?;
             }
         }
@@ -266,8 +351,9 @@ impl RedisTokenBucket {
                 let mut conn = pool.get().await?;
                 invocation.invoke_async(&mut conn).await?
             }
-            Backend::Cluster(state) => {
-                let mut conn = state.connection().await?;
+            Backend::Cluster(pool) => {
+                let taken = pool.least_loaded();
+                let mut conn = taken.state.connection().await?;
                 invocation.invoke_async(&mut conn).await?
             }
         };
