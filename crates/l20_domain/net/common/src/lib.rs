@@ -442,6 +442,11 @@ pub const EGRESS_FORWARD_RULES_NOT_SUPPORTED: &str = "egress.forward_rules is no
 /// authority. Deserialization normalizes the closed policy value before this
 /// serialization, so formatting differences in stored JSON do not change its
 /// identity.
+///
+/// A gateway refuses a pulled policy whose hash differs from the digest in its
+/// ref, and gateways of other releases run beside Sandbox Manager. The hash of
+/// an existing policy shape must therefore not change;
+/// `existing_policy_shapes_keep_their_bytes` pins it.
 #[cfg(feature = "serde")]
 pub fn network_policy_hash(policy: &NetworkPolicy) -> String {
     use sha2::Digest;
