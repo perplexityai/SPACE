@@ -80,6 +80,8 @@ use std::time::Duration;
 use tonic::{Response, Status};
 use tracing::Instrument;
 
+use crate::metrics::sandbox::memory_clamp::{MemoryClampCap, MemoryClampOperation};
+
 mod restore_staging;
 mod restore_upgrade_failure;
 
@@ -573,6 +575,44 @@ pub(super) struct ResolvedSandboxMemoryPolicy {
     pub(super) guest_memory_max_mib: u32,
     pub(super) cgroup_memory_max_mib: u64,
     pub(super) memory_headroom_mib: u64,
+    pub(super) sandbox_config_max_memory_mib: Option<u32>,
+}
+
+impl ResolvedSandboxMemoryPolicy {
+    /// The limit that gave the guest less memory than it asked for, or
+    /// `None` when it got all of it. The node's maximum is named when both
+    /// limits cut the request to the same size.
+    pub(super) fn clamped_by(&self) -> Option<MemoryClampCap> {
+        if self.effective_memory_mib >= self.requested_memory_mib {
+            None
+        } else if self.effective_memory_mib == self.guest_memory_max_mib {
+            Some(MemoryClampCap::Node)
+        } else {
+            Some(MemoryClampCap::SandboxConfig)
+        }
+    }
+
+    /// Warns and counts when [`Self::clamped_by`] cut the request. The API
+    /// refuses a request above its configured ceiling, so a clamp here means
+    /// that ceiling and this node's limits disagree; the clamp stays as the
+    /// backstop that keeps the guest within the node's cgroup.
+    pub(super) fn report_clamp(&self, sandbox_id: &str, operation: MemoryClampOperation) {
+        let Some(cap) = self.clamped_by() else {
+            return;
+        };
+        crate::metrics::sandbox::memory_clamp::clamped(cap, operation);
+        tracing::warn!(
+            sandbox_id,
+            %operation,
+            %cap,
+            requested_memory_mib = self.requested_memory_mib,
+            effective_memory_mib = self.effective_memory_mib,
+            sandbox_config_max_memory_mib = ?self.sandbox_config_max_memory_mib,
+            node_guest_memory_max_mib = self.guest_memory_max_mib,
+            node_cgroup_memory_mib = self.cgroup_memory_max_mib,
+            "clamped sandbox guest memory"
+        );
+    }
 }
 
 impl SandboxManagerService {
@@ -661,6 +701,7 @@ impl SandboxManagerService {
             guest_memory_max_mib: node_memory_policy.guest_memory_max_mib,
             cgroup_memory_max_mib: node_memory_policy.cgroup_memory_mib,
             memory_headroom_mib: node_memory_policy.headroom_mib,
+            sandbox_config_max_memory_mib: self.config.max_memory_mib,
         }
     }
 
@@ -2271,17 +2312,7 @@ impl SandboxManagerService {
         .map_err(|error| {
             activation_cleanup.failure(Status::failed_precondition(error.to_string()))
         })?;
-        if mem_mib < requested_memory_mib {
-            tracing::info!(
-                sandbox_id = %id,
-                requested_memory_mib,
-                effective_memory_mib = mem_mib,
-                sandbox_config_max_memory_mib = ?self.config.max_memory_mib,
-                node_guest_memory_max_mib = memory_policy.guest_memory_max_mib,
-                node_cgroup_memory_mib = memory_policy.cgroup_memory_max_mib,
-                "clamped sandbox guest memory"
-            );
-        }
+        memory_policy.report_clamp(id, MemoryClampOperation::Start);
 
         let execution_fence = read_node_execution_fence(&self.db, id)?.ok_or_else(|| {
             Status::failed_precondition("activation has no durable node execution identity")

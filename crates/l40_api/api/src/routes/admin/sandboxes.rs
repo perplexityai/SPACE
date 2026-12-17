@@ -25,7 +25,6 @@ use sha2::{Digest, Sha256};
 
 use super::audit::{self, AdminAuditTarget, AdminSandboxAuditEntry};
 use super::sandbox_id::{AdminSandboxIdError, parse_admin_sandbox_id};
-use crate::controllers::sandbox::SandboxController;
 use crate::controllers::sandbox::lifecycle::user_admission::{
     UserLifecycleRequest, admit_user_lifecycle,
 };
@@ -188,8 +187,7 @@ pub async fn create_sandbox(
     let org_id = request.org_id;
     let requested_by =
         crate::public_sandbox_operations::admin_create_requested_by_enabled().then_some(actor.id);
-    if let Err(err) = admin_create_precheck(&state.pool, &state.sandbox_controller, &request).await
-    {
+    if let Err(err) = admin_create_precheck(&state, &request).await {
         tracing::warn!(%org_id, error = %err.message, "admin sandbox create failed");
         return err.into_response();
     }
@@ -225,15 +223,17 @@ pub async fn create_sandbox(
 }
 
 /// The checks that precede the target organization resolving: the shared
-/// create-request limits, the placement gate, and the organization's existence.
+/// create-request limits under the deployment's resource limits, the
+/// placement gate, and the organization's existence.
 async fn admin_create_precheck(
-    db: &Db,
-    sandbox_controller: &SandboxController,
+    state: &AppState,
     request: &AdminCreateSandboxRequest,
 ) -> Result<(), AdminSandboxActionError> {
-    pplx_space_public_api::limits::validate_create_request(&request.sandbox).map_err(|error| {
-        AdminSandboxActionError::new(StatusCode::BAD_REQUEST, error.to_string())
-    })?;
+    pplx_space_public_api::limits::validate_create_request(
+        &request.sandbox,
+        state.sandbox_resource_limits,
+    )
+    .map_err(|error| AdminSandboxActionError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     if let Some(policy) = &request.sandbox.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, |message| {
             AdminSandboxActionError::new(StatusCode::BAD_REQUEST, message)
@@ -245,10 +245,14 @@ async fn admin_create_precheck(
     validate_admin_node_pool(
         request.node_pool.as_ref(),
         env_flag_var(SANDBOX_ALLOW_PLACEMENT_ENV, DEFAULT_SANDBOX_ALLOW_PLACEMENT),
-        |node_pool| sandbox_controller.check_node_pool_placement(node_pool),
+        |node_pool| {
+            state
+                .sandbox_controller
+                .check_node_pool_placement(node_pool)
+        },
     )?;
 
-    let org_exists = organizations::organization_exists(db, org_id)
+    let org_exists = organizations::organization_exists(&state.pool, org_id)
         .await
         .map_err(|error| create_precheck_failure(org_id, &error))?;
     if !org_exists {

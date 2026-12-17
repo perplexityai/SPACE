@@ -817,6 +817,17 @@ Both distributions have only two sandbox-specific dimensions:
   `1_to_5m`, `5_to_15m`, and `15_to_60m`, followed by `ge_60m`.
   Unavailable ages use `unknown`.
 
+`sandbox.memory.clamped` counts boots (`operation:start`, wakes included) and
+live resizes (`operation:update`) whose guest got less memory than it
+requested, tagged with the `cap` that cut it: `node`, the worker's guest
+maximum, or `sandbox_config`, `max_memory_mib` in `sandbox.toml`.
+Sandbox-manager logs each one at WARN as `clamped sandbox guest memory` with
+the sandbox and both sizes. With `SPACE_API_MAX_SANDBOX_MEMORY_MIB` set to the
+workers' guest maximum the API refuses such requests, so an increment means
+the two have drifted: a ceiling raised on the API before the workers, a node
+group with a smaller maximum, or a sandbox whose stored size predates a lowered
+maximum. Alert on it above zero once the ceiling is set.
+
 ## Sandbox identity
 
 Telemetry names a sandbox by one canonical value, its bare lowercase UUID

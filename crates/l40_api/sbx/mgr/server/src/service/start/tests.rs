@@ -2246,3 +2246,63 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
 }
 
 mod encrypted_cold_start;
+
+/// A guest gets the smallest of its request, `sandbox.toml`'s maximum and the
+/// node's guest maximum, and the clamp names which limit cut it, so a drift
+/// between the API's ceiling and the node is attributed to the right one.
+#[tokio::test]
+async fn memory_policy_clamps_to_the_smallest_limit_and_names_it() {
+    use crate::metrics::sandbox::memory_clamp::MemoryClampCap;
+
+    let node = NodeSandboxMemoryPolicy {
+        cgroup_memory_mib: 16_512,
+        guest_memory_max_mib: 16_384,
+        headroom_mib: 128,
+    };
+    let service = |max_memory_mib| {
+        SandboxManagerService::new_with_config(
+            crate::db::test_conn(),
+            crate::service::SandboxManagerServiceOptions::for_test(),
+            crate::config::SandboxConfig {
+                max_memory_mib,
+                ..Default::default()
+            },
+        )
+    };
+    let unconfigured = service(None);
+    let configured_below_node = service(Some(8_192));
+    for (service, requested, effective, cgroup, clamped_by) in [
+        (&unconfigured, 16_384, 16_384, 16_512, None),
+        (
+            &unconfigured,
+            26_624,
+            16_384,
+            16_512,
+            Some(MemoryClampCap::Node),
+        ),
+        (&configured_below_node, 8_192, 8_192, 8_320, None),
+        (
+            &configured_below_node,
+            12_288,
+            8_192,
+            8_320,
+            Some(MemoryClampCap::SandboxConfig),
+        ),
+        (
+            &configured_below_node,
+            26_624,
+            8_192,
+            8_320,
+            Some(MemoryClampCap::SandboxConfig),
+        ),
+    ] {
+        let resolved = service.resolve_sandbox_memory_policy(requested, node);
+        assert_eq!(resolved.requested_memory_mib, requested);
+        assert_eq!(resolved.effective_memory_mib, effective, "{requested} MiB");
+        assert_eq!(resolved.cgroup_memory_mib, cgroup, "{requested} MiB");
+        assert_eq!(resolved.clamped_by(), clamped_by, "{requested} MiB");
+    }
+    // Both limits at the same size: the node's is named.
+    let resolved = service(Some(16_384)).resolve_sandbox_memory_policy(32_768, node);
+    assert_eq!(resolved.clamped_by(), Some(MemoryClampCap::Node));
+}

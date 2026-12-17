@@ -47,6 +47,7 @@ pub mod reconcile_queue {
 }
 pub use pplx_space_substrate::retry_deferral;
 pub mod routes;
+pub mod sandbox_resource_limits;
 pub mod template_build_jobs_store {
     pub use pplx_space_template_store::build_jobs_store::{
         BuildJob, BuildSpec, RecordedBuild, TemplateBuildJobsStore, TemplateBuildJobsStoreError,

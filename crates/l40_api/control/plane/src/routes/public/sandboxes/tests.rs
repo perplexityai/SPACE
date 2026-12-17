@@ -448,9 +448,10 @@ fn native_create_defaults_to_suspending_after_six_hours_idle() {
 #[test]
 fn native_create_preserves_explicit_auto_lifecycle_policy() {
     let explicit_policy = AutoLifecyclePolicy::disabled();
-    let (request, _) = prepare_native_create_request(create_request_with_auto_lifecycle(Some(
-        explicit_policy.clone(),
-    )))
+    let (request, _) = prepare_native_create_request(
+        create_request_with_auto_lifecycle(Some(explicit_policy.clone())),
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
     .unwrap();
 
     assert_eq!(request.auto_lifecycle, Some(explicit_policy));
@@ -466,7 +467,11 @@ fn native_create_default_preserves_pre_deploy_idempotency_fingerprint() {
     });
     assert_eq!(serde_json::to_value(&request).unwrap(), legacy_request);
 
-    let (_, post_deploy_fingerprint) = prepare_native_create_request(request).unwrap();
+    let (_, post_deploy_fingerprint) = prepare_native_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(post_deploy_fingerprint, pre_deploy_fingerprint);
 }
@@ -515,7 +520,10 @@ async fn native_create_idle_settings_validate_before_admission_with_typed_errors
         let mut request = create_request_with_auto_lifecycle(policy);
         request.idle_timeout = timeout.map(|value| value.parse().unwrap());
         request.idle_action = action;
-        match prepare_native_create_request(request.clone()) {
+        match prepare_native_create_request(
+            request.clone(),
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        ) {
             Ok(_) => assert!(accepted, "{request:?}"),
             Err(error) => {
                 assert!(!accepted, "{request:?}");
@@ -540,7 +548,11 @@ fn native_create_idle_policies_match_compatibility_policies() {
         request.idle_timeout = Some(timeout.parse().unwrap());
         request.idle_action = action;
         let fingerprint = request_fingerprint(&request).unwrap();
-        let (prepared, prepared_fingerprint) = prepare_native_create_request(request).unwrap();
+        let (prepared, prepared_fingerprint) = prepare_native_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap();
         assert_eq!(prepared_fingerprint, fingerprint);
         let expected = crate::e2b::auto_lifecycle_policy(seconds, auto_pause, auto_pause);
         assert_eq!(
@@ -569,7 +581,11 @@ fn native_create_rejects_unsupported_disk_size_before_operation_admission() {
             memory_mib: None,
         });
         assert_eq!(
-            prepare_native_create_request(request).is_ok(),
+            prepare_native_create_request(
+                request,
+                pplx_space_public_api::limits::ResourceLimits::default()
+            )
+            .is_ok(),
             accepted,
             "{disk_mib}"
         );
@@ -586,7 +602,11 @@ fn native_create_rejects_zero_vcpu_before_operation_admission() {
             disk_mib: None,
         });
         assert_eq!(
-            prepare_native_create_request(request).is_ok(),
+            prepare_native_create_request(
+                request,
+                pplx_space_public_api::limits::ResourceLimits::default()
+            )
+            .is_ok(),
             accepted,
             "{vcpu:?}"
         );
@@ -618,6 +638,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
             None,
             None,
             None,
+            pplx_space_public_api::limits::ResourceLimits::default(),
         ),
     )
     .await
@@ -667,6 +688,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                 None,
                 None,
                 None,
+                pplx_space_public_api::limits::ResourceLimits::default(),
             ),
         )
         .await
@@ -687,6 +709,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                     None,
                     None,
                     None,
+                    pplx_space_public_api::limits::ResourceLimits::default(),
                 ),
             )
             .await;
@@ -764,6 +787,7 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
                 None,
                 quota,
                 None,
+                pplx_space_public_api::limits::ResourceLimits::default(),
             )
             .await
         }
@@ -880,6 +904,7 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
             subject: None,
         }),
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .expect_err("the quota lock stays held")
@@ -1338,6 +1363,7 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
         None,
         None,
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .expect("native create should be admitted"))
@@ -2203,7 +2229,13 @@ fn update_request_rejects_requires_restart_disk_resize() {
         auto_lifecycle: None,
     };
 
-    assert!(validate_update_request(&request).is_err());
+    assert!(
+        validate_update_request(
+            &request,
+            pplx_space_public_api::limits::ResourceLimits::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -2417,6 +2449,7 @@ mod admission_pool_claim {
                 subject: None,
             }),
             None,
+            pplx_space_public_api::limits::ResourceLimits::default(),
         );
         let meanwhile = async {
             wait_for_advisory_lock_waiter(&fixture.db.pool).await?;
@@ -2742,8 +2775,14 @@ async fn create_and_update_name_the_field_outside_its_limit() {
         (nul_name, "name"),
         (wrapping_vcpu, "resources.vcpu"),
     ] {
-        let (status, envelope) =
-            error_envelope(prepare_native_create_request(request).unwrap_err()).await;
+        let (status, envelope) = error_envelope(
+            prepare_native_create_request(
+                request,
+                pplx_space_public_api::limits::ResourceLimits::default(),
+            )
+            .unwrap_err(),
+        )
+        .await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{field}");
         assert_eq!(envelope.code, PublicErrorCode::InvalidRequest, "{field}");
         assert!(!envelope.retryable, "{field}");
@@ -2760,9 +2799,61 @@ async fn create_and_update_name_the_field_outside_its_limit() {
         network_policy: None,
         auto_lifecycle: None,
     };
-    let (status, envelope) = error_envelope(validate_update_request(&update).unwrap_err()).await;
+    let (status, envelope) = error_envelope(
+        validate_update_request(
+            &update,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap_err(),
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(envelope.details, field_detail("resources.memory_mib"));
+}
+
+/// A deployment memory ceiling refuses create and update above it with the
+/// same `invalid_request`, naming the ceiling; at the ceiling both pass.
+/// `limits` owns the bound itself; this asserts the routes apply it.
+#[tokio::test]
+async fn create_and_update_refuse_memory_above_the_deployment_ceiling() {
+    use pplx_space_public_api::PublicErrorCode;
+    use pplx_space_public_api::limits::{MIN_SANDBOX_MEMORY_MIB, ResourceLimits};
+
+    let ceiling = 16_384;
+    let limits = ResourceLimits::with_max_memory_mib(ceiling).unwrap();
+    let memory = |memory_mib| SandboxResources {
+        vcpu: None,
+        memory_mib: Some(memory_mib),
+        disk_mib: None,
+    };
+    let create = |memory_mib| {
+        let mut request = create_request_with_auto_lifecycle(None);
+        request.resources = Some(memory(memory_mib));
+        request
+    };
+    let update = |memory_mib| UpdateSandboxRequest {
+        metadata: None,
+        resources: Some(memory(memory_mib)),
+        network_policy: None,
+        auto_lifecycle: None,
+    };
+
+    prepare_native_create_request(create(ceiling), limits).unwrap();
+    validate_update_request(&update(ceiling), limits).unwrap();
+    for refused in [
+        prepare_native_create_request(create(ceiling + 1), limits).map(|_| ()),
+        validate_update_request(&update(ceiling + 1), limits),
+    ] {
+        let (status, envelope) = error_envelope(refused.unwrap_err()).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(envelope.code, PublicErrorCode::InvalidRequest);
+        assert!(!envelope.retryable);
+        assert_eq!(envelope.details, field_detail("resources.memory_mib"));
+        assert_eq!(
+            envelope.message,
+            format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {ceiling}")
+        );
+    }
 }
 
 #[tokio::test]
@@ -3030,6 +3121,7 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
         None,
         None,
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .expect("native create should be admitted");
@@ -3045,8 +3137,14 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
 async fn native_create_rejects_egress_forward_rules() {
     let mut request = create_request_with_auto_lifecycle(None);
     request.network_policy = Some(crate::test_support::policy_with_egress_forward_rule());
-    let (status, envelope) =
-        error_envelope(prepare_native_create_request(request).unwrap_err()).await;
+    let (status, envelope) = error_envelope(
+        prepare_native_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap_err(),
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         envelope.message,
@@ -3064,7 +3162,11 @@ fn native_create_accepts_explicit_empty_forward_rules() {
         }
     }))
     .unwrap();
-    prepare_native_create_request(request).unwrap();
+    prepare_native_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -3077,7 +3179,14 @@ async fn native_update_rejects_egress_forward_rules() {
         }),
         auto_lifecycle: None,
     };
-    let (status, envelope) = error_envelope(validate_update_request(&request).unwrap_err()).await;
+    let (status, envelope) = error_envelope(
+        validate_update_request(
+            &request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap_err(),
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         envelope.message,

@@ -461,9 +461,12 @@ impl SandboxManagerService {
             let cgroup_memory_mib = match req.memory_mib {
                 Some(guest_memory_mib) => {
                     let policy = Self::node_sandbox_memory_policy(&mut node_client).await?;
-                    let limit = self
-                        .resolve_sandbox_memory_policy(guest_memory_mib, policy)
-                        .cgroup_memory_mib;
+                    let resolved = self.resolve_sandbox_memory_policy(guest_memory_mib, policy);
+                    resolved.report_clamp(
+                        &sandbox.id,
+                        crate::metrics::sandbox::memory_clamp::MemoryClampOperation::Update,
+                    );
+                    let limit = resolved.cgroup_memory_mib;
                     Some(u32::try_from(limit).map_err(|_| {
                         Status::internal(format!("sandbox cgroup memory exceeds u32: {limit} MiB"))
                     })?)

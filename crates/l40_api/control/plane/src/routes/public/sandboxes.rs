@@ -20,6 +20,7 @@ use axum::{
 };
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_postgres_pool::Db;
+use pplx_space_public_api::limits::ResourceLimits;
 use pplx_space_public_api::{
     ConditionStatus, CreateSandboxRequest, OperationId, OperationKind, OperationState,
     OperationTargetType, PageCursor, PublicErrorCode, PublicOperationRecord, PublicPage,
@@ -128,6 +129,7 @@ pub async fn create_sandbox(
             .native_sandbox_limits
             .for_create(org.id, owner.is_some().then_some(actor.id)),
         Some(&state.inline_lifecycle),
+        state.sandbox_resource_limits,
     )
     .await?;
 
@@ -239,8 +241,9 @@ pub(crate) async fn create_native_sandbox_operation(
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
+    resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
-    let (request, mut fingerprint) = prepare_native_create_request(request)?;
+    let (request, mut fingerprint) = prepare_native_create_request(request, resource_limits)?;
     if let Some(profiles) = federated_create
         .as_ref()
         .and_then(|context| context.egress_profiles.as_ref())
@@ -650,11 +653,12 @@ enum NativeCreatePoolPlan<'a> {
 
 fn prepare_native_create_request(
     mut request: CreateSandboxRequest,
+    resource_limits: ResourceLimits,
 ) -> Result<(CreateSandboxRequest, RequestFingerprint), PublicApiError> {
     let idle_timeout_secs = request
         .idle_timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
-    pplx_space_public_api::limits::validate_create_request(&request)
+    pplx_space_public_api::limits::validate_create_request(&request, resource_limits)
         .map_err(PublicApiError::request_limit)?;
     if let Some(policy) = &request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
@@ -877,7 +881,7 @@ pub async fn update_sandbox(
     PublicJson(request): PublicJson<UpdateSandboxRequest>,
 ) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
-    validate_update_request(&request)?;
+    validate_update_request(&request, state.sandbox_resource_limits)?;
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
     let fingerprint = update_request_fingerprint(sandbox_id, &request)?;
@@ -1286,7 +1290,10 @@ async fn sandbox_operation_response(
     })
 }
 
-fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicApiError> {
+fn validate_update_request(
+    request: &UpdateSandboxRequest,
+    resource_limits: ResourceLimits,
+) -> Result<(), PublicApiError> {
     if request
         .resources
         .as_ref()
@@ -1302,7 +1309,7 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
     {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
     }
-    pplx_space_public_api::limits::validate_update_request(request)
+    pplx_space_public_api::limits::validate_update_request(request, resource_limits)
         .map_err(PublicApiError::request_limit)
 }
 
