@@ -209,6 +209,13 @@ pub(super) fn open_parts(sandbox: &File, name: &str) -> Result<Option<(File, Fil
 /// Classify by lineage. Anything else, such as a clone of an older instance
 /// or a subvolume planted under the name, is refused rather than guessed at.
 pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState, Status> {
+    lineage(instance, clone)?.ok_or_else(|| {
+        Status::failed_precondition("attempt disk isn't related to this sandbox's instance")
+    })
+}
+
+/// `None` only for subvolumes outside one lineage: a failed lookup is an error.
+fn lineage(instance: &File, clone: &File) -> Result<Option<AttemptDiskState>, Status> {
     let info = |directory: &File| {
         artifact_fs::btrfs::info(directory)
             .map(|(_, info)| info)
@@ -217,17 +224,15 @@ pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState
             })
     };
     let (instance, clone) = (info(instance)?, info(clone)?);
-    match (instance.uuid, clone.uuid) {
+    Ok(match (instance.uuid, clone.uuid) {
         (Some(instance_uuid), Some(_)) if clone.parent_uuid == Some(instance_uuid) => {
-            Ok(AttemptDiskState::Pending)
+            Some(AttemptDiskState::Pending)
         }
         (Some(_), Some(clone_uuid)) if instance.parent_uuid == Some(clone_uuid) => {
-            Ok(AttemptDiskState::Committed)
+            Some(AttemptDiskState::Committed)
         }
-        _ => Err(Status::failed_precondition(
-            "attempt disk isn't related to this sandbox's instance",
-        )),
-    }
+        _ => None,
+    })
 }
 
 fn require_disk(clone: &File, name: &str, kind: CloneDisk) -> Result<(), Status> {
@@ -411,7 +416,11 @@ pub(super) fn refuse_instance_trial_in(sandbox: &File) -> Result<(), Status> {
         let Some(clone) = directory(&snapshots, &name)? else {
             continue;
         };
-        if state_of(&instance, &clone).is_ok()
+        let subvolume =
+            |dir: &File| artifact_fs::btrfs::is_subvolume(dir).map_err(artifact_fs::error);
+        if subvolume(&instance)?
+            && subvolume(&clone)?
+            && lineage(&instance, &clone)?.is_some()
             && !artifact_fs::btrfs::is_readonly(&clone).map_err(artifact_fs::error)?
         {
             return Err(Status::failed_precondition(format!(
