@@ -342,29 +342,21 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
     let Some(row_environment) = row_execution.and_then(|e| e.environment()) else {
         return Ok(());
     };
-    // An absent `runtime.json` reads as legacy, and so does a legacy
-    // `snapshot.json` the reader can't take, as adoption did before it read
-    // either. A `runtime.json` that can't be read or parsed refuses, since
-    // adopting records the checkpoint without reading it again.
-    let runtime = snapshot_dir.join("runtime.json");
-    let checkpoint = match checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()) {
-        Err(
-            RuntimeArtifactReadError::Read { path, .. }
-            | RuntimeArtifactReadError::Parse { path, .. },
-        ) if path != runtime => return Ok(()),
-        Err(RuntimeArtifactReadError::Snapshot { .. }) => return Ok(()),
-        result => result,
-    }
-    .map_err(|error| {
-        let message = format!(
-            "read the environment of the checkpoint under {}: {error}",
-            snapshot_dir.display()
-        );
-        match error {
-            RuntimeArtifactReadError::Read { .. } => Status::unavailable(message),
-            _ => Status::failed_precondition(message),
-        }
-    })?;
+    // The reader takes an absent sidecar or an unversioned legacy
+    // `snapshot.json` as legacy. Any other read or parse failure refuses, as
+    // restore does, since adopting records the checkpoint without reading it
+    // again.
+    let checkpoint =
+        checkpoint_execution_metadata(&snapshot_dir.to_string_lossy()).map_err(|error| {
+            let message = format!(
+                "read the environment of the checkpoint under {}: {error}",
+                snapshot_dir.display()
+            );
+            match error {
+                RuntimeArtifactReadError::Read { .. } => Status::unavailable(message),
+                _ => Status::failed_precondition(message),
+            }
+        })?;
     match checkpoint.execution().environment() {
         Some(producer) if producer != row_environment && upgrade_marked()? => {
             Err(Status::failed_precondition(format!(

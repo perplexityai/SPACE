@@ -682,11 +682,41 @@ fn a_superseded_canonical_checkpoint_is_refused_for_adoption() {
     std::fs::write(corrupt.path().join("runtime.json"), b"{").unwrap();
     let refused = refuse_superseded_checkpoint(corrupt.path(), Some(&e1), marked).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
-    // Without `runtime.json`, a legacy `snapshot.json` the reader can't take
-    // adopts as before.
+    // Without `runtime.json`, a `snapshot.json` that can't be read or
+    // parsed isn't taken for legacy either.
     let sidecar = tempfile::tempdir().unwrap();
     std::fs::write(sidecar.path().join("snapshot.json"), b"{").unwrap();
-    refuse_superseded_checkpoint(sidecar.path(), Some(&e1), marked).unwrap();
+    let refused = refuse_superseded_checkpoint(sidecar.path(), Some(&e1), marked).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    let unreadable_sidecar = tempfile::tempdir().unwrap();
+    std::fs::create_dir(unreadable_sidecar.path().join("snapshot.json")).unwrap();
+    let unreadable =
+        refuse_superseded_checkpoint(unreadable_sidecar.path(), Some(&e1), marked).unwrap_err();
+    assert_eq!(unreadable.code(), tonic::Code::Unavailable, "{unreadable}");
+    // A versioned `snapshot.json` that fails validation isn't legacy.
+    let versioned = tempfile::tempdir().unwrap();
+    std::fs::write(
+        versioned.path().join("snapshot.json"),
+        br#"{"version": 2, "name": "f-10m-example"}"#,
+    )
+    .unwrap();
+    let refused = refuse_superseded_checkpoint(versioned.path(), Some(&e1), marked).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    // A scheduled legacy sidecar holds only its name, type and timestamp, and
+    // reads as the legacy environment, which adopts as before.
+    let legacy = tempfile::tempdir().unwrap();
+    std::fs::write(
+        legacy.path().join("snapshot.json"),
+        br#"{
+            "sandbox_id": "sandbox-1",
+            "name": "f-10m-example",
+            "type": "full",
+            "retention_tier": "10m",
+            "timestamp": "2026-06-13T00:00:00Z"
+        }"#,
+    )
+    .unwrap();
+    refuse_superseded_checkpoint(legacy.path(), Some(&e1), || Ok(false)).unwrap();
 }
 
 /// A backup or eviction reupload that's the first operation on a row an
