@@ -451,6 +451,17 @@ pub struct CreateSandboxRequest {
     /// via the admin surface. Not exposed on the public or ECW/E2B surfaces.
     #[serde(default)]
     pub node_pool: Option<NodePoolName>,
+    /// Optional NVIDIA GPU count requested for this sandbox (`1..=8`).
+    /// Orthogonal to `runtime`: any GPU-capable runtime on the Kubernetes
+    /// substrate can attach GPUs; warm-pool adoption is bypassed when set.
+    #[serde(default)]
+    pub gpu_count: Option<u32>,
+    /// Optional Kueue LocalQueue name override for GPU admission.
+    #[serde(default)]
+    pub gpu_queue_name: Option<String>,
+    /// Optional Kubernetes PriorityClass override for GPU admission.
+    #[serde(default)]
+    pub gpu_priority_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

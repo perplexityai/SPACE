@@ -974,6 +974,9 @@ pub(crate) fn controller_create_request(
         // Placement pin carried from the operator (admin) create surface; the
         // public API never sets it.
         node_pool,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
     }
 }
 

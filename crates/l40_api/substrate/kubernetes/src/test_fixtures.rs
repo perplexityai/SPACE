@@ -2198,6 +2198,7 @@ pub mod adapter_characterization_tests {
                 command_ready_wait: None,
                 volume_encryption: false,
                 node_pool: None,
+                gpu: None,
                 client_id: None,
             }
         }
