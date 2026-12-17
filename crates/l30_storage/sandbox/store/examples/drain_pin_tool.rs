@@ -1,13 +1,25 @@
 //! One-time drain pin tool: a committed operator example, not part of any
-//! service. An operator runs it once per v2 node in `drained` or
-//! `terminating`, under the deployment's change approval. Its window is
-//! guaranteed only while nothing has requested `:terminate` for the node, so
-//! a node that may have candidates is pinned at `drained` and `:terminate`
-//! is requested by hand afterwards; a node already `terminating` can still be
-//! pinned, promptly, while the tool accepts it. Once the controller lets the
-//! node go, the tool refuses it, and its rows that are still unordered and
-//! unpinned keep refusing wakes. See "Pin captures after a v2 drain" in
-//! `docs/troubleshooting.md`.
+//! service. An operator runs it once per v2 node, under the deployment's
+//! change approval, while the node is `draining` and its stored report
+//! holds a sandbox unrecorded because "a wake refuses unordered captures":
+//! the controller never records such a sandbox, so the node never reaches
+//! `drained` without the pin, and the pin is what lets the drain finish.
+//! On a `draining` node the report is open by definition; each candidate
+//! must be listed in `evacuated` with the capture the tool pins and in
+//! `unrecorded` with exactly the store's unordered hold for that capture
+//! (`evacuation_verdict::unordered_held`), and in neither `pending` nor
+//! `blocked`. Another unrecorded reason is no candidate: it is listed and
+//! left alone. The report must be this drain's and at most
+//! [`REPORT_FRESH_SECS`] old. Undraining the node without pinning leaves
+//! these sandboxes refusing wakes.
+//!
+//! A node already `drained` or `terminating` (its report finished) is
+//! accepted too, as before. Its window is guaranteed only while nothing has
+//! requested `:terminate` for the node; a node already `terminating` can
+//! still be pinned, promptly, while the tool accepts it. Once the controller
+//! lets the node go, the tool refuses it, and its rows that are still
+//! unordered and unpinned keep refusing wakes. See "Pin captures after a v2
+//! drain" in `docs/troubleshooting.md`.
 //!
 //! Pins a `suspended`, unpinned sandbox whose restore refuses as unordered
 //! to the full suspend capture its own v2 node took during the drain,
@@ -23,16 +35,21 @@
 //!   locations, re-proves under them, refuses any drift from the allowlist's
 //!   evidence, pins through the store while the locks are held, then verifies
 //!   that nothing the proof rests on moved and the restore selector picks the
-//!   pinned capture. Every row's end is journaled; a stop doesn't undo a pin
-//!   that committed. A node that moved from `drained` to `terminating` since
-//!   the dry run is no drift; a row that no longer names the node is
-//!   refused, and the run goes on.
+//!   pinned capture. On a `draining` node it then asks the evacuation
+//!   verdict the controller records by, for the reported capture, and
+//!   journals the answer; a pin it still holds for is kept and reported.
+//!   Every row's end is journaled; a stop doesn't undo a pin that committed.
+//!   A node that moved from `draining` to `drained` to `terminating` since
+//!   the dry run is no drift; one that left the drain stops the run. A row
+//!   that no longer names the node is refused, and the run goes on.
 //!
-//! Exit status: 0 when the run left nothing refused or unpinned, 2 when it
-//! finished with a candidate refused or left unpinned (or, for a dry run,
-//! the node failing its own checks), 1 on an error or a stop. A `pin` run's
-//! 0 covers only its allowlist; only a dry run's 0 says the node has no
-//! candidate left.
+//! Exit status: 0 when the run left nothing refused, unpinned or still held,
+//! 2 when it finished with a candidate refused or left unpinned, or a pin
+//! the evacuation verdict still holds for (or, for a dry run, the node
+//! failing its own checks), 1 on an error or a stop. A `draining` node's
+//! open entries for other sandboxes, and its rows that are no candidate,
+//! don't count. A `pin` run's 0 covers only its allowlist; only a dry run's
+//! 0 says the node has no candidate left.
 //!
 //! The connection string comes from `DRAIN_PIN_DATABASE_URL` and is never
 //! printed.
@@ -49,6 +66,9 @@ use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::capture_registered_at;
+use pplx_space_sandbox_store::drain_terminate::evacuation_verdict::{
+    EvacuationVerdict, ReportedEvacuation, evacuation_verdicts, unordered_held,
+};
 use pplx_space_sandbox_store::drain_terminate::pin_repair::MAX_REPAIR_BATCH;
 use pplx_space_sandbox_store::restore_pin;
 use pplx_space_sandbox_store::restore_source::{
@@ -72,6 +92,15 @@ const STATEMENT_TIMEOUT_MS: u32 = 5_000;
 const LOCK_TIMEOUT_MS: u32 = 2_000;
 const IDLE_IN_TX_TIMEOUT_MS: u32 = 30_000;
 const HEADER: &str = "# drain_pin_tool allowlist v2";
+/// How old, by the database clock, a `draining` node's stored report may be.
+/// The v2 loop calls a draining node and stores its whole report on every
+/// tick: every 5 s (`node_drain::DEFAULT_TICK`), each tick bounded by its
+/// endpoint lookup (30 s) and `DrainNode` call (60 s), so a report the loop
+/// still stores is at most about 95 s old. A tick whose call is aborted,
+/// fails or whose cordon finds another Node stores nothing; 300 s leaves room
+/// for a few of those before a report reads stale. A stale one may predate
+/// what the controller now holds the sandbox for, so the node is refused.
+const REPORT_FRESH_SECS: i64 = 300;
 
 fn err(msg: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
     let msg: String = msg.into();
@@ -99,6 +128,37 @@ struct NodeFacts {
     /// `drain_status.report.evacuated` as stored: SQL NULL when the key is
     /// absent, JSON `null` when it is null.
     evacuated: Option<Value>,
+    /// `drain_status.report.pending`, `.blocked` and `.unrecorded`, as
+    /// stored, read like `evacuated`.
+    pending: Option<Value>,
+    blocked: Option<Value>,
+    unrecorded: Option<Value>,
+    /// `drain_status.generation` as stored, and the generation the drain
+    /// that started at `drain_started_at` wrote (`start_v2_drain`).
+    generation: Option<Value>,
+    drain_generation: Option<i64>,
+    /// The report's `reported_at`, when it has one ([`node_facts`]); the
+    /// drain's start in Unix seconds; the database clock's now.
+    reported_at: Option<i64>,
+    drain_started_secs: Option<i64>,
+    db_now: i64,
+}
+
+/// One `drain_status.report.unrecorded` entry (`StoredV2Unrecorded`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unrecorded {
+    sandbox_id: String,
+    reason: String,
+}
+
+/// The entries of a stored report list: an absent list is empty, as
+/// `StoredV2Report` defaults it; one that isn't an array is malformed.
+fn list(v: &Option<Value>) -> Result<&[Value], ()> {
+    match v {
+        None => Ok(&[]),
+        Some(Value::Array(entries)) => Ok(entries),
+        Some(_) => Err(()),
+    }
 }
 
 /// One `drain_status.report.evacuated` entry (`StoredV2Evacuated`).
@@ -133,6 +193,125 @@ impl NodeFacts {
             .collect()
     }
 
+    /// The node is still `draining`: its report is by definition not
+    /// finished, and each candidate must be the one the controller holds
+    /// for the unordered refusal ([`Self::draining_hold`]).
+    fn draining(&self) -> bool {
+        self.drain_phase.as_deref() == Some("draining")
+    }
+
+    /// The report's unrecorded entries; malformed as for `evacuated`.
+    fn unrecorded(&self) -> Result<Vec<Unrecorded>, ()> {
+        list(&self.unrecorded)?
+            .iter()
+            .map(|e| {
+                let field = |k: &str| e.get(k).and_then(Value::as_str).ok_or(());
+                Ok(Unrecorded {
+                    sandbox_id: field("sandbox_id")?.to_owned(),
+                    reason: field("reason")?.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// The open lists' lengths: pending, blocked, unrecorded.
+    fn open_counts(&self) -> (usize, usize, usize) {
+        let n = |v: &Option<Value>| list(v).map_or(0, <[Value]>::len);
+        (n(&self.pending), n(&self.blocked), n(&self.unrecorded))
+    }
+
+    /// The stored report's age by the database clock, when it has a stamp.
+    fn report_age_secs(&self) -> Option<i64> {
+        self.has_report
+            .then_some(self.reported_at)
+            .flatten()
+            .map(|at| self.db_now.saturating_sub(at))
+    }
+
+    /// The stored report is this drain's: `start_v2_drain` rewrote
+    /// `drain_status` whole with the generation of the drain that started
+    /// at `drain_started_at`, and the loop stores a report only under the
+    /// row's current generation, stamped by the same clock after the start.
+    fn report_is_this_drains(&self) -> bool {
+        let generation = self.generation.as_ref().and_then(Value::as_i64);
+        generation.is_some()
+            && generation == self.drain_generation
+            && matches!(
+                (self.reported_at, self.drain_started_secs),
+                (Some(at), Some(start)) if at >= start
+            )
+    }
+
+    /// Why `sb`, on a `draining` node, isn't the candidate the tool pins:
+    /// the stored report must hold it unrecorded for exactly the unordered
+    /// refusal of the capture its `evacuated` entry names, and list it
+    /// neither pending nor blocked. The second value is whether the row is
+    /// no candidate at all: unrecorded for another reason, or not
+    /// unrecorded; the tool leaves those alone and they don't fail a dry
+    /// run.
+    fn draining_hold(&self, sb: SandboxId) -> (Vec<String>, bool) {
+        let mut r = Vec::new();
+        let id = sb.to_string();
+        let sbu = sb.as_uuid();
+        let names = |e: &Value| {
+            e.get("sandbox_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                == Some(sbu)
+        };
+        if list(&self.pending).is_ok_and(|l| l.iter().any(names)) {
+            r.push("report_lists_pending".to_owned());
+        }
+        // A blocked entry is node-wide and carries only a reason; one that
+        // names the sandbox, by a field or in its text, is about it.
+        if list(&self.blocked).is_ok_and(|l| {
+            l.iter().any(|e| {
+                names(e)
+                    || e.get("reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains(&id))
+            })
+        }) {
+            r.push("report_lists_blocked".to_owned());
+        }
+        let Ok(unrecorded) = self.unrecorded() else {
+            r.push("node_report_malformed".to_owned());
+            return (r, false);
+        };
+        let mine: Vec<&Unrecorded> = unrecorded
+            .iter()
+            .filter(|u| Uuid::parse_str(&u.sandbox_id).ok() == Some(sbu))
+            .collect();
+        let evacuated: Vec<Evacuated> = self
+            .evacuated()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.sandbox_id == sbu)
+            .collect();
+        if mine.is_empty() {
+            r.push("report_not_unrecorded".to_owned());
+            return (r, true);
+        }
+        let held = match evacuated.as_slice() {
+            [e] if e.artifact_kind == "full" => Some(unordered_held(e.artifact_id)),
+            _ => None,
+        };
+        let other: Vec<&&Unrecorded> = mine
+            .iter()
+            .filter(|u| held.as_deref() != Some(u.reason.as_str()))
+            .collect();
+        if held.is_none() {
+            r.push("report_evacuated_entry_not_one_full".to_owned());
+        }
+        if !other.is_empty() {
+            for u in &other {
+                r.push(format!("unrecorded_other_hold({:?})", u.reason));
+            }
+            return (r, true);
+        }
+        (r, false)
+    }
+
     fn refusals(&self) -> Vec<String> {
         let mut r = Vec::new();
         if self.drain_engine.as_deref() != Some("v2") {
@@ -140,8 +319,13 @@ impl NodeFacts {
         }
         // `terminating` too: a rollout may request `:terminate` as soon as
         // the node shows `drained`, and the row keeps the drain's columns
-        // and stored report until the controller lets the node go.
-        if !matches!(self.drain_phase.as_deref(), Some("drained" | "terminating")) {
+        // and stored report until the controller lets the node go. And
+        // `draining`: a node whose report holds a sandbox for the unordered
+        // refusal never finishes without the pin.
+        if !matches!(
+            self.drain_phase.as_deref(),
+            Some("draining" | "drained" | "terminating")
+        ) {
             r.push(format!(
                 "node_not_drained_or_terminating({})",
                 self.drain_phase.as_deref().unwrap_or("none")
@@ -152,12 +336,28 @@ impl NodeFacts {
         }
         if !self.has_report {
             r.push("node_report_missing".to_owned());
+        } else if self.draining() {
+            if !self.report_is_this_drains() {
+                r.push("node_report_not_this_drain".to_owned());
+            } else if let Some(age) = self.report_age_secs()
+                && !(0..=REPORT_FRESH_SECS).contains(&age)
+            {
+                r.push(format!("node_report_stale({age}s)"));
+            }
+            if [&self.pending, &self.blocked, &self.unrecorded]
+                .iter()
+                .any(|l| list(l).is_err())
+                || self.unrecorded().is_err()
+            {
+                r.push("node_report_malformed".to_owned());
+            }
         } else if self.report_open != 0 {
             r.push("node_report_not_finished".to_owned());
         }
         if self.has_report && self.evacuated().is_err() {
             r.push("node_report_malformed".to_owned());
         }
+        r.dedup();
         if self.k8s_node_name.is_none() {
             r.push("node_k8s_name_missing".to_owned());
         }
@@ -168,9 +368,12 @@ impl NodeFacts {
 /// A present report is an object with the two stamps `StoredV2Report`
 /// requires, `reported_at` and `evacuated_grew_at`, each an `i64` the
 /// controller always writes: a JSON integer in range, never null. A null, a
-/// string or a fraction is no report the controller wrote. Finished means `pending`, `blocked` and `unrecorded` are empty
-/// (`StoredV2Report::finished`). The pin run reads it under its share lock
-/// on the node row.
+/// string or a fraction is no report the controller wrote. Finished means
+/// `pending`, `blocked` and `unrecorded` are empty
+/// (`StoredV2Report::finished`); a `draining` node's isn't, and is read
+/// list by list. The drain's generation and start mirror `start_v2_drain`'s
+/// expressions, and the clock is the database's, which stamps the report.
+/// The pin run reads it under its share lock on the node row.
 async fn node_facts(conn: &mut PgConnection, node: NodeId) -> R<Option<NodeFacts>> {
     Ok(sqlx::query_as::<_, NodeFacts>(sql!(
         "SELECT n.drain_engine, n.drain_phase, n.drain_started_at,
@@ -191,7 +394,21 @@ async fn node_facts(conn: &mut PgConnection, node: NodeId) -> R<Option<NodeFacts
                   + jsonb_array_length(COALESCE(n.drain_status -> 'report' -> 'unrecorded', '[]'::jsonb))
                   AS report_open,
                 nk.k8s_node_name,
-                n.drain_status -> 'report' -> 'evacuated' AS evacuated
+                n.drain_status -> 'report' -> 'evacuated' AS evacuated,
+                n.drain_status -> 'report' -> 'pending' AS pending,
+                n.drain_status -> 'report' -> 'blocked' AS blocked,
+                n.drain_status -> 'report' -> 'unrecorded' AS unrecorded,
+                n.drain_status -> 'generation' AS generation,
+                (EXTRACT(EPOCH FROM n.drain_started_at) * 1000000)::BIGINT AS drain_generation,
+                CASE WHEN jsonb_typeof(n.drain_status -> 'report' -> 'reported_at') = 'number'
+                     THEN CASE WHEN (n.drain_status -> 'report' ->> 'reported_at')::NUMERIC % 1 = 0
+                                AND (n.drain_status -> 'report' ->> 'reported_at')::NUMERIC
+                                    BETWEEN -9223372036854775808 AND 9223372036854775807
+                               THEN (n.drain_status -> 'report' ->> 'reported_at')::BIGINT
+                          END
+                END AS reported_at,
+                FLOOR(EXTRACT(EPOCH FROM n.drain_started_at))::BIGINT AS drain_started_secs,
+                FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT AS db_now
            FROM nodes n
            LEFT JOIN node_k8s nk ON nk.node_id = n.id
           WHERE n.id = $1"
@@ -295,6 +512,9 @@ struct Verdict {
     /// generation, which the post-write check measures against.
     snapshot: Option<SnapFacts>,
     generation: Option<i64>,
+    /// On a `draining` node: the report doesn't hold the row for the
+    /// unordered refusal, so it is no candidate ([`NodeFacts::draining_hold`]).
+    not_candidate: bool,
 }
 
 impl Verdict {
@@ -302,15 +522,21 @@ impl Verdict {
         self.refusals.is_empty() && self.evidence.is_some()
     }
 
+    fn status(&self) -> &'static str {
+        if self.eligible() {
+            "eligible"
+        } else if self.not_candidate {
+            "not_candidate"
+        } else {
+            "refused"
+        }
+    }
+
     fn line(&self, node: NodeId, d: Option<OffsetDateTime>) -> String {
         format!(
             "sandbox={} verdict={} node={node} drain_started_at={} evidence={} reasons={}",
             self.sandbox_id,
-            if self.eligible() {
-                "eligible"
-            } else {
-                "refused"
-            },
+            self.status(),
             d.map(ts).unwrap_or_else(|| "-".to_owned()),
             self.evidence.as_deref().unwrap_or("-"),
             if self.refusals.is_empty() {
@@ -338,6 +564,7 @@ async fn prove(
         row: None,
         snapshot: None,
         generation: None,
+        not_candidate: false,
     };
     let refuse = |v: &mut Verdict, r: &str| v.refusals.push(r.to_owned());
     let Some(nf) = nf else {
@@ -345,6 +572,11 @@ async fn prove(
         return Ok(v);
     };
     v.refusals.extend(nf.refusals());
+    if nf.draining() {
+        let (r, not_candidate) = nf.draining_hold(sb);
+        v.refusals.extend(r);
+        v.not_candidate = not_candidate;
+    }
     let d = nf.drain_started_at;
 
     // Row columns the store's pin state doesn't carry.
@@ -560,13 +792,16 @@ struct DryRun {
     drain_started_at: Option<OffsetDateTime>,
     node_refusals: Vec<String>,
     verdicts: Vec<Verdict>,
+    /// The node's facts as the run began, for its summary lines.
+    node: Option<NodeFacts>,
 }
 
 /// One read-only snapshot per candidate, so no transaction pins the
 /// primary's xmin across the batch. A `drain_started_at` that moves
 /// mid-run stops it. The candidates are the node's suspended, unpinned rows
 /// naming it as target or active node with a ready full suspend capture
-/// from it since the drain started; `ids` replaces them (tests only).
+/// from it since the drain started, and on a `draining` node only those its
+/// report lists unrecorded; `ids` replaces them (tests only).
 async fn dry_run(
     pool: &PgPool,
     node: NodeId,
@@ -575,6 +810,13 @@ async fn dry_run(
 ) -> R<DryRun> {
     let nf = node_facts(&mut *pool.acquire().await?, node).await?;
     let d = nf.as_ref().and_then(|n| n.drain_started_at);
+    let unrecorded: Option<Vec<Uuid>> = nf.as_ref().filter(|n| n.draining()).map(|n| {
+        n.unrecorded()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|u| Uuid::parse_str(&u.sandbox_id).ok())
+            .collect()
+    });
     let ids = match ids {
         Some(ids) => ids,
         None => {
@@ -592,12 +834,14 @@ async fn dry_run(
                            AND sn.artifact_origin = 'suspend'
                            AND sn.state = 'ready'
                            AND sn.timestamp >= $2)
+                    AND ($4::UUID[] IS NULL OR s.id = ANY($4::UUID[]))
                   ORDER BY s.id
                   LIMIT $3"
             ))
             .bind(node)
             .bind(d.unwrap_or(OffsetDateTime::UNIX_EPOCH))
             .bind(i64::try_from(max_candidates)?.saturating_add(1))
+            .bind(unrecorded)
             .fetch_all(pool)
             .await?
         }
@@ -620,8 +864,11 @@ async fn dry_run(
     }
     Ok(DryRun {
         drain_started_at: d,
-        node_refusals: nf.map_or_else(|| vec!["node_missing".to_owned()], |n| n.refusals()),
+        node_refusals: nf
+            .as_ref()
+            .map_or_else(|| vec!["node_missing".to_owned()], NodeFacts::refusals),
         verdicts,
+        node: nf,
     })
 }
 
@@ -771,6 +1018,9 @@ impl Journal {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Summary {
     pinned: usize,
+    /// Pinned on a `draining` node, and the controller's evacuation verdict
+    /// still holds the node for the row: counted in `pinned` too.
+    pinned_still_held: usize,
     pinned_then_woke: usize,
     refused: usize,
     /// Refused rows the re-proof found already pinned.
@@ -790,8 +1040,9 @@ impl Summary {
 
     fn line(&self, done: usize, of: usize) -> String {
         format!(
-            "# rows={done} of {of} pinned={} pinned_then_woke={} already_pinned={} refused={} refused_by_reason={}",
+            "# rows={done} of {of} pinned={} pinned_still_held={} pinned_then_woke={} already_pinned={} refused={} refused_by_reason={}",
             self.pinned,
+            self.pinned_still_held,
             self.pinned_then_woke,
             self.already_pinned,
             self.refused,
@@ -890,6 +1141,8 @@ fn check_batch(al: &Allowlist, batch: usize) -> R {
 /// How one allowlist row ended.
 enum RowEnd {
     Pinned,
+    /// Pinned on a `draining` node, but the evacuation verdict still holds.
+    PinnedStillHeld,
     Woke,
     Refused(Vec<String>),
     /// The run must stop: the error it ends with and the reasons.
@@ -963,6 +1216,11 @@ async fn pin_with(
         let (stop, reasons, error) = match ended {
             Ok(RowEnd::Pinned) => {
                 sum.pinned += 1;
+                continue;
+            }
+            Ok(RowEnd::PinnedStillHeld) => {
+                sum.pinned += 1;
+                sum.pinned_still_held += 1;
                 continue;
             }
             Ok(RowEnd::Woke) => {
@@ -1133,6 +1391,21 @@ async fn pin_row(
         .flatten(),
         _ => None,
     };
+    // On a `draining` node, the answer the controller's next tick records
+    // the evacuation by, for the capture the report names, which the proof
+    // tied to the pinned one.
+    let evacuation = if nf.as_ref().is_some_and(NodeFacts::draining) {
+        let reported = ReportedEvacuation {
+            sandbox_id: sb,
+            artifact_id: capture,
+        };
+        evacuation_verdicts(&mut *t1, node, &[reported])
+            .await?
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
     t1.commit().await?;
 
     let Some(after) = after else {
@@ -1207,9 +1480,34 @@ async fn pin_row(
     set(&mut rec, "verified", json!(true));
     set(&mut rec, "before", json!(progress.before));
     set(&mut rec, "after", json!(progress.after));
+    let held = match &evacuation {
+        Some(EvacuationVerdict::Holds(why)) => Some(why.clone()),
+        _ => None,
+    };
+    let verdict_text = evacuation.as_ref().map(|e| match e {
+        EvacuationVerdict::Released(reason) => format!("released({reason:?})"),
+        EvacuationVerdict::Holds(why) => format!("holds({why})"),
+    });
+    if let Some(text) = &verdict_text {
+        set(&mut rec, "evacuation_verdict", json!(text));
+    }
     journal.append(rec)?;
-    println!("sandbox={sb} pinned capture={capture}");
-    Ok(RowEnd::Pinned)
+    match (&verdict_text, held) {
+        (Some(text), Some(_)) => {
+            // Not undone: the pin is right; what still holds the node is
+            // for the operator to read.
+            println!("sandbox={sb} pinned capture={capture} evacuation_verdict={text} still_held");
+            Ok(RowEnd::PinnedStillHeld)
+        }
+        (Some(text), None) => {
+            println!("sandbox={sb} pinned capture={capture} evacuation_verdict={text}");
+            Ok(RowEnd::Pinned)
+        }
+        (None, _) => {
+            println!("sandbox={sb} pinned capture={capture}");
+            Ok(RowEnd::Pinned)
+        }
+    }
 }
 
 // ---------------------------------------------------------------- cli
@@ -1354,7 +1652,7 @@ async fn run(argv: &[String]) -> R<bool> {
         let mut journal = Journal::create(&jp)?;
         let s = pin(&pool, node, &al, &mut journal, a.batch).await?;
         println!("{}", s.line(al.rows.len(), al.rows.len()));
-        return Ok(s.refused == 0);
+        return Ok(s.refused == 0 && s.pinned_still_held == 0);
     }
     let out_path = a.allowlist_out.as_deref().map(private_path).transpose()?;
     let pool = connect(true).await?;
@@ -1365,18 +1663,51 @@ async fn run(argv: &[String]) -> R<bool> {
         d.map(ts).unwrap_or_else(|| "-".to_owned()),
         out.node_refusals.join(",")
     );
+    if let Some(nf) = out.node.as_ref() {
+        // A draining node's report is open by definition: what it still
+        // lists, for the operator, never a refusal by itself.
+        let (pending, blocked, unrecorded) = nf.open_counts();
+        println!(
+            "# drain_phase={} report_pending={pending} report_blocked={blocked} report_unrecorded={unrecorded} report_age_secs={}",
+            nf.drain_phase.as_deref().unwrap_or("none"),
+            nf.report_age_secs()
+                .map_or_else(|| "-".to_owned(), |a| a.to_string())
+        );
+        // Unrecorded entries no verdict covers: not candidates, left alone.
+        for u in nf.unrecorded().unwrap_or_default() {
+            let covered = out
+                .verdicts
+                .iter()
+                .any(|v| Uuid::parse_str(&u.sandbox_id).ok() == Some(v.sandbox_id.as_uuid()));
+            if !covered {
+                println!(
+                    "# not_candidate sandbox={} unrecorded_reason={:?}",
+                    u.sandbox_id, u.reason
+                );
+            }
+        }
+    }
     for v in &out.verdicts {
         println!("{}", v.line(node, d));
     }
     let eligible = out.verdicts.iter().filter(|v| v.eligible()).count();
+    let not_candidate = out
+        .verdicts
+        .iter()
+        .filter(|v| !v.eligible() && v.not_candidate)
+        .count();
     let mut by_reason = BTreeMap::new();
-    for v in out.verdicts.iter().filter(|v| !v.eligible()) {
+    for v in out
+        .verdicts
+        .iter()
+        .filter(|v| !v.eligible() && !v.not_candidate)
+    {
         count_reasons(&mut by_reason, &v.refusals);
     }
     println!(
-        "# candidates={} eligible={eligible} refused={} refused_by_reason={}",
-        out.verdicts.len(),
-        out.verdicts.len() - eligible,
+        "# candidates={} eligible={eligible} refused={} not_candidate={not_candidate} refused_by_reason={}",
+        out.verdicts.len() - not_candidate,
+        out.verdicts.len() - eligible - not_candidate,
         reasons_text(&by_reason)
     );
     if let Some(p) = &out_path {
@@ -1389,9 +1720,10 @@ async fn run(argv: &[String]) -> R<bool> {
 
 /// A dry run is complete, exit 0, only when the node lists no candidate and
 /// passes its own checks: a missing, undrained or unreported node with no
-/// candidate is not done.
+/// candidate is not done. A `draining` node's open report and the rows it
+/// lists that are no candidate ([`Verdict::not_candidate`]) don't count.
 fn dry_run_complete(out: &DryRun) -> bool {
-    out.verdicts.is_empty() && out.node_refusals.is_empty()
+    out.verdicts.iter().all(|v| v.not_candidate) && out.node_refusals.is_empty()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1876,11 +2208,13 @@ mod tests {
                 ),
                 "generation_above_max",
             ),
+            // `draining`, with the drained scene's report: no generation of
+            // this drain, and no unrecorded hold for the row.
             (
                 sql!(
                     "UPDATE nodes SET drain_phase = 'draining' WHERE id = $2 AND $1::UUID IS NOT NULL AND $3::UUID IS NOT NULL AND $4::UUID IS NOT NULL"
                 ),
-                "node_not_drained_or_terminating(draining)",
+                "node_report_not_this_drain",
             ),
             // Let go or undrained: every drain column cleared.
             (
@@ -2624,6 +2958,381 @@ mod tests {
         );
         let s = scene(p).await?;
         assert!(!dry_run_complete(&dry_run(p, s.node, None, 4).await?));
+        Ok(())
+    }
+
+    // ------------------------------------------------------ draining
+
+    /// Moves `n` into a v2 drain still `draining`, started 20 minutes ago,
+    /// with `drain_status` as `start_v2_drain` writes it and a report the
+    /// loop stored just now: open lists empty.
+    async fn draining(pool: &PgPool, n: NodeId) -> TestResult {
+        sqlx::query(sql!("UPDATE nodes SET drain_engine = 'v2', drain_phase = 'draining', drain_started_at = NOW() - INTERVAL '20 minutes' WHERE id = $1"))
+            .bind(n)
+            .execute(pool)
+            .await?;
+        sqlx::query(sql!("UPDATE nodes SET drain_status = jsonb_build_object('generation', (EXTRACT(EPOCH FROM drain_started_at) * 1000000)::BIGINT, 'deadline_at', FLOOR(EXTRACT(EPOCH FROM drain_started_at))::BIGINT, 'report', jsonb_build_object('reported_at', FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT, 'evacuated_grew_at', FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT, 'evacuated', '[]'::jsonb, 'pending', '[]'::jsonb, 'blocked', '[]'::jsonb, 'unrecorded', '[]'::jsonb)) WHERE id = $1"))
+            .bind(n)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Appends `{sandbox_id, reason, since}` to the report's `unrecorded`.
+    async fn unrecorded(pool: &PgPool, n: NodeId, sb: &str, reason: &str) -> TestResult {
+        sqlx::query(sql!("UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,unrecorded}', (drain_status -> 'report' -> 'unrecorded') || jsonb_build_array(jsonb_build_object('sandbox_id', $2::TEXT, 'reason', $3::TEXT, 'since', 1))) WHERE id = $1"))
+            .bind(n)
+            .bind(sb)
+            .bind(reason)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Appends `entry` to the report's list `key`.
+    async fn append(pool: &PgPool, n: NodeId, key: &str, entry: Value) -> TestResult {
+        sqlx::query(sql!("UPDATE nodes SET drain_status = jsonb_set(drain_status, ARRAY['report', $2::TEXT], COALESCE(drain_status -> 'report' -> $2::TEXT, '[]'::jsonb) || jsonb_build_array($3::JSONB)) WHERE id = $1"))
+            .bind(n)
+            .bind(key)
+            .bind(entry)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The draining scene: the node captured the sandbox and lists it
+    /// evacuated, and the controller holds it unrecorded for the
+    /// unordered refusal of that capture, as the evacuation verdict says.
+    async fn draining_scene(pool: &PgPool) -> TestResult<Scene> {
+        let host = host();
+        let n = node(pool, &host).await?;
+        let other = node(pool, &self::host()).await?;
+        draining(pool, n).await?;
+        let (sb, capture) = paused(pool, n, &host, true).await?;
+        report_evacuated(pool, n, sb, "full", capture).await?;
+        let held = reported_verdict(pool, n, sb, capture).await?;
+        let EvacuationVerdict::Holds(reason) = held else {
+            return Err(format!("the scene's verdict doesn't hold: {held:?}").into());
+        };
+        // The text the tool requires is the store's own verdict.
+        assert_eq!(reason, unordered_held(capture));
+        unrecorded(pool, n, &sb.to_string(), &reason).await?;
+        Ok(Scene {
+            node: n,
+            other,
+            sb,
+            capture,
+        })
+    }
+
+    async fn reported_verdict(
+        pool: &PgPool,
+        n: NodeId,
+        sb: SandboxId,
+        capture: Uuid,
+    ) -> TestResult<EvacuationVerdict> {
+        let reported = ReportedEvacuation {
+            sandbox_id: sb,
+            artifact_id: capture,
+        };
+        Ok(evacuation_verdicts(pool, n, &[reported])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or("no verdict")?)
+    }
+
+    /// A `draining` node whose report holds the sandbox for the unordered
+    /// refusal: the dry run lists it eligible while other sandboxes' open
+    /// entries leave the node passing, the pin applies, the wake selector
+    /// takes the pinned capture and the controller's verdict releases it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_node_pins_the_unordered_hold_and_the_verdict_releases() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let s = draining_scene(p).await?;
+        let others = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+        append(
+            p,
+            s.node,
+            "pending",
+            json!({"sandbox_id": others[0].to_string(), "wait": "hold"}),
+        )
+        .await?;
+        append(
+            p,
+            s.node,
+            "blocked",
+            json!({"reason": "a node-wide problem"}),
+        )
+        .await?;
+        unrecorded(
+            p,
+            s.node,
+            &others[1].to_string(),
+            "the node's suspend isn't projected onto the row yet",
+        )
+        .await?;
+        let run = dry_run(p, s.node, None, 16).await?;
+        assert!(run.node_refusals.is_empty(), "{:?}", run.node_refusals);
+        assert_eq!(run.verdicts.len(), 1);
+        let v = &run.verdicts[0];
+        assert_eq!(v.refusals, Vec::<String>::new(), "{}", v.line(s.node, None));
+        assert_eq!(v.status(), "eligible");
+        assert_eq!(
+            run.node.as_ref().map(NodeFacts::open_counts),
+            Some((1, 1, 2))
+        );
+        assert!(!dry_run_complete(&run));
+        let al = parse_allowlist(&allow_text(s.node, &run), s.node)?;
+        let mut j = Journal::create(&dir.join("j.jsonl"))?;
+        let sum = pin(p, s.node, &al, &mut j, 8).await?;
+        assert_eq!(counts(&sum), (1, 0, 0));
+        assert_eq!(sum.pinned_still_held, 0);
+        assert_eq!(current(p, s.sb).await?, Some(s.capture));
+        let RestoreSourceSelection::Selected(sel) = selection(p, s.sb).await? else {
+            return Err("selector did not select after the pin".into());
+        };
+        let art: Option<Uuid> = sqlx::query_scalar(sql!(
+            "SELECT local_artifact_id FROM snapshots WHERE id = $1"
+        ))
+        .bind(sel.snapshot_id.as_uuid())
+        .fetch_one(p)
+        .await?;
+        assert_eq!(art, Some(s.capture));
+        assert!(matches!(
+            reported_verdict(p, s.node, s.sb, s.capture).await?,
+            EvacuationVerdict::Released(_)
+        ));
+        let recs = journal(&dir.join("j.jsonl"))?;
+        let after = recs.last().ok_or("no journal")?;
+        assert_eq!(after["phase"], "after");
+        assert_eq!(after["evacuation_verdict"], "released(Durable)");
+        // Until the next tick records it, the report still lists it; the
+        // pinned row is no candidate left, and the open entries of others
+        // don't fail the node.
+        let again = dry_run(p, s.node, None, 16).await?;
+        assert!(again.verdicts.is_empty(), "{:?}", again.verdicts);
+        assert!(dry_run_complete(&again));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// An unrecorded entry with any other reason is no candidate: listed
+    /// with its reason, never pinned, and it doesn't fail the dry run.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_other_hold_is_no_candidate() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let s = draining_scene(p).await?;
+        let other = format!(
+            "a newer suspend upload may still need this node (reported artifact {})",
+            s.capture
+        );
+        sqlx::query(sql!("UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,unrecorded,0,reason}', to_jsonb($2::TEXT)) WHERE id = $1"))
+            .bind(s.node)
+            .bind(&other)
+            .execute(p)
+            .await?;
+        let run = dry_run(p, s.node, None, 16).await?;
+        assert!(run.node_refusals.is_empty(), "{:?}", run.node_refusals);
+        let v = run.verdicts.first().ok_or("no verdict")?;
+        assert_eq!(v.status(), "not_candidate", "{}", v.line(s.node, None));
+        assert!(
+            v.refusals
+                .contains(&format!("unrecorded_other_hold({other:?})")),
+            "{:?}",
+            v.refusals
+        );
+        assert!(dry_run_complete(&run));
+        assert!(parse_allowlist(&allow_text(s.node, &run), s.node).is_err());
+        assert_eq!(current(p, s.sb).await?, None);
+        Ok(())
+    }
+
+    /// The candidate itself still pending or blocked in the report: refused,
+    /// a candidate left.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_candidate_pending_or_blocked_is_refused() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        for (key, reason) in [
+            ("pending", "report_lists_pending"),
+            ("blocked", "report_lists_blocked"),
+        ] {
+            let s = draining_scene(p).await?;
+            let entry = if key == "pending" {
+                json!({"sandbox_id": s.sb.to_string(), "wait": "moving"})
+            } else {
+                json!({"reason": format!("sandbox {} is stuck", s.sb)})
+            };
+            append(p, s.node, key, entry).await?;
+            let run = dry_run(p, s.node, None, 16).await?;
+            assert!(run.node_refusals.is_empty(), "{:?}", run.node_refusals);
+            let v = run.verdicts.first().ok_or("no verdict")?;
+            assert_eq!(v.status(), "refused", "{key}");
+            assert!(
+                v.refusals.iter().any(|r| r == reason),
+                "{key}: {:?}",
+                v.refusals
+            );
+            assert!(!dry_run_complete(&run));
+        }
+        Ok(())
+    }
+
+    /// A stale report, one of another drain, or none refuses the node.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_report_must_be_fresh_and_this_drains() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let cases: &[(&'static str, &str)] = &[
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,reported_at}', to_jsonb(FLOOR(EXTRACT(EPOCH FROM NOW()))::BIGINT - 301)) WHERE id = $1"
+                ),
+                "node_report_stale",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{generation}', to_jsonb((drain_status ->> 'generation')::BIGINT - 1)) WHERE id = $1"
+                ),
+                "node_report_not_this_drain",
+            ),
+            // A new drain started since: its start, not the report's.
+            (
+                sql!(
+                    "UPDATE nodes SET drain_started_at = NOW() - INTERVAL '1 minute' WHERE id = $1"
+                ),
+                "node_report_not_this_drain",
+            ),
+            (
+                sql!(
+                    "UPDATE nodes SET drain_status = jsonb_set(drain_status, '{report,reported_at}', to_jsonb(FLOOR(EXTRACT(EPOCH FROM drain_started_at))::BIGINT - 1)) WHERE id = $1"
+                ),
+                "node_report_not_this_drain",
+            ),
+            (
+                sql!("UPDATE nodes SET drain_status = drain_status - 'report' WHERE id = $1"),
+                "node_report_missing",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (q, reason) in cases {
+            let s = draining_scene(p).await?;
+            sqlx::query(*q).bind(s.node).execute(p).await?;
+            let run = dry_run(p, s.node, Some(vec![s.sb]), 4).await?;
+            if !run.node_refusals.iter().any(|r| r.starts_with(reason)) || dry_run_complete(&run) {
+                failures.push(format!("{reason}: node {:?}", run.node_refusals));
+            }
+            if run.verdicts.first().is_none_or(Verdict::eligible) {
+                failures.push(format!("{reason}: row eligible"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    /// Between the dry run and the pin: an undrain stops the run with
+    /// nothing written; `draining` to `drained` is no drift.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_phase_drift_between_dry_run_and_pin() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let s = draining_scene(p).await?;
+        let al = allow(p, &s).await?;
+        assert_eq!(al.rows.len(), 1);
+        // `:undrain` of a v2 drain: the engine stays, the phase goes.
+        sqlx::query(sql!("UPDATE nodes SET drain_phase = NULL WHERE id = $1"))
+            .bind(s.node)
+            .execute(p)
+            .await?;
+        let mut j = Journal::create(&dir.join("undrained.jsonl"))?;
+        let e = pin(p, s.node, &al, &mut j, 8)
+            .await
+            .expect_err("an undrain stops");
+        assert!(
+            e.to_string().contains("node no longer passes its checks"),
+            "{e}"
+        );
+        assert_eq!(current(p, s.sb).await?, None);
+        let recs = journal(&dir.join("undrained.jsonl"))?;
+        assert_eq!(recs.last().ok_or("no journal")?["phase"], "stopped");
+        assert_eq!(recs.last().ok_or("no journal")?["pinned"], json!(false));
+
+        let s = draining_scene(p).await?;
+        let al = allow(p, &s).await?;
+        sqlx::query(sql!("UPDATE nodes SET drain_phase = 'drained', drain_status = jsonb_set(drain_status, '{report,unrecorded}', '[]'::jsonb) WHERE id = $1"))
+            .bind(s.node)
+            .execute(p)
+            .await?;
+        let mut j = Journal::create(&dir.join("drained.jsonl"))?;
+        let sum = pin(p, s.node, &al, &mut j, 8).await?;
+        assert_eq!(counts(&sum), (1, 0, 0));
+        assert_eq!(current(p, s.sb).await?, Some(s.capture));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A capture from before this drain started stays refused on a
+    /// `draining` node, though the report holds it for the unordered
+    /// refusal.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_capture_before_the_drain_is_refused() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let s = draining_scene(p).await?;
+        sqlx::query(sql!("UPDATE snapshots SET timestamp = NOW() - INTERVAL '30 minutes' WHERE sandbox_id = $1 AND local_artifact_id = $2"))
+            .bind(s.sb)
+            .bind(s.capture)
+            .execute(p)
+            .await?;
+        let v = verdict(p, &s).await?;
+        assert_eq!(v.status(), "refused");
+        assert!(
+            v.refusals
+                .iter()
+                .any(|r| r == "capture_registered_before_drain"),
+            "{:?}",
+            v.refusals
+        );
+        assert!(
+            v.refusals
+                .iter()
+                .any(|r| r == "capture_timestamp_before_drain")
+        );
+        Ok(())
+    }
+
+    /// A pin the verdict still holds after (here: the capture's location
+    /// isn't a storage URI a wake accepts, which the proof doesn't read) is
+    /// kept, journaled with the verdict and counted, so the run isn't 0.
+    #[tokio::test(flavor = "current_thread")]
+    async fn draining_pin_the_verdict_still_holds_is_reported() -> TestResult {
+        let db = pg_test_db().await?;
+        let p = &db.pool;
+        let dir = private_dir()?;
+        let s = draining_scene(p).await?;
+        sqlx::query(sql!("UPDATE snapshot_storage_locations SET storage_connection_string = 'not a storage uri' WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id = $1 AND local_artifact_id = $2)"))
+            .bind(s.sb)
+            .bind(s.capture)
+            .execute(p)
+            .await?;
+        let al = allow(p, &s).await?;
+        assert_eq!(al.rows.len(), 1);
+        let mut j = Journal::create(&dir.join("j.jsonl"))?;
+        let sum = pin(p, s.node, &al, &mut j, 8).await?;
+        assert_eq!(counts(&sum), (1, 0, 0));
+        assert_eq!(sum.pinned_still_held, 1);
+        assert_eq!(current(p, s.sb).await?, Some(s.capture));
+        let recs = journal(&dir.join("j.jsonl"))?;
+        let after = recs.last().ok_or("no journal")?;
+        assert_eq!(after["phase"], "after");
+        let text = after["evacuation_verdict"].as_str().unwrap_or_default();
+        assert!(text.starts_with("holds("), "{text}");
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
