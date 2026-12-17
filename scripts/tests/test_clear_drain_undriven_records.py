@@ -1163,8 +1163,8 @@ class ClearDrainUndrivenRecordsTests(unittest.TestCase):
                 self.setUp()
                 set_to = "UPDATE nodes SET {} = {} WHERE id = %s"
                 code, _, err = self.canary_with_older_report_changed(
-                    lambda: self.db.run(set_to.format(column, wrong), (NODE_ID,)),
-                    lambda: self.db.run(set_to.format(column, right), (NODE_ID,)),
+                    lambda c=column, v=wrong, q=set_to: self.db.run(q.format(c, v), (NODE_ID,)),
+                    lambda c=column, v=right, q=set_to: self.db.run(q.format(c, v), (NODE_ID,)),
                 )
                 self.assertEqual(code, 1)
                 self.assertIn("canary gate refused", err)
