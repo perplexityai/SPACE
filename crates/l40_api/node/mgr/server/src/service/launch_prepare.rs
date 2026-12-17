@@ -929,6 +929,10 @@ impl NodeManagerService {
                 .await?;
         if attempt_disk.is_none() {
             super::launch_source::refuse_pending_trial(sandbox_id).await?;
+        } else if req.rootfs_size_mb.is_some() {
+            return Err(Status::invalid_argument(
+                "an attempt disk keeps its origin's size, so rootfs_size_mb isn't allowed",
+            ));
         }
         let (cache_dir, rootfs_path) = match attempt_disk.as_ref().map(|disk| disk.clone_dir()) {
             Some(clone) => (clone.clone(), format!("{clone}/rootfs.ext4")),
@@ -955,12 +959,7 @@ impl NodeManagerService {
             std::path::Path::new(&rootfs_path),
             req.rootfs_size_mb,
         )?;
-        // An attempt resizes its own clone, so it needs no template.
-        if req.rootfs_size_mb.is_some()
-            && master_rootfs.is_none()
-            && !prepared_rootfs
-            && attempt_disk.is_none()
-        {
+        if req.rootfs_size_mb.is_some() && master_rootfs.is_none() && !prepared_rootfs {
             return Err(Status::invalid_argument(
                 "rootfs_size_mb requires a template rootfs",
             ));
@@ -1005,11 +1004,7 @@ impl NodeManagerService {
                 if let Some(disk) = attempt_disk.as_ref() {
                     // Revalidated under preparation ownership and changed only
                     // through its pinned descriptors.
-                    super::launch_source::prepare_pinned_clone(
-                        disk,
-                        uid,
-                        rootfs_size_mb.map(|mib| (mib, disk_layout)),
-                    )?;
+                    super::launch_source::prepare_pinned_clone(disk, uid)?;
                     super::trusted_paths::create_directory(Path::new(&snapshots_dir_b))?;
                 } else if prepared_rootfs {
                     // A privileged local builder committed this exact file while
@@ -1222,23 +1217,14 @@ fn resize_guest_disk(
     rootfs_size_mb: u32,
     layout: pplx_space_execution_spec::guest_image::GuestDiskLayout,
 ) -> Result<(), Status> {
+    let target_bytes = validate_rootfs_mib(rootfs_size_mb)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?
+        .as_bytes();
     let backing = crate::device_backing::Backing::require(
         crate::device_backing::Backing::open(Path::new(rootfs_path), true)
             .map_err(super::artifact_fs::error)?,
     )
     .map_err(super::artifact_fs::error)?;
-    resize_guest_backing(&backing, rootfs_size_mb, layout)
-}
-
-/// [`resize_guest_disk`] through an already opened backing.
-pub(super) fn resize_guest_backing(
-    backing: &crate::device_backing::Backing,
-    rootfs_size_mb: u32,
-    layout: pplx_space_execution_spec::guest_image::GuestDiskLayout,
-) -> Result<(), Status> {
-    let target_bytes = validate_rootfs_mib(rootfs_size_mb)
-        .map_err(|error| Status::invalid_argument(error.to_string()))?
-        .as_bytes();
     let current_bytes = backing
         .file
         .metadata()

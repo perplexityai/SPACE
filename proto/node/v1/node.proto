@@ -155,11 +155,16 @@ service NodeManager {
   // RestoreInstanceSnapshot it runs while the VM runs, and requires the VM's
   // rootfs to be that clone, so the running VM keeps its disk and the
   // displaced instance/ is left read-only under the clone's name, never
-  // written in place. A retry after the exchange reports already_committed.
-  // Only served when CloneCapabilitiesResponse.attempt_disk_launch is true.
+  // written in place. A retry after the exchange reports already_committed,
+  // and also finishes sealing the displaced copy, so repeat it until it
+  // succeeds. It fails with FAILED_PRECONDITION if a running VM's rootfs
+  // isn't instance/. Only served when
+  // CloneCapabilitiesResponse.attempt_disk_launch is true.
   rpc CommitAttemptDisk(CommitAttemptDiskRequest) returns (CommitAttemptDiskResponse);
   // Read-only: whether an attempt's disk clone is absent, pending (instance/
-  // is still the clone's origin), or committed by CommitAttemptDisk.
+  // is still the clone's origin), or committed by CommitAttemptDisk. Returns
+  // FAILED_PRECONDITION, not a state, when the clone isn't related to the
+  // current instance/, e.g. after a stopped restore replaced instance/.
   rpc InspectAttemptDisk(InspectAttemptDiskRequest) returns (InspectAttemptDiskResponse);
   // Get exclusive disk usage for a batch of sandboxes.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
@@ -968,7 +973,10 @@ message LaunchSandboxRequest {
 // CreateBtrfsSnapshot. node-manager derives the path from the id and refuses a
 // clone that's missing, read-only, not a snapshot of the current instance/, or
 // holds an encrypted disk. instance/ isn't opened or changed until
-// CommitAttemptDisk.
+// CommitAttemptDisk, and the clone keeps its origin's size (rootfs_size_mb is
+// refused). CreateBtrfsSnapshot makes this name only while the runtime is
+// stopped. While a writable clone exists, ordinary PrepareSandbox and
+// LaunchSandbox (cold or adopting) are refused until it's committed or deleted.
 message LaunchDiskSource {
   // Canonical lowercase hyphenated UUID.
   string attempt_id = 1;
@@ -1288,7 +1296,9 @@ enum AttemptDiskState {
   ATTEMPT_DISK_STATE_ABSENT = 1;
   // The clone is a snapshot of the current instance/.
   ATTEMPT_DISK_STATE_PENDING = 2;
-  // instance/ is the clone, and its origin sits under the clone's name.
+  // instance/ is the clone, and its origin sits under the clone's name. The
+  // exchange is done, but the origin may still be writable after a crash or a
+  // failed seal: repeat CommitAttemptDisk to seal it.
   ATTEMPT_DISK_STATE_COMMITTED = 3;
 }
 message InspectAttemptDiskResponse {

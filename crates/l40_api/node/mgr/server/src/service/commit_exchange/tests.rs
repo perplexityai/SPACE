@@ -205,6 +205,13 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     assert!(commit_in(&fx.sandbox, disk, booted).unwrap());
     assert!(commit_in(&fx.sandbox, disk, None).unwrap());
     resident_boots_from(&fx.sandbox, disk, booted).unwrap();
+    // A retry isn't confirmed for a VM running on anything but instance/.
+    let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
+    let elsewhere = file_identity(&displaced, ROOTFS).unwrap();
+    assert_eq!(
+        code(commit_in(&fx.sandbox, disk, elsewhere)),
+        tonic::Code::FailedPrecondition
+    );
     // The displaced E0 isn't running, so sbx-mgr may delete it.
     refuse_if_booted_from(booted, &fx.clone_path()).unwrap();
 
@@ -240,6 +247,33 @@ fn a_commit_interrupted_after_the_exchange_seals_on_retry() {
     assert!(commit_in(&fx.sandbox, &fx.disk, None).unwrap());
     assert!(btrfs::is_readonly(&displaced).unwrap());
     unmount(&jail);
+    fx.remove_subvolumes();
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn an_exchange_that_publishes_a_replaced_name_is_reverted_only_when_instance_is_known() {
+    let Some(fx) = Fixture::new() else { return };
+    let (name, snapshots, instance) = (fx.disk.snapshot_name(), fx.snapshots(), fx.instance());
+    let clone = fx.make_clone(false);
+    // A peer replaces the validated clone's name before the exchange.
+    std::fs::rename(fx.clone_path(), fx.root.join("snapshots/moved")).unwrap();
+    btrfs::create(&snapshots, name.as_ref()).unwrap();
+    let held = |dir: &str, name: &str| {
+        let parent = trusted_paths::open_directory(&fx.root.join(dir)).unwrap();
+        artifact_fs::directory(&parent, name.as_ref()).unwrap()
+    };
+    let replacement = held("snapshots", &name);
+    let result = exchange_published(&fx.sandbox, &snapshots, &name, &instance, &clone);
+    assert_eq!(code(result), tonic::Code::Aborted);
+    assert!(launch_source::same_subvolume(&fx.instance(), &instance).unwrap());
+    assert!(launch_source::same_subvolume(&held("snapshots", &name), &replacement).unwrap());
+    // Unless the name then holds the validated instance/, nothing is reverted.
+    let unknown = held("snapshots", "moved");
+    let result = exchange_published(&fx.sandbox, &snapshots, &name, &unknown, &clone);
+    assert_eq!(code(result), tonic::Code::Internal);
+    assert!(launch_source::same_subvolume(&fx.instance(), &replacement).unwrap());
+    assert!(launch_source::same_subvolume(&held("snapshots", &name), &instance).unwrap());
     fx.remove_subvolumes();
 }
 
@@ -431,19 +465,7 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
         tonic::Code::FailedPrecondition
     );
     launch_source::refuse_other_trial_clones(&fx.sandbox, &fx.disk).unwrap();
-    let layout = pplx_space_execution_spec::guest_image::GuestDiskLayout::default();
-    assert_eq!(
-        code(launch_source::prepare_pinned_clone_in(
-            &fx.sandbox,
-            &fx.disk,
-            4242,
-            Some((64, layout)),
-            Some(booted)
-        )),
-        tonic::Code::FailedPrecondition
-    );
-    launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242, None, Some(booted))
-        .unwrap();
+    launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242).unwrap();
     let owner =
         |path: &Path| std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap());
     assert_eq!(owner(&fx.clone_path()), 4242);

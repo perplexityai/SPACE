@@ -295,49 +295,25 @@ pub(super) async fn resolve_clone_dir(
 }
 
 /// Preparation's changes to an attempt clone. The clone is validated again
-/// and then resized and reowned only through its pinned descriptors, so a
-/// name replaced after validation can't redirect them. One trial disk per
-/// sandbox keeps the shared VM config bound to the disk it was prepared for.
-pub(super) fn prepare_pinned_clone(
-    disk: &AttemptDisk,
-    uid: u32,
-    resize: Option<(u32, pplx_space_execution_spec::guest_image::GuestDiskLayout)>,
-) -> Result<(), Status> {
+/// and then reowned only through its pinned descriptors, so a name replaced
+/// after validation can't redirect them. It's never resized: it keeps its
+/// origin's size. One trial disk per sandbox keeps the shared VM config bound
+/// to the disk it was prepared for.
+pub(super) fn prepare_pinned_clone(disk: &AttemptDisk, uid: u32) -> Result<(), Status> {
     let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-    // A stopped VM's rootfs bind outlives it until jail cleanup, so only a
-    // live runtime counts as running on the clone.
-    let id = disk.sandbox_id().to_string();
-    let booted = match super::runtime::firecracker_before_jail_rebuild(&id)? {
-        Some(_) => super::commit_exchange::jail_rootfs(&id)?,
-        None => None,
-    };
-    prepare_pinned_clone_in(&sandbox, disk, uid, resize, booted)
+    prepare_pinned_clone_in(&sandbox, disk, uid)
 }
 
 pub(super) fn prepare_pinned_clone_in(
     sandbox: &File,
     disk: &AttemptDisk,
     uid: u32,
-    resize: Option<(u32, pplx_space_execution_spec::guest_image::GuestDiskLayout)>,
-    booted: Option<super::commit_exchange::FileIdentity>,
 ) -> Result<(), Status> {
     let clone = open_pending_clone(sandbox, disk)?;
     refuse_other_trial_clones(sandbox, disk)?;
-    if resize.is_some()
-        && booted.is_some()
-        && booted == super::commit_exchange::file_identity(&clone, ROOTFS)?
-    {
-        return Err(Status::failed_precondition(format!(
-            "a VM runs on attempt disk {}; stop it before resizing",
-            disk.snapshot_name()
-        )));
-    }
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
         .map_err(artifact_fs::error)?;
-    if let Some((mib, layout)) = resize {
-        super::launch_prepare::resize_guest_backing(&rootfs, mib, layout)?;
-    }
     super::launch_prepare::validate_rootfs_file(&rootfs.file)?;
     trusted_paths::reown(&rootfs.file, uid)?;
     trusted_paths::reown(&clone, uid)?;

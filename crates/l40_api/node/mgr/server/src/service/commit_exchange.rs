@@ -61,32 +61,21 @@ pub(super) fn commit_in(
     let (already_committed, displaced) = match launch_source::state_of(&instance, &clone)? {
         // `clone` names the displaced copy, for instance after a crash
         // between the exchange and the seal.
-        AttemptDiskState::Committed => (true, clone),
+        AttemptDiskState::Committed => {
+            if booted.is_some() && booted != file_identity(&instance, ROOTFS)? {
+                return Err(Status::failed_precondition(format!(
+                    "the running VM doesn't boot from committed attempt disk {name}"
+                )));
+            }
+            (true, clone)
+        }
         AttemptDiskState::Pending => {
             if booted.is_none() || booted != file_identity(&clone, ROOTFS)? {
                 return Err(Status::failed_precondition(format!(
                     "the running VM doesn't boot from attempt disk {name}"
                 )));
             }
-            rustix::fs::renameat_with(
-                &snapshots,
-                OsStr::new(&name),
-                sandbox,
-                "instance",
-                rustix::fs::RenameFlags::EXCHANGE,
-            )
-            .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
-            sandbox.sync_all().map_err(artifact_fs::error)?;
-            snapshots.sync_all().map_err(artifact_fs::error)?;
-            // Renames act on names, so confirm the exchange published the
-            // validated clone before sealing anything.
-            let published =
-                artifact_fs::directory(sandbox, "instance".as_ref()).map_err(artifact_fs::error)?;
-            if !launch_source::same_subvolume(&published, &clone)? {
-                return Err(Status::internal(format!(
-                    "instance/ isn't attempt disk {name} after the exchange"
-                )));
-            }
+            exchange_published(sandbox, &snapshots, &name, &instance, &clone)?;
             // The pre-exchange `instance/` is now the displaced copy.
             (false, instance)
         }
@@ -96,6 +85,58 @@ pub(super) fn commit_in(
     };
     artifact_fs::btrfs::set_readonly(&displaced, true).map_err(artifact_fs::error)?;
     Ok(already_committed)
+}
+
+fn exchange(sandbox: &File, snapshots: &File, name: &str) -> Result<(), Status> {
+    rustix::fs::renameat_with(
+        snapshots,
+        OsStr::new(name),
+        sandbox,
+        "instance",
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
+    sandbox.sync_all().map_err(artifact_fs::error)?;
+    snapshots.sync_all().map_err(artifact_fs::error)
+}
+
+/// Exchange `name` into `instance/`, then prove both names hold what's
+/// expected. A name replaced after validation is swapped back only when the
+/// name then holds the validated `instance`, and the reversal is proven the
+/// same way. Anything unproven is left as found and reported as such.
+fn exchange_published(
+    sandbox: &File,
+    snapshots: &File,
+    name: &str,
+    instance: &File,
+    clone: &File,
+) -> Result<(), Status> {
+    let opened =
+        |parent: &File, entry: &str| artifact_fs::directory(parent, OsStr::new(entry)).ok();
+    let is = |held: &Option<File>, expected: &File| {
+        held.as_ref()
+            .is_some_and(|held| launch_source::same_subvolume(held, expected).unwrap_or(false))
+    };
+    let unproven = || {
+        Status::internal(format!(
+            "instance/ and attempt disk {name} are unproven after the exchange; left as found"
+        ))
+    };
+    exchange(sandbox, snapshots, name)?;
+    let (published, displaced) = (opened(sandbox, "instance"), opened(snapshots, name));
+    if is(&published, clone) && is(&displaced, instance) {
+        return Ok(());
+    }
+    let (Some(published), true) = (published, is(&displaced, instance)) else {
+        return Err(unproven());
+    };
+    exchange(sandbox, snapshots, name)?;
+    if !is(&opened(sandbox, "instance"), instance) || !is(&opened(snapshots, name), &published) {
+        return Err(unproven());
+    }
+    Err(Status::aborted(format!(
+        "attempt disk {name} was replaced before the exchange; reverted"
+    )))
 }
 
 /// A launch retry may adopt a resident VM only if it already runs on the
