@@ -555,6 +555,7 @@ export default function NodesPage() {
   const [nodesError, setNodesError] = useState<string | null>(null);
   const nodesReadTracker = useRef(new NodesReadTracker());
   const [drainCandidates, setDrainCandidates] = useState<NodeRow[] | null>(null);
+  const drainCandidatesRef = useRef<NodeRow[] | null>(null);
   const [loadingDrainCandidates, setLoadingDrainCandidates] = useState(false);
   const loadingDrainCandidatesRef = useRef(false);
   const [refreshingDrainCandidates, setRefreshingDrainCandidates] = useState(false);
@@ -785,8 +786,14 @@ export default function NodesPage() {
     suppressError = false,
   }: { showLoading?: boolean; suppressError?: boolean } = {}) => {
     const tasks: Promise<unknown>[] = [loadNodes({ showLoading, suppressError })];
-    if (triageTabRef.current === 'drain_candidates') {
-      tasks.push(loadDrainCandidates({ showLoading: false, suppressError }));
+    const onDrainCandidatesTab = triageTabRef.current === 'drain_candidates';
+    if (onDrainCandidatesTab || drainCandidatesRef.current !== null) {
+      tasks.push(
+        loadDrainCandidates({
+          showLoading: false,
+          suppressError: suppressError || !onDrainCandidatesTab,
+        }),
+      );
     }
     await Promise.all(tasks);
   };
@@ -827,6 +834,10 @@ export default function NodesPage() {
   useEffect(() => {
     loadingNodesRef.current = loadingNodes;
   }, [loadingNodes]);
+
+  useEffect(() => {
+    drainCandidatesRef.current = drainCandidates;
+  }, [drainCandidates]);
 
   useEffect(() => {
     loadingDrainCandidatesRef.current = loadingDrainCandidates;
