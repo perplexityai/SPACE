@@ -8,6 +8,7 @@ space_ts_library(
         "api.ts",
         "api-keys.ts",
         "auth.tsx",
+        "brand-config.ts",
         "console-access.ts",
         "console-auth.ts",
         "credential-rules.ts",

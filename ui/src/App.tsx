@@ -19,6 +19,7 @@ import NodeDetailPage from '@/app/dashboard/nodes/[id]/page';
 import OperationsPage from '@/app/dashboard/operations/page';
 import AuditPage from '@/app/dashboard/audit/page';
 import RateLimitsPage from '@/app/dashboard/rate-limits/page';
+import AccessPage from '@/app/dashboard/access/page';
 
 export default function App() {
   return (
@@ -35,12 +36,12 @@ export default function App() {
                 <Route path="/dashboard" component={DashboardPage} />
                 <Route path="/dashboard/orgs" component={OrgsPage} />
                 <Route path="/dashboard/orgs/:id">{(params) => <OrgDetailPage key={params.id} />}</Route>
-                <Route path="/dashboard/users" component={UsersPage} />
+                <Route path="/dashboard/users">{() => <UsersPage />}</Route>
                 <Route path="/dashboard/users/:id">{(params) => <UserDetailPage key={params.id} />}</Route>
-                <Route path="/dashboard/api-keys" component={ApiKeysPage} />
+                <Route path="/dashboard/api-keys">{() => <ApiKeysPage />}</Route>
                 <Route path="/dashboard/sandboxes" component={SandboxesPage} />
                 <Route path="/dashboard/sandboxes/:id">{(params) => <SandboxDetailRoute key={params.id} />}</Route>
-                <Route path="/dashboard/credential-rules" component={CredentialRulesPage} />
+                <Route path="/dashboard/credential-rules">{() => <CredentialRulesPage />}</Route>
                 <Route path="/dashboard/templates" component={TemplatesPageRoute} />
                 <Route path="/dashboard/templates/:name">{(params) => <TemplateDetailRoute key={params.name} />}</Route>
                 <Route path="/dashboard/nodes" component={NodesPage} />
@@ -48,6 +49,7 @@ export default function App() {
                 <Route path="/dashboard/operations" component={OperationsPage} />
                 <Route path="/dashboard/audit" component={AuditPage} />
                 <Route path="/dashboard/rate-limits" component={RateLimitsPage} />
+                <Route path="/dashboard/access">{() => <AccessPage />}</Route>
                 <Route>
                   <Redirect to="/dashboard" replace />
                 </Route>

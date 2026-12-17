@@ -1,10 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useState, ReactNode } from 'react';
 import { ApiError, authApi, fetchConsoleAuthMode, setConsoleAuthMode } from './api';
 import { ConsoleAccessProblem, ConsoleAuthMode, accessProblemForStatus } from './console-auth';
-import { Cluster, LoginResponse, MeResponse, Organization, Substrate, User } from './types';
+import { Cluster, ExternalIdentity, LoginResponse, MeResponse, Organization, Substrate, User } from './types';
 
 interface AuthContextType {
   user: User | null;
+  externalIdentity: ExternalIdentity | null;
   org: Organization | null;
   cluster: Cluster | null;
   substrate: Substrate | null;
@@ -25,6 +26,7 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType>({
   user: null,
+  externalIdentity: null,
   org: null,
   cluster: null,
   substrate: null,
@@ -42,6 +44,7 @@ const AuthContext = createContext<AuthContextType>({
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
+  const [externalIdentity, setExternalIdentity] = useState<ExternalIdentity | null>(null);
   const [org, setOrg] = useState<Organization | null>(null);
   const [cluster, setCluster] = useState<Cluster | null>(null);
   const [substrate, setSubstrate] = useState<Substrate | null>(null);
@@ -53,6 +56,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearSignedIn = () => {
     setUser(null);
+    setExternalIdentity(null);
     setOrg(null);
     setCluster(null);
     setSubstrate(null);
@@ -64,6 +68,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const signedIn = (me: MeResponse, current: Cluster | null) => {
       if (cancelled) return;
       setUser(me.user);
+      setExternalIdentity(me.external_identity ?? null);
       setOrg(me.org);
       setCluster(current);
       setSubstrate(me.substrate ?? null);
@@ -142,11 +147,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const data = await authApi.post<LoginResponse>('/sessions', { email, password });
     localStorage.setItem('token', data.token);
     setUser(data.user);
+    setExternalIdentity(null);
     setOrg(data.org);
     const [me, current] = await Promise.all([
       authApi.get<MeResponse>('/me').catch(() => null),
       authApi.get<Cluster>('/cluster').catch(() => null),
     ]);
+    setExternalIdentity(me?.external_identity ?? null);
     setCluster(current);
     setSubstrate(me?.substrate ?? null);
   };
@@ -192,6 +199,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     <AuthContext.Provider
       value={{
         user,
+        externalIdentity,
         org,
         cluster,
         substrate,
