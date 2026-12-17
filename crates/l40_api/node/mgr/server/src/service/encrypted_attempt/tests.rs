@@ -490,3 +490,58 @@ async fn a_live_composite_without_its_mapper_node_keeps_its_cow() {
     fx.close("clone").await;
     fx.remove_subvolumes();
 }
+
+/// The composite is found by its kernel name: a node elsewhere doesn't count,
+/// and an entry that can't be read refuses rather than reading as absent.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_composite_is_found_by_its_sysfs_name() {
+    let class_block = tempfile::tempdir().unwrap();
+    let device = |dir: &str, name: &str, dev: &str| {
+        let path = class_block.path().join(dir);
+        std::fs::create_dir_all(path.join("dm")).unwrap();
+        std::fs::write(path.join("dm/name"), format!("{name}\n")).unwrap();
+        std::fs::write(path.join("dev"), format!("{dev}\n")).unwrap();
+    };
+    std::fs::create_dir(class_block.path().join("loop3")).unwrap();
+    device("dm-0", "sbxroot-other", "252:0");
+    device("dm-7", "sbxroot-wanted", "252:7");
+    assert_eq!(
+        dm_device_named_in(class_block.path(), "sbxroot-wanted").unwrap(),
+        Some(nix::sys::stat::makedev(252, 7))
+    );
+    assert_eq!(
+        dm_device_named_in(class_block.path(), "sbxroot-missing").unwrap(),
+        None
+    );
+
+    std::fs::write(class_block.path().join("dm-7/dev"), "garbage\n").unwrap();
+    dm_device_named_in(class_block.path(), "sbxroot-wanted").unwrap_err();
+    std::fs::remove_dir_all(class_block.path().join("dm-7")).unwrap();
+    std::fs::create_dir_all(class_block.path().join("dm-7/dm/name")).unwrap();
+    dm_device_named_in(class_block.path(), "sbxroot-missing").unwrap_err();
+}
+
+/// A discard closes a composite the kernel still holds after its mapper node
+/// is gone, so the clone is never deleted from under a live stack.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn a_discard_tears_down_a_composite_without_its_mapper_node() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let name = format!("sbxroot-{}", fx.id);
+    fx.make_clone();
+    fx.open("clone").await.unwrap();
+    std::fs::remove_file(format!("/dev/mapper/{name}")).unwrap();
+    assert!(dm_device_named(&name).unwrap().is_some());
+
+    assert!(composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    fx.close("clone").await;
+    assert_eq!(dm_device_named(&name).unwrap(), None);
+    assert_eq!(dm_device_named(&format!("{name}-cow")).unwrap(), None);
+    assert!(!composite_to_close(&fx.id, &fx.clone_path()).unwrap());
+    eprintln!("discard closed {name} and its COW mapper with no mapper node");
+    fx.assert_e0("instance", "after a discard with no mapper node");
+    fx.remove_subvolumes();
+}

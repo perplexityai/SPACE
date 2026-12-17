@@ -183,9 +183,13 @@ fn live_composite(sandbox_id: &SandboxId) -> Result<LiveComposite, Status> {
 /// The device number of the live device-mapper device named `name`, read
 /// from sysfs. An unreadable entry is an error, not an absence.
 fn dm_device_named(name: &str) -> std::io::Result<Option<u64>> {
+    dm_device_named_in(Path::new("/sys/class/block"), name)
+}
+
+fn dm_device_named_in(class_block: &Path, name: &str) -> std::io::Result<Option<u64>> {
     #[cfg(target_os = "linux")]
     {
-        for entry in std::fs::read_dir("/sys/class/block")? {
+        for entry in std::fs::read_dir(class_block)? {
             let device = entry?.path();
             let is_dm = device
                 .file_name()
@@ -211,7 +215,7 @@ fn dm_device_named(name: &str) -> std::io::Result<Option<u64>> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = name;
+        let _ = (class_block, name);
         Ok(None)
     }
 }
