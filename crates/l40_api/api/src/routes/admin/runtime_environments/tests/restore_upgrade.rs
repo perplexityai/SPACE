@@ -277,3 +277,35 @@ async fn a_config_that_isnt_an_object_fails_the_read_and_refuses_writes() -> Tes
     assert_eq!(audited(&h.db.pool).await?, [(500, 2)]);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn flag_writes_leave_the_default_and_environment_states_alone() -> TestResult {
+    let Some(h) = harness().await? else {
+        return Ok(());
+    };
+    let (e0, e1) = (environment(0), environment(1));
+    let (status, body) = h.set_default(e0).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h
+        .set_state(e1, json!({"state": "deprecated", "reason": "superseded"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = policy_store::get(&h.db.pool).await?;
+    assert_eq!(before.generation, 2);
+
+    let (status, body) = h.put_if_match(PATH, enable("canary"), "2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = h.put(PATH, pause("rollback")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // An idempotent pause changes nothing but the generation either.
+    let (status, body) = h.put(PATH, pause("still paused")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let after = policy_store::get(&h.db.pool).await?;
+    assert_eq!(after.generation, 5);
+    assert_eq!(after.default_environment, Some(e0));
+    assert_eq!(after.environments, before.environments);
+    assert_eq!(after.legacy_unbound_allowed, before.legacy_unbound_allowed);
+    assert!(!enabled_in_store(&h.db.pool).await?);
+    Ok(())
+}
