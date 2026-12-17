@@ -592,6 +592,39 @@ struct InboundFacetResult {
     unattempted: BTreeSet<String>,
 }
 
+/// How a claim's refs were completed. `not_completed` counts those that failed
+/// or went back released, or every ref when the completion could not be sent
+/// and the claim is left to expire; `released` counts those sent back
+/// released, which the cluster can hand out again at once.
+#[derive(Debug, Default, Clone, Copy)]
+struct ClaimCompletion {
+    not_completed: usize,
+    released: usize,
+}
+
+/// A facet pass that failed. `unattempted` keeps the elements it handed back
+/// before failing, whose refs still go back released.
+#[derive(Debug, Default)]
+struct InboundFacetFailure {
+    message: String,
+    unattempted: BTreeSet<String>,
+}
+
+impl From<String> for InboundFacetFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unattempted: BTreeSet::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for InboundFacetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 impl InboundFacetResult {
     fn from_stats(stats: ReconcileStats) -> Self {
         Self {
@@ -1299,20 +1332,14 @@ impl NodeCtlWorker {
             reason = %start.reason,
             "starting triggered cluster reconcile queue drain"
         );
-        let mut force_follow_up = false;
-        for batch_index in 0..CLUSTER_RECONCILE_DRAIN_MAX_BATCHES {
-            if shutdown_token.is_cancelled() {
-                break;
-            }
-            let Some(claim) = self.claim_cluster_reconcile_refs().await else {
-                break;
-            };
-            self.apply_cluster_claim("trigger", claim, shutdown_token.child_token())
-                .await;
-            if batch_index + 1 == CLUSTER_RECONCILE_DRAIN_MAX_BATCHES {
-                force_follow_up = true;
-            }
-        }
+        let force_follow_up = drain_cluster_batches(&shutdown_token, || async {
+            let claim = self.claim_cluster_reconcile_refs().await?;
+            Some(
+                self.apply_cluster_claim("trigger", claim, shutdown_token.child_token())
+                    .await,
+            )
+        })
+        .await;
         self.cluster_reconcile_trigger
             .mark_finished(start.epoch, force_follow_up)
             .await;
@@ -1322,7 +1349,7 @@ impl NodeCtlWorker {
         &self,
         refs: Vec<dirty_state::FacetRef>,
         shutdown_token: CancellationToken,
-    ) -> BTreeMap<facets::FacetKind, Result<InboundFacetResult, String>> {
+    ) -> BTreeMap<facets::FacetKind, Result<InboundFacetResult, InboundFacetFailure>> {
         let mut report = BTreeMap::new();
         let scopes = group_refs(refs);
         if !cluster_sync_configured() {
@@ -1397,12 +1424,12 @@ impl NodeCtlWorker {
                                 () = facet_token.cancelled() => Err(format!(
                                     "inbound facet {} cancelled during shutdown",
                                     facet.name(),
-                                )),
+                                ).into()),
                                 () = facet_stalled(progress.clone(), FACET_RUN_TIMEOUT) => Err(format!(
                                     "inbound facet {} stalled: no progress for {}s",
                                     facet.name(),
                                     FACET_RUN_TIMEOUT.as_secs()
-                                )),
+                                ).into()),
                                 result = facet.run_inbound(&node_id, node_role, scope, progress.clone(), poll_interval, facets::InboundPass { provisioning: &provisioning, sandbox_listing: &sandbox_listing }) => result,
                             };
                             (facet, status_name, started_at, result)
@@ -1419,7 +1446,7 @@ impl NodeCtlWorker {
                     ) {
                         tracing::warn!(%db_error, "failed to persist inbound reconciliation result");
                     }
-                    report.insert(facet, Err(error));
+                    report.insert(facet, Err(error.into()));
                 }
             }
         }
@@ -1438,7 +1465,7 @@ impl NodeCtlWorker {
                 ),
                 Err(error) => {
                     tracing::warn!(facet = facet.name(), %error, "inbound facet reconciliation failed");
-                    (&empty_stats, Some(error.clone()))
+                    (&empty_stats, Some(error.message.clone()))
                 }
             };
             let result_label = if error.is_some() { "error" } else { "ok" };
@@ -2045,12 +2072,13 @@ impl NodeCtlWorker {
 
     /// Apply one claim of cluster refs and complete it, under the pass root
     /// [`ClusterPass`] describes.
+    /// Returns how many of the claim's refs went back released.
     async fn apply_cluster_claim(
         &self,
         cause: &'static str,
         mut claim: ClusterReconcileClaim,
         shutdown_token: CancellationToken,
-    ) {
+    ) -> usize {
         let refs = claim.refs.len();
         let sandbox_ids = std::mem::take(&mut claim.sandbox_ids);
         let origins = std::mem::take(&mut claim.origins);
@@ -2064,20 +2092,22 @@ impl NodeCtlWorker {
         });
         match span {
             Some(span) => {
-                let failed = self
+                let completion = self
                     .run_and_complete_cluster_claim(claim, shutdown_token)
                     .instrument(span.clone())
                     .await;
-                ClusterPass::record_outcome(&span, refs, failed);
+                ClusterPass::record_outcome(&span, refs, completion.not_completed);
+                completion.released
             }
             None => {
-                let failed = self
+                let completion = self
                     .run_and_complete_cluster_claim(claim, shutdown_token)
                     .await;
-                if failed > 0 {
+                if completion.not_completed > 0 {
                     let span = ClusterPass::span(&self.node_id, cause, refs, &sandbox_ids);
-                    ClusterPass::record_outcome(&span, refs, failed);
+                    ClusterPass::record_outcome(&span, refs, completion.not_completed);
                 }
+                completion.released
             }
         }
     }
@@ -2086,34 +2116,39 @@ impl NodeCtlWorker {
         &self,
         claim: ClusterReconcileClaim,
         shutdown_token: CancellationToken,
-    ) -> usize {
+    ) -> ClaimCompletion {
         let report = self
             .run_inbound_reconcile(claim.refs.clone(), shutdown_token)
             .await;
         self.complete_cluster_reconcile_refs(claim, report).await
     }
 
-    /// Report each claimed ref's outcome. Returns how many refs did not
-    /// complete: those that failed or went back unattempted, or every ref
-    /// when the completion could not be sent and the claim is left to expire.
+    /// Report each claimed ref's outcome.
     async fn complete_cluster_reconcile_refs(
         &self,
         claim: ClusterReconcileClaim,
-        report: BTreeMap<facets::FacetKind, Result<InboundFacetResult, String>>,
-    ) -> usize {
+        report: BTreeMap<facets::FacetKind, Result<InboundFacetResult, InboundFacetFailure>>,
+    ) -> ClaimCompletion {
         if claim.claim_token.is_empty() || claim.refs.is_empty() {
-            return 0;
+            return ClaimCompletion::default();
         }
 
         let refs = claim.refs.len();
         let (succeeded, failed, released) = partition_completed_refs(claim.refs, &report);
-        let failed_refs = refs.saturating_sub(succeeded.len());
+        let completion = ClaimCompletion {
+            not_completed: refs.saturating_sub(succeeded.len()),
+            released: released.len(),
+        };
+        let unsent = ClaimCompletion {
+            not_completed: refs,
+            released: 0,
+        };
 
         let mut client = match connect_cluster_api().await {
             Ok(client) => client,
             Err(error) => {
                 tracing::warn!(%error, "failed to connect to cluster API for queued reconcile completion");
-                return refs;
+                return unsent;
             }
         };
         if let Err(error) = client
@@ -2128,9 +2163,9 @@ impl NodeCtlWorker {
             .await
         {
             tracing::warn!(%error, "failed to complete queued reconcile refs");
-            return refs;
+            return unsent;
         }
-        failed_refs
+        completion
     }
 
     fn mark_reconcile_finished_for(
@@ -2223,6 +2258,34 @@ fn group_refs(refs: Vec<dirty_state::FacetRef>) -> BTreeMap<facets::FacetKind, f
         .collect()
 }
 
+/// Claim and apply batches of the cluster's reconcile queue until it is empty,
+/// shutdown, the batch limit, or a batch that sends refs back released.
+/// `next_batch` claims and applies one batch and returns how many of its refs
+/// went back released, or `None` when nothing was claimed. Returns whether the
+/// drain should be followed up. Released refs can be claimed again at once,
+/// so the drain stops there and its follow-up runs behind work already queued.
+async fn drain_cluster_batches<F, Fut>(
+    shutdown_token: &CancellationToken,
+    mut next_batch: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<usize>>,
+{
+    for batch_index in 0..CLUSTER_RECONCILE_DRAIN_MAX_BATCHES {
+        if shutdown_token.is_cancelled() {
+            return false;
+        }
+        let Some(released) = next_batch().await else {
+            return false;
+        };
+        if released > 0 || batch_index + 1 == CLUSTER_RECONCILE_DRAIN_MAX_BATCHES {
+            return true;
+        }
+    }
+    false
+}
+
 fn proto_facet_ref(reference: &dirty_state::FacetRef) -> Result<ProtoFacetRef, String> {
     reference.to_proto()
 }
@@ -2245,13 +2308,13 @@ fn claimed_ref_sandbox_id(reference: &ProtoFacetRef) -> Option<String> {
 }
 
 /// Sort claimed refs into succeeded, failed and released: a ref whose element
-/// the pass didn't get to goes back released. A whole-facet ref whose pass
-/// failed nothing completes even if the pass deferred elements: a full pass
-/// sends every element again, so a released one could defer some every time
-/// it came back, and the periodic full pass sends the deferred ones first.
+/// the pass didn't get to goes back released, even when the pass then failed.
+/// A whole-facet ref whose pass failed nothing completes even if the pass
+/// deferred elements: a released one could come straight back to defer some
+/// again, and every full pass revisits the deferred ones first.
 fn partition_completed_refs(
     refs: Vec<dirty_state::FacetRef>,
-    report: &BTreeMap<facets::FacetKind, Result<InboundFacetResult, String>>,
+    report: &BTreeMap<facets::FacetKind, Result<InboundFacetResult, InboundFacetFailure>>,
 ) -> (
     Vec<ProtoFacetRef>,
     Vec<FailedNodeReconcileRef>,
@@ -2270,7 +2333,13 @@ fn partition_completed_refs(
         };
         let error =
             match facets::FacetKind::parse(&reference.facet).and_then(|facet| report.get(&facet)) {
-                Some(Err(error)) => Some(error.clone()),
+                Some(Err(failure)) => match reference.element.as_deref() {
+                    Some(element) if failure.unattempted.contains(element) => {
+                        released.push(proto_ref);
+                        continue;
+                    }
+                    _ => Some(failure.message.clone()),
+                },
                 Some(Ok(result)) => match reference.element.as_deref() {
                     Some(element) if result.unattempted.contains(element) => {
                         released.push(proto_ref);

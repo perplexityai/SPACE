@@ -218,14 +218,14 @@ pub(super) async fn refresh_network_policy(
     scope: FacetScope,
     progress: crate::FacetProgress,
     sandbox_listing: &InboundSandboxListing,
-) -> Result<InboundFacetResult, String> {
+) -> Result<InboundFacetResult, InboundFacetFailure> {
     let full_pass = matches!(scope, FacetScope::Full);
     let (templates, mut sandbox_ids) =
         match resolve_network_policy_scope(scope, sandbox_listing).await {
             Ok(resolved) => resolved,
             Err(error) => {
                 finish_forward_rules_pass(None);
-                return Err(error);
+                return Err(error.into());
             }
         };
     let deferred_templates = DEFERRED_TEMPLATES
@@ -335,11 +335,18 @@ pub(super) async fn refresh_network_policy(
     if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
         *deferred = pass.deferred_inheritors;
     }
-    passed.map(|()| InboundFacetResult {
-        stats,
-        element_errors,
-        unattempted: pass.unattempted,
-    })
+    // Elements handed back before a failure still go back unattempted.
+    match passed {
+        Ok(()) => Ok(InboundFacetResult {
+            stats,
+            element_errors,
+            unattempted: pass.unattempted,
+        }),
+        Err(message) => Err(InboundFacetFailure {
+            message,
+            unattempted: pass.unattempted,
+        }),
+    }
 }
 
 /// The calls a pass makes to this node's Managers, so tests can stand in
