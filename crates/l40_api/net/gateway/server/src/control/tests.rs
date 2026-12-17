@@ -210,3 +210,54 @@ async fn only_a_gateway_that_enforces_forward_rules_declines_a_close() {
     assert_eq!(pulls.load(Ordering::SeqCst), usize::from(!enforces));
     assert_eq!(reply.supports_egress_forward_rules, enforces);
 }
+
+/// A policy read says the gateway checks a pulled policy against the digest
+/// in its ref, so Sandbox Manager can tell it from a gateway that doesn't.
+#[tokio::test]
+async fn a_policy_read_says_the_gateway_checks_the_policy_digest() {
+    use super::*;
+    use crate::state::PulledNetworkPolicy;
+    use pplx_space_net_common::{EffectiveNetworkPolicyRefScope, NetworkPolicyV1};
+
+    let policy_ref = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        "sandbox-1",
+        "a".repeat(64),
+    )
+    .unwrap();
+    let loader: PolicyLoader = Arc::new({
+        let policy_ref = policy_ref.clone();
+        move || {
+            let policy_ref = policy_ref.clone();
+            Box::pin(async move {
+                Ok(PulledNetworkPolicy {
+                    policy: NetworkPolicyV1::allow_all(),
+                    policy_ref,
+                    network_credentials: Default::default(),
+                })
+            })
+        }
+    });
+    let service = NetGatewayControlService::new(
+        Arc::default(),
+        GatewayNetworkState::pending_policy(),
+        loader,
+        GatewayDebugState::default(),
+        ServicePortIngressState::default(),
+        CancellationToken::new(),
+    );
+    service
+        .refresh_network_policy(root_request(RefreshNetworkPolicyRequest {
+            expected_policy_ref: policy_ref.to_string(),
+            reason: "reconcile".to_owned(),
+            unless_enforcing_egress_forward_rules: false,
+        }))
+        .await
+        .unwrap();
+    let reply = service
+        .get_network_policy(root_request(GetNetworkPolicyRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.verifies_policy_digest);
+}
