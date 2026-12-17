@@ -69,8 +69,13 @@ impl ExternalConsoleAuthenticator for HeaderAuthenticator {
                     ExternalConsoleAssertion::Rejected(ExternalConsoleRejection::Unavailable)
                 }
                 other => match other.strip_prefix("email:") {
-                    Some(email) => {
-                        ExternalConsoleAssertion::Verified(ExternalConsoleIdentity::new(email))
+                    Some(rest) => {
+                        let identity = match rest.split_once('|') {
+                            Some((email, external_email)) => ExternalConsoleIdentity::new(email)
+                                .with_authenticated_email(external_email),
+                            None => ExternalConsoleIdentity::new(rest),
+                        };
+                        ExternalConsoleAssertion::Verified(identity)
                     }
                     None => ExternalConsoleAssertion::Rejected(
                         ExternalConsoleRejection::Unauthenticated,
@@ -405,6 +410,10 @@ impl<'a> Call<'a> {
         self.assertion(format!("email:{email}"))
     }
 
+    fn signed_in_as_with_external_email(self, email: &str, external_email: &str) -> Self {
+        self.assertion(format!("email:{email}|{external_email}"))
+    }
+
     fn bearer(mut self, token: &str) -> Self {
         self.headers
             .push(("authorization", format!("Bearer {token}")));
@@ -499,6 +508,11 @@ async fn an_allowed_member_reaches_the_console_without_a_password() -> TestResul
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(user_id_of(&body), Some(seeded.member_id.to_string()));
         assert_eq!(body["user"]["role"], "member");
+        assert!(
+            body.as_object()
+                .is_some_and(|obj| !obj.contains_key("external_identity")),
+            "external_identity should be omitted when unset: {body}"
+        );
 
         let (status, body) = Call::get("/auth/v1/cluster")
             .signed_in_as(&seeded.member_email)
@@ -1480,5 +1494,58 @@ async fn cross_origin_preflights_never_allow_credentials() -> TestResult {
             response.headers()
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn me_exposes_verified_external_identity_only_when_attached() -> TestResult {
+    let fixture = fixture().await?;
+    let seeded = &fixture.seeded;
+
+    // 1. Whitespace-padded verified external email is trimmed and surfaced while
+    //    preserving the mapped local user and organization.
+    for app in [fixture.public(), fixture.admin(), fixture.shared()] {
+        let (status, body) = Call::get("/auth/v1/me")
+            .signed_in_as_with_external_email(&seeded.admin_email, "  operator@example.test  ")
+            .send(app)
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(user_id_of(&body), Some(seeded.admin_id.to_string()));
+        assert_eq!(body["user"]["email"], seeded.admin_email);
+        assert_eq!(body["org"]["id"], MANAGING_ORG_ID);
+        assert_eq!(
+            body["external_identity"],
+            serde_json::json!({ "email": "operator@example.test" })
+        );
+    }
+
+    // 2. Unset or whitespace-only external email omits the key instead of
+    //    serializing null.
+    for call in [
+        Call::get("/auth/v1/me").signed_in_as(&seeded.admin_email),
+        Call::get("/auth/v1/me").signed_in_as_with_external_email(&seeded.admin_email, "   "),
+    ] {
+        let (status, body) = call.send(fixture.public()).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(user_id_of(&body), Some(seeded.admin_id.to_string()));
+        assert!(
+            body.as_object()
+                .is_some_and(|obj| !obj.contains_key("external_identity")),
+            "external_identity should be omitted: {body}"
+        );
+    }
+
+    // 3. Password sessions never attach external_identity.
+    let (status, body) = Call::get("/auth/v1/me")
+        .bearer(&seeded.member_session)
+        .send(fixture.password_public())
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(user_id_of(&body), Some(seeded.member_id.to_string()));
+    assert!(
+        body.as_object()
+            .is_some_and(|obj| !obj.contains_key("external_identity")),
+        "password session should omit external_identity: {body}"
+    );
     Ok(())
 }

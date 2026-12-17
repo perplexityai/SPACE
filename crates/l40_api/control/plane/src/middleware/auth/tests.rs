@@ -1,6 +1,6 @@
 use axum::http::{HeaderMap, HeaderValue};
 
-use super::{api_key, bearer_token};
+use super::{AuthExternalEmail, api_key, bearer_token};
 
 #[test]
 fn extracts_bearer_token_from_authorization_header() {
@@ -35,4 +35,12 @@ fn rejects_empty_api_key_header() {
     headers.insert("x-api-key", HeaderValue::from_static(""));
 
     assert_eq!(api_key(&headers), None);
+}
+
+#[test]
+fn auth_external_email_debug_redacts_the_email() {
+    let email = AuthExternalEmail("employee@example.test".to_owned());
+    let rendered = format!("{email:?}");
+    assert!(!rendered.contains("employee@example.test"), "{rendered}");
+    assert!(rendered.contains("<redacted>"), "{rendered}");
 }

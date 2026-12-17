@@ -16,7 +16,7 @@ use super::AppState;
 use crate::{
     auth::{generate_session_token, hash_token},
     external_console::{ConsoleAuthConfig, is_console_request},
-    middleware::auth::{AuthOrg, AuthUser, bearer_token, require_auth},
+    middleware::auth::{AuthExternalEmail, AuthOrg, AuthUser, bearer_token, require_auth},
     models::{Cluster, ConsoleSignIn, LoginRequest, LoginResponse, Organization, User},
 };
 
@@ -38,11 +38,18 @@ impl ConsoleSubstrate {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
+struct ExternalIdentity {
+    email: String,
+}
+
+#[derive(Serialize)]
 struct MeResponse {
     user: User,
     org: Organization,
     substrate: ConsoleSubstrate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_identity: Option<ExternalIdentity>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -201,11 +208,14 @@ async fn me(
     State(state): State<AppState>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
+    external_email: Option<Extension<AuthExternalEmail>>,
 ) -> Json<MeResponse> {
     Json(MeResponse {
         user,
         org,
         substrate: ConsoleSubstrate::from_managed_by(state.sandbox_controller.managed_by()),
+        external_identity: external_email
+            .map(|Extension(AuthExternalEmail(email))| ExternalIdentity { email }),
     })
 }
 
