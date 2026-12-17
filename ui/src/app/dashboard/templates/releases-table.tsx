@@ -86,6 +86,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
       filterSearch: true,
       onFilter: (value, record) =>
         visibleTemplateTags(record.tags, record.content_hash).includes(String(value)),
+      onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_tags: string[], record) => renderReleaseTagControls(record),
     },
     {

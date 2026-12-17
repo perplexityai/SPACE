@@ -131,7 +131,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
     ...(templateName ? [] : [{
       title: 'Template',
       dataIndex: 'name',
-      width: 175,
+      width: 142,
       filters: inventoryTemplateFilters,
       filterSearch: true,
       onFilter: (value: unknown, record: TemplateAvailabilityRow) => record.name === String(value),
@@ -147,41 +147,48 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
     {
       title: 'Tags',
       dataIndex: 'tags',
-      width: 135,
+      width: 184,
       filters: inventoryTagFilters,
       filterSearch: true,
       onFilter: (value, record) => record.tags.includes(String(value)),
+      onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_tags: string[], record) =>
         record.release ? renderReleaseTagControls(record.release) : <Text type="secondary">unpublished</Text>,
     },
     {
       title: 'Hash',
       dataIndex: 'content_hash',
-      width: 118,
-      render: (value: string | null) => <code style={{ whiteSpace: 'nowrap' }}>{shortHash(value)}</code>,
+      width: 102,
+      render: (value: string | null) => (
+        value ? (
+          <Tooltip title={value}>
+            <code style={{ whiteSpace: 'nowrap' }}>{shortHash(value)}</code>
+          </Tooltip>
+        ) : <code style={{ whiteSpace: 'nowrap' }}>{shortHash(value)}</code>
+      ),
     },
     {
       title: 'Runtime',
       dataIndex: 'runtime',
-      width: 98,
+      width: 64,
       render: (value: string | null) => <span style={{ whiteSpace: 'nowrap' }}>{value || '-'}</span>,
     },
     {
       title: 'Built',
       dataIndex: 'build_date',
-      width: 112,
+      width: 102,
       render: (value: string | null) => (value ? <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>{formatShortDateTime(value)}</span> : '-'),
     },
     {
       title: 'Disk',
       dataIndex: 'disk_size_mb',
-      width: 76,
+      width: 66,
       render: (_, record) => renderDiskCell(record),
     },
     {
       title: 'Coverage',
       key: 'coverage',
-      width: 280,
+      width: 198,
       render: (_, record) => {
         const holdingCount = record.nodes.length;
         if (holdingCount === 0) return <Text type="secondary">No nodes</Text>;
@@ -238,7 +245,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
     {
       title: <span style={{ whiteSpace: 'nowrap' }}>Actions</span>,
       key: 'actions',
-      width: 156,
+      width: 174,
       onHeaderCell: () => ({ style: { whiteSpace: 'nowrap' } }),
       render: (_, record) => {
         const existingNodeIds = new Set(record.nodes.map((availability) => availability.node.id));
@@ -386,7 +393,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
         size="small"
         tableLayout="fixed"
         pagination={tablePagination('template builds')}
-        scroll={{ x: 960 }}
+        scroll={{ x: 980 }}
         locale={{ emptyText: templateName ? 'No reachable node reports a copy of this template' : undefined }}
       />
 

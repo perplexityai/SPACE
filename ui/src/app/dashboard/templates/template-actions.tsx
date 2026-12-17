@@ -621,35 +621,64 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     const actionsAllowed = allowActions && canManageTemplateReleases;
     const visibleTags = visibleTemplateTags(release.tags, release.content_hash);
     return (
-      <Space wrap size={4}>
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          gap: 4,
+          maxWidth: '100%',
+          minWidth: 0,
+        }}
+      >
         {visibleTags.length > 0 ? visibleTags.map((tag) => {
           const deletable = actionsAllowed && canDeleteVisibleTemplateTag(tag);
           const deleteTagOperation = `delete-tag:${release.id}:${tag}`;
           const deleteTagRunning = templateOperationRunning(deleteTagOperation);
           return (
-            <Tag key={tag} color={tag === DEFAULT_TEMPLATE_TAG ? 'green' : 'blue'} style={{ marginRight: 0 }}>
-              <Space size={2}>
-                <span>{tag}</span>
-                {deletable ? (
-                  <Popconfirm
-                    title={`Delete tag ${tag}?`}
-                    okText="Delete"
-                    okType="danger"
-                    onConfirm={() => handleDeleteReleaseTag(release, tag)}
-                  >
-                    <Button
-                      type="text"
-                      size="small"
-                      danger
-                      icon={<DeleteOutlined />}
-                      loading={deleteTagRunning}
-                      disabled={deleteTagRunning}
-                      aria-label={`Delete tag ${tag}`}
-                      style={{ width: 16, height: 16, minWidth: 16, padding: 0 }}
-                    />
-                  </Popconfirm>
-                ) : null}
-              </Space>
+            <Tag
+              key={tag}
+              color={tag === DEFAULT_TEMPLATE_TAG ? 'green' : 'blue'}
+              style={{
+                marginInlineEnd: 0,
+                maxWidth: '100%',
+                minWidth: 0,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 2,
+              }}
+            >
+              <Tooltip title={tag}>
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    minWidth: 0,
+                  }}
+                >
+                  {tag}
+                </span>
+              </Tooltip>
+              {deletable ? (
+                <Popconfirm
+                  title={`Delete tag ${tag}?`}
+                  okText="Delete"
+                  okType="danger"
+                  onConfirm={() => handleDeleteReleaseTag(release, tag)}
+                >
+                  <Button
+                    type="text"
+                    size="small"
+                    danger
+                    icon={<DeleteOutlined />}
+                    loading={deleteTagRunning}
+                    disabled={deleteTagRunning}
+                    aria-label={`Delete tag ${tag}`}
+                    style={{ width: 16, height: 16, minWidth: 16, padding: 0, flexShrink: 0 }}
+                  />
+                </Popconfirm>
+              ) : null}
             </Tag>
           );
         }) : <Text type="secondary">untagged</Text>}
@@ -660,11 +689,12 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
               size="small"
               icon={<TagOutlined />}
               aria-label="Assign or move release tag"
+              style={{ flexShrink: 0 }}
               onClick={() => openRetagModal(release)}
             />
           </Tooltip>
         ) : null}
-      </Space>
+      </div>
     );
   };
 

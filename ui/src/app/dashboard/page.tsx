@@ -1099,15 +1099,27 @@ export default function DashboardOverviewPage() {
                     ? 'No failed or quarantined sandboxes in the newest 25 sampled sandboxes; older failures may exist.'
                     : 'No failed or quarantined sandboxes across the cluster.'}
                 </div>
-              ) : (
+              ) : (() => {
+                const hasStoredMismatch = attentionMetrics.topSandboxes.some(
+                  (sbx) => attention.data.mode === 'paged' && !isFailedOrQuarantinedSandbox(sbx),
+                );
+                return (
                 <div style={{ overflowX: 'auto' }}>
-                  <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+                  <table
+                    className="space-compact-table"
+                    style={{
+                      width: '100%',
+                      minWidth: hasStoredMismatch ? 510 : 440,
+                      borderCollapse: 'collapse',
+                      tableLayout: 'fixed',
+                    }}
+                  >
                     <thead>
                       <tr style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                         <th style={{ padding: '10px 14px', fontWeight: 500 }}>Sandbox &amp; reason</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 108 }}>State</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 130 }}>Node</th>
-                        <th style={{ padding: '10px 14px', fontWeight: 500, width: 68, textAlign: 'right' }}>Age</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: hasStoredMismatch ? 188 : 112 }}>State</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 110 }}>Node</th>
+                        <th style={{ padding: '10px 14px', fontWeight: 500, width: 64, textAlign: 'right' }}>Age</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1125,15 +1137,25 @@ export default function DashboardOverviewPage() {
                           <tr key={sbx.id} style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 12.5 }}>
                             <td style={{ padding: '9px 14px', overflow: 'hidden' }}>
                               <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}>
-                                <Link
-                                  href={`/dashboard/sandboxes/${encodeURIComponent(publicId)}`}
-                                  className="space-mono"
-                                  style={{ color: 'var(--fg-primary)', textDecoration: 'none', fontWeight: 500, flexShrink: 0 }}
-                                >
-                                  {sbx.name || (publicId.length > 16 ? `${publicId.slice(0, 14)}...` : publicId)}
-                                </Link>
+                                <Tooltip title={sbx.name ? `${sbx.name} (${publicId})` : publicId}>
+                                  <Link
+                                    href={`/dashboard/sandboxes/${encodeURIComponent(publicId)}`}
+                                    className="space-mono"
+                                    style={{
+                                      color: 'var(--fg-primary)',
+                                      textDecoration: 'none',
+                                      fontWeight: 500,
+                                      minWidth: 0,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {sbx.name || publicId}
+                                  </Link>
+                                </Tooltip>
                                 {sbx.name && (
-                                  <span className="space-mono" style={{ fontSize: 11, color: 'var(--fg-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  <span className="space-mono" style={{ fontSize: 11, color: 'var(--fg-tertiary)', flexShrink: 0, whiteSpace: 'nowrap' }}>
                                     {publicId.slice(-8)}
                                   </span>
                                 )}
@@ -1155,12 +1177,21 @@ export default function DashboardOverviewPage() {
                                 </Tooltip>
                               )}
                             </td>
-                            <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
+                            <td style={{ padding: '9px 10px', overflow: 'hidden', whiteSpace: 'nowrap' }}>
                               {observedDiffersFromStored ? (
                                 <Tooltip title={`Stored lifecycle is failed or quarantined; node observation reports "${state}".`}>
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, alignItems: 'flex-start' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, alignItems: 'flex-start', maxWidth: '100%' }}>
                                     <StatusPill tone="warning">stored failed/quarantined</StatusPill>
-                                    <span style={{ fontSize: 11, color: 'var(--fg-tertiary)' }}>
+                                    <span
+                                      style={{
+                                        fontSize: 11,
+                                        color: 'var(--fg-tertiary)',
+                                        maxWidth: '100%',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                    >
                                       node observed: {state}
                                     </span>
                                   </div>
@@ -1193,7 +1224,8 @@ export default function DashboardOverviewPage() {
                     </tbody>
                   </table>
                 </div>
-              )}
+                );
+              })()}
             </>
           )}
         </SectionPanel>
