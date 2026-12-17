@@ -8,6 +8,7 @@ use std::{convert::Infallible, str::FromStr, time::Duration};
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::metrics::sandbox::api::{ClientIdTag, request_client_id};
 use crate::metrics::warm_pool::AdmissionClaimOutcome;
+use crate::sandbox_resource_limits::refusal_for_new_admission;
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -243,7 +244,7 @@ pub(crate) async fn create_native_sandbox_operation(
     inline: Option<&InlineLifecycle>,
     resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
-    let (request, mut fingerprint) = prepare_native_create_request(request, resource_limits)?;
+    let (request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
         .as_ref()
         .and_then(|context| context.egress_profiles.as_ref())
@@ -301,6 +302,18 @@ pub(crate) async fn create_native_sandbox_operation(
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
+    if let Some(refusal) = refusal_for_new_admission(
+        &store,
+        org_id,
+        ApiProduct::Native,
+        &idempotency,
+        request.resources.as_ref(),
+        resource_limits,
+    )
+    .await?
+    {
+        return Err(PublicApiError::request_limit(refusal));
+    }
     let fresh_sandbox_id = PublicSandboxId::new();
     // Every create this route records is built here, just before the store
     // call that records it, so each is admitted for the ID it carries.
@@ -653,12 +666,13 @@ enum NativeCreatePoolPlan<'a> {
 
 fn prepare_native_create_request(
     mut request: CreateSandboxRequest,
-    resource_limits: ResourceLimits,
 ) -> Result<(CreateSandboxRequest, RequestFingerprint), PublicApiError> {
     let idle_timeout_secs = request
         .idle_timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
-    pplx_space_public_api::limits::validate_create_request(&request, resource_limits)
+    // The fixed bounds only: the deployment's ceiling applies once the
+    // create is known to be new (see `refusal_for_new_admission`).
+    pplx_space_public_api::limits::validate_create_request(&request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)?;
     if let Some(policy) = &request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
@@ -881,10 +895,11 @@ pub async fn update_sandbox(
     PublicJson(request): PublicJson<UpdateSandboxRequest>,
 ) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
-    validate_update_request(&request, state.sandbox_resource_limits)?;
+    validate_update_request(&request)?;
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
     let fingerprint = update_request_fingerprint(sandbox_id, &request)?;
+    let resources = request.resources.clone();
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = UpdateSandboxOperationPayload {
         sandbox_id,
@@ -893,6 +908,24 @@ pub async fn update_sandbox(
     .into_json();
 
     let store = PublicOperationStore::new(state.pool.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Patch,
+        path_template: OperationPathTemplate::new(UPDATE_SANDBOX_PATH_TEMPLATE),
+        key: &idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    if let Some(refusal) = refusal_for_new_admission(
+        &store,
+        org.id,
+        ApiProduct::Native,
+        &idempotency,
+        resources.as_ref(),
+        state.sandbox_resource_limits,
+    )
+    .await?
+    {
+        return Err(PublicApiError::request_limit(refusal));
+    }
     let result = store
         .create_operation(CreatePublicOperation {
             org_id: org.id,
@@ -902,12 +935,7 @@ pub async fn update_sandbox(
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&sandbox_id_string),
             payload_json,
-            idempotency: Some(CreatePublicOperationIdempotency {
-                method: HttpOperationMethod::Patch,
-                path_template: OperationPathTemplate::new(UPDATE_SANDBOX_PATH_TEMPLATE),
-                key: &idempotency_key,
-                request_fingerprint: &fingerprint,
-            }),
+            idempotency: Some(idempotency),
             traceparent: crate::public_operations::request_traceparent(),
         })
         .await?;
@@ -1290,10 +1318,10 @@ async fn sandbox_operation_response(
     })
 }
 
-fn validate_update_request(
-    request: &UpdateSandboxRequest,
-    resource_limits: ResourceLimits,
-) -> Result<(), PublicApiError> {
+/// Checks an update against the fixed bounds. The deployment's ceiling
+/// applies once the update is known to be new (see
+/// `refusal_for_new_admission`).
+fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicApiError> {
     if request
         .resources
         .as_ref()
@@ -1309,7 +1337,7 @@ fn validate_update_request(
     {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
     }
-    pplx_space_public_api::limits::validate_update_request(request, resource_limits)
+    pplx_space_public_api::limits::validate_update_request(request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)
 }
 

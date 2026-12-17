@@ -9,10 +9,12 @@ use axum::{
 };
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_accounts_store::{organizations, users};
+use pplx_space_control_plane::sandbox_resource_limits::refusal_for_new_admission;
 use pplx_space_env_vars::env_flag_var;
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_node_model::NodePoolName;
 use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_public_api::limits::ResourceLimits;
 use pplx_space_public_api::{
     CreateSandboxRequest as PublicCreateSandboxRequest, OperationId, OperationKind,
     OperationTargetType, PublicSandboxId, RequestFingerprint, RollbackSandboxRequest,
@@ -192,7 +194,15 @@ pub async fn create_sandbox(
         return err.into_response();
     }
     // The organization resolved; every answer from here names it.
-    match create_sandbox_for_org(&state.pool, request, &idempotency_key, requested_by).await {
+    match create_sandbox_for_org(
+        &state.pool,
+        request,
+        &idempotency_key,
+        requested_by,
+        state.sandbox_resource_limits,
+    )
+    .await
+    {
         Ok(response) => {
             audit::record_sandbox(AdminSandboxAuditEntry {
                 actor: &actor,
@@ -223,15 +233,16 @@ pub async fn create_sandbox(
 }
 
 /// The checks that precede the target organization resolving: the shared
-/// create-request limits under the deployment's resource limits, the
-/// placement gate, and the organization's existence.
+/// create-request limits at their fixed bounds, the placement gate, and the
+/// organization's existence. The deployment's memory ceiling applies once
+/// the create is known to be new, in [`create_sandbox_for_org`].
 async fn admin_create_precheck(
     state: &AppState,
     request: &AdminCreateSandboxRequest,
 ) -> Result<(), AdminSandboxActionError> {
     pplx_space_public_api::limits::validate_create_request(
         &request.sandbox,
-        state.sandbox_resource_limits,
+        ResourceLimits::default(),
     )
     .map_err(|error| AdminSandboxActionError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
     if let Some(policy) = &request.sandbox.network_policy {
@@ -264,12 +275,15 @@ async fn admin_create_precheck(
     Ok(())
 }
 
-/// Enqueue the create once [`admin_create_precheck`] has passed.
+/// Enqueue the create once [`admin_create_precheck`] has passed, refusing a
+/// new one above `resource_limits`; a replay or a key conflict answers as
+/// before.
 async fn create_sandbox_for_org(
     db: &Db,
     request: AdminCreateSandboxRequest,
     idempotency_key: &IdempotencyKey,
     requested_by: Option<UserId>,
+    resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, AdminSandboxActionError> {
     let org_id = request.org_id;
     let internal = |error: &dyn std::fmt::Display| {
@@ -307,6 +321,30 @@ async fn create_sandbox_for_org(
         &request.sandbox,
         request.node_pool.as_ref(),
     )?;
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(ADMIN_CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    if let Some(refusal) = refusal_for_new_admission(
+        &store,
+        org_id,
+        ApiProduct::Admin,
+        &idempotency,
+        request.sandbox.resources.as_ref(),
+        resource_limits,
+    )
+    .await
+    .map_err(|error| {
+        store_action_error(ContentionScope::ReadOnly, &error).unwrap_or_else(|| internal(&error))
+    })? {
+        return Err(AdminSandboxActionError::new(
+            StatusCode::BAD_REQUEST,
+            refusal.to_string(),
+        ));
+    }
     let sandbox_id = PublicSandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = CreateSandboxOperationPayload {
@@ -322,7 +360,6 @@ async fn create_sandbox_for_org(
     .into_json();
 
     admit_user_lifecycle(sandbox_id.into(), UserLifecycleRequest::Create);
-    let store = PublicOperationStore::new(db.clone());
     let result = store
         .create_operation(CreatePublicOperation {
             org_id,
@@ -332,12 +369,7 @@ async fn create_sandbox_for_org(
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&sandbox_id_string),
             payload_json,
-            idempotency: Some(CreatePublicOperationIdempotency {
-                method: HttpOperationMethod::Post,
-                path_template: OperationPathTemplate::new(ADMIN_CREATE_SANDBOX_PATH_TEMPLATE),
-                key: idempotency_key,
-                request_fingerprint: &fingerprint,
-            }),
+            idempotency: Some(idempotency),
             traceparent: crate::public_operations::request_traceparent(),
         })
         .await

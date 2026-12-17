@@ -448,10 +448,9 @@ fn native_create_defaults_to_suspending_after_six_hours_idle() {
 #[test]
 fn native_create_preserves_explicit_auto_lifecycle_policy() {
     let explicit_policy = AutoLifecyclePolicy::disabled();
-    let (request, _) = prepare_native_create_request(
-        create_request_with_auto_lifecycle(Some(explicit_policy.clone())),
-        pplx_space_public_api::limits::ResourceLimits::default(),
-    )
+    let (request, _) = prepare_native_create_request(create_request_with_auto_lifecycle(Some(
+        explicit_policy.clone(),
+    )))
     .unwrap();
 
     assert_eq!(request.auto_lifecycle, Some(explicit_policy));
@@ -467,11 +466,7 @@ fn native_create_default_preserves_pre_deploy_idempotency_fingerprint() {
     });
     assert_eq!(serde_json::to_value(&request).unwrap(), legacy_request);
 
-    let (_, post_deploy_fingerprint) = prepare_native_create_request(
-        request,
-        pplx_space_public_api::limits::ResourceLimits::default(),
-    )
-    .unwrap();
+    let (_, post_deploy_fingerprint) = prepare_native_create_request(request).unwrap();
 
     assert_eq!(post_deploy_fingerprint, pre_deploy_fingerprint);
 }
@@ -520,10 +515,7 @@ async fn native_create_idle_settings_validate_before_admission_with_typed_errors
         let mut request = create_request_with_auto_lifecycle(policy);
         request.idle_timeout = timeout.map(|value| value.parse().unwrap());
         request.idle_action = action;
-        match prepare_native_create_request(
-            request.clone(),
-            pplx_space_public_api::limits::ResourceLimits::default(),
-        ) {
+        match prepare_native_create_request(request.clone()) {
             Ok(_) => assert!(accepted, "{request:?}"),
             Err(error) => {
                 assert!(!accepted, "{request:?}");
@@ -548,11 +540,7 @@ fn native_create_idle_policies_match_compatibility_policies() {
         request.idle_timeout = Some(timeout.parse().unwrap());
         request.idle_action = action;
         let fingerprint = request_fingerprint(&request).unwrap();
-        let (prepared, prepared_fingerprint) = prepare_native_create_request(
-            request,
-            pplx_space_public_api::limits::ResourceLimits::default(),
-        )
-        .unwrap();
+        let (prepared, prepared_fingerprint) = prepare_native_create_request(request).unwrap();
         assert_eq!(prepared_fingerprint, fingerprint);
         let expected = crate::e2b::auto_lifecycle_policy(seconds, auto_pause, auto_pause);
         assert_eq!(
@@ -581,11 +569,7 @@ fn native_create_rejects_unsupported_disk_size_before_operation_admission() {
             memory_mib: None,
         });
         assert_eq!(
-            prepare_native_create_request(
-                request,
-                pplx_space_public_api::limits::ResourceLimits::default()
-            )
-            .is_ok(),
+            prepare_native_create_request(request).is_ok(),
             accepted,
             "{disk_mib}"
         );
@@ -602,11 +586,7 @@ fn native_create_rejects_zero_vcpu_before_operation_admission() {
             disk_mib: None,
         });
         assert_eq!(
-            prepare_native_create_request(
-                request,
-                pplx_space_public_api::limits::ResourceLimits::default()
-            )
-            .is_ok(),
+            prepare_native_create_request(request).is_ok(),
             accepted,
             "{vcpu:?}"
         );
@@ -2229,13 +2209,7 @@ fn update_request_rejects_requires_restart_disk_resize() {
         auto_lifecycle: None,
     };
 
-    assert!(
-        validate_update_request(
-            &request,
-            pplx_space_public_api::limits::ResourceLimits::default()
-        )
-        .is_err()
-    );
+    assert!(validate_update_request(&request).is_err());
 }
 
 #[test]
@@ -2775,14 +2749,8 @@ async fn create_and_update_name_the_field_outside_its_limit() {
         (nul_name, "name"),
         (wrapping_vcpu, "resources.vcpu"),
     ] {
-        let (status, envelope) = error_envelope(
-            prepare_native_create_request(
-                request,
-                pplx_space_public_api::limits::ResourceLimits::default(),
-            )
-            .unwrap_err(),
-        )
-        .await;
+        let (status, envelope) =
+            error_envelope(prepare_native_create_request(request).unwrap_err()).await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{field}");
         assert_eq!(envelope.code, PublicErrorCode::InvalidRequest, "{field}");
         assert!(!envelope.retryable, "{field}");
@@ -2799,61 +2767,172 @@ async fn create_and_update_name_the_field_outside_its_limit() {
         network_policy: None,
         auto_lifecycle: None,
     };
-    let (status, envelope) = error_envelope(
-        validate_update_request(
-            &update,
-            pplx_space_public_api::limits::ResourceLimits::default(),
-        )
-        .unwrap_err(),
-    )
-    .await;
+    let (status, envelope) = error_envelope(validate_update_request(&update).unwrap_err()).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(envelope.details, field_detail("resources.memory_mib"));
 }
 
-/// A deployment memory ceiling refuses create and update above it with the
-/// same `invalid_request`, naming the ceiling; at the ceiling both pass.
-/// `limits` owns the bound itself; this asserts the routes apply it.
+/// A deployment memory ceiling refuses a new create or update above it with
+/// `invalid_request` naming the ceiling, and admits one at it. A retry of a
+/// request admitted before the ceiling was lowered still answers with its
+/// operation, and another body under that key still conflicts.
 #[tokio::test]
-async fn create_and_update_refuse_memory_above_the_deployment_ceiling() {
-    use pplx_space_public_api::PublicErrorCode;
-    use pplx_space_public_api::limits::{MIN_SANDBOX_MEMORY_MIB, ResourceLimits};
+async fn a_memory_ceiling_refuses_new_requests_and_answers_replays() -> TestDbResult<()> {
+    Box::pin(async {
+        use pplx_space_public_api::PublicErrorCode;
+        use pplx_space_public_api::limits::{MIN_SANDBOX_MEMORY_MIB, ResourceLimits};
 
-    let ceiling = 16_384;
-    let limits = ResourceLimits::with_max_memory_mib(ceiling).unwrap();
-    let memory = |memory_mib| SandboxResources {
+        const CEILING: u32 = 16_384;
+        const ABOVE: u32 = 2 * CEILING;
+        let db = pg_test_db().await?;
+        let mut state = AppState::from_pool(db.pool.clone()).await?;
+        let node_id = register_direct_node(&db.pool).await?;
+        let sandbox_id = PublicSandboxId::from(
+            SandboxSeed::new("space")
+                .insert_started(&db.pool, node_id, true)
+                .await?,
+        );
+
+        let admitted_create = ceiling_create(&state, "create", ABOVE).await.unwrap();
+        let admitted_update = ceiling_update(&state, sandbox_id, "update", ABOVE)
+            .await
+            .unwrap();
+        state.sandbox_resource_limits = ResourceLimits::with_max_memory_mib(CEILING)
+            .ok_or("the ceiling is above the minimum")?;
+
+        assert_eq!(
+            ceiling_create(&state, "create", ABOVE).await.unwrap(),
+            admitted_create
+        );
+        assert_eq!(
+            ceiling_update(&state, sandbox_id, "update", ABOVE)
+                .await
+                .unwrap(),
+            admitted_update
+        );
+        for (label, conflict) in [
+            ("create", ceiling_create(&state, "create", ABOVE - 1).await),
+            (
+                "update",
+                ceiling_update(&state, sandbox_id, "update", ABOVE - 1).await,
+            ),
+        ] {
+            let (status, envelope) = error_envelope(conflict.unwrap_err()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{label}");
+            assert_eq!(
+                envelope.code,
+                PublicErrorCode::IdempotencyConflict,
+                "{label}"
+            );
+        }
+        for (label, refused) in [
+            ("create", ceiling_create(&state, "new-create", ABOVE).await),
+            (
+                "update",
+                ceiling_update(&state, sandbox_id, "new-update", ABOVE).await,
+            ),
+        ] {
+            let (status, envelope) = error_envelope(refused.unwrap_err()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+            assert_eq!(envelope.code, PublicErrorCode::InvalidRequest, "{label}");
+            assert!(!envelope.retryable, "{label}");
+            assert_eq!(
+                envelope.details,
+                field_detail("resources.memory_mib"),
+                "{label}"
+            );
+            assert_eq!(
+                envelope.message,
+                format!(
+                    "resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}"
+                ),
+                "{label}"
+            );
+        }
+        ceiling_create(&state, "at-ceiling-create", CEILING)
+            .await
+            .unwrap();
+        ceiling_update(&state, sandbox_id, "at-ceiling-update", CEILING)
+            .await
+            .unwrap();
+        Ok(())
+    })
+    .await
+}
+
+fn memory_resources(memory_mib: u32) -> SandboxResources {
+    SandboxResources {
         vcpu: None,
         memory_mib: Some(memory_mib),
         disk_mib: None,
-    };
-    let create = |memory_mib| {
-        let mut request = create_request_with_auto_lifecycle(None);
-        request.resources = Some(memory(memory_mib));
-        request
-    };
-    let update = |memory_mib| UpdateSandboxRequest {
-        metadata: None,
-        resources: Some(memory(memory_mib)),
-        network_policy: None,
-        auto_lifecycle: None,
-    };
-
-    prepare_native_create_request(create(ceiling), limits).unwrap();
-    validate_update_request(&update(ceiling), limits).unwrap();
-    for refused in [
-        prepare_native_create_request(create(ceiling + 1), limits).map(|_| ()),
-        validate_update_request(&update(ceiling + 1), limits),
-    ] {
-        let (status, envelope) = error_envelope(refused.unwrap_err()).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-        assert_eq!(envelope.code, PublicErrorCode::InvalidRequest);
-        assert!(!envelope.retryable);
-        assert_eq!(envelope.details, field_detail("resources.memory_mib"));
-        assert_eq!(
-            envelope.message,
-            format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {ceiling}")
-        );
     }
+}
+
+/// A native create for the seed user under `key`, asking for `memory_mib`,
+/// with `state`'s resource limits; its operation.
+async fn ceiling_create(
+    state: &AppState,
+    key: &str,
+    memory_mib: u32,
+) -> Result<OperationId, PublicApiError> {
+    let mut request = create_request_with_auto_lifecycle(None);
+    request.resources = Some(memory_resources(memory_mib));
+    let response = create_native_sandbox_operation(
+        &state.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+        &IdempotencyKey::parse(key).map_err(|_| PublicApiError::internal())?,
+        request,
+        None,
+        None,
+        None,
+        None,
+        state.sandbox_resource_limits,
+    )
+    .await?;
+    Ok(response.operation_id)
+}
+
+/// A native update of `sandbox_id`'s memory by the seed user under `key`,
+/// through the route; its operation.
+async fn ceiling_update(
+    state: &AppState,
+    sandbox_id: PublicSandboxId,
+    key: &str,
+    memory_mib: u32,
+) -> Result<OperationId, PublicApiError> {
+    let org = pplx_space_accounts_store::organizations::get_organization(
+        &state.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+    )
+    .await
+    .map_err(database_error)?
+    .ok_or_else(PublicApiError::internal)?;
+    let actor =
+        pplx_space_accounts_store::users::get_user(&state.pool, UserId::from_uuid(SEED_USER_ID))
+            .await
+            .map_err(database_error)?
+            .ok_or_else(PublicApiError::internal)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        IDEMPOTENCY_KEY_HEADER,
+        key.parse().map_err(|_| PublicApiError::internal())?,
+    );
+    let (_, Json(response)) = update_sandbox(
+        State(state.clone()),
+        Extension(AuthOrg(org)),
+        Extension(AuthUser(actor)),
+        headers,
+        Path(sandbox_id.to_string()),
+        pplx_space_public_api_http::PublicJson(UpdateSandboxRequest {
+            metadata: None,
+            resources: Some(memory_resources(memory_mib)),
+            network_policy: None,
+            auto_lifecycle: None,
+        }),
+    )
+    .await?;
+    Ok(response.operation_id)
 }
 
 #[tokio::test]
@@ -3137,14 +3216,8 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
 async fn native_create_rejects_egress_forward_rules() {
     let mut request = create_request_with_auto_lifecycle(None);
     request.network_policy = Some(crate::test_support::policy_with_egress_forward_rule());
-    let (status, envelope) = error_envelope(
-        prepare_native_create_request(
-            request,
-            pplx_space_public_api::limits::ResourceLimits::default(),
-        )
-        .unwrap_err(),
-    )
-    .await;
+    let (status, envelope) =
+        error_envelope(prepare_native_create_request(request).unwrap_err()).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         envelope.message,
@@ -3162,11 +3235,7 @@ fn native_create_accepts_explicit_empty_forward_rules() {
         }
     }))
     .unwrap();
-    prepare_native_create_request(
-        request,
-        pplx_space_public_api::limits::ResourceLimits::default(),
-    )
-    .unwrap();
+    prepare_native_create_request(request).unwrap();
 }
 
 #[tokio::test]
@@ -3179,14 +3248,7 @@ async fn native_update_rejects_egress_forward_rules() {
         }),
         auto_lifecycle: None,
     };
-    let (status, envelope) = error_envelope(
-        validate_update_request(
-            &request,
-            pplx_space_public_api::limits::ResourceLimits::default(),
-        )
-        .unwrap_err(),
-    )
-    .await;
+    let (status, envelope) = error_envelope(validate_update_request(&request).unwrap_err()).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         envelope.message,
