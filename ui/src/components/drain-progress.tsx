@@ -108,7 +108,7 @@ export function DrainProgressPanel({ drain, nowMs }: { drain: AdminNodeDrain; no
                 render: (_, row) => (
                   <Space size={4}>
                     <SandboxRef id={row.sandbox_id} />
-                    {row.poolMember ? <Tag color="purple">{pendingKind(row)}</Tag> : null}
+                    {row.poolMember ? <Tag color="cyan">{pendingKind(row)}</Tag> : null}
                   </Space>
                 ),
               },

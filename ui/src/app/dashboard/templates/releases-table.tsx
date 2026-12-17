@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Input, Popconfirm, Space, Table, Tag, Tooltip, Typography } from 'antd';
-import { DeleteOutlined } from '@ant-design/icons';
+import { Alert, Button, Input, Popconfirm, Space, Table, Tooltip, Typography } from 'antd';
+import { IconSearch, IconTrash } from '@tabler/icons-react';
+import { StatusPill } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { shortHash } from '@/lib/template-format';
 import { releaseRowMatches, visibleTemplateTags } from '@/lib/template-list';
@@ -20,13 +21,9 @@ const { Text } = Typography;
 interface Props {
   data: TemplatesData;
   actions: TemplateActions;
-  // The template page shows only its own releases, without the Template column.
   templateName?: string;
   search: string;
   onSearch: (search: string) => void;
-  // A release a search on the list named: the table shows only it, marked,
-  // until `onClearHighlight` (Show all releases), so it is never on a page
-  // the operator has not opened.
   highlight?: string | null;
   onClearHighlight?: () => void;
 }
@@ -40,7 +37,6 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     [templateReleases, templateName],
   );
   const focused = Boolean(highlight && onClearHighlight);
-  // The first read failed: nothing is known about the releases yet.
   const readError = firstReadError([{ loaded: data.releasesLoaded, error: data.releasesError }]);
   const shown = useMemo(
     () => (focused
@@ -77,7 +73,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
             {value}
           </Link>
           <Text type="secondary" style={{ fontSize: 12 }}>
-            ({record.runtime || '—'})
+            ({record.runtime || '-'})
           </Text>
         </Space>
       ),
@@ -95,34 +91,34 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     {
       title: 'Hash',
       dataIndex: 'content_hash',
-      width: 120,
+      width: 125,
       render: (value: string, record) => (
         <Space size={4}>
           <Tooltip title={value}>
             <code>{shortHash(value)}</code>
           </Tooltip>
-          {record.id === highlight ? <Tag color="gold" style={{ marginInlineEnd: 0 }}>searched</Tag> : null}
+          {record.id === highlight ? <StatusPill tone="warning">searched</StatusPill> : null}
         </Space>
       ),
     },
     ...(templateName ? [{
       title: 'Runtime',
       dataIndex: 'runtime',
-      width: 80,
-      render: (value: string) => value || '—',
+      width: 85,
+      render: (value: string) => value || '-',
     }] : []),
     {
       title: 'Created',
       dataIndex: 'created_at',
-      width: 125,
+      width: 130,
       sorter: (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
       ...(templateName ? { defaultSortOrder: 'descend' as const } : {}),
-      render: (value: string) => formatShortDateTime(value),
+      render: (value: string) => <span className="space-tabular">{formatShortDateTime(value)}</span>,
     },
     {
       title: 'Warm Pool',
       dataIndex: 'warm_pools',
-      width: 185,
+      width: 190,
       filters: supportsClusterPools ? [
         { text: 'Enabled', value: 'enabled' },
         { text: 'Disabled', value: 'disabled' },
@@ -137,13 +133,15 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
         return (
           <Space wrap size={4}>
             {pools.map((pool) => {
-              const tag = (
-                <Tag
-                  color={!pool.enabled ? undefined : pool.managed_by === 'autoscaler' ? 'purple' : 'gold'}
-                  style={{ marginRight: 0 }}
-                >
-                  {warmPoolLabel(pool)} {pool.managed_by}
-                </Tag>
+              const tone = !pool.enabled
+                ? 'neutral'
+                : pool.managed_by === 'autoscaler'
+                  ? 'positive'
+                  : 'warning';
+              const pill = (
+                <StatusPill tone={tone}>
+                  <span className="space-tabular">{warmPoolLabel(pool)} {pool.managed_by}</span>
+                </StatusPill>
               );
               return (
                 <Tooltip
@@ -158,9 +156,11 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
                       onClick={() => openClusterPoolModal(record, pool.id)}
                       style={{ height: 'auto', padding: 0 }}
                     >
-                      {tag}
+                      {pill}
                     </Button>
-                  ) : tag}
+                  ) : (
+                    <span style={{ display: 'inline-flex' }}>{pill}</span>
+                  )}
                 </Tooltip>
               );
             })}
@@ -171,7 +171,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
     {
       title: 'Actions',
       fixed: 'right',
-      width: 136,
+      width: 140,
       render: (_, record) => {
         const deleteReleaseRunning = templateOperationRunning(`delete-release:${record.id}`);
         return (
@@ -183,7 +183,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
                 </Button>
               ) : <Text type="secondary">Select pool</Text>
             ) : (
-              <Text type="secondary">—</Text>
+              <Text type="secondary">-</Text>
             )}
             {canManageTemplateReleases ? (
               <Popconfirm
@@ -201,7 +201,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
                       size="small"
                       danger
                       disabled={record.warm_pools.length > 0 || deleteReleaseRunning}
-                      icon={<DeleteOutlined />}
+                      icon={<IconTrash size={15} stroke={1.75} />}
                       loading={deleteReleaseRunning}
                       aria-label="Unpublish release"
                     />
@@ -216,40 +216,43 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
   ];
 
   return (
-    <>
+    <Space orientation="vertical" size={10} style={{ width: '100%' }}>
       {readError ? (
-        <ReadErrorAlert what="the releases" error={readError} data={data} style={{ marginBottom: 8 }} />
+        <ReadErrorAlert what="the releases" error={readError} data={data} />
       ) : null}
       {focused && !readError ? (
         <Alert
           type={shown.length || !data.releasesLoaded ? 'info' : 'warning'}
           showIcon
-          style={{ marginBottom: 8 }}
           title={shown.length || !data.releasesLoaded
             ? 'Showing the release the search named.'
             : `The release the link names (${highlight}) is not one of this template's releases; it may have been unpublished.`}
           action={<Button size="small" onClick={onClearHighlight}>Show all releases</Button>}
         />
       ) : null}
-      <Input.Search
-        disabled={focused}
-        allowClear
-        value={search}
-        onChange={(event) => onSearch(event.target.value)}
-        placeholder={templateName ? 'Search tag, hash or release ID' : 'Search template, tag, hash or release ID'}
-        aria-label="Search releases"
-        style={{ maxWidth: 420, marginBottom: 8 }}
-      />
+      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+        <Input
+          disabled={focused}
+          allowClear
+          value={search}
+          onChange={(event) => onSearch(event.target.value)}
+          prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+          placeholder={templateName ? 'Search tag, hash or release ID' : 'Search template, tag, hash or release ID'}
+          aria-label="Search releases"
+          style={{ maxWidth: 420, width: '100%' }}
+        />
+      </div>
       <Table
         columns={columns}
         dataSource={shown}
         rowKey="id"
         loading={loadingReleases}
         size="small"
+        tableLayout="fixed"
         pagination={tablePagination('template releases')}
         scroll={{ x: templateName ? 1020 : 1120 }}
         rowClassName={(record) => (record.id === highlight ? 'template-release-highlight' : '')}
       />
-    </>
+    </Space>
   );
 }

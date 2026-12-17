@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
-import { Alert, Button, Space, Tag, Tooltip, Typography, theme } from 'antd';
+import { Alert, Button, Space, Tooltip, Typography } from 'antd';
+import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import type { LatestBuild } from '@/lib/template-list';
 import { formatAge, formatBytes } from '@/lib/sandbox-debug';
 import type { NodeRole, SpaceNode, TemplateBuildListEntry, TemplateReleaseWarmPool } from '@/lib/types';
@@ -7,11 +8,8 @@ import type { TemplateNodeAvailability, TemplatesData } from './use-templates-da
 
 const { Text } = Typography;
 
-// The Templates views' dense tables, and the row a search marked.
-export const COMPACT_TABLE_STYLE = `.compact-table .ant-table-cell { padding: 4px 6px !important; } .compact-table .icon-action-btn { padding-left: 6px; padding-right: 6px; } .compact-table .icon-action-btn .anticon { font-size: 18px; } .compact-table .template-release-highlight > td { background: rgba(250, 173, 20, 0.12); }`;
-
 export function formatDiskSize(mib: number | null | undefined) {
-  return mib && mib > 0 ? formatBytes(mib * 1024 * 1024) : '—';
+  return mib && mib > 0 ? formatBytes(mib * 1024 * 1024) : '-';
 }
 
 const ROOTFS_SIZE_MIN_DELTA_BYTES = 128 * 1024 * 1024;
@@ -59,7 +57,7 @@ function sizeTooltipLines(values: SizeValues) {
 export function renderDiskCell(record: SizeValues) {
   return (
     <Tooltip title={sizeTooltipLines(record)}>
-      <span>{formatDiskSize(record.disk_size_mb)}</span>
+      <span className="space-tabular">{formatDiskSize(record.disk_size_mb)}</span>
     </Tooltip>
   );
 }
@@ -74,6 +72,19 @@ export function roleColor(role: NodeRole) {
       return 'gold';
     default:
       return 'default';
+  }
+}
+
+export function roleTone(role: NodeRole): SemanticTone {
+  switch (role) {
+    case 'worker':
+      return 'info';
+    case 'builder':
+      return 'positive';
+    case 'cluster':
+      return 'warning';
+    default:
+      return 'neutral';
   }
 }
 
@@ -97,29 +108,29 @@ function snapshotStatusDot(color: string, filled: boolean) {
     <span
       style={{
         display: 'inline-block',
-        width: 10,
-        height: 10,
+        width: 9,
+        height: 9,
         borderRadius: '50%',
         background: filled ? color : 'transparent',
         border: `1.5px solid ${color}`,
+        flexShrink: 0,
       }}
     />
   );
 }
 
 export function NodeSnapshotIcon({ availability }: { availability: TemplateNodeAvailability }) {
-  const { token } = theme.useToken();
   const observedShapes = observedSnapshotShapeLabels(availability.snapshots);
   if (observedShapes.length > 0) {
     return (
       <Tooltip title={`Observed base snapshot: ${observedShapes.join(', ')}`}>
-        {snapshotStatusDot(token.colorSuccess, true)}
+        {snapshotStatusDot('var(--positive-fg)', true)}
       </Tooltip>
     );
   }
   return (
     <Tooltip title="No base snapshot">
-      {snapshotStatusDot(token.colorTextTertiary, false)}
+      {snapshotStatusDot('var(--fg-tertiary)', false)}
     </Tooltip>
   );
 }
@@ -177,40 +188,42 @@ export function tableFilterOptions(values: string[]) {
     .map((value) => ({ text: value, value }));
 }
 
-export const TEMPLATE_BUILD_STATE_COLORS: Record<string, string> = {
-  pending: 'default',
-  running: 'processing',
-  succeeded: 'success',
-  failed: 'error',
-  publish_failed: 'error',
-  unspecified: 'default',
+export const TEMPLATE_BUILD_STATE_TONES: Record<string, SemanticTone> = {
+  pending: 'neutral',
+  running: 'info',
+  succeeded: 'positive',
+  failed: 'negative',
+  publish_failed: 'negative',
+  unspecified: 'neutral',
 };
 
 export function BuildStateTag({ state, statusError }: { state: TemplateBuildListEntry['state']; statusError?: string | null }) {
   if (!state) {
     return (
       <Tooltip title={statusError ?? undefined}>
-        <Tag style={{ marginInlineEnd: 0 }}>unknown</Tag>
+        <span style={{ display: 'inline-flex' }}>
+          <StatusPill tone="neutral">unknown</StatusPill>
+        </span>
       </Tooltip>
     );
   }
   return (
-    <Tag color={TEMPLATE_BUILD_STATE_COLORS[state] ?? 'default'} style={{ marginInlineEnd: 0 }}>
+    <StatusPill tone={TEMPLATE_BUILD_STATE_TONES[state] ?? 'neutral'}>
       {state.replace(/_/g, ' ')}
-    </Tag>
+    </StatusPill>
   );
 }
 
 // The list's latest-build cell: its state and how long ago it started.
 export function LatestBuildCell({ latest, now }: { latest: LatestBuild | undefined; now: number }) {
-  if (latest === undefined) return <Text type="secondary">…</Text>;
+  if (latest === undefined) return <Text type="secondary">...</Text>;
   switch (latest.kind) {
     case 'none':
       return <Text type="secondary">No builds</Text>;
     case 'unsupported':
       return (
         <Tooltip title="This API release does not list a template's builds.">
-          <Text type="secondary">—</Text>
+          <Text type="secondary">-</Text>
         </Tooltip>
       );
     case 'error':
@@ -224,7 +237,9 @@ export function LatestBuildCell({ latest, now }: { latest: LatestBuild | undefin
         <Space size={4} wrap={false}>
           <BuildStateTag state={latest.build.state} statusError={latest.build.status_error} />
           <Tooltip title={new Date(latest.build.created_at).toLocaleString()}>
-            <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>{formatAge(latest.build.created_at, now)} ago</Text>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+              {formatAge(latest.build.created_at, now)} ago
+            </Text>
           </Tooltip>
         </Space>
       );

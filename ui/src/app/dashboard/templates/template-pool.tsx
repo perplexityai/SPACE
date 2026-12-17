@@ -75,7 +75,7 @@ export default function TemplatePool({ template, current, data, actions }: Props
               render: (_, row) => (
                 <Tooltip title={warmPoolTooltip(row.pool, Boolean(warmPoolPolicyCapabilities.disk_capacity))}>
                   <Tag
-                    color={!row.pool.enabled ? undefined : row.pool.managed_by === 'autoscaler' ? 'purple' : 'gold'}
+                    color={!row.pool.enabled ? undefined : row.pool.managed_by === 'autoscaler' ? 'cyan' : 'gold'}
                     style={{ marginRight: 0 }}
                   >
                     {warmPoolLabel(row.pool)} {row.pool.managed_by}

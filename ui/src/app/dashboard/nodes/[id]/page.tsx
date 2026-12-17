@@ -1,7 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useParams } from 'wouter';
-import { Alert, App, Button, Card, Collapse, Descriptions, Input, Result, Select, Space, Switch, Table, Tag, Tooltip, Typography, type TableColumnsType } from 'antd';
-import { ArrowLeftOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Link, useLocation, useParams, useSearchParams } from 'wouter';
+import {
+  Alert,
+  App,
+  Button,
+  Collapse,
+  Descriptions,
+  Result,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tabs,
+  Tooltip,
+  Typography,
+  type TableColumnsType,
+} from 'antd';
+import {
+  IconActivity,
+  IconArrowLeft,
+  IconCpu,
+  IconEye,
+  IconRefresh,
+  IconServer,
+  IconShieldLock,
+} from '@tabler/icons-react';
 
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -22,25 +45,22 @@ import {
   formatDuration,
   drainStage,
   groupHolds,
+  heartbeat,
   historyMayBeTruncated,
   holdGatesLabel,
-  holdSandboxFilter,
   holdSentence,
   kubeNodePresence,
-  liveness,
-  nodeGone as isNodeGone,
   residencyLabel,
   terminateRefusal,
-  unlistedReasons,
   type ActionRefusal,
   type AuditEventRow,
-  type HoldKind,
   type NodeHold,
   type NodeHoldsResponse,
 } from '@/lib/node-drain';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
 import { DrainPreviewPanel } from '@/components/drain-preview';
 import { DrainProgressPanel, DrainProgressUnreadable, HoldPicker } from '@/components/drain-progress';
+import { MetricCard, PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import {
   DRAIN_CHANGED,
   HOLD_PRESETS,
@@ -76,12 +96,16 @@ import { STORED_LIFECYCLE_FILTER_STATES } from '@/lib/sandbox-lifecycle';
 import type { AdminNodeResponse, NodeHealthStatus } from '@/lib/types';
 import { cordonedText, runtimeInstallationLines } from '@/lib/node-state';
 
-const { Title, Text } = Typography;
+const { Text, Title } = Typography;
 
-// `GET /v1/nodes/{id}/sandboxes?order=lifecycle_changed_desc`: every row that
-// names the node, newest lifecycle change first. An API without these
-// parameters ignores them and answers its first page by id, with
-// `next_after` and no `next_cursor` or change times.
+type NodeDetailTab = 'overview' | 'drain' | 'sandboxes';
+const NODE_DETAIL_TABS: readonly NodeDetailTab[] = ['overview', 'drain', 'sandboxes'];
+
+function parseNodeDetailTab(params: URLSearchParams): NodeDetailTab {
+  const raw = params.get('tab');
+  return (NODE_DETAIL_TABS as readonly string[]).includes(raw ?? '') ? (raw as NodeDetailTab) : 'overview';
+}
+
 interface NodeSandboxPage {
   sandboxes: {
     id: string;
@@ -94,85 +118,78 @@ interface NodeSandboxPage {
 }
 
 function formatUnix(secs: number) {
-  return secs ? new Date(secs * 1000).toLocaleString() : '—';
+  return secs ? <span className="space-tabular">{new Date(secs * 1000).toLocaleString()}</span> : '-';
 }
 
-// The node is re-read every NODE_POLL_MS while the tab is visible, so a drain
-// can be followed without Refresh. What holds the node, its sandboxes and the
-// audit log are larger reads and follow every HISTORY_POLL_MS; the sandbox
-// counts run a counting query and follow every COUNTS_POLL_MS, like the nodes
-// list's occupancy.
-//
-// Every read gives up after READ_TIMEOUT_MS, the sandbox page's bound
-// (`SANDBOX_READ_TIMEOUT_MS`), and then fails like any other: before the
-// first load the page shows the error with Retry, and after it the page keeps
-// the last node and says the refresh failed. Without the bound, a read that
-// gets no answer would hold that kind's later reads, and the reload an action
-// waits on, for ever.
 const NODE_POLL_MS = 5_000;
 const HISTORY_POLL_MS = 15_000;
 const COUNTS_POLL_MS = 30_000;
 const READ_TIMEOUT_MS = 30_000;
-const HOLDS_PAGE_SIZE = 10;
 
 type ReadMode = 'poll' | 'next';
 
-// Filtering temporarily controls disclosure. Keep the operator's own choice
-// across searches and polls, and mount a fresh first page for each query.
-function HoldKindRows({ kind, initiallyOpen, columns, search, truncated }: {
-  kind: HoldKind;
-  initiallyOpen: boolean;
-  columns: TableColumnsType<NodeHold>;
-  search: string;
-  truncated: boolean;
-}) {
-  const [expanded, setExpanded] = useState(initiallyOpen);
-  const matches = holdSandboxFilter(search);
-  const rows = matches ? kind.rows.filter(matches) : kind.rows;
-  const open = matches ? rows.length > 0 : expanded;
-  const count = matches ? `${rows.length} of ${kind.rows.length}${truncated ? ' listed' : ''}` : kind.rows.length;
-  return (
-    <details data-hold-kind={kind.reason} open={open}>
-      <summary aria-disabled={!!matches} onClick={(event) => {
-        event.preventDefault();
-        if (!matches) setExpanded(!expanded);
-      }}>
-        <span className="hold-kind">
-          <Text strong>{kind.reason.replaceAll('_', ' ')} · {count}</Text>
-          <span>{kind.explanation}</span>
-          <Text type="secondary">Age {kind.age}</Text>
-          <Text type="secondary">Counted by {kind.gates}</Text>
-        </span>
-      </summary>
-      {open ? (
-        <Table
-          key={search}
-          size="small"
-          rowKey="sandbox_id"
-          dataSource={rows}
-          columns={columns}
-          scroll={{ x: 860 }}
-          pagination={{ pageSize: HOLDS_PAGE_SIZE, showSizeChanger: false, hideOnSinglePage: true }}
-        />
-      ) : null}
-    </details>
-  );
+function drainPhaseTone(phase: string | null): SemanticTone {
+  switch (phase) {
+    case 'draining':
+      return 'warning';
+    case 'drained':
+      return 'info';
+    case 'terminating':
+      return 'negative';
+    default:
+      return 'neutral';
+  }
+}
+
+function roleTone(role: string): SemanticTone {
+  switch (role) {
+    case 'worker':
+      return 'info';
+    case 'builder':
+      return 'positive';
+    case 'cluster':
+      return 'warning';
+    default:
+      return 'neutral';
+  }
 }
 
 export default function NodeDetailPage() {
   const { message, modal } = App.useApp();
   const { id } = useParams<{ id: string }>();
+  const [pathname] = useLocation();
+  const [searchParams] = useSearchParams();
   const { substrate } = useAuth();
+
+  const [activeTab, setActiveTab] = useState<NodeDetailTab>(() => parseNodeDetailTab(new URLSearchParams(searchParams.toString())));
+  const mounted = useRef(true);
+  const currentId = useRef(id);
+  currentId.current = id;
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const queryStr = searchParams.toString();
+  useEffect(() => {
+    setActiveTab(parseNodeDetailTab(new URLSearchParams(queryStr)));
+  }, [queryStr]);
+
+  const setTab = (next: NodeDetailTab) => {
+    if (!mounted.current) return;
+    setActiveTab(next);
+    const params = new URLSearchParams(window.location.search);
+    if (next === 'overview') params.delete('tab');
+    else params.set('tab', next);
+    const qs = params.toString();
+    window.history.replaceState(null, '', qs ? `${pathname}?${qs}` : pathname);
+  };
+
   const [node, setNode] = useState<AdminNodeResponse | null>(null);
   const [page, setPage] = useState<NodeSandboxPage | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | undefined>();
-  // Each kind of read runs one at a time (`serialReads`): a poll tick skips
-  // while that kind's read is pending, and Refresh, Retry and the reload after
-  // an action wait for it and then read. The counters drop answers that a
-  // later event supersedes: an `id` change for every kind, a cursor change for
-  // the sandbox page, and an action starting for the node and its counts, so a
-  // read that began before the action cannot land after it.
   const nodeReads = useRef(serialReads()).current;
   const countsReads = useRef(serialReads()).current;
   const pageReads = useRef(serialReads()).current;
@@ -184,56 +201,37 @@ export default function NodeDetailPage() {
   const eventsRequest = useRef(0);
   const holdsRequest = useRef(0);
   const nodeLoaded = useRef(false);
-  // Set once a node read fails with 403 or 404: the page then shows "Node not
-  // found" or the access error, and the interval stops reading.
   const nodeGone = useRef(false);
-  // Set once the holds read answers 403 or 404 (an API without the route
-  // answers 404): the panel says so and its poll stops.
   const holdsGone = useRef(false);
   const [loadedAtMs, setLoadedAtMs] = useState<number | null>(null);
-  // `error` replaces the page; `refreshError` keeps the last loaded node.
   const [error, setError] = useState<{ status: number | null; message: string } | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [counts, setCounts] = useState<NodeCounts | null>(null);
   const [countsFailed, setCountsFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  // The action waiting on a typed confirmation, and the last refused one.
   const [typedAction, setTypedAction] = useState<NodeAction | null>(null);
-  // The node's drain when the typed dialog opened: a confirm after it
-  // changed closes the dialog instead.
   const [typedSeen, setTypedSeen] = useState<DrainSeen | null>(null);
-  // The hold a v2 drain's start or shorten asks for: a preset's seconds, or
-  // `custom` with the typed text.
   const [holdChoice, setHoldChoice] = useState<number | 'custom'>(HOLD_PRESETS[1].seconds);
   const [holdCustom, setHoldCustom] = useState('');
   const [refusal, setRefusal] = useState<(ActionRefusal & { sandboxIds?: string[] }) | null>(null);
   const [events, setEvents] = useState<AuditEventRow[] | null>(null);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [holds, setHolds] = useState<NodeHoldsResponse | null>(null);
-  const [holdSearch, setHoldSearch] = useState('');
   const [holdsError, setHoldsError] = useState<{ status: number | null; message: string } | null>(null);
-  // The history's filters: lifecycles, and failed since the drain started.
   const [historyLifecycles, setHistoryLifecycles] = useState<string[]>([]);
   const [failedDuringDrain, setFailedDuringDrain] = useState(false);
   const busyRef = useRef(false);
-  // The last v2 drain preview of this node, which only the operator asks for.
   const [preview, setPreview] = useState<DrainPreview | null>(null);
   const [previewError, setPreviewError] = useState<PreviewFailure | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [failedResult, setFailedResult] = useState<Readiness | null>(null);
   const previewRequest = useRef(0);
 
-  // A poll tick skips while a read of the same kind is pending; any other
-  // read waits for it.
   const read = (reads: SerialReads, mode: ReadMode, run: () => Promise<void>) =>
     mode === 'poll' ? reads.poll(run) : reads.next(run);
   const get = <T,>(path: string) => withTimeout(READ_TIMEOUT_MS, (signal) => adminApi.get<T>(path, { signal }));
 
-  // Health comes from the node response's own status snapshot, so it is
-  // always shown with that snapshot's time, never with a newer read's. The
-  // node read is metadata-only; sandbox counts run a counting query and are
-  // a separate best-effort read (`loadCounts`).
   const loadNode = (mode: ReadMode = 'next') => {
     const request = nodeRequest.current;
     return read(nodeReads, mode, () => get<AdminNodeResponse>(`/v1/nodes/${id}?include_occupancy=false`)
@@ -264,8 +262,6 @@ export default function NodeDetailPage() {
     return read(countsReads, mode, () => get<AdminNodeResponse>(`/v1/nodes/${id}?include_occupancy=true`)
       .then((loaded) => {
         if (request !== countsRequest.current) return;
-        // The API could not count the node: like a failed read, the last
-        // counts stay and are marked stale.
         if (loaded.occupancy_unavailable) {
           setCountsFailed(true);
           return;
@@ -278,10 +274,6 @@ export default function NodeDetailPage() {
       }));
   };
 
-  // The history's query: every row that names the node, newest lifecycle
-  // change first, narrowed by its filters. "Failed during this drain" is the
-  // failed rows whose lifecycle changed since the drain started; it replaces
-  // the lifecycle filter while it is on.
   const drainStartedAt = node?.drain_started_at ?? null;
   const failedOnly = failedDuringDrain && !!drainStartedAt;
   const since = failedOnly ? drainStartedAt : null;
@@ -294,7 +286,6 @@ export default function NodeDetailPage() {
     return params;
   };
 
-  // A poll keeps the rows on screen until its answer lands.
   const loadSandboxes = (after: string | undefined = cursor, mode: ReadMode = 'next') => {
     const request = pageRequest.current;
     const params = historyParams(after);
@@ -313,8 +304,6 @@ export default function NodeDetailPage() {
       }));
   };
 
-  // The audit log has no node filter: read its newest page and keep this
-  // node's actions. A failed read leaves the rest of the page in place.
   const loadEvents = (mode: ReadMode = 'next') => {
     const request = eventsRequest.current;
     return read(eventsReads, mode, () => get<{ events: AuditEventRow[] }>(`/v1/audit-events?limit=${AUDIT_EVENT_MAX_LIMIT}`)
@@ -328,8 +317,6 @@ export default function NodeDetailPage() {
       }));
   };
 
-  // What the gates count against the node. A 403 or 404 stops the poll: the
-  // operator may not see the node, it is gone, or the API predates the route.
   const loadHolds = (mode: ReadMode = 'next') => {
     const request = holdsRequest.current;
     return read(holdsReads, mode, () => get<NodeHoldsResponse>(`/v1/nodes/${id}/holds`)
@@ -355,9 +342,6 @@ export default function NodeDetailPage() {
     void loadEvents();
   };
 
-  // The poll, and the reload after an action, read the page of sandboxes the
-  // operator is on, with the filters on screen. Set from an effect, since a
-  // ref must not be written during render.
   const pollSandboxesRef = useRef(() => {});
   const reloadSandboxesRef = useRef(() => {});
   useEffect(() => {
@@ -365,15 +349,11 @@ export default function NodeDetailPage() {
     reloadSandboxesRef.current = () => void loadSandboxes(cursor);
   }, [id, cursor, historyKey]);
 
-  // Ending or restarting the drain clears "Failed during this drain" and the
-  // History's paging.
   useEffect(() => {
     setFailedDuringDrain(false);
     setCursor(undefined);
   }, [drainStartedAt]);
 
-  // Only worker and builder nodes show the holds panel, so only theirs are
-  // read: once the node's role is known, and on every poll after.
   const holdsFor = node && (node.role === 'worker' || node.role === 'builder') ? node.id : null;
   const holdsShown = useRef(false);
   useEffect(() => {
@@ -398,7 +378,6 @@ export default function NodeDetailPage() {
     setEvents(null);
     setEventsError(null);
     setHolds(null);
-    setHoldSearch('');
     setHoldsError(null);
     setRefusal(null);
     previewRequest.current += 1;
@@ -409,10 +388,6 @@ export default function NodeDetailPage() {
     void loadNode();
     void loadCounts();
     void loadEvents();
-    // One tick a second keeps the ages current; the reads run on their own
-    // periods, skip a hidden tab, stop once the node is gone or not ours to
-    // see, and wait while an action is in flight (it reloads everything when
-    // it ends).
     const polling = () => !document.hidden && !busyRef.current && !nodeGone.current;
     let ticks = 0;
     const timer = setInterval(() => {
@@ -428,7 +403,6 @@ export default function NodeDetailPage() {
       }
       if (ms % COUNTS_POLL_MS === 0) void loadCounts('poll');
     }, 1000);
-    // A tab shown again reads the node at once rather than at the next period.
     const onVisible = () => {
       if (!polling()) return;
       setNowMs(Date.now());
@@ -440,6 +414,7 @@ export default function NodeDetailPage() {
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [id]);
+
   useEffect(() => {
     pageRequest.current += 1;
     void loadSandboxes(cursor);
@@ -466,13 +441,11 @@ export default function NodeDetailPage() {
     });
   };
 
-  // Sends the action and reloads. Resolves once the reload settles, so a
-  // typed confirmation stays open (and its OK busy) until then.
   const send = async (item: NodeAction) => {
+    const submittedId = id;
     setBusy(item.label);
     busyRef.current = true;
     setRefusal(null);
-    // Earlier reads describe the node before this action: drop them.
     nodeRequest.current += 1;
     countsRequest.current += 1;
     holdsRequest.current += 1;
@@ -485,22 +458,20 @@ export default function NodeDetailPage() {
       }
     } catch (err: any) {
       const v2 = !!item.hold || isV2DrainBody(item.body);
-      // A hold body names no engine: refused on a node with no drain left,
-      // the drain it was for has ended.
       const holdOnly = item.hold === 'shorten' || (v2 && !item.hold && !(item.body as { engine?: unknown }).engine);
       const refused = item.action === 'terminate'
         ? terminateRefusal(err)
         : v2 ? (holdOnly ? v2HoldRefusal(err) : null) ?? v2DrainRefusal(err) : null;
       if (refused) {
-        setRefusal(refused);
+        if (mounted.current && currentId.current === submittedId) {
+          setRefusal(refused);
+          setTab('drain');
+        }
         message.error(refused.title);
       } else {
         message.error(err?.message || `${item.label} failed`);
       }
     } finally {
-      // Some actions commit and then report an error: always reload, and
-      // keep the actions disabled until that read settles. The History reads
-      // the page and filters on screen now, not the ones at the click.
       reloadSandboxesRef.current();
       void loadCounts();
       if (holdsShown.current) void loadHolds();
@@ -511,10 +482,9 @@ export default function NodeDetailPage() {
     }
   };
 
-  // Read-only on the node, so it asks no confirmation and leaves the node's
-  // own reads alone.
   const runPreview = () => {
     const request = ++previewRequest.current;
+    setTab('drain');
     setPreviewing(true);
     setPreview(null);
     setPreviewError(null);
@@ -568,8 +538,14 @@ export default function NodeDetailPage() {
         subTitle={<>{error.message} <code>{id}</code></>}
         extra={
           <Space>
-            {error.status !== 404 ? <Button type="primary" icon={<ReloadOutlined />} onClick={refreshAll}>Retry</Button> : null}
-            <Link href="/dashboard/nodes"><ArrowLeftOutlined /> Nodes</Link>
+            {error.status !== 404 ? (
+              <Button type="primary" icon={<IconRefresh size={16} stroke={1.75} />} onClick={refreshAll}>
+                Retry
+              </Button>
+            ) : null}
+            <Link href="/dashboard/nodes" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <IconArrowLeft size={15} stroke={1.75} /> Nodes
+            </Link>
           </Space>
         }
       />
@@ -581,223 +557,233 @@ export default function NodeDetailPage() {
   const status = node.status;
   const health: NodeHealthStatus | null = status?.health ?? null;
   const hasHealth = node.role === 'worker' || node.role === 'builder';
-  // Only a worker's node-api serves a drain preview.
   const previewable = node.role === 'worker';
-  // A v2 drain, its cancel included, which has no phase, and its progress
-  // as the panel can read it; an engine this console doesn't know is named.
   const v2Drain = isV2Drain(node);
   const drain = v2Drain ? readDrain(node.drain) : null;
   const otherEngine = unknownEngine(node);
-  // The cluster controller's refusal of the last `:terminate`, which
-  // returned the node to drained.
   const terminateRefused = controllerTerminateRefusal(node);
-  // The hold a v2 start or shorten would send; null while the custom value
-  // isn't one.
   const holdSeconds = holdChoice === 'custom' ? parseHoldSeconds(holdCustom) : holdChoice;
-  // A shorten that would end the drain later, which the API refuses.
-  // Without a readable drain the deadline isn't known, and the API decides.
   const holdLengthens = typedAction?.hold === 'shorten' && holdSeconds !== null && drain
     ? shortenLengthens(holdDeadlineMs(holdSeconds, node.drain_started_at, true, nowMs), drain.deadline)
     : null;
   const cordoned = cordonedText(node.cordoned);
   const runtimeLines = runtimeInstallationLines(node.runtime_installations);
-  const live = liveness(node, nowMs);
-  const heartbeatHint = {
-    live: 'The latest status observation was reachable and is still fresh.',
-    stale: 'There is no fresh status. The age is time since the last observation or heartbeat.',
-    unreachable: 'The last attempt to reach the node failed. It may have stopped answering earlier.',
-    never: 'No status or heartbeat has been received from this node.',
-  }[live.state];
-  const summaryCount = (value: number | null | undefined, label: string) => value == null
-    ? `${label}: ${countsFailed ? 'unavailable' : '—'}`
-    : `${value} ${label}${countsFailed ? ' (stale)' : ''}`;
-  const unhealthySlots = slots?.degraded != null && slots.quarantined != null ? slots.degraded + slots.quarantined : null;
+  const beat = heartbeat(node, nowMs);
   const elapsed = drainElapsedMs(node, nowMs);
   const kubeNode = kubeNodePresence(node);
-  const gone = isNodeGone(node, live);
-  const presence = (
-    <Tooltip title={kubeNode === 'unknown' ? 'The API has not reported whether this Kubernetes Node exists.'
-      : kubeNode === 'absent' && !gone ? "This node's last status is still fresh, so it is not treated as gone. The Kubernetes Node may have just been removed, or the API's Node cache may be behind."
-        : node.k8s_node_name}>
-      <Text type={gone ? 'warning' : kubeNode === 'absent' ? 'secondary' : undefined}>
-        Kubernetes Node: {kubeNode === 'absent' ? 'not found' : kubeNode === 'present' ? 'present' : kubeNode === 'unknown' ? 'not reported' : '—'}
-      </Text>
-    </Tooltip>
-  );
   const history = events ? drainHistory(events, node.id) : [];
   const actions = nodeActions(node, substrate);
   const uploadAction = actions.find((item) => item.action === 'force-upload-local-snapshots');
   const stage = drainStage(node);
   const holdGroups = holds ? groupHolds(holds.holds, stage, nowMs) : [];
-  const needsYou = holdGroups.find((g) => g.key === 'needs_you')?.rows.length ?? 0;
-  const countedHolds = holdGroups.reduce((total, g) => total + (g.key === 'not_counted' ? 0 : g.rows.length), 0);
   const residency = holds ? residencyLabel(holds.residency_evidence) : null;
   const terminateCounted = holds?.holds.filter((h) => h.counted_by.terminate).length ?? 0;
-  // Whether any term counts a row: the rows listed but not counted do not
-  // hold the node.
   const heldByTerms = holds ? holds.term_counts.resident + holds.term_counts.drain_blocker + holds.term_counts.active_resident > 0 : false;
+  const activeHoldCount = holds
+    ? holdGroups.filter((group) => group.key !== 'not_counted').reduce((sum, group) => sum + group.rows.length, 0)
+    : 0;
+  const activeHoldLabel = holds?.truncated ? `${activeHoldCount}+` : activeHoldCount;
+  const unhealthySlots = (slots?.degraded ?? 0) + (slots?.quarantined ?? 0);
   const nothingHolds = 'Nothing holds this node: no sandbox the drain or terminate counts.';
-  const age = (at: string) => Number.isFinite(Date.parse(at)) ? formatDuration(nowMs - Date.parse(at)) : 'unknown';
-  // Keep upload beside local snapshots when available, and in the action
-  // bar when the API doesn't list them. Never offer two identical buttons.
-  const uploadGroup = uploadAction && holdGroups.find((g) => g.rows.some((h) => h.reason === 'local_only_snapshot'));
-  const failing = health?.node_ctl?.reconciliations?.filter((r) => r.last_error) ?? [];
-  const emptyHolds = holds && !holdsError && !heldByTerms && !holds.total && !holds.truncated;
-  const gatesHelp = 'The sandboxes the drain and terminate gates count against this node, as the API reads them now. The drain also waits for the evacuations it has in flight, which only the cluster-controller knows; a sandbox an evacuation is moving still shows here, as evacuating. Whether the drain also waits on a row only terminate counts depends on the cluster-controller’s termination-blocking gate, which the API does not report.';
-  // An API without the History's parameters answers no `next_cursor`.
+  const age = (at: string) => formatDuration(nowMs - new Date(at).getTime());
   const historyIgnored = page !== null && !('next_cursor' in page);
-  const notice = holdNotice(node);
-  const whyColumn = (urgent: boolean): TableColumnsType<NodeHold> => notice ? [] : [{
-    title: 'Why',
-    render: (_, h) => {
-      const why = <span data-hold-why>{holdSentence(h, nowMs, holds?.stuck_transient_after_secs ?? 600, stage, node.drain_phase)}</span>;
-      return urgent ? why : <details><summary>Why</summary>{why}</details>;
-    },
-  }];
-  const holdColumns = (urgent: boolean): TableColumnsType<NodeHold> => [
+
+  const holdColumns: TableColumnsType<NodeHold> = [
     {
-      title: 'Sandbox', dataIndex: 'sandbox_id', width: 380,
-      render: (sid: string) => <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}><code>{publicSandboxIdFromAny(sid)}</code></Link>,
+      title: 'Sandbox',
+      dataIndex: 'sandbox_id',
+      width: 300,
+      render: (sid: string) => (
+        <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}>
+          <code>{publicSandboxIdFromAny(sid)}</code>
+        </Link>
+      ),
     },
     {
-      title: 'Lifecycle', width: 190,
+      title: 'Lifecycle',
+      width: 190,
       render: (_, h) => (
         <Space size={4}>
-          <Tag>{h.lifecycle}</Tag>
-          <Tooltip title={`changed ${new Date(h.lifecycle_changed_at).toLocaleString()}`}><Text type="secondary">{age(h.lifecycle_changed_at)}</Text></Tooltip>
+          <StatusPill tone="neutral">{h.lifecycle}</StatusPill>
+          <Tooltip title={`changed ${new Date(h.lifecycle_changed_at).toLocaleString()}`}>
+            <Text type="secondary" className="space-tabular">{age(h.lifecycle_changed_at)}</Text>
+          </Tooltip>
         </Space>
       ),
     },
-    ...whyColumn(urgent),
     {
-      title: 'Counted by', width: 250,
+      title: 'Why',
+      render: (_, h) => holdNotice(node) ?? holdSentence(h, nowMs, holds?.stuck_transient_after_secs ?? 600, stage, node.drain_phase),
+    },
+    {
+      title: 'Counted by',
+      width: 250,
       render: (_, h) => {
         const terms = Object.entries(h.terms).filter(([, on]) => on).map(([term]) => term);
-        return <Tooltip title={`Gate terms: ${terms.join(', ') || 'none'}. Placement on this node: ${h.placement.replace('_', ' ')}.`}>{holdGatesLabel(h)}</Tooltip>;
+        return (
+          <Tooltip title={`Gate terms: ${terms.join(', ') || 'none'}. Placement on this node: ${h.placement.replace('_', ' ')}.`}>
+            <span>{holdGatesLabel(h)}</span>
+          </Tooltip>
+        );
       },
     },
   ];
 
-  return (
-    <Space orientation="vertical" size={12} style={{ width: '100%' }} className="node-page">
-      <style>{`
-        .node-page summary { cursor: pointer; }
-        .node-page summary:not([aria-disabled="true"]):hover { text-decoration: underline; }
-        .node-page summary[aria-disabled="true"] { cursor: default; }
-        .node-stats { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-wrap: anywhere; }
-        @media (max-width: 840px) { .node-stats { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); } }
-        @media (min-width: 1370px) { .node-stats { grid-template-columns: 0.75fr 1.25fr 1fr 1fr 1.1fr 1fr; } }
-        .node-stats > div { display: flex; flex-direction: column; align-items: start; gap: 4px; }
-        .node-stats strong { font-size: 17px; font-variant-numeric: tabular-nums; }
-        .node-page [data-hold-kind] > summary { padding-block: 6px; }
-        .hold-kind { display: inline-grid; vertical-align: top; width: calc(100% - 24px); gap: 12px;
-          grid-template-columns: minmax(165px, 1fr) 2fr 1fr 1.2fr; overflow-wrap: anywhere; }
-        @media (max-width: 1060px) { .hold-kind { grid-template-columns: 1fr 1fr; gap: 4px; } }
-        @media (max-width: 700px) { .hold-kind { grid-template-columns: 1fr; } }
-      `}</style>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between' }} wrap>
-        <Space align="center" wrap>
-          <Link href="/dashboard/nodes"><ArrowLeftOutlined /> Nodes</Link>
-          <Title level={3} style={{ margin: 0, overflowWrap: 'anywhere' }}>{node.name || node.address || node.id}</Title>
-          <Tag>{node.role}</Tag>
-          <Tag color={node.scheduling_status === 'ready' && live.state === 'live' ? 'green' : 'default'}>{node.scheduling_status ?? 'unknown'}</Tag>
-        </Space>
-        <Space wrap>
-          {previewable ? (
-            <Tooltip title={PREVIEW_TOOLTIP}>
-              <Button icon={<EyeOutlined />} loading={previewing} onClick={runPreview}>Check v2 drain readiness</Button>
-            </Tooltip>
-          ) : null}
-          <Button icon={<ReloadOutlined />} onClick={refreshAll} disabled={!!busy}>Refresh</Button>
-        </Space>
-      </Space>
-
-      <Space wrap size={18}>
-        {node.address ? <Text>{node.address}</Text> : null}
-        {!hasHealth && kubeNode !== 'none' ? presence : null}
-        {!hasHealth ? (
-          <>
-            <Text type={node.drain_phase ? 'warning' : undefined}>Phase {node.drain_phase ?? 'not draining'}</Text>
-            {v2Drain || otherEngine ? <Text>Engine {otherEngine ?? 'v2'}</Text>
-              : node.drain_phase ? <Text>Mode {node.drain_mode ?? 'gentle'}</Text> : null}
-            {cordoned !== null ? <Text type={node.cordoned ? 'warning' : 'secondary'}>{node.cordoned ? 'cordoned' : 'not cordoned'}</Text> : null}
-          </>
-        ) : null}
-        {node.instance_id ? <Text copyable>{node.instance_id}</Text> : null}
-        {node.node_group_id ? <Text type="secondary">Group {node.node_group_id}</Text> : null}
-        {loadedAtMs ? <Text type="secondary">updated {new Date(loadedAtMs).toLocaleTimeString()}, every {NODE_POLL_MS / 1000} s</Text> : null}
-      </Space>
-
-      {refreshError ? (
-        <Alert
-          type="warning"
-          showIcon
-          title={`Could not refresh the node: ${refreshError}`}
-          description={`Showing the node as loaded ${loadedAtMs ? `at ${new Date(loadedAtMs).toLocaleString()}` : 'earlier'}; it may be stale.`}
-          action={<Button size="small" onClick={refreshAll} disabled={!!busy}>Retry</Button>}
-        />
-      ) : null}
-
-      {hasHealth ? (
-        <section id="drain" aria-label="Node summary">
-          <Card size="small">
-            <div className="node-stats">
-              <div>
-                <Text type="secondary">Heartbeat</Text>
-                <Tooltip title={heartbeatHint}>
-                  <Text strong type={live.state === 'live' ? 'success' : 'danger'}>
-                    {live.state === 'never' ? 'never reported' : live.state}
-                  </Text>
-                </Tooltip>
-                <Text>{live.state === 'unreachable' ? `failed ≥ ${formatDuration(live.atLeastMs)} ago`
-                  : live.state === 'stale' ? `${formatDuration(live.silentMs)} ago`
-                    : live.state === 'live' ? `${formatDuration(Math.max(0, nowMs - live.observedAtMs))} ago` : 'never'}</Text>
-              </div>
-              <div>
-                <Text type="secondary">Health</Text>
-                <Text strong type={health && (!health.reachable || !health.healthy) ? 'danger' : undefined}>
-                  {!health ? 'not reported' : !health.reachable ? 'unreachable' : !health.healthy ? 'unhealthy' : live.state === 'live' ? 'healthy' : 'last healthy'}
-                </Text>
-                {presence}
-                {cordoned !== null ? <Text type={node.cordoned ? 'warning' : 'secondary'}>{node.cordoned ? 'cordoned' : 'not cordoned'}</Text> : null}
-              </div>
-              <div>
-                <Text type="secondary">Sandboxes</Text>
-                <Text strong>{summaryCount(counts?.sandboxes_active, 'active')}</Text>
-                <Text>{summaryCount(counts?.sandboxes_local_snapshots, 'local snapshots')}</Text>
-              </div>
-              <div>
-                <Text type="secondary">Network slots</Text>
-                <Text strong>{slots?.leased ?? '—'} / {slots?.total ?? '—'} leased</Text>
-                <Tooltip title={`Ready ${slots?.ready ?? '—'} (min ${slots?.min_ready ?? '—'}, max ${slots?.max_slots ?? '—'}), degraded ${slots?.degraded ?? '—'}, quarantined ${slots?.quarantined ?? '—'}`}>
-                  <Text type={unhealthySlots ? 'danger' : undefined}>{unhealthySlots ?? '—'} unhealthy</Text>
-                </Tooltip>
-              </div>
-              <div>
-                <Text type="secondary">Drain</Text>
-                <div>Phase <Text strong type={node.drain_phase ? 'warning' : undefined}>{node.drain_phase ?? 'not draining'}</Text></div>
-                {v2Drain && !node.drain_phase ? <Text type="warning">cancelling on the node</Text> : null}
-                {v2Drain || otherEngine ? <span>Engine {otherEngine ?? 'v2'}</span>
-                  : node.drain_phase ? <span>Mode {node.drain_mode ?? 'gentle'}</span> : null}
-                {node.drain_started_at ? (
-                  <Tooltip title={new Date(node.drain_started_at).toLocaleString()}>
-                    <span>Started {elapsed !== null ? `${formatDuration(elapsed)} ago` : node.drain_started_at}</span>
-                  </Tooltip>
+  const tabItems = [
+    {
+      key: 'overview',
+      label: 'Overview & Health',
+      children: (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 16 }}>
+            <SectionPanel title="Node Metadata">
+              <Descriptions size="small" column={2}>
+                <Descriptions.Item label="ID" span={2}>
+                  <Text code copyable>{node.id}</Text>
+                </Descriptions.Item>
+                <Descriptions.Item label="Address">
+                  <span className="space-tabular">{node.address || '-'}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Kubernetes node">{node.k8s_node_name || '-'}</Descriptions.Item>
+                <Descriptions.Item label="Instance" span={2}>
+                  {node.instance_id ? <Text code copyable>{node.instance_id}</Text> : '-'}
+                </Descriptions.Item>
+                <Descriptions.Item label="Managed by">{node.managed_by}</Descriptions.Item>
+                <Descriptions.Item label="State">{node.state || 'registered'}</Descriptions.Item>
+                <Descriptions.Item label="Scheduling" span={2}>
+                  {node.scheduling_reason || node.scheduling_status || '-'}
+                </Descriptions.Item>
+                <Descriptions.Item label="Last heartbeat">
+                  <span className="space-tabular">
+                    {node.last_heartbeat ? new Date(node.last_heartbeat).toLocaleString() : '-'}
+                  </span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Status observed">
+                  <span className="space-tabular">
+                    {status ? `${new Date(status.observed_at).toLocaleString()}${status.stale ? ' (stale)' : ''}` : '-'}
+                  </span>
+                </Descriptions.Item>
+                {cordoned !== null ? <Descriptions.Item label="Cordoned">{cordoned}</Descriptions.Item> : null}
+                {node.node_group_id ? (
+                  <Descriptions.Item label="Node group">
+                    <Text code copyable>{node.node_group_id}</Text>
+                  </Descriptions.Item>
                 ) : null}
-              </div>
-              <div>
-                <Text type="secondary">Holding the node</Text>
-                {!holds ? <Text>{holdsError ? 'not loaded' : 'loading'}</Text> : heldByTerms ? (
-                  <>
-                    <Text strong>{countedHolds} counted{holds.truncated ? ' in partial list' : ''}</Text>
-                    {needsYou ? <Text type="danger">Needs you · {needsYou}</Text> : null}
-                    <a href="#node-holds">what holds it</a>
-                  </>
-                ) : <Text>Nothing holds this node</Text>}
-                {holds && holdsError ? <Text type="warning">Last read failed</Text> : null}
-              </div>
-            </div>
-          </Card>
+                {runtimeLines !== null ? (
+                  <Descriptions.Item label="Runtime installations" span={2}>
+                    {runtimeLines.length ? (
+                      <Space orientation="vertical" size={0}>
+                        {runtimeLines.map((line) => <Text key={line} className="space-mono" style={{ fontSize: 12 }}>{line}</Text>)}
+                      </Space>
+                    ) : <Text type="secondary">none reported</Text>}
+                  </Descriptions.Item>
+                ) : null}
+              </Descriptions>
+            </SectionPanel>
+
+            <SectionPanel title="Occupancy">
+              <Descriptions size="small" column={2}>
+                <Descriptions.Item label="Active sandboxes">
+                  <span className="space-tabular">{countLabel(counts?.sandboxes_active, countsFailed)}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Node-local snapshots">
+                  <span className="space-tabular">{countLabel(counts?.sandboxes_local_snapshots, countsFailed)}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Network slots leased" span={2}>
+                  <span className="space-tabular">
+                    {slots ? `${slots.leased ?? '-'} of ${slots.total ?? '-'} (max ${slots.max_slots ?? '-'})` : '-'}
+                  </span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Slots ready / min">
+                  <span className="space-tabular">
+                    {slots ? `${slots.ready ?? '-'} / ${slots.min_ready ?? '-'}` : '-'}
+                  </span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Slots degraded">
+                  <span className="space-tabular">{slots?.degraded ?? '-'}</span>
+                </Descriptions.Item>
+                <Descriptions.Item label="Slots quarantined">
+                  <span className="space-tabular">{slots?.quarantined ?? '-'}</span>
+                </Descriptions.Item>
+              </Descriptions>
+            </SectionPanel>
+          </div>
+
+          {hasHealth ? (
+            <SectionPanel
+              title="Services & node-ctl Reconciliations"
+              extra={health ? (
+                <Space size={8} wrap>
+                  {!health.reachable ? (
+                    <StatusPill tone="negative">unreachable</StatusPill>
+                  ) : (
+                    <StatusPill tone={health.healthy ? 'positive' : 'negative'}>
+                      {health.healthy ? 'healthy' : 'unhealthy'}
+                    </StatusPill>
+                  )}
+                  {status?.observed_at ? (
+                    <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                      as of {new Date(status.observed_at).toLocaleString()}{status.stale ? ' (stale)' : ''}
+                    </Text>
+                  ) : null}
+                </Space>
+              ) : null}
+            >
+              {!health ? <Text type="secondary">No status snapshot has been received from this node.</Text> : null}
+              {health ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {health.error || (health.node_ctl && !health.node_ctl.reachable) ? (
+                    <Space size={8} wrap>
+                      {health.error ? <Text type="danger">{health.error}</Text> : null}
+                      {health.node_ctl && !health.node_ctl.reachable ? (
+                        <Text type="danger">node-ctl unreachable{health.node_ctl.error ? `: ${health.node_ctl.error}` : ''}</Text>
+                      ) : null}
+                    </Space>
+                  ) : null}
+                  {health.services.length ? (
+                    <Space wrap size={6}>
+                      {health.services.map((service) => (
+                        <Tooltip key={service.name} title={service.error || 'reachable'}>
+                          <span style={{ display: 'inline-flex' }}>
+                            <StatusPill tone={service.reachable ? 'positive' : 'negative'}>{service.name}</StatusPill>
+                          </span>
+                        </Tooltip>
+                      ))}
+                    </Space>
+                  ) : null}
+                  <Table
+                    size="small"
+                    rowKey="name"
+                    pagination={false}
+                    dataSource={health.node_ctl?.reconciliations ?? []}
+                    locale={{ emptyText: health.node_ctl ? 'No reconcilers reported' : 'node-ctl not reachable' }}
+                    columns={[
+                      { title: 'Reconciler', dataIndex: 'name' },
+                      { title: 'Last success', dataIndex: 'last_success_at_unix_secs', render: formatUnix },
+                      { title: 'Next due', dataIndex: 'next_due_at_unix_secs', render: formatUnix },
+                      {
+                        title: 'Seen (templates / sandboxes)',
+                        render: (_, r) => <span className="space-tabular">{`${r.templates_seen} / ${r.sandboxes_seen}`}</span>,
+                      },
+                      {
+                        title: 'Last error',
+                        dataIndex: 'last_error',
+                        render: (v: string) => (v ? <Text type="danger">{v}</Text> : '-'),
+                      },
+                    ]}
+                  />
+                </div>
+              ) : null}
+            </SectionPanel>
+          ) : null}
+        </div>
+      ),
+    },
+    {
+      key: 'drain',
+      label: `Drain & Holds${holds && (activeHoldCount > 0 || holds.truncated) ? ` (${activeHoldLabel})` : ''}`,
+      children: (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {refusal ? (
             <Alert
               type="error"
@@ -823,7 +809,7 @@ export default function NodeDetailPage() {
                       <a href="#node-holds">See what holds this node</a>
                       {holds ? (
                         <Text>
-                          {' '}— the panel counts {holds.term_counts.active_resident} occupying and {holds.term_counts.drain_blocker} held for the node
+                          {': '}the panel counts {holds.term_counts.active_resident} occupying and {holds.term_counts.drain_blocker} held for the node
                           {holds.truncated ? '' : `, ${terminateCounted} sandbox${terminateCounted === 1 ? '' : 'es'} in all`}
                           {holds.term_counts.active_resident === refusal.counts.active && holds.term_counts.drain_blocker === refusal.counts.blockers
                             ? ', as the refusal did.'
@@ -834,346 +820,521 @@ export default function NodeDetailPage() {
                   ) : null}
                 </>
               )}
-              style={{ marginBottom: 12 }}
             />
           ) : null}
-          {terminateRefused ? (
-            <Alert
-              type="warning"
-              showIcon
-              title={terminateRefused.title}
-              description={terminateRefused.reasons.map((reason) => <div key={reason}>{reason}</div>)}
-              style={{ marginBottom: 16 }}
-            />
-          ) : null}
-          {node.drain_last_error && !terminateRefused ? <div><Text type="danger">Last error: {node.drain_last_error}</Text></div> : null}
-          {status?.error || health?.error ? <div><Text type="danger">Node status: {status?.error || health?.error}</Text></div> : null}
-          {health?.node_ctl && !health.node_ctl.reachable ? <Text type="danger">node-ctl unreachable{health.node_ctl.error ? `: ${health.node_ctl.error}` : ''}</Text> : null}
-          {failing.length ? <div><Text type="danger">Reconciler errors: {failing.map((r) => r.name).join(', ')}</Text></div> : null}
-          <Space wrap style={{ marginTop: 12 }}>
-            {actions.filter((item) => item !== uploadAction || !uploadGroup).map((item) => (
-              <Button key={item.label} danger={item.dangerous} loading={busy === item.label} disabled={!!busy} onClick={() => runAction(item)}>
-                {item.label}
-              </Button>
-            ))}
-          </Space>
-        </section>
-      ) : null}
 
-      {v2Drain ? (drain ? <DrainProgressPanel drain={drain} nowMs={nowMs} /> : <DrainProgressUnreadable />) : null}
+          {v2Drain ? (drain ? <DrainProgressPanel drain={drain} nowMs={nowMs} /> : <DrainProgressUnreadable />) : null}
 
-      {previewable && (preview || previewError || previewing) ? (
-        <DrainPreviewPanel preview={preview} failure={previewError} loading={previewing} failureReadiness={failedResult} />
-      ) : null}
+          {previewable && (preview || previewError || previewing) ? (
+            <DrainPreviewPanel preview={preview} failure={previewError} loading={previewing} failureReadiness={failedResult} />
+          ) : null}
 
-      {hasHealth ? (
-        <Card
-          size="small"
-          title={emptyHolds ? <Tooltip title={`${nothingHolds} ${gatesHelp}`}><span>Nothing holds this node</span></Tooltip> : 'What holds this node'}
-          styles={emptyHolds ? { body: { display: 'none' } } : undefined}
-          id="node-holds"
-          extra={holds && residency ? (
-            <Space size={8} wrap>
-              <Tooltip title={residency.tooltip}><Tag>residency: {residency.label}</Tag></Tooltip>
-              <Text type="secondary">every {HISTORY_POLL_MS / 1000} s</Text>
-              <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadHolds()}>Reload</Button>
-            </Space>
-          ) : null}
-        >
-          {holdsError ? (
-            <Alert
-              type={holds ? 'warning' : 'error'}
-              showIcon
-              title={holdsError.status === 404 && !holds ? 'This API does not list what holds a node' : `Could not load what holds this node: ${holdsError.message}`}
-              description={holds ? 'Showing them as last loaded.' : undefined}
-              action={<Button size="small" onClick={() => void loadHolds()}>Retry</Button>}
-              style={{ marginBottom: 8 }}
-            />
-          ) : null}
-          {!holds && !holdsError ? <Text type="secondary">Loading</Text> : null}
-          {holds && !heldByTerms && !emptyHolds ? <Text type="secondary">{nothingHolds}</Text> : null}
-          {notice && holds?.total ? <div data-hold-why>{notice}</div> : null}
-          {holds?.truncated ? (
-            <div>
-              <Text type="warning">
-                Listing the first {holds.holds.length} of {holds.total}. Group and reason counts, age ranges, the filter and the summary’s counted and Needs you numbers cover only the listed rows.
-              </Text>
-              {unlistedReasons(holds).map(({ reason, missing }) => (
-                <div key={reason}>{reason.replaceAll('_', ' ')}: {missing} not listed</div>
-              ))}
-            </div>
-          ) : null}
-          {holdGroups.length ? (
-            <Input
-              allowClear
-              aria-label="Filter holds by sandbox ID"
-              placeholder="Filter by sandbox ID"
-              value={holdSearch}
-              onChange={(event) => setHoldSearch(event.target.value)}
-              style={{ width: '100%', maxWidth: 440, marginTop: 8 }}
-            />
-          ) : null}
-          {holdGroups.map((group) => (
-            <div key={group.key} data-hold-group={group.key} style={{ marginTop: 12 }}>
-              <Space align="center" style={{ marginBottom: 4 }} wrap>
-                <Title level={5} style={{ margin: 0 }}>{group.title}</Title>
-                <Tag>{group.rows.length}</Tag>
-                {uploadAction && group === uploadGroup ? (
-                  <Button size="small" danger loading={busy === uploadAction.label} disabled={!!busy} onClick={() => runAction(uploadAction)}>
-                    {uploadAction.label}
-                  </Button>
-                ) : null}
-              </Space>
-              {group.kinds.map((kind) => (
-                <HoldKindRows key={kind.reason} kind={kind} initiallyOpen={group.open} columns={holdColumns(group.key === 'needs_you')}
-                  search={holdSearch} truncated={!!holds?.truncated} />
-              ))}
-            </div>
-          ))}
-          <details style={{ marginTop: 8 }}>
-            <summary>How the gates count sandboxes</summary>
-            <Text type="secondary">{gatesHelp}</Text>
-          </details>
-        </Card>
-      ) : null}
-
-      {hasHealth ? (
-        <div id="node-audit">
-          {eventsError ? (
-            <Alert
-              type="warning"
-              showIcon
-              title={`Could not load the audit log: ${eventsError}`}
-              description={events ? 'Showing the history as last loaded.' : undefined}
-              action={<Button size="small" onClick={() => void loadEvents()}>Retry</Button>}
-              style={{ marginBottom: 8 }}
-            />
-          ) : null}
-          <details>
-            <summary>Drain history · {events ? history.length ? `${history.length} recent action${history.length === 1 ? '' : 's'}` : 'No actions in recent audit events' : 'Not loaded'}</summary>
-            {history.length ? (
-              <Table
-                size="small"
-                rowKey="id"
-                dataSource={history}
-                pagination={{ pageSize: 10, hideOnSinglePage: true, showSizeChanger: false }}
-                columns={[
-                  { title: 'When', dataIndex: 'at', width: 200, render: (v: string) => <Tooltip title={v}>{new Date(v).toLocaleString()}</Tooltip> },
-                  { title: 'Action', dataIndex: 'action', width: 220, render: (v: string) => <Tag>{v}</Tag> },
-                  {
-                    title: 'Operator', dataIndex: 'actor',
-                    render: (v: string, e) => (e.actorUserId ? <Link href={`/dashboard/users/${e.actorUserId}`}>{v}</Link> : v),
-                  },
-                  {
-                    title: 'Result', dataIndex: 'statusCode', width: 110,
-                    render: (v: number, e) => <Tag color={e.success ? 'green' : 'red'}>{v}</Tag>,
-                  },
-                ]}
-              />
-            ) : null}
-            <Space orientation="vertical" size={0} style={{ marginTop: 8 }}>
-              {events && historyMayBeTruncated(events.length, AUDIT_EVENT_MAX_LIMIT) ? (
-                <Text type="warning">
-                  Only the newest {AUDIT_EVENT_MAX_LIMIT} recorded admin API requests, from every client (the console, the CLI and scripts), were searched; older actions on this node may be missing. The Audit log page reads the same log.
-                </Text>
-              ) : null}
-              <Text type="secondary">
-                From the admin audit log, which records admin API writes and their HTTP result, but not their body (a gentle and a forced drain look the same), and keeps them for a limited time. Phase changes the drain reconciler and the drained-node terminator make on their own are not recorded there.
-              </Text>
-            </Space>
-          </details>
-        </div>
-      ) : null}
-
-      <details open={!hasHealth}>
-        <summary>Node details, occupancy and runtimes</summary>
-        <Card size="small" title="Node">
-          <Descriptions size="small" column={3}>
-            <Descriptions.Item label="ID"><Text code copyable>{node.id}</Text></Descriptions.Item>
-            <Descriptions.Item label="Address">{node.address || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Kubernetes node">{node.k8s_node_name || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Instance">
-              {/* An API that predates the field sends none. */}
-              {node.instance_id ? <Text code copyable>{node.instance_id}</Text> : '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label="Managed by">{node.managed_by}</Descriptions.Item>
-            <Descriptions.Item label="State">{node.state || 'registered'}</Descriptions.Item>
-            <Descriptions.Item label="Scheduling">{node.scheduling_reason || node.scheduling_status || '—'}</Descriptions.Item>
-            <Descriptions.Item label="Last heartbeat">{node.last_heartbeat ? new Date(node.last_heartbeat).toLocaleString() : '—'}</Descriptions.Item>
-            <Descriptions.Item label="Status observed">
-              {status ? `${new Date(status.observed_at).toLocaleString()}${status.stale ? ' (stale)' : ''}` : '—'}
-            </Descriptions.Item>
-            {cordoned !== null ? <Descriptions.Item label="Cordoned">{cordoned}</Descriptions.Item> : null}
-            {node.node_group_id ? (
-              <Descriptions.Item label="Node group"><Text code copyable>{node.node_group_id}</Text></Descriptions.Item>
-            ) : null}
-            {runtimeLines !== null ? (
-              <Descriptions.Item label="Runtime installations" span="filled">
-                {runtimeLines.length ? (
-                  <Space orientation="vertical" size={0}>
-                    {runtimeLines.map((line) => <Text key={line}>{line}</Text>)}
-                  </Space>
-                ) : <Text type="secondary">none reported</Text>}
-              </Descriptions.Item>
-            ) : null}
-          </Descriptions>
-        </Card>
-        <Card size="small" title="Occupancy">
-          <Descriptions size="small" column={3}>
-            <Descriptions.Item label="Active sandboxes">{countLabel(counts?.sandboxes_active, countsFailed)}</Descriptions.Item>
-            <Descriptions.Item label="Node-local snapshots">{countLabel(counts?.sandboxes_local_snapshots, countsFailed)}</Descriptions.Item>
-            <Descriptions.Item label="Network slots leased">
-              {slots ? `${slots.leased ?? '—'} of ${slots.total ?? '—'} (max ${slots.max_slots ?? '—'})` : '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label="Slots ready / min">{slots ? `${slots.ready ?? '—'} / ${slots.min_ready ?? '—'}` : '—'}</Descriptions.Item>
-            <Descriptions.Item label="Slots degraded">{slots?.degraded ?? '—'}</Descriptions.Item>
-            <Descriptions.Item label="Slots quarantined">{slots?.quarantined ?? '—'}</Descriptions.Item>
-          </Descriptions>
-        </Card>
-      </details>
-
-      {hasHealth ? (
-        <details>
-          <summary>Services and reconcilers</summary>
-          {!health ? <Text type="secondary">No status snapshot has been received from this node.</Text> : null}
-          {health ? (
+          {hasHealth ? (
             <>
-              <Space style={{ marginBottom: 8 }} wrap>
-                {!health.reachable ? (
-                  <Tag color="red">unreachable</Tag>
-                ) : (
-                  <Tag color={health.healthy ? 'green' : 'red'}>{health.healthy ? 'healthy' : 'unhealthy'}</Tag>
-                )}
-                {status?.observed_at ? (
-                  <Text type="secondary">
-                    as of {new Date(status.observed_at).toLocaleString()}{status.stale ? ' (stale)' : ''}
-                  </Text>
-                ) : null}
-                {health.error ? <Text type="danger">{health.error}</Text> : null}
-                {health.node_ctl && !health.node_ctl.reachable ? (
-                  <Text type="danger">node-ctl unreachable{health.node_ctl.error ? `: ${health.node_ctl.error}` : ''}</Text>
-                ) : null}
-              </Space>
-              {health.services?.length ? (
-                <Space wrap style={{ marginBottom: 8 }}>
-                  {health.services.map((service) => (
-                    <Tooltip key={service.name} title={service.error || 'reachable'}>
-                      <Tag color={service.reachable ? 'green' : 'red'}>{service.name}</Tag>
-                    </Tooltip>
-                  ))}
-                </Space>
-              ) : null}
-              <Table
-                size="small"
-                rowKey="name"
-                pagination={false}
-                dataSource={health.node_ctl?.reconciliations ?? []}
-                locale={{ emptyText: health.node_ctl ? 'No reconcilers reported' : 'node-ctl not reachable' }}
-                columns={[
-                  { title: 'Reconciler', dataIndex: 'name' },
-                  { title: 'Last success', dataIndex: 'last_success_at_unix_secs', render: formatUnix },
-                  { title: 'Next due', dataIndex: 'next_due_at_unix_secs', render: formatUnix },
-                  { title: 'Seen (templates / sandboxes)', render: (_, r) => `${r.templates_seen} / ${r.sandboxes_seen}` },
-                  { title: 'Last error', dataIndex: 'last_error', render: (v: string) => (v ? <Text type="danger">{v}</Text> : '—') },
-                ]}
-              />
-            </>
-          ) : null}
-        </details>
-      ) : null}
-
-      <div id="node-sandboxes">
-        <Collapse
-          items={[{
-            key: 'history',
-            label: 'History: every sandbox that names this node, newest change first',
-            children: (
-              <>
-                <Space wrap style={{ marginBottom: 8, width: '100%', justifyContent: 'space-between' }}>
-                  <Space wrap>
-                    <Select
-                      mode="multiple"
-                      allowClear
-                      aria-label="Lifecycle filter"
-                      placeholder="Any lifecycle"
-                      style={{ minWidth: 260 }}
-                      disabled={failedOnly}
-                      value={historyLifecycles}
-                      options={STORED_LIFECYCLE_FILTER_STATES.map((value) => ({ value, label: value }))}
-                      onChange={(values: string[]) => {
-                        setHistoryLifecycles(values);
-                        setCursor(undefined);
-                      }}
-                    />
-                    <Tooltip title={drainStartedAt ? `Failed sandboxes whose lifecycle changed since ${new Date(drainStartedAt).toLocaleString()}, when the drain started.` : 'The node is not draining.'}>
-                      <Space size={4}>
-                        <Switch
-                          size="small"
-                          aria-label="Failed during this drain"
-                          checked={failedOnly}
-                          disabled={!drainStartedAt}
-                          onChange={(on) => {
-                            setFailedDuringDrain(on);
-                            setCursor(undefined);
-                          }}
-                        />
-                        <Text>Failed during this drain</Text>
+              <div id="drain">
+                <SectionPanel
+                  title="Drain Status"
+                  extra={loadedAtMs ? (
+                    <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                      updated {new Date(loadedAtMs).toLocaleTimeString()}, every {NODE_POLL_MS / 1000}s
+                    </Text>
+                  ) : null}
+                >
+                  <Descriptions size="small" column={3}>
+                    <Descriptions.Item label="Phase">
+                      {node.drain_phase ? (
+                        <StatusPill tone={drainPhaseTone(node.drain_phase)}>{node.drain_phase}</StatusPill>
+                      ) : (
+                        <Text type="secondary">not draining</Text>
+                      )}
+                    </Descriptions.Item>
+                    {v2Drain || otherEngine ? (
+                      <Descriptions.Item label="Engine">{otherEngine ?? 'v2'}</Descriptions.Item>
+                    ) : (
+                      <Descriptions.Item label="Mode">{node.drain_phase ? node.drain_mode ?? 'gentle' : '-'}</Descriptions.Item>
+                    )}
+                    <Descriptions.Item label="Started">
+                      <span className="space-tabular">
+                        {node.drain_started_at
+                          ? `${new Date(node.drain_started_at).toLocaleString()}${elapsed !== null ? ` (${formatDuration(elapsed)} ago)` : ''}`
+                          : '-'}
+                      </span>
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Last error">
+                      {node.drain_last_error ? <Text type="danger">{node.drain_last_error}</Text> : '-'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Heartbeat">
+                      <Space size={4} wrap>
+                        <span className="space-tabular">{beat.ageMs !== null ? `${formatDuration(beat.ageMs)} ago` : 'never'}</span>
+                        {beat.state === 'stale' ? (
+                          <Tooltip title={`No status publication within the node's window${beat.windowMs !== null ? ` of ${formatDuration(beat.windowMs)}` : ''}; the API reports this node's status as stale.`}>
+                            <span style={{ display: 'inline-flex' }}><StatusPill tone="negative">stale</StatusPill></span>
+                          </Tooltip>
+                        ) : null}
+                        {beat.state === 'no-status' && hasHealth ? <StatusPill tone="neutral">no status received</StatusPill> : null}
                       </Space>
-                    </Tooltip>
-                  </Space>
-                  <Space>
-                    <Button size="small" disabled={!cursor} onClick={() => setCursor(undefined)}>First page</Button>
-                    <Button size="small" icon={<ReloadOutlined />} onClick={() => void loadSandboxes()}>Reload</Button>
-                    <Button size="small" disabled={!page?.next_cursor} onClick={() => page?.next_cursor && setCursor(page.next_cursor)}>Next 100</Button>
-                  </Space>
-                </Space>
-                {historyIgnored ? (
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Kubernetes Node">
+                      {kubeNode === 'present' ? (
+                        <span>present{node.cordoned ? ', cordoned' : ''}</span>
+                      ) : kubeNode === 'absent' ? (
+                        <Text type="secondary">not found</Text>
+                      ) : kubeNode === 'unknown' ? (
+                        <Tooltip title="The API reports a Kubernetes Node only while its node cache holds it, so a missing Node and a cache that has not listed yet look the same.">
+                          <Text type="secondary">not reported</Text>
+                        </Tooltip>
+                      ) : (
+                        <Text type="secondary">-</Text>
+                      )}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Holding the node" span="filled">
+                      {!holds ? (
+                        <Text type="secondary">{holdsError ? 'not loaded' : 'loading'}</Text>
+                      ) : heldByTerms ? (
+                        <Space size={6} wrap>
+                          {holdGroups.filter((group) => group.key !== 'not_counted').map((group) => (
+                            <StatusPill key={group.key} tone="warning">
+                              <span className="space-tabular">{group.title} {group.rows.length}</span>
+                            </StatusPill>
+                          ))}
+                          <a href="#node-holds">what holds it</a>
+                        </Space>
+                      ) : (
+                        <Text type="secondary">{nothingHolds}</Text>
+                      )}
+                    </Descriptions.Item>
+                  </Descriptions>
+                </SectionPanel>
+              </div>
+
+              <div id="node-holds">
+                <SectionPanel
+                  title="What holds this node"
+                  extra={holds && residency ? (
+                    <Space size={8} wrap>
+                      <Tooltip title={residency.tooltip}>
+                        <span style={{ display: 'inline-flex' }}><StatusPill tone="neutral">residency: {residency.label}</StatusPill></span>
+                      </Tooltip>
+                      <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                        every {HISTORY_POLL_MS / 1000}s
+                      </Text>
+                      <Button size="small" icon={<IconRefresh size={14} stroke={1.75} />} onClick={() => void loadHolds()}>
+                        Reload
+                      </Button>
+                    </Space>
+                  ) : null}
+                >
+                  {holdsError ? (
+                    <Alert
+                      type={holds ? 'warning' : 'error'}
+                      showIcon
+                      title={holdsError.status === 404 && !holds ? 'This API does not list what holds a node' : `Could not load what holds this node: ${holdsError.message}`}
+                      description={holds ? 'Showing them as last loaded.' : undefined}
+                      action={<Button size="small" onClick={() => void loadHolds()}>Retry</Button>}
+                      style={{ marginBottom: 12 }}
+                    />
+                  ) : null}
+                  {!holds && !holdsError ? <Text type="secondary">Loading...</Text> : null}
+                  {holds && !heldByTerms ? <Text type="secondary">{nothingHolds}</Text> : null}
+                  {holds?.truncated ? (
+                    <Text type="warning" style={{ display: 'block', marginTop: 4 }}>
+                      Listing the first {holds.holds.length} of {holds.total}; the group counts in Drain Status cover only those.
+                    </Text>
+                  ) : null}
+                  {holdGroups.map((group) => (
+                    <div key={group.key} data-hold-group={group.key} style={{ marginTop: 14 }}>
+                      <Space align="center" style={{ marginBottom: 6 }} wrap>
+                        <Title level={5} style={{ margin: 0, fontSize: 13.5 }}>{group.title}</Title>
+                        <StatusPill tone="neutral"><span className="space-tabular">{group.rows.length}</span></StatusPill>
+                        {uploadAction && group.rows.some((h) => h.reason === 'local_only_snapshot') ? (
+                          <Button
+                            size="small"
+                            danger
+                            loading={busy === uploadAction.label}
+                            disabled={!!busy}
+                            onClick={() => runAction(uploadAction)}
+                          >
+                            {uploadAction.label}
+                          </Button>
+                        ) : null}
+                      </Space>
+                      <Table size="small" rowKey="sandbox_id" pagination={false} dataSource={group.rows} columns={holdColumns} />
+                    </div>
+                  ))}
+                  <Collapse
+                    ghost
+                    size="small"
+                    style={{ marginTop: 12 }}
+                    items={[{
+                      key: 'holds-caveat',
+                      label: <Text type="secondary" style={{ fontSize: 12.5 }}>About drain and terminate hold gates</Text>,
+                      children: (
+                        <Text type="secondary" style={{ fontSize: 12.5 }}>
+                          The sandboxes the drain and terminate gates count against this node, as the API reads them now. The drain also waits for the evacuations it has in flight, which only the cluster-controller knows; a sandbox an evacuation is moving still shows here, as evacuating. Whether the drain also waits on a row only terminate counts depends on the cluster-controller&apos;s termination-blocking gate, which the API does not report.
+                        </Text>
+                      ),
+                    }]}
+                  />
+                </SectionPanel>
+              </div>
+
+              <SectionPanel title="Drain Audit History">
+                {eventsError ? (
                   <Alert
                     type="warning"
                     showIcon
-                    title="This API ignores the History's order, filters and paging: the list shows the node's first 100 sandboxes by id, unfiltered."
-                    style={{ marginBottom: 8 }}
-                  />
-                ) : null}
-                {pageError ? (
-                  <Alert
-                    type="error"
-                    showIcon
-                    title={`Could not load this node's sandboxes: ${pageError}`}
-                    action={<Button size="small" onClick={() => void loadSandboxes()}>Retry</Button>}
-                    style={{ marginBottom: 8 }}
+                    title={`Could not load the audit log: ${eventsError}`}
+                    description={events ? 'Showing the history as last loaded.' : undefined}
+                    action={<Button size="small" onClick={() => void loadEvents()}>Retry</Button>}
+                    style={{ marginBottom: 12 }}
                   />
                 ) : null}
                 <Table
                   size="small"
                   rowKey="id"
-                  loading={page === null && !pageError}
-                  dataSource={page?.sandboxes ?? []}
+                  loading={events === null && !eventsError}
+                  dataSource={history}
                   pagination={false}
-                  locale={{ emptyText: pageError ? 'Not loaded' : historyLifecycles.length || failedOnly ? 'No sandboxes match the filter' : 'No sandboxes placed on this node' }}
+                  locale={{ emptyText: events === null ? 'Not loaded' : 'No actions on this node among the audit events read' }}
                   columns={[
                     {
-                      title: 'Sandbox', dataIndex: 'id',
-                      render: (sid: string) => <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}><code>{publicSandboxIdFromAny(sid)}</code></Link>,
+                      title: 'When',
+                      dataIndex: 'at',
+                      width: 200,
+                      render: (v: string) => (
+                        <Tooltip title={v}>
+                          <span className="space-tabular">{new Date(v).toLocaleString()}</span>
+                        </Tooltip>
+                      ),
                     },
-                    { title: 'Lifecycle', dataIndex: 'lifecycle', width: 140, render: (v: string) => <Tag>{v}</Tag> },
                     {
-                      title: 'Changed', dataIndex: 'lifecycle_changed_at', width: 160,
-                      render: (v: string | undefined) => (v !== undefined && Number.isFinite(Date.parse(v))
-                        ? <Tooltip title={new Date(v).toLocaleString()}>{age(v)} ago</Tooltip>
-                        : '—'),
+                      title: 'Action',
+                      dataIndex: 'action',
+                      width: 220,
+                      render: (v: string) => <StatusPill tone="neutral">{v}</StatusPill>,
                     },
                     {
-                      title: 'Placement', width: 160,
-                      render: (_, row) => [row.active_node_id === node.id ? 'active' : '', row.target_node_id === node.id ? 'target' : ''].filter(Boolean).join(', '),
+                      title: 'Operator',
+                      dataIndex: 'actor',
+                      render: (v: string, e) => (e.actorUserId ? <Link href={`/dashboard/users/${e.actorUserId}`}>{v}</Link> : v),
+                    },
+                    {
+                      title: 'Result',
+                      dataIndex: 'statusCode',
+                      width: 110,
+                      render: (v: number, e) => (
+                        <StatusPill tone={e.success ? 'positive' : 'negative'}>
+                          <span className="space-tabular">{v}</span>
+                        </StatusPill>
+                      ),
                     },
                   ]}
                 />
-              </>
-            ),
-          }]}
+                {events && historyMayBeTruncated(events.length, AUDIT_EVENT_MAX_LIMIT) ? (
+                  <Text type="warning" style={{ display: 'block', marginTop: 10, fontSize: 12.5 }}>
+                    Only the newest {AUDIT_EVENT_MAX_LIMIT} recorded admin API requests were searched; older actions on this node may be missing.
+                  </Text>
+                ) : null}
+                <Collapse
+                  ghost
+                  size="small"
+                  style={{ marginTop: 6 }}
+                  items={[{
+                    key: 'audit-caveat',
+                    label: <Text type="secondary" style={{ fontSize: 12.5 }}>About admin audit log coverage</Text>,
+                    children: (
+                      <Text type="secondary" style={{ fontSize: 12.5 }}>
+                        From the admin audit log, which records admin API writes and their HTTP result, but not their body (a gentle and a forced drain look the same), and keeps them for a limited time. Phase changes the drain reconciler and the drained-node terminator make on their own are not recorded there.
+                      </Text>
+                    ),
+                  }]}
+                />
+              </SectionPanel>
+            </>
+          ) : (
+            <SectionPanel title="Drain & Holds">
+              <Text type="secondary">Cluster nodes do not support worker drain workflows or hold gates.</Text>
+            </SectionPanel>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'sandboxes',
+      label: 'Sandboxes',
+      children: (
+        <div id="node-sandboxes">
+          <div className="space-filter-bar" style={{ justifyContent: 'space-between' }}>
+            <Space wrap size={10}>
+              <Select
+                mode="multiple"
+                allowClear
+                aria-label="Lifecycle filter"
+                placeholder="Any lifecycle"
+                style={{ minWidth: 260 }}
+                disabled={failedOnly}
+                value={historyLifecycles}
+                options={STORED_LIFECYCLE_FILTER_STATES.map((value) => ({ value, label: value }))}
+                onChange={(values: string[]) => {
+                  setHistoryLifecycles(values);
+                  setCursor(undefined);
+                }}
+              />
+              <Tooltip title={drainStartedAt ? `Failed sandboxes whose lifecycle changed since ${new Date(drainStartedAt).toLocaleString()}, when the drain started.` : 'The node is not draining.'}>
+                <Space size={6}>
+                  <Switch
+                    size="small"
+                    aria-label="Failed during this drain"
+                    checked={failedOnly}
+                    disabled={!drainStartedAt}
+                    onChange={(on) => {
+                      setFailedDuringDrain(on);
+                      setCursor(undefined);
+                    }}
+                  />
+                  <Text style={{ fontSize: 13 }}>Failed during this drain</Text>
+                </Space>
+              </Tooltip>
+            </Space>
+            <Space size={6}>
+              <Button size="small" disabled={!cursor} onClick={() => setCursor(undefined)}>
+                First page
+              </Button>
+              <Button size="small" icon={<IconRefresh size={14} stroke={1.75} />} onClick={() => void loadSandboxes()}>
+                Reload
+              </Button>
+              <Button size="small" disabled={!page?.next_cursor} onClick={() => page?.next_cursor && setCursor(page.next_cursor)}>
+                Next 100
+              </Button>
+            </Space>
+          </div>
+
+          {historyIgnored ? (
+            <Alert
+              type="warning"
+              showIcon
+              title="This API ignores the History's order, filters and paging: the list shows the node's first 100 sandboxes by id, unfiltered."
+              style={{ marginBottom: 12 }}
+            />
+          ) : null}
+
+          {pageError ? (
+            <Alert
+              type="error"
+              showIcon
+              title={`Could not load this node's sandboxes: ${pageError}`}
+              action={<Button size="small" onClick={() => void loadSandboxes()}>Retry</Button>}
+              style={{ marginBottom: 12 }}
+            />
+          ) : null}
+
+          <SectionPanel noPadding>
+            <Table
+              size="small"
+              rowKey="id"
+              loading={page === null && !pageError}
+              dataSource={page?.sandboxes ?? []}
+              pagination={false}
+              locale={{
+                emptyText: pageError
+                  ? 'Not loaded'
+                  : historyLifecycles.length || failedOnly
+                    ? 'No sandboxes match the filter'
+                    : 'No sandboxes placed on this node',
+              }}
+              columns={[
+                {
+                  title: 'Sandbox',
+                  dataIndex: 'id',
+                  render: (sid: string) => (
+                    <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}>
+                      <code>{publicSandboxIdFromAny(sid)}</code>
+                    </Link>
+                  ),
+                },
+                {
+                  title: 'Lifecycle',
+                  dataIndex: 'lifecycle',
+                  width: 140,
+                  render: (v: string) => <StatusPill tone="neutral">{v}</StatusPill>,
+                },
+                {
+                  title: 'Changed',
+                  dataIndex: 'lifecycle_changed_at',
+                  width: 165,
+                  render: (v: string | undefined) => (
+                    v !== undefined && Number.isFinite(Date.parse(v))
+                      ? (
+                        <Tooltip title={new Date(v).toLocaleString()}>
+                          <span className="space-tabular">{age(v)} ago</span>
+                        </Tooltip>
+                      )
+                      : '-'
+                  ),
+                },
+                {
+                  title: 'Placement',
+                  width: 160,
+                  render: (_, row) => [
+                    row.active_node_id === node.id ? 'active' : '',
+                    row.target_node_id === node.id ? 'target' : '',
+                  ].filter(Boolean).join(', ') || '-',
+                },
+              ]}
+            />
+          </SectionPanel>
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <div className="compact-table">
+      <div style={{ marginBottom: 10 }}>
+        <Link
+          href="/dashboard/nodes"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            fontSize: 13,
+            color: 'var(--fg-secondary)',
+            textDecoration: 'none',
+          }}
+        >
+          <IconArrowLeft size={14} stroke={1.75} /> Nodes
+        </Link>
+      </div>
+
+      <PageHeader
+        title={node.name || node.address || node.id}
+        meta={(
+          <Space size={6} wrap>
+            <StatusPill tone={roleTone(node.role)}>{node.role}</StatusPill>
+            <StatusPill tone={node.scheduling_status === 'ready' ? 'positive' : 'neutral'}>
+              {node.scheduling_status ?? 'unknown'}
+            </StatusPill>
+            {hasHealth ? (
+              <StatusPill tone={beat.state === 'stale' ? 'negative' : beat.state === 'no-status' ? 'neutral' : 'positive'}>
+                <span className="space-tabular">
+                  {beat.state === 'stale'
+                    ? 'stale heartbeat'
+                    : beat.state === 'no-status'
+                      ? 'no status'
+                      : `heartbeat ${beat.ageMs !== null ? `${formatDuration(beat.ageMs)} ago` : 'live'}`}
+                </span>
+              </StatusPill>
+            ) : null}
+            {node.drain_phase ? (
+              <StatusPill tone={drainPhaseTone(node.drain_phase)}>
+                {node.drain_phase} · {v2Drain ? 'v2' : otherEngine ?? node.drain_mode ?? 'gentle'}
+              </StatusPill>
+            ) : null}
+            {node.cordoned ? <StatusPill tone="warning">cordoned</StatusPill> : null}
+          </Space>
+        )}
+        actions={(
+          <>
+            {actions.map((item) => (
+              <Button
+                key={item.label}
+                danger={item.dangerous}
+                loading={busy === item.label}
+                disabled={!!busy}
+                onClick={() => runAction(item)}
+              >
+                {item.label}
+              </Button>
+            ))}
+            {previewable ? (
+              <Tooltip title={PREVIEW_TOOLTIP}>
+                <Button icon={<IconEye size={16} stroke={1.75} />} loading={previewing} onClick={runPreview}>
+                  Check v2 drain readiness
+                </Button>
+              </Tooltip>
+            ) : null}
+            <Tooltip title="Refresh node">
+              <Button
+                shape="circle"
+                icon={<IconRefresh size={16} stroke={1.75} />}
+                onClick={refreshAll}
+                disabled={!!busy}
+                aria-label="Refresh node"
+              />
+            </Tooltip>
+          </>
+        )}
+      />
+
+      {refreshError ? (
+        <Alert
+          type="warning"
+          showIcon
+          title={`Could not refresh the node: ${refreshError}`}
+          description={`Showing the node as loaded ${loadedAtMs ? `at ${new Date(loadedAtMs).toLocaleString()}` : 'earlier'}; it may be stale.`}
+          action={<Button size="small" onClick={refreshAll} disabled={!!busy}>Retry</Button>}
+          style={{ marginBottom: 16 }}
+        />
+      ) : null}
+
+      <div className="space-metric-strip">
+        <MetricCard
+          label="Role & Scheduling"
+          value={node.scheduling_status ?? 'unknown'}
+          tone={node.scheduling_status === 'ready' ? 'positive' : 'neutral'}
+          meta={`${node.role} · ${node.managed_by}${node.cordoned ? ' · cordoned' : ''}`}
+          icon={<IconServer size={16} stroke={1.75} />}
+          onClick={() => setTab('overview')}
+        />
+        <MetricCard
+          label="Active Holds"
+          value={hasHealth ? (holdsError ? (holds ? 'Stale' : 'Unavailable') : holds ? activeHoldLabel : '...') : '-'}
+          tone={hasHealth && holdsError ? 'warning' : activeHoldCount > 0 || holds?.truncated ? 'warning' : 'neutral'}
+          meta={
+            !hasHealth
+              ? 'Not applicable'
+              : holdsError
+                ? (holds ? 'Hold refresh failed · open Drain tab' : 'Could not load hold gates')
+                : holds
+                  ? (heldByTerms ? 'Blocking drain or terminate' : 'No active holds')
+                  : 'Checking hold gates'
+          }
+          icon={<IconShieldLock size={16} stroke={1.75} />}
+          onClick={() => setTab('drain')}
+        />
+        <MetricCard
+          label="Occupancy Slots"
+          value={slots ? `${slots.leased ?? '-'} / ${slots.total ?? '-'}` : countLabel(counts?.sandboxes_active, countsFailed)}
+          tone={unhealthySlots > 0 ? 'warning' : 'neutral'}
+          meta={`Active: ${countLabel(counts?.sandboxes_active, countsFailed)} · Local snaps: ${countLabel(counts?.sandboxes_local_snapshots, countsFailed)}`}
+          icon={<IconCpu size={16} stroke={1.75} />}
+          onClick={() => setTab('sandboxes')}
+        />
+        <MetricCard
+          label="Drain State"
+          value={node.drain_phase ? node.drain_phase : 'Active'}
+          tone={node.drain_phase === 'terminating' ? 'negative' : node.drain_phase ? 'warning' : 'positive'}
+          meta={node.drain_phase ? (v2Drain ? 'v2 engine' : otherEngine ?? `${node.drain_mode ?? 'gentle'} mode`) : 'Not draining'}
+          icon={<IconActivity size={16} stroke={1.75} />}
+          onClick={() => setTab('drain')}
         />
       </div>
+
+      {terminateRefused ? (
+        <Alert
+          type="warning"
+          showIcon
+          title={terminateRefused.title}
+          description={terminateRefused.reasons.map((reason) => <div key={reason}>{reason}</div>)}
+          style={{ marginBottom: 16 }}
+        />
+      ) : null}
+
+      <Tabs
+        activeKey={activeTab}
+        onChange={(key) => setTab(key as NodeDetailTab)}
+        items={tabItems}
+      />
 
       <TypedConfirmModal
         open={typedAction !== null}
@@ -1214,6 +1375,6 @@ export default function NodeDetailPage() {
           />
         ) : null}
       </TypedConfirmModal>
-    </Space>
+    </div>
   );
 }

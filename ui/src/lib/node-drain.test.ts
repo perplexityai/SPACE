@@ -4,10 +4,12 @@ import {
   AUDIT_EVENT_MAX_LIMIT,
   NODE_ACTIONS,
   confirmationPhrase,
+  DrainCandidatesPollPacer,
   HOLD_GROUPS,
   drainElapsedMs,
   drainHistory,
   drainStage,
+  fetchBoundedDrainCandidates,
   formatDuration,
   groupHolds,
   holdGatesLabel,
@@ -18,12 +20,15 @@ import {
   historyMayBeTruncated,
   kubeNodePresence,
   liveness,
+  NodesReadTracker,
   STALE_CRITICAL_MS,
   STALE_SERIOUS_MS,
   terminateRefusal,
   typedConfirmationMatches,
   unlistedReasons,
+  verifyDrainBeforeConfirm,
 } from './node-drain.ts';
+import { withTimeout } from './serial-reads.ts';
 
 const NODE = '0b4f5c1e-7d2a-4c9b-9f31-2a6e8d0c5b17';
 const OTHER = '6c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f';
@@ -524,4 +529,208 @@ test('the gates column says which gate counts the row', () => {
   assert.equal(holdGatesLabel(counted(true, false, true)), 'terminate; drain only with the termination-blocking gate on');
   assert.equal(holdGatesLabel(counted(true, false, false)), 'terminate');
   assert.equal(holdGatesLabel(counted(false, false, false)), 'neither');
+});
+
+// ------------------------------------------------------------- live drain confirmation & read ordering
+
+test('verifyDrainBeforeConfirm verifies live server drain state for v2 actions, fails closed on fetch error, and skips v1 actions', async () => {
+  // Pure v1 actions do not require a fresh single-node check.
+  let fetchCalls = 0;
+  assert.equal(
+    await verifyDrainBeforeConfirm({
+      requiresCheck: false,
+      fetchFresh: async () => {
+        fetchCalls += 1;
+        return { generation: 8 };
+      },
+      hasChanged: () => true,
+    }),
+    'proceed',
+  );
+  assert.equal(fetchCalls, 0);
+
+  // Unchanged live generation proceeds.
+  assert.equal(
+    await verifyDrainBeforeConfirm({
+      requiresCheck: true,
+      fetchFresh: async () => ({ drain_engine: 'v2', drain_phase: 'draining', generation: 7 }),
+      hasChanged: (fresh) => fresh.generation !== 7 || fresh.drain_phase !== 'draining',
+    }),
+    'proceed',
+  );
+
+  // Stale dialog opened on ranked gen 7 while server already moved to replacement gen 8 -> blocked.
+  assert.equal(
+    await verifyDrainBeforeConfirm({
+      requiresCheck: true,
+      fetchFresh: async () => ({ drain_engine: 'v2', drain_phase: 'draining', generation: 8 }),
+      hasChanged: (fresh) => fresh.generation !== 7 || fresh.drain_phase !== 'draining',
+    }),
+    'changed',
+  );
+
+  // Drain cancelled on server -> blocked.
+  assert.equal(
+    await verifyDrainBeforeConfirm({
+      requiresCheck: true,
+      fetchFresh: async () => ({ drain_engine: undefined, drain_phase: null, generation: null }),
+      hasChanged: (fresh) => fresh.generation !== 7 || fresh.drain_phase !== 'draining',
+    }),
+    'changed',
+  );
+
+  // Single-node verification failure fails closed instead of sending a stale action.
+  assert.equal(
+    await verifyDrainBeforeConfirm({
+      requiresCheck: true,
+      fetchFresh: async () => {
+        throw new Error('503 unavailable');
+      },
+      hasChanged: () => false,
+    }),
+    'unavailable',
+  );
+});
+
+test('fetchBoundedDrainCandidates aborts stalled ranked read, stamps fallback readAtMs, skips fallback on outer abort, and rejects double stall', async () => {
+  let clock = 1_000;
+  let rankedAborted = false;
+  let fallbackCalls = 0;
+
+  const result = await fetchBoundedDrainCandidates(
+    (signal) => new Promise<string[]>((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        rankedAborted = true;
+        clock = 5_000;
+        reject(signal.reason ?? new Error('aborted'));
+      });
+    }),
+    async () => {
+      fallbackCalls += 1;
+      return ['w-1'];
+    },
+    15,
+    withTimeout,
+    () => clock,
+  );
+
+  assert.equal(rankedAborted, true);
+  assert.equal(fallbackCalls, 1);
+  assert.equal(result.fellBack, true);
+  assert.deepEqual(result.data, ['w-1']);
+  assert.equal(result.readAtMs, 5_000);
+
+  // When outerSignal aborts (e.g. leaving Drain candidates tab), fallback must not start.
+  const outer = new AbortController();
+  let outerFallbackCalls = 0;
+  let outerRejected = false;
+  try {
+    await fetchBoundedDrainCandidates(
+      async () => {
+        outer.abort();
+        throw new Error('tab closed');
+      },
+      async () => {
+        outerFallbackCalls += 1;
+        return ['should-not-run'];
+      },
+      50,
+      withTimeout,
+      () => clock,
+      outer.signal,
+    );
+  } catch {
+    outerRejected = true;
+  }
+  assert.equal(outerRejected, true);
+  assert.equal(outerFallbackCalls, 0);
+
+  // When both ranked and fallback stall, the helper rejects cleanly.
+  let fallbackRejected = false;
+  try {
+    await fetchBoundedDrainCandidates(
+      (signal) => new Promise<string[]>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')));
+      }),
+      (signal) => new Promise<string[]>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')));
+      }),
+      15,
+      withTimeout,
+    );
+  } catch {
+    fallbackRejected = true;
+  }
+  assert.equal(fallbackRejected, true);
+});
+
+test('NodesReadTracker clears loading when a newer showLoading:false read settles, and ignores superseded reads', () => {
+  const tracker = new NodesReadTracker();
+  const initial = tracker.start(true);
+  assert.equal(initial.loading, true);
+  assert.equal(tracker.isLoading(), true);
+
+  // A post-mutation refresh starts with showLoading: false while initial is still pending.
+  const newer = tracker.start(false);
+  assert.equal(tracker.isLatest(initial.request), false);
+  assert.equal(tracker.isLatest(newer.request), true);
+  assert.equal(newer.loading, true);
+
+  // Superseded initial read finishing must NOT clear loading while newer is still running.
+  const staleSettled = tracker.settle(initial.request);
+  assert.equal(staleSettled.isLatest, false);
+  assert.equal(staleSettled.loading, true);
+  assert.equal(tracker.isLoading(), true);
+
+  // Newer showLoading: false read finishing MUST clear loading.
+  const latestSettled = tracker.settle(newer.request);
+  assert.equal(latestSettled.isLatest, true);
+  assert.equal(latestSettled.loading, false);
+  assert.equal(tracker.isLoading(), false);
+});
+
+test('NodesReadTracker orders publication by readAtMs so a later fallback publishes and a late older GET is dropped', () => {
+  const tracker = new NodesReadTracker();
+
+  // Request 1 starts ranked at t=1000; Request 2 starts at t=2000 and publishes gen 7.
+  const req1 = tracker.start(true);
+  const req2 = tracker.start(false);
+  assert.deepEqual(tracker.succeed(req2.request, 2_000), { isLatest: true, publish: true });
+  tracker.settle(req2.request);
+
+  // Request 1 timed out and issued its fallback GET at t=3000 (> 2000) -> MUST publish gen 8!
+  assert.deepEqual(tracker.succeed(req1.request, 3_000), { isLatest: false, publish: true });
+  tracker.settle(req1.request);
+
+  // An older GET issued at t=2500 finishing late (< 3000) -> MUST NOT overwrite gen 8.
+  const req3 = tracker.start(false);
+  assert.deepEqual(tracker.succeed(req3.request, 2_500), { isLatest: true, publish: false });
+  tracker.settle(req3.request);
+
+  // A poll issued at t=4000 superseded by a failing manual refresh at t=4500 still publishes.
+  const poll = tracker.start(false);
+  const manual = tracker.start(false);
+  assert.deepEqual(tracker.succeed(poll.request, 4_000), { isLatest: false, publish: true });
+  tracker.settle(poll.request);
+  tracker.settle(manual.request);
+});
+
+test('DrainCandidatesPollPacer backs off repeated failures and resets on success', () => {
+  const pacer = new DrainCandidatesPollPacer(10_000, 60_000);
+  assert.equal(pacer.canPoll(1_000), true);
+
+  assert.equal(pacer.recordFailure(1_000), 10_000);
+  assert.equal(pacer.canPoll(2_000), false);
+  assert.equal(pacer.canPoll(10_999), false);
+  assert.equal(pacer.canPoll(11_000), true);
+
+  assert.equal(pacer.recordFailure(11_000), 20_000);
+  assert.equal(pacer.canPoll(30_999), false);
+  assert.equal(pacer.canPoll(31_000), true);
+
+  assert.equal(pacer.recordFailure(31_000), 40_000);
+  assert.equal(pacer.recordFailure(71_000), 60_000); // capped at 60s
+
+  pacer.recordSuccess();
+  assert.equal(pacer.canPoll(71_001), true);
 });

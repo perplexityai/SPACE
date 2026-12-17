@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Input, Popconfirm, Select, Space, Table, Tag, Tooltip, Typography, theme } from 'antd';
-import { CheckCircleFilled, ClockCircleOutlined, DeleteOutlined, SyncOutlined } from '@ant-design/icons';
+import { Alert, Button, Empty, Input, Pagination, Popconfirm, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
+import { IconCircleCheck, IconClock, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
+import { StatusPill } from '@/components/ui-primitives';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import type { ColumnsType, SorterResult } from 'antd/es/table/interface';
@@ -39,31 +40,24 @@ const SYSTEM_TEMPLATES = new Set(['seed', 'code-runtime']);
 const RELEASE_MATCHES_SHOWN = 5;
 
 interface Props {
-  // Opens the system-template rebuild.
   onRebuild: () => void;
   data: TemplatesData;
   actions: TemplateActions;
   state: TemplateListState;
   onChange: (state: TemplateListState) => void;
-  // Null while loading or when the organizations could not be read.
   orgs: Organization[] | null;
 }
 
-// Every template, one compact row each, searched, filtered, sorted and paged
-// in the browser. The row links to the template's page.
 export default function TemplatesList({ data, actions, state, onChange, orgs, onRebuild }: Props) {
   const {
-    templates, templateReleases, releasesLoaded, inventory, inventoryLoaded, warmPoolPolicies, supportsClusterPools,
+    templates, templateReleases, releasesLoaded, inventory, inventoryLoaded, inventoryError, warmPoolPolicies, supportsClusterPools,
     loadingTemplates, refreshGeneration, templatesLoaded, templatesError, releasesError,
   } = data;
-  // A first read that failed shows its error, not an empty list or "…".
   const templatesReadError = firstReadError([{ loaded: templatesLoaded, error: templatesError }]);
   const releasesReadError = firstReadError([{ loaded: releasesLoaded, error: releasesError }]);
   const { handleDelete, templateOperationRunning } = actions;
-  const { token } = theme.useToken();
   const change = (next: Partial<TemplateListState>) => onChange(withListChange(state, next));
 
-  // Organization names need not be unique: a repeated one carries its slug.
   const orgNames = useMemo(() => new Map(orgOptionLabels(orgs ?? []).map((option) => [option.value, option.label])), [orgs]);
   const orgLabel = (orgId: string | null) => (orgId === null ? 'System' : orgNames.get(orgId) ?? orgId.slice(0, 8));
 
@@ -79,7 +73,6 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
   }), [templates, templateReleases, releasesLoaded, inventory, inventoryLoaded, warmPoolPolicies, supportsClusterPools]);
 
   const matches = useMemo(() => releaseMatches(templateReleases, state.q), [templateReleases, state.q]);
-  // Every filter but the build state, which needs each row's latest build.
   const candidates = useMemo(
     () => filterTemplateRows(rows, { ...state, build: null }, NO_BUILDS, matches).rows,
     [rows, state, matches],
@@ -105,8 +98,6 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     [everyBuild, filtered, state.sort, state.order, builds, orgNames],
   );
   const page = clampPage(state.page, state.size, shown.length);
-  // The build filter's rows whose latest-build read failed, and those its
-  // Retry may read again now.
   const buildReadsFailed = everyBuild && candidates.some((row) => builds.get(row.name)?.kind === 'error');
   const unreadRetryable = buildReadsFailed ? retryable(candidates.map((row) => row.name)).length : 0;
   const buildsPending = everyBuild ? candidates.filter((row) => !builds.has(row.name)).length : 0;
@@ -141,13 +132,17 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
       fixed: 'left',
       render: (_, row) => (
         <Space orientation="vertical" size={0} style={{ width: '100%' }}>
-          <Link href={templateHref(row.name)} style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{row.name}</Link>
+          <Link href={templateHref(row.name)} style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+            {row.name}
+          </Link>
           {row.matched.slice(0, 2).map((match) => (
             <Link key={match.release.id} href={templateHref(row.name, 'releases', match.release.id)} style={{ fontSize: 12 }}>
               {match.reason === 'tag' ? 'tag' : match.reason === 'id' ? 'release' : 'hash'} match: {shortHash(match.release.content_hash)}
             </Link>
           ))}
-          {row.template.desired_state !== 'present' ? <Tag color="orange" style={{ marginInlineEnd: 0 }}>{row.template.desired_state}</Tag> : null}
+          {row.template.desired_state !== 'present' ? (
+            <StatusPill tone="warning">{row.template.desired_state}</StatusPill>
+          ) : null}
         </Space>
       ),
     },
@@ -156,7 +151,9 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
       ...sortable('org'),
       width: 142,
       render: (_, row) => (row.orgId === null ? <Text type="secondary">System</Text> : (
-        <Tooltip title={row.orgId}><span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{orgLabel(row.orgId)}</span></Tooltip>
+        <Tooltip title={row.orgId}>
+          <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{orgLabel(row.orgId)}</span>
+        </Tooltip>
       )),
     },
     {
@@ -167,12 +164,12 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         if (row.published === null) {
           return releasesReadError
             ? <Tooltip title={releasesReadError}><Text type="warning">not read</Text></Tooltip>
-            : <Text type="secondary">…</Text>;
+            : <Text type="secondary">...</Text>;
         }
         if (!row.newest) {
           return (
             <Tooltip title="No release has been published for this template: it may never have been built, every build may have failed, or its releases were unpublished.">
-              <Tag style={{ marginInlineEnd: 0 }}>no release</Tag>
+              <span style={{ display: 'inline-flex' }}><StatusPill tone="neutral">no release</StatusPill></span>
             </Tooltip>
           );
         }
@@ -180,7 +177,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           return (
             <Space size={4} wrap>
               <Tooltip title={`No release holds ${LATEST_TAG}, so creating a sandbox by the template's name fails.`}>
-                <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>
+                <span style={{ display: 'inline-flex' }}><StatusPill tone="warning">no {LATEST_TAG}</StatusPill></span>
               </Tooltip>
               <Tooltip title={row.newest.content_hash}>
                 <Text type="secondary" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
@@ -195,29 +192,36 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
             </Space>
           );
         }
-        // The current release with its tags, wrapping cleanly when tags are long.
         const currentTags = row.tagged.find((entry) => entry.release.id === row.current!.id)?.tags ?? [];
         const others = row.tagged.filter((entry) => entry.release.id !== row.current!.id);
         return (
           <Space size={4} wrap style={{ maxWidth: '100%' }}>
             {currentTags.slice(0, 3).map((tag) => (
               <Tooltip key={tag} title={tag}>
-                <Tag
-                  color={tag === LATEST_TAG ? 'green' : 'blue'}
-                  style={{
-                    marginInlineEnd: 0,
-                    maxWidth: 195,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    verticalAlign: 'bottom',
-                  }}
-                >
-                  {tag}
-                </Tag>
+                <span style={{ display: 'inline-flex', maxWidth: 195 }}>
+                  <StatusPill tone={tag === LATEST_TAG ? 'positive' : 'info'}>
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        maxWidth: 175,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        verticalAlign: 'bottom',
+                      }}
+                    >
+                      {tag}
+                    </span>
+                  </StatusPill>
+                </span>
               </Tooltip>
             ))}
-            {currentTags.length > 3 ? <Text type="secondary" style={{ fontSize: 12 }}>+{currentTags.length - 3}</Text> : null}
-            <Tooltip title={row.current.content_hash}><code style={{ fontSize: 12 }}>{shortHash(row.current.content_hash)}</code></Tooltip>
+            {currentTags.length > 3 ? (
+              <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>+{currentTags.length - 3}</Text>
+            ) : null}
+            <Tooltip title={row.current.content_hash}>
+              <code style={{ fontSize: 12 }}>{shortHash(row.current.content_hash)}</code>
+            </Tooltip>
             {others.length > 0 ? (
               <Tooltip
                 title={(
@@ -226,7 +230,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                   </Space>
                 )}
               >
-                <Link href={templateHref(row.name, 'releases')} style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                <Link href={templateHref(row.name, 'releases')} className="space-tabular" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
                   +{others.length} tagged
                 </Link>
               </Tooltip>
@@ -244,22 +248,28 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Pool',
       ...sortable('pool'),
-      width: 96,
+      width: 102,
       render: (_, row) => {
         const { pool } = row;
         if (!pool.active) {
           return pool.disabled > 0
-            ? <Text type="secondary">{pool.disabled} disabled</Text>
+            ? <Text type="secondary" className="space-tabular">{pool.disabled} disabled</Text>
             : <Text type="secondary">No pool</Text>;
         }
         return (
           <Space size={4} wrap={false}>
             <Tooltip title={`ready ${pool.ready} / target ${pool.target} across enabled release pools`}>
-              <Tag color="purple" style={{ marginInlineEnd: 0 }}>{`${pool.ready}/${pool.target}`}</Tag>
+              <span style={{ display: 'inline-flex' }}>
+                <StatusPill tone={pool.target > 0 && pool.ready < pool.target ? 'warning' : 'positive'}>
+                  <span className="space-tabular">{`${pool.ready}/${pool.target}`}</span>
+                </StatusPill>
+              </span>
             </Tooltip>
             {pool.policies > 0 ? (
               <Tooltip title={`${pool.policies} enabled rolling polic${pool.policies === 1 ? 'y' : 'ies'}`}>
-                <SyncOutlined aria-label="Rolling policy" />
+                <span style={{ display: 'inline-flex', color: 'var(--fg-secondary)' }} aria-label="Rolling policy">
+                  <IconRefresh size={14} stroke={1.75} />
+                </span>
               </Tooltip>
             ) : null}
           </Space>
@@ -267,7 +277,6 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
       },
     },
     {
-      // The policy and whether nodes applied its newest generation.
       title: 'Network',
       width: 112,
       render: (_, row) => {
@@ -285,15 +294,17 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     },
     {
       title: 'Snap',
-      width: 48,
+      width: 52,
       align: 'center',
       render: (_, row) => (
         <Tooltip title={row.template.has_base_snapshot ? 'Base snapshot observed' : 'No base snapshot observed'}>
-          {row.template.has_base_snapshot ? (
-            <CheckCircleFilled style={{ color: token.colorSuccess, fontSize: 13 }} aria-label="Base snapshot observed" />
-          ) : (
-            <ClockCircleOutlined style={{ color: token.colorTextTertiary, fontSize: 13 }} aria-label="No base snapshot observed" />
-          )}
+          <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+            {row.template.has_base_snapshot ? (
+              <IconCircleCheck size={15} stroke={1.75} style={{ color: 'var(--positive-fg)' }} aria-label="Base snapshot observed" />
+            ) : (
+              <IconClock size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} aria-label="No base snapshot observed" />
+            )}
+          </span>
         </Tooltip>
       ),
     },
@@ -305,14 +316,14 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
       render: (_, row) => {
         if (row.nodeCount === null) {
           return (
-            <Tooltip title={row.current ? 'The node inventory has not loaded' : `No release holds ${LATEST_TAG}`}>
-              <Text type="secondary">—</Text>
+            <Tooltip title={row.current ? (inventoryError ? `Could not load node inventory: ${inventoryError}` : 'The node inventory has not loaded') : `No release holds ${LATEST_TAG}`}>
+              <Text type="secondary">-</Text>
             </Tooltip>
           );
         }
         return (
           <Tooltip title={`Reachable nodes holding ${row.name}@${shortHash(row.current?.content_hash)}`}>
-            <Link href={templateHref(row.name, 'nodes')}>{row.nodeCount}</Link>
+            <Link href={templateHref(row.name, 'nodes')} className="space-tabular">{row.nodeCount}</Link>
           </Tooltip>
         );
       },
@@ -320,7 +331,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Actions',
       fixed: 'right',
-      width: 92,
+      width: 96,
       render: (_, row) => (
         <Space size={2}>
           {SYSTEM_TEMPLATES.has(row.name) && data.canAdminTemplates ? (
@@ -340,7 +351,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               type="text"
               size="small"
               danger
-              icon={<DeleteOutlined />}
+              icon={<IconTrash size={15} stroke={1.75} />}
               loading={templateOperationRunning(`delete-template:${row.name}`)}
               aria-label={`Delete template ${row.name}`}
             />
@@ -351,15 +362,16 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
   ];
 
   return (
-    <Space orientation="vertical" size={8} style={{ width: '100%' }}>
-      <Space wrap size={8}>
-        <Input.Search
+    <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+        <Input
           allowClear
           value={state.q}
           onChange={(event) => change({ q: event.target.value })}
-          placeholder="Search name, or a hash prefix, release ID or tag"
+          prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+          placeholder="Search name, hash prefix, release ID or tag"
           aria-label="Search templates"
-          style={{ width: 300 }}
+          style={{ width: 290, maxWidth: '100%' }}
         />
         <Select
           allowClear
@@ -413,16 +425,17 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           style={{ width: 120 }}
         />
         {filtersSet ? (
-          <Button onClick={() => onChange({ ...DEFAULT_LIST_STATE, sort: state.sort, order: state.order, size: state.size })}>
+          <Button size="small" onClick={() => onChange({ ...DEFAULT_LIST_STATE, sort: state.sort, order: state.order, size: state.size })}>
             Clear
           </Button>
         ) : null}
-      </Space>
+      </div>
+
       {matches.length > 0 ? (
         <Alert
           type="info"
           showIcon
-          title={`${matches.length} release${matches.length === 1 ? '' : 's'} match${matches.length === 1 ? 'es' : ''} “${state.q.trim()}”`}
+          title={`${matches.length} release${matches.length === 1 ? '' : 's'} match${matches.length === 1 ? 'es' : ''} "${state.q.trim()}"`}
           description={(
             <Space orientation="vertical" size={0}>
               {matches.slice(0, RELEASE_MATCHES_SHOWN).map(({ release, reason }) => (
@@ -455,43 +468,155 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         </Space>
       ) : null}
       {buildsPending > 0 ? (
-        <Text type="secondary">
-          Reading the latest build of {buildsPending} more template{buildsPending === 1 ? '' : 's'}…
+        <Text type="secondary" className="space-tabular">
+          Reading the latest build of {buildsPending} more template{buildsPending === 1 ? '' : 's'}...
         </Text>
       ) : null}
-      <Table<FilteredRow>
-        columns={columns}
-        dataSource={shown}
-        rowKey="name"
-        loading={loadingTemplates}
-        size="small"
-        scroll={{ x: 1160 }}
-        pagination={{
-          current: page,
-          pageSize: state.size,
-          total: shown.length,
-          showSizeChanger: true,
-          pageSizeOptions: PAGE_SIZES.map(String),
-          showTotal: (total, range) => `${range[0]}-${range[1]} of ${total} templates${total !== templates.length ? ` (${templates.length} in all)` : ''}`,
-        }}
-        onChange={(pagination, _filters, sorter, extra) => {
-          if (extra.action === 'sort') {
-            const sort = sorter as SorterResult<FilteredRow>;
-            const key = (sort.columnKey as SortKey | undefined) ?? DEFAULT_LIST_STATE.sort;
-            change({ sort: sort.order ? key : DEFAULT_LIST_STATE.sort, order: sort.order ?? DEFAULT_LIST_STATE.order });
-            return;
-          }
-          change({ page: pagination.current ?? 1, size: pagination.pageSize ?? state.size });
-        }}
-        locale={{
-          emptyText: listEmptyText({
-            readFailed: Boolean(templatesReadError),
-            filtersSet: Boolean(filtersSet),
-            pendingBuilds: filtered.pendingBuilds,
-            unreadBuilds: filtered.unreadBuilds,
-          }),
-        }}
-      />
+      <div className="space-desktop-only">
+        <Table<FilteredRow>
+          columns={columns}
+          dataSource={shown}
+          rowKey="name"
+          loading={loadingTemplates}
+          size="small"
+          tableLayout="fixed"
+          scroll={{ x: 1160 }}
+          pagination={{
+            current: page,
+            pageSize: state.size,
+            total: shown.length,
+            showSizeChanger: true,
+            pageSizeOptions: PAGE_SIZES.map(String),
+            showTotal: (total, range) => `${range[0]}-${range[1]} of ${total} templates${total !== templates.length ? ` (${templates.length} in all)` : ''}`,
+          }}
+          onChange={(pagination, _filters, sorter, extra) => {
+            if (extra.action === 'sort') {
+              const sort = sorter as SorterResult<FilteredRow>;
+              const key = (sort.columnKey as SortKey | undefined) ?? DEFAULT_LIST_STATE.sort;
+              change({ sort: sort.order ? key : DEFAULT_LIST_STATE.sort, order: sort.order ?? DEFAULT_LIST_STATE.order });
+              return;
+            }
+            change({ page: pagination.current ?? 1, size: pagination.pageSize ?? state.size });
+          }}
+          locale={{
+            emptyText: listEmptyText({
+              readFailed: Boolean(templatesReadError),
+              filtersSet: Boolean(filtersSet),
+              pendingBuilds: filtered.pendingBuilds,
+              unreadBuilds: filtered.unreadBuilds,
+            }),
+          }}
+        />
+      </div>
+      <div className="space-mobile-only">
+        {loadingTemplates && shown.length === 0 ? (
+          <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+        ) : shown.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={listEmptyText({
+              readFailed: Boolean(templatesReadError),
+              filtersSet: Boolean(filtersSet),
+              pendingBuilds: filtered.pendingBuilds,
+              unreadBuilds: filtered.unreadBuilds,
+            })}
+          />
+        ) : (
+          <>
+            <div className="space-mobile-list">
+              {pageOf(shown).map((row) => {
+                const currentTags = row.current
+                  ? (row.tagged.find((entry) => entry.release.id === row.current!.id)?.tags ?? [])
+                  : [];
+                return (
+                  <div key={row.name} className="space-mobile-row" style={{ paddingLeft: 2, paddingRight: 2 }}>
+                    <div className="space-mobile-row-head">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <Link
+                          href={templateHref(row.name)}
+                          style={{ fontWeight: 600, fontSize: 14, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+                        >
+                          {row.name}
+                        </Link>
+                        <div style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>
+                          {orgLabel(row.orgId)}
+                          {row.template.desired_state !== 'present' ? (
+                            <span style={{ marginLeft: 6 }}>
+                              <StatusPill tone="warning">{row.template.desired_state}</StatusPill>
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <Space size={2} style={{ flexShrink: 0 }}>
+                        {SYSTEM_TEMPLATES.has(row.name) && data.canAdminTemplates ? (
+                          <Button type="text" size="small" onClick={onRebuild}>
+                            Rebuild
+                          </Button>
+                        ) : null}
+                        <Popconfirm
+                          title={`Delete template ${row.name}?`}
+                          okText="Delete"
+                          okType="danger"
+                          onConfirm={() => handleDelete(row.name)}
+                        >
+                          <Button
+                            type="text"
+                            size="small"
+                            danger
+                            icon={<IconTrash size={15} stroke={1.75} />}
+                            loading={templateOperationRunning(`delete-template:${row.name}`)}
+                            aria-label={`Delete template ${row.name}`}
+                          />
+                        </Popconfirm>
+                      </Space>
+                    </div>
+                    <div className="space-mobile-row-meta">
+                      {row.published === null ? (
+                        releasesReadError
+                          ? <Tooltip title={releasesReadError}><Text type="warning" style={{ fontSize: 12 }}>not read</Text></Tooltip>
+                          : <Text type="secondary" style={{ fontSize: 12 }}>...</Text>
+                      ) : row.current ? (
+                        <>
+                          {currentTags.slice(0, 2).map((tag) => (
+                            <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
+                          ))}
+                          <code className="space-mono" style={{ fontSize: 11.5 }}>{shortHash(row.current.content_hash)}</code>
+                        </>
+                      ) : row.newest ? (
+                        <StatusPill tone="warning">no {LATEST_TAG}</StatusPill>
+                      ) : (
+                        <StatusPill tone="neutral">no release</StatusPill>
+                      )}
+                      {row.pool.active ? (
+                        <StatusPill tone={row.pool.target > 0 && row.pool.ready < row.pool.target ? 'warning' : 'positive'}>
+                          <span className="space-tabular">{`pool ${row.pool.ready}/${row.pool.target}`}</span>
+                        </StatusPill>
+                      ) : null}
+                      {row.nodeCount !== null ? (
+                        <Link href={templateHref(row.name, 'nodes')} className="space-tabular" style={{ fontSize: 12 }}>
+                          {row.nodeCount} {row.nodeCount === 1 ? 'node' : 'nodes'}
+                        </Link>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {shown.length > state.size ? (
+              <div style={{ display: 'flex', justifyContent: 'center', marginTop: 12 }}>
+                <Pagination
+                  simple
+                  size="small"
+                  current={page}
+                  pageSize={state.size}
+                  total={shown.length}
+                  onChange={(nextPage, nextSize) => change({ page: nextPage, size: nextSize })}
+                />
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
     </Space>
   );
 }
