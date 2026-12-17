@@ -1049,6 +1049,8 @@ impl NodeManagerService {
         let req = request.get_ref();
         validate_sandbox_id(&req.sandbox_id)?;
         validate_snapshot_name(&req.snapshot_name)?;
+        let attempt = super::launch_source::is_attempt_name(req.snapshot_name.as_ref());
+        self.attempt_disk_gate.require_open(attempt)?;
         let gate = self.lock_sandbox_cgroups(&req.sandbox_id).await;
         self.check_filesystem_execution(&req.sandbox_id, req.execution_fence.as_ref())
             .await?;
@@ -1082,15 +1084,9 @@ impl NodeManagerService {
             let name = Path::new(&snapshot_path)
                 .file_name()
                 .ok_or_else(|| super::artifact_fs::error("missing snapshot name"))?;
-            // A trial must hold every write its origin made, so it's cloned
-            // only while no VM can write `instance/`.
-            if super::launch_source::is_attempt_name(name)
-                && super::runtime::firecracker_before_jail_rebuild(&create_id)?.is_some()
-            {
-                return Err(Status::failed_precondition(
-                    "stop the runtime before cloning an attempt disk",
-                ));
-            }
+            super::attempt_disk_gate::refuse_live_clone(name, || {
+                Ok(super::runtime::firecracker_before_jail_rebuild(&create_id)?.is_some())
+            })?;
             capture_instance_snapshot(
                 Path::new(&instance_dir),
                 Path::new(&snapshots_dir),

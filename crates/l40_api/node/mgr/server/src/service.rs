@@ -249,6 +249,7 @@ pub struct NodeManagerService {
     prepared_rootfs_reservations: prepared_rootfs::PreparedRootfsReservations,
     disk_usage_cache: node_disk_metrics::SandboxDiskUsageCache,
     disk_io_ceiling: disk_io_ceiling::DiskIoCeiling,
+    attempt_disk_gate: std::sync::Arc<attempt_disk_gate::AttemptDiskGate>,
     cleanup_operations: cleanup_inspect::CleanupOperationRegistry,
     orphan_inventory: orphan_inventory::OrphanInventory,
     snapshot_inventory: snapshot_inventory::SnapshotInventory,
@@ -475,6 +476,7 @@ impl NodeManagerService {
             prepared_rootfs_reservations,
             disk_usage_cache: node_disk_metrics::SandboxDiskUsageCache::default(),
             disk_io_ceiling: disk_io_ceiling::DiskIoCeiling::default(),
+            attempt_disk_gate: Default::default(),
             cleanup_operations: cleanup_inspect::CleanupOperationRegistry::new(task_tracker),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
@@ -775,6 +777,7 @@ impl NodeManagerService {
 /// Validate sandbox_id is a safe UUID-like string (prevents path traversal).
 mod adapter;
 pub(crate) mod artifact_fs;
+mod attempt_disk_gate;
 pub mod btrfs_balance;
 mod btrfs_delegation;
 mod btrfs_send_source;

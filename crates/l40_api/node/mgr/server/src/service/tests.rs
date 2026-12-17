@@ -724,6 +724,7 @@ pub(super) mod service_tests {
             peer_authorizer: node_peer_authorizer(),
             sandbox_cgroup_config: SandboxCgroupConfig::default(),
             disk_io_ceiling: Default::default(),
+            attempt_disk_gate: Default::default(),
             memory_admission_config: MemoryAdmissionConfig::default(),
             memory_admission_sources: MemoryAdmissionSources::new(
                 vacant.join("meminfo"),

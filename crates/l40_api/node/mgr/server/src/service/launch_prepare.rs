@@ -328,6 +328,8 @@ impl NodeManagerService {
         {
             super::trusted_paths::validate_rootfs_device(sandbox_id, path)?;
         }
+        self.attempt_disk_gate
+            .require_open(req.launch_disk_source.is_some())?;
         let launch_disk = super::launch_source::launch_disk(req)?;
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
@@ -891,6 +893,8 @@ impl NodeManagerService {
         let req = request.get_ref();
         let sandbox_id = &req.sandbox_id;
         validate_sandbox_id(sandbox_id)?;
+        self.attempt_disk_gate
+            .require_open(req.launch_disk_source.is_some())?;
         if let Some(size_mib) = req.rootfs_size_mb {
             validate_rootfs_mib(size_mib)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
