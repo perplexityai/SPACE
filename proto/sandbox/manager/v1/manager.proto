@@ -1932,6 +1932,13 @@ message SetNetworkPolicyRequest {
   optional space.net.policy.v1.NetworkPolicyV1 template_network_policy = 7;
   uint64 template_network_policy_generation = 8;
   space.net.policy.v1.PolicyAuthority template_network_policy_authority = 9;
+  // The policy reference the caller expects the update to install, as
+  // `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
+  // unless it matches the policy the request decodes to: the override with
+  // the request's generation and authority, or for an inheriting sandbox the
+  // expected template default above. Empty means unguarded: such an update is
+  // refused when the sandbox's current or proposed policy has forward rules.
+  string expected_policy_ref = 10;
 }
 
 message SetNetworkPolicyResponse {
@@ -1947,6 +1954,11 @@ message SetNetworkPolicyResponse {
   // applied_synchronously was removed in 0.9.0.
   reserved 9;
   reserved "applied_synchronously";
+  // The policy reference the sandbox's current net-gateway installed and
+  // checked against its digest, recorded with applied_generation. Empty when
+  // no such gateway has confirmed one. After a synchronous update, the
+  // reference just confirmed.
+  string applied_policy_ref = 10;
 }
 
 message TemplateNetworkPolicyUpdatedRequest {
@@ -2053,6 +2065,8 @@ message NetworkPolicyDetail {
   uint64 applied_generation = 6;
   space.net.policy.v1.NetworkPolicySource applied_source = 7;
   space.net.policy.v1.PolicyAuthority authority = 8;
+  // As SetNetworkPolicyResponse.applied_policy_ref.
+  string applied_policy_ref = 9;
 }
 
 enum TeardownSuspendAction {

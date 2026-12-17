@@ -198,6 +198,9 @@ message RefreshNetworkPolicyResponse {
   InterceptionReadiness interception_readiness = 8;
   // Whether this gateway enforces egress forward rules, as in GetStats.
   bool supports_egress_forward_rules = 9;
+  // Whether this gateway installs a policy only if it matches the digest in
+  // its reference, as in GetNetworkPolicyResponse.
+  bool verifies_policy_digest = 10;
 }
 
 message SetNoIdentityRequest {

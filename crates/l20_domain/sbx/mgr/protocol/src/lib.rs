@@ -95,6 +95,26 @@ pub fn is_template_policy_dependency(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+const POLICY_REF_MISMATCH_METADATA: &str = "x-space-policy-ref-mismatch";
+
+/// `status`, keeping its code, marked as a network policy update refused
+/// because its policy doesn't match the expected policy reference it carried.
+/// The refusal concerns one sandbox's update, not the caller's connection.
+pub fn policy_ref_mismatch_status(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().insert(
+        POLICY_REF_MISMATCH_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_policy_ref_mismatch(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(POLICY_REF_MISMATCH_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
 /// Set on a Stop error sandbox-manager answered before admitting the stop.
 /// `Unavailable` also reports a connection that dropped after admission, so a
 /// caller that tracks whether its own Stop owns the sandbox reads only a

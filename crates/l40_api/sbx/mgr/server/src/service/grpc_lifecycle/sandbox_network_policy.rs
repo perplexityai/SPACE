@@ -137,6 +137,7 @@ impl SandboxManagerService {
                 applied_generation: sandbox.applied_network_policy_generation,
                 applied_source: sandbox.applied_network_policy_source.as_proto(),
                 authority: effective_policy.authority.as_proto_i32(),
+                applied_policy_ref: String::new(),
             };
             response.policies.push(detail);
         }
@@ -505,6 +506,7 @@ impl SandboxManagerService {
                 }
             }),
             authority: effective_policy.authority.as_proto_i32(),
+            applied_policy_ref: String::new(),
         }))
     }
 

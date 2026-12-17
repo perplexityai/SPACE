@@ -1333,6 +1333,7 @@ async fn apply_sandbox_policy(
                 template_network_policy_generation: expected_template_default
                     .map_or(0, |default| default.generation),
                 template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                expected_policy_ref: String::new(),
             },
             false,
         ))
