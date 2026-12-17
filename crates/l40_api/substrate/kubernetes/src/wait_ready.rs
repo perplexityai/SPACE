@@ -738,6 +738,31 @@ impl KubernetesSubstrate {
                     terminal_retry_at = None;
                 }
                 ReadinessFallback::TimedOut { dispatched_get } => {
+                    let now = Instant::now();
+                    if let (Some(kueue_timeout), Some(due)) = (effective_kueue_timeout, kueue_due)
+                        && due <= deadline
+                        && now >= due
+                        && let Some(pod) = self
+                            .lookup_sandbox_pod(pod_name)
+                            .or_else(|| fallback_gated_pod.clone())
+                            .filter(|pod| {
+                                target.names(pod)
+                                    && !is_terminal_or_deleting(pod)
+                                    && !is_skipped_cached_pod(skipped_cached.as_ref(), pod, now)
+                            })
+                        && is_kueue_gpu_admission_gated_unbound(&pod)
+                        && !is_refused_rv(&pod)
+                        && gated_since.matches_uid(pod.uid())
+                    {
+                        if let Some(kt) =
+                            kueue_timeout_from_pod(sandbox_id, pod_name, &pod, kueue_timeout)
+                        {
+                            return Ok(ReflectPodIpOutcome::KueueAdmissionTimedOut(kt));
+                        }
+                        fallback_gated_pod = None;
+                        skipped_cached =
+                            skip_cached_until(pod_version(&pod), (started_at, deadline));
+                    }
                     if !dispatched_get && !kueue_due.is_some_and(|due| due < deadline) {
                         backoff = deadline;
                     }

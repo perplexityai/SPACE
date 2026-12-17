@@ -2297,26 +2297,36 @@ async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(
     };
     let (obs_tx, _obs_rx) = tokio::sync::watch::channel(None);
     let mut pre_seeded_timer = KueueGateTimer::default();
+    // Pause the Tokio clock after DB setup so Case 1 polls the reflector wait
+    // to its pending timer before either deadline, then advances past both
+    // `deadline_1` (20ms) and `kueue_due` (80ms) on the same controlled clock.
+    tokio::time::pause();
     let now = Instant::now();
-    // Pre-seed timer so `due = now + 80ms > deadline = now + 20ms`, then wait
-    // past both instants on a paused-like late wake.
     pre_seeded_timer.record_gated(Some(pod_uid_1), now);
     let deadline_1 = now + Duration::from_millis(20);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let outcome_1 = substrate_1
-        .reflect_until_pod_ip_assigned(
-            sandbox_id_1,
-            &target_1,
-            deadline_1,
-            &obs_tx,
-            PreIpWaitOptions {
-                handoff: None,
-                kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
-                refused_kueue_rvs: None,
-                kueue_gate_timer: Some(&mut pre_seeded_timer),
-            },
-        )
-        .await?;
+    let wait_fut = substrate_1.reflect_until_pod_ip_assigned(
+        sandbox_id_1,
+        &target_1,
+        deadline_1,
+        &obs_tx,
+        PreIpWaitOptions {
+            handoff: None,
+            kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
+            refused_kueue_rvs: None,
+            kueue_gate_timer: Some(&mut pre_seeded_timer),
+        },
+    );
+    tokio::pin!(wait_fut);
+    tokio::select! {
+        biased;
+        res = &mut wait_fut => {
+            panic!("wait must park on its pending timer before either deadline, got {res:?}");
+        }
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let outcome_1 = wait_fut.await?;
+    tokio::time::resume();
     assert!(
         matches!(outcome_1, ReflectPodIpOutcome::TimedOut),
         "when deadline < kueue_due, even a late wake past both instants must return TimedOut, got {outcome_1:?}"
@@ -2395,7 +2405,9 @@ async fn fallback_get_bounded_by_kueue_due_rechecks_pinned_pod() -> Result<(), B
     writer.lock().unwrap().mark_watch_error();
     substrate.budgets.readiness_quiet_reflector = Duration::from_millis(10);
     substrate.budgets.readiness_pod_get = Duration::from_secs(5);
-    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(150));
+    // Exceed the 250ms fast fallback poll interval so GET #2 actually enters
+    // the stalled handler before `kueue_due` fires and bounds it.
+    substrate.k8s.kueue_admission_timeout = Some(Duration::from_millis(400));
 
     let target = PodProxyWaitTarget {
         generation: 1,
@@ -2423,8 +2435,13 @@ async fn fallback_get_bounded_by_kueue_due_rechecks_pinned_pod() -> Result<(), B
         }
     }
     assert!(
-        elapsed < Duration::from_secs(1),
-        "expected wake near kueue_due (150ms), not burning readiness budget (3s); took {elapsed:?}"
+        get_calls.load(Ordering::SeqCst) >= 2,
+        "GET #2 must enter the stalled handler before kueue_due bounds it; got {} GETs",
+        get_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected wake near kueue_due (400ms), not burning readiness budget (3s); took {elapsed:?}"
     );
     Ok(())
 }

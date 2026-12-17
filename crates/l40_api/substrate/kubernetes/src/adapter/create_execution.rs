@@ -551,6 +551,7 @@ impl KubernetesSubstrate {
                         break Ok(Ok((pod_ip, *binding)));
                     }
                     Ok(Ok(OwnedCreatePodProxyOutcome::KueueAdmissionTimedOut(kueue_timeout))) => {
+                        cancel_guard.mark_cause(CancelCause::KueueCleanupPreserveTracking);
                         let cleanup_budget = self.budgets.kueue_cleanup;
                         let resolution = match tokio::time::timeout(
                             cleanup_budget,
@@ -584,6 +585,7 @@ impl KubernetesSubstrate {
                         };
                         match resolution {
                             KueueTimeoutResolution::PreconditionConflict => {
+                                cancel_guard.mark_cause(CancelCause::CallerDropped);
                                 transient_kueue_delete_retries = 0;
                                 refused_kueue_rvs
                                     .insert(kueue_timeout.resource_version.as_str().to_owned());
@@ -595,9 +597,16 @@ impl KubernetesSubstrate {
                             }
                             KueueTimeoutResolution::TransientDeleteFailure => {
                                 if Instant::now() >= create_deadline {
-                                    break Err(create_ready_timeout_error(
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        "create deadline elapsed after transient Kueue delete failure; preserving active execution for reconciler"
+                                    );
+                                    break Ok(Err(create_ready_timeout_error(
                                         self.budgets.create_ready,
-                                    ));
+                                    )));
                                 }
                                 if transient_kueue_delete_retries
                                     >= MAX_TRANSIENT_KUEUE_DELETE_RETRIES
@@ -623,15 +632,29 @@ impl KubernetesSubstrate {
                                 let remaining =
                                     create_deadline.saturating_duration_since(Instant::now());
                                 if remaining.is_zero() {
-                                    break Err(create_ready_timeout_error(
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        "create deadline elapsed before transient Kueue delete retry backoff; preserving active execution for reconciler"
+                                    );
+                                    break Ok(Err(create_ready_timeout_error(
                                         self.budgets.create_ready,
-                                    ));
+                                    )));
                                 }
                                 tokio::time::sleep(backoff.min(remaining)).await;
                                 if Instant::now() >= create_deadline {
-                                    break Err(create_ready_timeout_error(
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        "create deadline elapsed during transient Kueue delete retry backoff; preserving active execution for reconciler"
+                                    );
+                                    break Ok(Err(create_ready_timeout_error(
                                         self.budgets.create_ready,
-                                    ));
+                                    )));
                                 }
                             }
                             KueueTimeoutResolution::Finished(err) => break Ok(Err(err)),

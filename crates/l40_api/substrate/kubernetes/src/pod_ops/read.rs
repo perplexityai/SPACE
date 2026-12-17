@@ -1250,7 +1250,22 @@ impl KubernetesSubstrate {
         mut obs: Option<&mut ReadinessResolveObs>,
         policy: CacheTrustPolicy,
     ) -> Result<Option<ResolvedPodInstance>, SubstrateError> {
-        let Some(row) = self.store.active_execution_status(sandbox_id).await? else {
+        let row = if let Some((deadline, _)) = mode.deadline_and_target() {
+            match tokio::time::timeout_at(deadline, self.store.active_execution_status(sandbox_id))
+                .await
+            {
+                Ok(res) => res?,
+                Err(_elapsed) => {
+                    if let Some(o) = obs.as_deref_mut() {
+                        o.timed_out = true;
+                    }
+                    return Ok(None);
+                }
+            }
+        } else {
+            self.store.active_execution_status(sandbox_id).await?
+        };
+        let Some(row) = row else {
             return Ok(None);
         };
         // A stay-stopped upgrade's pod is a placeholder that runs no microVM,
