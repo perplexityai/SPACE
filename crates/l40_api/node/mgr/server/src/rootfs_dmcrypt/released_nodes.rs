@@ -2,21 +2,27 @@
 //! composite's `/dev/mapper` node because no udev daemon runs, and `dmsetup
 //! remove` then removes the device but not that node. A test records each
 //! composite it opens and removes exactly those nodes once released.
+//!
+//! Names derive from the test's own fresh sandbox IDs, so no other writer is
+//! expected. A stat and an unlink aren't atomic: the recheck refuses a node
+//! replaced before it, not one replaced between the stat and the unlink.
 #![cfg(target_os = "linux")]
 
 use super::{composite_name, cow_mapper_name, dm_exists, loops_for_file};
 use pplx_space_sandbox_model::SandboxId;
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAPPER_DIR: &str = "/dev/mapper";
 
-/// The composite node each recorded sandbox's latest `prepare` made, by
-/// name, as (dev, ino, rdev).
+/// File type, dev, ino and rdev of one node.
+type Identity = (u32, u64, u64, u64);
+
+/// The composite node each recorded sandbox's latest `prepare` made, by name.
 #[derive(Default)]
 pub(crate) struct ReleasedNodes {
-    created: BTreeMap<String, (u64, u64, u64)>,
+    created: BTreeMap<String, Identity>,
 }
 
 impl ReleasedNodes {
@@ -26,7 +32,7 @@ impl ReleasedNodes {
         let name = composite_name(sandbox_id);
         assert_eq!(mapper_path, Path::new(MAPPER_DIR).join(&name));
         let metadata =
-            node(&name).unwrap_or_else(|| panic!("{} is missing", mapper_path.display()));
+            stat(mapper_path).unwrap_or_else(|| panic!("{} is missing", mapper_path.display()));
         assert!(
             metadata.file_type().is_block_device(),
             "{} isn't a block device",
@@ -47,20 +53,13 @@ impl ReleasedNodes {
             }
         }
         for (name, created) in &self.created {
-            // Recheck right before the unlink: a reused name, a live device
-            // or a different node is refused and kept.
-            let current = node(name).map(|metadata| Node {
-                block: metadata.file_type().is_block_device(),
-                identity: identity(&metadata),
-            });
             let live = dm_exists(name).await.unwrap();
-            if decide(name, *created, current, live).unwrap() {
-                std::fs::remove_file(Path::new(MAPPER_DIR).join(name)).unwrap();
-            }
+            remove_node(&Path::new(MAPPER_DIR).join(name), *created, live).unwrap();
         }
         for sandbox_id in sandbox_ids {
             for name in names(sandbox_id) {
-                assert!(node(&name).is_none(), "{MAPPER_DIR}/{name} remains");
+                let path = Path::new(MAPPER_DIR).join(&name);
+                assert!(stat(&path).is_none(), "{} remains", path.display());
             }
         }
         for file in backing {
@@ -73,34 +72,33 @@ impl ReleasedNodes {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    block: bool,
-    identity: (u64, u64, u64),
-}
-
-/// Whether to unlink `name`: only the recorded node, and only once its device
-/// is gone. An absent node needs nothing; anything else is refused.
-fn decide(
-    name: &str,
-    created: (u64, u64, u64),
-    current: Option<Node>,
-    live: bool,
-) -> Result<bool, String> {
+/// Unlink `path` only if it's still the recorded node and its device is gone,
+/// statting after the device probe so a node replaced during it is kept.
+fn remove_node(path: &Path, created: Identity, live: bool) -> Result<bool, String> {
     if live {
-        return Err(format!("{name} is a live dm device again"));
+        return Err(format!("{} is a live dm device again", path.display()));
     }
-    match current {
-        None => Ok(false),
-        Some(node) if node.block && node.identity == created => Ok(true),
-        Some(node) => Err(format!(
-            "{MAPPER_DIR}/{name} isn't the node this test created: {node:?}, recorded {created:?}"
-        )),
+    let Some(metadata) = stat(path) else {
+        return Ok(false);
+    };
+    let current = identity(&metadata);
+    if current != created {
+        return Err(format!(
+            "{} isn't the node this test created: {current:?}, recorded {created:?}",
+            path.display()
+        ));
     }
+    std::fs::remove_file(path).map_err(|error| format!("remove {}: {error}", path.display()))?;
+    Ok(true)
 }
 
-fn identity(metadata: &std::fs::Metadata) -> (u64, u64, u64) {
-    (metadata.dev(), metadata.ino(), metadata.rdev())
+fn identity(metadata: &std::fs::Metadata) -> Identity {
+    (
+        metadata.mode() & libc::S_IFMT,
+        metadata.dev(),
+        metadata.ino(),
+        metadata.rdev(),
+    )
 }
 
 fn names(sandbox_id: &SandboxId) -> [String; 4] {
@@ -112,25 +110,45 @@ fn names(sandbox_id: &SandboxId) -> [String; 4] {
     ]
 }
 
-fn node(name: &str) -> Option<std::fs::Metadata> {
-    let path: PathBuf = Path::new(MAPPER_DIR).join(name);
-    match std::fs::symlink_metadata(&path) {
+fn stat(path: &Path) -> Option<std::fs::Metadata> {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => panic!("stat {}: {error}", path.display()),
     }
 }
 
-#[test]
-fn only_the_recorded_released_node_is_removed() {
-    let created = (1, 2, 253 << 8);
-    let node = |block, identity| Some(Node { block, identity });
-    assert_eq!(decide("n", created, None, false), Ok(false));
-    assert_eq!(decide("n", created, node(true, created), false), Ok(true));
-    // Reused concurrently: a live device, another rdev or inode, or not a block node.
-    decide("n", created, node(true, created), true).unwrap_err();
-    decide("n", created, None, true).unwrap_err();
-    decide("n", created, node(true, (1, 2, (253 << 8) + 1)), false).unwrap_err();
-    decide("n", created, node(true, (1, 3, 253 << 8)), false).unwrap_err();
-    decide("n", created, node(false, created), false).unwrap_err();
+#[tokio::test]
+async fn a_node_replaced_during_the_live_probe_is_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("node");
+    std::fs::write(&path, b"created").unwrap();
+    let created = identity(&stat(&path).unwrap());
+    // The replacement lands while the probe runs; allocating it before the
+    // rename keeps its inode distinct from the recorded one.
+    let live = async {
+        let replacement = temp.path().join("replacement");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        false
+    }
+    .await;
+    remove_node(&path, created, live).unwrap_err();
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+
+    // A live device or another kind of node is kept too.
+    let replacement = identity(&stat(&path).unwrap());
+    remove_node(&path, replacement, true).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    remove_node(&path, replacement, false).unwrap_err();
+    assert!(path.is_dir());
+    std::fs::remove_dir(&path).unwrap();
+
+    // The recorded node itself is removed, and an absent one needs nothing.
+    std::fs::write(&path, b"created").unwrap();
+    let created = identity(&stat(&path).unwrap());
+    assert_eq!(remove_node(&path, created, false), Ok(true));
+    assert!(stat(&path).is_none());
+    assert_eq!(remove_node(&path, created, false), Ok(false));
 }
