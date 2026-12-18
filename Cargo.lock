@@ -8370,6 +8370,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-openshell-driver"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "hyper-util",
+ "pplx-space-openshell-protocol",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "pplx-space-openshell-protocol"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "pplx-space-common-proto-build",
+ "pplx-space-spaced-build",
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "pplx-space-openshell-svc"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pplx-space-openshell-driver",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "pplx-space-page-cache"
 version = "0.8.2"
 dependencies = [
