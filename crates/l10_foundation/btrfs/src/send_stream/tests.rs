@@ -296,3 +296,135 @@ fn an_incremental_stream_names_its_parent_s_received_uuid() {
     let other = stream_starting_with(3, &[(15, b"file")]);
     incremental_parent_uuid(&std::fs::File::open(other.path()).unwrap()).unwrap_err();
 }
+
+/// A command and its attributes.
+type Command<'a> = (u16, &'a [(u16, &'a [u8])]);
+
+/// One stream of `commands`, each with its CRC, followed by `END`.
+fn stream_of(commands: &[Command<'_>]) -> Vec<u8> {
+    let end: Command<'_> = (END_COMMAND, &[]);
+    let mut stream = MAGIC.to_vec();
+    stream.extend(1_u32.to_le_bytes());
+    for (cmd, attrs) in commands.iter().chain(std::iter::once(&end)) {
+        let mut payload = Vec::new();
+        for (attr, value) in *attrs {
+            payload.extend(attr.to_le_bytes());
+            payload.extend(u16::try_from(value.len()).unwrap().to_le_bytes());
+            payload.extend_from_slice(value);
+        }
+        let mut header = [0_u8; 10];
+        header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        header[4..6].copy_from_slice(&cmd.to_le_bytes());
+        let mut digest = CRC32C.digest();
+        digest.update(&header);
+        digest.update(&payload);
+        header[6..10].copy_from_slice(&digest.finalize().to_le_bytes());
+        stream.extend(header);
+        stream.extend(payload);
+    }
+    stream
+}
+
+const OWN: &[u8] = &[1; 16];
+const PARENT: &[u8] = &[7; 16];
+const OTHER: &[u8] = &[9; 16];
+const SNAPSHOT: Command<'static> = (
+    SNAPSHOT_COMMAND,
+    &[(15, b"subvol"), (1, OWN), (CLONE_UUID_ATTR, PARENT)],
+);
+const SUBVOL: Command<'static> = (SUBVOL_COMMAND, &[(15, b"subvol"), (1, OWN)]);
+
+fn clone_from<'a>(source: &'a [u8], path: &'a [u8]) -> [(u16, &'a [u8]); 3] {
+    [
+        (15, b"rootfs.ext4"),
+        (CLONE_UUID_ATTR, source),
+        (CLONE_PATH_ATTR, path),
+    ]
+}
+
+#[test]
+fn a_command_creating_a_special_file_is_rejected() {
+    for cmd in [MKNOD_COMMAND, MKFIFO_COMMAND, MKSOCK_COMMAND] {
+        let stream = stream_of(&[SNAPSHOT, (cmd, &[(15, b"dev")])]);
+        assert!(
+            matches!(
+                check(&[&stream]),
+                Err(FramingError::SpecialFile { cmd: rejected, .. }) if rejected == cmd
+            ),
+            "command {cmd}"
+        );
+        assert_eq!(salvage(&stream), None, "command {cmd}");
+    }
+}
+
+#[test]
+fn a_clone_from_the_stream_s_parent_passes() {
+    let stream = stream_of(&[
+        SNAPSHOT,
+        (CLONE_COMMAND, &clone_from(PARENT, b"rootfs.ext4")),
+        (CLONE_COMMAND, &clone_from(PARENT, b"dir/rootfs.ext4")),
+        (CLONE_COMMAND, &clone_from(PARENT, b"./a..b/c..")),
+    ]);
+    assert_eq!(check(&[&stream]), Ok(()));
+    assert_eq!(salvage(&stream), Some(0));
+}
+
+#[test]
+fn a_clone_from_another_subvolume_is_rejected() {
+    let rejected = |commands: &[Command<'_>]| {
+        matches!(
+            check(&[&stream_of(commands)]),
+            Err(FramingError::CloneSource { .. })
+        )
+    };
+    assert!(rejected(&[
+        SNAPSHOT,
+        (CLONE_COMMAND, &clone_from(OTHER, b"rootfs.ext4"))
+    ]));
+    // The stream's own UUID is whatever the sender wrote, so it is no source.
+    assert!(rejected(&[
+        SNAPSHOT,
+        (CLONE_COMMAND, &clone_from(OWN, b"rootfs.ext4"))
+    ]));
+    // A full stream has no parent to clone from.
+    for source in [OWN, PARENT] {
+        assert!(rejected(&[
+            SUBVOL,
+            (CLONE_COMMAND, &clone_from(source, b"rootfs.ext4"))
+        ]));
+    }
+    // A clone without a source is refused rather than left to the receiver.
+    assert!(rejected(&[
+        SNAPSHOT,
+        (CLONE_COMMAND, &[(CLONE_PATH_ATTR, b"rootfs.ext4")])
+    ]));
+    // Only the first command names the parent.
+    assert!(rejected(&[
+        SNAPSHOT,
+        (SNAPSHOT_COMMAND, &[(1, OTHER), (CLONE_UUID_ATTR, OTHER)]),
+        (CLONE_COMMAND, &clone_from(OTHER, b"rootfs.ext4")),
+    ]));
+}
+
+#[test]
+fn a_clone_path_leaving_the_parent_is_rejected() {
+    let paths: [&[u8]; 5] = [
+        b"../rootfs.ext4",
+        b"dir/../../rootfs.ext4",
+        b"/rootfs.ext4",
+        b"rootfs.ext4\0",
+        b"..",
+    ];
+    for path in paths {
+        let stream = stream_of(&[SNAPSHOT, (CLONE_COMMAND, &clone_from(PARENT, path))]);
+        assert!(
+            matches!(check(&[&stream]), Err(FramingError::ClonePath { .. })),
+            "{path:?}"
+        );
+    }
+    let unnamed = stream_of(&[SNAPSHOT, (CLONE_COMMAND, &[(CLONE_UUID_ATTR, PARENT)])]);
+    assert!(matches!(
+        check(&[&unnamed]),
+        Err(FramingError::ClonePath { .. })
+    ));
+}

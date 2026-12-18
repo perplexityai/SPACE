@@ -48,6 +48,9 @@ fn framing_status(error: framing::FramingError) -> Status {
         FramingError::Crc { .. } => Rejection::Crc,
         FramingError::DataAfterEnd { .. } => Rejection::DataAfterEnd,
         FramingError::Truncated { .. } => Rejection::Truncated,
+        FramingError::SpecialFile { .. } => Rejection::SpecialFile,
+        FramingError::CloneSource { .. } => Rejection::CloneSource,
+        FramingError::ClonePath { .. } => Rejection::ClonePath,
     };
     crate::metrics::node_manager::btrfs_send_stream_rejected(reason);
     tracing::warn!(%error, "rejected btrfs send stream before forwarding it");

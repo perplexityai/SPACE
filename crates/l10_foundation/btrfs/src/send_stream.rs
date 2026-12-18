@@ -14,8 +14,12 @@
 //!
 //! A sender must use flags=0 and version=0 (v1). A receiver must check command
 //! numbers as well as the version: btrfs receive dispatches ENCODED_WRITE even
-//! in a v1-labelled stream. This gate excludes userspace decompression; it
-//! does not authenticate streams or validate command paths and clone sources.
+//! in a v1-labelled stream. This gate excludes userspace decompression.
+//!
+//! A SPACE send carries a subvolume of regular files and clones only from its
+//! parent. The gate refuses commands that create other file types, and `CLONE`
+//! commands with any other source or with a path that leaves the parent. It
+//! does not authenticate streams or validate destination paths.
 
 const MAGIC: &[u8; 13] = b"btrfs-stream\0";
 /// `BTRFS_SEND_C_END`.
@@ -53,6 +57,14 @@ pub enum FramingError {
     DataAfterEnd { offset: u64 },
     #[error("send stream ended before its END command, inside the item at offset {offset}")]
     Truncated { offset: u64 },
+    #[error("send command {cmd} at offset {offset} creates a special file")]
+    SpecialFile { offset: u64, cmd: u16 },
+    #[error(
+        "send command at offset {offset} clones from a subvolume other than the stream's parent"
+    )]
+    CloneSource { offset: u64 },
+    #[error("send command at offset {offset} clones from a path outside the stream's parent")]
+    ClonePath { offset: u64 },
 }
 
 enum State {
@@ -63,6 +75,8 @@ enum State {
         stored: u32,
         remaining: u32,
         digest: Digest,
+        /// The first command's and each `CLONE`'s payload, read once complete.
+        payload: Option<Vec<u8>>,
     },
     Ended,
 }
@@ -73,6 +87,11 @@ pub struct SendStreamFraming {
     /// Stream offset where the item being read began.
     item_offset: u64,
     offset: u64,
+    /// The parent the first command names: the one subvolume a `CLONE` may
+    /// read from. The receiver checks it against the template it restores
+    /// onto. The first command's own UUID is the sender's to choose, so it
+    /// anchors nothing.
+    parent: Option<[u8; 16]>,
 }
 
 /// Move bytes from `data` into `header` until it is full. Returns whether it is.
@@ -99,6 +118,7 @@ impl SendStreamFraming {
             state: State::StreamHeader([0; 17], 0),
             item_offset: 0,
             offset: 0,
+            parent: None,
         }
     }
 
@@ -140,24 +160,32 @@ impl SendStreamFraming {
                     }
                     let mut digest = CRC32C.digest();
                     digest.update(&[l0, l1, l2, l3, c0, c1, 0, 0, 0, 0]);
+                    let kept = cmd == CLONE_COMMAND || !self.passed_first_command();
                     self.state = State::Payload {
                         cmd,
                         stored: u32::from_le_bytes([s0, s1, s2, s3]),
                         remaining: len,
                         digest,
+                        payload: kept.then(Vec::new),
                     };
                     if len == 0 {
                         self.finish_command()?;
                     }
                 }
                 State::Payload {
-                    remaining, digest, ..
+                    remaining,
+                    digest,
+                    payload,
+                    ..
                 } => {
                     let take = data
                         .len()
                         .min(usize::try_from(*remaining).unwrap_or(usize::MAX));
                     let (now, rest) = data.split_at_checked(take).unwrap_or((data, &[]));
                     digest.update(now);
+                    if let Some(payload) = payload {
+                        payload.extend_from_slice(now);
+                    }
                     *remaining =
                         remaining.saturating_sub(u32::try_from(now.len()).unwrap_or(u32::MAX));
                     self.offset += u64::try_from(now.len()).unwrap_or(u64::MAX);
@@ -201,6 +229,7 @@ impl SendStreamFraming {
             cmd,
             stored,
             digest,
+            payload,
             ..
         } = std::mem::replace(&mut self.state, State::Ended)
         else {
@@ -212,6 +241,7 @@ impl SendStreamFraming {
                 cmd,
             });
         }
+        self.admit(cmd, payload.as_deref().unwrap_or_default())?;
         if cmd == END_COMMAND {
             self.item_offset = self.offset;
         } else {
@@ -219,6 +249,69 @@ impl SendStreamFraming {
         }
         Ok(())
     }
+
+    /// Refuse what a SPACE send never produces (module docs). The first
+    /// command alone names the parent: `btrfs receive` refuses a second
+    /// `SUBVOL` or `SNAPSHOT`, so none replaces it here either.
+    fn admit(&mut self, cmd: u16, payload: &[u8]) -> Result<(), FramingError> {
+        let offset = self.item_offset;
+        match cmd {
+            MKNOD_COMMAND | MKFIFO_COMMAND | MKSOCK_COMMAND => {
+                Err(FramingError::SpecialFile { offset, cmd })
+            }
+            SNAPSHOT_COMMAND if !self.passed_first_command() => {
+                self.parent = attributes(payload)
+                    .find(|(attr, _)| *attr == CLONE_UUID_ATTR)
+                    .and_then(|(_, value)| <[u8; 16]>::try_from(value).ok());
+                Ok(())
+            }
+            CLONE_COMMAND => {
+                let (mut source, mut path) = (None, None);
+                for (attr, value) in attributes(payload) {
+                    match attr {
+                        CLONE_UUID_ATTR => source = Some(value),
+                        CLONE_PATH_ATTR => path = Some(value),
+                        _ => {}
+                    }
+                }
+                if !self
+                    .parent
+                    .is_some_and(|parent| source == Some(parent.as_slice()))
+                {
+                    return Err(FramingError::CloneSource { offset });
+                }
+                if !path.is_some_and(stays_within_subvolume) {
+                    return Err(FramingError::ClonePath { offset });
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A command's attributes in order, up to the first malformed one.
+fn attributes(payload: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    let mut rest = payload;
+    std::iter::from_fn(move || {
+        let [t0, t1, l0, l1, tail @ ..] = rest else {
+            return None;
+        };
+        let attr = u16::from_le_bytes([*t0, *t1]);
+        let (value, after) = tail.split_at_checked(usize::from(u16::from_le_bytes([*l0, *l1])))?;
+        rest = after;
+        Some((attr, value))
+    })
+}
+
+/// Whether a `CLONE_PATH` stays inside the subvolume it is relative to: it is
+/// relative, holds no NUL, and has no `..` component.
+fn stays_within_subvolume(path: &[u8]) -> bool {
+    !path.starts_with(b"/")
+        && !path.contains(&0)
+        && !path
+            .split(|byte| *byte == b'/')
+            .any(|component| component == b"..")
 }
 
 /// Most partial streams [`last_complete_stream`] passes over: a restarted send
@@ -370,9 +463,17 @@ fn stream_from(
 const SUBVOL_COMMAND: u16 = 1;
 /// `BTRFS_SEND_C_SNAPSHOT`: an incremental stream's first command.
 const SNAPSHOT_COMMAND: u16 = 2;
+/// `BTRFS_SEND_C_MKNOD`, `BTRFS_SEND_C_MKFIFO` and `BTRFS_SEND_C_MKSOCK`.
+const MKNOD_COMMAND: u16 = 5;
+const MKFIFO_COMMAND: u16 = 6;
+const MKSOCK_COMMAND: u16 = 7;
+/// `BTRFS_SEND_C_CLONE`.
+const CLONE_COMMAND: u16 = 16;
 /// `BTRFS_SEND_A_CLONE_UUID`: on `SNAPSHOT`, the parent's received UUID, or
-/// its own UUID when it has none.
+/// its own UUID when it has none; on `CLONE`, the source subvolume's.
 const CLONE_UUID_ATTR: u16 = 20;
+/// `BTRFS_SEND_A_CLONE_PATH`: on `CLONE`, the source path within its subvolume.
+const CLONE_PATH_ATTR: u16 = 22;
 /// A command header: length, command and CRC.
 const COMMAND_HEADER: usize = 10;
 
@@ -410,19 +511,10 @@ pub fn incremental_parent_uuid(file: &std::fs::File) -> std::io::Result<Option<u
     }
     let mut payload = vec![0u8; len as usize];
     file.read_exact_at(&mut payload, (STREAM_HEADER + COMMAND_HEADER) as u64)?;
-    let mut rest = payload.as_slice();
-    while let [t0, t1, l0, l1, tail @ ..] = rest {
-        let attr = u16::from_le_bytes([*t0, *t1]);
-        let attr_len = usize::from(u16::from_le_bytes([*l0, *l1]));
-        let Some((value, after)) = tail.split_at_checked(attr_len) else {
-            break;
-        };
-        if attr == CLONE_UUID_ATTR {
-            return uuid::Uuid::from_slice(value)
-                .map(Some)
-                .map_err(|_| invalid("send stream's CLONE_UUID isn't 16 bytes"));
-        }
-        rest = after;
+    if let Some((_, value)) = attributes(&payload).find(|(attr, _)| *attr == CLONE_UUID_ATTR) {
+        return uuid::Uuid::from_slice(value)
+            .map(Some)
+            .map_err(|_| invalid("send stream's CLONE_UUID isn't 16 bytes"));
     }
     Err(invalid(
         "send stream's SNAPSHOT command carries no CLONE_UUID",

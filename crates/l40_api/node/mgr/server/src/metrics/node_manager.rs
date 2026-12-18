@@ -315,6 +315,12 @@ metric_vocabulary!(
         DataAfterEnd => "data_after_end",
         /// The stream ended inside an item, before its END command.
         Truncated => "truncated",
+        /// A command creates a device node, FIFO or socket.
+        SpecialFile => "special_file",
+        /// A CLONE names a source other than the stream's parent.
+        CloneSource => "clone_source",
+        /// A CLONE's source path leaves the parent.
+        ClonePath => "clone_path",
     }
 );
 
