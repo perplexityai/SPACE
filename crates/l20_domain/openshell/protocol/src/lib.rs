@@ -1,8 +1,8 @@
 //! Generated gRPC/protobuf bindings for the pinned upstream OpenShell v0.1.13
 //! external compute driver contract.
 
-/// Upstream OpenShell release tag whose `.proto` files are compiled here.
-pub const OPENSHELL_PROTOCOL_TAG: &str = "v0.1.13";
+/// Upstream OpenShell release version whose `.proto` files are compiled here.
+pub const OPENSHELL_RELEASE_VERSION: semver::Version = semver::Version::new(0, 1, 13);
 
 /// Baseline capability string required by OpenShell v0.1.13 compute driver negotiation.
 pub const COMPUTE_CONTRACT_CAPABILITY: &str = "openshell.compute.contract";

@@ -8406,6 +8406,7 @@ dependencies = [
  "pplx-space-spaced-build",
  "prost",
  "prost-types",
+ "semver",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

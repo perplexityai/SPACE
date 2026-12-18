@@ -54,7 +54,7 @@ newer releases.
    `proto/compute_driver.proto` and follow imports again; the file set can
    change. Copy the required upstream files unchanged into a versioned
    directory, preserving license headers. Review the diff against the old pin.
-2. Update the path in `build.rs`, the `OPENSHELL_PROTOCOL_TAG` constant and
+2. Update the path in `build.rs`, the `OPENSHELL_RELEASE_VERSION` constant and
    module declarations in [lib.rs](../../crates/l20_domain/openshell/protocol/src/lib.rs),
    and the links, import tree and verification command here. Run the check.
 3. Review RPC and capability changes, run
