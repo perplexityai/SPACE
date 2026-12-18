@@ -65,5 +65,6 @@ impl AttemptDiskNodeClient for NodeManagerAttemptDiskClient<'_> {
     }
 }
 
+mod queue;
 #[cfg(test)]
 mod tests;
