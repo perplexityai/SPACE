@@ -1245,9 +1245,18 @@ fn durable_proof_read_transaction_prevents_torn_reads_from_competing_connection(
                 Some(write_between_read_three_and_five),
             )
             .unwrap();
-        let _proof = verify_attempt_disk_durable_proof(&conn_a, &id);
+        let proof = verify_attempt_disk_durable_proof(&conn_a, &id);
         conn_a.trace_v2(TraceEventCodes::empty(), None).unwrap();
         let race = RACE.with(|cell| cell.borrow_mut().take()).unwrap();
+
+        assert!(
+            matches!(proof, DurableProof::Proven { .. }),
+            "rollback-journal read transaction must still return Proven on the clean row, got {proof:?}"
+        );
+        assert!(
+            conn_a.raw().is_autocommit(),
+            "durable proof must release its read transaction before returning"
+        );
 
         match race.write_result {
             Some(Err(err)) => assert!(
@@ -1706,20 +1715,34 @@ fn check_single_pk_equality_select(
 #[test]
 fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zero_writes_per_leftover()
  {
+    #[derive(Clone, Copy)]
+    enum QueryBudget {
+        Exact(usize),
+        AtMost(usize),
+    }
+
     let assert_pk_budget = |conn: &mut crate::db::Connection,
                             sandbox_id: &str,
-                            expected_max: usize,
+                            expected: QueryBudget,
                             label: &str,
                             check_outcome: &dyn Fn(DurableProof)| {
         let (proof, recorded) = trace_durable_proof(conn, sandbox_id);
         check_outcome(proof);
 
         let data_queries = strip_read_txn_envelope(&recorded);
-        assert!(
-            !data_queries.is_empty() && data_queries.len() <= expected_max,
-            "{label}: expected 1..={expected_max} PK reads, got {}: {data_queries:?}",
-            data_queries.len()
-        );
+        match expected {
+            QueryBudget::Exact(n) => assert_eq!(
+                data_queries.len(),
+                n,
+                "{label}: expected exactly {n} PK reads, got {}: {data_queries:?}",
+                data_queries.len()
+            ),
+            QueryBudget::AtMost(max) => assert!(
+                !data_queries.is_empty() && data_queries.len() <= max,
+                "{label}: expected 1..={max} PK reads, got {}: {data_queries:?}",
+                data_queries.len()
+            ),
+        }
         for sql in data_queries {
             check_single_pk_equality_select(conn, sql, sandbox_id)
                 .unwrap_or_else(|(kind, err)| panic!("{label}: {kind:?}: {err}"));
@@ -1814,18 +1837,24 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
     assert!(clean_entries.is_empty());
     CLEAN_QUERIES.with(|cell| assert!(cell.borrow().is_empty()));
 
-    // 2. Candidate-Proven path: <= 5 single-PK-equality reads, 0 writes.
+    // 2. Candidate-Proven path: exactly 5 single-PK-equality reads, 0 writes.
     let leftover_entries = list_attempt_disks(&leftover_snaps).unwrap();
     assert_eq!(leftover_entries.len(), 1);
-    assert_pk_budget(&mut conn, &leftover_id, 5, "proven", &|proof| {
-        assert!(
-            matches!(proof, DurableProof::Proven { .. }),
-            "got {proof:?}"
-        );
-    });
+    assert_pk_budget(
+        &mut conn,
+        &leftover_id,
+        QueryBudget::Exact(5),
+        "proven",
+        &|proof| {
+            assert!(
+                matches!(proof, DurableProof::Proven { .. }),
+                "got {proof:?}"
+            );
+        },
+    );
 
     // 3. Early refusal paths stay at <= 4 single-PK-equality reads (0 writes).
-    // 3a. ScopePresent (1 PK read).
+    // 3a. ScopePresent (<= 1 PK read).
     let scope_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &scope_id, SandboxState::Stopped);
     assert!(
@@ -1839,18 +1868,24 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
         )
         .unwrap()
     );
-    assert_pk_budget(&mut conn, &scope_id, 1, "scope_present", &|proof| {
-        assert!(
-            matches!(
-                proof,
-                DurableProof::AlertOnly {
-                    reason: AttemptDiskSweepReason::ScopePresent,
-                    ..
-                }
-            ),
-            "got {proof:?}"
-        );
-    });
+    assert_pk_budget(
+        &mut conn,
+        &scope_id,
+        QueryBudget::AtMost(1),
+        "scope_present",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::ScopePresent,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
 
     // 3b. EpisodePresent (<= 2 PK reads).
     let episode_id = SandboxId::new().to_string();
@@ -1864,33 +1899,45 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
             params![episode_id, SandboxCleanupEpisodeId::new().to_string()],
         )
         .unwrap();
-    assert_pk_budget(&mut conn, &episode_id, 2, "episode_present", &|proof| {
-        assert!(
-            matches!(
-                proof,
-                DurableProof::AlertOnly {
-                    reason: AttemptDiskSweepReason::EpisodePresent,
-                    ..
-                }
-            ),
-            "got {proof:?}"
-        );
-    });
+    assert_pk_budget(
+        &mut conn,
+        &episode_id,
+        QueryBudget::AtMost(2),
+        "episode_present",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::EpisodePresent,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
 
     // 3c. MissingRow (<= 3 PK reads).
     let missing_id = SandboxId::new().to_string();
-    assert_pk_budget(&mut conn, &missing_id, 3, "missing_row", &|proof| {
-        assert!(
-            matches!(
-                proof,
-                DurableProof::AlertOnly {
-                    reason: AttemptDiskSweepReason::RowState,
-                    ..
-                }
-            ),
-            "got {proof:?}"
-        );
-    });
+    assert_pk_budget(
+        &mut conn,
+        &missing_id,
+        QueryBudget::AtMost(3),
+        "missing_row",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::RowState,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
 
     // 3d. Encrypted (<= 3 PK reads).
     let encrypted_id = SandboxId::new().to_string();
@@ -1901,18 +1948,24 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
             [&encrypted_id],
         )
         .unwrap();
-    assert_pk_budget(&mut conn, &encrypted_id, 3, "encrypted", &|proof| {
-        assert!(
-            matches!(
-                proof,
-                DurableProof::AlertOnly {
-                    reason: AttemptDiskSweepReason::Encrypted,
-                    ..
-                }
-            ),
-            "got {proof:?}"
-        );
-    });
+    assert_pk_budget(
+        &mut conn,
+        &encrypted_id,
+        QueryBudget::AtMost(3),
+        "encrypted",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::Encrypted,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
 
     // 3e. Non-idle / keep-only / missing-fence RowState (<= 3 PK reads).
     let keep_only_id = SandboxId::new().to_string();
@@ -1926,7 +1979,7 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
     assert_pk_budget(
         &mut conn,
         &keep_only_id,
-        3,
+        QueryBudget::AtMost(3),
         "keep_only_row_state",
         &|proof| {
             assert!(
@@ -1954,7 +2007,7 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
     assert_pk_budget(
         &mut conn,
         &unknown_with_keep_id,
-        3,
+        QueryBudget::AtMost(3),
         "unknown_completion_with_keep",
         &|proof| {
             assert!(
@@ -1980,21 +2033,27 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
             params![invalid_fence_id, dup_exec],
         )
         .unwrap();
-    assert_pk_budget(&mut conn, &invalid_fence_id, 4, "invalid_fence", &|proof| {
-        assert!(
-            matches!(
-                proof,
-                DurableProof::AlertOnly {
-                    reason: AttemptDiskSweepReason::InvalidFence,
-                    ..
-                }
-            ),
-            "got {proof:?}"
-        );
-    });
+    assert_pk_budget(
+        &mut conn,
+        &invalid_fence_id,
+        QueryBudget::AtMost(4),
+        "invalid_fence",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::InvalidFence,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
 
     // 4. Candidate-Proven caught by strict 5th read (unknown cleanup_completion
-    //    with NULL keep) stays within <= 5 single-PK-equality reads, 0 writes.
+    //    with NULL keep): exactly 5 single-PK-equality reads, 0 writes.
     let unknown_null_keep_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &unknown_null_keep_id, SandboxState::Stopped);
     conn.raw()
@@ -2006,7 +2065,7 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
     assert_pk_budget(
         &mut conn,
         &unknown_null_keep_id,
-        5,
+        QueryBudget::Exact(5),
         "unknown_completion_null_keep",
         &|proof| {
             assert!(
