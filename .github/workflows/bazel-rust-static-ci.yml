@@ -102,7 +102,14 @@ jobs:
             //bazel:cargo_env_runner -- bash ci/scripts/check-sbxmgr-dependency-graph.sh
           bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/release-features-check.profile.gz --config=ci --remote_download_outputs=toplevel \
             //bazel:cargo_env_runner -- bash ci/scripts/check-release-build-features.sh
-          python3 -I ci/scripts/check-kind-exclusions.py --workspace ci/kind-*-paths.txt
+          kind_inputs="$(mktemp)"
+          trap 'rm -f "${kind_inputs}"' EXIT
+          prod_rust='kind("^(rust_library|rust_binary|rust_proc_macro|rust_shared_library|rust_static_library|cargo_build_script) rule$", //...) except attr(testonly, 1, //...)'
+          prod_build_scripts='kind("^cargo_build_script rule$", //...) except attr(testonly, 1, //...)'
+          bazel query \
+            "filter(\"^//\", kind(\"^source file$\", deps(labels(srcs, ${prod_rust}) union labels(compile_data, ${prod_rust}) union labels(data, ${prod_build_scripts}))))" \
+            | sed -E 's|^//([^:]*):|\1/|; s|^/||' >"${kind_inputs}"
+          python3 -I ci/scripts/check-kind-exclusions.py --file-list "${kind_inputs}" ci/kind-*-paths.txt
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash

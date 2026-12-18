@@ -21,10 +21,6 @@ space_rust_library(
         "//crates/l20_domain/template/model:lib": "pplx_space_template_model",
         "//crates/l40_api/execution/catalog:lib": "pplx_space_execution_catalog",
     },
-    compile_data = [
-        "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
-        "//shim/testdata:srcs",
-    ],
     crate_features = ["default"],
     crate_name = "pplx_space_sandbox_pod",
     crate_root = "src/lib.rs",
