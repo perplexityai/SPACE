@@ -158,6 +158,8 @@ aws-lc-rs = { workspace = true }
 anyhow = { workspace = true }
 insta = { workspace = true }
 base64 = { workspace = true }
+proc-macro2 = { workspace = true }
+syn = { workspace = true, features = ["full", "parsing"] }
 tonic-prost = { workspace = true }
 pplx-space-observability = { workspace = true, features = ["test-capture"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

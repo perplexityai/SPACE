@@ -1036,7 +1036,7 @@ async fn an_older_releases_snapshot_import_staging_is_reaped_unless_locked_or_un
 }
 
 /// Exact item allowlist for production `attempt_disk_sweep` sources (never
-/// parent modules) so unlisted imports and paths fail closed.
+/// parent modules) so unlisted imports and rooted paths fail closed.
 const ALLOWED_SWEEP_PATHS: &[&str] = &[
     "std::collections::HashMap",
     "std::collections::VecDeque",
@@ -1055,48 +1055,91 @@ const ALLOWED_SWEEP_PATHS: &[&str] = &[
     "crate::metrics::sandbox::worker::attempt_disk_sweep_stuck",
 ];
 
-const PRELUDE_TYPES: &[&str] = &[
-    "Self", "Vec", "Option", "Result", "String", "Box", "Default",
+const KNOWN_EXTERNAL_CRATES: &[&str] = &[
+    "alloc",
+    "anyhow",
+    "arc_swap",
+    "async_trait",
+    "aws_lc_rs",
+    "base64",
+    "bytes",
+    "core",
+    "dashmap",
+    "futures_util",
+    "h2",
+    "hex",
+    "http",
+    "http_body",
+    "insta",
+    "jiff",
+    "libc",
+    "nix",
+    "opentelemetry_proto",
+    "proc_macro",
+    "proc_macro2",
+    "prost",
+    "prost_types",
+    "rcgen",
+    "rstest",
+    "rustix",
+    "rustls",
+    "semver",
+    "serde",
+    "serde_json",
+    "sha2",
+    "std",
+    "syn",
+    "tempfile",
+    "test",
+    "thiserror",
+    "tokio",
+    "tokio_stream",
+    "tokio_util",
+    "toml",
+    "tonic",
+    "tonic_health",
+    "tonic_prost",
+    "tower",
+    "tracing",
+    "tracing_subscriber",
+    "uuid",
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Tok<'a> {
-    Ident(&'a str),
-    RawIdent(&'a str),
-    ColonColon,
-    Punct(u8),
-    Other,
-}
+const LEADING_COLON_KEYWORDS: &[&str] = &[
+    "as", "break", "const", "dyn", "else", "for", "if", "impl", "in", "let", "loop", "match",
+    "move", "mut", "ref", "return", "static", "type", "unsafe", "where", "while", "yield",
+];
 
-impl<'a> Tok<'a> {
-    fn ident(self) -> Option<&'a str> {
-        match self {
-            Self::Ident(s) | Self::RawIdent(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn is_raw_string_start(bytes: &[u8], i: usize) -> bool {
-    let pref = if matches!(bytes.get(i..i + 2), Some(b"br" | b"cr")) {
-        2
-    } else if bytes.get(i) == Some(&b'r') {
-        1
-    } else {
-        return false;
+fn norm_ident(tt: Option<&proc_macro2::TokenTree>) -> Option<String> {
+    let proc_macro2::TokenTree::Ident(id) = tt? else {
+        return None;
     };
-    if i > 0 && is_ident_byte(bytes[i - 1]) {
-        return false;
-    }
-    let mut j = i + pref;
-    while bytes.get(j) == Some(&b'#') {
-        j += 1;
-    }
-    bytes.get(j) == Some(&b'"')
+    let s = id.to_string();
+    Some(s.strip_prefix("r#").unwrap_or(&s).to_owned())
+}
+
+fn is_keyword(tt: Option<&proc_macro2::TokenTree>, kw: &str) -> bool {
+    matches!(tt, Some(proc_macro2::TokenTree::Ident(id)) if id == kw)
+}
+
+fn is_punct(tt: Option<&proc_macro2::TokenTree>, ch: char) -> bool {
+    matches!(tt, Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ch)
+}
+
+fn is_joint_punct(tt: Option<&proc_macro2::TokenTree>, ch: char) -> bool {
+    matches!(
+        tt,
+        Some(proc_macro2::TokenTree::Punct(p))
+            if p.as_char() == ch && p.spacing() == proc_macro2::Spacing::Joint
+    )
+}
+
+fn is_colon_colon(tts: &[proc_macro2::TokenTree], i: usize) -> bool {
+    is_joint_punct(tts.get(i), ':') && is_punct(tts.get(i + 1), ':')
+}
+
+fn is_group_delim(tt: Option<&proc_macro2::TokenTree>, delim: proc_macro2::Delimiter) -> bool {
+    matches!(tt, Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == delim)
 }
 
 fn is_forbidden_ident(id: &str) -> bool {
@@ -1109,17 +1152,36 @@ fn is_forbidden_ident(id: &str) -> bool {
     }
 }
 
-/// Single-pass comment/string stripper + tokenizer. When `strict_sweep` is
-/// set, forbids non-ASCII/control bytes other than `\n`/`\t` and all raw
-/// strings, and normalizes `r#ident` into `Tok::RawIdent(ident)`.
-fn tokenize_source<'a>(
+fn is_known_path_root(head: &str) -> bool {
+    matches!(head, "crate" | "super" | "self")
+        || head.starts_with("pplx_space_")
+        || KNOWN_EXTERNAL_CRATES.contains(&head)
+}
+
+fn is_leading_colon_colon(tts: &[proc_macro2::TokenTree], i: usize) -> bool {
+    if !is_colon_colon(tts, i) || norm_ident(tts.get(i + 2)).is_none() {
+        return false;
+    }
+    match i.checked_sub(1).and_then(|prev| tts.get(prev)) {
+        None => true,
+        Some(proc_macro2::TokenTree::Ident(id)) => {
+            LEADING_COLON_KEYWORDS.contains(&id.to_string().as_str())
+        }
+        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '>' => {
+            i >= 2 && is_joint_punct(tts.get(i - 2), '-')
+        }
+        Some(_) => true,
+    }
+}
+
+fn lex_and_parse(
     file: &str,
-    source: &'a str,
+    source: &str,
     strict_sweep: bool,
-) -> Result<Vec<Tok<'a>>, String> {
-    let bytes = source.as_bytes();
+) -> Result<Vec<proc_macro2::TokenTree>, String> {
     if strict_sweep
-        && let Some(&b) = bytes
+        && let Some(&b) = source
+            .as_bytes()
             .iter()
             .find(|&&b| b != b'\n' && b != b'\t' && !(0x20..=0x7e).contains(&b))
     {
@@ -1127,151 +1189,65 @@ fn tokenize_source<'a>(
             "{file} contains forbidden non-ASCII or control byte 0x{b:02x}"
         ));
     }
-    let (len, mut i, mut toks) = (bytes.len(), 0, Vec::new());
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-        } else if bytes.get(i..i + 2) == Some(b"//") {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if bytes.get(i..i + 2) == Some(b"/*") {
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes.get(i..i + 2) == Some(b"/*") {
-                    (depth, i) = (depth + 1, i + 2);
-                } else if bytes.get(i..i + 2) == Some(b"*/") {
-                    (depth, i) = (depth - 1, i + 2);
-                } else {
-                    i += 1;
-                }
-            }
-            if depth != 0 {
-                return Err(format!("{file} has an unclosed block comment"));
-            }
-        } else if strict_sweep && is_raw_string_start(bytes, i) {
-            return Err(format!("{file} uses forbidden raw string literal"));
-        } else if b == b'"' {
-            i += 1;
-            let mut closed = false;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    (i, closed) = (i + 1, true);
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(format!("{file} has an unclosed string literal"));
-            }
-            toks.push(Tok::Other);
-        } else if b == b'\''
-            && ((i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'')
-                || (i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\''))
-        {
-            i += if bytes[i + 1] == b'\\' { 4 } else { 3 };
-            toks.push(Tok::Other);
-        } else if bytes.get(i..i + 2) == Some(b"r#")
-            && bytes
-                .get(i + 2)
-                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
-        {
-            let start = i + 2;
-            i = start;
-            while i < len && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            if let Some(id) = source.get(start..i) {
-                toks.push(Tok::RawIdent(id));
-            }
-        } else if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < len && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            if let Some(id) = source.get(start..i) {
-                toks.push(Tok::Ident(id));
-            }
-        } else if b.is_ascii_digit() {
-            while i < len && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            toks.push(Tok::Other);
-        } else if bytes.get(i..i + 2) == Some(b"::") {
-            toks.push(Tok::ColonColon);
-            i += 2;
-        } else {
-            toks.push(Tok::Punct(b));
-            i += 1;
-        }
-    }
-    Ok(toks)
+    let stream = <proc_macro2::TokenStream as std::str::FromStr>::from_str(source)
+        .map_err(|err| format!("{file} failed to lex with proc-macro2: {err}"))?;
+    syn::parse_file(source).map_err(|err| format!("{file} failed to parse with syn: {err}"))?;
+    Ok(stream.into_iter().collect())
 }
 
-fn matching_close(toks: &[Tok<'_>], open_idx: usize) -> Option<usize> {
-    let (open, close) = match toks.get(open_idx) {
-        Some(Tok::Punct(b'[')) => (b'[', b']'),
-        Some(Tok::Punct(b'(')) => (b'(', b')'),
-        Some(Tok::Punct(b'{')) => (b'{', b'}'),
-        _ => return None,
-    };
-    let mut depth = 0usize;
-    for (idx, tok) in toks.iter().enumerate().skip(open_idx) {
-        if *tok == Tok::Punct(open) {
-            depth += 1;
-        } else if *tok == Tok::Punct(close) {
-            depth -= 1;
-            if depth == 0 {
-                return Some(idx);
-            }
-        }
-    }
-    None
-}
-
-fn mod_decl_start(toks: &[Tok<'_>], mut i: usize) -> usize {
-    if i > 0 && toks[i - 1] == Tok::Punct(b')') {
-        while i > 0 && toks[i - 1] != Tok::Punct(b'(') {
-            i -= 1;
-        }
-        i = i.saturating_sub(1);
-    }
-    if i > 0 && toks[i - 1] == Tok::Ident("pub") {
-        i -= 1;
-    }
-    i
-}
-
-fn check_attribute(file: &str, attr: &[Tok<'_>]) -> Result<(), String> {
-    if attr.first().and_then(|t| t.ident()) == Some("path")
-        && attr.get(1) == Some(&Tok::Punct(b'='))
+fn mod_decl_start(tts: &[proc_macro2::TokenTree], i: usize) -> usize {
+    if i >= 2
+        && is_keyword(tts.get(i - 2), "pub")
+        && is_group_delim(tts.get(i - 1), proc_macro2::Delimiter::Parenthesis)
     {
+        i - 2
+    } else if i >= 1 && is_keyword(tts.get(i - 1), "pub") {
+        i - 1
+    } else {
+        i
+    }
+}
+
+fn is_outer_attr_before(tts: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    idx >= 2
+        && is_punct(tts.get(idx - 2), '#')
+        && is_group_delim(tts.get(idx - 1), proc_macro2::Delimiter::Bracket)
+}
+
+fn is_cfg_test_attr(tt: Option<&proc_macro2::TokenTree>) -> bool {
+    let Some(proc_macro2::TokenTree::Group(g)) = tt else {
+        return false;
+    };
+    if g.delimiter() != proc_macro2::Delimiter::Bracket {
+        return false;
+    }
+    let inner: Vec<_> = g.stream().into_iter().collect();
+    let [cfg_tok, proc_macro2::TokenTree::Group(args)] = inner.as_slice() else {
+        return false;
+    };
+    if !is_keyword(Some(cfg_tok), "cfg") || args.delimiter() != proc_macro2::Delimiter::Parenthesis
+    {
+        return false;
+    }
+    let arg_tts: Vec<_> = args.stream().into_iter().collect();
+    matches!(arg_tts.as_slice(), [tok] if is_keyword(Some(tok), "test"))
+}
+
+fn check_attribute(file: &str, attr: &[proc_macro2::TokenTree]) -> Result<(), String> {
+    if norm_ident(attr.first()).as_deref() == Some("path") && is_punct(attr.get(1), '=') {
         return Err(format!("{file} uses forbidden #[path = ...] attribute"));
     }
     for i in 0..attr.len() {
-        if attr[i].ident() == Some("cfg_attr") && attr.get(i + 1) == Some(&Tok::Punct(b'(')) {
-            let close = matching_close(attr, i + 1)
-                .ok_or_else(|| format!("{file} has unclosed cfg_attr(...)"))?;
-            let (inner, mut depth) = (&attr[i + 2..close], 0usize);
-            for j in 0..inner.len() {
-                match inner[j] {
-                    Tok::Punct(b'(' | b'[' | b'{') => depth += 1,
-                    Tok::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-                    Tok::Punct(b',')
-                        if depth == 0
-                            && inner.get(j + 1).and_then(|t| t.ident()) == Some("path")
-                            && inner.get(j + 2) == Some(&Tok::Punct(b'=')) =>
-                    {
-                        return Err(format!(
-                            "{file} uses forbidden cfg_attr(..., path = ...) attribute"
-                        ));
-                    }
-                    _ => {}
+        if norm_ident(attr.get(i)).as_deref() == Some("cfg_attr")
+            && let Some(proc_macro2::TokenTree::Group(g)) = attr.get(i + 1)
+            && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+        {
+            let inner: Vec<_> = g.stream().into_iter().collect();
+            for part in inner.split(|t| is_punct(Some(t), ',')).skip(1) {
+                if check_attribute(file, part).is_err() {
+                    return Err(format!(
+                        "{file} uses forbidden cfg_attr(..., path = ...) attribute"
+                    ));
                 }
             }
         }
@@ -1290,61 +1266,59 @@ fn is_allowed_path(path: &str, allow_item_prefix: bool) -> bool {
     })
 }
 
-fn is_allowed_type_head(head: &str, local_types: &BTreeSet<&str>) -> bool {
-    head.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-        && (PRELUDE_TYPES.contains(&head)
-            || local_types.contains(head)
-            || ALLOWED_SWEEP_PATHS
-                .iter()
-                .any(|p| p.rsplit("::").next() == Some(head)))
-}
-
 fn parse_use_tree(
     file: &str,
-    toks: &[Tok<'_>],
+    tts: &[proc_macro2::TokenTree],
     mut i: usize,
     prefix: &mut Vec<String>,
 ) -> Result<usize, String> {
     let base = prefix.len();
-    if toks.get(i) == Some(&Tok::ColonColon) {
-        i += 1;
+    if is_colon_colon(tts, i) {
+        i += 2;
     }
     loop {
-        match toks.get(i) {
-            Some(tok) if tok.ident() == Some("as") => {
+        match tts.get(i) {
+            Some(tok) if norm_ident(Some(tok)).as_deref() == Some("as") => {
                 return Err(format!("{file} uses forbidden `use ... as`"));
             }
-            Some(Tok::Punct(b'*')) => return Err(format!("{file} uses forbidden glob `use`")),
-            Some(Tok::Punct(b'{')) => {
-                i += 1;
-                while i < toks.len() && toks[i] != Tok::Punct(b'}') {
-                    i = parse_use_tree(file, toks, i, prefix)?;
-                    if toks.get(i) == Some(&Tok::Punct(b',')) {
-                        i += 1;
+            Some(tok) if is_punct(Some(tok), '*') => {
+                return Err(format!("{file} uses forbidden glob `use`"));
+            }
+            Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Brace =>
+            {
+                let inner: Vec<_> = g.stream().into_iter().collect();
+                let mut j = 0;
+                while j < inner.len() {
+                    j = parse_use_tree(file, &inner, j, prefix)?;
+                    if is_punct(inner.get(j), ',') {
+                        j += 1;
+                    } else if j < inner.len() {
+                        return Err(format!("{file} has unsupported `use` group syntax"));
                     }
-                }
-                if toks.get(i) != Some(&Tok::Punct(b'}')) {
-                    return Err(format!("{file} has unclosed `use` group"));
                 }
                 i += 1;
                 break;
             }
-            Some(tok) if tok.ident().is_some() => {
-                let seg = tok.ident().unwrap();
+            Some(tok) if norm_ident(Some(tok)).is_some() => {
+                let seg = norm_ident(Some(tok)).unwrap();
                 if !(seg == "self" && !prefix.is_empty()) {
-                    prefix.push(seg.to_owned());
+                    prefix.push(seg);
                 }
                 i += 1;
-                if toks.get(i) == Some(&Tok::ColonColon) {
-                    i += 1;
+                if is_colon_colon(tts, i) {
+                    i += 2;
                     continue;
                 }
-                if toks.get(i).and_then(|t| t.ident()) == Some("as") {
+                if norm_ident(tts.get(i)).as_deref() == Some("as") {
                     return Err(format!("{file} uses forbidden `use ... as`"));
                 }
                 let full = prefix.join("::");
                 if !is_allowed_path(&full, false) {
                     return Err(format!("{file} imports unlisted path `{full}`"));
+                }
+                if let Some(bad) = prefix.iter().find(|s| is_forbidden_ident(s)) {
+                    return Err(format!("{file} uses forbidden identifier `{bad}`"));
                 }
                 break;
             }
@@ -1355,29 +1329,181 @@ fn parse_use_tree(
     Ok(i)
 }
 
-fn check_parent_mod_decl(file: &str, source: &str, child_mod: &str) -> Result<(), String> {
-    let toks = tokenize_source(file, source, false)?;
-    let mut found = 0usize;
-    for i in 0..toks.len() {
-        if toks[i] == Tok::Ident("mod")
-            && toks.get(i + 1).and_then(|t| t.ident()) == Some(child_mod)
+fn count_parent_mod_decls(
+    file: &str,
+    tts: &[proc_macro2::TokenTree],
+    child_mod: &str,
+    found: &mut usize,
+) -> Result<(), String> {
+    for i in 0..tts.len() {
+        if let proc_macro2::TokenTree::Group(g) = &tts[i] {
+            let inner: Vec<_> = g.stream().into_iter().collect();
+            count_parent_mod_decls(file, &inner, child_mod, found)?;
+            continue;
+        }
+        if is_keyword(tts.get(i), "mod") && norm_ident(tts.get(i + 1)).as_deref() == Some(child_mod)
         {
-            if toks.get(i + 2) != Some(&Tok::Punct(b';')) {
+            if !is_punct(tts.get(i + 2), ';') {
                 return Err(format!("{file} has non-standalone `mod {child_mod}`"));
             }
-            let start = mod_decl_start(&toks, i);
-            if start > 0 && toks[start - 1] == Tok::Punct(b']') {
+            let start = mod_decl_start(tts, i);
+            if is_outer_attr_before(tts, start) {
                 return Err(format!(
                     "{file} must not attach attributes to `mod {child_mod};`"
                 ));
             }
-            found += 1;
+            *found += 1;
         }
     }
+    Ok(())
+}
+
+fn check_parent_mod_decl(file: &str, source: &str, child_mod: &str) -> Result<(), String> {
+    let tts = lex_and_parse(file, source, false)?;
+    let mut found = 0usize;
+    count_parent_mod_decls(file, &tts, child_mod, &mut found)?;
     if found != 1 {
         return Err(format!(
             "{file} must declare `mod {child_mod};` once (found {found})"
         ));
+    }
+    Ok(())
+}
+
+fn audit_tokens(
+    file: &str,
+    prefix: &str,
+    names: &BTreeSet<&str>,
+    tts: &[proc_macro2::TokenTree],
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < tts.len() {
+        if norm_ident(tts.get(i)).as_deref() == Some("stringify")
+            && is_punct(tts.get(i + 1), '!')
+            && matches!(tts.get(i + 2), Some(proc_macro2::TokenTree::Group(_)))
+        {
+            i += 3;
+            continue;
+        }
+        if is_punct(tts.get(i), '#') {
+            let bracket_idx = if is_punct(tts.get(i + 1), '!') {
+                i + 2
+            } else {
+                i + 1
+            };
+            if let Some(proc_macro2::TokenTree::Group(g)) = tts.get(bracket_idx)
+                && g.delimiter() == proc_macro2::Delimiter::Bracket
+            {
+                let attr: Vec<_> = g.stream().into_iter().collect();
+                check_attribute(file, &attr)?;
+                audit_tokens(file, prefix, names, &attr)?;
+                i = bracket_idx + 1;
+                continue;
+            }
+        }
+        if let Some(name) = norm_ident(tts.get(i))
+            && matches!(name.as_str(), "macro_rules" | "include")
+            && is_punct(tts.get(i + 1), '!')
+        {
+            return Err(format!("{file} uses forbidden `{name}!` macro"));
+        }
+        if norm_ident(tts.get(i)).as_deref() == Some("extern")
+            && norm_ident(tts.get(i + 1)).as_deref() == Some("crate")
+        {
+            return Err(format!("{file} uses forbidden `extern crate`"));
+        }
+        if is_keyword(tts.get(i), "use") && !is_punct(tts.get(i + 1), '<') {
+            let next = parse_use_tree(file, tts, i + 1, &mut Vec::new())?;
+            if !is_punct(tts.get(next), ';') {
+                return Err(format!("{file} has unsupported trailing tokens in `use`"));
+            }
+            i = next + 1;
+            continue;
+        }
+        if is_keyword(tts.get(i), "mod") {
+            let Some(submod) = norm_ident(tts.get(i + 1)) else {
+                return Err(format!("{file} has unsupported `mod` declaration"));
+            };
+            if !is_punct(tts.get(i + 2), ';') {
+                return Err(format!("{file} has unsupported inline `mod {submod}`"));
+            }
+            let start = mod_decl_start(tts, i);
+            let attributed = is_outer_attr_before(tts, start);
+            let cfg_test_tests = attributed
+                && submod == "tests"
+                && is_cfg_test_attr(tts.get(start - 1))
+                && !is_outer_attr_before(tts, start - 2);
+            if attributed && !cfg_test_tests {
+                return Err(format!("{file} has unsupported attributed `mod {submod};`"));
+            }
+            if !cfg_test_tests {
+                let (direct, nested) = (
+                    format!("{prefix}/{submod}.rs"),
+                    format!("{prefix}/{submod}/mod.rs"),
+                );
+                if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
+                    return Err(format!(
+                        "submodule {direct} (or {nested}) declared in {file} must be audited"
+                    ));
+                }
+            }
+            i += 3;
+            continue;
+        }
+        let leading = is_leading_colon_colon(tts, i);
+        let rooted = !leading
+            && norm_ident(tts.get(i))
+                .as_deref()
+                .is_some_and(is_known_path_root)
+            && is_colon_colon(tts, i + 1)
+            && (norm_ident(tts.get(i + 3)).is_some() || is_punct(tts.get(i + 3), '<'));
+        if leading || rooted {
+            if leading {
+                i += 2;
+            }
+            let mut segs = Vec::new();
+            if let Some(first) = norm_ident(tts.get(i)) {
+                segs.push(first);
+                i += 1;
+            }
+            while is_colon_colon(tts, i) {
+                if let Some(seg) = norm_ident(tts.get(i + 2)) {
+                    segs.push(seg);
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+            let full = segs.join("::");
+            if !is_allowed_path(&full, true) {
+                return Err(format!("{file} references unlisted path `{full}`"));
+            }
+            if let Some(bad) = segs.iter().find(|seg| is_forbidden_ident(seg)) {
+                return Err(format!("{file} uses forbidden identifier `{bad}`"));
+            }
+            continue;
+        }
+        match &tts[i] {
+            proc_macro2::TokenTree::Group(g) => {
+                let inner: Vec<_> = g.stream().into_iter().collect();
+                audit_tokens(file, prefix, names, &inner)?;
+            }
+            proc_macro2::TokenTree::Literal(lit) => {
+                let text = lit.to_string();
+                if text.starts_with('r') || text.starts_with("br") || text.starts_with("cr") {
+                    return Err(format!("{file} uses forbidden raw string literal"));
+                }
+            }
+            proc_macro2::TokenTree::Ident(_) => {
+                if let Some(id) = norm_ident(tts.get(i))
+                    && is_forbidden_ident(&id)
+                {
+                    return Err(format!("{file} uses forbidden identifier `{id}`"));
+                }
+            }
+            proc_macro2::TokenTree::Punct(_) => {}
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -1391,147 +1517,12 @@ fn audit_sweep_sources(
     }
     let names: BTreeSet<&str> = sources.iter().map(|(name, _)| *name).collect();
     for &(file, source) in sources {
-        let toks = tokenize_source(file, source, true)?;
-        let mut local_types = BTreeSet::new();
-        for w in toks.windows(2) {
-            if matches!(w[0], Tok::Ident("struct" | "enum" | "trait" | "type"))
-                && let Some(name) = w[1].ident()
-            {
-                local_types.insert(name);
-            }
-        }
+        let tts = lex_and_parse(file, source, true)?;
         let prefix = file
             .strip_suffix("/mod.rs")
             .or_else(|| file.strip_suffix(".rs"))
             .unwrap_or(file);
-        let (mut i, mut prev_cfg_test_end) = (0, None);
-        while i < toks.len() {
-            if toks[i] == Tok::Ident("stringify")
-                && toks.get(i + 1) == Some(&Tok::Punct(b'!'))
-                && matches!(toks.get(i + 2), Some(Tok::Punct(b'(' | b'[' | b'{')))
-            {
-                i = matching_close(&toks, i + 2)
-                    .ok_or_else(|| format!("{file} has unclosed stringify!"))?
-                    + 1;
-                continue;
-            }
-            if toks[i] == Tok::Punct(b'#') {
-                let open = if toks.get(i + 1) == Some(&Tok::Punct(b'!')) {
-                    i + 2
-                } else {
-                    i + 1
-                };
-                if toks.get(open) == Some(&Tok::Punct(b'[')) {
-                    let close = matching_close(&toks, open)
-                        .ok_or_else(|| format!("{file} has unclosed attribute"))?;
-                    let attr = &toks[open + 1..close];
-                    check_attribute(file, attr)?;
-                    prev_cfg_test_end = matches!(
-                        attr,
-                        [
-                            Tok::Ident("cfg"),
-                            Tok::Punct(b'('),
-                            Tok::Ident("test"),
-                            Tok::Punct(b')')
-                        ]
-                    )
-                    .then_some(close);
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(name @ ("macro_rules" | "include")) = toks[i].ident()
-                && toks.get(i + 1) == Some(&Tok::Punct(b'!'))
-            {
-                return Err(format!("{file} uses forbidden `{name}!` macro"));
-            }
-            if toks[i].ident() == Some("extern")
-                && toks.get(i + 1).and_then(|t| t.ident()) == Some("crate")
-            {
-                return Err(format!("{file} uses forbidden `extern crate`"));
-            }
-            if toks[i] == Tok::Ident("use") && toks.get(i + 1) != Some(&Tok::Punct(b'<')) {
-                let next = parse_use_tree(file, &toks, i + 1, &mut Vec::new())?;
-                if toks.get(next) != Some(&Tok::Punct(b';')) {
-                    return Err(format!("{file} has unsupported trailing tokens in `use`"));
-                }
-                i = next + 1;
-                continue;
-            }
-            if toks[i] == Tok::Ident("mod") {
-                let Some(submod) = toks.get(i + 1).and_then(|t| t.ident()) else {
-                    return Err(format!("{file} has unsupported `mod` declaration"));
-                };
-                if toks.get(i + 2) != Some(&Tok::Punct(b';')) {
-                    return Err(format!("{file} has unsupported inline `mod {submod}`"));
-                }
-                let start = mod_decl_start(&toks, i);
-                let attributed = start > 0 && toks[start - 1] == Tok::Punct(b']');
-                let cfg_test_tests =
-                    attributed && submod == "tests" && prev_cfg_test_end == Some(start - 1);
-                if attributed && !cfg_test_tests {
-                    return Err(format!("{file} has unsupported attributed `mod {submod};`"));
-                }
-                if !cfg_test_tests {
-                    let (direct, nested) = (
-                        format!("{prefix}/{submod}.rs"),
-                        format!("{prefix}/{submod}/mod.rs"),
-                    );
-                    if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
-                        return Err(format!(
-                            "submodule {direct} (or {nested}) declared in {file} must be audited"
-                        ));
-                    }
-                }
-                i += 3;
-                continue;
-            }
-            let prev_is_path_part = i > 0
-                && (toks[i - 1].ident().is_some()
-                    || (toks[i - 1] == Tok::Punct(b'>')
-                        && !(i >= 2 && toks[i - 2] == Tok::Punct(b'-'))));
-            let leading = toks[i] == Tok::ColonColon
-                && !prev_is_path_part
-                && toks.get(i + 1).and_then(|t| t.ident()).is_some();
-            let rooted = toks[i].ident().is_some()
-                && toks.get(i + 1) == Some(&Tok::ColonColon)
-                && (toks.get(i + 2).and_then(|t| t.ident()).is_some()
-                    || toks.get(i + 2) == Some(&Tok::Punct(b'<')));
-            if leading || rooted {
-                if leading {
-                    i += 1;
-                }
-                let mut segs = Vec::new();
-                if let Some(first) = toks.get(i).and_then(|t| t.ident()) {
-                    segs.push(first);
-                    i += 1;
-                }
-                while toks.get(i) == Some(&Tok::ColonColon) {
-                    if let Some(seg) = toks.get(i + 1).and_then(|t| t.ident()) {
-                        segs.push(seg);
-                        i += 2;
-                    } else {
-                        break;
-                    }
-                }
-                let full = segs.join("::");
-                let allowed = is_allowed_path(&full, true)
-                    || (!leading && segs.len() <= 2 && is_allowed_type_head(segs[0], &local_types));
-                if !allowed {
-                    return Err(format!("{file} references unlisted path `{full}`"));
-                }
-                if let Some(&bad) = segs.iter().find(|seg| is_forbidden_ident(seg)) {
-                    return Err(format!("{file} uses forbidden identifier `{bad}`"));
-                }
-                continue;
-            }
-            if let Some(id) = toks[i].ident()
-                && is_forbidden_ident(id)
-            {
-                return Err(format!("{file} uses forbidden identifier `{id}`"));
-            }
-            i += 1;
-        }
+        audit_tokens(file, prefix, &names, &tts)?;
     }
     Ok(())
 }
@@ -1542,10 +1533,10 @@ fn audit_sweep_sources(
 /// `attempt_disk_client.rs` (plus `service::runtime_upgrade`-private
 /// `NodeRuntimeUpgradeEffects`) limit the surface and keep service handles
 /// out of sweep signatures. Because this crate still depends on the raw
-/// client crate, this token audit (living in `cache_cleanup::tests` so a
-/// redirected child cannot drop it) is the enforced backstop; true
-/// compile-time exclusion would need a separate crate, which is out of
-/// scope.
+/// client crate, this audit (tokenized with proc-macro2 and living in
+/// `cache_cleanup::tests` so a redirected child cannot drop it) is the
+/// enforced backstop; true compile-time exclusion would need a separate
+/// crate, which is out of scope.
 #[test]
 fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
     let embedded = [
@@ -1568,10 +1559,10 @@ fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
         None,
         &[(
             "attempt_disk_sweep.rs",
-            "#[cfg(test)]\nmod tests;\n#[allow(dead_code)]\n#[instrument(fields(path = \"x\"))]\nfn f() { let cache_path = 1; let r#mod = stringify!(include!(\"x.rs\")); let _ = (cache_path, r#mod); }\nfn g() -> impl Future<Output = ()> + use<> { async {} }\n",
+            "#[cfg(test)]\nmod tests;\n#[allow(dead_code)]\n#[instrument(fields(path = \"x\"))]\nfn f() { let cache_path = 1; let r#mod = stringify!(include!(\"x.rs\")); let _ = (cache_path, r#mod); }\nfn g() -> impl Future<Output = ()> + use<> { async {} }\nfn h<T: Default>() -> (T, u32, Vec<u32>, Result<SandboxId, ()>) { (T::default(), u32::MAX, [1u32].into_iter().collect::<Vec<_>>(), \"x\".parse::<SandboxId>().map_err(|_| ())) }\n",
         )],
     )
-    .expect("benign forms and use<> precise-capture bounds must not false-positive");
+    .expect("benign forms, use<> bounds, and local/type-relative paths must not false-positive");
 
     let check_reject = |label: &str, parent, sources: &[(&str, &str)], expected: &str| {
         let err = audit_sweep_sources(parent, sources)
@@ -1616,8 +1607,18 @@ fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
             "extern crate",
         ),
         (
-            "uppercase-rooted unlisted path",
-            "fn f() { let _ = Node::connect(); }\n",
+            "known external crate path",
+            "fn f() { let _ = tonic::Code::Ok; }\n",
+            "unlisted path",
+        ),
+        (
+            "leading :: after return",
+            "fn f() -> i32 { return ::std::fs::File::open(\"x\").is_ok() as i32; }\n",
+            "unlisted path",
+        ),
+        (
+            "hex char escape stringify bypass",
+            "fn f() { stringify!('\\x41' '\"'); let _ = pplx_space_node_mgr_client::lazy(); // \")\n}\n",
             "unlisted path",
         ),
         (
@@ -1687,6 +1688,8 @@ fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
             "unlisted path",
         ),
         ("inline mod", "mod x { mod y; }\n", "inline `mod x`"),
+        ("lex failure", "fn f( { \n", "failed to lex"),
+        ("parse failure", "fn f() { let = ; }\n", "failed to parse"),
     ] {
         single(label, src, expected);
     }
@@ -1713,6 +1716,15 @@ fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
         Some((
             "cache_cleanup.rs",
             "#[cfg_attr(all(), path = \"other.rs\")]\nmod attempt_disk_sweep;\n",
+        )),
+        &[("attempt_disk_sweep.rs", "")],
+        "must not attach attributes",
+    );
+    check_reject(
+        "parent raw-string comment redirect",
+        Some((
+            "cache_cleanup.rs",
+            "const _: &str = r#\"\"/*\"#; #[path=\"other.rs\"] // */\nmod attempt_disk_sweep;\n",
         )),
         &[("attempt_disk_sweep.rs", "")],
         "must not attach attributes",
