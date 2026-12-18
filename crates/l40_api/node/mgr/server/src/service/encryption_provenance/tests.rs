@@ -103,16 +103,22 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
     ]);
     assert_eq!(classify_content(ckpt.path()), DiskProvenance::Plaintext);
 
-    // Lone, empty, or metadata-less checkpoint state files fail closed.
-    let ok = &br#"{"encrypted":false}"#[..];
-    for setup in [
+    // Missing snapshot.json emits its stable code; incomplete/empty siblings fail closed.
+    let (sj, ok) = (SNAPSHOT_JSON_FILE, &br#"{"encrypted":false}"#[..]);
+    for s in [
         &[("vmstate", &b"v"[..])][..],
         &[("memory", b"m")],
         &[("vmstate", b"v"), ("memory", b"m")],
-        &[("vmstate", b""), ("memory", b"m"), (SNAPSHOT_JSON_FILE, ok)],
-        &[("vmstate", b"v"), ("memory", b""), (SNAPSHOT_JSON_FILE, ok)],
     ] {
-        assert_unproven(temp_rootfs(setup).path());
+        let got = classify_content(temp_rootfs(s).path());
+        assert_eq!(got, DiskProvenance::NonPlaintext(R::MissingSnapshotSidecar));
+    }
+    for s in [
+        &[("vmstate", &b""[..]), ("memory", b"m"), (sj, ok)][..],
+        &[("vmstate", b"v"), ("memory", b""), (sj, ok)],
+        &[("vmstate", b"v"), (sj, ok)],
+    ] {
+        assert_unproven(temp_rootfs(s).path());
     }
     put(p, ".space-prepared-rootfs-in-progress", b"1");
     assert_unproven(p);
@@ -372,6 +378,40 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
         ] {
             assert!(matches!(r, Err(R::ProbeUnavailable(_))));
         }
+    });
+}
+
+#[test]
+fn missing_snapshot_sidecar_fails_closed_across_scanner_and_settlement() {
+    let legacy = temp_rootfs(&[("vmstate", b"fc-vmstate"), ("memory", b"fc-memory")]);
+    let plain = temp_rootfs(&[]);
+    let (lfd, pfd) = (open_dir(legacy.path()), open_dir(plain.path()));
+    let pfx = format!("{MISSING_SNAPSHOT_SIDECAR_CODE}:");
+    without_host_dm_probe(|| {
+        for err in [
+            verify_plaintext_directory(&lfd).unwrap_err(),
+            verify_non_composite_directory(&lfd).unwrap_err(),
+            verify_discardable_plaintext_clone(&pfd, &lfd).unwrap_err(),
+            verify_discardable_plaintext_clone(&lfd, &pfd).unwrap_err(),
+        ] {
+            assert_eq!(err, R::MissingSnapshotSidecar);
+            assert!(err.to_string().starts_with(&pfx), "{err}");
+        }
+        let dm = verify_directory_with(&lfd, false, |_, _| Err(R::BoundDeviceMapper)).unwrap_err();
+        assert_eq!(dm, R::BoundDeviceMapper);
+        put(legacy.path(), "memory", b"LUKS\xba\xbe\x00\x02");
+        assert_eq!(
+            verify_non_composite_directory(&lfd).unwrap_err(),
+            R::LuksHeader
+        );
+        put(legacy.path(), "memory", b"fc-memory");
+        put(legacy.path(), SNAPSHOT_JSON_FILE, br#"{"encrypted":false}"#);
+        assert!(
+            verify_plaintext_directory(&lfd).is_ok()
+                && verify_non_composite_directory(&lfd).is_ok()
+        );
+        verify_discardable_plaintext_clone(&pfd, &lfd).unwrap();
+        verify_discardable_plaintext_clone(&lfd, &pfd).unwrap();
     });
 }
 

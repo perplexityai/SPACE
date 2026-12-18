@@ -5,7 +5,9 @@
 //! directory's subvolumes or inodes, rather than trusting filenames like
 //! `cow.luks`. Fails closed on any unreadable entry, symlink, special file,
 //! hard link, mount crossing, subdirectory, unknown header, missing or
-//! malformed ext4 superblock, or device-mapper lookup error. Callers must hold
+//! malformed ext4 superblock, or device-mapper lookup error. A missing
+//! `snapshot.json` sidecar alongside `vmstate` or `memory` counts as unknown
+//! (never proof of plaintext) and fails closed. Callers must hold
 //! per-sandbox mutation exclusion across verification and subsequent use so no
 //! concurrent writer mutates directory entries, links, mounts, or bytes inside
 //! pinned inodes.
@@ -36,6 +38,8 @@ const SNAPSHOT_JSON_FILE: &str = "snapshot.json";
 const VMSTATE_FILE: &str = "vmstate";
 const MEMORY_FILE: &str = "memory";
 const READY_MARKER_FILE: &str = ".space-prepared-rootfs-ready";
+/// Stable error prefix emitted when checkpoint state files lack `snapshot.json`.
+pub(super) const MISSING_SNAPSHOT_SIDECAR_CODE: &str = "MISSING_SNAPSHOT_SIDECAR";
 const MAX_METADATA_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_MANIFEST_SIBLING_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_READY_MARKER_BYTES: u64 = 11;
@@ -111,6 +115,7 @@ pub(super) enum NonPlaintextReason {
     BoundDeviceMapper,
     NestedSubvolume,
     MissingRootfs,
+    MissingSnapshotSidecar,
     ProbeUnavailable(String),
     Unproven(String),
 }
@@ -123,7 +128,7 @@ impl NonPlaintextReason {
             Self::BoundDeviceMapper => 5,
             Self::NestedSubvolume => 4,
             Self::ProbeUnavailable(_) => 3,
-            Self::Unproven(_) => 2,
+            Self::MissingSnapshotSidecar | Self::Unproven(_) => 2,
             Self::MissingRootfs => 1,
         }
     }
@@ -140,6 +145,10 @@ impl fmt::Display for NonPlaintextReason {
             }
             Self::NestedSubvolume => f.write_str("nested btrfs subvolume in disk directory"),
             Self::MissingRootfs => f.write_str("rootfs.ext4 is absent"),
+            Self::MissingSnapshotSidecar => write!(
+                f,
+                "{MISSING_SNAPSHOT_SIDECAR_CODE}: checkpoint state files without snapshot.json sidecar count as unknown"
+            ),
             Self::ProbeUnavailable(detail) => write!(f, "provenance probe unavailable: {detail}"),
             Self::Unproven(detail) => write!(f, "unproven disk state: {detail}"),
         }
@@ -392,10 +401,12 @@ fn scan_directory(directory: &File, require_ext4: bool, state: &mut WalkState) {
             state.refuse(r);
         }
     }
-    if (state.saw_vmstate || state.saw_memory)
-        && !(state.saw_vmstate && state.saw_memory && state.saw_snapshot_json)
-    {
-        state.unproven("incomplete checkpoint state files in disk directory");
+    if state.saw_vmstate || state.saw_memory {
+        if !state.saw_snapshot_json {
+            state.refuse(NonPlaintextReason::MissingSnapshotSidecar);
+        } else if !(state.saw_vmstate && state.saw_memory) {
+            state.unproven("incomplete checkpoint state files in disk directory");
+        }
     }
 }
 
