@@ -526,6 +526,10 @@ pub enum BootstrapRolesError {
     MissingPasswords { missing: String },
     #[error("failed to connect to control-plane Postgres: {0}")]
     Connect(#[source] sqlx::Error),
+    #[error("failed to start role reconciliation transaction: {0}")]
+    BeginRoleTransaction(#[source] sqlx::Error),
+    #[error("failed to commit role reconciliation transaction: {0}")]
+    CommitRoleTransaction(#[source] sqlx::Error),
     #[error(
         "bootstrap-roles left {skipped} statements unconverged (lock or privilege \
          contention); re-run to converge"
@@ -746,10 +750,7 @@ async fn bootstrap(
 ) -> Result<usize, BootstrapRolesError> {
     ensure_no_session_collision(conn).await?;
     prepare_session(conn, passwords.any_present()).await?;
-    ensure_roles(conn, passwords).await?;
-    converge_superadmin_attributes(conn, admin_scope).await?;
-    converge_session_timeouts(conn, timeouts).await?;
-    converge_memberships(conn, admin_scope).await?;
+    converge_roles_and_memberships(conn, passwords, timeouts, admin_scope).await?;
     // Schema privileges must precede ownership adoption: ALTER ... OWNER TO
     // requires the new owner to hold CREATE on the relation's schema, which
     // locked-down (PG15+) public schemas do not grant by default.
@@ -759,6 +760,50 @@ async fn bootstrap(
     skipped += adopt_type_ownership(conn).await?;
     skipped += converge_grants(conn, GRANT_EXCLUDED_RELATIONS, RETIRED_CREDENTIAL_TABLES).await?;
     Ok(skipped)
+}
+
+/// Reconcile roles, attributes, login credentials, session timeouts, and group
+/// memberships in a single transaction so any failure (such as a blocked
+/// membership revocation or an unclearable privileged attribute) rolls back
+/// all role changes instead of leaving newly activated login credentials paired
+/// with unrevoked memberships.
+async fn converge_roles_and_memberships(
+    conn: &mut PgConnection,
+    passwords: &BootstrapPasswords,
+    timeouts: &SessionTimeouts<'_>,
+    admin_scope: AdminScope,
+) -> Result<(), BootstrapRolesError> {
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(BootstrapRolesError::BeginRoleTransaction)?;
+    let result = async {
+        let created_roles = ensure_roles(&mut tx, passwords).await?;
+        converge_superadmin_attributes(&mut tx, admin_scope).await?;
+        converge_session_timeouts(&mut tx, timeouts).await?;
+        converge_memberships(&mut tx, admin_scope).await?;
+        Ok(created_roles)
+    }
+    .await;
+    let created_roles = match result {
+        Ok(created_roles) => created_roles,
+        Err(error) => {
+            if let Err(rollback_error) = tx.rollback().await {
+                tracing::warn!(
+                    %rollback_error,
+                    "failed to roll back role reconciliation transaction after error"
+                );
+            }
+            return Err(error);
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(BootstrapRolesError::CommitRoleTransaction)?;
+    for name in created_roles {
+        println!("bootstrap-roles: created role {name}");
+    }
+    Ok(())
 }
 
 /// Run control-plane migration sessions as `space_migrator` even when the
@@ -860,10 +905,13 @@ async fn prepare_session(
 async fn ensure_roles(
     conn: &mut PgConnection,
     passwords: &BootstrapPasswords,
-) -> Result<(), BootstrapRolesError> {
+) -> Result<Vec<&'static str>, BootstrapRolesError> {
+    let mut created_roles = Vec::new();
     for role in BootstrapRole::ALL {
         let name = role.role_name();
-        ensure_role_exists(conn, name).await?;
+        if ensure_role_exists(conn, name).await? {
+            created_roles.push(name);
+        }
         converge_role_attributes(conn, name).await?;
         if let Some(password) = passwords.get(role) {
             let sql = format!(
@@ -883,8 +931,11 @@ async fn ensure_roles(
     // Pre-created here so control-plane migrations, which run as
     // space_migrator without CREATEROLE, never have to create roles; the
     // guarded migration that introduced this role no-ops once it exists.
-    ensure_role_exists(conn, CREDMGR_CAPABILITY_ROLE).await?;
-    converge_role_attributes(conn, CREDMGR_CAPABILITY_ROLE).await
+    if ensure_role_exists(conn, CREDMGR_CAPABILITY_ROLE).await? {
+        created_roles.push(CREDMGR_CAPABILITY_ROLE);
+    }
+    converge_role_attributes(conn, CREDMGR_CAPABILITY_ROLE).await?;
+    Ok(created_roles)
 }
 
 /// Reset a managed role to the baseline attribute set so a pre-existing role
@@ -950,9 +1001,9 @@ async fn converge_role_attributes(
 async fn ensure_role_exists(
     conn: &mut PgConnection,
     name: &str,
-) -> Result<(), BootstrapRolesError> {
+) -> Result<bool, BootstrapRolesError> {
     if role_exists(conn, name).await? {
-        return Ok(());
+        return Ok(false);
     }
     execute(conn, &format!("CREATE ROLE {} NOLOGIN", quote_ident(name)))
         .await
@@ -960,8 +1011,7 @@ async fn ensure_role_exists(
             role: name.to_owned(),
             source,
         })?;
-    println!("bootstrap-roles: created role {name}");
-    Ok(())
+    Ok(true)
 }
 
 async fn converge_superadmin_attributes(

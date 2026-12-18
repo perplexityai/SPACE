@@ -240,6 +240,171 @@ async fn database_scope_removes_instance_and_cross_database_privileges() -> Test
 }
 
 #[tokio::test]
+async fn failed_membership_revocation_rolls_back_role_and_credential_changes() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let mut admin = fixture.connect_as("postgres").await?;
+
+    sqlx::query(sql!("CREATE ROLE other_service_reader NOLOGIN"))
+        .execute(&mut admin)
+        .await?;
+    sqlx::query(sql!("CREATE ROLE other_app_user NOLOGIN"))
+        .execute(&mut admin)
+        .await?;
+    sqlx::query(sql!("CREATE DATABASE other_service"))
+        .execute(&mut admin)
+        .await?;
+
+    let other_options = fixture
+        .database_url("postgres")
+        .parse::<sqlx::postgres::PgConnectOptions>()?
+        .database("other_service");
+    let mut other_admin = PgConnection::connect_with(&other_options).await?;
+    sqlx::query(sql!("CREATE TABLE other_data (id INT)"))
+        .execute(&mut other_admin)
+        .await?;
+    sqlx::query(sql!("INSERT INTO other_data VALUES (7)"))
+        .execute(&mut other_admin)
+        .await?;
+    sqlx::query(sql!("GRANT SELECT ON other_data TO other_service_reader"))
+        .execute(&mut other_admin)
+        .await?;
+
+    // Pre-existing NOLOGIN space_user holds an unrelated cross-database
+    // membership with ADMIN OPTION and has re-granted it to an unmanaged role,
+    // which causes PostgreSQL's RESTRICT revoke to fail.
+    sqlx::query(sql!("CREATE ROLE space_user NOLOGIN CREATEDB"))
+        .execute(&mut admin)
+        .await?;
+    sqlx::query(sql!(
+        "GRANT other_service_reader TO space_user WITH ADMIN OPTION"
+    ))
+    .execute(&mut admin)
+    .await?;
+    sqlx::query(sql!(
+        "GRANT other_service_reader TO other_app_user GRANTED BY space_user"
+    ))
+    .execute(&mut admin)
+    .await?;
+
+    // Across both the first and second failed attempts, role creation,
+    // attribute changes, login credential activation, and timeout settings must
+    // roll back so space_user stays NOLOGIN and cannot connect to read
+    // other_service's table.
+    for attempt in 1..=2 {
+        let error = bootstrap(
+            &mut admin,
+            &test_passwords(),
+            &TEST_TIMEOUTS,
+            AdminScope::Database,
+        )
+        .await
+        .expect_err("bootstrap must fail while an unmanaged role depends on space_user's grant");
+        match &error {
+            BootstrapRolesError::RevokeMembership { source, .. } => {
+                assert_sqlstate(source, "2BP01");
+            }
+            other => panic!("attempt {attempt}: expected RevokeMembership error, got: {other}"),
+        }
+
+        let (can_login, createdb, has_password): (bool, bool, bool) = sqlx::query_as(sql!(
+            "SELECT rolcanlogin, rolcreatedb, rolpassword IS NOT NULL \
+             FROM pg_authid WHERE rolname = $1"
+        ))
+        .bind(USER_ROLE)
+        .fetch_one(&mut admin)
+        .await?;
+        assert!(
+            !can_login,
+            "attempt {attempt}: failed bootstrap must not leave {USER_ROLE} with LOGIN enabled"
+        );
+        assert!(
+            !has_password,
+            "attempt {attempt}: failed bootstrap must roll back {USER_ROLE} password"
+        );
+        assert!(
+            createdb,
+            "attempt {attempt}: failed bootstrap must roll back {USER_ROLE} attribute changes"
+        );
+        assert!(
+            role_settings(&fixture, USER_ROLE).await?.is_empty(),
+            "attempt {attempt}: failed bootstrap must roll back {USER_ROLE} session timeouts"
+        );
+
+        for role in [
+            SUPERADMIN_ROLE,
+            RO_ROLE,
+            MIGRATOR_ROLE,
+            CREDS_ROLE,
+            CREDMGR_CAPABILITY_ROLE,
+        ] {
+            let exists: bool = sqlx::query_scalar(sql!(
+                "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = $1)"
+            ))
+            .bind(role)
+            .fetch_one(&mut admin)
+            .await?;
+            assert!(
+                !exists,
+                "attempt {attempt}: failed bootstrap must roll back creation of {role}"
+            );
+        }
+
+        let connect_error = PgConnection::connect_with(
+            &other_options
+                .clone()
+                .username(USER_ROLE)
+                .password("user-pw"),
+        )
+        .await
+        .expect_err("NOLOGIN space_user must not be able to connect after failed bootstrap");
+        assert_sqlstate(&connect_error, "28000");
+
+        let unmanaged_still_member: bool = sqlx::query_scalar(sql!(
+            "SELECT pg_has_role('other_app_user', 'other_service_reader', 'MEMBER')"
+        ))
+        .fetch_one(&mut admin)
+        .await?;
+        assert!(unmanaged_still_member);
+    }
+
+    // Once the administrator removes the unmanaged dependency, bootstrap
+    // converges atomically and revokes space_user's cross-database access.
+    sqlx::query(sql!(
+        "REVOKE other_service_reader FROM other_app_user GRANTED BY space_user"
+    ))
+    .execute(&mut admin)
+    .await?;
+    let skipped = bootstrap(
+        &mut admin,
+        &test_passwords(),
+        &TEST_TIMEOUTS,
+        AdminScope::Database,
+    )
+    .await?;
+    assert_eq!(skipped, 0);
+
+    let (can_login, createdb): (bool, bool) = sqlx::query_as(sql!(
+        "SELECT rolcanlogin, rolcreatedb FROM pg_roles WHERE rolname = $1"
+    ))
+    .bind(USER_ROLE)
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(can_login);
+    assert!(!createdb);
+
+    let mut other_conn =
+        PgConnection::connect_with(&other_options.clone().username(USER_ROLE)).await?;
+    let error = sqlx::query(sql!("SELECT * FROM other_data"))
+        .fetch_all(&mut other_conn)
+        .await
+        .expect_err("converged database-scoped space_user must not read other_service's table");
+    assert_sqlstate(&error, "42501");
+    Ok(())
+}
+
+#[tokio::test]
 async fn fresh_database_bootstraps_migrates_as_migrator_and_fences() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
