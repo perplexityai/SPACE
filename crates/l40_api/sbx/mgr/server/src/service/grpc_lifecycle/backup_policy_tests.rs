@@ -2449,6 +2449,53 @@ async fn a_guarded_override_is_stored_when_its_reference_matches() {
     drain_service_tasks(&service).await;
 }
 
+/// A reference's digest names the same policy in either case: an expected
+/// reference spelled in uppercase admits the override or the clear it names.
+#[tokio::test]
+async fn a_guarded_update_takes_its_reference_digest_in_either_case() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let uppercase = |reference: pplx_space_net_common::EffectiveNetworkPolicyRef| {
+        let reference = reference.to_string();
+        let (rest, digest) = reference.rsplit_once(':').unwrap();
+        assert!(digest.bytes().any(|byte| byte.is_ascii_alphabetic()));
+        format!("{rest}:{}", digest.to_ascii_uppercase())
+    };
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let mut request = set_policy_request(&id, Some(Egress::Allow), false, 3, cluster);
+    request.get_mut().expected_policy_ref =
+        uppercase(cluster_reference(Sandbox, &id, 3, Egress::Allow));
+    service
+        .set_network_policy(request)
+        .await
+        .expect("the override's reference matches in uppercase");
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::allow_all())
+    );
+    drain_service_tasks(&service).await;
+
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let mut request = inherit_expecting(&id, Egress::Allow, 5);
+    request.get_mut().expected_policy_ref =
+        uppercase(cluster_reference(Template, "seed", 5, Egress::Allow));
+    service
+        .set_network_policy(request)
+        .await
+        .expect("the clear's reference matches in uppercase");
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// An override whose expected reference names another policy, generation or
 /// scope is refused as a reference mismatch, and nothing changes.
 #[tokio::test]
