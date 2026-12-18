@@ -38,6 +38,8 @@ use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 pub(crate) mod claim_handle {
     use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
     use sqlx::{Acquire, Postgres};
@@ -204,6 +206,39 @@ pub async fn claim_evacuation_restore_checked(
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND (
+              LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
+              OR (
+                LOWER(TRIM(lifecycle)) = 'stopped'
+                AND evacuation_restore_target = 'stopped'
+                AND active_node_id IS NULL
+                AND $2::text = 'stopped'
+              )
+            )
+            AND evacuation_restore_target IS NOT NULL
+            AND NOT (
+              LOWER(TRIM(lifecycle)) = 'suspended'
+              AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
+            )
+            AND NOT (
+              LOWER(TRIM(lifecycle)) = 'suspended'
+              AND COALESCE(restore_lease_expires_at > NOW(), FALSE)
+            )
+            FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(evacuation_target.map(SandboxLifecycle::as_str))
+    .fetch_optional(tx.as_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if locked.is_none() {
+        tx.end(true).await?;
+        return Ok(None);
+    }
     let updated = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
@@ -327,6 +362,48 @@ pub async fn claim_user_restore_checked(
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND (
+              LOWER(TRIM(lifecycle)) = 'suspended'
+              OR (
+                LOWER(TRIM(lifecycle)) = 'restoring'
+                AND evacuation_restore_target IS NULL
+                AND (
+                  restore_lease_expires_at IS NULL
+                  OR restore_lease_expires_at <= NOW()
+                )
+              )
+            )
+            AND (
+              restore_lease_expires_at IS NULL
+              OR restore_lease_expires_at <= NOW()
+            )
+            AND NOT EXISTS (
+              SELECT 1
+                FROM sandbox_k8s_executions e
+               WHERE e.sandbox_id = sandboxes.id
+                 AND e.active
+                 AND e.state IN ('creating', 'created', 'recovering', 'running')
+                 AND e.updated_at > NOW() - make_interval(secs => $2)
+            )
+            AND NOT (
+              LOWER(TRIM(lifecycle)) = 'suspended'
+              AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
+            )
+            FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(execution_ownership_ttl_secs)
+    .fetch_optional(tx.as_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if locked.is_none() {
+        tx.end(true).await?;
+        return Ok(None);
+    }
     let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
@@ -416,13 +493,42 @@ pub async fn claim_user_restore(
 /// markerless `restoring` row, its lease is still live, or an active
 /// execution did work within `execution_ownership_ttl_secs`.
 pub async fn claim_markerless_restoring_lease(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     lease_ttl_secs: i64,
     restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
-    Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) = 'restoring'
+            AND evacuation_restore_target IS NULL
+            AND (
+              restore_lease_expires_at IS NULL
+              OR restore_lease_expires_at <= NOW()
+            )
+            AND NOT EXISTS (
+              SELECT 1
+                FROM sandbox_k8s_executions e
+               WHERE e.sandbox_id = sandboxes.id
+                 AND e.active
+                 AND e.state IN ('creating', 'created', 'recovering', 'running')
+                 AND e.updated_at > NOW() - make_interval(secs => $2)
+            )
+            FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(execution_ownership_ttl_secs)
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(None);
+    }
+    let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                  SELECT id, lifecycle
                    FROM sandboxes
@@ -463,8 +569,10 @@ pub async fn claim_markerless_restoring_lease(
     .bind(lease_ttl_secs)
     .bind(restore_lease_token)
     .bind(execution_ownership_ttl_secs)
-    .fetch_optional(executor.into_sqlx())
-    .await?)
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    tx.finish().await?;
+    Ok(claimed)
 }
 
 /// Commit `restoring -> started` (and `on_node`) for the restore whose lease
@@ -653,19 +761,29 @@ where
               WHERE id = $1
                 AND lifecycle = 'restoring'
                 AND ($2::uuid IS NULL OR restore_lease_token = $2)
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandboxes.id
-                       AND d.settled_at IS NULL
-                ) IS NULL
                 FOR UPDATE"
     ))
     .bind(sandbox_id)
     .bind(restore_lease_token)
-    .fetch_optional(tx.into_sqlx())
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?;
-    Ok(locked.is_some())
+    if locked.is_none() {
+        return Ok(false);
+    }
+    // Re-check unsettled dispatches in a separate statement after the row lock
+    // so READ COMMITTED takes a fresh snapshot and cannot bypass via EPQ.
+    let no_dispatch: bool = sqlx::query_scalar(sql!(
+        "SELECT (
+             SELECT 1
+               FROM sandbox_runtime_upgrade_dispatches d
+              WHERE d.sandbox_id = $1
+                AND d.settled_at IS NULL
+         ) IS NULL"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(tx.into_sqlx())
+    .await?;
+    Ok(no_dispatch)
 }
 
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends and

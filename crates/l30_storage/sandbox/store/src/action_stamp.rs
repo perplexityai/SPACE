@@ -132,6 +132,8 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 /// How a start's substrate handles a `suspended` row, as far as its stamp
 /// is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,10 +231,26 @@ impl ActionStamp {
 /// lifecycles (`ActionStamp::admits`). Returns whether the row was
 /// written; `false` means the row is gone or another writer owns it.
 pub async fn stamp_action_lifecycle(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     id: SandboxId,
     stamp: ActionStamp,
 ) -> Result<bool, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
+            FOR NO KEY UPDATE"
+    ))
+    .bind(id)
+    .bind(stamp.admitted_values())
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let result = sqlx::query(sql!(
         "UPDATE sandboxes
             SET lifecycle = $1
@@ -248,8 +266,9 @@ pub async fn stamp_action_lifecycle(
     .bind(stamp.lifecycle().as_str())
     .bind(id)
     .bind(stamp.admitted_values())
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -260,10 +279,27 @@ pub async fn stamp_action_lifecycle(
 /// The api's `maybe_mark_started_after_start` documents why the `disk` pin
 /// goes.
 pub async fn stamp_started_after_start(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     id: SandboxId,
     substrate: StartSubstrate,
 ) -> Result<bool, DbError> {
+    let admitted = ActionStamp::Start(substrate).admitted_values();
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
+            FOR NO KEY UPDATE"
+    ))
+    .bind(id)
+    .bind(admitted)
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let result = sqlx::query(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'started',
@@ -291,8 +327,9 @@ pub async fn stamp_started_after_start(
     ))
     .bind(id)
     .bind(ActionStamp::Start(substrate).admitted_values())
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(result.rows_affected() > 0)
 }
 

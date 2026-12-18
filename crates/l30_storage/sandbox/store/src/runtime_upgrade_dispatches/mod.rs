@@ -442,3 +442,100 @@ pub async fn settle(
         .map(|v| decode_epoch(id, v))
         .transpose()
 }
+
+/// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for guarded writes that
+/// lock `sandboxes` in a separate statement before checking unsettled
+/// dispatches under a fresh `READ COMMITTED` snapshot.
+pub trait GuardedWriteHandle: guard_tx::Sealed {}
+impl<T: guard_tx::Sealed> GuardedWriteHandle for T {}
+
+pub(crate) mod guard_tx {
+    use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+    use sqlx::{Acquire, Postgres};
+
+    pub trait GuardTxOps: Send + Sized {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_>;
+        fn finish(self) -> impl Future<Output = Result<(), DbError>> + Send;
+    }
+
+    pub struct OwnedPoolTx<'a>(Tx<'a>);
+    pub struct BorrowedPoolTx<'a, 'c>(&'a mut Tx<'c>);
+    pub struct OwnedSqlxTx<'a>(sqlx::Transaction<'a, Postgres>);
+    pub struct BorrowedSqlxTx<'a, 'c>(&'a mut sqlx::Transaction<'c, Postgres>);
+
+    impl GuardTxOps for OwnedPoolTx<'_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            self.0.commit().await
+        }
+    }
+
+    impl GuardTxOps for BorrowedPoolTx<'_, '_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut *self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    impl GuardTxOps for OwnedSqlxTx<'_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut *self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            Ok(self.0.commit().await?)
+        }
+    }
+
+    impl GuardTxOps for BorrowedSqlxTx<'_, '_> {
+        fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
+            Executor::into_sqlx(&mut **self.0)
+        }
+        async fn finish(self) -> Result<(), DbError> {
+            Ok(())
+        }
+    }
+
+    pub trait Sealed: Send + Sized {
+        type Guard: GuardTxOps;
+        fn begin_guard_tx(self) -> impl Future<Output = Result<Self::Guard, DbError>> + Send;
+    }
+
+    impl<'a> Sealed for &'a Db {
+        type Guard = OwnedPoolTx<'a>;
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(OwnedPoolTx(self.begin().await?))
+        }
+    }
+
+    impl<'a, 'c> Sealed for &'a mut Tx<'c> {
+        type Guard = BorrowedPoolTx<'a, 'c>;
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(BorrowedPoolTx(self))
+        }
+    }
+
+    impl<'a> Sealed for &'a sqlx::PgPool {
+        type Guard = OwnedSqlxTx<'a>;
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(OwnedSqlxTx(self.begin().await?))
+        }
+    }
+
+    impl<'a, 'c> Sealed for &'a mut sqlx::Transaction<'c, Postgres> {
+        type Guard = BorrowedSqlxTx<'a, 'c>;
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(BorrowedSqlxTx(self))
+        }
+    }
+
+    impl<'a> Sealed for &'a mut sqlx::PgConnection {
+        type Guard = OwnedSqlxTx<'a>;
+        async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
+            Ok(OwnedSqlxTx(self.begin().await?))
+        }
+    }
+}

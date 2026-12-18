@@ -32,7 +32,12 @@ use super::{
 };
 use crate::SubstrateError as SubErr;
 
-async fn seed_sandbox(pool: impl Executor<'_> + Copy, lc: Life) -> TestResult<SandboxId> {
+async fn seed_sandbox(
+    pool: impl Executor<'_>
+    + pplx_space_sandbox_store::runtime_upgrade_dispatches::GuardedWriteHandle
+    + Copy,
+    lc: Life,
+) -> TestResult<SandboxId> {
     let (id, env) = (SandboxId::new(), BTreeMap::new());
     let (meta, auto) = (SandboxMetadata::default(), Default::default());
     let req = SandboxCreate {

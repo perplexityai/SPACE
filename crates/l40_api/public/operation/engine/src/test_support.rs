@@ -247,7 +247,8 @@ pub(crate) async fn seed_sandbox_in<C>(
     seed: SandboxSeed<'_>,
 ) -> pplx_space_db_test_fixtures::TestDbResult<()>
 where
-    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>
+        + pplx_space_sandbox_store::runtime_upgrade_dispatches::GuardedWriteHandle,
 {
     use pplx_space_sandbox_model::SandboxLifecycle as L;
     use pplx_space_sandbox_store::{StoredSandboxLifecycle as Stored, action_stamp, create};

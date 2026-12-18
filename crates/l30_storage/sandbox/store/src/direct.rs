@@ -86,6 +86,22 @@ pub async fn claim_restore_lease_checked(
     token: Uuid,
 ) -> Result<Option<ClaimedRestoreLease>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
+            AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
+            FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(tx.as_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    if locked.is_none() {
+        tx.end(true).await?;
+        return Ok(None);
+    }
     let claimed = sqlx::query_as::<_, (Uuid, bool)>(sql!(
         "WITH candidate AS (
                  SELECT id,
@@ -337,6 +353,26 @@ pub async fn adopt_live_execution<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND managed_by = $4
+            AND active_node_id IS NULL
+            AND LOWER(TRIM(lifecycle)) = $2
+            AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
+            AND (restore_lease_token IS NULL OR $3)
+            FOR NO KEY UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(read_lifecycle.as_str())
+    .bind(one_generation)
+    .bind(SubstrateKind::Space)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    if locked.is_none() {
+        return Ok(false);
+    }
     let adopted = sqlx::query(sql!(
         "UPDATE sandboxes
                 SET active_node_id = $2,
