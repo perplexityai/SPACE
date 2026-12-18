@@ -417,25 +417,31 @@ fn missing_snapshot_sidecar_fails_closed_across_scanner_and_settlement() {
 }
 
 #[test]
-fn undeclared_and_contradictory_snapshot_sidecars_fail_closed() {
+fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
     let ckpt = temp_rootfs(&[("vmstate", b"fc-vmstate"), ("memory", b"fc-memory")]);
-    let (cp, plain) = (ckpt.path(), temp_rootfs(&[]));
+    let (cp, plain, sj) = (ckpt.path(), temp_rootfs(&[]), SNAPSHOT_JSON_FILE);
     let (cfd, pfd) = (open_dir(cp), open_dir(plain.path()));
     let (strict, settle) = (verify_plaintext_directory, verify_non_composite_directory);
+    let unp = |r: Result<CheckedPlaintextRootfs, R>| matches!(r, Err(R::Unproven(_)));
+    let omit = (R::OmittedEncryptedField, "OMITTED_ENCRYPTED_FIELD:");
+    let bad = (R::MalformedSnapshotSidecar, "MALFORMED_SNAPSHOT_SIDECAR:");
+    let dup = br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#;
     without_host_dm_probe(|| {
-        for payload in [
-            &b"{}"[..],
-            br#"{"version":2,"sandbox_id":"sbx"}"#,
-            br#"{"encrypted":null}"#,
-            br#"{"encrypted":"false"}"#,
-            b"",
-            b"{bad",
-            b"[1,2]",
-            br#"{"encrypted":false,"encrypted":false}"#,
-            br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#,
-            b"{\"note\":\"\xff\",\"encrypted\":false}",
+        for (payload, (want, pfx)) in [
+            (&br#"{"version":2,"sandbox_id":"sbx"}"#[..], &omit),
+            (br#"{"sandbox_id":"sbx","name":"s1","type":"full"}"#, &omit),
+            (br#"{"label":"l"}"#, &omit),
+            (b"{}", &bad),
+            (br#"{"encrypted":null}"#, &bad),
+            (br#"{"encrypted":"false"}"#, &bad),
+            (b"", &bad),
+            (b"{bad", &bad),
+            (b"[1,2]", &bad),
+            (br#"{"encrypted":false,"encrypted":false}"#, &bad),
+            (&dup[..], &bad),
+            (b"{\"note\":\"\xff\",\"encrypted\":false}", &bad),
         ] {
-            put(cp, SNAPSHOT_JSON_FILE, payload);
+            put(cp, sj, payload);
             for err in [
                 strict(&cfd).unwrap_err(),
                 settle(&cfd).unwrap_err(),
@@ -443,35 +449,31 @@ fn undeclared_and_contradictory_snapshot_sidecars_fail_closed() {
                 verify_discardable_plaintext_clone(&cfd, &pfd).unwrap_err(),
             ] {
                 let msg = err.to_string();
-                assert_eq!(err, R::UndeclaredSnapshotSidecar);
-                assert!(msg.starts_with("UNDECLARED_SNAPSHOT_SIDECAR:"), "{msg}");
+                assert_eq!(&err, want);
+                assert!(msg.starts_with(*pfx), "{msg}");
             }
         }
-        put(cp, SNAPSHOT_JSON_FILE, b"{}");
         put(cp, ROOTFS_FILE, b"corrupt-ext4");
-        assert_eq!(strict(&cfd).unwrap_err(), R::UndeclaredSnapshotSidecar);
+        put(cp, sj, br#"{"sandbox_id":"sbx"}"#);
+        assert!(unp(strict(&cfd)));
+        put(cp, sj, b"{}");
+        assert_eq!(strict(&cfd).unwrap_err(), R::MalformedSnapshotSidecar);
         write_ext4(cp, ROOTFS_FILE);
         let dm = verify_directory_with(&cfd, false, |_, _| Err(R::BoundDeviceMapper));
         assert_eq!(dm.unwrap_err(), R::BoundDeviceMapper);
-        put(
-            cp,
-            SNAPSHOT_JSON_FILE,
-            br#"{"version":2,"encrypted":false,"rootfs_encryption_source":"sbx-1"}"#,
-        );
-        assert!(matches!(strict(&cfd), Err(R::Unproven(_))));
-        assert!(matches!(settle(&cfd), Err(R::Unproven(_))));
-        put(
-            cp,
-            SNAPSHOT_JSON_FILE,
-            br#"{"version":2,"encrypted":false,"rootfs_encryption_source":null}"#,
-        );
+        put(cp, sj, br#"{"sandbox_id":"sbx"}"#);
         put(cp, "metadata.json", br#"{"encrypted":true}"#);
-        assert!(matches!(strict(&cfd), Err(R::Unproven(_))));
+        assert!(unp(strict(&cfd)));
+        let contra = br#"{"encrypted":false,"rootfs_encryption_source":"s"}"#;
+        put(cp, sj, contra);
+        assert!(unp(strict(&cfd)) && unp(settle(&cfd)));
+        let ok_sj = br#"{"version":2,"encrypted":false,"rootfs_encryption_source":null}"#;
+        put(cp, sj, ok_sj);
+        assert!(unp(strict(&cfd)));
         put(cp, "metadata.json", br#"{"sandbox_id":"sbx"}"#);
         for marker in ["cow.luks", "snapshot.luks"] {
             put(cp, marker, b"marker");
-            assert!(matches!(strict(&cfd), Err(R::Unproven(_))));
-            assert!(matches!(settle(&cfd), Err(R::Unproven(_))));
+            assert!(unp(strict(&cfd)) && unp(settle(&cfd)));
             std::fs::remove_file(cp.join(marker)).unwrap();
         }
         assert!(strict(&cfd).is_ok() && settle(&cfd).is_ok());

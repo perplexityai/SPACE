@@ -6,9 +6,9 @@
 //! `cow.luks`. Fails closed on any unreadable entry, symlink, special file,
 //! hard link, mount crossing, subdirectory, unknown header, missing or
 //! malformed ext4 superblock, or device-mapper lookup error. A missing, empty,
-//! malformed, or undeclared `snapshot.json` sidecar (lacking affirmative
-//! `"encrypted": false` or contradicted by encryption metadata) counts as
-//! unknown (never proof of plaintext) and fails closed. Callers must hold
+//! malformed, or omitted-`encrypted` `snapshot.json` sidecar (or contradicting
+//! encryption metadata) counts as unknown (never proof of plaintext) and fails
+//! closed with distinct stable error prefixes. Callers must hold
 //! per-sandbox mutation exclusion across verification and subsequent use so no
 //! concurrent writer mutates directory entries, links, mounts, or bytes inside
 //! pinned inodes.
@@ -39,10 +39,10 @@ const SNAPSHOT_JSON_FILE: &str = "snapshot.json";
 const VMSTATE_FILE: &str = "vmstate";
 const MEMORY_FILE: &str = "memory";
 const READY_MARKER_FILE: &str = ".space-prepared-rootfs-ready";
-/// Stable error prefix emitted when checkpoint state files lack `snapshot.json`.
+/// Stable error prefixes emitted for unknown `snapshot.json` sidecar states.
 pub(super) const MISSING_SNAPSHOT_SIDECAR_CODE: &str = "MISSING_SNAPSHOT_SIDECAR";
-/// Stable error prefix emitted when `snapshot.json` lacks affirmative `"encrypted": false`.
-pub(super) const UNDECLARED_SNAPSHOT_SIDECAR_CODE: &str = "UNDECLARED_SNAPSHOT_SIDECAR";
+pub(super) const OMITTED_ENCRYPTED_FIELD_CODE: &str = "OMITTED_ENCRYPTED_FIELD";
+pub(super) const MALFORMED_SNAPSHOT_SIDECAR_CODE: &str = "MALFORMED_SNAPSHOT_SIDECAR";
 const MAX_METADATA_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_MANIFEST_SIBLING_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_READY_MARKER_BYTES: u64 = 11;
@@ -119,7 +119,8 @@ pub(super) enum NonPlaintextReason {
     NestedSubvolume,
     MissingRootfs,
     MissingSnapshotSidecar,
-    UndeclaredSnapshotSidecar,
+    OmittedEncryptedField,
+    MalformedSnapshotSidecar,
     ProbeUnavailable(String),
     Unproven(String),
 }
@@ -132,9 +133,10 @@ impl NonPlaintextReason {
             Self::BoundDeviceMapper => 6,
             Self::NestedSubvolume => 5,
             Self::ProbeUnavailable(_) => 4,
-            Self::MissingSnapshotSidecar | Self::UndeclaredSnapshotSidecar => 3,
+            Self::MissingSnapshotSidecar | Self::MalformedSnapshotSidecar => 3,
             Self::Unproven(_) => 2,
             Self::MissingRootfs => 1,
+            Self::OmittedEncryptedField => 0,
         }
     }
 }
@@ -150,14 +152,9 @@ impl fmt::Display for NonPlaintextReason {
             }
             Self::NestedSubvolume => f.write_str("nested btrfs subvolume in disk directory"),
             Self::MissingRootfs => f.write_str("rootfs.ext4 is absent"),
-            Self::MissingSnapshotSidecar => write!(
-                f,
-                "{MISSING_SNAPSHOT_SIDECAR_CODE}: checkpoint state files without snapshot.json sidecar count as unknown"
-            ),
-            Self::UndeclaredSnapshotSidecar => write!(
-                f,
-                "{UNDECLARED_SNAPSHOT_SIDECAR_CODE}: snapshot.json lacks affirmative plaintext declaration"
-            ),
+            Self::MissingSnapshotSidecar => write!(f, "{MISSING_SNAPSHOT_SIDECAR_CODE}: absent"),
+            Self::OmittedEncryptedField => write!(f, "{OMITTED_ENCRYPTED_FIELD_CODE}: omitted"),
+            Self::MalformedSnapshotSidecar => write!(f, "{MALFORMED_SNAPSHOT_SIDECAR_CODE}: bad"),
             Self::ProbeUnavailable(detail) => write!(f, "provenance probe unavailable: {detail}"),
             Self::Unproven(detail) => write!(f, "unproven disk state: {detail}"),
         }
@@ -918,7 +915,7 @@ fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReaso
     let obj = match parse_strict_json_object(file, len, SNAPSHOT_JSON_FILE) {
         Ok(obj) => obj,
         Err(err @ NonPlaintextReason::ProbeUnavailable(_)) => return Err(err),
-        Err(_) => return Err(NonPlaintextReason::UndeclaredSnapshotSidecar),
+        Err(_) => return Err(NonPlaintextReason::MalformedSnapshotSidecar),
     };
     if matches!(obj.get("encrypted"), Some(StrictJson::Bool(true)))
         || !matches!(
@@ -928,10 +925,11 @@ fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReaso
     {
         return Err(unproven("snapshot.json contradicts plaintext declaration"));
     }
-    if !matches!(obj.get("encrypted"), Some(StrictJson::Bool(false))) {
-        return Err(NonPlaintextReason::UndeclaredSnapshotSidecar);
+    match obj.get("encrypted") {
+        Some(StrictJson::Bool(false)) => Ok(()),
+        None if !obj.is_empty() => Err(NonPlaintextReason::OmittedEncryptedField),
+        _ => Err(NonPlaintextReason::MalformedSnapshotSidecar),
     }
-    Ok(())
 }
 
 fn validate_zstd_archive(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
