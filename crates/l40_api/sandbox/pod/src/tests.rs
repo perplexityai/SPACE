@@ -4543,6 +4543,100 @@ fn gvisor_config_supports_custom_runtime_class_and_omits_unset_optional_gpu_fiel
 }
 
 #[test]
+fn gvisor_bootstrap_renders_init_container_empty_dir_command_and_tcp_port() {
+    let config = test_pod_config();
+    let sandbox_owner = test_sandbox_owner();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let env = BTreeMap::new();
+    let gvisor = SandboxGvisorPodConfig::new().with_bootstrap(
+        SandboxGvisorBootstrapConfig::new("registry.example.com/space/spaced-init:v1")
+            .with_spaced_tcp_port(50555),
+    );
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-gvisor-boot-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Gvisor),
+                gvisor: Some(&gvisor),
+                gpu: None,
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("gvisor pod spec");
+    let init_containers = spec.init_containers.as_ref().expect("init containers");
+    assert_eq!(init_containers.len(), 1);
+    assert_eq!(init_containers[0].name, GVISOR_SPACED_INIT_CONTAINER_NAME);
+    assert_eq!(
+        init_containers[0].image.as_deref(),
+        Some("registry.example.com/space/spaced-init:v1")
+    );
+    let volumes = spec.volumes.as_ref().expect("volumes");
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].name, GVISOR_SPACED_BIN_VOLUME_NAME);
+    assert!(volumes[0].empty_dir.is_some());
+
+    let main = &spec.containers[0];
+    assert_eq!(
+        main.command.as_deref(),
+        Some(&[format!("{GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc")][..])
+    );
+    let ports = main.ports.as_ref().expect("main container ports");
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].container_port, 50555);
+    assert_eq!(ports[0].protocol.as_deref(), Some("TCP"));
+    let mounts = main.volume_mounts.as_ref().expect("main volume mounts");
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].mount_path, GVISOR_SPACED_BIN_MOUNT_PATH);
+    assert_eq!(mounts[0].read_only, Some(true));
+    let env_vars = main.env.as_ref().expect("main env");
+    assert!(env_vars.iter().any(|var| {
+        var.name == GVISOR_SPACED_TCP_LISTEN_ADDR_ENV
+            && var.value.as_deref() == Some("0.0.0.0:50555")
+    }));
+}
+
+#[test]
+fn non_gvisor_runtime_ignores_gvisor_bootstrap_config() {
+    let config = test_pod_config();
+    let sandbox_owner = test_sandbox_owner();
+    let auto_lifecycle_json = test_auto_lifecycle_json();
+    let network_policy_json = test_network_policy_json();
+    let env = BTreeMap::new();
+    let gvisor = SandboxGvisorPodConfig::new().with_bootstrap(SandboxGvisorBootstrapConfig::new(
+        "registry.example.com/space/spaced-init:v1",
+    ));
+
+    let pod = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::OnDemand {
+            common: test_common("space-sbx-fc-boot-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime: SandboxRuntimePodMetadata {
+                runtime_kind: Some(RuntimeKind::Firecracker),
+                gvisor: Some(&gvisor),
+                gpu: None,
+                ..test_runtime(&sandbox_owner, &auto_lifecycle_json, &network_policy_json)
+            },
+            node_pool: None,
+            node_group_placement: None,
+        },
+    );
+
+    let spec = pod.spec.as_ref().expect("fc pod spec");
+    assert!(spec.init_containers.is_none());
+    assert!(spec.volumes.is_none());
+    assert!(spec.containers[0].command.is_none());
+    assert!(spec.containers[0].ports.is_none());
+    assert!(spec.containers[0].volume_mounts.is_none());
+}
+
+#[test]
 fn gvisor_node_selector_does_not_overwrite_base_placement_constraints() {
     let mut extra = BTreeMap::new();
     extra.insert("space.pplx.net/tier".to_string(), "prod-only".to_string());

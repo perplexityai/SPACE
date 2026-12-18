@@ -7,8 +7,9 @@ use std::fmt::Write as _;
 use std::str::FromStr;
 
 use k8s_openapi::api::core::v1::{
-    Affinity, Container, EnvVar, NodeAffinity, NodeSelector, NodeSelectorRequirement,
-    NodeSelectorTerm, Pod, PodSpec, PreferredSchedulingTerm, ResourceRequirements, Toleration,
+    Affinity, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, NodeAffinity, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, Pod, PodSpec, PreferredSchedulingTerm,
+    ResourceRequirements, Toleration, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -154,6 +155,24 @@ pub const SANDBOX_NETWORK_SLOTS_RESOURCE: &str = "space.pplx.net/network-slots";
 /// Default `spec.runtimeClassName` for sandbox pods executing under
 /// [`RuntimeKind::Gvisor`].
 pub const DEFAULT_GVISOR_SANDBOX_RUNTIME_CLASS: &str = "gvisor";
+
+/// Default TCP port that `spaced-svc` listens on inside a gVisor pod when
+/// bootstrapped via the `install-spaced` initContainer.
+pub const DEFAULT_GVISOR_SPACED_TCP_PORT: u16 = 50051;
+
+/// Volume name for the shared `emptyDir` carrying `spaced-svc` from the
+/// bootstrap initContainer into the gVisor sandbox container.
+pub const GVISOR_SPACED_BIN_VOLUME_NAME: &str = "space-bin";
+
+/// Mount path for [`GVISOR_SPACED_BIN_VOLUME_NAME`] inside gVisor pods.
+pub const GVISOR_SPACED_BIN_MOUNT_PATH: &str = "/opt/space/bin";
+
+/// Init container name copying `spaced-svc` into [`GVISOR_SPACED_BIN_MOUNT_PATH`].
+pub const GVISOR_SPACED_INIT_CONTAINER_NAME: &str = "install-spaced";
+
+/// Environment variable telling `spaced-svc` to bind a TCP gRPC listener in
+/// gVisor pods (where the microVM vsock bridge is absent).
+pub const GVISOR_SPACED_TCP_LISTEN_ADDR_ENV: &str = "SPACE_SPACED_TCP_LISTEN_ADDR";
 
 /// Extended resource name for NVIDIA GPUs requested/limited on GPU sandbox pods.
 pub const NVIDIA_GPU_RESOURCE: &str = "nvidia.com/gpu";
@@ -545,6 +564,32 @@ pub struct SandboxPodCommon<'a> {
     pub environment: Option<PodEnvironment>,
 }
 
+/// Bootstrap settings for injecting `spaced-svc` into a [`RuntimeKind::Gvisor`]
+/// pod without requiring template images to bundle the SPACE daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxGvisorBootstrapConfig {
+    /// OCI image containing `/usr/local/bin/spaced-svc` to copy into the
+    /// shared `emptyDir` volume during pod initialization.
+    pub spaced_init_image: String,
+    /// TCP port exposed by `spaced-svc` on the pod IP. Defaults to
+    /// [`DEFAULT_GVISOR_SPACED_TCP_PORT`] (`50051`).
+    pub spaced_tcp_port: u16,
+}
+
+impl SandboxGvisorBootstrapConfig {
+    pub fn new(spaced_init_image: impl Into<String>) -> Self {
+        Self {
+            spaced_init_image: spaced_init_image.into(),
+            spaced_tcp_port: DEFAULT_GVISOR_SPACED_TCP_PORT,
+        }
+    }
+
+    pub fn with_spaced_tcp_port(mut self, port: u16) -> Self {
+        self.spaced_tcp_port = port;
+        self
+    }
+}
+
 /// Kubernetes placement and `RuntimeClass` overrides for sandbox pods executing
 /// under [`RuntimeKind::Gvisor`].
 ///
@@ -568,6 +613,9 @@ pub struct SandboxGvisorPodConfig {
     /// Node selector value paired with `ready_node_selector_key`. When `None`
     /// or empty, defaults to [`GVISOR_READY_NODE_SELECTOR_VALUE`] (`"true"`).
     pub ready_node_selector_value: Option<String>,
+    /// Optional `spaced-svc` initContainer + `emptyDir` bootstrap configuration
+    /// for gVisor pods that bypass the microVM containerd shim.
+    pub bootstrap: Option<SandboxGvisorBootstrapConfig>,
 }
 
 impl SandboxGvisorPodConfig {
@@ -608,6 +656,11 @@ impl SandboxGvisorPodConfig {
     ) -> Self {
         self.ready_node_selector_key = Some(key.into());
         self.ready_node_selector_value = Some(value.into());
+        self
+    }
+
+    pub fn with_bootstrap(mut self, bootstrap: SandboxGvisorBootstrapConfig) -> Self {
+        self.bootstrap = Some(bootstrap);
         self
     }
 }
@@ -1424,7 +1477,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     // grep across `crates/` and `shim/`. Filtering user-supplied env vars by
     // these names is kept as defense-in-depth so a workload cannot accidentally
     // (or intentionally) shadow them in the pod-spec metadata.
-    let env_vars: Vec<EnvVar> = env
+    let mut env_vars: Vec<EnvVar> = env
         .iter()
         .filter_map(|(name, value)| {
             if name == DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY
@@ -1659,6 +1712,69 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         .and_then(|gpu| gpu.active_deadline_seconds)
         .filter(|&secs| secs > 0);
 
+    let gvisor_bootstrap = gvisor_config
+        .and_then(|cfg| cfg.bootstrap.as_ref())
+        .filter(|bootstrap| !bootstrap.spaced_init_image.is_empty());
+
+    let (init_containers, volumes, main_command, main_ports, main_volume_mounts) = if let Some(
+        bootstrap,
+    ) =
+        gvisor_bootstrap
+    {
+        let port = if bootstrap.spaced_tcp_port == 0 {
+            DEFAULT_GVISOR_SPACED_TCP_PORT
+        } else {
+            bootstrap.spaced_tcp_port
+        };
+        env_vars.push(EnvVar {
+            name: GVISOR_SPACED_TCP_LISTEN_ADDR_ENV.to_string(),
+            value: Some(format!("0.0.0.0:{port}")),
+            ..Default::default()
+        });
+        let init_container = Container {
+            name: GVISOR_SPACED_INIT_CONTAINER_NAME.to_string(),
+            image: Some(bootstrap.spaced_init_image.clone()),
+            image_pull_policy: Some("IfNotPresent".to_string()),
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "cp /usr/local/bin/spaced-svc {GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc && chmod 0755 {GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc"
+                ),
+            ]),
+            volume_mounts: Some(vec![VolumeMount {
+                name: GVISOR_SPACED_BIN_VOLUME_NAME.to_string(),
+                mount_path: GVISOR_SPACED_BIN_MOUNT_PATH.to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let volume = Volume {
+            name: GVISOR_SPACED_BIN_VOLUME_NAME.to_string(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Default::default()
+        };
+        (
+            Some(vec![init_container]),
+            Some(vec![volume]),
+            Some(vec![format!("{GVISOR_SPACED_BIN_MOUNT_PATH}/spaced-svc")]),
+            Some(vec![ContainerPort {
+                name: Some("spaced-grpc".to_string()),
+                container_port: i32::from(port),
+                protocol: Some("TCP".to_string()),
+                ..Default::default()
+            }]),
+            Some(vec![VolumeMount {
+                name: GVISOR_SPACED_BIN_VOLUME_NAME.to_string(),
+                mount_path: GVISOR_SPACED_BIN_MOUNT_PATH.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            }]),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
+
     Pod {
         metadata: ObjectMeta {
             name: Some(pod_name.to_string()),
@@ -1798,14 +1914,19 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                     && !single_target_node,
             }),
             tolerations,
+            init_containers,
             containers: vec![Container {
                 name: SANDBOX_CONTAINER_NAME.to_string(),
                 image: Some(config.sandbox_image.to_string()),
                 image_pull_policy: Some("IfNotPresent".to_string()),
+                command: main_command,
+                ports: main_ports,
                 env: (!env_vars.is_empty()).then_some(env_vars),
                 resources: Some(sandbox_container_resources(active_gpu)),
+                volume_mounts: main_volume_mounts,
                 ..Default::default()
             }],
+            volumes,
             ..Default::default()
         }),
         ..Default::default()
