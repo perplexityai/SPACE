@@ -14,20 +14,22 @@
 //!
 //! ## Cancellation safety and single-batch lease
 //!
-//! [`AttemptDiskSweepQueue::drain_eligible`] returns a [`DrainLease`] guard.
-//! Only one non-empty lease may be outstanding at a time: while a lease is
-//! live, additional `drain_eligible` calls return an empty lease so overlapping
-//! callers cannot process the same sandboxes concurrently. Drained sandboxes
-//! remain in `order` (rotated to the back) and in `entries` until the caller
-//! explicitly records an outcome via [`AttemptDiskSweepQueue::record_failure`]
-//! or [`AttemptDiskSweepQueue::record_settled_or_clean`]. If a tick is
-//! cancelled or dropped mid-batch, dropping the lease releases the batch slot
-//! while every unrecorded sandbox stays queued with its backoff preserved and
-//! no capacity leaks. A late `record_failure` for a sandbox already settled
-//! during the live lease is ignored rather than resurrecting the entry.
+//! [`AttemptDiskSweepQueue::drain_eligible`] returns a [`DrainLease`] guard
+//! carrying a monotonic [`DrainLeaseId`] generation. Only one non-empty lease
+//! may be outstanding at a time: while a lease is live, additional
+//! `drain_eligible` calls return an empty lease so overlapping callers cannot
+//! process the same sandboxes concurrently. Drained sandboxes remain in `order`
+//! (rotated to the back) and in `entries` until the caller records an outcome.
+//! Lease-scoped outcomes ([`AttemptDiskSweepQueue::record_lease_failure`] and
+//! [`AttemptDiskSweepQueue::record_lease_settled_or_clean`]) are checked
+//! against the active lease's generation and bounded drained set (at most
+//! [`DRAIN_CAP_PER_TICK`] = 8 ids), so a delayed or duplicate lease outcome
+//! cannot corrupt a freshly re-enqueued entry or resurrect a settled sandbox.
+//! Periodic-scan failures continue to use
+//! [`AttemptDiskSweepQueue::record_failure`].
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -83,15 +85,27 @@ pub(super) enum FailureOutcome {
     /// Queue is saturated and the sandbox is not tracked; it was not inserted
     /// and will be revisited only at the periodic scan's cadence.
     UntrackedOverflow,
-    /// Ignored because `sandbox_id` was already settled or observed clean during
-    /// the currently active drain lease; does not resurrect the removed entry.
-    AlreadySettled,
+    /// Ignored because the lease generation is no longer active or the sandbox
+    /// was already settled/consumed under that lease; neither resurrects a
+    /// removed entry nor applies backoff to a freshly re-enqueued entry.
+    StaleLease,
 }
+
+/// Monotonic generation token identifying a single [`DrainLease`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DrainLeaseId(u64);
 
 #[derive(Debug, Default)]
 struct ActiveBatch {
-    in_flight: bool,
-    settled_ids: HashSet<SandboxId>,
+    /// Monotonically incremented whenever a non-empty lease is issued.
+    next_generation: u64,
+    /// Generation of the currently live lease, or `None` when idle.
+    active_generation: Option<u64>,
+    /// Bounded to `drain_cap` (8): drained ids whose outcome is still owned by
+    /// the live lease. Settling or recording a lease outcome removes the id;
+    /// settling an undrained id never inserts anything.
+    live_ids: Vec<SandboxId>,
 }
 
 /// Guard for the single outstanding batch returned by
@@ -101,9 +115,16 @@ struct ActiveBatch {
 /// empty lease. Dropping the lease releases the batch slot; any drained id
 /// without a recorded outcome remains in the queue (rotated to the back with
 /// its backoff state intact).
+///
+/// # Caller contract
+///
+/// The caller must bound batch processing time and drop this lease on
+/// cancellation. There is intentionally no timeout-based release: a forgotten
+/// or leaked lease starves subsequent drains until it is dropped.
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(super) struct DrainLease {
+    id: DrainLeaseId,
     ids: Vec<SandboxId>,
     active_batch: Option<Arc<Mutex<ActiveBatch>>>,
 }
@@ -112,9 +133,14 @@ pub(super) struct DrainLease {
 impl DrainLease {
     fn empty() -> Self {
         Self {
+            id: DrainLeaseId(0),
             ids: Vec::new(),
             active_batch: None,
         }
+    }
+
+    pub(super) fn id(&self) -> DrainLeaseId {
+        self.id
     }
 
     pub(super) fn ids(&self) -> &[SandboxId] {
@@ -134,8 +160,10 @@ impl Drop for DrainLease {
     fn drop(&mut self) {
         if let Some(active_batch) = self.active_batch.take() {
             let mut batch = active_batch.lock().unwrap_or_else(PoisonError::into_inner);
-            batch.in_flight = false;
-            batch.settled_ids.clear();
+            if batch.active_generation == Some(self.id.0) {
+                batch.active_generation = None;
+                batch.live_ids.clear();
+            }
         }
     }
 }
@@ -188,7 +216,11 @@ impl AttemptDiskSweepQueue {
             drain_cap,
             order: VecDeque::new(),
             entries: HashMap::new(),
-            active_batch: Arc::new(Mutex::new(ActiveBatch::default())),
+            active_batch: Arc::new(Mutex::new(ActiveBatch {
+                next_generation: 0,
+                active_generation: None,
+                live_ids: Vec::with_capacity(drain_cap),
+            })),
         }
     }
 
@@ -216,11 +248,6 @@ impl AttemptDiskSweepQueue {
         }
         self.entries.insert(sandbox_id, QueueEntry::default());
         self.order.push_back(sandbox_id);
-        let mut batch = self
-            .active_batch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        batch.settled_ids.remove(&sandbox_id);
         EnqueueOutcome::Enqueued
     }
 
@@ -249,7 +276,7 @@ impl AttemptDiskSweepQueue {
             .active_batch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if batch.in_flight {
+        if batch.active_generation.is_some() {
             return DrainLease::empty();
         }
 
@@ -273,38 +300,30 @@ impl AttemptDiskSweepQueue {
             return DrainLease::empty();
         }
 
-        batch.in_flight = true;
-        batch.settled_ids.clear();
+        batch.next_generation = batch.next_generation.saturating_add(1);
+        let generation = batch.next_generation;
+        batch.active_generation = Some(generation);
+        batch.live_ids.clear();
+        batch.live_ids.extend_from_slice(&drained);
         drop(batch);
 
         DrainLease {
+            id: DrainLeaseId(generation),
             ids: drained,
             active_batch: Some(Arc::clone(&self.active_batch)),
         }
     }
 
-    /// Record a retryable failure, deferral, or alert-only outcome where a
-    /// leftover remains.
+    /// Record a retryable failure, deferral, or alert-only outcome for a
+    /// sandbox visited outside a drained batch (the periodic scan path).
     ///
     /// Doubles backoff from 60s up to 30m, transitions into the stuck state
     /// once when `consecutive_failures` reaches 10 (rearmed by
     /// [`Self::record_settled_or_clean`]), and places the sandbox at the back
-    /// of `order`. If `sandbox_id` was already settled during the live
-    /// [`DrainLease`], returns [`FailureOutcome::AlreadySettled`] without
-    /// resurrecting the entry. If the queue is saturated and `sandbox_id` is
-    /// untracked, returns [`FailureOutcome::UntrackedOverflow`] without
-    /// inserting it or disturbing tracked entries.
+    /// of `order`. If the queue is saturated and `sandbox_id` is untracked,
+    /// returns [`FailureOutcome::UntrackedOverflow`] without inserting it or
+    /// disturbing tracked entries.
     pub(super) fn record_failure(&mut self, sandbox_id: SandboxId, now: Instant) -> FailureOutcome {
-        {
-            let batch = self
-                .active_batch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if batch.in_flight && batch.settled_ids.contains(&sandbox_id) {
-                return FailureOutcome::AlreadySettled;
-            }
-        }
-
         let len = self.entries.len();
         let (entry, inserted) = match self.entries.entry(sandbox_id) {
             Entry::Occupied(occupied) => (occupied.into_mut(), false),
@@ -338,8 +357,33 @@ impl AttemptDiskSweepQueue {
         }
     }
 
+    /// Lease-scoped counterpart to [`Self::record_failure`] for ids obtained
+    /// from [`Self::drain_eligible`].
+    ///
+    /// Checks `lease_id` against the active batch generation and verifies that
+    /// `sandbox_id` is still an unsettled member of that drained batch. Stale
+    /// or already-settled outcomes return [`FailureOutcome::StaleLease`]
+    /// without creating a new entry or applying backoff to a freshly
+    /// re-enqueued entry.
+    pub(super) fn record_lease_failure(
+        &mut self,
+        lease_id: DrainLeaseId,
+        sandbox_id: SandboxId,
+        now: Instant,
+    ) -> FailureOutcome {
+        if !self.consume_lease_id(lease_id, sandbox_id) {
+            return FailureOutcome::StaleLease;
+        }
+        self.record_failure(sandbox_id, now)
+    }
+
     /// Reset backoff, rearm stuck alerts, and remove `sandbox_id` once every
     /// leftover is settled or no leftover remains.
+    ///
+    /// If `sandbox_id` belongs to the active drained batch, revokes its lease
+    /// ownership so a late lease failure cannot resurrect or back off a fresh
+    /// entry. Settling an undrained id never inserts anything into the active
+    /// batch tracker.
     pub(super) fn record_settled_or_clean(&mut self, sandbox_id: SandboxId) {
         if self.entries.remove(&sandbox_id).is_some() {
             self.order.retain(|id| *id != sandbox_id);
@@ -348,9 +392,51 @@ impl AttemptDiskSweepQueue {
             .active_batch
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if batch.in_flight {
-            batch.settled_ids.insert(sandbox_id);
+        if batch.active_generation.is_some() {
+            batch.live_ids.retain(|id| *id != sandbox_id);
         }
+    }
+
+    /// Lease-scoped counterpart to [`Self::record_settled_or_clean`].
+    ///
+    /// Returns `true` if `lease_id` still owned `sandbox_id` and settled it,
+    /// or `false` if the lease was stale or `sandbox_id` was already settled.
+    pub(super) fn record_lease_settled_or_clean(
+        &mut self,
+        lease_id: DrainLeaseId,
+        sandbox_id: SandboxId,
+    ) -> bool {
+        if !self.consume_lease_id(lease_id, sandbox_id) {
+            return false;
+        }
+        if self.entries.remove(&sandbox_id).is_some() {
+            self.order.retain(|id| *id != sandbox_id);
+        }
+        true
+    }
+
+    fn consume_lease_id(&self, lease_id: DrainLeaseId, sandbox_id: SandboxId) -> bool {
+        let mut batch = self
+            .active_batch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if batch.active_generation != Some(lease_id.0) {
+            return false;
+        }
+        let Some(pos) = batch.live_ids.iter().position(|id| *id == sandbox_id) else {
+            return false;
+        };
+        batch.live_ids.swap_remove(pos);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_lease_live_ids_capacity(&self) -> usize {
+        self.active_batch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .live_ids
+            .capacity()
     }
 
     #[cfg(test)]

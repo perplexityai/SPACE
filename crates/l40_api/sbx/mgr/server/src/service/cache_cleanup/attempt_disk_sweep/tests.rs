@@ -1,6 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -44,52 +42,200 @@ impl AttemptDiskSweepClock for FakeClock {
     }
 }
 
-fn collect_rs_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .expect("read sweep directory")
-        .map(|entry| entry.expect("dir entry").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_rs_files(&path, root, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            let rel = path
-                .strip_prefix(root)
-                .expect("relative sweep path")
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel == "attempt_disk_sweep/tests.rs" {
+/// Strips comments and replaces string/char literal bodies with empty quotes
+/// while preserving newlines so attribute and `mod` checks never false-positive
+/// on doc comments or log messages.
+fn strip_comments_and_string_bodies(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        // Line comment: `// ...`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (supports nesting): `/* ... */`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Raw string literal: `r#"..."#` / `br#"..."#`
+        if bytes[i] == b'r' {
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_is_b_prefix = prev_is_ident
+                && bytes[i - 1] == b'b'
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            if !prev_is_ident || prev_is_b_prefix {
+                let mut j = i + 1;
+                while j < len && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    let hashes = j - (i + 1);
+                    i = j + 1;
+                    out.push_str("\"\"");
+                    while i < len {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                            i += 1;
+                        } else if bytes[i] == b'"'
+                            && i + 1 + hashes <= len
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        // Standard string literal: `"..."`
+        if bytes[i] == b'"' {
+            i += 1;
+            out.push_str("\"\"");
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal (avoid lifetimes like `'a` or `'static`): `'x'` or `'\x'`
+        if bytes[i] == b'\'' {
+            if i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                out.push_str("''");
+                i += 3;
                 continue;
             }
-            let content = fs::read_to_string(&path).expect("read sweep source");
-            out.push((rel, content));
+            if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                out.push_str("''");
+                i += 4;
+                continue;
+            }
         }
+
+        let ch = source
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .expect("valid utf-8 char");
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    out
 }
 
-fn declared_submodules(source: &str) -> Vec<&str> {
-    source
-        .lines()
-        .filter_map(|line| {
-            let code = line.split("//").next().unwrap_or("").trim();
-            let rest = if let Some(rest) = code.strip_prefix("mod ") {
-                rest
-            } else if let Some(rest) = code.strip_prefix("pub mod ") {
-                rest
-            } else {
-                let after_pub = code.strip_prefix("pub(")?;
-                let (_, after_vis) = after_pub.split_once(") mod ")?;
-                after_vis
-            };
-            let name = rest.trim().strip_suffix(';')?.trim();
-            if name.is_empty() || name == "tests" {
-                None
-            } else {
-                Some(name)
+fn contains_mod_keyword(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"mod" {
+            let left_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let right = i + 3;
+            let right_ok = right == bytes.len() || !is_ident(bytes[right]);
+            if left_ok && right_ok {
+                return true;
             }
-        })
-        .collect()
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_standalone_mod_decl(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = if let Some(rest) = trimmed.strip_prefix("mod ") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("pub mod ") {
+        rest
+    } else {
+        let after_pub = trimmed.strip_prefix("pub(")?;
+        let (_, after_vis) = after_pub.split_once(") mod ")?;
+        after_vis
+    };
+    let name = rest.trim().strip_suffix(';')?.trim();
+    let valid_ident =
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    valid_ident.then_some(name)
+}
+
+fn check_no_path_attributes(file: &str, cleaned: &str) -> Result<(), String> {
+    let bytes = cleaned.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let attr_start = if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            Some(i + 2)
+        } else if i + 2 < len && bytes[i] == b'#' && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            Some(i + 3)
+        } else {
+            None
+        };
+        if let Some(start) = attr_start {
+            let mut depth = 1usize;
+            let mut j = start;
+            while j < len && depth > 0 {
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let body = cleaned
+                .get(start..j.saturating_sub(1))
+                .expect("attribute delimiters are ascii");
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("path=") {
+                return Err(format!(
+                    "{file} uses unsupported path= or cfg_attr(..., path=...) attribute"
+                ));
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn submodule_prefix(file: &str) -> &str {
@@ -101,19 +247,6 @@ fn submodule_prefix(file: &str) -> &str {
 fn audit_sweep_sources(sources: &[(&str, &str)]) -> Result<(), String> {
     let names: BTreeSet<&str> = sources.iter().map(|(name, _)| *name).collect();
     for (file, source) in sources {
-        if source.contains("#[path") {
-            return Err(format!("{file} must not use #[path] to bypass audit"));
-        }
-        let prefix = submodule_prefix(file);
-        for submod in declared_submodules(source) {
-            let direct = format!("{prefix}/{submod}.rs");
-            let nested = format!("{prefix}/{submod}/mod.rs");
-            if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
-                return Err(format!(
-                    "submodule {direct} (or {nested}) declared in {file} must be audited"
-                ));
-            }
-        }
         for forbidden in [
             "DeleteBtrfsSnapshot",
             "delete_btrfs_snapshot",
@@ -123,12 +256,52 @@ fn audit_sweep_sources(sources: &[(&str, &str)]) -> Result<(), String> {
                 return Err(format!("{file} must not reference {forbidden}"));
             }
         }
+
+        let cleaned = strip_comments_and_string_bodies(source);
+        check_no_path_attributes(file, &cleaned)?;
+
+        let prefix = submodule_prefix(file);
+        let mut prev_attr_is_cfg_test = false;
+        for line in cleaned.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if contains_mod_keyword(trimmed) {
+                if trimmed.contains("#[") || trimmed.contains(']') {
+                    return Err(format!(
+                        "{file} contains unsupported single-line attributed mod: {trimmed}"
+                    ));
+                }
+                let Some(submod) = parse_standalone_mod_decl(trimmed) else {
+                    return Err(format!(
+                        "{file} contains unsupported inline or compound mod form: {trimmed}"
+                    ));
+                };
+                let is_cfg_test_module = submod == "tests" && prev_attr_is_cfg_test;
+                prev_attr_is_cfg_test = false;
+                if is_cfg_test_module {
+                    continue;
+                }
+                let direct = format!("{prefix}/{submod}.rs");
+                let nested = format!("{prefix}/{submod}/mod.rs");
+                if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
+                    return Err(format!(
+                        "submodule {direct} (or {nested}) declared in {file} must be audited"
+                    ));
+                }
+                continue;
+            }
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            prev_attr_is_cfg_test = compact == "#[cfg(test)]";
+        }
     }
     Ok(())
 }
 
 /// Structural guard: no file in the leftover attempt-disk sweep (including any
-/// nested submodules) may mention or invoke the named btrfs snapshot delete RPC.
+/// nested submodules) may mention or invoke the named btrfs snapshot delete RPC,
+/// nor use unsupported `mod` or `path=` attribute forms to bypass the audit.
 #[test]
 fn sweep_module_never_references_delete_btrfs_snapshot() {
     let embedded: [(&str, &str); 2] = [
@@ -138,60 +311,96 @@ fn sweep_module_never_references_delete_btrfs_snapshot() {
         ),
         ("attempt_disk_sweep/queue.rs", include_str!("queue.rs")),
     ];
-    let embedded_names: BTreeSet<&str> = embedded.iter().map(|(name, _)| *name).collect();
 
-    // Recursively verify every embedded module's `mod` declarations and contents
-    // so hermetic Bazel sandboxes without source runfiles still catch nested files.
+    // Purely embedded, self-closing audit: every `mod x;` declaration in an
+    // embedded production file must resolve to an embedded file, and unsupported
+    // `mod` / `path=` forms fail closed without touching the filesystem.
     audit_sweep_sources(&embedded).expect("embedded sweep sources must pass structural audit");
 
-    // Self-check: nested submodule declarations (e.g. `attempt_disk_sweep/queue/retry.rs`)
-    // must fail the audit if omitted or if they reference a forbidden symbol.
-    let missing_nested = audit_sweep_sources(&[
-        ("attempt_disk_sweep.rs", "mod queue;\n"),
-        ("attempt_disk_sweep/queue.rs", "pub(super) mod retry;\n"),
-    ]);
-    assert!(
-        missing_nested
-            .unwrap_err()
-            .contains("attempt_disk_sweep/queue/retry.rs"),
-        "nested submodule omission must be rejected"
-    );
-    let forbidden_nested = audit_sweep_sources(&[
-        ("attempt_disk_sweep.rs", "mod queue;\n"),
-        ("attempt_disk_sweep/queue.rs", "mod retry;\n"),
-        (
-            "attempt_disk_sweep/queue/retry.rs",
-            "const RPC: &str = \"DeleteBtrfsSnapshot\";\n",
-        ),
-    ]);
-    assert!(
-        forbidden_nested
-            .unwrap_err()
-            .contains("attempt_disk_sweep/queue/retry.rs"),
-        "forbidden reference in nested submodule must be rejected"
-    );
+    // Positive check: standalone `#[cfg(test)]` directly above `mod tests;` is skipped.
+    audit_sweep_sources(&[("attempt_disk_sweep.rs", "#[cfg(test)]\nmod tests;\n")])
+        .expect("cfg(test) tests module must be allowed");
 
-    // When the crate source tree is present on disk, recursively scan every
-    // `.rs` file under `attempt_disk_sweep/` too so nothing can slip past.
-    let cleanup_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/service/cache_cleanup");
-    let sweep_dir = cleanup_root.join("attempt_disk_sweep");
-    if sweep_dir.is_dir() {
-        let mut on_disk = Vec::new();
-        collect_rs_files(&sweep_dir, &cleanup_root, &mut on_disk);
-        for (rel, _) in &on_disk {
-            assert!(
-                embedded_names.contains(rel.as_str()),
-                "sweep source {rel} on disk must also be embedded in this structural test"
-            );
-        }
-        let mut on_disk_refs: Vec<(&str, &str)> = vec![embedded[0]];
-        on_disk_refs.extend(
-            on_disk
-                .iter()
-                .map(|(rel, src)| (rel.as_str(), src.as_str())),
+    // Negative self-checks: every bypass form must fail closed.
+    type SourceEntry = (&'static str, &'static str);
+    let negative_cases: [(&str, Vec<SourceEntry>, &str); 10] = [
+        (
+            "un-embedded direct child module",
+            vec![("attempt_disk_sweep.rs", "mod extra;\n")],
+            "attempt_disk_sweep/extra.rs",
+        ),
+        (
+            "omitted nested submodule",
+            vec![
+                ("attempt_disk_sweep.rs", "mod queue;\n"),
+                ("attempt_disk_sweep/queue.rs", "pub(super) mod retry;\n"),
+            ],
+            "attempt_disk_sweep/queue/retry.rs",
+        ),
+        (
+            "forbidden symbol in nested submodule",
+            vec![
+                ("attempt_disk_sweep.rs", "mod queue;\n"),
+                ("attempt_disk_sweep/queue.rs", "mod retry;\n"),
+                (
+                    "attempt_disk_sweep/queue/retry.rs",
+                    "const RPC: &str = \"DeleteBtrfsSnapshot\";\n",
+                ),
+            ],
+            "DeleteBtrfsSnapshot",
+        ),
+        (
+            "direct path= attribute",
+            vec![(
+                "attempt_disk_sweep.rs",
+                "#[path = \"../escape.rs\"]\nmod escape;\n",
+            )],
+            "path=",
+        ),
+        (
+            "single-line cfg_attr path=",
+            vec![(
+                "attempt_disk_sweep.rs",
+                "#[cfg_attr(all(), path = \"../escape.rs\")]\nmod escape;\n",
+            )],
+            "path=",
+        ),
+        (
+            "multiline cfg_attr path=",
+            vec![(
+                "attempt_disk_sweep.rs",
+                "#[cfg_attr(\n    unix,\n    path = \"../escape.rs\"\n)]\nmod escape;\n",
+            )],
+            "path=",
+        ),
+        (
+            "inline mod x { mod y; }",
+            vec![("attempt_disk_sweep.rs", "mod x { mod y; }\n")],
+            "inline or compound mod",
+        ),
+        (
+            "single-line #[cfg(..)] mod y;",
+            vec![("attempt_disk_sweep.rs", "#[cfg(unix)] mod y;\n")],
+            "single-line attributed mod",
+        ),
+        (
+            "single-line #[cfg(test)] mod tests;",
+            vec![("attempt_disk_sweep.rs", "#[cfg(test)] mod tests;\n")],
+            "single-line attributed mod",
+        ),
+        (
+            "non-cfg(test) mod tests;",
+            vec![("attempt_disk_sweep.rs", "mod tests;\n")],
+            "attempt_disk_sweep/tests.rs",
+        ),
+    ];
+    for (label, sources, expected_substr) in negative_cases {
+        let err = audit_sweep_sources(&sources)
+            .expect_err(&format!("structural audit must reject {label}"));
+        assert!(
+            err.contains(expected_substr),
+            "expected error for {label} to contain {expected_substr:?}, got: {err}"
         );
-        audit_sweep_sources(&on_disk_refs)
-            .expect("on-disk sweep sources must pass structural audit");
     }
 }
 
@@ -444,27 +653,84 @@ fn queue_blocks_overlapping_drains_and_recovers_rotated_ids_on_lease_drop() {
 }
 
 #[test]
-fn queue_failure_after_settled_during_live_lease_does_not_resurrect() {
+fn queue_settlement_tracking_is_scoped_to_drained_batch_and_bounded_at_eight() {
+    let clock = FakeClock::new(Instant::now());
+    let mut queue = AttemptDiskSweepQueue::new();
+    let drained_a = SandboxId::new();
+    let undrained_b = SandboxId::new();
+    assert_eq!(queue.enqueue(drained_a), EnqueueOutcome::Enqueued);
+
+    let lease = queue.drain_eligible(clock.now());
+    assert_eq!(lease.ids(), &[drained_a]);
+    assert!(queue.active_lease_live_ids_capacity() <= 8);
+
+    // Settling undrained ids while holding a lease for A must not insert into
+    // active-batch tracking or block a later periodic-scan failure for B.
+    queue.record_settled_or_clean(undrained_b);
+    for _ in 0..64 {
+        queue.record_settled_or_clean(SandboxId::new());
+    }
+    assert!(queue.active_lease_live_ids_capacity() <= 8);
+
+    assert_eq!(
+        queue.record_failure(undrained_b, clock.now()),
+        FailureOutcome::Recorded {
+            consecutive_failures: 1,
+            entered_stuck: false,
+        }
+    );
+    assert!(queue.is_tracked(undrained_b));
+    assert_eq!(queue.failure_count(undrained_b), 1);
+    drop(lease);
+}
+
+#[test]
+fn queue_lease_outcomes_reject_stale_failures_across_reenqueue_and_lease_drop() {
     let clock = FakeClock::new(Instant::now());
     let mut queue = AttemptDiskSweepQueue::new();
     let id = SandboxId::new();
-    assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
 
-    let lease = queue.drain_eligible(clock.now());
-    assert_eq!(lease.ids(), &[id]);
+    // Ordering (a): drain A, settle A, enqueue a fresh A while the lease is
+    // live, then deliver a late failure from the old lease. The fresh entry
+    // must receive no backoff.
+    assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
+    let lease_a = queue.drain_eligible(clock.now());
+    let lease_a_id = lease_a.id();
+    assert_eq!(lease_a.ids(), &[id]);
     queue.record_settled_or_clean(id);
     assert!(!queue.is_tracked(id));
-    assert!(queue.is_empty());
 
-    // A late failure arriving after settlement for the same id must not resurrect it.
+    assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
     assert_eq!(
-        queue.record_failure(id, clock.now()),
-        FailureOutcome::AlreadySettled
+        queue.record_lease_failure(lease_a_id, id, clock.now()),
+        FailureOutcome::StaleLease
+    );
+    assert!(queue.is_tracked(id));
+    assert_eq!(queue.failure_count(id), 0);
+    assert_eq!(queue.next_eligible_at(id), None);
+    assert!(queue.is_eligible(id, clock.now()));
+    assert!(!queue.record_lease_settled_or_clean(lease_a_id, id));
+    assert!(queue.is_tracked(id));
+    drop(lease_a);
+
+    // Ordering (b): drain A, settle A, drop the lease, then deliver a delayed
+    // failure from that dropped lease. No entry may be recreated through Vacant.
+    let lease_b = queue.drain_eligible(clock.now());
+    let lease_b_id = lease_b.id();
+    assert_ne!(lease_b_id, lease_a_id);
+    assert_eq!(lease_b.ids(), &[id]);
+    assert!(queue.record_lease_settled_or_clean(lease_b_id, id));
+    assert!(!queue.is_tracked(id));
+    assert!(queue.is_empty());
+    drop(lease_b);
+
+    assert_eq!(
+        queue.record_lease_failure(lease_b_id, id, clock.now()),
+        FailureOutcome::StaleLease
     );
     assert!(!queue.is_tracked(id));
     assert!(queue.is_empty());
     assert_eq!(queue.failure_count(id), 0);
-    drop(lease);
 
     clock.advance(Duration::from_secs(60));
     assert!(queue.drain_eligible(clock.now()).is_empty());
