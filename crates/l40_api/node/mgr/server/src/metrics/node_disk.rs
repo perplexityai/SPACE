@@ -1,6 +1,10 @@
 //! node-manager's disk metrics: `/space/cache` occupancy by templates,
 //! snapshots and active sandboxes, btrfs allocation and balance, rootfs
 //! backings, and its aggregate I/O budget and per-VM IOPS ceiling signals.
+//! The `*_written_bytes` occupancy gauges estimate what each holder wrote (see
+//! `service::disk::BtrfsDiskUsage`). They replaced the btrfs-exclusive
+//! `templates_bytes`, `snapshotted_sandbox_bytes`, `active_sandbox_bytes` and
+//! `btrfs_snapshot_bytes`, whose FIEMAP walk had no bound on its cost.
 //! The sandbox-admission disk gauges are in this crate's
 //! `disk_admission::metrics`; the SSD-headroom gauges are node-ctl's (its
 //! `metrics::node_disk`).
@@ -105,22 +109,29 @@ pub fn rootfs_backing_last_success(timestamp: f64) {
     );
 }
 
-/// Bytes locally cached template directories wrote themselves (see
-/// `service::disk::BtrfsDiskUsage::written_bytes`); a template's extents stay
-/// attributed to it however many instances reflink or snapshot them.
-pub fn templates_bytes(bytes: u64) {
-    gauge("node_disk.templates_bytes", bytes as f64, &[]);
+/// Bytes locally cached templates wrote since their directories were created
+/// (see `service::disk::BtrfsDiskUsage::written_bytes`); a template's extents
+/// stay attributed to it however many instances reflink or snapshot them.
+/// Replaces the btrfs-exclusive `node_disk.templates_bytes`.
+pub fn templates_written_bytes(bytes: u64) {
+    gauge("node_disk.templates_written_bytes", bytes as f64, &[]);
 }
 
-/// Bytes suspended sandbox snapshot directories wrote after their creation.
-pub fn snapshotted_sandbox_bytes(bytes: u64) {
-    gauge("node_disk.snapshotted_sandbox_bytes", bytes as f64, &[]);
+/// Bytes suspended sandboxes wrote since their roots were created, held by
+/// their checkpoint directories. Replaces `node_disk.snapshotted_sandbox_bytes`.
+pub fn snapshotted_sandbox_written_bytes(bytes: u64) {
+    gauge(
+        "node_disk.snapshotted_sandbox_written_bytes",
+        bytes as f64,
+        &[],
+    );
 }
 
-/// Bytes active sandbox instance directories wrote after their creation,
-/// excluding the template data they reflink or snapshot.
-pub fn active_sandbox_bytes(bytes: u64) {
-    gauge("node_disk.active_sandbox_bytes", bytes as f64, &[]);
+/// Bytes sandboxes wrote since their roots were created, held by their
+/// instance directories, excluding the template data they reflink or
+/// snapshot. Replaces `node_disk.active_sandbox_bytes`.
+pub fn active_sandbox_written_bytes(bytes: u64) {
+    gauge("node_disk.active_sandbox_written_bytes", bytes as f64, &[]);
 }
 
 /// Count of locally cached template directories.

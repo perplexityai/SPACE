@@ -32,6 +32,7 @@ fn directory_census_never_returns_a_successful_truncation() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn extent_usage_counts_each_inode_once_and_never_follows_symlinks() {
     let Some(root) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
@@ -59,14 +60,24 @@ fn extent_usage_counts_each_inode_once_and_never_follows_symlinks() {
     let synced = unsafe { libc::syncfs(descriptor) };
     assert_eq!(synced, 0);
 
-    let usage = btrfs_extent_usage(&path.to_string_lossy(), Duration::from_secs(10))
+    let usage = btrfs_extent_usage(&path.to_string_lossy(), Some(path), Duration::from_secs(10))
         .unwrap()
         .unwrap();
-    assert_eq!(usage.referenced_bytes, 68 * 1024);
-    assert_eq!(usage.written_bytes, 68 * 1024);
+    assert_eq!(usage.allocated_bytes, 68 * 1024);
+    assert_eq!(usage.written_bytes, Some(68 * 1024));
+    std::os::unix::fs::symlink(path, outside.path().join("alias")).unwrap();
+    let through_link = outside.path().join("alias/nested");
+    assert!(
+        btrfs_extent_usage(
+            &through_link.to_string_lossy(),
+            None,
+            Duration::from_secs(10)
+        )
+        .is_err()
+    );
     let gone = path.join("gone").to_string_lossy().into_owned();
     assert!(
-        btrfs_extent_usage(&gone, Duration::from_secs(10))
+        btrfs_extent_usage(&gone, Some(path), Duration::from_secs(10))
             .unwrap()
             .is_none()
     );

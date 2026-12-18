@@ -1,12 +1,15 @@
 //! Read-only node-local disk metrics emitted by node-manager.
 //!
-//! Byte values are written bytes ([`super::disk::BtrfsDiskUsage::written_bytes`]):
-//! what each template, suspend checkpoint and active instance wrote after its
-//! own origin, so a reflinked or snapshotted template extent is attributed once,
-//! to the template, rather than to whichever holder btrfs happens to consider
-//! exclusive. Named btrfs snapshots are counted but not sized: a snapshot writes
-//! nothing itself, and its exclusive bytes need a back-reference walk whose
-//! cost grows with fan-out, which this loop must never issue.
+//! Byte values are written-bytes estimates
+//! ([`super::disk::BtrfsDiskUsage::written_bytes`]): what each template wrote
+//! since its directory was created, and what each sandbox wrote since its root
+//! was created, held by its suspend checkpoint or active instance. A reflinked
+//! or snapshotted template extent counts toward the template, not each
+//! instance. A suspended sandbox's checkpoint and retained instance can share
+//! bytes counted in both.
+//! Named btrfs snapshots are counted but not sized: a snapshot writes nothing
+//! itself, and its exclusive bytes need a back-reference walk whose cost grows
+//! with fan-out, which this loop must never issue.
 
 mod rootfs_backing;
 
@@ -178,13 +181,15 @@ impl DiskMetricSnapshot {
         // rather than publishing a misleading drop toward zero that looks like
         // reclaimed disk.
         if self.should_emit_byte_gauge(DiskUsageCategory::Template) {
-            crate::metrics::node_disk::templates_bytes(self.templates_bytes);
+            crate::metrics::node_disk::templates_written_bytes(self.templates_bytes);
         }
         if self.should_emit_byte_gauge(DiskUsageCategory::SuspendCheckpoint) {
-            crate::metrics::node_disk::snapshotted_sandbox_bytes(self.snapshotted_sandbox_bytes);
+            crate::metrics::node_disk::snapshotted_sandbox_written_bytes(
+                self.snapshotted_sandbox_bytes,
+            );
         }
         if self.should_emit_byte_gauge(DiskUsageCategory::ActiveInstance) {
-            crate::metrics::node_disk::active_sandbox_bytes(self.active_sandbox_bytes);
+            crate::metrics::node_disk::active_sandbox_written_bytes(self.active_sandbox_bytes);
         }
         crate::metrics::node_disk::template_count(self.template_count);
         crate::metrics::node_disk::snapshotted_sandbox_count(self.snapshotted_sandbox_count);
@@ -402,9 +407,11 @@ fn collect_targets() -> std::io::Result<DiskMetricTargets> {
 
 async fn measure_paths(paths: Vec<String>, cursor: &mut Option<String>) -> DiskMeasurementReport {
     measure_paths_with(paths, cursor, |path, budget| async move {
-        tokio::task::spawn_blocking(move || btrfs_extent_usage(&path, budget))
-            .await
-            .map_err(|error| format!("join btrfs disk usage task: {error}"))?
+        tokio::task::spawn_blocking(move || {
+            btrfs_extent_usage(&path, Some(measurement_owner(Path::new(&path))), budget)
+        })
+        .await
+        .map_err(|error| format!("join btrfs disk usage task: {error}"))?
     })
     .await
 }
@@ -447,9 +454,16 @@ where
                     return DiskUsageProbe::Unmeasured { path };
                 };
                 match work.await {
-                    Ok(Some(usage)) => DiskUsageProbe::Usage {
+                    Ok(Some(super::disk::BtrfsDiskUsage {
+                        written_bytes: Some(written_bytes),
+                        ..
+                    })) => DiskUsageProbe::Usage {
                         path,
-                        written_bytes: usage.written_bytes,
+                        written_bytes,
+                    },
+                    Ok(Some(_)) => DiskUsageProbe::Error {
+                        path,
+                        error: "measurement has no owner".into(),
                     },
                     Ok(None) => DiskUsageProbe::Missing { path },
                     Err(error) => DiskUsageProbe::Error { path, error },
@@ -674,6 +688,16 @@ fn select_top_consumers(
     });
     entries.truncate(limit);
     entries
+}
+
+/// The directory whose creation starts a target's written bytes: a template's
+/// own directory, or the sandbox root holding an instance or checkpoint, so a
+/// sandbox's writes stay counted after it reflinks them between the two.
+fn measurement_owner(path: &Path) -> &Path {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("instance" | "snapshot") => path.parent().unwrap_or(path),
+        _ => path,
+    }
 }
 
 fn template_identifier(path: &str) -> Option<String> {

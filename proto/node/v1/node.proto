@@ -180,7 +180,8 @@ service NodeManager {
   // settled. A node-manager without it returns UNIMPLEMENTED, and callers
   // must not fall back to DeleteBtrfsSnapshot.
   rpc DiscardAttemptDisk(DiscardAttemptDiskRequest) returns (DiscardAttemptDiskResponse);
-  // Get exclusive disk usage for a batch of sandboxes.
+  // Get disk usage for a batch of sandboxes: bytes each instance wrote after
+  // its creation, excluding reflinked or snapshotted template data.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
   // Flush host filesystem caches for the sandbox rootfs backing file.
   rpc SyncGuest(SyncGuestRequest) returns (SyncGuestResponse);
@@ -1435,7 +1436,9 @@ message BtrfsSnapshotInfo {
   string name = 1;        // e.g. "1m-20260331T140000Z"
   string tier = 2;        // "1m", "10m", "1h"
   string timestamp = 3;   // RFC3339
-  optional uint64 exclusive_bytes = 4;  // absent when skipped/unavailable, not zero
+  // Absent when skipped or unavailable, not zero. Node-managers that measure
+  // from extent items never set it: exclusivity needs a back-reference walk.
+  optional uint64 exclusive_bytes = 4;
   optional uint64 referenced_bytes = 5; // absent when skipped/unavailable
 }
 
@@ -1460,7 +1463,7 @@ message MissingDiskUsageId {
   MissingDiskUsageReason reason = 2;
 }
 message GetDiskUsageResponse {
-  map<string, uint64> usage_bytes = 1;  // sandbox_id -> instance referenced bytes
+  map<string, uint64> usage_bytes = 1;  // sandbox_id -> bytes the instance wrote
   repeated MissingDiskUsageId missing_ids = 2;
 }
 

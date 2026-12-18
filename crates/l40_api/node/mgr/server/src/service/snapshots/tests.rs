@@ -39,8 +39,8 @@ fn snapshot_identity_inventory_survives_failed_or_exhausted_measurements() {
                 Ok(None)
             } else {
                 Ok(Some(super::BtrfsDiskUsage {
-                    written_bytes: 7,
-                    referenced_bytes: 12,
+                    written_bytes: Some(7),
+                    allocated_bytes: 12,
                 }))
             }
         });

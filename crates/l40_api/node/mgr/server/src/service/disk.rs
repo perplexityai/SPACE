@@ -58,39 +58,50 @@ pub(super) fn read_pid_from_symlink(path: &str) -> Option<u32> {
     })
 }
 
-/// Extent bytes under one measured path, from each file's own extent items
-/// (see [`pplx_space_btrfs::fd::extent_bytes`]).
+/// Bytes under one measured path.
 pub(super) struct BtrfsDiskUsage {
-    /// Bytes the path's files wrote after their own origin (the file's or its
-    /// subvolume's creation, whichever is later). Bytes inherited from a
-    /// reflink or snapshot source are excluded, so summing paths attributes
-    /// each shared extent once, to its writer. This is not btrfs exclusivity:
-    /// a later snapshot can share these bytes, and bytes inherited from a
-    /// since-deleted source stay excluded.
-    pub(super) written_bytes: u64,
-    /// Every allocated byte the path's files reference, shared or not.
-    pub(super) referenced_bytes: u64,
+    /// Logical bytes of the path's files whose data was written since its
+    /// owner directory (a sandbox's root or a template's directory) was
+    /// created, from extent generations (see
+    /// [`pplx_space_btrfs::fd::written_bytes`]). A reflink or snapshot keeps
+    /// the generation the data was written in, so this counts the owner's own
+    /// writes wherever they were later cloned within it (an exported
+    /// checkpoint, a rollback, a restored instance) and excludes template data
+    /// it shares. Not btrfs exclusivity, so values are not exactly additive:
+    /// an owner's instance and checkpoint can share bytes counted in both.
+    /// `None` when the caller supplied no owner.
+    pub(super) written_bytes: Option<u64>,
+    /// Bytes `stat` reports allocated to the path's files, shared or not.
+    pub(super) allocated_bytes: u64,
 }
 
-// Bounds node-manager's own work between bounded kernel calls; no single call
-// can outlive its chunk, so this budget is actually enforced.
+// Checked between kernel calls, each of which reads one bounded chunk of one
+// file's items. It bounds the walk, not a call stalled on I/O or locks.
 pub(super) const DISK_MEASUREMENT_BUDGET: Duration = Duration::from_secs(30);
 const MEASUREMENT_MAX_DEPTH: usize = 64;
 
-/// Measures the regular files under `path`, which must be on btrfs, without
-/// following symlinks. Each kernel call reads at most one fixed-size chunk of
-/// one file's own items, so cost is proportional to the files' extent-item
-/// count, never to how many subvolumes share an extent. This replaces
-/// `btrfs filesystem du`, whose FIEMAP sharedness walk is one unkillable
-/// ioctl whose cost grows with reflink and snapshot fan-out.
+/// Measures the regular files under directory `path`, which must be on btrfs,
+/// without following symlinks. With an `owner` directory, also sums their
+/// written bytes since the owner's creation. Each kernel call reads at most one
+/// fixed-size chunk of one file's own items, so cost is bounded by the files'
+/// extent-item count, never by how many subvolumes share an extent. This
+/// replaces `btrfs filesystem du`, whose FIEMAP sharedness walk is one
+/// unkillable ioctl whose cost grows with reflink and snapshot fan-out.
 ///
-/// Returns `Ok(None)` when the path is gone by the time it is measured.
+/// Returns `Ok(None)` when the path or its owner is gone by the time it is
+/// measured.
 pub(super) fn btrfs_extent_usage(
     path: &str,
+    owner: Option<&Path>,
     budget: Duration,
 ) -> Result<Option<BtrfsDiskUsage>, String> {
     let deadline = Instant::now() + budget.min(DISK_MEASUREMENT_BUDGET);
-    let root = match open_measured(None, Path::new(path).as_os_str()) {
+    // Every target and owner is a directory; open it without following a
+    // symlinked ancestor in the group-writable cache.
+    let open = |path: &Path| {
+        super::trusted_paths::open_directory(path).map_err(super::trusted_paths::io_error)
+    };
+    let root = match open(Path::new(path)) {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("open {path}: {error}")),
@@ -98,12 +109,20 @@ pub(super) fn btrfs_extent_usage(
     if !crate::btrfs::is_on_btrfs(&root).map_err(|error| format!("statfs {path}: {error}"))? {
         return Err(format!("{path} is not on btrfs"));
     }
+    let since = match owner
+        .map(|owner| open(owner).and_then(|owner| crate::btrfs::inode_generation(&owner)))
+    {
+        None => None,
+        Some(Ok(generation)) => Some(generation),
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Some(Err(error)) => return Err(format!("owner of {path}: {error}")),
+    };
     let mut usage = BtrfsDiskUsage {
-        written_bytes: 0,
-        referenced_bytes: 0,
+        written_bytes: since.map(|_| 0),
+        allocated_bytes: 0,
     };
     let mut linked = std::collections::HashSet::new();
-    let measured = measure_inode(&root, deadline, 0, &mut usage, &mut linked);
+    let measured = measure_inode(&root, since, deadline, 0, &mut usage, &mut linked);
     // A concurrently deleted target can fail part-way or come back partial.
     match (measured, Path::new(path).try_exists()) {
         (_, Ok(false)) => Ok(None),
@@ -117,6 +136,7 @@ pub(super) fn btrfs_extent_usage(
 
 fn measure_inode(
     file: &std::fs::File,
+    since: Option<u64>,
     deadline: Instant,
     depth: usize,
     usage: &mut BtrfsDiskUsage,
@@ -129,9 +149,12 @@ fn measure_inode(
         if metadata.nlink() > 1 && !linked.insert((metadata.dev(), metadata.ino())) {
             return Ok(());
         }
-        let bytes = crate::btrfs::extent_bytes(file, deadline)?;
-        usage.written_bytes = usage.written_bytes.saturating_add(bytes.written);
-        usage.referenced_bytes = usage.referenced_bytes.saturating_add(bytes.referenced);
+        usage.allocated_bytes = usage
+            .allocated_bytes
+            .saturating_add(metadata.blocks().saturating_mul(512));
+        if let (Some(since), Some(written)) = (since, usage.written_bytes.as_mut()) {
+            *written = written.saturating_add(crate::btrfs::written_bytes(file, since, deadline)?);
+        }
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -163,7 +186,7 @@ fn measure_inode(
             continue;
         }
         use std::os::unix::ffi::OsStrExt;
-        let child = match open_measured(Some(file), std::ffi::OsStr::from_bytes(name.to_bytes())) {
+        let child = match open_measured(file, std::ffi::OsStr::from_bytes(name.to_bytes())) {
             Ok(child) => child,
             // Raced with deletion or replaced by a symlink: not ours to count.
             Err(error)
@@ -176,26 +199,24 @@ fn measure_inode(
             }
             Err(error) => return Err(error),
         };
-        measure_inode(&child, deadline, depth + 1, usage, linked)?;
+        match measure_inode(&child, since, deadline, depth + 1, usage, linked) {
+            // A nested subvolume or inode deleted while it was being read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result?,
+        }
     }
     Ok(())
 }
 
-/// Opens without following a final symlink or blocking on a FIFO, readable so
-/// btrfs accepts the descriptor for tree search.
-fn open_measured(
-    parent: Option<&std::fs::File>,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<std::fs::File> {
+/// Opens a child without following a symlink or blocking on a FIFO, readable
+/// so btrfs accepts the descriptor for tree search.
+fn open_measured(parent: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
     use nix::fcntl::OFlag;
     let flags = OFlag::O_RDONLY
         | OFlag::O_NOFOLLOW
         | OFlag::O_NONBLOCK
         | OFlag::O_CLOEXEC
         | OFlag::O_NOCTTY;
-    let fd = match parent {
-        Some(parent) => nix::fcntl::openat(parent, name, flags, nix::sys::stat::Mode::empty()),
-        None => nix::fcntl::open(name, flags, nix::sys::stat::Mode::empty()),
-    }?;
+    let fd = nix::fcntl::openat(parent, name, flags, nix::sys::stat::Mode::empty())?;
     Ok(std::fs::File::from(fd))
 }

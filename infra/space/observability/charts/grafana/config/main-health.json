@@ -1823,7 +1823,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "avg (space_node_disk_templates_bytes{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
+          "expr": "avg (space_node_disk_templates_written_bytes{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
           "legendFormat": "mean across reporting producers",
           "datasource": {
             "type": "prometheus",
@@ -1877,7 +1877,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "avg (space_node_disk_snapshotted_sandbox_bytes{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
+          "expr": "avg (space_node_disk_snapshotted_sandbox_written_bytes{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
           "legendFormat": "mean across reporting producers",
           "datasource": {
             "type": "prometheus",
@@ -1931,7 +1931,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "avg (space_node_disk_active_sandbox_bytes{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
+          "expr": "avg (space_node_disk_active_sandbox_written_bytes{deployment_environment_name=~\"${environment:regex}\",cluster_id=~\"${cluster_id:regex}\",service_name=~\"${service:regex}\",service_version=~\"${version:regex}\"})",
           "legendFormat": "mean across reporting producers",
           "datasource": {
             "type": "prometheus",
