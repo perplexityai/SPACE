@@ -1851,7 +1851,7 @@ async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
     let (mut substrate_1, writer_1, events_tx_1) =
         build_reflector_substrate(db.pool.clone(), client_1, None);
-    substrate_1.k8s.kueue_admission_timeout = Some(Duration::from_millis(80));
+    substrate_1.k8s.kueue_admission_timeout = Some(Duration::from_secs(80));
     apply_pod(
         &writer_1,
         &events_tx_1,
@@ -1865,13 +1865,15 @@ async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(
     };
     let (obs_tx, _obs_rx) = tokio::sync::watch::channel(None);
     let mut pre_seeded_timer = KueueGateTimer::default();
-    // Pause the Tokio clock after DB setup so Case 1 polls the reflector wait
-    // to its pending timer before either deadline, then advances past both
-    // `deadline_1` (20ms) and `kueue_due` (80ms) on the same controlled clock.
-    tokio::time::pause();
+    // The wait reads the execution row from Postgres before it parks, and
+    // that read has to run on the real clock: a paused Tokio clock jumps to
+    // the next timer whenever the runtime is idle, which expires the pool's
+    // acquire timeout while the read is still in flight. `deadline_1` (20s)
+    // and `kueue_due` (80s) are far enough out that neither passes during
+    // the read; only the paused clock below reaches them.
     let now = Instant::now();
     pre_seeded_timer.record_gated(Some(pod_uid_1), now);
-    let deadline_1 = now + Duration::from_millis(20);
+    let deadline_1 = now + Duration::from_secs(20);
     let wait_fut = substrate_1.reflect_until_pod_ip_assigned(
         sandbox_id_1,
         &target_1,
@@ -1885,6 +1887,7 @@ async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(
         },
     );
     tokio::pin!(wait_fut);
+    // The first poll subscribes the wait to pod events and starts the read.
     tokio::select! {
         biased;
         res = &mut wait_fut => {
@@ -1892,7 +1895,30 @@ async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(
         }
         _ = tokio::task::yield_now() => {}
     }
-    tokio::time::advance(Duration::from_millis(100)).await;
+    // Only the wait's parked event receive consumes an event, and one for
+    // another pod leaves it waiting for `deadline_1`. So once this event is
+    // off the queue, the read is done and the wait is parked on its timer.
+    assert!(
+        events_tx_1
+            .send(PodEventSignal::Pod(
+                "space-sbx-kueue-unrelated-g1".to_string()
+            ))
+            .is_ok(),
+        "the wait must subscribe to pod events on its first poll"
+    );
+    while !events_tx_1.is_empty() {
+        tokio::select! {
+            biased;
+            res = &mut wait_fut => {
+                panic!("wait must park on its pending timer before either deadline, got {res:?}");
+            }
+            () = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+    }
+    // Advance past both `deadline_1` and `kueue_due` on a controlled clock,
+    // so the wait wakes late for both instants.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(100)).await;
     let outcome_1 = wait_fut.await?;
     tokio::time::resume();
     assert!(
