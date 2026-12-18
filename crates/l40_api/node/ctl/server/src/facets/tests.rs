@@ -2191,8 +2191,7 @@ async fn rule_bearing_templates_are_held_without_failing_the_pass() {
 /// back only the sandboxes inheriting it, each an item error for the cluster
 /// to retry, while an override goes ahead: Template Manager fails, answers
 /// with a conflicting policy at the same generation or no decision, or the
-/// internal API leaves the template out. A sandbox with no template doesn't
-/// wait for one.
+/// internal API leaves the template out.
 #[tokio::test]
 async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors() {
     use network_policy::ForwardRuleReaders;
@@ -2227,7 +2226,6 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
     for (case, answer, inherits) in cases {
         let template = format!("default-{case}");
         let inheritor = sandbox(&template, NetworkPolicySource::Template);
-        let untemplated = sandbox("", NetworkPolicySource::Template);
         let override_ = sandbox(&template, NetworkPolicySource::Override);
         let mut managers = FakeManagers::default();
         let mut templates = Vec::new();
@@ -2243,7 +2241,7 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
         network_policy::apply_network_policy_state(
             GetNodeNetworkPolicyStateResponse {
                 templates,
-                sandboxes: vec![inheritor.clone(), untemplated.clone(), override_.clone()],
+                sandboxes: vec![inheritor.clone(), override_.clone()],
             },
             &mut ReconcileStats::default(),
             "node-1",
@@ -2255,10 +2253,7 @@ async fn a_template_default_that_does_not_apply_holds_back_only_its_inheritors()
         .await
         .expect("a template default that doesn't apply doesn't fail the pass");
 
-        let mut sent = vec![
-            (untemplated.sandbox_id, true),
-            (override_.sandbox_id, false),
-        ];
+        let mut sent = vec![(override_.sandbox_id, false)];
         let inheritor_item = format!("sandbox:{}", inheritor.sandbox_id);
         if inherits {
             sent.insert(0, (inheritor.sandbox_id, true));
@@ -2610,6 +2605,53 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
     );
     assert!(element_errors[&waiting].contains("has not reconciled"));
     assert!(element_errors[&later].contains("earlier in this pass"));
+}
+
+/// An inheritor without a template identity has no default to be checked
+/// against, so it is never sent: it keeps its override and is an item error,
+/// and the rest of the batch still goes.
+#[tokio::test]
+async fn an_inheritor_without_a_template_keeps_its_override() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let sandbox = |template: &str| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: template.to_owned(),
+    };
+    let unnamed = sandbox("");
+    let sibling = sandbox("cold");
+    let mut managers = FakeManagers::default();
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![TemplateNetworkPolicyState {
+                template: "cold".to_owned(),
+                policy: Some(ProtoNetworkPolicyV1::default()),
+                generation: 7,
+            }],
+            sandboxes: vec![unnamed.clone(), sibling.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("an inheritor without a template doesn't fail the pass");
+
+    assert_eq!(
+        managers.expected_template_generations,
+        [(sibling.sandbox_id, Some(7))]
+    );
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [&format!("sandbox:{}", unnamed.sandbox_id)]
+    );
 }
 
 /// A sandbox whose own wait for its template's default timed out doesn't

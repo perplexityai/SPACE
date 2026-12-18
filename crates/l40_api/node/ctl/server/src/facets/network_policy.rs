@@ -897,13 +897,23 @@ where
         let source = NetworkPolicySource::try_from(sandbox.source)
             .unwrap_or(NetworkPolicySource::Unspecified);
         let inherit_template = source == NetworkPolicySource::Template;
+        // Without a template there is no default to check the clear against,
+        // so the sandbox keeps whatever it has.
+        if inherit_template && sandbox.template.is_empty() {
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            record_element_error(
+                element_errors,
+                &item,
+                "the sandbox has no template to inherit a network policy from",
+            );
+            continue;
+        }
         // Every pass applies or holds an inheriting sandbox's template before
         // the sandbox (`add_inherited_templates`), once. The sandbox takes
         // that default only if it is the one the cluster now gives it: the
         // template can change between this pass's batches.
         let template_item = format!("template:{}", sandbox.template);
         let template_failed = inherit_template
-            && !sandbox.template.is_empty()
             && pass
                 .template_defaults
                 .get(&sandbox.template)
