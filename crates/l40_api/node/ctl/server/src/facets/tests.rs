@@ -2654,11 +2654,10 @@ async fn an_inheritor_without_a_template_keeps_its_override() {
     );
 }
 
-/// A sandbox whose own wait for its template's default timed out doesn't
-/// hold back the template's other inheritors: the lookup it waited on is
-/// still running in Sandbox Manager, and another inheritor may already have
-/// what it needs. They are still sent this pass, and only the one that timed
-/// out is an item error.
+/// A sandbox whose own wait for its template's default timed out, or whose
+/// row changed while its update waited, doesn't hold back the template's
+/// other inheritors: neither says the template's default can't be served.
+/// They are still sent this pass, and only the refused one is an item error.
 #[tokio::test]
 async fn a_wait_timeout_leaves_the_templates_other_inheritors_their_turn() {
     use network_policy::ForwardRuleReaders;
@@ -2670,45 +2669,51 @@ async fn a_wait_timeout_leaves_the_templates_other_inheritors_their_turn() {
         generation: 2,
         template: "cold".to_owned(),
     };
-    let waiting = inheritor();
-    let later = inheritor();
-    let mut managers = FakeManagers::default();
-    managers.sandbox_refusals.insert(
-        waiting.sandbox_id.clone(),
-        pplx_space_sbx_mgr_client::template_policy_dependency_status(
-            tonic::Status::deadline_exceeded("template policy wait timed out"),
-        ),
-    );
-    let mut element_errors = BTreeMap::new();
-    network_policy::apply_network_policy_state(
-        GetNodeNetworkPolicyStateResponse {
-            templates: vec![TemplateNetworkPolicyState {
-                template: "cold".to_owned(),
-                policy: Some(ProtoNetworkPolicyV1::default()),
-                generation: 7,
-            }],
-            sandboxes: vec![waiting.clone(), later.clone()],
-        },
-        &mut ReconcileStats::default(),
-        "node-1",
-        &mut managers,
-        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
-        &mut network_policy::PassRecord::default(),
-        &mut element_errors,
-    )
-    .await
-    .expect("a sandbox whose wait timed out doesn't fail the pass");
+    for refusal in [
+        tonic::Status::deadline_exceeded("template policy wait timed out"),
+        tonic::Status::aborted("the sandbox changed while the update waited; send it again"),
+    ] {
+        let code = refusal.code();
+        let waiting = inheritor();
+        let later = inheritor();
+        let mut managers = FakeManagers::default();
+        managers.sandbox_refusals.insert(
+            waiting.sandbox_id.clone(),
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(refusal),
+        );
+        let mut element_errors = BTreeMap::new();
+        network_policy::apply_network_policy_state(
+            GetNodeNetworkPolicyStateResponse {
+                templates: vec![TemplateNetworkPolicyState {
+                    template: "cold".to_owned(),
+                    policy: Some(ProtoNetworkPolicyV1::default()),
+                    generation: 7,
+                }],
+                sandboxes: vec![waiting.clone(), later.clone()],
+            },
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut network_policy::PassRecord::default(),
+            &mut element_errors,
+        )
+        .await
+        .expect("a sandbox-only refusal doesn't fail the pass");
 
-    assert!(
-        managers
-            .applied_sandboxes
-            .iter()
-            .any(|(sandbox_id, _)| *sandbox_id == later.sandbox_id)
-    );
-    assert_eq!(
-        element_errors.keys().collect::<Vec<_>>(),
-        [&format!("sandbox:{}", waiting.sandbox_id)]
-    );
+        assert!(
+            managers
+                .applied_sandboxes
+                .iter()
+                .any(|(sandbox_id, _)| *sandbox_id == later.sandbox_id),
+            "{code:?}"
+        );
+        assert_eq!(
+            element_errors.keys().collect::<Vec<_>>(),
+            [&format!("sandbox:{}", waiting.sandbox_id)],
+            "{code:?}"
+        );
+    }
 }
 
 /// Templates deferred again wait behind the ones already waiting, so a

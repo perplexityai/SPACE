@@ -72,7 +72,8 @@ pub(super) struct PassRecord {
     /// Their later inheritors aren't sent again, so one refusal costs the pass
     /// once per template, not once per inheritor. A wait that ran out isn't a
     /// refusal: the lookup is still running, and the template's other
-    /// inheritors may not need it.
+    /// inheritors may not need it. Nor is an abort, which is about one
+    /// sandbox's row.
     pub(super) templates_not_served: BTreeSet<String>,
     /// The facet run's progress marker, touched after each slow step of a
     /// batch so the watchdog times the gaps between them.
@@ -1014,8 +1015,14 @@ where
             // reply failed. Either way the cluster retries the item. A wait
             // that ran out holds back only this sandbox: the lookup it waited
             // on keeps running in Sandbox Manager for a later send to use.
+            // So does an abort: the sandbox changed while its update waited.
             Err(status) if pplx_space_sbx_mgr_client::is_template_policy_dependency(&status) => {
-                if inherit_template && status.code() != tonic::Code::DeadlineExceeded {
+                if inherit_template
+                    && !matches!(
+                        status.code(),
+                        tonic::Code::DeadlineExceeded | tonic::Code::Aborted
+                    )
+                {
                     pass.templates_not_served.insert(sandbox.template.clone());
                 }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");

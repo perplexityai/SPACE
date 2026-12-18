@@ -209,11 +209,13 @@ impl SandboxManagerService {
                     _ if req.template_network_policy.is_none() => None,
                     // The row changed while the update waited for the lock,
                     // and now needs a check the update didn't make. The next
-                    // send makes it.
+                    // send makes it. Aborted, not Unavailable: only this
+                    // sandbox is held back, not its template's other
+                    // inheritors.
                     _ => {
                         return Err(
                             pplx_space_sbx_mgr_client::template_policy_dependency_status(
-                                Status::unavailable(
+                                Status::aborted(
                                     "the sandbox changed while the update waited; send it again",
                                 ),
                             ),

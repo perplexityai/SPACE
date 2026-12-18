@@ -2076,8 +2076,9 @@ async fn a_clear_is_decided_against_the_row_found_after_its_template_lookup() {
 
 /// An update read a row whose override stays, so it checked no template
 /// default. While it waited for the wake lock, the row changed to one that
-/// inherits. The update has no check for that row; it is refused with the
-/// dependency status, and the next send makes the check.
+/// inherits. The update has no check for that row; it is refused as aborted
+/// with the dependency marker, so node-controller holds back only this
+/// sandbox, and the next send makes the check.
 #[tokio::test(start_paused = true)]
 async fn a_clear_whose_row_came_to_need_a_template_check_while_it_waited_is_refused() {
     use std::time::Duration;
@@ -2112,7 +2113,7 @@ async fn a_clear_whose_row_came_to_need_a_template_check_while_it_waited_is_refu
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
         "{error}"
     );
-    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(error.code(), tonic::Code::Aborted);
     assert_eq!(
         service.lookup_sandbox(&id).unwrap().network_policy_override,
         Some(NetworkPolicyV1::deny_all())
