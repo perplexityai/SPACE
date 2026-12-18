@@ -1,11 +1,7 @@
 name: Bazel Rust Static CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -21,12 +17,9 @@ env:
 
 jobs:
   rust-format:
-    name: Bazel shadow Rust format
+    name: Bazel Rust format
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 15
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # rustfmt, Rust error policy, and env-contract parity; make it required
-    # once Bazel replaces `rust-static-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,12 +55,9 @@ jobs:
           if-no-files-found: ignore
 
   rust-clippy:
-    name: Bazel shadow Rust clippy & archcheck
+    name: Bazel Rust clippy & archcheck
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # workspace Clippy, Windows guest Clippy, and archcheck parity; make it
-    # required once Bazel replaces `rust-static-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,8 +85,8 @@ jobs:
             //crates/... //scripts:env_contract_generator \
             //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
-            --test_tag_filters=repo-structure --test_output=errors \
-            //bazel:repo_structure_test
+            --test_tag_filters= --test_output=errors \
+            //bazel:repo_structure_test //bazel:observability_otel_datadog_free_test
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash

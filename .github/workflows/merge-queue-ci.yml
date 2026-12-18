@@ -58,17 +58,21 @@ jobs:
   # image's crates from scratch, which made them the queue's slowest job, and
   # nothing consumes the images before main. A branch that changes packaging
   # can run Artifact CI by hand.
+  bazel_rust_static:
+    needs: reuse
+    # A failed lookup runs the checks.
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
+    uses: ./.github/workflows/bazel-rust-static-ci.yml
+    permissions:
+      contents: read
+
   rust_static:
     needs: reuse
     # A failed lookup runs the checks.
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
     uses: ./.github/workflows/rust-static-ci.yml
-    # Reads the CI image from this repository's GHCR package. Callers must
-    # grant the pull-requests: read the called job asks for.
     permissions:
       contents: read
-      packages: read
-      pull-requests: read
     # Each entry's merge group is based on the entry ahead of it, so a check
     # skips when this entry's own change touches none of its inputs. That is
     # safe while the merge queue requires every entry's group to pass;
@@ -76,6 +80,21 @@ jobs:
     # without its checks (ci/check-scopes/README.md).
     with:
       scope_base: ${{ github.event.merge_group.base_sha }}
+
+  bazel_dependency_vetting:
+    needs: reuse
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
+    uses: ./.github/workflows/bazel-dependency-vetting-ci.yml
+    permissions:
+      contents: read
+
+  bazel_guest_kernel:
+    needs: reuse
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
+    uses: ./.github/workflows/bazel-guest-kernel-ci.yml
+    permissions:
+      contents: read
+      packages: read
 
   common:
     needs: reuse
@@ -95,21 +114,33 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - reuse
+      - bazel_rust_static
       - rust_static
+      - bazel_dependency_vetting
+      - bazel_guest_kernel
       - common
     steps:
       - name: Require every merge-group check
         env:
           REUSED: ${{ needs.reuse.outputs.reused }}
+          BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
+          BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
+          BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
           COMMON_RESULT: ${{ needs.common.result }}
         run: |
           set -euo pipefail
           if [[ "${REUSED}" == true ]]; then
             # The lookup's log names the Pull CI run that passed these trees.
+            test "${BAZEL_RUST_STATIC_RESULT}" = skipped
             test "${RUST_STATIC_RESULT}" = skipped
+            test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = skipped
+            test "${BAZEL_GUEST_KERNEL_RESULT}" = skipped
             test "${COMMON_RESULT}" = skipped
             exit 0
           fi
+          test "${BAZEL_RUST_STATIC_RESULT}" = success
           test "${RUST_STATIC_RESULT}" = success
+          test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = success
+          test "${BAZEL_GUEST_KERNEL_RESULT}" = success
           test "${COMMON_RESULT}" = success

@@ -1,12 +1,7 @@
-name: Bazel Guest Kernel CI (shadow)
+name: Bazel Guest Kernel CI
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -40,8 +35,8 @@ jobs:
           groups: |
             should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
 
-  guest-kernel-shadow:
-    name: Guest Kernel Smoke (Bazel shadow)
+  guest-kernel:
+    name: Guest Kernel Smoke (Bazel)
     needs: [diff-gate]
     if: >-
       !cancelled() &&
@@ -51,9 +46,9 @@ jobs:
     permissions:
       contents: read
       packages: read
-    # Shadow lane: not a required check during migration while the Bazel
-    # guest-kernel smoke target proves parity with main-ci.yml's guest_kernel
-    # job.
+    # Main CI's guest_kernel job publishes the GHCR pass marker and BuildKit
+    # cache; this read-only Bazel lane verifies input-hash parity, unit tests,
+    # and the QEMU smoke check across PRs, the merge queue, and main.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
