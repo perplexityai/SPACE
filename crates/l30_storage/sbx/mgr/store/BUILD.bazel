@@ -299,6 +299,7 @@ space_rust_test(
         "src/db/tests/stopped_artifact_pin.rs",
         "src/db/tests/test_fixture_reads.rs",
         "src/db/tests/thin_writer_coverage.rs",
+        "src/db/tests/unguarded_network_policy_change.rs",
         "src/db/tests/update_state_from.rs",
         "src/db/tests/update_state_matrix.rs",
         "src/db/timestamps.rs",

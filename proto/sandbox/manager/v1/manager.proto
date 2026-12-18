@@ -1932,6 +1932,23 @@ message SetNetworkPolicyRequest {
   optional space.net.policy.v1.NetworkPolicyV1 template_network_policy = 7;
   uint64 template_network_policy_generation = 8;
   space.net.policy.v1.PolicyAuthority template_network_policy_authority = 9;
+  // The policy reference of the policy the caller asks for, as
+  // `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
+  // unless it matches the policy the request decodes to: the override with
+  // the request's authority and the generation it would be stored at, or for
+  // an inheriting sandbox the expected template default above. A cluster
+  // override is stored at policy_generation. With 0, Sandbox Manager picks
+  // the generation, the stored one when the override is unchanged and the
+  // next one otherwise, so a guarded cluster override sets policy_generation.
+  // A match admits the update; it doesn't
+  // mean that policy is kept. Sandbox Manager still keeps a newer cluster
+  // generation or a locally owned override, answering SKIP with that policy
+  // as effective_policy, and an inheriting sandbox takes the default Sandbox
+  // Manager serves once it meets the expected one, which can be newer or
+  // owned locally. applied_policy_ref reports what the gateway installed.
+  // Empty means unguarded: such an update is refused when the sandbox's
+  // current or proposed policy has forward rules, unless it changes nothing.
+  string expected_policy_ref = 10;
 }
 
 message SetNetworkPolicyResponse {
@@ -1947,6 +1964,11 @@ message SetNetworkPolicyResponse {
   // applied_synchronously was removed in 0.9.0.
   reserved 9;
   reserved "applied_synchronously";
+  // The policy reference the sandbox's current net-gateway installed and
+  // checked against its digest, recorded with applied_generation. Empty when
+  // no such gateway has confirmed one. After a synchronous update, the
+  // reference just confirmed.
+  string applied_policy_ref = 10;
 }
 
 message TemplateNetworkPolicyUpdatedRequest {
@@ -2053,6 +2075,8 @@ message NetworkPolicyDetail {
   uint64 applied_generation = 6;
   space.net.policy.v1.NetworkPolicySource applied_source = 7;
   space.net.policy.v1.PolicyAuthority authority = 8;
+  // As SetNetworkPolicyResponse.applied_policy_ref.
+  string applied_policy_ref = 9;
 }
 
 enum TeardownSuspendAction {

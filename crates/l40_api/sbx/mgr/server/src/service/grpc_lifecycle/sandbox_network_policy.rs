@@ -80,7 +80,95 @@ fn refuse_synchronous_update_of_pool_member(
     Ok(())
 }
 
+/// The policy reference a `SetNetworkPolicy` request expects to install, or
+/// `None` for an unguarded request.
+fn expected_policy_ref(
+    req: &SetNetworkPolicyRequest,
+) -> Result<Option<pplx_space_net_common::EffectiveNetworkPolicyRef>, Status> {
+    if req.expected_policy_ref.is_empty() {
+        return Ok(None);
+    }
+    req.expected_policy_ref
+        .parse()
+        .map(Some)
+        .map_err(|error| Status::invalid_argument(format!("expected_policy_ref: {error}")))
+}
+
+/// An inheriting update's expected reference names the template default the
+/// request expects, which the default Sandbox Manager serves is then checked
+/// against. A reference to another default, as when the template changed
+/// between the caller's reads of the cluster, is a template-policy dependency
+/// status the caller retries.
+fn require_reference_to_expected_default(
+    sandbox: &crate::db::SandboxRow,
+    req: &SetNetworkPolicyRequest,
+    reference: &pplx_space_net_common::EffectiveNetworkPolicyRef,
+) -> Result<(), Status> {
+    let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
+        req.template_network_policy.as_ref(),
+        req.template_network_policy_generation,
+        req.template_network_policy_authority,
+    )?
+    else {
+        return Err(Status::invalid_argument(
+            "expected_policy_ref on an inheriting update needs the expected template default",
+        ));
+    };
+    if effective_network_policy_ref(sandbox, &expected)? != *reference {
+        return Err(
+            pplx_space_sbx_mgr_client::template_policy_dependency_status(Status::unavailable(
+                "expected_policy_ref doesn't name the expected template default; retry",
+            )),
+        );
+    }
+    Ok(())
+}
+
+/// The refusal of a write involving forward rules from a request without an
+/// expected policy reference.
+const UNGUARDED_FORWARD_RULES: &str =
+    "a network policy change involving forward rules needs an expected policy reference";
+
 impl SandboxManagerService {
+    /// What an update without an expected reference tells the store about
+    /// forward rules. The template default counts when the sandbox inherits it
+    /// before or after the update, unless the update leaves the policy in
+    /// place: a cluster update on a locally owned override, or one at or
+    /// below the row's cluster generation, which the store keeps or refuses
+    /// as a conflict, or a local clear of a cluster-owned policy. Sandbox
+    /// Manager reads the default only while it accepts forward rules: until
+    /// then no default it reads can have them, since every policy decodes
+    /// through `network_policy_from_proto`.
+    pub(in crate::service) async fn unguarded_forward_rules(
+        &self,
+        accepts_forward_rules: bool,
+        sandbox: &crate::db::SandboxRow,
+        requested_authority: crate::db::PolicyAuthority,
+        requested_generation: u64,
+        installs_override: bool,
+        template_default: Option<crate::service::network_policy::EffectiveNetworkPolicy>,
+    ) -> Result<crate::db::ForwardRulesWrite, Status> {
+        use crate::db::PolicyAuthority::{Cluster, Local};
+        let policy_stays = match (requested_authority, sandbox.network_policy_authority) {
+            (Cluster, Local) => true,
+            (Local, Cluster) => !installs_override,
+            (Cluster, Cluster) => requested_generation <= sandbox.network_policy_generation,
+            (Local, Local) => false,
+        };
+        let involves_template_default =
+            !policy_stays && (!installs_override || sandbox.network_policy_override.is_none());
+        let template_default_has_rules = accepts_forward_rules
+            && involves_template_default
+            && self
+                .inherited_network_policy(sandbox, template_default)
+                .await?
+                .policy
+                .has_egress_forward_rules();
+        Ok(crate::db::ForwardRulesWrite::Unguarded {
+            template_default_has_rules,
+        })
+    }
+
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
     /// an older default Template Manager has already replaced. The check reads
@@ -137,6 +225,7 @@ impl SandboxManagerService {
                 applied_generation: sandbox.applied_network_policy_generation,
                 applied_source: sandbox.applied_network_policy_source.as_proto(),
                 authority: effective_policy.authority.as_proto_i32(),
+                applied_policy_ref: String::new(),
             };
             response.policies.push(detail);
         }
@@ -162,6 +251,12 @@ impl SandboxManagerService {
         let policy_override =
             network_policy_override_from_set_request(req.inherit_template, req.policy.as_ref())?;
         refuse_synchronous_update_of_pool_member(&sandbox, req)?;
+        let expected_policy_ref = expected_policy_ref(req)?;
+        if req.inherit_template
+            && let Some(reference) = &expected_policy_ref
+        {
+            require_reference_to_expected_default(&sandbox, req, reference)?;
+        }
         // The template check can wait on Template Manager, so it runs before
         // the wake lock instead of holding back a wake. Only the checked
         // default crosses into the locked section, which decides the update
@@ -230,6 +325,30 @@ impl SandboxManagerService {
             &policy_override,
             req.policy_generation,
         );
+        if let (Some(reference), Some(policy)) = (&expected_policy_ref, &policy_override) {
+            // The store keeps a cluster generation as an `i64`, and a reference
+            // must name the generation it stores.
+            if requested_authority == crate::db::PolicyAuthority::Cluster
+                && i64::try_from(desired_generation).is_err()
+            {
+                return Err(Status::invalid_argument(
+                    "policy_generation is beyond the largest generation Sandbox Manager stores",
+                ));
+            }
+            let decoded = crate::service::network_policy::EffectiveNetworkPolicy::new(
+                policy.clone(),
+                desired_generation,
+                requested_authority,
+                false,
+            );
+            if effective_network_policy_ref(&sandbox, &decoded)? != *reference {
+                return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+                    Status::failed_precondition(
+                        "network policy doesn't match its expected_policy_ref",
+                    ),
+                ));
+            }
+        }
         let event_details = || {
             SandboxEventDetails::default()
                 .operation(if policy_override.is_some() {
@@ -245,6 +364,22 @@ impl SandboxManagerService {
                 .network_policy_authority(requested_authority.as_str())
                 .network_policy_generation(desired_generation.to_string())
         };
+        // Without an expected reference, a write can't replace or install
+        // forward rules. The store refuses, so a request that changes nothing
+        // isn't refused.
+        let forward_rules = if expected_policy_ref.is_some() {
+            crate::db::ForwardRulesWrite::Guarded
+        } else {
+            self.unguarded_forward_rules(
+                crate::service::network_policy::ACCEPTS_EGRESS_FORWARD_RULES,
+                &sandbox,
+                requested_authority,
+                desired_generation,
+                policy_override.is_some(),
+                checked_template_default.clone(),
+            )
+            .await?
+        };
         let outcome = {
             let db = self.db_conn()?;
             if requested_authority == crate::db::PolicyAuthority::Local && policy_override.is_none()
@@ -254,6 +389,7 @@ impl SandboxManagerService {
                     &sandbox.id,
                     Self::sandbox_has_live_net_gateway(&sandbox),
                     publish_node_state,
+                    forward_rules,
                 )
             } else {
                 crate::db::update_network_policy_override(
@@ -264,6 +400,7 @@ impl SandboxManagerService {
                     requested_authority,
                     Self::sandbox_has_live_net_gateway(&sandbox),
                     publish_node_state,
+                    forward_rules,
                 )
             }
             .map_err(|e| Status::internal(format!("db network_policy update failed: {e}")))?
@@ -281,6 +418,15 @@ impl SandboxManagerService {
             return Err(Status::failed_precondition(
                 "network policy generation conflict",
             ));
+        }
+        if outcome.decision == crate::db::NetworkPolicyOverrideUpdate::RefusedUnguarded {
+            emit_sandbox_event(
+                &sandbox.id,
+                SandboxEventType::NetworkPolicyUpdateFailed,
+                SandboxEventSource::SbxManager,
+                event_details().error(UNGUARDED_FORWARD_RULES).routine(),
+            );
+            return Err(Status::failed_precondition(UNGUARDED_FORWARD_RULES));
         }
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self
@@ -337,7 +483,10 @@ impl SandboxManagerService {
                 crate::db::NetworkPolicyOverrideUpdate::Skip => {
                     crate::metrics::reconcile::apply_skipped(FACET_NETWORK_POLICY, "idempotent");
                 }
-                crate::db::NetworkPolicyOverrideUpdate::Conflict => unreachable!("handled above"),
+                crate::db::NetworkPolicyOverrideUpdate::Conflict
+                | crate::db::NetworkPolicyOverrideUpdate::RefusedUnguarded => {
+                    unreachable!("handled above")
+                }
             }
         }
         let mut refreshed_sandbox = None;
@@ -459,6 +608,9 @@ impl SandboxManagerService {
             crate::db::NetworkPolicyOverrideUpdate::Repair => "repair",
             crate::db::NetworkPolicyOverrideUpdate::Skip => "skip",
             crate::db::NetworkPolicyOverrideUpdate::Conflict => "conflict",
+            crate::db::NetworkPolicyOverrideUpdate::RefusedUnguarded => {
+                unreachable!("refused above")
+            }
         };
         if outcome.decision != crate::db::NetworkPolicyOverrideUpdate::Skip && !unsupported {
             emit_sandbox_event(
@@ -502,9 +654,13 @@ impl SandboxManagerService {
                     crate::db::NetworkPolicyOverrideUpdate::Repair => ApplyDecisionKind::Repair,
                     crate::db::NetworkPolicyOverrideUpdate::Skip => ApplyDecisionKind::Skip,
                     crate::db::NetworkPolicyOverrideUpdate::Conflict => ApplyDecisionKind::Conflict,
+                    crate::db::NetworkPolicyOverrideUpdate::RefusedUnguarded => {
+                        unreachable!("refused above")
+                    }
                 }
             }),
             authority: effective_policy.authority.as_proto_i32(),
+            applied_policy_ref: String::new(),
         }))
     }
 

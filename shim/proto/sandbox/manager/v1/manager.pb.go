@@ -10881,8 +10881,25 @@ type SetNetworkPolicyRequest struct {
 	TemplateNetworkPolicy           *v11.NetworkPolicyV1 `protobuf:"bytes,7,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
 	TemplateNetworkPolicyGeneration uint64               `protobuf:"varint,8,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
 	TemplateNetworkPolicyAuthority  v11.PolicyAuthority  `protobuf:"varint,9,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
-	unknownFields                   protoimpl.UnknownFields
-	sizeCache                       protoimpl.SizeCache
+	// The policy reference of the policy the caller asks for, as
+	// `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
+	// unless it matches the policy the request decodes to: the override with
+	// the request's authority and the generation it would be stored at, or for
+	// an inheriting sandbox the expected template default above. A cluster
+	// override is stored at policy_generation. With 0, Sandbox Manager picks
+	// the generation, the stored one when the override is unchanged and the
+	// next one otherwise, so a guarded cluster override sets policy_generation.
+	// A match admits the update; it doesn't
+	// mean that policy is kept. Sandbox Manager still keeps a newer cluster
+	// generation or a locally owned override, answering SKIP with that policy
+	// as effective_policy, and an inheriting sandbox takes the default Sandbox
+	// Manager serves once it meets the expected one, which can be newer or
+	// owned locally. applied_policy_ref reports what the gateway installed.
+	// Empty means unguarded: such an update is refused when the sandbox's
+	// current or proposed policy has forward rules, unless it changes nothing.
+	ExpectedPolicyRef string `protobuf:"bytes,10,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SetNetworkPolicyRequest) Reset() {
@@ -10978,6 +10995,13 @@ func (x *SetNetworkPolicyRequest) GetTemplateNetworkPolicyAuthority() v11.Policy
 	return v11.PolicyAuthority(0)
 }
 
+func (x *SetNetworkPolicyRequest) GetExpectedPolicyRef() string {
+	if x != nil {
+		return x.ExpectedPolicyRef
+	}
+	return ""
+}
+
 type SetNetworkPolicyResponse struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	EffectivePolicy *v11.NetworkPolicyV1   `protobuf:"bytes,1,opt,name=effective_policy,json=effectivePolicy,proto3" json:"effective_policy,omitempty"`
@@ -10989,8 +11013,13 @@ type SetNetworkPolicyResponse struct {
 	AppliedSource       v11.NetworkPolicySource        `protobuf:"varint,6,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
 	ApplyDecision       v11.NetworkPolicyApplyDecision `protobuf:"varint,7,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
 	Authority           v11.PolicyAuthority            `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The policy reference the sandbox's current net-gateway installed and
+	// checked against its digest, recorded with applied_generation. Empty when
+	// no such gateway has confirmed one. After a synchronous update, the
+	// reference just confirmed.
+	AppliedPolicyRef string `protobuf:"bytes,10,opt,name=applied_policy_ref,json=appliedPolicyRef,proto3" json:"applied_policy_ref,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SetNetworkPolicyResponse) Reset() {
@@ -11077,6 +11106,13 @@ func (x *SetNetworkPolicyResponse) GetAuthority() v11.PolicyAuthority {
 		return x.Authority
 	}
 	return v11.PolicyAuthority(0)
+}
+
+func (x *SetNetworkPolicyResponse) GetAppliedPolicyRef() string {
+	if x != nil {
+		return x.AppliedPolicyRef
+	}
+	return ""
 }
 
 type TemplateNetworkPolicyUpdatedRequest struct {
@@ -11887,8 +11923,10 @@ type NetworkPolicyDetail struct {
 	AppliedGeneration   uint64                  `protobuf:"varint,6,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
 	AppliedSource       v11.NetworkPolicySource `protobuf:"varint,7,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
 	Authority           v11.PolicyAuthority     `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// As SetNetworkPolicyResponse.applied_policy_ref.
+	AppliedPolicyRef string `protobuf:"bytes,9,opt,name=applied_policy_ref,json=appliedPolicyRef,proto3" json:"applied_policy_ref,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *NetworkPolicyDetail) Reset() {
@@ -11975,6 +12013,13 @@ func (x *NetworkPolicyDetail) GetAuthority() v11.PolicyAuthority {
 		return x.Authority
 	}
 	return v11.PolicyAuthority(0)
+}
+
+func (x *NetworkPolicyDetail) GetAppliedPolicyRef() string {
+	if x != nil {
+		return x.AppliedPolicyRef
+	}
+	return ""
 }
 
 type PrepareTeardownSuspendRequest struct {
@@ -14791,7 +14836,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\vsandbox_ids\x18\x01 \x03(\tR\n" +
 	"sandboxIds\"e\n" +
 	"\x18GetNetworkPolicyResponse\x12I\n" +
-	"\bpolicies\x18\x01 \x03(\v2-.space.sandbox.manager.v1.NetworkPolicyDetailR\bpolicies\"\x87\x05\n" +
+	"\bpolicies\x18\x01 \x03(\v2-.space.sandbox.manager.v1.NetworkPolicyDetailR\bpolicies\"\xb7\x05\n" +
 	"\x17SetNetworkPolicyRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12A\n" +
@@ -14802,9 +14847,11 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0fsync_to_gateway\x18\x06 \x01(\bR\rsyncToGateway\x12a\n" +
 	"\x17template_network_policy\x18\a \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x01R\x15templateNetworkPolicy\x88\x01\x01\x12K\n" +
 	"\"template_network_policy_generation\x18\b \x01(\x04R\x1ftemplateNetworkPolicyGeneration\x12o\n" +
-	"!template_network_policy_authority\x18\t \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x1etemplateNetworkPolicyAuthorityB\t\n" +
+	"!template_network_policy_authority\x18\t \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x1etemplateNetworkPolicyAuthority\x12.\n" +
+	"\x13expected_policy_ref\x18\n" +
+	" \x01(\tR\x11expectedPolicyRefB\t\n" +
 	"\a_policyB\x1a\n" +
-	"\x18_template_network_policy\"\x9e\x04\n" +
+	"\x18_template_network_policy\"\xcc\x04\n" +
 	"\x18SetNetworkPolicyResponse\x12O\n" +
 	"\x10effective_policy\x18\x01 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x0feffectivePolicy\x12\x1c\n" +
 	"\tinherited\x18\x02 \x01(\bR\tinherited\x12'\n" +
@@ -14813,7 +14860,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12applied_generation\x18\x05 \x01(\x04R\x11appliedGeneration\x12O\n" +
 	"\x0eapplied_source\x18\x06 \x01(\x0e2(.space.net.policy.v1.NetworkPolicySourceR\rappliedSource\x12V\n" +
 	"\x0eapply_decision\x18\a \x01(\x0e2/.space.net.policy.v1.NetworkPolicyApplyDecisionR\rapplyDecision\x12B\n" +
-	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthorityJ\x04\b\t\x10\n" +
+	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12,\n" +
+	"\x12applied_policy_ref\x18\n" +
+	" \x01(\tR\x10appliedPolicyRefJ\x04\b\t\x10\n" +
 	"R\x15applied_synchronously\"\xe3\x01\n" +
 	"#TemplateNetworkPolicyUpdatedRequest\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12<\n" +
@@ -14888,7 +14937,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x11cgroup_memory_mib\x18\x03 \x01(\x04R\x0fcgroupMemoryMib\x12/\n" +
 	"\x14guest_memory_max_mib\x18\x04 \x01(\rR\x11guestMemoryMaxMib\x121\n" +
 	"\x15cgroup_memory_max_mib\x18\x05 \x01(\x04R\x12cgroupMemoryMaxMib\x12.\n" +
-	"\x13memory_headroom_mib\x18\x06 \x01(\x04R\x11memoryHeadroomMib\"\xc3\x03\n" +
+	"\x13memory_headroom_mib\x18\x06 \x01(\x04R\x11memoryHeadroomMib\"\xf1\x03\n" +
 	"\x13NetworkPolicyDetail\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12O\n" +
@@ -14898,7 +14947,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x14effective_generation\x18\x05 \x01(\x04R\x13effectiveGeneration\x12-\n" +
 	"\x12applied_generation\x18\x06 \x01(\x04R\x11appliedGeneration\x12O\n" +
 	"\x0eapplied_source\x18\a \x01(\x0e2(.space.net.policy.v1.NetworkPolicySourceR\rappliedSource\x12B\n" +
-	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\"\xba\x01\n" +
+	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12,\n" +
+	"\x12applied_policy_ref\x18\t \x01(\tR\x10appliedPolicyRef\"\xba\x01\n" +
 	"\x1dPrepareTeardownSuspendRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x121\n" +

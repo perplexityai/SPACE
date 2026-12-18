@@ -3294,6 +3294,7 @@ fn network_policy_override_round_trips_and_can_clear() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3323,6 +3324,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3341,6 +3343,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3356,6 +3359,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3371,6 +3375,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3389,6 +3394,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3401,6 +3407,7 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3585,6 +3592,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Skip);
@@ -3603,6 +3611,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3621,6 +3630,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -3636,6 +3646,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Skip);
@@ -3651,6 +3662,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
@@ -3666,6 +3678,7 @@ fn network_policy_source_changes_cannot_roll_back_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
 
@@ -4144,6 +4157,7 @@ fn broken_network_policy_override_can_be_healed_by_bumping_generation() {
         PolicyAuthority::Cluster,
         false,
         false,
+        ForwardRulesWrite::Guarded,
     )
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Apply);
@@ -10611,6 +10625,7 @@ mod state_write_table;
 mod stopped_artifact_pin;
 mod test_fixture_reads;
 mod thin_writer_coverage;
+mod unguarded_network_policy_change;
 mod update_state_from;
 mod update_state_matrix;
 

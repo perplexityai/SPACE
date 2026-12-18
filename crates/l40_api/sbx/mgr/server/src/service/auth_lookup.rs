@@ -1194,7 +1194,18 @@ impl SandboxManagerService {
                 false,
             ));
         }
+        self.inherited_network_policy(sandbox, template_default)
+            .await
+    }
 
+    /// The policy `sandbox` has, or would have, without an override: the
+    /// template's default, or deny-all for an orphan. `template_default`, when
+    /// given, is taken instead of looking the default up.
+    pub(super) async fn inherited_network_policy(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+        template_default: Option<EffectiveNetworkPolicy>,
+    ) -> Result<EffectiveNetworkPolicy, Status> {
         if sandbox_is_orphaned(sandbox) {
             return Ok(EffectiveNetworkPolicy::new(
                 NetworkPolicyV1::deny_all(),

@@ -5199,6 +5199,7 @@ pub(crate) mod service_tests {
                 PolicyAuthority::Cluster,
                 false,
                 false,
+                crate::db::ForwardRulesWrite::Guarded,
             )
             .unwrap()
             .decision

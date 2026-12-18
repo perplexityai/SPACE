@@ -435,6 +435,7 @@ fn local_sandbox_policy(
         applied_generation: generation,
         applied_source: applied_source as i32,
         authority: PolicyAuthority::Cluster.as_proto_i32(),
+        applied_policy_ref: String::new(),
     }
 }
 

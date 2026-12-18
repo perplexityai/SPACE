@@ -21,6 +21,19 @@ fn template_policy_dependency_survives_forwarded_grpc_trailers() {
 }
 
 #[test]
+fn policy_ref_mismatch_survives_grpc_trailers_and_keeps_its_code() {
+    let refused = tonic::Status::failed_precondition("policy reference differs");
+    assert!(!is_policy_ref_mismatch(&refused));
+    let marked = policy_ref_mismatch_status(refused);
+    let mut trailers = tonic::codegen::http::HeaderMap::new();
+    marked.add_header(&mut trailers).unwrap();
+    let decoded = tonic::Status::from_header_map(&trailers).unwrap();
+    assert!(is_policy_ref_mismatch(&decoded));
+    assert!(!is_template_policy_dependency(&decoded));
+    assert_eq!(decoded.code(), tonic::Code::FailedPrecondition);
+}
+
+#[test]
 fn stop_not_admitted_survives_grpc_trailers_and_keeps_its_code() {
     let dropped = tonic::Status::unavailable("transport is closing");
     assert!(!is_stop_not_admitted(&dropped));

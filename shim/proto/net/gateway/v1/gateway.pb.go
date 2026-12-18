@@ -898,8 +898,11 @@ type RefreshNetworkPolicyResponse struct {
 	InterceptionReadiness InterceptionReadiness `protobuf:"varint,8,opt,name=interception_readiness,json=interceptionReadiness,proto3,enum=space.net.gateway.v1.InterceptionReadiness" json:"interception_readiness,omitempty"`
 	// Whether this gateway enforces egress forward rules, as in GetStats.
 	SupportsEgressForwardRules bool `protobuf:"varint,9,opt,name=supports_egress_forward_rules,json=supportsEgressForwardRules,proto3" json:"supports_egress_forward_rules,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// Whether this gateway installs a policy only if it matches the digest in
+	// its reference, as in GetNetworkPolicyResponse.
+	VerifiesPolicyDigest bool `protobuf:"varint,10,opt,name=verifies_policy_digest,json=verifiesPolicyDigest,proto3" json:"verifies_policy_digest,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *RefreshNetworkPolicyResponse) Reset() {
@@ -977,6 +980,13 @@ func (x *RefreshNetworkPolicyResponse) GetInterceptionReadiness() InterceptionRe
 func (x *RefreshNetworkPolicyResponse) GetSupportsEgressForwardRules() bool {
 	if x != nil {
 		return x.SupportsEgressForwardRules
+	}
+	return false
+}
+
+func (x *RefreshNetworkPolicyResponse) GetVerifiesPolicyDigest() bool {
+	if x != nil {
+		return x.VerifiesPolicyDigest
 	}
 	return false
 }
@@ -1892,7 +1902,7 @@ const file_net_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x1bRefreshNetworkPolicyRequest\x12.\n" +
 	"\x13expected_policy_ref\x18\x01 \x01(\tR\x11expectedPolicyRef\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12P\n" +
-	"%unless_enforcing_egress_forward_rules\x18\x04 \x01(\bR!unlessEnforcingEgressForwardRulesJ\x04\b\x03\x10\x04R\x1cexpected_compiled_policy_ref\"\xa6\x04\n" +
+	"%unless_enforcing_egress_forward_rules\x18\x04 \x01(\bR!unlessEnforcingEgressForwardRulesJ\x04\b\x03\x10\x04R\x1cexpected_compiled_policy_ref\"\xdc\x04\n" +
 	"\x1cRefreshNetworkPolicyResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".space.net.gateway.v1.NetworkStateR\x05state\x120\n" +
 	"\x14installed_policy_ref\x18\x02 \x01(\tR\x12installedPolicyRef\x12\x1d\n" +
@@ -1901,7 +1911,9 @@ const file_net_gateway_v1_gateway_proto_rawDesc = "" +
 	"\x0flast_error_kind\x18\x04 \x01(\x0e2,.space.net.gateway.v1.NetworkPolicyErrorKindR\rlastErrorKind\x12D\n" +
 	"\x1econsecutive_hydration_failures\x18\x05 \x01(\x04R\x1cconsecutiveHydrationFailures\x12b\n" +
 	"\x16interception_readiness\x18\b \x01(\x0e2+.space.net.gateway.v1.InterceptionReadinessR\x15interceptionReadiness\x12A\n" +
-	"\x1dsupports_egress_forward_rules\x18\t \x01(\bR\x1asupportsEgressForwardRulesJ\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x1dinstalled_compiled_policy_refR\rtraffic_ready\".\n" +
+	"\x1dsupports_egress_forward_rules\x18\t \x01(\bR\x1asupportsEgressForwardRules\x124\n" +
+	"\x16verifies_policy_digest\x18\n" +
+	" \x01(\bR\x14verifiesPolicyDigestJ\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x1dinstalled_compiled_policy_refR\rtraffic_ready\".\n" +
 	"\x14SetNoIdentityRequest\x12\x16\n" +
 	"\x06reason\x18\x01 \x01(\tR\x06reason\"\xbe\x02\n" +
 	"\x15SetNoIdentityResponse\x128\n" +
