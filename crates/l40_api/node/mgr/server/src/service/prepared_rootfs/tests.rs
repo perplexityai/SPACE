@@ -122,15 +122,30 @@ async fn oversized_external_rootfs_is_rejected_before_reservation_or_marker(
     assert!(!fixture.rootfs_path.parent().unwrap().exists());
 }
 
+struct ReleaseOnDrop(Arc<ReservePause>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct SignalExitedOnDrop(Arc<ReservePause>);
+
+impl Drop for SignalExitedOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_worker_exited();
+    }
+}
+
 fn observe_runtime_progress(
     pause: Arc<ReservePause>,
     progressed: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<bool> {
     std::thread::spawn(move || {
+        let _release = ReleaseOnDrop(Arc::clone(&pause));
         pause.wait_entered();
-        let progressed = progressed.recv_timeout(Duration::from_secs(1)).is_ok();
-        pause.release();
-        progressed
+        progressed.recv_timeout(Duration::from_secs(1)).is_ok()
     })
 }
 
@@ -144,12 +159,15 @@ async fn concurrent_reserve_waits_for_the_first_handoff_claim(
     fixture.reservations.reserve_pause = Some(Arc::clone(&pause));
 
     std::thread::scope(|scope| {
+        let release_guard = ReleaseOnDrop(Arc::clone(&pause));
         let reservations = &fixture.reservations;
         let disk_admission = &fixture.disk_admission;
         let sandbox_id = fixture.sandbox_id;
         let rootfs_path = &fixture.rootfs_path;
         let (first_tx, first_rx) = mpsc::channel();
+        let worker_pause = Arc::clone(&pause);
         scope.spawn(move || {
+            let _exited = SignalExitedOnDrop(worker_pause);
             first_tx
                 .send(reservations.reserve(disk_admission, sandbox_id, rootfs_path, 1))
                 .unwrap();
@@ -164,7 +182,7 @@ async fn concurrent_reserve_waits_for_the_first_handoff_claim(
         });
         let second_returned_early = second_rx.recv_timeout(Duration::from_millis(100)).ok();
         let returned_early = second_returned_early.is_some();
-        pause.release();
+        drop(release_guard);
 
         first_rx.recv().unwrap().unwrap();
         match second_returned_early {
@@ -230,12 +248,6 @@ async fn cancelling_reserve_retains_artifact_lock_until_blocking_work_finishes(
     let artifact_lock = Arc::new(tokio::sync::Mutex::new(()));
     let artifact_guard = Arc::clone(&artifact_lock).lock_owned().await;
 
-    struct ReleaseOnDrop(Arc<ReservePause>);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
     let release_guard = ReleaseOnDrop(Arc::clone(&pause));
 
     let reservations = fixture.reservations.clone();
@@ -347,12 +359,15 @@ async fn commit_rejects_a_handoff_removed_after_rootfs_validation(
     fixture.reservations.commit_pause = Some(Arc::clone(&pause));
 
     let status = std::thread::scope(|scope| {
+        let release_guard = ReleaseOnDrop(Arc::clone(&pause));
         let reservations = &fixture.reservations;
         let disk_admission = &fixture.disk_admission;
         let sandbox_id = fixture.sandbox_id;
         let rootfs_path = &fixture.rootfs_path;
         let (complete_tx, complete_rx) = mpsc::channel();
+        let worker_pause = Arc::clone(&pause);
         scope.spawn(move || {
+            let _exited = SignalExitedOnDrop(worker_pause);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -375,7 +390,7 @@ async fn commit_rejects_a_handoff_removed_after_rootfs_validation(
                 .join(IN_PROGRESS_MARKER),
         )
         .unwrap();
-        pause.release();
+        drop(release_guard);
         complete_rx.recv().unwrap().unwrap_err()
     });
 

@@ -114,7 +114,8 @@ fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
 #[test]
 fn an_in_progress_prepared_rootfs_refuses_attempt_clone_before_publishing() {
     let temp = tempfile::tempdir().unwrap();
-    let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let (instance, snapshots) = (root.join("instance"), root.join("snapshots"));
     std::fs::create_dir(&instance).unwrap();
     std::fs::write(instance.join(".space-prepared-rootfs-in-progress"), "64\n").unwrap();
     let attempt = super::super::launch_source::AttemptDisk::parse(
@@ -125,19 +126,27 @@ fn an_in_progress_prepared_rootfs_refuses_attempt_clone_before_publishing() {
     .snapshot_name();
     let refused = capture_idle(&instance, &snapshots, attempt.as_ref(), true, false).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused
+            .message()
+            .contains("prepared rootfs is still being assembled"),
+        "{refused}"
+    );
     assert!(!snapshots.exists(), "nothing was created or published");
 }
 
 #[tokio::test]
 async fn create_btrfs_snapshot_refuses_attempt_clone_while_prepared_rootfs_reservation_is_active() {
     use crate::service::tests::service_tests::{root_request, service_for_unit_tests};
+    use pplx_space_node_mgr_client::execution_fence::ExecutionFence;
+    use pplx_space_sandbox_model::SandboxActivationAttemptId;
 
     let service = service_for_unit_tests().await;
     service.attempt_disk_gate.set_open(true);
     let sandbox_id = SandboxId::new();
     let temp = tempfile::tempdir().unwrap();
-    let rootfs = temp
-        .path()
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let rootfs = root
         .join(sandbox_id.to_string())
         .join("instance/rootfs.ext4");
     service
@@ -157,16 +166,23 @@ async fn create_btrfs_snapshot_refuses_attempt_clone_while_prepared_rootfs_reser
     )
     .unwrap()
     .snapshot_name();
+    let fence = ExecutionFence::new(SandboxActivationAttemptId::new(), None);
     let refused = service
         .create_btrfs_snapshot(root_request(CreateBtrfsSnapshotRequest {
             sandbox_id: sandbox_id.to_string(),
             snapshot_name: attempt_name,
             writable: true,
-            execution_fence: None,
+            execution_fence: Some(fence.into()),
         }))
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused
+            .message()
+            .contains("prepared rootfs is still being assembled"),
+        "{refused}"
+    );
 
     // The external builder's identical ReservePreparedRootfs retry still recovers its path.
     let recovered = service
@@ -174,10 +190,10 @@ async fn create_btrfs_snapshot_refuses_attempt_clone_while_prepared_rootfs_reser
         .reserve_on_blocking_pool(
             std::sync::Arc::clone(&service.disk_admission),
             sandbox_id,
-            rootfs,
+            rootfs.clone(),
             1,
         )
         .await
         .unwrap();
-    assert!(recovered.ends_with("instance/rootfs.ext4"));
+    assert_eq!(recovered, rootfs);
 }

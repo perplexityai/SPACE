@@ -1582,22 +1582,28 @@ impl NetworkPool {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn mark_lease_unadopted_for_test(&self, lease: &SlotInfo) {
-        self.startup_leases.lock().unwrap().insert(LeaseKey {
-            slot_id: lease.slot,
-            generation: lease.generation,
-            sandbox_id: lease.sandbox_id.clone(),
-        });
+        self.startup_leases
+            .lock()
+            .expect("startup_leases lock poisoned")
+            .insert(LeaseKey {
+                slot_id: lease.slot,
+                generation: lease.generation,
+                sandbox_id: lease.sandbox_id.clone(),
+            });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn is_lease_unadopted_for_test(&self, lease: &SlotInfo) -> bool {
-        self.startup_leases.lock().unwrap().contains(&LeaseKey {
-            slot_id: lease.slot,
-            generation: lease.generation,
-            sandbox_id: lease.sandbox_id.clone(),
-        })
+        self.startup_leases
+            .lock()
+            .expect("startup_leases lock poisoned")
+            .contains(&LeaseKey {
+                slot_id: lease.slot,
+                generation: lease.generation,
+                sandbox_id: lease.sandbox_id.clone(),
+            })
     }
 
     pub fn set_pid(&self, sandbox_id: &str, pid: u32) -> Result<(), String> {

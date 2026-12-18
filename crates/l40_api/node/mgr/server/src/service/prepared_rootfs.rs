@@ -132,10 +132,18 @@ pub(super) struct PreparedRootfsReservations {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReservePauseState {
+    Waiting,
+    Entered,
+    WorkerExited,
+}
+
+#[cfg(test)]
 struct ReservePause {
     armed: AtomicBool,
     entered: Condvar,
-    entered_flag: Mutex<bool>,
+    state: Mutex<ReservePauseState>,
     entered_notify: tokio::sync::Notify,
     release: Condvar,
     released_flag: Mutex<bool>,
@@ -147,7 +155,7 @@ impl ReservePause {
         Self {
             armed: AtomicBool::new(true),
             entered: Condvar::new(),
-            entered_flag: Mutex::new(false),
+            state: Mutex::new(ReservePauseState::Waiting),
             entered_notify: tokio::sync::Notify::new(),
             release: Condvar::new(),
             released_flag: Mutex::new(false),
@@ -157,8 +165,8 @@ impl ReservePause {
     fn pause_once(&self) {
         if self.armed.swap(false, Ordering::AcqRel) {
             {
-                let mut flag = self.entered_flag.lock().unwrap();
-                *flag = true;
+                let mut state = self.state.lock().unwrap();
+                *state = ReservePauseState::Entered;
                 self.entered.notify_all();
             }
             self.entered_notify.notify_waiters();
@@ -169,21 +177,42 @@ impl ReservePause {
         }
     }
 
-    fn wait_entered(&self) {
-        let mut flag = self.entered_flag.lock().unwrap();
-        while !*flag {
-            flag = self.entered.wait(flag).unwrap();
+    fn mark_worker_exited(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state == ReservePauseState::Waiting {
+            *state = ReservePauseState::WorkerExited;
+            self.entered.notify_all();
+            self.entered_notify.notify_waiters();
         }
+    }
+
+    fn wait_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        while *state == ReservePauseState::Waiting {
+            state = self.entered.wait(state).unwrap();
+        }
+        assert!(
+            *state == ReservePauseState::Entered,
+            "worker exited before reaching ReservePause"
+        );
     }
 
     async fn wait_entered_async(&self) {
         let notified = self.entered_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if *self.entered_flag.lock().unwrap() {
+        if *self.state.lock().unwrap() != ReservePauseState::Waiting {
+            assert!(
+                *self.state.lock().unwrap() == ReservePauseState::Entered,
+                "worker exited before reaching ReservePause"
+            );
             return;
         }
         notified.await;
+        assert!(
+            *self.state.lock().unwrap() == ReservePauseState::Entered,
+            "worker exited before reaching ReservePause"
+        );
     }
 
     fn release(&self) {
