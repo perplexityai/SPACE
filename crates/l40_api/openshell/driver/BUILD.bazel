@@ -32,9 +32,12 @@ space_rust_test(
     name = "unit_test",
     srcs = [
         "src/capabilities.rs",
+        "src/capabilities/tests.rs",
         "src/config.rs",
+        "src/config/tests.rs",
         "src/lib.rs",
         "src/server.rs",
+        "src/server/tests.rs",
         "src/service.rs",
     ],
     aliases = {
