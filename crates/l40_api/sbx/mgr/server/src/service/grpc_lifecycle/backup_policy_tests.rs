@@ -1822,62 +1822,6 @@ async fn an_inheritor_recorded_as_locally_owned_still_waits_for_the_expected_def
     drain_service_tasks(&service).await;
 }
 
-/// node-controller sends the same clear on every full pass, about a minute
-/// apart. While every Template Manager lookup outlasts Sandbox Manager's
-/// five-second wait, each send is refused with the dependency status within
-/// that wait and the override stays; a send joins the lookup still running
-/// rather than starting another. The first send after the lookup completes
-/// lets the override go with its result, however long it took.
-#[tokio::test(start_paused = true)]
-async fn a_clear_resent_through_a_slow_lookup_lets_the_override_go_once_it_is_in() {
-    use std::time::Duration;
-    for lookup in [6, 20, 150].map(Duration::from_secs) {
-        let template_manager =
-            Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
-        let (service, id) = override_with_cached_default(template_manager.clone()).await;
-        let started = tokio::time::Instant::now();
-        let mut send_at = started;
-        while send_at < started + lookup {
-            tokio::time::sleep_until(send_at).await;
-            let error = service
-                .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
-                .await
-                .expect_err("the lookup is still running");
-            assert!(
-                pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
-                "{lookup:?}: {error}"
-            );
-            assert!(send_at.elapsed() <= Duration::from_secs(5), "{lookup:?}");
-            assert!(
-                service
-                    .lookup_sandbox(&id)
-                    .unwrap()
-                    .network_policy_override
-                    .is_some(),
-                "{lookup:?}"
-            );
-            send_at += Duration::from_secs(60);
-        }
-
-        tokio::time::sleep_until(send_at).await;
-        service
-            .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
-            .await
-            .unwrap_or_else(|error| panic!("{lookup:?}: the lookup is in: {error}"));
-
-        assert!(
-            service
-                .lookup_sandbox(&id)
-                .unwrap()
-                .network_policy_override
-                .is_none(),
-            "{lookup:?}"
-        );
-        assert_eq!(template_manager.lookups().len(), 1, "{lookup:?}");
-        drain_service_tasks(&service).await;
-    }
-}
-
 /// A clear checks the cached default, as Create and pool adoption do, and so
 /// does an update sent again for a sandbox that already inherits. After an
 /// owner change whose notification hasn't arrived, the cached default answers

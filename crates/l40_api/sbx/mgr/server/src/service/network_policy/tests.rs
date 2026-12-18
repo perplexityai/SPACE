@@ -247,7 +247,6 @@ async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims(
             .complete_fetch(
                 "seed".to_string(),
                 &old_claim,
-                false,
                 Ok(EffectiveNetworkPolicy::new(
                     NetworkPolicyV1::allow_all(),
                     100,
@@ -770,45 +769,42 @@ async fn forward_rule_policy_capability_matches_what_the_decoder_accepts() {
     assert_eq!(status, expected as i32);
 }
 
-/// A caller that waits for a fetch slot and then for a fetch gives up after
-/// five seconds in all, even when the fetch alone is quicker. Its default is
-/// kept as long as any other a caller gave up on, so a read a minute later
-/// finds it rather than fetching again.
+/// A fetch that outlasted its caller's wait is cached for the same thirty
+/// seconds as any other, so a template change whose notification is late is
+/// served no longer than usual.
 #[tokio::test(start_paused = true)]
-async fn a_default_its_caller_gave_up_on_while_waiting_for_a_slot_is_kept() {
+async fn a_default_its_caller_gave_up_on_expires_like_any_other() {
     use std::time::Duration;
     let cache = refusing_cache().0;
-    let slots = Arc::clone(&cache.fetch_slots)
-        .acquire_many_owned(TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY as u32)
-        .await
-        .unwrap();
     let started = tokio::time::Instant::now();
-    let mut gave_up = Box::pin(cache.get_or_fetch_with("seed", |_| async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        Ok(EffectiveNetworkPolicy::new(
-            NetworkPolicyV1::deny_all(),
-            4,
-            crate::db::PolicyAuthority::Cluster,
-            true,
-        ))
-    }));
-    assert!(futures_util::poll!(&mut gave_up).is_pending());
-    tokio::time::sleep_until(started + Duration::from_secs(4)).await;
-    drop(slots);
-    assert_eq!(
-        gave_up.await.unwrap_err().code(),
-        tonic::Code::DeadlineExceeded
-    );
-    tokio::time::sleep_until(started + Duration::from_secs(60)).await;
-
-    let kept = cache
+    let gave_up = cache
         .get_or_fetch_with("seed", |_| async move {
-            Err(Status::internal("the kept default answers"))
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(EffectiveNetworkPolicy::new(
+                NetworkPolicyV1::allow_all(),
+                4,
+                crate::db::PolicyAuthority::Cluster,
+                true,
+            ))
+        })
+        .await;
+    assert_eq!(gave_up.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+    tokio::time::sleep_until(started + Duration::from_secs(7) + TEMPLATE_NETWORK_POLICY_CACHE_TTL)
+        .await;
+
+    let refetched = cache
+        .get_or_fetch_with("seed", |_| async move {
+            Ok(EffectiveNetworkPolicy::new(
+                NetworkPolicyV1::deny_all(),
+                5,
+                crate::db::PolicyAuthority::Cluster,
+                true,
+            ))
         })
         .await
-        .expect("the default fetched for the caller that gave up is kept");
+        .expect("an expired default is fetched again");
 
-    assert_eq!(kept.generation, 4);
+    assert_eq!(refetched.generation, 5);
     cache.task_tracker.close();
     cache.task_tracker.wait().await;
 }
