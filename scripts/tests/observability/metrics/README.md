@@ -76,8 +76,8 @@ exact audit ledger. The emission loop should continue throughout.
 
 ## Configuration and semantics
 
-- Images are version **and digest** pinned: Collector Contrib **0.161.0**,
-  Prometheus **3.14.0**. See the deployable metrics chart's `values.yaml`.
+- Images are version **and digest** pinned: Collector Contrib **0.167.0**,
+  Prometheus **3.14.0**. See the common and metrics charts' `values.yaml` files.
 - Collector's `delta_to_cumulative` is **alpha**. One replica, Recreate strategy,
   **10,000 streams**, **2m stale eviction**. State is memory-only: restart,
   eviction or load-balanced replicas can introduce counter/histogram resets.

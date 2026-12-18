@@ -89,8 +89,8 @@ Installing this release requires no fixture build or validation scripts.
 
 ## Versions, limits and semantics
 
-- Collector Contrib **0.161.0**, Tempo **3.0.3**, both digest-pinned in the
-  chart's `values.yaml`. Storage, scheduling, retention and network policy are
+- Collector Contrib **0.167.0**, Tempo **3.0.3**, digest-pinned in the common
+  and traces charts respectively. Storage, scheduling, retention and network policy are
   chart values; this harness only supplies the Kind overlay. Tempo runs monolithic `-target=all`, with no Kafka or object
   store. Official [single-binary guidance](https://grafana.com/docs/tempo/latest/set-up-for-tracing/setup-tempo/deploy/locally/linux/),
   [configuration](https://grafana.com/docs/tempo/latest/configuration/),

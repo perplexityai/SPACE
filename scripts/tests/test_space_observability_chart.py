@@ -160,6 +160,20 @@ def test_otlp_requires_a_cluster_name() -> None:
     assert "global.observability.cluster" in result.stderr
 
 
+def test_collectors_share_the_pinned_image_and_kind_preload_tag() -> None:
+    image = yaml.safe_load((CHARTS / "common/values.yaml").read_text())["images"]["collector"]
+    tag, digest = image.split("@sha256:")
+    assert len(bytes.fromhex(digest)) == 32
+    docs = by_kind(documents(*OTLP))
+    for workload in (("DaemonSet", "node-collector"), ("Deployment", "collector")):
+        (collector,) = docs[workload]["spec"]["template"]["spec"]["containers"]
+        assert collector["image"] == image
+    # Kind preloads the digest under its tag. A stale tag pulls a different image.
+    for chart in ("metrics", "traces"):
+        profile = yaml.safe_load((CHARTS / chart / "profiles/kind.yaml").read_text())
+        assert profile["images"]["collector"] == tag
+
+
 def test_otlp_composes_one_gateway_and_every_backend() -> None:
     docs = by_kind(documents(*OTLP))
     deployments = {name for kind, name in docs if kind == "Deployment"}

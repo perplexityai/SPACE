@@ -83,7 +83,7 @@ docker.io/library/python:3.12-slim-bookworm@sha256:2ed6491b93cd49272ee6de2b5a384
 # index in infra/space/observability/charts/*/values.yaml. The Kind profiles
 # name them by tag, and infra/space/kind/scripts/install-observability.sh loads
 # this digest into the cluster under that tag.
-otel/opentelemetry-collector-contrib:0.161.0@sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1 sha256:b5cf983651c32c3ca13f936deb51742015a54d121f388cac248923ddeb8cc9fc ghcr.io/perplexityai/space-ci-mirror:opentelemetry-collector-contrib-0.161.0
+otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0 sha256:cdae41ea60d3fda9039c190dfa63a520258087b16cfaef4aae5e4777ba739a5f ghcr.io/perplexityai/space-ci-mirror:opentelemetry-collector-contrib-0.167.0
 prom/prometheus:v3.14.0@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0 sha256:e906cef998316bbe319f98711e1b4d8613ad37e14b08ff831d7036e77b7464f9 ghcr.io/perplexityai/space-ci-mirror:prometheus-v3.14.0
 grafana/tempo:3.0.3@sha256:0296560ac66f8a3600d7fb3014a52c189d4d9c3549ad6ff441bf2409855d68d5 sha256:05321ebf1f191fde34282b3dc86e68f511d489133df7963cd1670a2e1e11b33c ghcr.io/perplexityai/space-ci-mirror:tempo-3.0.3
 grafana/loki:3.7.8@sha256:1107dd5274e0ada47e42472b7a7e71f3b2a2fe878878108f3e2f9e51528f0193 sha256:81a6802ec4bd1b88c564494f06376889ed022998a188826190d26d2754ac2aae ghcr.io/perplexityai/space-ci-mirror:loki-3.7.8
