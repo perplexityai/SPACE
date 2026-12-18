@@ -119,6 +119,38 @@ fn growth_counts_increases_and_rebaselines_after_a_reset() {
             (LocalEvents, "oom_group_kill", 20),
         ]
     );
+    // A counter at zero is a baseline like any other, and a counter that fell
+    // to zero records no growth.
+    let hierarchical = |events: CgroupMemoryEvents| {
+        cumulative_counters(&CgroupMemoryState {
+            events,
+            ..CgroupMemoryState::default()
+        })
+    };
+    let before = CgroupMemoryEvents {
+        low: 0,
+        high: 0,
+        max: 0,
+        oom: 3,
+        oom_kill: 2,
+        oom_group_kill: 0,
+    };
+    let after = CgroupMemoryEvents {
+        low: 2,
+        high: 1,
+        max: 0,
+        oom: 0,
+        oom_kill: 0,
+        oom_group_kill: 4,
+    };
+    assert_eq!(
+        growth(&hierarchical(before), &hierarchical(after)),
+        [
+            (Events, "low", 2),
+            (Events, "high", 1),
+            (Events, "oom_group_kill", 4)
+        ]
+    );
     // A counter that appears only in the current reading has no baseline.
     let without = reading(2, None, None);
     assert_eq!(growth(&without, &reading(2, Some(4), Some(9))), []);

@@ -1436,18 +1436,25 @@ the gauges across restarts as described for `events_cumulative` under
 `memory.events` is hierarchical: unless cgroup2 is mounted with
 `memory_localevents`, the parent's `max` count includes every VM or sidecar
 cgroup that reached its own `memory.max`. `memory.events.local` counts only
-the parent reaching its own limit. A rising `events{event:max}` with a flat
-`local_events{event:max}` therefore means child cgroups are at their caps, not
-the parent. The `memory.stat` counters are hierarchical too and include
-descendants that have since been removed. `pgscan_direct` counts direct
-reclaim of the subtree's memory whatever triggered it: a cgroup in the
+the parent reaching its own limit. Node-manager reads `memory.events` before
+`memory.events.local`, so a parent limit hit between the two reads can show in
+`local_events` one poll before `events`, and a single interval can diverge.
+`events{event:max}` rising across several polls while
+`local_events{event:max}` is emitted and stays flat suggests child cgroups are
+at their caps, not the parent. The `memory.stat` counters are hierarchical too
+and include descendants that have since been removed. `pgscan_direct` counts
+direct reclaim of the subtree's memory whatever triggered it: a cgroup in the
 subtree at its `memory.max` or `memory.high`, the parent at its own limit, or
 the host short of free memory. `pgscan_kswapd` is the host's background
 reclaim. Compare `pgscan_direct` with `local_events{event:max}` to tell
 parent-cap reclaim from per-VM reclaim, and use the per-VM
 `sandbox.cgroup.memory.local_max_events_per_sec`, tagged by limit and age
-bucket, to see which VM cohorts reach their caps. The rate does not name a
-VM; read a suspect VM's `memory.events.local` on the worker to identify it.
+bucket, to see which VM cohorts reach their caps. The rate does not name a VM.
+To find a VM with ongoing limit pressure, read a suspect VM cgroup's
+`memory.events.local` twice on the worker and compare the `max` counts: one
+cumulative reading cannot tell recent events from old ones. The two readings
+must come from the same cgroup, not one recreated at that path, and an earlier
+interval can be attributed only with readings that bracket it.
 
 ## Guest memory in use
 
