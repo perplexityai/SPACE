@@ -121,24 +121,11 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     std::fs::create_dir(&sandbox_dir).unwrap();
     let sandbox = trusted_paths::open_directory(&sandbox_dir).unwrap();
 
-    let e0 = sample_meta(
-        *disk.sandbox_id(),
-        RuntimeKind::Firecracker,
-        vec![],
-        "seed-e0",
-    );
-    let e1 = sample_meta(
-        *disk.sandbox_id(),
-        RuntimeKind::CloudHypervisor,
-        vec![],
-        "seed-e1",
-    );
-    let e2 = sample_meta(
-        *disk.sandbox_id(),
-        RuntimeKind::CloudHypervisor,
-        vec![],
-        "seed-e2",
-    );
+    let sbx_id = *disk.sandbox_id();
+    let meta = |kind, tpl| sample_meta(sbx_id, kind, vec![], tpl);
+    let e0 = meta(RuntimeKind::Firecracker, "seed-e0");
+    let e1 = meta(RuntimeKind::CloudHypervisor, "seed-e1");
+    let e2 = meta(RuntimeKind::CloudHypervisor, "seed-e2");
     let e0_bytes = write_e0_published(&sandbox_dir, &e0);
     let clone_uuid = Uuid::now_v7();
     let other_uuid = Uuid::now_v7();
@@ -147,17 +134,14 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     let verify =
         |d: &AttemptDisk, u, e: &ExecutionMetadata| verify_for_launch_in(layout, &sandbox, d, u, e);
 
-    // Missing staging root / missing /space parent reports absent cleanly.
+    // Missing staging root / missing parent reports absent cleanly.
     let nonexistent = StagingLayout::for_test_root(Path::new("/nonexistent-space-root-9094"));
-    assert!(
-        inspect_record_phase_in(nonexistent, &disk)
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(inspect_record_phase_in(nonexistent, &disk).unwrap(), None);
     assert_precond(verify(&disk, clone_uuid, &e1.execution));
 
     // Metadata fitting Staged + public metadata.json yet exceeding 1 MiB once
     // promoted to CommitAuthorized is rejected before creating .attempt-metadata.
+    let edge_for = |c: Vec<_>| sample_meta(sbx_id, RuntimeKind::Firecracker, c, "seed-edge");
     let staged_len = |m: &SandboxArtifactMetadata| {
         serde_json::to_vec_pretty(&StagedAttemptRecord {
             attempt_id: disk.attempt_id(),
@@ -171,22 +155,12 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     let mut comps: Vec<_> = (0..7_000)
         .map(|i| kernel_component(format!("role-{i:05}")))
         .collect();
-    let mut cur = staged_len(&sample_meta(
-        *disk.sandbox_id(),
-        RuntimeKind::Firecracker,
-        comps.clone(),
-        "seed-edge",
-    ));
+    let mut cur = staged_len(&edge_for(comps.clone()));
     while cur + 180 < MAX_METADATA_BYTES {
         let base = comps.len();
         let step = ((MAX_METADATA_BYTES - 180 - cur) / 140).max(1) as usize;
         comps.extend((base..base + step).map(|i| kernel_component(format!("role-{i:05}"))));
-        cur = staged_len(&sample_meta(
-            *disk.sandbox_id(),
-            RuntimeKind::Firecracker,
-            comps.clone(),
-            "seed-edge",
-        ));
+        cur = staged_len(&edge_for(comps.clone()));
     }
     let mut rem = (MAX_METADATA_BYTES - 4).saturating_sub(cur) as usize;
     for (idx, comp) in comps.iter_mut().enumerate() {
@@ -199,12 +173,7 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
         );
         rem -= add;
     }
-    let edge_meta = sample_meta(
-        *disk.sandbox_id(),
-        RuntimeKind::Firecracker,
-        comps,
-        "seed-edge",
-    );
+    let edge_meta = edge_for(comps);
     let edge_rec = StagedAttemptRecord {
         attempt_id: disk.attempt_id(),
         clone_subvolume_uuid: clone_uuid,
@@ -221,7 +190,11 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     assert_code(stage(&disk, clone_uuid, &edge_meta), Code::InvalidArgument);
     assert!(!cache.join(STAGING_ROOT_NAME).exists());
 
-    // Crash at every staging step recovers idempotently without touching metadata.json.
+    // Crash at every staging step recovers idempotently without touching metadata.json,
+    // sweeps only the target attempt's orphan temps, and refuses launch if dir fsync fails.
+    let sibling_attempt = Uuid::parse_str("0193d1f4-6a2b-7c3d-8e4f-666666666666").unwrap();
+    let orphan_temp = format!("{STAGE_TMP_PREFIX}{}.orphan.tmp", disk.attempt_id());
+    let sibling_temp = format!("{STAGE_TMP_PREFIX}{sibling_attempt}.sibling.tmp");
     for step in [
         FailStep::ParentDirFsync,
         FailStep::Write,
@@ -242,11 +215,28 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
                 stage_in(sub_layout, &sub_sbx, &disk, clone_uuid, &e1),
                 Code::Unavailable,
             );
+            if step == FailStep::DirFsync {
+                // Record is visible after rename, but launch must still fail while dir fsync fails.
+                assert_code(
+                    verify_for_launch_in(sub_layout, &sub_sbx, &disk, clone_uuid, &e1.execution),
+                    Code::Unavailable,
+                );
+            }
+        }
+        if step == FailStep::DirFsync {
+            // Once dir fsync works, launch verification confirms durability without re-staging.
+            verify_for_launch_in(sub_layout, &sub_sbx, &disk, clone_uuid, &e1.execution).unwrap();
         }
         assert_eq!(
             std::fs::read(sub_sbx_dir.join(TARGET_METADATA_NAME)).unwrap(),
             sub_e0
         );
+        let sub_stage_dir = sub.join(STAGING_ROOT_NAME).join(SANDBOX);
+        let seeded_temps = sub_stage_dir.is_dir();
+        if seeded_temps {
+            std::fs::write(sub_stage_dir.join(&orphan_temp), b"partial").unwrap();
+            std::fs::write(sub_stage_dir.join(&sibling_temp), b"sibling").unwrap();
+        }
         stage_in(sub_layout, &sub_sbx, &disk, clone_uuid, &e1).unwrap();
         assert_eq!(
             std::fs::read(sub_sbx_dir.join(TARGET_METADATA_NAME)).unwrap(),
@@ -257,11 +247,17 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
             Some((AttemptStagePhase::Staged, clone_uuid))
         );
         verify_for_launch_in(sub_layout, &sub_sbx, &disk, clone_uuid, &e1.execution).unwrap();
-        let entries: Vec<_> = std::fs::read_dir(sub.join(STAGING_ROOT_NAME).join(SANDBOX))
+        let mut entries: Vec<_> = std::fs::read_dir(&sub_stage_dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec![format!("{}.json", disk.attempt_id())]);
+        entries.sort();
+        let mut expected = vec![format!("{}.json", disk.attempt_id())];
+        if seeded_temps {
+            expected.push(sibling_temp.clone());
+            expected.sort();
+        }
+        assert_eq!(entries, expected);
     }
 
     // Stage E1; identical retry succeeds, conflicting metadata or wrong UUID fails.
@@ -309,11 +305,28 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
         assert_precond(stage(&disk, clone_uuid, &e1));
     }
 
-    // Startup staging-root initialization succeeds when parent is absent and
-    // creates a private 0700 directory when parent exists.
+    // Missing parent reports None/Ok; symlinked or dangling parents fail closed.
     let missing_parent = cache.join("missing-parent");
+    assert_eq!(
+        inspect_record_phase_in(StagingLayout::for_test_root(&missing_parent), &disk).unwrap(),
+        None
+    );
     ensure_staging_root_if_parent_exists(StagingLayout::for_test_root(&missing_parent)).unwrap();
     assert!(!missing_parent.exists());
+
+    let empty_target = cache.join("empty-target");
+    std::fs::create_dir(&empty_target).unwrap();
+    for (link_name, target) in [
+        ("symlink-empty-parent", empty_target.as_path()),
+        ("symlink-dangling-parent", missing_parent.as_path()),
+    ] {
+        let link = cache.join(link_name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let link_layout = StagingLayout::for_test_root(&link);
+        assert_precond(inspect_record_phase_in(link_layout, &disk));
+        assert_precond(ensure_staging_root_if_parent_exists(link_layout));
+    }
+
     let fresh_parent = cache.join("fresh-parent");
     std::fs::create_dir(&fresh_parent).unwrap();
     ensure_staging_root_if_parent_exists(StagingLayout::for_test_root(&fresh_parent)).unwrap();
@@ -328,6 +341,19 @@ impl Drop for UnmountOnDrop {
     fn drop(&mut self) {
         let _ = crate::service::cleanup_helpers::unmount_if_present(&self.0);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_mount(src: &Path, dst: &Path) -> UnmountOnDrop {
+    nix::mount::mount(
+        Some(src),
+        dst,
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    UnmountOnDrop(dst.to_path_buf())
 }
 
 #[cfg(target_os = "linux")]
@@ -386,6 +412,8 @@ fn root_only_staging_blocks_cache_group_peer_and_recovers_setgid_parent() {
         ..prod_layout
     };
     assert_precond(stage_in(bad_parent, &sandbox, &disk, clone_uuid, &e1));
+    assert_precond(inspect_record_phase_in(bad_parent, &disk));
+    assert_precond(ensure_staging_root_if_parent_exists(bad_parent));
 
     // Tampered 0755 or 02770 staging root is rejected WITHOUT mutating its mode.
     let stage_root_path = firecracker_dir.join(STAGING_ROOT_NAME);
@@ -503,20 +531,33 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     assert_ne!(clone_uuid, instance_uuid);
 
     // 1. Separate bind mount of the same btrfs filesystem (same st_dev, different
-    // mount ID) is rejected BEFORE staging creates .attempt-metadata AND BEFORE
-    // launch admits a clone that wouldn't be able to publish via renameat.
+    // mount ID) is rejected BEFORE repairing modes, creating child dirs, or
+    // admitting a launch that can't publish via renameat.
+    {
+        let foreign_stage = cache.join("foreign-stage");
+        let stage_root_path = cache.join(STAGING_ROOT_NAME);
+        std::fs::create_dir(&foreign_stage).unwrap();
+        chmod(&foreign_stage, 0o2700);
+        std::fs::create_dir(&stage_root_path).unwrap();
+        let _unmount = bind_mount(&foreign_stage, &stage_root_path);
+        assert_precond(ensure_staging_root_if_parent_exists(layout));
+        assert_precond(stage_in(layout, &sandbox, &disk, clone_uuid, &e1));
+        assert_precond(inspect_record_phase_in(layout, &disk));
+        let mode = std::fs::symlink_metadata(&foreign_stage)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o2700);
+        assert!(!foreign_stage.join(SANDBOX).exists());
+        drop(_unmount);
+        std::fs::remove_dir(&stage_root_path).unwrap();
+        std::fs::remove_dir(&foreign_stage).unwrap();
+    }
     {
         let bind_mount_dir = cache.join("separate-bind-mount");
         std::fs::create_dir(&bind_mount_dir).unwrap();
-        let _unmount = UnmountOnDrop(bind_mount_dir.clone());
-        nix::mount::mount(
-            Some(&sandbox_dir),
-            &bind_mount_dir,
-            None::<&str>,
-            nix::mount::MsFlags::MS_BIND,
-            None::<&str>,
-        )
-        .unwrap();
+        let _unmount = bind_mount(&sandbox_dir, &bind_mount_dir);
         let bind_sandbox = trusted_paths::open_directory(&bind_mount_dir).unwrap();
         assert_precond(stage_in(layout, &bind_sandbox, &disk, clone_uuid, &e1));
         assert!(!cache.join(STAGING_ROOT_NAME).exists());

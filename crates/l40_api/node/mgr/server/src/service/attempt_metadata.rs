@@ -21,7 +21,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
@@ -292,6 +292,9 @@ fn ensure_private_dir(
         )
         .map_err(|e| precond(&format!("open {label}"), e))?,
     );
+    // Reject bind-mounted or cross-device directories before inspecting or
+    // repairing permissions, and before creating child directories beneath them.
+    verify_same_mount(parent, &dir)?;
     // Validate owner and zero group/other bits before any mutation.
     // On a setgid parent (`03775 root:space-cache-rw`), `mkdirat` inherits
     // `02700`; if an earlier process crashed before `fchmod`, repair it here
@@ -327,6 +330,7 @@ fn open_private_dir_if_exists(
     ) {
         Ok(fd) => {
             let dir = File::from(fd);
+            verify_same_mount(parent, &dir)?;
             // Accept `02700` (zero group/other bits) on read paths so an
             // interrupted `mkdirat` under a `03775` parent can't brick
             // unrelated sandboxes before the next write strips setgid.
@@ -354,12 +358,11 @@ pub(crate) fn ensure_host_staging_root() -> Result<(), Status> {
 pub(super) fn ensure_staging_root_if_parent_exists(
     layout: StagingLayout<'_>,
 ) -> Result<(), Status> {
-    match std::fs::symlink_metadata(layout.stage_parent) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(unavail("stat attempt metadata staging parent", e)),
-        Ok(_) => {}
-    }
-    let parent = trusted_paths::open_directory(layout.stage_parent)?;
+    let parent = match trusted_paths::open_directory(layout.stage_parent) {
+        Ok(dir) => dir,
+        Err(e) if e.code() == tonic::Code::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if layout.require_protected_parent {
         verify_protected_parent(&parent, layout.expected_owner)?;
     }
@@ -399,9 +402,6 @@ impl StageDir {
         sandbox_id: &SandboxId,
     ) -> Result<Option<Self>, Status> {
         let sandbox_name = sandbox_id.to_string();
-        if !staging_root_exists(layout)? {
-            return Ok(None);
-        }
         let parent = match trusted_paths::open_directory(layout.stage_parent) {
             Ok(dir) => dir,
             Err(e) if e.code() == tonic::Code::NotFound => return Ok(None),
@@ -566,27 +566,27 @@ fn fd_mount_id(fd: &File, label: &str) -> Result<u64, Status> {
         .ok_or_else(|| unavail(&format!("parse mount id for {label}"), "missing mnt_id"))
 }
 
-fn verify_same_mount(stage_dir: &File, sandbox_dir: &File) -> Result<(), Status> {
-    let s_dev = stage_dir
+fn verify_same_mount(lhs: &File, rhs: &File) -> Result<(), Status> {
+    let l_dev = lhs
         .metadata()
-        .map_err(|e| unavail("stat sandbox staging dir", e))?
+        .map_err(|e| unavail("stat attempt staging dir", e))?
         .dev();
-    let c_dev = sandbox_dir
+    let r_dev = rhs
         .metadata()
-        .map_err(|e| unavail("stat sandbox cache dir", e))?
+        .map_err(|e| unavail("stat target dir", e))?
         .dev();
-    if s_dev != c_dev {
+    if l_dev != r_dev {
         return Err(Status::failed_precondition(
-            "attempt staging dir and sandbox cache dir aren't on the same filesystem",
+            "attempt staging directories aren't on the same filesystem",
         ));
     }
     #[cfg(target_os = "linux")]
     {
-        let s_mnt = fd_mount_id(stage_dir, "sandbox staging dir")?;
-        let c_mnt = fd_mount_id(sandbox_dir, "sandbox cache dir")?;
-        if s_mnt != c_mnt {
+        let l_mnt = fd_mount_id(lhs, "attempt staging dir")?;
+        let r_mnt = fd_mount_id(rhs, "target dir")?;
+        if l_mnt != r_mnt {
             return Err(Status::failed_precondition(
-                "attempt staging dir and sandbox cache dir aren't on the same mount",
+                "attempt staging directories aren't on the same mount",
             ));
         }
     }
@@ -594,6 +594,10 @@ fn verify_same_mount(stage_dir: &File, sandbox_dir: &File) -> Result<(), Status>
 }
 
 /// Stage metadata for a restore attempt privately without touching `metadata.json`.
+///
+/// Callers must hold per-sandbox lifecycle serialization: the idempotent absence
+/// check, replacing rename, and attempt temp sweep aren't safe under concurrent
+/// writes for the same sandbox.
 #[cfg_attr(
     test,
     expect(dead_code, reason = "production wrapper wired into RPCs in follow-up")
@@ -613,6 +617,8 @@ pub(super) fn stage(
     )
 }
 
+/// Stage attempt metadata under `layout`. Callers must serialize per-sandbox
+/// staging calls.
 pub(super) fn stage_in(
     layout: StagingLayout<'_>,
     sandbox_dir: &File,
@@ -728,6 +734,14 @@ pub(super) fn verify_for_launch_in(
         layout.expected_owner,
     )?
     .ok_or_else(|| missing_stage_err(disk.attempt_id()))?;
+    // Confirm the directory entry's rename is durable before trusting it for
+    // launch: a crash between `renameat` and directory fsync leaves the file
+    // visible here without guaranteeing it survives a host reboot.
+    fail_point!(DirFsync);
+    stage
+        .sandbox_stage
+        .sync_all()
+        .map_err(|e| unavail("fsync sandbox staging dir before launch", e))?;
     let record = read_and_validate_record(file, disk.sandbox_id(), disk.attempt_id())?;
     if record.clone_subvolume_uuid != clone_subvolume_uuid {
         return Err(Status::failed_precondition(format!(
@@ -751,8 +765,9 @@ pub(super) fn verify_for_launch_in(
 }
 
 /// Read the phase and pinned clone subvolume UUID of a staged attempt record if
-/// one exists. Returns `Ok(None)` only when the staging directory or file is
-/// absent; corruption or permission failures propagate fail-closed.
+/// one exists. Returns `Ok(None)` only when the staging parent, directory, or
+/// file is genuinely absent; unsafe parents, corruption, or permission failures
+/// propagate fail-closed.
 pub(super) fn inspect_record_phase_in(
     layout: StagingLayout<'_>,
     disk: &AttemptDisk,
@@ -770,14 +785,6 @@ pub(super) fn inspect_record_phase_in(
     };
     let record = read_and_validate_record(file, disk.sandbox_id(), disk.attempt_id())?;
     Ok(Some((record.phase, record.clone_subvolume_uuid)))
-}
-
-fn staging_root_exists(layout: StagingLayout<'_>) -> Result<bool, Status> {
-    match std::fs::symlink_metadata(layout.stage_parent.join(STAGING_ROOT_NAME)) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(unavail("stat attempt metadata staging root", e)),
-    }
 }
 
 #[cfg(test)]
