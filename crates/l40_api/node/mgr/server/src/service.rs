@@ -797,6 +797,8 @@ mod disk;
 pub(crate) mod disk_io_ceiling;
 mod encrypted_attempt;
 mod encrypted_volumes;
+#[cfg_attr(not(test), allow(dead_code))]
+mod encryption_provenance;
 mod endpoint_attestation;
 mod execution_fence;
 mod execution_policy;

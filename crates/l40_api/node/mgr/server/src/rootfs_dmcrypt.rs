@@ -796,7 +796,7 @@ const SNAPSHOT_STORE_MAGIC: [u8; 4] = *b"SnAp";
 /// format-vs-open decision: a store the kernel has activated MUST be opened
 /// as-is — re-zeroing its header would orphan every remapped chunk and
 /// silently revert the guest to the template.
-fn has_persistent_snapshot_store(prefix: &[u8]) -> bool {
+pub(crate) fn has_persistent_snapshot_store(prefix: &[u8]) -> bool {
     prefix
         .get(..SNAPSHOT_STORE_MAGIC.len())
         .is_some_and(|head| head == SNAPSHOT_STORE_MAGIC)
