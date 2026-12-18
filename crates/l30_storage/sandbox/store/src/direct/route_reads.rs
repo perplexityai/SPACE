@@ -136,3 +136,30 @@ pub async fn service_route_row(
     .fetch_optional(executor.into_sqlx())
     .await?)
 }
+
+/// Lock the Direct route identity row `FOR UPDATE` when `sandbox_id` is
+/// currently owned by `node_id` at `execution_generation`.
+pub(crate) async fn lock_route_identity_for_execution<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+    execution_generation: i64,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let locked = sqlx::query_scalar::<_, i32>(sql!(
+        "SELECT 1
+           FROM sandbox_direct_route_identities r
+          WHERE r.sandbox_id = $1
+            AND r.current_node_id = $2
+            AND r.execution_generation = $3
+          FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(execution_generation)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(locked.is_some())
+}

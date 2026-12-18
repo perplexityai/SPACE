@@ -567,42 +567,40 @@ pub(super) async fn recover_resident_resume_failed_from_inventory(
     for ResidentResumeFailedRecoveryCandidate {
         id: sandbox_id,
         quarantine_id,
-        lifecycle: stored_lifecycle,
+        managed_by,
         execution_generation,
         pod_uid,
+        state_changed_at,
     } in candidates
     {
-        if !matches!(
-            stored_lifecycle.parse::<SandboxLifecycle>(),
-            Ok(SandboxLifecycle::Quarantined)
-        ) {
-            skip_non_canonical_stored_lifecycle(
-                node_id,
-                sandbox_id,
-                StatePublicationDisposition::SkipPauseFailedRecovery,
-            );
-            continue;
-        }
-        let recovered = pplx_space_sandbox_store::ingest::recover_published_resident_resume_failed(
+        match pplx_space_sandbox_store::ingest::recover_published_resident_resume_failed(
             &mut *conn,
             node_id,
             sandbox_id,
             quarantine_id,
+            managed_by,
             execution_generation,
             pod_uid.as_deref(),
+            &state_changed_at,
         )
         .await
         .map_err(|error| {
             Status::internal(format!(
                 "record node resident-resume-failed quarantine recovery: {error}"
             ))
-        })?;
-        if !recovered {
-            return Err(Status::aborted(format!(
-                "resident-resume-failed recovery CAS failed for {sandbox_id}"
-            )));
+        })? {
+            pplx_space_sandbox_store::ingest::ResidentResumeRecoveryOutcome::Recovered => {
+                recoveries.push(sandbox_id);
+            }
+            pplx_space_sandbox_store::ingest::ResidentResumeRecoveryOutcome::Ineligible => {
+                continue;
+            }
+            pplx_space_sandbox_store::ingest::ResidentResumeRecoveryOutcome::CasFailed => {
+                return Err(Status::aborted(format!(
+                    "resident-resume-failed recovery CAS failed for {sandbox_id}"
+                )));
+            }
         }
-        recoveries.push(sandbox_id);
     }
     Ok(recoveries)
 }

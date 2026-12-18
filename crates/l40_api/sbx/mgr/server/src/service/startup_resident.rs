@@ -8,6 +8,11 @@ use futures_util::{StreamExt, stream};
 use pplx_space_sandbox_model::SandboxQuarantineReasonCode;
 
 const RESIDENT_SETUP_TIMEOUT: Duration = Duration::from_secs(11);
+/// Default-off switch gating periodic recovery of `resident_resume_failed`
+/// quarantines in `sbx-mgr`.
+pub(super) const RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED_ENV: &str =
+    "SPACE_SBXMGR_RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED";
+
 const ATTESTED_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SandboxManagerService {
@@ -77,14 +82,47 @@ impl SandboxManagerService {
         &self,
         row: &SandboxRow,
     ) -> Result<(), Status> {
-        prepare_resident_peer(
-            &row.id,
-            SandboxState::Resuming,
-            SandboxState::Started,
-            &row.process_env,
+        let mut client = tokio::time::timeout(
+            ATTESTED_SETUP_TIMEOUT,
             self.connect_spaced_host_with_policy(row, SpacedEndpointProofPolicy::ValidateOnly),
         )
         .await
+        .map_err(|_| {
+            Status::deadline_exceeded("resident resume quarantine attestation timed out")
+        })??;
+
+        // Require guest readiness and host/guest contract compatibility on the
+        // attested sidecar before clearing quarantine, matching normal resume.
+        super::activation_support::wait_ready_on_spaced_host_client(
+            &client,
+            ATTESTED_SETUP_TIMEOUT,
+            "resident_resume_quarantine_recovery",
+        )
+        .await?;
+
+        if !row.process_env.is_empty() {
+            tokio::time::timeout(ATTESTED_SETUP_TIMEOUT, client.configure(&row.process_env))
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded(
+                        "resident resume quarantine environment setup timed out",
+                    )
+                })??;
+        }
+
+        match tokio::time::timeout(RESUME_CLOCK_SYNC_TIMEOUT, client.synchronize_clock()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                sandbox_id = %row.id,
+                status_code = ?error.code(),
+                "resident resume quarantine clock synchronization failed"
+            ),
+            Err(_) => tracing::warn!(
+                sandbox_id = %row.id,
+                "resident resume quarantine clock synchronization timed out"
+            ),
+        }
+        Ok(())
     }
 
     /// Discovery already bounds this batch. Cancellation stops admission, never
@@ -128,6 +166,9 @@ impl SandboxManagerService {
                 return;
             }
             if row.state.is_unowned(SandboxState::Quarantined) {
+                if !self.resident_resume_quarantine_recovery_enabled {
+                    return;
+                }
                 let prepare_row = row.clone();
                 if let Err(error) = self
                     .recover_resident_resume_failed_quarantine_with_probe(
@@ -394,8 +435,9 @@ impl SandboxManagerService {
             if !crate::db::startup_resident_witness_current(&db, &row)? {
                 return deferred(row);
             }
-            if crate::db::current_quarantine_reason_wire_value(&db, &row.id)?.as_deref()
-                != Some(SandboxQuarantineReasonCode::ResidentResumeFailed.as_str())
+            if !crate::db::read::sandbox_view(&db, &row.id)
+                .quarantine()
+                .is_resident_resume_failed()?
             {
                 return deferred(row);
             }

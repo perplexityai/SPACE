@@ -7699,6 +7699,18 @@ fn resident_resume_failed_quarantine_converges_and_refuses_stale_or_conflicting_
     assert!(!scanned_ids.contains(&unrelated_id.as_str()));
 
     let observed = get_sandbox(&conn, &id).unwrap().unwrap();
+    assert!(
+        crate::db::read::sandbox_view(&conn, &id)
+            .quarantine()
+            .is_resident_resume_failed()
+            .unwrap()
+    );
+    assert!(
+        !crate::db::read::sandbox_view(&conn, &unrelated_id)
+            .quarantine()
+            .is_resident_resume_failed()
+            .unwrap()
+    );
     assert!(recover_resident_resume_failed_quarantine(&conn, &observed).unwrap());
     let recovered = get_sandbox(&conn, &id).unwrap().unwrap();
     assert_eq!(recovered.state, SandboxStatus::from(SandboxState::Started));
@@ -7707,8 +7719,45 @@ fn resident_resume_failed_quarantine_converges_and_refuses_stale_or_conflicting_
         current_quarantine_reason_wire_value(&conn, &id).unwrap(),
         None
     );
+    assert!(
+        !crate::db::read::sandbox_view(&conn, &id)
+            .quarantine()
+            .is_resident_resume_failed()
+            .unwrap()
+    );
     // Replaying with the stale witness is a no-op.
     assert!(!recover_resident_resume_failed_quarantine(&conn, &observed).unwrap());
+
+    // 1b. Recovering after begin_resident_resume_with_policy arms inactivity deadlines.
+    let policy_id = SandboxId::new();
+    let policy_id_str = policy_id.to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&policy_id_str, "resumep1", SandboxState::Paused),
+    );
+    let policy = access_idle_policy();
+    assert!(begin_resident_resume_with_policy(&conn, &policy_id_str, None, &policy).unwrap());
+    assert!(
+        mark_quarantined_from_state(
+            &conn,
+            &policy_id_str,
+            SandboxState::Resuming,
+            SandboxQuarantineSource::SbxManager,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            "resume timed out after policy installation",
+            SandboxQuarantineNextAction::RequiresOperatorAttention,
+        )
+        .unwrap()
+    );
+    let unarmed = get_sandbox(&conn, &policy_id_str).unwrap().unwrap();
+    assert_eq!(unarmed.next_auto_event_at, None);
+    assert!(recover_resident_resume_failed_quarantine(&conn, &unarmed).unwrap());
+    let armed = get_sandbox(&conn, &policy_id_str).unwrap().unwrap();
+    assert_eq!(armed.state, SandboxStatus::from(SandboxState::Started));
+    assert!(
+        armed.next_auto_event_at.is_some(),
+        "resident resume quarantine recovery must arm inactivity deadlines"
+    );
 
     // 2. Non-quarantined observed row is rejected as an invalid query.
     recover_resident_resume_failed_quarantine(&conn, &recovered).unwrap_err();

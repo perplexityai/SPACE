@@ -398,6 +398,30 @@ async fn resident_resume_failed_quarantine_reconciles_only_for_attested_running_
         conn,
         SandboxManagerServiceOptions::for_test_in(scratch.path()),
     );
+    assert!(
+        !service.resident_resume_quarantine_recovery_enabled,
+        "resident resume quarantine recovery must default off"
+    );
+    // While disabled, periodic inventory reconciliation must leave the quarantined row untouched.
+    let shutdown = CancellationToken::new();
+    service
+        .recover_periodic_resident_operations(vec![before.clone()], &shutdown)
+        .await;
+    {
+        let db = service.db_conn().unwrap();
+        let untouched = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
+        assert_eq!(
+            untouched.state,
+            SandboxStatus::from(SandboxState::Quarantined)
+        );
+        assert!(
+            crate::db::read::sandbox_view(&db, &id)
+                .quarantine()
+                .is_resident_resume_failed()
+                .unwrap()
+        );
+    }
+
     let record = service
         .recover_resident_resume_failed_quarantine_with_probe(
             before.clone(),

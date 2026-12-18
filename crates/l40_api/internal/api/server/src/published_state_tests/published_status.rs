@@ -491,6 +491,33 @@ async fn seed_k8s_resident_resume_quarantine(
 /// transaction), and refuses stale generations, pod mismatches, missing
 /// evidence, `paused` publications, conflicting evacuation targets, non-running
 /// execution states, and unrelated quarantine reasons.
+async fn publish_with_resident_resume_recovery(
+    pool: &PgPool,
+    node_id: NodeId,
+    state: PublishedSandboxState,
+    enabled: bool,
+) -> TestResult {
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    crate::published_state::publish_sandbox_states_with_census_and_resident_resume_recovery(
+        &mut tx,
+        node_id,
+        &[state],
+        pplx_space_sandbox_model::AbandonedRestoreRetirement::Disabled,
+        &[],
+        enabled,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `recover_resident_resume_failed_from_inventory`: stays off by default,
+/// converges when enabled for matching Kubernetes executions (reconciling
+/// `recovery_failed` -> `running`) and Direct route identities with fresh
+/// `state_changed_at`, refuses stale/missing timestamps, stale generations,
+/// pod mismatches, missing evidence, `paused` publications, conflicting
+/// evacuation targets, non-running execution states, unrelated quarantine
+/// reasons, and concurrent execution retirement.
 #[tokio::test(flavor = "current_thread")]
 async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_execution()
 -> TestResult {
@@ -498,7 +525,35 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
     let pool = &db.pool;
     let node_id = ready_node(pool).await?;
 
-    // 1. Convergence for both `running` and `recovery_failed` active executions.
+    let now_secs = time::OffsetDateTime::now_utc().unix_timestamp();
+    let fresh_ts = Some(prost_types::Timestamp {
+        seconds: now_secs + 60,
+        nanos: 0,
+    });
+    let stale_ts = Some(prost_types::Timestamp {
+        seconds: now_secs - 60,
+        nanos: 0,
+    });
+
+    // 0. Default-off switch leaves the quarantine untouched even with valid fresh evidence.
+    let gated_id = seed_k8s_resident_resume_quarantine(
+        pool,
+        node_id,
+        "running",
+        Some("pod-uid-7"),
+        Some("100.64.0.7"),
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        None,
+    )
+    .await?;
+    let mut gated_state = published_sandbox_state(gated_id, "started");
+    gated_state.execution_generation = Some(7);
+    gated_state.pod_uid = Some("pod-uid-7".to_string());
+    gated_state.state_changed_at = fresh_ts;
+    publish(pool, node_id, gated_state).await?;
+    assert_eq!(lifecycle(pool, gated_id).await?, "quarantined");
+
+    // 1. Convergence for both `running` and `recovery_failed` active Kubernetes executions.
     for initial_exec_state in ["running", "recovery_failed"] {
         let sandbox_id = seed_k8s_resident_resume_quarantine(
             pool,
@@ -513,7 +568,8 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
         let mut state = published_sandbox_state(sandbox_id, "started");
         state.execution_generation = Some(7);
         state.pod_uid = Some("pod-uid-7".to_string());
-        publish(pool, node_id, state).await?;
+        state.state_changed_at = fresh_ts;
+        publish_with_resident_resume_recovery(pool, node_id, state, true).await?;
 
         assert_eq!(
             lifecycle(pool, sandbox_id).await?,
@@ -547,7 +603,32 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
         pub_status,
         pub_gen,
         pub_pod_uid,
+        pub_ts,
     ) in [
+        (
+            "delayed pre-quarantine started report",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(7),
+            Some("pod-uid-7"),
+            stale_ts,
+        ),
+        (
+            "missing state_changed_at",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(7),
+            Some("pod-uid-7"),
+            None,
+        ),
         (
             "stale generation",
             "running",
@@ -558,6 +639,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(6),
             Some("pod-uid-7"),
+            fresh_ts,
         ),
         (
             "mismatched pod UID",
@@ -569,6 +651,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(7),
             Some("pod-uid-other"),
+            fresh_ts,
         ),
         (
             "missing generation",
@@ -580,6 +663,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             None,
             Some("pod-uid-7"),
+            fresh_ts,
         ),
         (
             "missing pod UID",
@@ -591,6 +675,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(7),
             None,
+            fresh_ts,
         ),
         (
             "paused publication must not recover",
@@ -602,6 +687,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "paused",
             Some(7),
             Some("pod-uid-7"),
+            fresh_ts,
         ),
         (
             "conflicting evacuation restore target",
@@ -613,6 +699,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(7),
             Some("pod-uid-7"),
+            fresh_ts,
         ),
         (
             "execution is suspended",
@@ -624,6 +711,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(7),
             Some("pod-uid-7"),
+            fresh_ts,
         ),
         (
             "execution missing pod_ip",
@@ -635,6 +723,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(7),
             Some("pod-uid-7"),
+            fresh_ts,
         ),
         (
             "unrelated quarantine reason",
@@ -646,6 +735,7 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
             "started",
             Some(7),
             Some("pod-uid-7"),
+            fresh_ts,
         ),
     ] {
         let sandbox_id = seed_k8s_resident_resume_quarantine(
@@ -661,7 +751,8 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
         let mut state = published_sandbox_state(sandbox_id, pub_status);
         state.execution_generation = pub_gen;
         state.pod_uid = pub_pod_uid.map(str::to_string);
-        publish(pool, node_id, state).await?;
+        state.state_changed_at = pub_ts;
+        publish_with_resident_resume_recovery(pool, node_id, state, true).await?;
 
         assert_eq!(lifecycle(pool, sandbox_id).await?, "quarantined", "{label}");
         let active_quarantines: i64 = sqlx::query_scalar(
@@ -679,6 +770,91 @@ async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_ex
         .await?;
         assert_eq!(stored_exec_state, exec_state, "{label}");
     }
+
+    // 3. Direct substrate without a matching Direct route identity is refused.
+    let direct_id = SandboxId::new();
+    super::insert_active_sandbox_with_managed_by(pool, direct_id, node_id, "quarantined", "space")
+        .await?;
+    pplx_space_sandbox_quarantine_store::published_quarantine::upsert_states(
+        pool,
+        node_id,
+        SandboxQuarantineNextAction::RequiresOperatorAttention,
+        serde_json::json!([{
+            "sandbox_id": direct_id.as_uuid(),
+            "from_lifecycle": "resuming",
+            "failure_reason": "resume timed out",
+            "source": SandboxQuarantineSource::SbxManager.as_str(),
+            "reason_code": SandboxQuarantineReasonCode::ResidentResumeFailed.as_str(),
+            "quarantine_id": Uuid::now_v7(),
+        }]),
+    )
+    .await?;
+    let mut direct_unowned = published_sandbox_state(direct_id, "started");
+    direct_unowned.execution_generation = Some(9);
+    direct_unowned.state_changed_at = fresh_ts;
+    publish_with_resident_resume_recovery(pool, node_id, direct_unowned, true).await?;
+    assert_eq!(lifecycle(pool, direct_id).await?, "quarantined");
+
+    // 4. Two-transaction MVCC race: concurrent retirement of the Kubernetes execution
+    // between candidate lock and recovery write must refuse quarantine retirement.
+    let race_id = seed_k8s_resident_resume_quarantine(
+        pool,
+        node_id,
+        "recovery_failed",
+        Some("pod-uid-7"),
+        Some("100.64.0.7"),
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        None,
+    )
+    .await?;
+    let fresh_rfc3339 = (time::OffsetDateTime::now_utc() + time::Duration::seconds(60))
+        .format(&time::format_description::well_known::Rfc3339)?;
+    let mut tx1 = Db::from(pool.clone()).begin().await?;
+    let candidates =
+        pplx_space_sandbox_store::quarantine_publication::lock_resident_resume_failed_recovery_candidates(
+            &mut tx1,
+            node_id,
+            serde_json::json!([{
+                "sandbox_id": race_id.as_uuid(),
+                "execution_generation": 7,
+                "pod_uid": "pod-uid-7",
+                "state_changed_at": fresh_rfc3339,
+            }]),
+            SandboxQuarantineSource::SbxManager,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+        )
+        .await?;
+    assert_eq!(candidates.len(), 1);
+    let candidate = &candidates[0];
+
+    // Concurrent transaction retires the execution row before tx1 locks it.
+    sqlx::query(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'stopped'
+          WHERE sandbox_id = $1 AND generation = 7",
+    )
+    .bind(race_id)
+    .execute(pool)
+    .await?;
+
+    let recovered = pplx_space_sandbox_store::ingest::recover_published_resident_resume_failed(
+        &mut tx1,
+        node_id,
+        candidate.id,
+        candidate.quarantine_id,
+        candidate.managed_by,
+        candidate.execution_generation,
+        candidate.pod_uid.as_deref(),
+        &candidate.state_changed_at,
+    )
+    .await?;
+    assert_eq!(
+        recovered,
+        pplx_space_sandbox_store::ingest::ResidentResumeRecoveryOutcome::Ineligible,
+        "concurrent execution retirement must refuse recovery before any write"
+    );
+    tx1.rollback().await?;
+    assert_eq!(lifecycle(pool, race_id).await?, "quarantined");
 
     Ok(())
 }

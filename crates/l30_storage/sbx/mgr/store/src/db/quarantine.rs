@@ -501,6 +501,24 @@ pub fn mark_quarantined(
     Ok(())
 }
 
+pub(crate) fn is_resident_resume_failed_quarantine(conn: &Connection, id: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandbox_quarantine_state
+              WHERE sandbox_id = ?1
+                AND source = ?2
+                AND reason_code = ?3
+         )",
+        params![
+            id,
+            SandboxQuarantineSource::SbxManager.as_str(),
+            SandboxQuarantineReasonCode::ResidentResumeFailed.as_str(),
+        ],
+        |row| row.get(0),
+    )
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn current_quarantine_reason_wire_value(conn: &Connection, id: &str) -> Result<Option<String>> {
     let raw = conn
@@ -748,6 +766,7 @@ pub fn recover_resident_resume_failed_quarantine(
             changed: cleared,
         });
     }
+    super::state_transitions::arm_auto_lifecycle_after_activation(&tx, &observed.id)?;
     tx.commit()?;
     emit_sandbox_state_event(
         &observed.id,
