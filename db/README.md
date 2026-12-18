@@ -886,9 +886,12 @@ space-db-migrator bootstrap-roles --database-url "$ADMIN_URL"
 master user or a local superuser). `$MIGRATOR_URL` authenticates as
 `space_migrator`; migrations are expected to run as that role.
 
-For a PostgreSQL instance shared with other applications, set
-`SPACE_DB_ADMIN_SCOPE=database` on **every** bootstrap invocation, or pass
-`--admin-scope database` explicitly.
+For a PostgreSQL instance shared with other applications, pass
+`--admin-scope database` explicitly (or set `SPACE_DB_ADMIN_SCOPE=database`) on
+**every** bootstrap invocation. Prefer the explicit `--admin-scope database`
+flag in automation and scripts: a pre-feature binary rejects the unknown flag
+before touching roles, whereas an older binary ignores
+`SPACE_DB_ADMIN_SCOPE` and would apply the default `instance` policy.
 This retains SPACE's schema-owner and application roles while removing
 `CREATEDB`, `CREATEROLE`, superuser attributes and `rds_superuser` membership
 from `space_superadmin`.
@@ -902,9 +905,11 @@ This mode does not change other databases' existing `PUBLIC` grants, so review
 those grants separately when enforcing cross-application isolation.
 
 The default remains `instance` for existing installations.
-An upgrade, rollback or bootstrap job that omits the database scope will restore
-the instance-wide administrator policy; keep the scope in the installation's
-versioned configuration.
+An upgrade, rollback or bootstrap job that omits the database scope (or runs a
+pre-feature binary without `--admin-scope database`) will restore the
+instance-wide administrator policy; keep `--admin-scope database` in the
+installation's versioned configuration and avoid running pre-feature bootstrap
+images against a database-scoped instance during rollback.
 
 Provisioned roles:
 

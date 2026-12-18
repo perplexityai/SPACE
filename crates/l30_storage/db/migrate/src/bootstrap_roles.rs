@@ -1153,6 +1153,13 @@ async fn converge_memberships(
     Ok(())
 }
 
+struct UnexpectedMembership {
+    member: String,
+    granted: String,
+    grantor: String,
+    admin_option: bool,
+}
+
 /// Strip managed roles of privileged memberships outside the intended
 /// matrix, so a pre-existing `space_user` that was granted `space_migrator`
 /// (or `rds_superuser`, or any superuser role) cannot `SET ROLE` past the
@@ -1166,7 +1173,14 @@ async fn revoke_unexpected_memberships(
     admin_scope: AdminScope,
 ) -> Result<(), BootstrapRolesError> {
     let memberships = unexpected_memberships(conn, session_user, admin_scope).await?;
-    for (member, granted, grantor) in &memberships {
+    let memberships = order_memberships_for_revocation(memberships);
+    for UnexpectedMembership {
+        member,
+        granted,
+        grantor,
+        ..
+    } in &memberships
+    {
         tracing::warn!(%member, %granted, %grantor, "revoking unexpected privileged membership");
         execute(
             conn,
@@ -1190,9 +1204,7 @@ async fn revoke_unexpected_memberships(
     if !remaining.is_empty() {
         let remaining = remaining
             .into_iter()
-            .map(|(member, granted, grantor)| {
-                format!("{granted} from {member} (granted by {grantor})")
-            })
+            .map(|m| format!("{} from {} (granted by {})", m.granted, m.member, m.grantor))
             .collect::<Vec<_>>()
             .join(", ");
         return Err(BootstrapRolesError::UnexpectedMembershipsRemaining { remaining });
@@ -1200,11 +1212,51 @@ async fn revoke_unexpected_memberships(
     Ok(())
 }
 
+/// Order unexpected memberships so dependent grants are revoked before the
+/// `ADMIN OPTION` grant they depend on. PostgreSQL 16 rejects
+/// `REVOKE ... GRANTED BY ...` (default `RESTRICT`) while another
+/// `pg_auth_members` row for the same `granted` role still names the revoked
+/// `member` as its `grantor` and no alternate `ADMIN OPTION` grant remains.
+fn order_memberships_for_revocation(
+    mut pending: Vec<UnexpectedMembership>,
+) -> Vec<UnexpectedMembership> {
+    let mut ordered = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let next = pending
+            .iter()
+            .enumerate()
+            .position(|(idx, candidate)| {
+                !candidate.admin_option
+                    || !pending.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != idx
+                            && other.granted == candidate.granted
+                            && other.grantor == candidate.member
+                    })
+            })
+            .or_else(|| {
+                // Break mutual `WITH ADMIN OPTION` cycles by revoking a grant
+                // whose member still holds another `ADMIN OPTION` grant for the
+                // same role.
+                pending.iter().enumerate().position(|(idx, candidate)| {
+                    pending.iter().enumerate().any(|(other_idx, other)| {
+                        other_idx != idx
+                            && other.granted == candidate.granted
+                            && other.member == candidate.member
+                            && other.admin_option
+                    })
+                })
+            })
+            .unwrap_or(0);
+        ordered.push(pending.remove(next));
+    }
+    ordered
+}
+
 async fn unexpected_memberships(
     conn: &mut PgConnection,
     session_user: &str,
     admin_scope: AdminScope,
-) -> Result<Vec<(String, String, String)>, BootstrapRolesError> {
+) -> Result<Vec<UnexpectedMembership>, BootstrapRolesError> {
     let expected: &[(&str, &str)] = &[
         (SUPERADMIN_ROLE, MIGRATOR_ROLE),
         (CREDS_ROLE, CREDMGR_CAPABILITY_ROLE),
@@ -1218,9 +1270,9 @@ async fn unexpected_memberships(
         CREDMGR_CAPABILITY_ROLE,
     ];
 
-    let memberships: Vec<(String, String, String)> = sqlx::query_as(sql!(
+    let memberships: Vec<(String, String, String, bool)> = sqlx::query_as(sql!(
         r"
-        SELECT member.rolname, granted.rolname, grantor.rolname
+        SELECT member.rolname, granted.rolname, grantor.rolname, m.admin_option
         FROM pg_auth_members m
         JOIN pg_roles member ON member.oid = m.member
         JOIN pg_roles granted ON granted.oid = m.roleid
@@ -1240,13 +1292,21 @@ async fn unexpected_memberships(
 
     Ok(memberships
         .into_iter()
-        .filter(|(member, granted, _)| {
+        .filter(|(member, granted, _, _)| {
             member != session_user
                 && !expected.iter().any(|(m, g)| m == member && g == granted)
                 && !(admin_scope.allows_instance_privileges()
                     && member == SUPERADMIN_ROLE
                     && granted == RDS_SUPERUSER_ROLE)
         })
+        .map(
+            |(member, granted, grantor, admin_option)| UnexpectedMembership {
+                member,
+                granted,
+                grantor,
+                admin_option,
+            },
+        )
         .collect())
 }
 

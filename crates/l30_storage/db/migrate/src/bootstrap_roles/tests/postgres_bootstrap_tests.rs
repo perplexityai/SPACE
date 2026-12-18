@@ -160,10 +160,25 @@ async fn database_scope_removes_instance_and_cross_database_privileges() -> Test
     .await?;
     let mut delegated = fixture.connect_as("delegated_admin").await?;
     sqlx::query(sql!(
-        "GRANT delegated_service_reader TO space_superadmin, space_user, space_ro, space_creds, space_migrator"
+        "GRANT delegated_service_reader TO space_superadmin, space_creds"
     ))
     .execute(&mut delegated)
     .await?;
+    sqlx::query(sql!(
+        "GRANT delegated_service_reader TO space_migrator WITH ADMIN OPTION"
+    ))
+    .execute(&mut delegated)
+    .await?;
+    let mut migrator_grantor = fixture.connect_as(MIGRATOR_ROLE).await?;
+    sqlx::query(sql!(
+        "GRANT delegated_service_reader TO space_user WITH ADMIN OPTION"
+    ))
+    .execute(&mut migrator_grantor)
+    .await?;
+    let mut user_grantor = fixture.connect_as(USER_ROLE).await?;
+    sqlx::query(sql!("GRANT delegated_service_reader TO space_ro"))
+        .execute(&mut user_grantor)
+        .await?;
 
     for _ in 0..2 {
         bootstrap(
@@ -174,6 +189,13 @@ async fn database_scope_removes_instance_and_cross_database_privileges() -> Test
         )
         .await?;
     }
+
+    let delegated_still_member: bool = sqlx::query_scalar(sql!(
+        "SELECT pg_has_role('delegated_admin', 'delegated_service_reader', 'MEMBER')"
+    ))
+    .fetch_one(&mut admin)
+    .await?;
+    assert!(delegated_still_member);
 
     for role in BootstrapRole::ALL {
         let mut conn = fixture.connect_as(role.role_name()).await?;
