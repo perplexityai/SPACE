@@ -369,7 +369,7 @@ pub(super) async fn create_sandbox(
     let CreateSandboxTranslation {
         native: request,
         template_id,
-    } = translate_create_request(req)?;
+    } = translate_create_request(req, state.sandbox_resource_limits)?;
     let template_name = request
         .template
         .as_ref()

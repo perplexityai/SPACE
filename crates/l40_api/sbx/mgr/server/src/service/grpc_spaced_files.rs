@@ -458,18 +458,22 @@ impl SandboxManagerService {
             // cgroup limit, which launch sets to the guest's memory plus the
             // node's headroom. Sending the guest's value would leave the VM
             // no headroom.
-            let cgroup_memory_mib = match req.memory_mib {
+            let memory_policy = match req.memory_mib {
                 Some(guest_memory_mib) => {
                     let policy = Self::node_sandbox_memory_policy(&mut node_client).await?;
-                    let limit = self
-                        .resolve_sandbox_memory_policy(guest_memory_mib, policy)
-                        .cgroup_memory_mib;
-                    Some(u32::try_from(limit).map_err(|_| {
-                        Status::internal(format!("sandbox cgroup memory exceeds u32: {limit} MiB"))
-                    })?)
+                    Some(self.resolve_sandbox_memory_policy(guest_memory_mib, policy))
                 }
                 None => None,
             };
+            let cgroup_memory_mib = memory_policy
+                .as_ref()
+                .map(|resolved| {
+                    let limit = resolved.cgroup_memory_mib;
+                    u32::try_from(limit).map_err(|_| {
+                        Status::internal(format!("sandbox cgroup memory exceeds u32: {limit} MiB"))
+                    })
+                })
+                .transpose()?;
 
             node_client
                 .update_cgroup(pplx_space_node_mgr_client::proto::UpdateCgroupRequest {
@@ -483,6 +487,14 @@ impl SandboxManagerService {
                 .map_err(|e| {
                     Status::new(e.code(), format!("update cgroup failed: {}", e.message()))
                 })?;
+            // Reported once node-manager applied the limit, so an update it
+            // refuses counts no clamp.
+            if let Some(resolved) = memory_policy {
+                resolved.report_clamp(
+                    &sandbox.id,
+                    crate::metrics::sandbox::memory_clamp::MemoryClampOperation::Update,
+                );
+            }
         }
 
         Ok(Response::new(UpdateResponse {}))

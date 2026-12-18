@@ -5,6 +5,10 @@
 //! published `CreateSandboxRequest` schema reads the same constants, so the
 //! two cannot disagree about what is accepted. ECW's create checks its
 //! resource override with [`validate_resources`].
+//!
+//! A deployment may lower the memory bound with [`ResourceLimits`]; the
+//! published schema keeps the fixed bound, and a rejection names the
+//! deployment's.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,12 +43,12 @@ pub const MAX_SANDBOX_VCPU: u32 = 32;
 /// Smallest guest memory a sandbox can request: the smallest memory a template
 /// base snapshot is taken with.
 pub const MIN_SANDBOX_MEMORY_MIB: u32 = pplx_space_snapshot_model::MIN_BASE_SNAPSHOT_MEMORY_MIB;
-/// Largest guest memory a sandbox can request: 2 GiB for each of
-/// [`MAX_SANDBOX_VCPU`] vCPUs. This is an admission bound, not a node's guest
-/// maximum: a node gives the guest the smaller of this request and its own
-/// configured maximum (`sandbox_cgroup_memory_mib` less headroom), so the
-/// bound must cover every shape existing callers send, including ones above
-/// any node's maximum.
+/// Largest guest memory any deployment admits: 2 GiB for each of
+/// [`MAX_SANDBOX_VCPU`] vCPUs. This is not a node's guest maximum: a node
+/// gives the guest the smaller of the request and its own configured maximum
+/// (`sandbox_cgroup_memory_mib` less headroom). A deployment whose nodes
+/// allow less sets [`ResourceLimits::with_max_memory_mib`] to that maximum so
+/// a larger request is rejected instead of silently getting less memory.
 pub const MAX_SANDBOX_MEMORY_MIB: u32 = 2 * 1024 * MAX_SANDBOX_VCPU;
 /// Smallest writable disk a sandbox can request. The template's own rootfs is
 /// the real floor, which the node enforces when it prepares the sandbox.
@@ -100,6 +104,43 @@ pub const WRITE_FILE_BATCH_BODY_LIMIT_BYTES: usize = MAX_FILE_WRITE_BATCH_BASE64
     + MAX_FILE_WRITE_BATCH_BASE64_CHARS / 32
     + MAX_WRITE_BATCH_ENTRIES * FILE_WRITE_BATCH_ENTRY_JSON_OVERHEAD_BYTES
     + 64 * 1024;
+
+/// The bounds on requested resources that a deployment configures. The
+/// default is the fixed bounds in this module.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceLimits {
+    max_memory_mib: u32,
+}
+
+impl ResourceLimits {
+    /// Limits admitting at most `max_memory_mib` of guest memory, or
+    /// [`MAX_SANDBOX_MEMORY_MIB`] when that is smaller. `None` when it is
+    /// below [`MIN_SANDBOX_MEMORY_MIB`], which would admit no memory size.
+    pub const fn with_max_memory_mib(max_memory_mib: u32) -> Option<Self> {
+        if max_memory_mib < MIN_SANDBOX_MEMORY_MIB {
+            return None;
+        }
+        let max_memory_mib = if max_memory_mib < MAX_SANDBOX_MEMORY_MIB {
+            max_memory_mib
+        } else {
+            MAX_SANDBOX_MEMORY_MIB
+        };
+        Some(Self { max_memory_mib })
+    }
+
+    /// The largest guest memory these limits admit.
+    pub const fn max_memory_mib(self) -> u32 {
+        self.max_memory_mib
+    }
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_mib: MAX_SANDBOX_MEMORY_MIB,
+        }
+    }
+}
 
 /// Why an `Idempotency-Key` header value was rejected.
 pub use pplx_space_guest_process::IdempotencyKeyHeaderError as IdempotencyKeyError;
@@ -196,32 +237,44 @@ impl RequestLimitError {
     }
 }
 
-/// Checks a native create request against the limits in this module.
-pub fn validate_create_request(request: &CreateSandboxRequest) -> Result<(), RequestLimitError> {
+/// Checks a native create request against the limits in this module and the
+/// deployment's `resource_limits`.
+pub fn validate_create_request(
+    request: &CreateSandboxRequest,
+    resource_limits: ResourceLimits,
+) -> Result<(), RequestLimitError> {
     if let Some(name) = &request.name {
         validate_text(RequestField::Name, name, MAX_SANDBOX_NAME_BYTES)?;
     }
     validate_env(&request.env)?;
     validate_metadata(&request.metadata)?;
     if let Some(resources) = &request.resources {
-        validate_resources(resources)?;
+        validate_resources(resources, resource_limits)?;
     }
     Ok(())
 }
 
-/// Checks a native update request against the limits in this module.
-pub fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), RequestLimitError> {
+/// Checks a native update request against the limits in this module and the
+/// deployment's `resource_limits`.
+pub fn validate_update_request(
+    request: &UpdateSandboxRequest,
+    resource_limits: ResourceLimits,
+) -> Result<(), RequestLimitError> {
     if let Some(metadata) = &request.metadata {
         validate_metadata(metadata)?;
     }
     if let Some(resources) = &request.resources {
-        validate_resources(resources)?;
+        validate_resources(resources, resource_limits)?;
     }
     Ok(())
 }
 
-/// Checks requested vCPU, memory and disk against the limits in this module.
-pub fn validate_resources(resources: &SandboxResources) -> Result<(), RequestLimitError> {
+/// Checks requested vCPU, memory and disk against the limits in this module
+/// and the deployment's `resource_limits`.
+pub fn validate_resources(
+    resources: &SandboxResources,
+    resource_limits: ResourceLimits,
+) -> Result<(), RequestLimitError> {
     for (field, value, min, max) in [
         (
             RequestField::Vcpu,
@@ -233,7 +286,7 @@ pub fn validate_resources(resources: &SandboxResources) -> Result<(), RequestLim
             RequestField::MemoryMib,
             resources.memory_mib,
             MIN_SANDBOX_MEMORY_MIB,
-            MAX_SANDBOX_MEMORY_MIB,
+            resource_limits.max_memory_mib(),
         ),
         (
             RequestField::DiskMib,

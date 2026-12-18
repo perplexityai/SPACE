@@ -8,6 +8,7 @@ use std::{convert::Infallible, str::FromStr, time::Duration};
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::metrics::sandbox::api::{ClientIdTag, request_client_id};
 use crate::metrics::warm_pool::AdmissionClaimOutcome;
+use crate::sandbox_resource_limits::{OverCeilingOutcome, check_ceiling_or_resolve_existing};
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -20,6 +21,7 @@ use axum::{
 };
 use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_postgres_pool::Db;
+use pplx_space_public_api::limits::ResourceLimits;
 use pplx_space_public_api::{
     ConditionStatus, CreateSandboxRequest, OperationId, OperationKind, OperationState,
     OperationTargetType, PageCursor, PublicErrorCode, PublicOperationRecord, PublicPage,
@@ -128,6 +130,7 @@ pub async fn create_sandbox(
             .native_sandbox_limits
             .for_create(org.id, owner.is_some().then_some(actor.id)),
         Some(&state.inline_lifecycle),
+        state.sandbox_resource_limits,
     )
     .await?;
 
@@ -239,6 +242,7 @@ pub(crate) async fn create_native_sandbox_operation(
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
     sandbox_quota: Option<SandboxQuota>,
     inline: Option<&InlineLifecycle>,
+    resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
     let (request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
@@ -257,6 +261,41 @@ pub(crate) async fn create_native_sandbox_operation(
         fingerprint = request_fingerprint(&serde_json::json!({
             "request": fingerprint, "tenant_id": tenant_id,
         }))?;
+    }
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key: idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    match check_ceiling_or_resolve_existing(
+        &store,
+        org_id,
+        ApiProduct::Native,
+        &idempotency,
+        request.resources.as_ref(),
+        resource_limits,
+    )
+    .await?
+    {
+        OverCeilingOutcome::WithinLimits => {}
+        OverCeilingOutcome::Existing(operation_id) => {
+            if let Some(context) = &federated_create {
+                store
+                    .renew_queued_native_create_grant(org_id, actor_user_id, operation_id, context)
+                    .await?;
+            }
+            return sandbox_operation_response(&store, org_id, operation_id).await;
+        }
+        OverCeilingOutcome::Conflict { .. } => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request body",
+            ));
+        }
+        OverCeilingOutcome::Refused(refusal) => {
+            return Err(PublicApiError::request_limit(refusal));
+        }
     }
     let cold_inline = inline;
     let inline = pool_claims
@@ -291,13 +330,6 @@ pub(crate) async fn create_native_sandbox_operation(
             .then(request_client_id)
             .filter(|client_id| *client_id != ClientIdTag::UNKNOWN)
             .map(|client_id| client_id.as_str().to_owned());
-    let store = PublicOperationStore::new(db.clone());
-    let idempotency = CreatePublicOperationIdempotency {
-        method: HttpOperationMethod::Post,
-        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
-        key: idempotency_key,
-        request_fingerprint: &fingerprint,
-    };
     let fresh_sandbox_id = PublicSandboxId::new();
     // Every create this route records is built here, just before the store
     // call that records it, so each is admitted for the ID it carries.
@@ -654,7 +686,9 @@ fn prepare_native_create_request(
     let idle_timeout_secs = request
         .idle_timeout_secs()
         .map_err(|error| PublicApiError::bad_request(error.to_string()))?;
-    pplx_space_public_api::limits::validate_create_request(&request)
+    // The fixed bounds only: the deployment's ceiling applies once the
+    // create is known to be new (see `check_ceiling_or_resolve_existing`).
+    pplx_space_public_api::limits::validate_create_request(&request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)?;
     if let Some(policy) = &request.network_policy {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
@@ -881,6 +915,7 @@ pub async fn update_sandbox(
     let sandbox_id = parse_public_sandbox_id(&sandbox_id)?;
     ensure_sandbox_owner(&state.pool, org.id, sandbox_id).await?;
     let fingerprint = update_request_fingerprint(sandbox_id, &request)?;
+    let resources = request.resources.clone();
     let sandbox_id_string = sandbox_id.to_string();
     let payload_json = UpdateSandboxOperationPayload {
         sandbox_id,
@@ -889,6 +924,36 @@ pub async fn update_sandbox(
     .into_json();
 
     let store = PublicOperationStore::new(state.pool.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Patch,
+        path_template: OperationPathTemplate::new(UPDATE_SANDBOX_PATH_TEMPLATE),
+        key: &idempotency_key,
+        request_fingerprint: &fingerprint,
+    };
+    match check_ceiling_or_resolve_existing(
+        &store,
+        org.id,
+        ApiProduct::Native,
+        &idempotency,
+        resources.as_ref(),
+        state.sandbox_resource_limits,
+    )
+    .await?
+    {
+        OverCeilingOutcome::WithinLimits => {}
+        OverCeilingOutcome::Existing(operation_id) => {
+            let response = sandbox_operation_response(&store, org.id, operation_id).await?;
+            return Ok((StatusCode::ACCEPTED, Json(response)));
+        }
+        OverCeilingOutcome::Conflict { .. } => {
+            return Err(PublicApiError::idempotency_conflict(
+                "idempotency key was already used with a different request",
+            ));
+        }
+        OverCeilingOutcome::Refused(refusal) => {
+            return Err(PublicApiError::request_limit(refusal));
+        }
+    }
     let result = store
         .create_operation(CreatePublicOperation {
             org_id: org.id,
@@ -898,12 +963,7 @@ pub async fn update_sandbox(
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&sandbox_id_string),
             payload_json,
-            idempotency: Some(CreatePublicOperationIdempotency {
-                method: HttpOperationMethod::Patch,
-                path_template: OperationPathTemplate::new(UPDATE_SANDBOX_PATH_TEMPLATE),
-                key: &idempotency_key,
-                request_fingerprint: &fingerprint,
-            }),
+            idempotency: Some(idempotency),
             traceparent: crate::public_operations::request_traceparent(),
         })
         .await?;
@@ -1286,6 +1346,9 @@ async fn sandbox_operation_response(
     })
 }
 
+/// Checks an update against the fixed bounds. The deployment's ceiling
+/// applies once the update is known to be new (see
+/// `check_ceiling_or_resolve_existing`).
 fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicApiError> {
     if request
         .resources
@@ -1302,7 +1365,7 @@ fn validate_update_request(request: &UpdateSandboxRequest) -> Result<(), PublicA
     {
         crate::controllers::ensure_no_egress_forward_rules(policy, PublicApiError::bad_request)?;
     }
-    pplx_space_public_api::limits::validate_update_request(request)
+    pplx_space_public_api::limits::validate_update_request(request, ResourceLimits::default())
         .map_err(PublicApiError::request_limit)
 }
 

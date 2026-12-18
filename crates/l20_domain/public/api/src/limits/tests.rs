@@ -41,10 +41,10 @@ fn with_metadata(metadata: PublicSandboxMetadata) -> Result<(), RequestLimitErro
     create.metadata = metadata.clone();
     let mut update = update_request();
     update.metadata = Some(metadata);
-    let created = validate_create_request(&create);
+    let created = validate_create_request(&create, ResourceLimits::default());
     assert_eq!(
         created,
-        validate_update_request(&update),
+        validate_update_request(&update, ResourceLimits::default()),
         "create and update agree"
     );
     created
@@ -53,25 +53,31 @@ fn with_metadata(metadata: PublicSandboxMetadata) -> Result<(), RequestLimitErro
 fn with_env(env: BTreeMap<String, String>) -> Result<(), RequestLimitError> {
     let mut request = create_request();
     request.env = env;
-    validate_create_request(&request)
+    validate_create_request(&request, ResourceLimits::default())
 }
 
 fn with_name(name: String) -> Result<(), RequestLimitError> {
     let mut request = create_request();
     request.name = Some(name);
-    validate_create_request(&request)
+    validate_create_request(&request, ResourceLimits::default())
 }
 
 fn with_resources(resources: SandboxResources) -> Result<(), RequestLimitError> {
     let mut request = create_request();
     request.resources = Some(resources);
-    validate_create_request(&request)
+    validate_create_request(&request, ResourceLimits::default())
 }
 
 #[test]
 fn empty_requests_are_accepted() {
-    assert_eq!(validate_create_request(&create_request()), Ok(()));
-    assert_eq!(validate_update_request(&update_request()), Ok(()));
+    assert_eq!(
+        validate_create_request(&create_request(), ResourceLimits::default()),
+        Ok(())
+    );
+    assert_eq!(
+        validate_update_request(&update_request(), ResourceLimits::default()),
+        Ok(())
+    );
 }
 
 #[test]
@@ -296,6 +302,81 @@ fn resources_are_range_checked_at_both_ends() {
     }
 }
 
+/// A deployment ceiling bounds create and update alike, and the rejection
+/// names the ceiling, not the fixed bound, so a caller learns what this
+/// deployment admits.
+#[test]
+fn a_deployment_memory_ceiling_bounds_create_and_update() {
+    let ceiling = 16_384;
+    let limits = ResourceLimits::with_max_memory_mib(ceiling).unwrap();
+    let memory = |memory_mib| SandboxResources {
+        vcpu: None,
+        memory_mib: Some(memory_mib),
+        disk_mib: None,
+    };
+    let check = |memory_mib| {
+        let mut create = create_request();
+        create.resources = Some(memory(memory_mib));
+        let mut update = update_request();
+        update.resources = Some(memory(memory_mib));
+        let created = validate_create_request(&create, limits);
+        assert_eq!(
+            created,
+            validate_update_request(&update, limits),
+            "create and update agree at {memory_mib} MiB"
+        );
+        created
+    };
+    assert_eq!(check(ceiling), Ok(()));
+    assert_eq!(
+        check(ceiling + 1),
+        Err(RequestLimitError::OutOfRange {
+            field: RequestField::MemoryMib,
+            min: MIN_SANDBOX_MEMORY_MIB,
+            max: ceiling,
+        })
+    );
+    assert_eq!(
+        check(ceiling + 1).unwrap_err().to_string(),
+        format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {ceiling}")
+    );
+    // The ceiling only lowers the memory bound.
+    assert_eq!(
+        validate_resources(
+            &SandboxResources {
+                vcpu: Some(MAX_SANDBOX_VCPU),
+                memory_mib: None,
+                disk_mib: Some(MAX_SANDBOX_DISK_MIB),
+            },
+            limits,
+        ),
+        Ok(())
+    );
+}
+
+/// A ceiling never raises admission past the fixed bound, and one that would
+/// admit no size is refused rather than rejecting every request.
+#[test]
+fn a_deployment_memory_ceiling_stays_within_the_fixed_bounds() {
+    assert_eq!(
+        ResourceLimits::with_max_memory_mib(u32::MAX),
+        Some(ResourceLimits::default())
+    );
+    assert_eq!(
+        ResourceLimits::default().max_memory_mib(),
+        MAX_SANDBOX_MEMORY_MIB
+    );
+    assert_eq!(
+        ResourceLimits::with_max_memory_mib(MIN_SANDBOX_MEMORY_MIB)
+            .map(ResourceLimits::max_memory_mib),
+        Some(MIN_SANDBOX_MEMORY_MIB)
+    );
+    assert_eq!(
+        ResourceLimits::with_max_memory_mib(MIN_SANDBOX_MEMORY_MIB - 1),
+        None
+    );
+}
+
 #[test]
 fn update_checks_vcpu_and_memory() {
     let mut request = update_request();
@@ -305,7 +386,7 @@ fn update_checks_vcpu_and_memory() {
         disk_mib: None,
     });
     assert_eq!(
-        validate_update_request(&request),
+        validate_update_request(&request, ResourceLimits::default()),
         Err(RequestLimitError::OutOfRange {
             field: RequestField::MemoryMib,
             min: MIN_SANDBOX_MEMORY_MIB,
@@ -318,7 +399,7 @@ fn update_checks_vcpu_and_memory() {
         disk_mib: None,
     });
     assert_eq!(
-        validate_update_request(&request),
+        validate_update_request(&request, ResourceLimits::default()),
         Err(RequestLimitError::OutOfRange {
             field: RequestField::Vcpu,
             min: MIN_SANDBOX_VCPU,

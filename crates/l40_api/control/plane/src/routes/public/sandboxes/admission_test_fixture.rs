@@ -263,6 +263,7 @@ impl AdmissionPoolFixture {
             pool_claims,
             None,
             None,
+            pplx_space_public_api::limits::ResourceLimits::default(),
         )
         .await
     }

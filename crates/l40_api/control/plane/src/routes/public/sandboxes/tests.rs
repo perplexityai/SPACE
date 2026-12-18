@@ -618,6 +618,7 @@ async fn native_create_records_no_client_with_the_attribution_switch_unset() -> 
             None,
             None,
             None,
+            pplx_space_public_api::limits::ResourceLimits::default(),
         ),
     )
     .await
@@ -667,6 +668,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                 None,
                 None,
                 None,
+                pplx_space_public_api::limits::ResourceLimits::default(),
             ),
         )
         .await
@@ -687,6 +689,7 @@ async fn native_create_persists_default_policy_in_operation_payload() -> TestDbR
                     None,
                     None,
                     None,
+                    pplx_space_public_api::limits::ResourceLimits::default(),
                 ),
             )
             .await;
@@ -764,6 +767,7 @@ async fn native_create_refuses_a_new_create_at_the_org_quota() -> TestDbResult<(
                 None,
                 quota,
                 None,
+                pplx_space_public_api::limits::ResourceLimits::default(),
             )
             .await
         }
@@ -880,6 +884,7 @@ async fn a_native_create_that_waits_out_its_quota_lock_is_retryable() -> TestDbR
             subject: None,
         }),
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .expect_err("the quota lock stays held")
@@ -1338,6 +1343,7 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
         None,
         None,
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .expect("native create should be admitted"))
@@ -2417,6 +2423,7 @@ mod admission_pool_claim {
                 subject: None,
             }),
             None,
+            pplx_space_public_api::limits::ResourceLimits::default(),
         );
         let meanwhile = async {
             wait_for_advisory_lock_waiter(&fixture.db.pool).await?;
@@ -2765,6 +2772,231 @@ async fn create_and_update_name_the_field_outside_its_limit() {
     assert_eq!(envelope.details, field_detail("resources.memory_mib"));
 }
 
+/// A deployment memory ceiling refuses a new create or update above it with
+/// `invalid_request` naming the ceiling, and admits one at it. A retry of a
+/// request admitted before the ceiling was lowered still answers with its
+/// operation, and another body under that key still conflicts.
+#[tokio::test]
+async fn a_memory_ceiling_refuses_new_requests_and_answers_replays() -> TestDbResult<()> {
+    Box::pin(async {
+        use pplx_space_public_api::PublicErrorCode;
+        use pplx_space_public_api::limits::{MIN_SANDBOX_MEMORY_MIB, ResourceLimits};
+
+        const CEILING: u32 = 16_384;
+        const ABOVE: u32 = 2 * CEILING;
+        let db = pg_test_db().await?;
+        let mut state = AppState::from_pool(db.pool.clone()).await?;
+        // Start from the fixed bounds whatever the process environment sets.
+        state.sandbox_resource_limits = ResourceLimits::default();
+        let node_id = register_direct_node(&db.pool).await?;
+        let sandbox_id = PublicSandboxId::from(
+            SandboxSeed::new("space")
+                .insert_started(&db.pool, node_id, true)
+                .await?,
+        );
+
+        let admitted_create = ceiling_create(&state, "create", ABOVE).await.unwrap();
+        let admitted_update = ceiling_update(&state, sandbox_id, "update", ABOVE)
+            .await
+            .unwrap();
+        state.sandbox_resource_limits = ResourceLimits::with_max_memory_mib(CEILING)
+            .ok_or("the ceiling is above the minimum")?;
+
+        assert_eq!(
+            ceiling_create(&state, "create", ABOVE).await.unwrap(),
+            admitted_create
+        );
+        assert_eq!(
+            ceiling_update(&state, sandbox_id, "update", ABOVE)
+                .await
+                .unwrap(),
+            admitted_update
+        );
+        for (label, conflict) in [
+            ("create", ceiling_create(&state, "create", ABOVE - 1).await),
+            (
+                "update",
+                ceiling_update(&state, sandbox_id, "update", ABOVE - 1).await,
+            ),
+        ] {
+            let (status, envelope) = error_envelope(conflict.unwrap_err()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{label}");
+            assert_eq!(
+                envelope.code,
+                PublicErrorCode::IdempotencyConflict,
+                "{label}"
+            );
+        }
+        for (label, refused) in [
+            ("create", ceiling_create(&state, "new-create", ABOVE).await),
+            (
+                "update",
+                ceiling_update(&state, sandbox_id, "new-update", ABOVE).await,
+            ),
+        ] {
+            let (status, envelope) = error_envelope(refused.unwrap_err()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+            assert_eq!(envelope.code, PublicErrorCode::InvalidRequest, "{label}");
+            assert!(!envelope.retryable, "{label}");
+            assert_eq!(
+                envelope.details,
+                field_detail("resources.memory_mib"),
+                "{label}"
+            );
+            assert_eq!(
+                envelope.message,
+                format!(
+                    "resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}"
+                ),
+                "{label}"
+            );
+        }
+        ceiling_create(&state, "at-ceiling-create", CEILING)
+            .await
+            .unwrap();
+        ceiling_update(&state, sandbox_id, "at-ceiling-update", CEILING)
+            .await
+            .unwrap();
+
+        let operation_count = || async {
+            let recorded = operations::list_admin(
+                &db.pool,
+                operations::AdminOperationFilter {
+                    org_id: Some(OrgId::from_uuid(SEED_ORG_ID)),
+                    state: None,
+                    kind: None,
+                    target_type: None,
+                    target_ids: None,
+                    limit: i64::MAX,
+                },
+            )
+            .await?;
+            TestDbResult::Ok(recorded.len())
+        };
+        let count_before_expiry = operation_count().await?;
+        pplx_space_public_operation_test_fixtures::aged::operation_idempotency_record_expired(
+            &db.pool,
+            admitted_create,
+        )
+        .await?;
+        pplx_space_public_operation_test_fixtures::aged::operation_idempotency_record_expired(
+            &db.pool,
+            admitted_update,
+        )
+        .await?;
+        for (label, expired) in [
+            (
+                "expired create",
+                ceiling_create(&state, "create", ABOVE).await,
+            ),
+            (
+                "expired update",
+                ceiling_update(&state, sandbox_id, "update", ABOVE).await,
+            ),
+        ] {
+            let (status, envelope) = error_envelope(expired.unwrap_err()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+            assert_eq!(envelope.code, PublicErrorCode::InvalidRequest, "{label}");
+            assert!(!envelope.retryable, "{label}");
+            assert_eq!(
+                envelope.details,
+                field_detail("resources.memory_mib"),
+                "{label}"
+            );
+            assert_eq!(
+                envelope.message,
+                format!(
+                    "resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}"
+                ),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            operation_count().await?,
+            count_before_expiry,
+            "expired over-ceiling retries record no new operations"
+        );
+        Ok(())
+    })
+    .await
+}
+
+fn memory_resources(memory_mib: u32) -> SandboxResources {
+    SandboxResources {
+        vcpu: None,
+        memory_mib: Some(memory_mib),
+        disk_mib: None,
+    }
+}
+
+/// A native create for the seed user under `key`, asking for `memory_mib`,
+/// with `state`'s resource limits; its operation.
+async fn ceiling_create(
+    state: &AppState,
+    key: &str,
+    memory_mib: u32,
+) -> Result<OperationId, PublicApiError> {
+    let mut request = create_request_with_auto_lifecycle(None);
+    request.resources = Some(memory_resources(memory_mib));
+    let response = create_native_sandbox_operation(
+        &state.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+        &IdempotencyKey::parse(key).map_err(|_| PublicApiError::internal())?,
+        request,
+        None,
+        pplx_space_tenant::Tenant::Unset,
+        None,
+        None,
+        None,
+        state.sandbox_resource_limits,
+    )
+    .await?;
+    Ok(response.operation_id)
+}
+
+/// A native update of `sandbox_id`'s memory by the seed user under `key`,
+/// through the route; its operation.
+async fn ceiling_update(
+    state: &AppState,
+    sandbox_id: PublicSandboxId,
+    key: &str,
+    memory_mib: u32,
+) -> Result<OperationId, PublicApiError> {
+    let org = pplx_space_accounts_store::organizations::get_organization(
+        &state.pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+    )
+    .await
+    .map_err(database_error)?
+    .ok_or_else(PublicApiError::internal)?;
+    let actor =
+        pplx_space_accounts_store::users::get_user(&state.pool, UserId::from_uuid(SEED_USER_ID))
+            .await
+            .map_err(database_error)?
+            .ok_or_else(PublicApiError::internal)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        IDEMPOTENCY_KEY_HEADER,
+        key.parse().map_err(|_| PublicApiError::internal())?,
+    );
+    let (_, Json(response)) = update_sandbox(
+        State(state.clone()),
+        Extension(AuthOrg(org)),
+        Extension(AuthUser(actor)),
+        headers,
+        Path(sandbox_id.to_string()),
+        pplx_space_public_api_http::PublicJson(UpdateSandboxRequest {
+            metadata: None,
+            resources: Some(memory_resources(memory_mib)),
+            network_policy: None,
+            auto_lifecycle: None,
+        }),
+    )
+    .await?;
+    Ok(response.operation_id)
+}
+
 #[tokio::test]
 async fn idempotency_key_distinguishes_missing_from_invalid() {
     use axum::http::HeaderValue;
@@ -3030,6 +3262,7 @@ async fn native_create_is_admitted_for_the_sandbox_it_records() -> TestDbResult<
         None,
         None,
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .expect("native create should be admitted");

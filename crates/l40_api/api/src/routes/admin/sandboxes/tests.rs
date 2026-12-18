@@ -871,6 +871,99 @@ async fn admin_create_through_handler(
     Ok((admin, response))
 }
 
+/// A deployment memory ceiling refuses a new admin create above it, naming
+/// the ceiling, and admits one at it. A retry of a create admitted before the
+/// ceiling was lowered still answers with its operation, and another body
+/// under that key still conflicts.
+#[tokio::test]
+async fn a_memory_ceiling_refuses_new_admin_creates_and_answers_replays() -> TestResult<()> {
+    use pplx_space_public_api::limits::{MIN_SANDBOX_MEMORY_MIB, ResourceLimits};
+
+    const CEILING: u32 = 16_384;
+    const ABOVE: u32 = 2 * CEILING;
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let admin = managing_org_admin(&db.pool).await?;
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let owner = UserId::from_uuid(seed_user(&db.pool, org_id).await?);
+    let mut state = crate::routes::test_app_state_from_pool(db.pool.clone()).await?;
+    // Start from the fixed bounds whatever the process environment sets.
+    state.sandbox_resource_limits = ResourceLimits::default();
+    let create = |state: AppState, key: &'static str, memory_mib: u32| {
+        let admin = admin.clone();
+        async move {
+            let mut request = admin_create_request(org_id, owner);
+            request["sandbox"]["resources"] = serde_json::json!({ "memory_mib": memory_mib });
+            let mut headers = HeaderMap::new();
+            headers.insert(IDEMPOTENCY_KEY_HEADER, key.parse()?);
+            let response = create_sandbox(
+                State(state),
+                Extension(AuthUser(admin)),
+                headers,
+                AdminCreateJson(serde_json::from_value(request)?),
+            )
+            .await;
+            let status = response.status();
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 100_000).await?,
+            )?;
+            TestResult::Ok((status, body))
+        }
+    };
+
+    let (status, admitted) = create(state.clone(), "admin-create", ABOVE).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+    state.sandbox_resource_limits =
+        ResourceLimits::with_max_memory_mib(CEILING).ok_or("the ceiling is above the minimum")?;
+
+    let (status, replayed) = create(state.clone(), "admin-create", ABOVE).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replayed}");
+    assert_eq!(replayed["operation_id"], admitted["operation_id"]);
+    let (status, conflict) = create(state.clone(), "admin-create", ABOVE - 1).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    let (status, refused) = create(state.clone(), "admin-create-new", ABOVE).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["error"],
+        format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}")
+    );
+    let (status, at_ceiling) = create(state.clone(), "admin-create-at-ceiling", CEILING).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{at_ceiling}");
+
+    let count_before_expiry = admin_operations(
+        &db.pool,
+        Some(org_id),
+        Some(OperationKind::CreateSandbox),
+        None,
+    )
+    .await?
+    .len();
+    pplx_space_public_operation_test_fixtures::aged::idempotency_record_expired(
+        &db.pool,
+        org_id,
+        "admin-create",
+    )
+    .await?;
+    let (status, expired) = create(state, "admin-create", ABOVE).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{expired}");
+    assert_eq!(
+        expired["error"],
+        format!("resources.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {CEILING}")
+    );
+    let count_after_expiry = admin_operations(
+        &db.pool,
+        Some(org_id),
+        Some(OperationKind::CreateSandbox),
+        None,
+    )
+    .await?
+    .len();
+    assert_eq!(
+        count_after_expiry, count_before_expiry,
+        "expired over-ceiling admin retry records no new operation"
+    );
+    Ok(())
+}
+
 /// The `(actor_user_id, requested_by_user_id)` the admin operations API
 /// reports for an operation, read by its ID and then listed by its target.
 async fn admin_operation_reads(
@@ -1937,6 +2030,7 @@ async fn admin_create_is_admitted_for_the_sandbox_it_records()
         },
         &IdempotencyKey::parse("admin-create-admission")?,
         None,
+        pplx_space_public_api::limits::ResourceLimits::default(),
     )
     .await
     .map_err(|error| format!("admin create should be admitted: {error:?}"))?;

@@ -2312,14 +2312,22 @@ fn create_translation_applies_resource_overrides() {
             .metadata
             .insert("space.resources".into(), raw.into());
         request.metadata.insert("purpose".into(), "example".into());
-        let translated = translate_create_request(request).unwrap();
+        let translated = translate_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap();
         assert_eq!(translated.native.vcpu, cpu);
         assert_eq!(translated.native.memory_mib, memory);
         assert_eq!(translated.native.disk_mib, disk);
         assert!(!translated.native.metadata.contains_key("space.resources"));
         assert!(translated.native.metadata.contains_key("purpose"));
     }
-    let translated = translate_create_request(base_create_request()).unwrap();
+    let translated = translate_create_request(
+        base_create_request(),
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
     assert_eq!(translated.native.vcpu, None);
     assert_eq!(translated.native.memory_mib, None);
 }
@@ -2348,7 +2356,12 @@ fn create_translation_rejects_invalid_resource_overrides() {
             .metadata
             .insert("space.resources".into(), raw.into());
         assert_eq!(
-            translate_create_request(request).unwrap_err().status,
+            translate_create_request(
+                request,
+                pplx_space_public_api::limits::ResourceLimits::default()
+            )
+            .unwrap_err()
+            .status,
             StatusCode::BAD_REQUEST,
             "{raw}"
         );
@@ -2364,7 +2377,10 @@ fn create_translation_appends_delete_window() {
         request
             .metadata
             .insert("space.delete_after".into(), delete_after.into());
-        translate_create_request(request)
+        translate_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
     };
     let translated = create("30d", true).unwrap();
     assert_eq!(
@@ -2401,7 +2417,11 @@ fn create_translation_maps_supported_fields() {
     request.allow_internet_access = Some(true);
     request.metadata = StringMap::from([(String::from("name"), String::from("session-123"))]);
     request.env_vars = StringMap::from([(String::from("FOO"), String::from("bar"))]);
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(translation.template_id, "tmpl-123");
     assert_eq!(
@@ -2447,7 +2467,11 @@ fn create_translation_parses_template_reference_digest() {
         "seed@sha256:1111111111111111111111111111111111111111111111111111111111111111";
     let mut request = base_create_request();
     request.template_id = Some(template_id.to_string());
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(translation.template_id, template_id);
     assert_eq!(
@@ -2473,7 +2497,11 @@ fn create_translation_treats_hash_looking_suffix_as_tag() {
     let template_id = "seed:66c258cefa258e64704c18490fee0c7e2ef4da15";
     let mut request = base_create_request();
     request.template_id = Some(template_id.to_string());
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     let template = translation
         .native
@@ -2542,7 +2570,11 @@ fn create_translation_preserves_app_runtime_tag() {
     let template_id = "app-runtime:62f56c72e6af1173d3e6445c778be4a392d9e442";
     let mut request = base_create_request();
     request.template_id = Some(template_id.to_string());
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(translation.template_id, template_id);
     let template = translation
@@ -2564,7 +2596,11 @@ fn create_translation_preserves_app_runtime_digest() {
         "app-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111";
     let mut request = base_create_request();
     request.template_id = Some(template_id.to_string());
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(translation.template_id, template_id);
     let template = translation
@@ -2584,7 +2620,11 @@ fn create_translation_preserves_app_runtime_digest() {
 fn create_translation_keeps_app_runtime_latest_unchanged() {
     let mut request = base_create_request();
     request.template_id = Some("app-runtime".to_string());
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     let template = translation
         .native
@@ -2603,7 +2643,11 @@ fn create_translation_uses_native_metadata_scalar_types() {
         (String::from("priority"), String::from("3")),
         (String::from("session_id"), String::from("00123")),
     ]);
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         translation.native.metadata.get("debug"),
@@ -2621,7 +2665,11 @@ fn create_translation_uses_native_metadata_scalar_types() {
 
 #[test]
 fn create_translation_defaults_template() {
-    let translation = translate_create_request(base_create_request()).unwrap();
+    let translation = translate_create_request(
+        base_create_request(),
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(translation.template_id, ECW_DEFAULT_TEMPLATE_ID);
     assert_eq!(
@@ -2636,7 +2684,11 @@ fn create_translation_defaults_template() {
 
 #[test]
 fn create_translation_uses_e2b_create_timeout_default() {
-    let translation = translate_create_request(base_create_request()).unwrap();
+    let translation = translate_create_request(
+        base_create_request(),
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     let lifecycle = translation
         .native
@@ -2652,8 +2704,11 @@ fn create_translation_ignores_legacy_secure_field() {
     for secure in [false, true] {
         let mut request = base_create_request();
         request.secure = Some(secure);
-        let translation = translate_create_request(request)
-            .expect("E2B's newer contract ignores the legacy secure field");
+        let translation = translate_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .expect("E2B's newer contract ignores the legacy secure field");
         assert!(translation.native.network_policy.is_none());
     }
 }
@@ -2662,7 +2717,11 @@ fn create_translation_ignores_legacy_secure_field() {
 fn create_translation_rejects_public_network_traffic_config() {
     let mut request = base_create_request();
     request.network = Some(serde_json::json!({"allowPublicTraffic": true}));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -2877,8 +2936,11 @@ fn create_translation_maps_network_policy_permutations() {
         let mut request = base_create_request();
         request.allow_internet_access = case.allow_internet_access;
         request.network = case.network;
-        let translation = translate_create_request(request)
-            .unwrap_or_else(|error| panic!("{}: {error:?}", case.name));
+        let translation = translate_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error:?}", case.name));
 
         match (
             translation.native.network_policy.as_ref(),
@@ -2980,8 +3042,11 @@ fn create_translation_maps_tls_interception_metadata() {
 
         match case.expected {
             Ok(expected) => {
-                let translation = translate_create_request(request)
-                    .unwrap_or_else(|error| panic!("{}: {error:?}", case.name));
+                let translation = translate_create_request(
+                    request,
+                    pplx_space_public_api::limits::ResourceLimits::default(),
+                )
+                .unwrap_or_else(|error| panic!("{}: {error:?}", case.name));
                 assert_eq!(
                     translation
                         .native
@@ -3002,7 +3067,11 @@ fn create_translation_maps_tls_interception_metadata() {
                 }
             }
             Err(status) => {
-                let error = translate_create_request(request).unwrap_err();
+                let error = translate_create_request(
+                    request,
+                    pplx_space_public_api::limits::ResourceLimits::default(),
+                )
+                .unwrap_err();
                 assert_eq!(error.status, status, "{}", case.name);
             }
         }
@@ -3032,7 +3101,11 @@ fn e2b_full_network_policy_translation() {
         .metadata
         .insert("network.policy".into(), raw.clone());
     request.metadata.insert("name".into(), "sample".into());
-    let translated = translate_create_request(request.clone()).unwrap();
+    let translated = translate_create_request(
+        request.clone(),
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
     assert_eq!(translated.native.network_policy, Some(expected));
     assert!(!translated.native.metadata.contains_key("network.policy"));
     assert_eq!(
@@ -3054,7 +3127,12 @@ fn e2b_full_network_policy_translation() {
             }
         }
         assert_eq!(
-            translate_create_request(conflicting).unwrap_err().status,
+            translate_create_request(
+                conflicting,
+                pplx_space_public_api::limits::ResourceLimits::default()
+            )
+            .unwrap_err()
+            .status,
             StatusCode::BAD_REQUEST
         );
     }
@@ -3069,7 +3147,12 @@ fn e2b_full_network_policy_translation() {
             .metadata
             .insert("network.policy".into(), malformed.into());
         assert_eq!(
-            translate_create_request(invalid).unwrap_err().status,
+            translate_create_request(
+                invalid,
+                pplx_space_public_api::limits::ResourceLimits::default()
+            )
+            .unwrap_err()
+            .status,
             StatusCode::BAD_REQUEST
         );
     }
@@ -3084,7 +3167,11 @@ fn e2b_network_policy_with_forward_rules_is_refused_at_translation() {
         "network.policy".into(),
         serde_json::to_string(&crate::test_support::policy_with_egress_forward_rule()).unwrap(),
     );
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         error.message,
@@ -3101,7 +3188,10 @@ async fn e2b_tls_interception_on_persists_and_reads_through_policy_api() -> Test
     request
         .metadata
         .insert("network.tls_interception".to_string(), "on".to_string());
-    let translated = translate_create_request(request)?;
+    let translated = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )?;
     let policy = translated
         .native
         .network_policy
@@ -3144,7 +3234,11 @@ async fn e2b_tls_interception_on_persists_and_reads_through_policy_api() -> Test
 fn create_translation_rejects_deny_out_domain_entries() {
     let mut request = base_create_request();
     request.network = Some(serde_json::json!({"denyOut": ["example.com"]}));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
@@ -3154,7 +3248,11 @@ fn create_translation_requires_default_action_when_both_lists_set() {
     let mut request = base_create_request();
     request.network =
         Some(serde_json::json!({"allowOut": ["1.2.3.4/32"], "denyOut": ["5.6.7.8/32"]}));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
@@ -3166,7 +3264,11 @@ fn create_translation_requires_default_action_when_deny_all_is_mixed_with_real_d
         "allowOut": ["egress-proxy.example.test"],
         "denyOut": ["0.0.0.0/0", "198.51.100.0/24"]
     }));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
@@ -3175,7 +3277,11 @@ fn create_translation_requires_default_action_when_deny_all_is_mixed_with_real_d
 fn create_translation_rejects_invalid_egress_entry() {
     let mut request = base_create_request();
     request.network = Some(serde_json::json!({"allowOut": ["not a host"]}));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
@@ -3184,7 +3290,11 @@ fn create_translation_rejects_invalid_egress_entry() {
 fn create_translation_rejects_unknown_network_field() {
     let mut request = base_create_request();
     request.network = Some(serde_json::json!({"allowIn": ["1.2.3.4/32"]}));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -3205,7 +3315,11 @@ fn create_translation_rejects_unsupported_fields() {
     }];
     request.auto_pause_memory = Some(false);
     request.iam = Some(serde_json::json!({"role": "example"}));
-    let error = translate_create_request(request).unwrap_err();
+    let error = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap_err();
 
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -3215,7 +3329,11 @@ fn create_translation_rejects_unsupported_fields() {
 
     let mut compatible = base_create_request();
     compatible.auto_pause_memory = Some(true);
-    translate_create_request(compatible).expect("memory snapshots are the supported default");
+    translate_create_request(
+        compatible,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .expect("memory snapshots are the supported default");
 }
 
 /// An ECW list page stops at the list byte budget, returning at least one
@@ -3346,7 +3464,11 @@ fn create_translation_rejects_nul_in_metadata_and_env() {
         let mut request = base_create_request();
         request.metadata = metadata;
         request.env_vars = env_vars;
-        let error = translate_create_request(request).unwrap_err();
+        let error = translate_create_request(
+            request,
+            pplx_space_public_api::limits::ResourceLimits::default(),
+        )
+        .unwrap_err();
 
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(error.message, message);
@@ -3425,7 +3547,11 @@ fn create_translation_maps_pause_and_resume_policy() {
     request.timeout = Some(45);
     request.auto_pause = Some(true);
     request.auto_resume = Some(serde_json::json!({"enabled": true}));
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     let lifecycle = translation
         .native
@@ -3455,7 +3581,11 @@ fn create_translation_treats_empty_auto_resume_object_as_disabled() {
     request.timeout = Some(45);
     request.auto_pause = Some(true);
     request.auto_resume = Some(serde_json::json!({}));
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     let lifecycle = translation
         .native
@@ -3475,7 +3605,11 @@ fn create_translation_treats_null_auto_resume_as_disabled() {
     request.timeout = Some(45);
     request.auto_pause = Some(true);
     request.auto_resume = Some(serde_json::Value::Null);
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     let lifecycle = translation
         .native
@@ -3875,7 +4009,11 @@ fn create_translation_allows_session_metadata() {
     let mut request = base_create_request();
     request.template_id = Some("app-runtime".to_string());
     request.metadata = StringMap::from([(String::from("session_id"), String::from("session-123"))]);
-    let translation = translate_create_request(request).unwrap();
+    let translation = translate_create_request(
+        request,
+        pplx_space_public_api::limits::ResourceLimits::default(),
+    )
+    .unwrap();
 
     assert_eq!(translation.template_id, "app-runtime");
     assert_eq!(
@@ -7975,14 +8113,16 @@ async fn seed_ecw_create_template(pool: &PgPool) -> TestResult {
 }
 
 /// A create whose `space.resources` the native API refuses is a 400 naming the
-/// native bounds, answered before the create reaches the substrate: no
-/// sandbox row is written and no pod is requested.
+/// bounds this deployment admits, the memory ceiling it configures included,
+/// answered before the create reaches the substrate: no sandbox row is
+/// written and no pod is requested.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
 async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
     use pplx_space_public_api::limits::{
-        MAX_SANDBOX_MEMORY_MIB, MAX_SANDBOX_VCPU, MIN_SANDBOX_MEMORY_MIB, MIN_SANDBOX_VCPU,
+        MAX_SANDBOX_VCPU, MIN_SANDBOX_MEMORY_MIB, MIN_SANDBOX_VCPU, ResourceLimits,
     };
+    const MEMORY_CEILING_MIB: u32 = 16_384;
     let db = pg_test_db().await?;
     seed_ecw_create_template(&db.pool).await?;
     let pod_creates = Arc::new(Mutex::new(Vec::new()));
@@ -7997,6 +8137,8 @@ async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::controllers::substrate::Substrate::from_kubernetes(kubernetes),
     );
+    state.sandbox_resource_limits = ResourceLimits::with_max_memory_mib(MEMORY_CEILING_MIB)
+        .expect("the ceiling admits some memory size");
     let (_, actor) = seed_ecw_caller(&db.pool).await?;
     let app = e2b_api_routes()
         .layer(Extension(AuthEcwActor(Some(actor))))
@@ -8011,16 +8153,16 @@ async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
             MAX_SANDBOX_VCPU,
         ),
         (
-            json!({ "memory_mib": MAX_SANDBOX_MEMORY_MIB + 1 }),
+            json!({ "memory_mib": MEMORY_CEILING_MIB + 1 }),
             "memory_mib",
             MIN_SANDBOX_MEMORY_MIB,
-            MAX_SANDBOX_MEMORY_MIB,
+            MEMORY_CEILING_MIB,
         ),
         (
             json!({ "memory_mib": MIN_SANDBOX_MEMORY_MIB - 1 }),
             "memory_mib",
             MIN_SANDBOX_MEMORY_MIB,
-            MAX_SANDBOX_MEMORY_MIB,
+            MEMORY_CEILING_MIB,
         ),
     ] {
         let body = json!({

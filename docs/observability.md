@@ -817,6 +817,27 @@ Both distributions have only two sandbox-specific dimensions:
   `1_to_5m`, `5_to_15m`, and `15_to_60m`, followed by `ge_60m`.
   Unavailable ages use `unknown`.
 
+`sandbox.memory.clamped` counts operations where a sandbox's requested memory
+was cut to fit the node's limit, tagged with the `cap` that cut it (`node`, the
+worker's guest maximum, or `sandbox_config`, `max_memory_mib` in `sandbox.toml`)
+and the `operation` that applied it. `start` is a cold boot, counted once the VM
+has launched with the clamped guest RAM and host cgroup limit; a snapshot
+restore keeps the memory it was taken with and is not counted. `update` is a
+live resize, counted once node-manager has applied the clamped host cgroup
+`memory.max` limit (guest RAM stays at its launch size). A start or resize that
+fails first counts nothing. Sandbox-manager logs each clamp at WARN — as
+`clamped sandbox guest memory` for `start` and `clamped sandbox host cgroup
+memory` for `update` — with the sandbox ID, requested and effective sizes,
+`applied_cgroup_memory_mib`, and node limits.
+
+`SPACE_API_MAX_SANDBOX_MEMORY_MIB` checks only explicit `memory_mib` requests.
+If a create omits it, a template default above the worker's maximum can trigger
+a clamp even when the API and worker limits match. A sandbox's stored size can
+also predate a lower limit. Before alerting on every increment, check template
+defaults and existing sandbox sizes. For unexpected clamps, compare the API
+ceiling with each worker group's maximum and check whether the API ceiling
+was raised before the workers were updated.
+
 ## Sandbox identity
 
 Telemetry names a sandbox by one canonical value, its bare lowercase UUID

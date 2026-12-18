@@ -70,6 +70,7 @@ pub(super) fn validate_delete_after(
 
 pub(super) fn translate_create_request(
     mut req: CreateSandboxRequestE2b,
+    resource_limits: pplx_space_public_api::limits::ResourceLimits,
 ) -> Result<CreateSandboxTranslation, E2bApiError> {
     // Reserved metadata carries SPACE create options through an unmodified SDK.
     let resources = req
@@ -79,14 +80,18 @@ pub(super) fn translate_create_request(
         .transpose()
         .map_err(|error| E2bApiError::bad_request(format!("invalid space.resources: {error}")))?
         .unwrap_or_default();
-    // The native API's bounds, checked before admission. Past them a node
-    // boots no VM (too many vCPUs, so the create waits out its readiness
-    // budget) or clamps the guest memory it was asked for.
-    pplx_space_public_api::limits::validate_resources(&pplx_space_public_api::SandboxResources {
-        vcpu: resources.vcpu,
-        memory_mib: resources.memory_mib,
-        disk_mib: resources.disk_mib,
-    })
+    // The native API's bounds and the deployment's, checked before
+    // admission. Past them a node boots no VM (too many vCPUs, so the create
+    // waits out its readiness budget) or clamps the guest memory it was asked
+    // for.
+    pplx_space_public_api::limits::validate_resources(
+        &pplx_space_public_api::SandboxResources {
+            vcpu: resources.vcpu,
+            memory_mib: resources.memory_mib,
+            disk_mib: resources.disk_mib,
+        },
+        resource_limits,
+    )
     // The native field is `resources.<name>`; ECW's is the reserved
     // `space.resources` metadata key.
     .map_err(|error| E2bApiError::bad_request(format!("space.{error}")))?;

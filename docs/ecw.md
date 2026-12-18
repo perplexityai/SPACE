@@ -199,9 +199,10 @@ schema and Python SDK 2.62.0 do not expose CPU, memory, or disk overrides.
 
 `vcpu` must be 1 to 32, `memory_mib` 512 to 65,536 and `disk_mib` 1 to
 131,072; a value outside them returns HTTP 400 before anything is created. These
-are admission bounds, the same as the native API's. A node gives the guest at
-most its own configured guest maximum, and allocation remains subject to
-available capacity. `disk_mib` overrides the template's disk size; it must be
+are admission bounds, the same as the native API's. A deployment that sets
+`SPACE_API_MAX_SANDBOX_MEMORY_MIB` lowers the memory bound to it, and the 400
+names that maximum. A node gives the guest at most its own configured guest
+maximum, and allocation remains subject to available capacity. `disk_mib` overrides the template's disk size; it must be
 at least the template rootfs size. A smaller value fails the
 create with HTTP 400 naming the rootfs size once the node refuses to start it,
 usually within seconds. Malformed JSON, unknown
