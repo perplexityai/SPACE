@@ -859,16 +859,18 @@ pub(super) fn reject_active_or_invalid_handoff_in(
 /// Variant of [`reject_active_or_invalid_handoff_in`] for directories whose
 /// `rootfs.ext4` isn't opened for binding or reowning by the caller (such as
 /// `instance/` during attempt-clone validation). Uses no-follow `fstatat` so
-/// the protected original disk isn't opened before commit.
+/// the protected original disk isn't opened before commit, and returns any
+/// validated `Ready` size in MiB so callers can enforce origin-size parity.
 pub(super) fn reject_active_or_invalid_handoff_and_rootfs_in(
     directory: &std::fs::File,
     dir_path: &Path,
-) -> Result<(), Status> {
-    if let Some(rootfs_size_mib) = reject_active_or_invalid_handoff_in(directory, dir_path)? {
+) -> Result<Option<u32>, Status> {
+    let ready_size_mib = reject_active_or_invalid_handoff_in(directory, dir_path)?;
+    if let Some(rootfs_size_mib) = ready_size_mib {
         validate_rootfs_stat_in(directory, &dir_path.join("rootfs.ext4"), rootfs_size_mib)
             .map_err(PreparedRootfsError::into_status)?;
     }
-    Ok(())
+    Ok(ready_size_mib)
 }
 
 fn validate_rootfs_stat_in(

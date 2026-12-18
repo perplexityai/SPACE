@@ -138,15 +138,23 @@ pub(super) fn open_pending_clone(
         )));
     }
     require_plaintext_rootfs(&clone, &name)?;
-    super::prepared_rootfs::reject_active_or_invalid_handoff_and_rootfs_in(
-        &instance,
-        std::path::Path::new("instance"),
-    )?;
+    let instance_ready_mib =
+        super::prepared_rootfs::reject_active_or_invalid_handoff_and_rootfs_in(
+            &instance,
+            std::path::Path::new("instance"),
+        )?;
     let clone_ready_mib = super::prepared_rootfs::reject_active_or_invalid_handoff_in(
         &clone,
         std::path::Path::new(&name),
     )?;
-    Ok((clone, clone_ready_mib))
+    if let (Some(instance_mib), Some(clone_mib)) = (instance_ready_mib, clone_ready_mib)
+        && instance_mib != clone_mib
+    {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} ready handoff size {clone_mib} MiB disagrees with instance size {instance_mib} MiB"
+        )));
+    }
+    Ok((clone, clone_ready_mib.or(instance_ready_mib)))
 }
 
 /// Report the clone's state without changing anything.
@@ -316,6 +324,7 @@ pub(super) async fn resolve_clone_dir_in(
     tokio::task::spawn_blocking(move || {
         let sandbox = trusted_paths::open_directory(&sandbox_dir)?;
         let (clone, clone_ready_mib) = open_pending_clone(&sandbox, &disk)?;
+        refuse_other_trial_clones(&sandbox, &disk)?;
         if let Some(size_mib) = clone_ready_mib {
             let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
             super::prepared_rootfs::validate_ready_rootfs_fd(
