@@ -103,16 +103,24 @@ fn restore_uses_explicit_or_captured_allocation_without_inventing_legacy_evidenc
 }
 
 #[test]
-fn restore_reports_the_captured_guest_vcpus_not_the_requested_budget() {
-    use pplx_space_execution_spec::VcpuCount;
-    let captured = Some(VcpuCount::try_from_u32(2).unwrap());
-
-    let budget = super::super::create::restore_cpu_budget(Some(8), captured).unwrap();
-    let shape = super::super::create::restored_effective_shape(captured, Some(4096)).unwrap();
-
-    assert_eq!(budget.map(|cpu| cpu.get().get()), Some(8));
-    assert_eq!(shape.vcpu, Some(2));
-    assert_eq!(shape.memory_mib, Some(4096));
+fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let id = SandboxId::new().to_string();
+    let path = root.path().join(&id);
+    std::fs::create_dir(&path).unwrap();
+    let read = || recorded_effective_shape_in(root.path(), &id, true);
+    assert_eq!(read(), None);
+    std::fs::write(path.join("memory.max"), (4096_u64 << 20).to_string()).unwrap();
+    std::fs::write(path.join("cpu.max"), "100000 100000\n").unwrap();
+    assert_eq!(read(), effective_shape(Some(1), Some(3968)));
+    assert_eq!(
+        recorded_effective_shape_in(root.path(), &id, false),
+        effective_shape(Some(1), None)
+    );
+    std::fs::write(path.join("cpu.max"), "400000 100000").unwrap();
+    assert_eq!(read(), effective_shape(Some(4), Some(3968)));
+    std::fs::write(path.join("cpu.max"), "max 100000").unwrap();
+    assert_eq!(read(), effective_shape(None, Some(3968)));
 }
 
 /// Later lookups read the shape back from `metadata.json`, so a restore under
@@ -139,12 +147,14 @@ fn restored_metadata_records_the_captured_guest_for_later_lookups() {
         )
         .unwrap();
         std::fs::write(root.path().join(&id).join("metadata.json"), &json).unwrap();
-        (json, recorded_effective_shape_in(root.path(), &id).unwrap())
+        sandbox_artifact_metadata_in(root.path(), &id)
+            .unwrap()
+            .unwrap()
     };
 
-    let (_, shape) = recorded(vcpus(8), vcpus(2));
-    assert_eq!(shape.vcpu, Some(2));
-    assert_eq!(shape.memory_mib, Some(4096));
+    let metadata = recorded(vcpus(8), vcpus(2));
+    assert_eq!(metadata.effective_guest_vcpu(), vcpus(2));
+    assert_eq!(metadata.guest_memory.unwrap().as_mib_floor(), 4096);
 }
 
 #[test]

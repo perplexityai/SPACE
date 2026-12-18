@@ -329,6 +329,79 @@ fn invalid_combined_update_leaves_all_cgroup_limits_unchanged() {
     }
 }
 
+#[test]
+fn resize_records_only_landed_limits_at_the_write_boundary() {
+    use std::time::Instant;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let memory = path.join("memory.max");
+    fs::write(path.join("cpu.max"), "400000 100000").unwrap();
+    fs::write(&memory, (1152 * MIB_BYTES).to_string()).unwrap();
+    let initial = applied_resources(path);
+    assert_eq!(
+        initial,
+        AppliedResources {
+            vcpu: Some(4),
+            memory_mib: Some(1024)
+        }
+    );
+    let rejected = apply_limits(path, Some(2), Some(640), None, |_, _| {
+        panic!("rejected update")
+    });
+    assert!(matches!(
+        rejected,
+        Err(CgroupUpdateError::MemoryBelowCurrentLimit { .. })
+    ));
+    assert_eq!(applied_resources(path), initial);
+
+    let mut writes = Vec::new();
+    let before = Instant::now();
+    let result = apply_limits(path, Some(2), Some(2176), None, |at, change| {
+        writes.push((at, change));
+        assert_eq!(
+            applied_resources(path),
+            AppliedResources {
+                vcpu: Some(2),
+                ..initial
+            }
+        );
+        // Fail the second write after preflight, preserving the old limit.
+        fs::rename(&memory, path.join("previous")).unwrap();
+        fs::create_dir(&memory).unwrap();
+    });
+    assert!(matches!(result, Err(CgroupUpdateError::Write { .. })));
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, AppliedLimit::Vcpu(2));
+    assert!((before..=Instant::now()).contains(&writes[0].0));
+    fs::remove_dir(&memory).unwrap();
+    fs::rename(path.join("previous"), &memory).unwrap();
+    assert_eq!(
+        applied_resources(path),
+        AppliedResources {
+            vcpu: Some(2),
+            ..initial
+        }
+    );
+
+    apply_limits(path, Some(3), Some(2176), Some(32), |at, change| {
+        if change == AppliedLimit::Vcpu(3) {
+            assert_eq!(applied_resources(path).memory_mib, Some(1024));
+        }
+        writes.push((at, change));
+    })
+    .unwrap();
+    assert_eq!(
+        writes.iter().map(|w| w.1).collect::<Vec<_>>(),
+        [
+            AppliedLimit::Vcpu(2),
+            AppliedLimit::Vcpu(3),
+            AppliedLimit::GuestMemoryMib(Some(2048))
+        ]
+    );
+    assert!(writes.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    assert_eq!(applied_resources(path).memory_mib, Some(2048));
+}
+
 /// A live memory update raises a VM's `memory.max` or writes the same limit
 /// again, but never lowers it, and a refused update writes no limit at all:
 /// the guest keeps the memory it booted with and can touch all of it.

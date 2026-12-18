@@ -582,6 +582,7 @@ impl SandboxManagerService {
             .wait_ready(timeout.saturating_sub(started_at.elapsed()))
             .await?;
         Ok(Response::new(SpacedWaitReadyResponse {
+            effective_shape: super::tail_support::recorded_effective_shape(&sandbox.id),
             guest_uptime: response.guest_uptime,
         }))
     }

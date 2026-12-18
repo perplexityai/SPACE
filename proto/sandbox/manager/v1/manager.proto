@@ -1054,6 +1054,7 @@ message ResumeRequest {
 }
 message ResumeResponse {
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 1;
+  SandboxEffectiveShape effective_shape = 2;
 }
 message WakeRequest {
   string sandbox_id = 1;
@@ -1758,6 +1759,7 @@ message SpacedWaitReadyRequest {
 }
 message SpacedWaitReadyResponse {
   optional google.protobuf.Duration guest_uptime = 1;
+  SandboxEffectiveShape effective_shape = 2;
 }
 
 message SpacedStatRequest {
@@ -2339,6 +2341,11 @@ message PromoteSuspendUpload {
 // template, pool or snapshot can supply the shape. A field is absent when the
 // node did not record it.
 message SandboxEffectiveShape {
-  optional uint32 vcpu = 1;
+  optional uint32 vcpu = 1; // Live CPU quota, not the launch reservation
   optional uint32 memory_mib = 2; // Guest RAM in MiB, not the VM cgroup limit
+  // A prior shape used this varint for disk MiB. Nonzero sizes decode as true.
+  reserved 3;
+  reserved "disk_mib";
+  // Older senders reported snapshot topology and launch-time metadata.
+  bool applied_limits = 4;
 }

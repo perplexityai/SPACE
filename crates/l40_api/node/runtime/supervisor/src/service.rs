@@ -139,8 +139,17 @@ type LaunchLocks = Arc<DashMap<LaunchKey, Weak<tokio::sync::Mutex<()>>>>;
 type RuntimeLock = Arc<tokio::sync::RwLock<()>>;
 type RuntimeLocks = Arc<DashMap<SandboxId, Weak<tokio::sync::RwLock<()>>>>;
 
+#[derive(Clone, Debug)]
+pub struct ResourceChange {
+    pub sandbox_id: SandboxId,
+    pub execution_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+    pub applied_at: std::time::Instant,
+    pub limit: cgroup::AppliedLimit,
+}
+
 #[derive(Clone)]
 pub struct RuntimeSupervisorService {
+    resource_changes: tokio::sync::broadcast::Sender<ResourceChange>,
     execution_store: crate::execution_store::ExecutionStore,
     fork_children: Arc<Mutex<HashSet<u32>>>,
     launch_locks: LaunchLocks,
@@ -162,8 +171,14 @@ impl Default for RuntimeSupervisorService {
 }
 
 impl RuntimeSupervisorService {
+    /// A lagged collector must invalidate its interval, not extend the old rate.
+    pub fn subscribe_resource_changes(&self) -> tokio::sync::broadcast::Receiver<ResourceChange> {
+        self.resource_changes.subscribe()
+    }
+
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
+            resource_changes: tokio::sync::broadcast::channel(4096).0,
             execution_store: crate::execution_store::ExecutionStore::default(),
             fork_children: Arc::default(),
             launch_locks: Arc::default(),
@@ -1244,6 +1259,7 @@ impl RuntimeSupervisorService {
             .await?;
         }
         let blocking_slot = self.acquire_blocking_slot().await?;
+        let changes = self.resource_changes.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _blocking_slot = blocking_slot;
             cgroup::update_firecracker_cgroup(
@@ -1251,6 +1267,20 @@ impl RuntimeSupervisorService {
                 cgroup_limits.vcpu_count,
                 cgroup_limits.memory_mib,
                 cgroup_limits.pids_max,
+                |applied_at, limit| {
+                    // Collection is optional. No receivers is normal on an unmetered node.
+                    if changes
+                        .send(ResourceChange {
+                            sandbox_id,
+                            execution_id: execution,
+                            applied_at,
+                            limit,
+                        })
+                        .is_err()
+                    {
+                        tracing::trace!(%sandbox_id, "no resource change subscriber");
+                    }
+                },
             )
         })
         .await

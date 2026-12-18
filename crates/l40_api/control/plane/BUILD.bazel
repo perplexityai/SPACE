@@ -379,6 +379,7 @@ space_rust_test(
         "src/controllers/sandbox/lifecycle/drain_guard_postgres_tests.rs",
         "src/controllers/sandbox/lifecycle/kubernetes_suspend_tests.rs",
         "src/controllers/sandbox/lifecycle/port_reconcile.rs",
+        "src/controllers/sandbox/lifecycle/restore_effective_shape_tests.rs",
         "src/controllers/sandbox/lifecycle/start_pin_postgres_tests.rs",
         "src/controllers/sandbox/lifecycle/tests.rs",
         "src/controllers/sandbox/lifecycle/tests/kubernetes.rs",

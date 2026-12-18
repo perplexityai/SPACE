@@ -60,26 +60,34 @@ pub(super) fn sandbox_guest_memory(sandbox_id: &str) -> Option<pplx_space_byte_s
         .and_then(|metadata| metadata.guest_memory)
 }
 
-/// The guest shape a sandbox's activation recorded on the node.
+/// Read the VM controller, not the sidecar, launch reservation or snapshot topology.
 pub(super) fn recorded_effective_shape(sandbox_id: &str) -> Option<SandboxEffectiveShape> {
-    recorded_effective_shape_in(std::path::Path::new(CACHE_DIR), sandbox_id)
+    // Legacy restores with no guest memory evidence use the host ceiling.
+    // Metadata proves the limit was guest-derived, but its launch value may
+    // have been superseded by a live update.
+    let known_guest = sandbox_guest_memory(sandbox_id).is_some();
+    live_shape(sandbox_id, known_guest)
+}
+
+pub(super) fn live_shape(sandbox_id: &str, known_guest: bool) -> Option<SandboxEffectiveShape> {
+    let mounted = std::path::Path::new(crate::watchdog::SANDBOX_CGROUP_PARENT);
+    let parent = if mounted.is_dir() {
+        mounted
+    } else {
+        std::path::Path::new(pplx_space_node_runtime_core::cgroup_paths::CGROUP_BASE)
+    };
+    recorded_effective_shape_in(parent, sandbox_id, known_guest)
 }
 
 pub(super) fn recorded_effective_shape_in(
-    cache_dir: &std::path::Path,
+    parent: &std::path::Path,
     sandbox_id: &str,
+    known_guest: bool,
 ) -> Option<SandboxEffectiveShape> {
-    let metadata = sandbox_artifact_metadata_in(cache_dir, sandbox_id)
-        .ok()
-        .flatten()?;
-    effective_shape(
-        metadata
-            .effective_guest_vcpu()
-            .map(|count| count.get().get()),
-        metadata
-            .guest_memory
-            .and_then(|memory| u32::try_from(memory.as_mib_floor()).ok()),
-    )
+    let path =
+        pplx_space_node_runtime_core::cgroup_paths::jailer_cgroup_path_in(parent, sandbox_id);
+    let live = pplx_space_node_runtime_core::cgroup::applied_resources(&path);
+    effective_shape(live.vcpu, live.memory_mib.filter(|_| known_guest))
 }
 
 pub(super) fn effective_shape(
@@ -88,7 +96,11 @@ pub(super) fn effective_shape(
 ) -> Option<SandboxEffectiveShape> {
     let vcpu = vcpu.filter(|count| *count > 0);
     let memory_mib = memory_mib.filter(|mib| *mib > 0);
-    (vcpu.is_some() || memory_mib.is_some()).then_some(SandboxEffectiveShape { vcpu, memory_mib })
+    (vcpu.is_some() || memory_mib.is_some()).then_some(SandboxEffectiveShape {
+        vcpu,
+        memory_mib,
+        applied_limits: true,
+    })
 }
 
 pub(super) fn sandbox_execution_metadata_in(

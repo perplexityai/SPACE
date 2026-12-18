@@ -197,6 +197,23 @@ it does not resize the guest or replace that stored shape. Pause/resume keeps
 the live quota. A new start or restore returns to the activation allocation,
 so a temporary reduction does not permanently prevent raising the quota again.
 
+Activation receipts distinguish applied limits from requested sizes and
+snapshot topology. The node reports whole vCPUs from the VM's `cpu.max` and
+guest MiB without host headroom. A memory-limit increase changes the guest's
+allocation ceiling, not the VM's physical RAM. A missing field, an older
+receipt without `applied_limits`, or pod readiness alone cannot establish a
+rate. Each fork target reports its own allocation on create; the source's
+fork completion is not a new activation.
+
+For live updates, the runtime supervisor exposes a local stream of successful
+VM cgroup writes keyed by sandbox and execution. Each delta takes effect at
+its own monotonic timestamp, even when the next write fails. Memory shrink
+and quota increases beyond the admitted budget are refused before writing.
+PID limits, sidecar and parent cgroups, and out-of-band controller changes
+are not allocation updates. Consumers need a verified baseline and continuous
+coverage by the supervisor; exclude uninstrumented paths and invalidate
+intervals after receiver lag or a restart rather than extending a stale rate.
+
 By default, sandboxes created through the SPACE API suspend after six hours without access or command activity. This is an idle limit, not a maximum lifetime.
 
 A created or overwritten file that can replace its destination is published
