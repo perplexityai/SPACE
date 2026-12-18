@@ -402,8 +402,8 @@ async fn measurement_budget_continues_past_slow_prefix_across_ticks() {
                 Err("slow failed probe".into())
             } else {
                 Ok(Some(super::super::disk::BtrfsDiskUsage {
-                    written_bytes: 1,
-                    referenced_bytes: 1,
+                    written_bytes: Some(1),
+                    allocated_bytes: 1,
                 }))
             }
         })

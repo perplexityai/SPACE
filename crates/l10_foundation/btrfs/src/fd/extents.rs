@@ -1,4 +1,4 @@
-//! Per-file extent accounting from a file's own file-extent items.
+//! Written-bytes estimates from a file's own file-extent items.
 //!
 //! `btrfs filesystem du` reports exclusive bytes through FIEMAP, and FIEMAP
 //! decides whether each extent is shared by walking the extent's
@@ -7,60 +7,62 @@
 //! shared base file adds one), so a single call has no bound the caller
 //! controls and cannot be killed until it returns.
 //!
-//! [`extent_bytes`] reads only the measured file's own items, with
+//! [`written_bytes`] reads only the measured file's own items, with
 //! `BTRFS_IOC_TREE_SEARCH_V2` in fixed-size chunks, the mechanism
 //! `btrfs subvolume find-new` uses. It never visits the extent tree, so its
-//! cost is proportional to the file's extent-item count, whatever the fan-out,
-//! and the caller regains control between chunks.
+//! cost is bounded by the file's own extent-item count, whatever the fan-out,
+//! and the caller regains control between chunks. The search also skips every
+//! tree block older than the cutoff, so items the file inherited and never
+//! changed cost nothing.
 //!
-//! Instead of exclusivity it reports which bytes were written after the file's
-//! own origin. A clone (reflink) copies the source's file-extent item
-//! verbatim, including the generation in which the source wrote the data, and
-//! a snapshot shares its source's items outright. So an extent whose
-//! generation predates the file's origin was inherited, and a later one was
-//! written here, unless it came from a clone of data written in that same
-//! transaction.
+//! Instead of exclusivity it reports the bytes whose data was written at or
+//! after a caller-chosen generation. A clone (reflink) copies the source's
+//! file-extent item verbatim, including the generation in which the data was
+//! written, and a snapshot shares its source's items outright, so the
+//! generation follows data wherever it is later cloned. A caller that takes the
+//! generation in which an owner came into being ([`inode_generation`] of its
+//! directory) counts what was written since, through any reflink or snapshot
+//! within its lineage, and excludes older data it shares, such as a template.
+//! A NoCoW in-place overwrite of an extent written before the cutoff keeps the
+//! old generation, so it is not counted.
 
 use std::fs::File;
 use std::io;
 use std::time::Instant;
 
-/// Logical bytes of one regular file's allocated extents. Holes are excluded;
-/// preallocated extents count; data not yet written back from the page cache
-/// does not appear until writeback.
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct ExtentBytes {
-    /// Every allocated byte the file references, shared or not. This matches
-    /// the `Total` column of `btrfs filesystem du`.
-    pub referenced: u64,
-    /// The bytes written after the file's origin: the later of the inode's
-    /// creation and its subvolume's creation (for a snapshot, the transaction
-    /// after it). Excludes bytes inherited from a reflink or snapshot source.
-    /// Not exclusivity: a later snapshot of this file can share these bytes,
-    /// and bytes inherited from a since-deleted source stay excluded.
-    pub written: u64,
-}
-
-/// Reads `file`'s extent items and accounts them. Returns `TimedOut` if
-/// `deadline` passes between search chunks; each chunk is bounded by a fixed
-/// result buffer. Requires `CAP_SYS_ADMIN` (`TREE_SEARCH_V2`).
-pub fn extent_bytes(file: &File, deadline: Instant) -> io::Result<ExtentBytes> {
+/// The generation (transaction) in which `file`'s inode was created.
+/// Requires `CAP_SYS_ADMIN` (`TREE_SEARCH_V2`).
+pub fn inode_generation(file: &File) -> io::Result<u64> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::MetadataExt;
-        let ino = file.metadata()?.ino();
-        let info = super::subvolume_of(file)?;
-        let inode_generation = linux::inode_generation(file, info.treeid, ino)?;
-        let mut accounting =
-            accounting::Accounting::new(info.origin_generation().max(inode_generation));
-        linux::for_each_extent_item(file, info.treeid, ino, deadline, |item| {
-            accounting.add(item)
-        })?;
-        Ok(accounting.bytes)
+        linux::Search::new(file)?.inode_generation()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (file, deadline);
+        let _ = file;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Logical bytes of `file`'s allocated extents whose data was written at or
+/// after `since_generation`. Holes are excluded, preallocated extents count,
+/// and data not yet written back from the page cache does not appear until
+/// writeback. Not exclusivity: other files can share these bytes.
+///
+/// Returns `TimedOut` if `deadline` passes between search chunks; each chunk
+/// is bounded by a fixed result buffer. Requires `CAP_SYS_ADMIN`
+/// (`TREE_SEARCH_V2`).
+pub fn written_bytes(file: &File, since_generation: u64, deadline: Instant) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut accounting = accounting::Accounting::new(since_generation);
+        linux::Search::new(file)?
+            .extent_items(since_generation, deadline, |item| accounting.add(item))?;
+        Ok(accounting.written)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, since_generation, deadline);
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -68,8 +70,6 @@ pub fn extent_bytes(file: &File, deadline: Instant) -> io::Result<ExtentBytes> {
 #[cfg(target_os = "linux")]
 mod accounting {
     use std::io;
-
-    use super::ExtentBytes;
 
     pub(super) const BTRFS_INODE_ITEM_KEY: u32 = 1;
     pub(super) const BTRFS_EXTENT_DATA_KEY: u32 = 108;
@@ -81,17 +81,17 @@ mod accounting {
     const FILE_EXTENT_HEADER_LEN: usize = 21;
     const FILE_EXTENT_REG_LEN: usize = 53;
 
-    /// Folds `btrfs_file_extent_item` payloads into [`ExtentBytes`].
+    /// Sums the written bytes of `btrfs_file_extent_item` payloads.
     pub(super) struct Accounting {
         since_generation: u64,
-        pub(super) bytes: ExtentBytes,
+        pub(super) written: u64,
     }
 
     impl Accounting {
         pub(super) fn new(since_generation: u64) -> Self {
             Self {
                 since_generation,
-                bytes: ExtentBytes::default(),
+                written: 0,
             }
         }
 
@@ -119,9 +119,8 @@ mod accounting {
                 }
                 _ => return Err(invalid()),
             };
-            self.bytes.referenced = self.bytes.referenced.saturating_add(bytes);
             if generation >= self.since_generation {
-                self.bytes.written = self.bytes.written.saturating_add(bytes);
+                self.written = self.written.saturating_add(bytes);
             }
             Ok(())
         }
@@ -194,25 +193,77 @@ mod linux {
         assert!(std::mem::offset_of!(SearchArgs, buf) == 112);
     };
 
-    /// One bounded search of `tree_id` for `ino`'s items of `item_type` from
-    /// `min_offset`. Calls `visit(offset, payload)` per item and returns the
-    /// last offset seen, or `None` when no items remain.
-    fn search(
-        file: &File,
-        tree_id: u64,
+    /// Bounded searches of one inode's items, reusing one result buffer.
+    pub(super) struct Search<'a> {
+        file: &'a File,
         ino: u64,
-        item_type: u32,
-        min_offset: u64,
-        mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
-    ) -> io::Result<Option<u64>> {
-        let mut args = Box::new(SearchArgs {
-            key: SearchKey {
-                tree_id,
-                min_objectid: ino,
-                max_objectid: ino,
+        args: Box<SearchArgs>,
+    }
+
+    impl<'a> Search<'a> {
+        pub(super) fn new(file: &'a File) -> io::Result<Self> {
+            use std::os::unix::fs::MetadataExt;
+            let ino = file.metadata()?.ino();
+            // SAFETY: SearchArgs is plain integers, for which zero is valid.
+            let args = unsafe { Box::<SearchArgs>::new_zeroed().assume_init() };
+            Ok(Self { file, ino, args })
+        }
+
+        /// The generation (transaction) that created the inode.
+        pub(super) fn inode_generation(&mut self) -> io::Result<u64> {
+            let mut generation = None;
+            self.chunk(BTRFS_INODE_ITEM_KEY, 0, 0, |item| {
+                generation.get_or_insert(le_u64(item, 0)?);
+                Ok(())
+            })?;
+            generation
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "inode item not found"))
+        }
+
+        /// Visits, in offset order, every file-extent item in a tree block
+        /// written at or after `min_transid`, one bounded chunk at a time,
+        /// checking `deadline` between chunks. An item of that generation or
+        /// later lives in such a block, since changing it rewrote the block.
+        pub(super) fn extent_items(
+            &mut self,
+            min_transid: u64,
+            deadline: Instant,
+            mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let mut next = 0;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "extent accounting deadline exceeded",
+                    ));
+                }
+                let last = self.chunk(BTRFS_EXTENT_DATA_KEY, next, min_transid, &mut visit)?;
+                match last.and_then(|offset| offset.checked_add(1)) {
+                    Some(offset) => next = offset,
+                    None => return Ok(()),
+                }
+            }
+        }
+
+        /// One search for items of `item_type` from `min_offset` in blocks no
+        /// older than `min_transid`. Returns the last offset seen, or `None`
+        /// when no items remain.
+        fn chunk(
+            &mut self,
+            item_type: u32,
+            min_offset: u64,
+            min_transid: u64,
+            mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+        ) -> io::Result<Option<u64>> {
+            self.args.key = SearchKey {
+                // Zero searches the tree of the subvolume holding the file.
+                tree_id: 0,
+                min_objectid: self.ino,
+                max_objectid: self.ino,
                 min_offset,
                 max_offset: u64::MAX,
-                min_transid: 0,
+                min_transid,
                 max_transid: u64::MAX,
                 min_type: item_type,
                 max_type: item_type,
@@ -222,92 +273,49 @@ mod linux {
                 unused2: 0,
                 unused3: 0,
                 unused4: 0,
-            },
-            buf_size: (SEARCH_BUFFER_WORDS * 8) as u64,
-            buf: [0; SEARCH_BUFFER_WORDS],
-        });
-        // SAFETY: SearchArgs is the TREE_SEARCH_V2 layout with buf_size bytes
-        // of writable buffer behind it; both live through the synchronous call.
-        if unsafe {
-            libc::ioctl(
-                file.as_raw_fd(),
-                BTRFS_IOC_TREE_SEARCH_V2 as _,
-                &mut *args as *mut SearchArgs,
-            )
-        } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let found = args.key.nr_items as usize;
-        // SAFETY: buf is plain initialized memory of exactly this many bytes.
-        let buf = unsafe {
-            std::slice::from_raw_parts(args.buf.as_ptr().cast::<u8>(), SEARCH_BUFFER_WORDS * 8)
-        };
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed tree search result");
-        let mut position = 0;
-        let mut last = None;
-        for _ in 0..found {
-            // struct btrfs_ioctl_search_header: transid, objectid, offset,
-            // type, len, followed by len bytes of item.
-            let objectid = le_u64(buf, position + 8)?;
-            let offset = le_u64(buf, position + 16)?;
-            let kind = le_u32(buf, position + 24)?;
-            let len = le_u32(buf, position + 28)? as usize;
-            position += SEARCH_HEADER_LEN;
-            let payload = buf
-                .get(position..position.saturating_add(len))
-                .ok_or_else(invalid)?;
-            position += len;
-            // The key range admits only this inode and type, but keep the
-            // accounting honest if a kernel ever returns more.
-            if objectid != ino || kind != item_type {
-                return Err(invalid());
+            };
+            self.args.buf_size = (SEARCH_BUFFER_WORDS * 8) as u64;
+            let args: *mut SearchArgs = &mut *self.args;
+            // SAFETY: SearchArgs is the TREE_SEARCH_V2 layout with buf_size
+            // bytes of writable buffer; both live through the synchronous call.
+            if unsafe { libc::ioctl(self.file.as_raw_fd(), BTRFS_IOC_TREE_SEARCH_V2 as _, args) }
+                == -1
+            {
+                return Err(io::Error::last_os_error());
             }
-            visit(offset, payload)?;
-            last = Some(offset);
-        }
-        Ok(last)
-    }
-
-    /// The generation (transaction) that created inode `ino`.
-    pub(super) fn inode_generation(file: &File, tree_id: u64, ino: u64) -> io::Result<u64> {
-        let mut generation = None;
-        search(file, tree_id, ino, BTRFS_INODE_ITEM_KEY, 0, |_, item| {
-            generation.get_or_insert(le_u64(item, 0)?);
-            Ok(())
-        })?;
-        generation.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "inode item not found"))
-    }
-
-    /// Visits every file-extent item of `ino` in offset order, one bounded
-    /// search per chunk, checking `deadline` between chunks.
-    pub(super) fn for_each_extent_item(
-        file: &File,
-        tree_id: u64,
-        ino: u64,
-        deadline: Instant,
-        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let mut next = 0;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "extent accounting deadline exceeded",
-                ));
+            let found = self.args.key.nr_items as usize;
+            // SAFETY: buf is plain initialized memory of exactly this many bytes.
+            let buf = unsafe {
+                std::slice::from_raw_parts(
+                    self.args.buf.as_ptr().cast::<u8>(),
+                    SEARCH_BUFFER_WORDS * 8,
+                )
+            };
+            let invalid =
+                || io::Error::new(io::ErrorKind::InvalidData, "malformed tree search result");
+            let mut position = 0;
+            let mut last = None;
+            for _ in 0..found {
+                // struct btrfs_ioctl_search_header: transid, objectid, offset,
+                // type, len, followed by len bytes of item.
+                let objectid = le_u64(buf, position + 8)?;
+                let offset = le_u64(buf, position + 16)?;
+                let kind = le_u32(buf, position + 24)?;
+                let len = le_u32(buf, position + 28)? as usize;
+                position += SEARCH_HEADER_LEN;
+                let payload = buf
+                    .get(position..position.saturating_add(len))
+                    .ok_or_else(invalid)?;
+                position += len;
+                // The key range admits only this inode and type, but keep the
+                // accounting honest if a kernel ever returns more.
+                if objectid != self.ino || kind != item_type {
+                    return Err(invalid());
+                }
+                visit(payload)?;
+                last = Some(offset);
             }
-            let last = search(
-                file,
-                tree_id,
-                ino,
-                BTRFS_EXTENT_DATA_KEY,
-                next,
-                |_, item| visit(item),
-            )?;
-            match last.and_then(|offset| offset.checked_add(1)) {
-                Some(offset) => next = offset,
-                None => return Ok(()),
-            }
+            Ok(last)
         }
     }
 }

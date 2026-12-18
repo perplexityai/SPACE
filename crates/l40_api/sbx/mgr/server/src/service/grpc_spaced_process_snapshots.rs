@@ -924,7 +924,9 @@ async fn list_snapshots_for_sandbox(
         .id
         .parse::<SandboxId>()
         .map_err(|error| Status::internal(format!("invalid stored sandbox id: {error}")))?;
-    let mut pages = pplx_space_node_mgr_client::SnapshotPages::new(sandbox_id, true);
+    // Only exclusive bytes would be used, and node-managers no longer report
+    // them; older ones would compute them with a FIEMAP walk per snapshot.
+    let mut pages = pplx_space_node_mgr_client::SnapshotPages::new(sandbox_id, false);
     let mut identities = Vec::new();
     while let Some(page) = pages.next(node_client).await? {
         if identities.len() + page.len() > 16_384 {
