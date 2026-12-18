@@ -1,7 +1,8 @@
 //! node-manager's disk metrics: `/space/cache` occupancy by templates,
 //! snapshots and active sandboxes, btrfs allocation and balance, rootfs
 //! backings, and its aggregate I/O budget and per-VM IOPS ceiling signals.
-//! The `*_written_bytes` occupancy gauges estimate what each holder wrote (see
+//! The `*_written_bytes` occupancy gauges are time-based estimates of what each
+//! holder wrote, not exact attribution (see
 //! `service::disk::BtrfsDiskUsage`). They replaced the btrfs-exclusive
 //! `templates_bytes`, `snapshotted_sandbox_bytes`, `active_sandbox_bytes` and
 //! `btrfs_snapshot_bytes`, whose FIEMAP walk had no bound on its cost.
@@ -109,10 +110,11 @@ pub fn rootfs_backing_last_success(timestamp: f64) {
     );
 }
 
-/// Bytes locally cached templates wrote since their directories were created
-/// (see `service::disk::BtrfsDiskUsage::written_bytes`); a template's extents
-/// stay attributed to it however many instances reflink or snapshot them.
-/// Replaces the btrfs-exclusive `node_disk.templates_bytes`.
+/// Logical bytes of all the data locally cached templates hold (see
+/// `service::disk::BtrfsDiskUsage::written_bytes`), counted once per template
+/// however many instances reflink or snapshot it; templates derived on this
+/// node can share base data counted in each. Replaces the btrfs-exclusive
+/// `node_disk.templates_bytes`.
 pub fn templates_written_bytes(bytes: u64) {
     gauge("node_disk.templates_written_bytes", bytes as f64, &[]);
 }
@@ -128,8 +130,8 @@ pub fn snapshotted_sandbox_written_bytes(bytes: u64) {
 }
 
 /// Bytes sandboxes wrote since their roots were created, held by their
-/// instance directories, excluding the template data they reflink or
-/// snapshot. Replaces `node_disk.active_sandbox_bytes`.
+/// instance directories, usually excluding the template data they reflink or
+/// snapshot (a time-based estimate). Replaces `node_disk.active_sandbox_bytes`.
 pub fn active_sandbox_written_bytes(bytes: u64) {
     gauge("node_disk.active_sandbox_written_bytes", bytes as f64, &[]);
 }

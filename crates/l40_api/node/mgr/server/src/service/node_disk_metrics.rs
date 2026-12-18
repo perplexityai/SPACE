@@ -1,12 +1,15 @@
 //! Read-only node-local disk metrics emitted by node-manager.
 //!
 //! Byte values are written-bytes estimates
-//! ([`super::disk::BtrfsDiskUsage::written_bytes`]): what each template wrote
-//! since its directory was created, and what each sandbox wrote since its root
-//! was created, held by its suspend checkpoint or active instance. A reflinked
-//! or snapshotted template extent counts toward the template, not each
-//! instance. A suspended sandbox's checkpoint and retained instance can share
-//! bytes counted in both.
+//! ([`super::disk::BtrfsDiskUsage::written_bytes`]): all the data each
+//! template holds, and what each sandbox wrote since its root was created,
+//! held by its suspend checkpoint or active instance. These are time-based
+//! estimates, not provenance: template data the node held before a sandbox
+//! root was created counts toward the template only, but a template first
+//! fetched after it, as a cold cross-node restore does, counts toward that
+//! sandbox too. A suspended sandbox's checkpoint and retained instance can
+//! share bytes counted in both, and templates derived on this node can share
+//! base data counted in each.
 //! Named btrfs snapshots are counted but not sized: a snapshot writes nothing
 //! itself, and its exclusive bytes need a back-reference walk whose cost grows
 //! with fan-out, which this loop must never issue.
@@ -28,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
-use super::disk::{DirectoryBudget, btrfs_extent_usage};
+use super::disk::{DirectoryBudget, WrittenSince, btrfs_extent_usage};
 use super::{CACHE_DIR, TEMPLATE_DIR};
 
 const DISK_USAGE_CONCURRENCY: usize = 8;
@@ -408,7 +411,11 @@ fn collect_targets() -> std::io::Result<DiskMetricTargets> {
 async fn measure_paths(paths: Vec<String>, cursor: &mut Option<String>) -> DiskMeasurementReport {
     measure_paths_with(paths, cursor, |path, budget| async move {
         tokio::task::spawn_blocking(move || {
-            btrfs_extent_usage(&path, Some(measurement_owner(Path::new(&path))), budget)
+            btrfs_extent_usage(
+                &path,
+                written_since(Path::new(&path), Path::new(CACHE_DIR)),
+                budget,
+            )
         })
         .await
         .map_err(|error| format!("join btrfs disk usage task: {error}"))?
@@ -578,9 +585,9 @@ fn emit_disk_usage_diagnostic(
     info!(
         top_n = cfg.top_consumer_count,
         top_per_category_n = cfg.top_consumer_count_per_category,
-        templates_bytes = snapshot.templates_bytes,
-        suspend_checkpoint_bytes = snapshot.snapshotted_sandbox_bytes,
-        active_instance_bytes = snapshot.active_sandbox_bytes,
+        templates_written_bytes = snapshot.templates_bytes,
+        suspend_checkpoint_written_bytes = snapshot.snapshotted_sandbox_bytes,
+        active_instance_written_bytes = snapshot.active_sandbox_bytes,
         template_count = snapshot.template_count,
         suspend_checkpoint_count = snapshot.snapshotted_sandbox_count,
         btrfs_snapshot_count = snapshot.btrfs_snapshot_count,
@@ -690,13 +697,24 @@ fn select_top_consumers(
     entries
 }
 
-/// The directory whose creation starts a target's written bytes: a template's
-/// own directory, or the sandbox root holding an instance or checkpoint, so a
-/// sandbox's writes stay counted after it reflinks them between the two.
-fn measurement_owner(path: &Path) -> &Path {
-    match path.file_name().and_then(|name| name.to_str()) {
-        Some("instance" | "snapshot") => path.parent().unwrap_or(path),
-        _ => path,
+/// Where a target's written bytes start. A sandbox instance or checkpoint
+/// counts from its sandbox root's creation, so its writes stay counted after
+/// it reflinks them between the two and template data the node already held
+/// does not count. A template counts all its data: it is a lineage root, and a
+/// template built on this node is reflinked from writes older than its
+/// directory. Only paths under the sandbox cache use their parent; a template
+/// may itself be named `instance` or `snapshot`.
+fn written_since<'a>(path: &'a Path, sandbox_cache_dir: &Path) -> WrittenSince<'a> {
+    let sandbox_root = path.parent();
+    let under_sandbox_cache = sandbox_root.and_then(Path::parent) == Some(sandbox_cache_dir);
+    match (
+        path.file_name().and_then(|name| name.to_str()),
+        sandbox_root,
+    ) {
+        (Some("instance" | "snapshot"), Some(root)) if under_sandbox_cache => {
+            WrittenSince::OwnerCreation(root)
+        }
+        _ => WrittenSince::Always,
     }
 }
 

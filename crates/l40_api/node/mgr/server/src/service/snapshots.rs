@@ -1292,7 +1292,7 @@ impl NodeManagerService {
                     snapshots: measure_snapshots(
                         paths,
                         measurement_budget.saturating_sub(elapsed),
-                        |path, budget| btrfs_extent_usage(path, None, budget),
+                        |path, budget| btrfs_extent_usage(path, WrittenSince::Unmeasured, budget),
                     ),
                     next_page_token,
                 })

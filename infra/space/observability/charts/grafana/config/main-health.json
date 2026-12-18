@@ -1795,7 +1795,7 @@
         "w": 8,
         "h": 8
       },
-      "description": "Templates.\nPreserves source avg across reporting producers, not fleet total. Gauge silence is not zero; historical last-known values expire with lookback.\nMissing data is not zero. SPACE services must select OTLP and the local metrics-specific endpoint; installing this dashboard does not change routing.",
+      "description": "Templates: logical bytes of all cached template data (written-bytes estimate, not btrfs-exclusive).\nPreserves source avg across reporting producers, not fleet total. Gauge silence is not zero; historical last-known values expire with lookback.\nMissing data is not zero. SPACE services must select OTLP and the local metrics-specific endpoint; installing this dashboard does not change routing.",
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1849,7 +1849,7 @@
         "w": 8,
         "h": 8
       },
-      "description": "Snapshotted Sandboxes (suspend checkpoints).\nPreserves source avg across reporting producers, not fleet total. Gauge silence is not zero; historical last-known values expire with lookback.\nMissing data is not zero. SPACE services must select OTLP and the local metrics-specific endpoint; installing this dashboard does not change routing.",
+      "description": "Snapshotted Sandboxes (suspend checkpoints): bytes sandboxes wrote since their roots were created (estimate). Can overlap Active Sandboxes.\nPreserves source avg across reporting producers, not fleet total. Gauge silence is not zero; historical last-known values expire with lookback.\nMissing data is not zero. SPACE services must select OTLP and the local metrics-specific endpoint; installing this dashboard does not change routing.",
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",
@@ -1903,7 +1903,7 @@
         "w": 8,
         "h": 8
       },
-      "description": "Active Sandboxes.\nPreserves source avg across reporting producers, not fleet total. Gauge silence is not zero; historical last-known values expire with lookback.\nMissing data is not zero. SPACE services must select OTLP and the local metrics-specific endpoint; installing this dashboard does not change routing.",
+      "description": "Active Sandboxes: bytes sandboxes wrote since their roots were created (estimate). Can overlap suspend checkpoints.\nPreserves source avg across reporting producers, not fleet total. Gauge silence is not zero; historical last-known values expire with lookback.\nMissing data is not zero. SPACE services must select OTLP and the local metrics-specific endpoint; installing this dashboard does not change routing.",
       "fieldConfig": {
         "defaults": {
           "unit": "bytes",

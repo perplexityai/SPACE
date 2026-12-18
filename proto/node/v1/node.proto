@@ -180,8 +180,10 @@ service NodeManager {
   // settled. A node-manager without it returns UNIMPLEMENTED, and callers
   // must not fall back to DeleteBtrfsSnapshot.
   rpc DiscardAttemptDisk(DiscardAttemptDiskRequest) returns (DiscardAttemptDiskResponse);
-  // Get disk usage for a batch of sandboxes: bytes each instance wrote after
-  // its creation, excluding reflinked or snapshotted template data.
+  // Get disk usage for a batch of sandboxes: an estimate of the logical bytes
+  // in each instance whose data was written since the sandbox's cache root was
+  // created, usually excluding reflinked or snapshotted template data. Older
+  // node-managers report btrfs-exclusive bytes instead.
   rpc GetDiskUsage(GetDiskUsageRequest) returns (GetDiskUsageResponse);
   // Flush host filesystem caches for the sandbox rootfs backing file.
   rpc SyncGuest(SyncGuestRequest) returns (SyncGuestResponse);
@@ -1423,7 +1425,7 @@ message MissingDiskUsageId {
   MissingDiskUsageReason reason = 2;
 }
 message GetDiskUsageResponse {
-  map<string, uint64> usage_bytes = 1;  // sandbox_id -> bytes the instance wrote
+  map<string, uint64> usage_bytes = 1;  // sandbox_id -> bytes the sandbox wrote, held by its instance
   repeated MissingDiskUsageId missing_ids = 2;
 }
 

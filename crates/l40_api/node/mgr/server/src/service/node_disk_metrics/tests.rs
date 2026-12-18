@@ -203,6 +203,25 @@ fn classify_disk_metric_targets_enumerates_nodes_past_4096_targets() {
 }
 
 #[test]
+fn written_since_uses_the_sandbox_root_only_under_the_sandbox_cache() {
+    let sandbox_cache = Path::new("/cache/sandboxes");
+    let sandbox_root = sandbox_cache.join("018f6d8d-0000-7000-8000-000000000001");
+    for artifact in ["instance", "snapshot"] {
+        let path = sandbox_root.join(artifact);
+        assert!(matches!(
+            written_since(&path, sandbox_cache),
+            WrittenSince::OwnerCreation(owner) if owner == sandbox_root
+        ));
+        // Template names are free-form, so a template can be called `instance`.
+        let template = Path::new("/cache/templates").join(artifact);
+        assert!(matches!(
+            written_since(&template, sandbox_cache),
+            WrittenSince::Always
+        ));
+    }
+}
+
+#[test]
 fn build_snapshot_sums_successful_measurements_only() {
     let targets = DiskMetricTargets {
         templates: vec!["/space/cache/t1".to_string(), "/space/cache/t2".to_string()],
