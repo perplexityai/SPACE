@@ -27,10 +27,11 @@ _OUTPUT_TAIL_CHARACTERS = 4000
 )
 def generated_sdk_conformance(test: KindNativeHardeningFixture) -> None:
     """The pinned OpenAPI Generator turns the served /openapi-stable.json into a
-    Python SDK that runs all 14 stable operations against the API and data plane:
-    create, read and list, command over SSE with a Last-Event-ID reconnect,
+    Python SDK that runs all 15 stable operations against the API and data plane:
+    create with an idle timeout, read and list, idle timeout reset, command over SSE with a Last-Event-ID reconnect,
     process control, pause, suspend and wake, delete, and the documented error
-    envelopes, including 400 for a malformed sandbox id."""
+    envelopes, including 400 for a malformed sandbox id and set_timeout's
+    400 and 404."""
 
     config = test.config
     scope = test.context.scope
@@ -87,7 +88,7 @@ def generated_sdk_conformance(test: KindNativeHardeningFixture) -> None:
     # generator's leftovers before a slow sandbox delete can use it up. The
     # loaded SDK needs none of its files.
     scope.defer("remove the SDK generator and its output", remove_generation, critical=True)
-    with test.context.phase("drive the 14 stable operations"):
+    with test.context.phase("drive the 15 stable operations"):
         try:
             conformance.run()
         finally:

@@ -208,18 +208,27 @@ fn stable_contract_is_frozen() {
 }
 
 #[test]
-fn timeout_contract_is_synchronous_and_excluded_from_the_release_projection() {
+fn timeout_contract_is_synchronous_and_in_the_release_projection() {
     let spec = public_openapi_value();
     let path = pplx_space_public_api::routes::SET_SANDBOX_TIMEOUT.relative_path();
     let operation = &spec["paths"][path]["post"];
     assert_eq!(
         operation[pplx_space_public_api::routes::STATUS_EXTENSION],
-        "incubating"
+        "stable"
     );
     assert_eq!(
         operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/SetSandboxTimeoutRequest"
     );
+    let request = component_validator(&spec, "SetSandboxTimeoutRequest");
+    assert!(request.is_valid(&json!({"idle_timeout": "90s"})));
+    assert!(!request.is_valid(&json!({})));
+    assert!(!request.is_valid(&json!({"idle_timeout": 90})));
+    assert!(
+        !request.is_valid(&json!({"idle_timeout": "1.234s"})),
+        "the spec rejects durations the server rejects"
+    );
+    assert!(!request.is_valid(&json!({"idle_timeout": "soon"})));
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/SetSandboxTimeoutResponse"
@@ -250,17 +259,13 @@ fn timeout_contract_is_synchronous_and_excluded_from_the_release_projection() {
     response["expires_at"] = json!(90);
     assert!(!validator.is_valid(&response));
     let release = stable_openapi_value();
-    assert!(release["paths"].get(path).is_none());
-    assert!(
-        release["components"]["schemas"]
-            .get("SetSandboxTimeoutRequest")
-            .is_none()
-    );
-    assert!(
-        release["components"]["schemas"]
-            .get("SetSandboxTimeoutResponse")
-            .is_none()
-    );
+    assert!(release["paths"][path]["post"].is_object());
+    for component in ["SetSandboxTimeoutRequest", "SetSandboxTimeoutResponse"] {
+        assert!(
+            release["components"]["schemas"][component].is_object(),
+            "{component}"
+        );
+    }
 }
 
 #[test]
@@ -572,13 +577,15 @@ fn stable_openapi_components_are_exactly_the_reachable_closure() {
 }
 
 #[test]
-fn sandbox_idle_response_fields_are_nullable_incubating_and_extensible() {
+fn sandbox_idle_response_fields_are_nullable_and_idle_action_is_extensible() {
     let spec = public_openapi_value();
     let schema = &spec["components"]["schemas"]["PublicSandbox"];
     for field in ["expires_at", "idle_timeout", "idle_action"] {
-        assert_eq!(
-            schema["properties"][field][pplx_space_public_api::routes::STATUS_EXTENSION],
-            "incubating",
+        assert!(
+            schema["properties"][field]
+                .get(pplx_space_public_api::routes::STATUS_EXTENSION)
+                .is_none(),
+            "{field} is part of the stable contract"
         );
     }
     let validator = component_validator(&spec, "PublicSandbox");
@@ -652,15 +659,20 @@ fn sandbox_idle_create_fields_are_optional_and_actions_are_closed_on_input() {
     let spec = public_openapi_value();
     let schema = &spec["components"]["schemas"]["CreateSandboxRequest"];
     for field in ["idle_timeout", "idle_action"] {
-        assert_eq!(
-            schema["properties"][field][pplx_space_public_api::routes::STATUS_EXTENSION],
-            "incubating"
-        );
+        assert!(schema["properties"][field].is_object(), "{field}");
         assert!(
             !schema["required"]
                 .as_array()
                 .unwrap()
                 .contains(&json!(field))
+        );
+    }
+    for field in ["idle_timeout", "idle_action"] {
+        assert!(
+            schema["properties"][field]
+                .get(pplx_space_public_api::routes::STATUS_EXTENSION)
+                .is_none(),
+            "{field} is part of the stable contract"
         );
     }
     let validator = component_validator(&spec, "CreateSandboxRequest");
@@ -1089,7 +1101,7 @@ fn supported_success_examples_and_semantics_are_complete() {
             json_responses += 1;
         }
     }
-    assert_eq!(json_responses, 13);
+    assert_eq!(json_responses, 14);
     for (component, field) in [
         ("PublicCommand", "session_id"),
         ("PublicCommand", "process_id"),
@@ -1319,11 +1331,11 @@ fn every_lifecycle_action_has_a_documented_route() {
     );
 }
 
-/// The stable surface supports the three recovery verbs and nothing else from the lifecycle
-/// surface. Pinned because promoting an action is a one-line change whose blast
+/// The stable surface supports the three recovery verbs plus the idle timeout reset and
+/// nothing else from the lifecycle surface. Pinned because promoting an action is a one-line change whose blast
 /// radius is the frozen contract.
 #[test]
-fn stable_lifecycle_surface_is_pause_suspend_and_wake() {
+fn stable_lifecycle_surface_is_pause_suspend_wake_and_set_timeout() {
     let promoted = pplx_space_public_api::routes::NATIVE_V1_OPERATIONS
         .iter()
         .filter(|operation| operation.status().is_stable())
@@ -1334,6 +1346,11 @@ fn stable_lifecycle_surface_is_pause_suspend_and_wake() {
 
     assert_eq!(
         promoted,
-        BTreeSet::from(["pauseSandbox", "suspendSandbox", "wakeSandbox"])
+        BTreeSet::from([
+            "pauseSandbox",
+            "setSandboxTimeout",
+            "suspendSandbox",
+            "wakeSandbox"
+        ])
     );
 }

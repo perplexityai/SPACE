@@ -388,13 +388,24 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
             "POST",
             id,
             Some("invalid"),
-            json!({"timeout":timeout}),
+            json!({"idle_timeout":timeout}),
         )
         .await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], "invalid_request");
     }
-    for body in [json!({}), json!({"timeout":"1s"})] {
+    // The pre-rename field is an alias, so naming both is ambiguous.
+    let (status, body) = send(
+        &app,
+        "POST",
+        id,
+        Some("renamed"),
+        json!({"timeout":"1m","idle_timeout":"1m"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_request");
+    for body in [json!({}), json!({"idle_timeout":"1s"})] {
         let (status, body) = send(&app, "POST", id, None, body).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["code"], "invalid_request");
@@ -425,7 +436,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
             "POST",
             target,
             Some("foreign"),
-            json!({"timeout":"1m"}),
+            json!({"idle_timeout":"1m"}),
         )
         .await?;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -474,8 +485,14 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
         ("suspended", command_stage, StatusCode::PRECONDITION_FAILED),
     ] {
         let id = seed(&db.pool, lifecycle, &policy, None).await?;
-        let (status, body) =
-            send(&app, "POST", id, Some("rejected"), json!({"timeout":"1m"})).await?;
+        let (status, body) = send(
+            &app,
+            "POST",
+            id,
+            Some("rejected"),
+            json!({"idle_timeout":"1m"}),
+        )
+        .await?;
         assert_eq!(status, expected, "{lifecycle}: {body}");
         assert_eq!(
             body["code"],
@@ -535,7 +552,8 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
             _ => seed(&db.pool, lifecycle, &policy, None).await?,
         };
         let key = id.to_string();
-        let (status, first) = send(&app, "POST", id, Some(&key), json!({"timeout":"1.5m"})).await?;
+        let (status, first) =
+            send(&app, "POST", id, Some(&key), json!({"idle_timeout":"1.5m"})).await?;
         assert_eq!(status, StatusCode::OK, "{first}");
         assert_eq!(first["idle_timeout"], "90s");
         assert!(first["expires_at"].is_null());
@@ -551,10 +569,13 @@ async fn dormant_timeout_persists_without_waking_and_caches_retries() -> TestDbR
         let stored: AutoLifecyclePolicy = serde_json::from_value(record.auto_lifecycle)?;
         assert_eq!(stored_lifecycle, lifecycle);
         assert_eq!(stored.wake, policy.wake);
-        let (_, retry) = send(&app, "POST", id, Some(&key), json!({"timeout":"90s"})).await?;
+        let (_, retry) = send(&app, "POST", id, Some(&key), json!({"idle_timeout":"90s"})).await?;
         assert_eq!(retry, first);
+        // Live callers still send the pre-rename field; it is the same request.
+        let (_, legacy) = send(&app, "POST", id, Some(&key), json!({"timeout":"90s"})).await?;
+        assert_eq!(legacy, first);
         let (status, conflict) =
-            send(&app, "POST", id, Some(&key), json!({"timeout":"91s"})).await?;
+            send(&app, "POST", id, Some(&key), json!({"idle_timeout":"91s"})).await?;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(conflict["code"], "idempotency_conflict");
     }
@@ -575,7 +596,7 @@ async fn timeout_keeps_trailing_delete_stage() -> TestDbResult<()> {
         "POST",
         id,
         Some(&id.to_string()),
-        json!({"timeout":"90s"}),
+        json!({"idle_timeout":"90s"}),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -608,7 +629,7 @@ async fn timeout_keeps_wake_sources_and_condition_settings() -> TestDbResult<()>
             "POST",
             id,
             Some(&id.to_string()),
-            json!({"timeout":"90s"}),
+            json!({"idle_timeout":"90s"}),
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "{current:?}: {response}");
@@ -684,7 +705,7 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
         let (_, before) = send(&app, "GET", id, None, json!(null)).await?;
         let started = OffsetDateTime::now_utc();
         let (status, response) =
-            send(&app, "POST", id, Some(&key), json!({"timeout":"90s"})).await?;
+            send(&app, "POST", id, Some(&key), json!({"idle_timeout":"90s"})).await?;
         assert_eq!(status, StatusCode::OK, "{response}");
         assert_ne!(response["expires_at"], before["expires_at"]);
         let expires = OffsetDateTime::parse(
@@ -721,7 +742,8 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
             .state()
             .apply_access_deadline(&key, Some(published + 1000), None)
             .await?;
-        let (status, retry) = send(&app, "POST", id, Some(&key), json!({"timeout":"90s"})).await?;
+        let (status, retry) =
+            send(&app, "POST", id, Some(&key), json!({"idle_timeout":"90s"})).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(retry, response);
         assert_eq!(
@@ -737,5 +759,75 @@ async fn running_timeout_restarts_clock_without_using_stale_publication() -> Tes
             }
         );
     }
+    Ok(())
+}
+
+/// Each documented error status comes from the layer the contract names: a
+/// malformed sandbox id is a 400 rather than a middleware 404, a missing key
+/// is a 401, and a node that cannot acknowledge the deadline is a retryable
+/// 503.
+#[tokio::test]
+async fn timeout_answers_documented_errors_from_the_right_layer() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let app = app(&db.pool).await?;
+    let raw = |path: &str, authorized: bool| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("idempotency-key", "layer");
+        if authorized {
+            request = request.header("authorization", format!("Bearer {KEY}"));
+        }
+        request
+            .body(Body::from(r#"{"idle_timeout":"1m"}"#))
+            .unwrap()
+    };
+    for path in [
+        "/v1/sandboxes/not-a-sandbox:set_timeout",
+        "/v1/sandboxes/sbx_00000000-0000-0000-0000-00000000000g:set_timeout",
+        "/v1/sandboxes/op_00000000-0000-0000-0000-000000000000:set_timeout",
+    ] {
+        let response = app.clone().oneshot(raw(path, true)).await?;
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await?)?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["code"], "invalid_request", "{path}");
+    }
+
+    let default = crate::e2b::auto_lifecycle_policy(21_600, true, true);
+    let id = seed(&db.pool, "suspended", &default, None).await?;
+    let path = format!(
+        "/v1/sandboxes/{}:set_timeout",
+        pplx_space_public_api::PublicSandboxId::from(id)
+    );
+    let response = app.clone().oneshot(raw(&path, false)).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // A running sandbox whose node API is unreachable cannot acknowledge the
+    // new deadline.
+    let node = register_node(&db.pool).await?;
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: "http://127.0.0.1:1",
+            metadata: &json!({}),
+        },
+    )
+    .await?;
+    let id = seed(&db.pool, "started", &default, Some(node)).await?;
+    let (status, body) = send(
+        &app,
+        "POST",
+        id,
+        Some("unreachable"),
+        json!({"idle_timeout":"1m"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
     Ok(())
 }
