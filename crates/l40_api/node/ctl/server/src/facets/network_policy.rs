@@ -114,6 +114,57 @@ impl PassRecord {
     }
 }
 
+/// A pass's record that, when dropped, ends the pass and leaves its backlogs
+/// for the next pass. The watchdog or shutdown can drop a pass at any await,
+/// and the order it put the backlogs in must still carry over.
+pub(super) struct PassRecordGuard(PassRecord);
+
+impl PassRecordGuard {
+    /// Start a pass with the backlogs the last pass left.
+    pub(super) fn start(progress: Option<crate::FacetProgress>) -> Self {
+        let deferred_templates = DEFERRED_TEMPLATES
+            .lock()
+            .map(|deferred| deferred.clone())
+            .unwrap_or_default();
+        let deferred_inheritors = DEFERRED_INHERITORS
+            .lock()
+            .map(|deferred| deferred.clone())
+            .unwrap_or_default();
+        Self(PassRecord {
+            deferred_templates,
+            deferred_inheritors,
+            progress,
+            ..PassRecord::default()
+        })
+    }
+}
+
+impl std::ops::Deref for PassRecordGuard {
+    type Target = PassRecord;
+
+    fn deref(&self) -> &PassRecord {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PassRecordGuard {
+    fn deref_mut(&mut self) -> &mut PassRecord {
+        &mut self.0
+    }
+}
+
+impl Drop for PassRecordGuard {
+    fn drop(&mut self) {
+        self.0.end();
+        if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
+            *deferred = std::mem::take(&mut self.0.deferred_templates);
+        }
+        if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
+            *deferred = std::mem::take(&mut self.0.deferred_inheritors);
+        }
+    }
+}
+
 /// A template default Template Manager took this pass. An inheriting sandbox
 /// is sent with it, and Sandbox Manager keeps the sandbox's override until the
 /// default it serves meets this one.
@@ -140,9 +191,9 @@ const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
 /// inheritors, and the two together stay well inside the facet watchdog.
 const INHERITANCE_PASS_BUDGET: Duration = Duration::from_secs(20);
 
-/// [`PassRecord::deferred_templates`] from the last pass that finished.
+/// [`PassRecord::deferred_templates`] from the last pass that ended.
 static DEFERRED_TEMPLATES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// [`PassRecord::deferred_inheritors`] from the last pass that finished.
+/// [`PassRecord::deferred_inheritors`] from the last pass that ended.
 static DEFERRED_INHERITORS: Mutex<BTreeMap<SandboxId, u64>> = Mutex::new(BTreeMap::new());
 /// The place the next newly deferred inheritor takes in the backlog.
 static NEXT_DEFERRAL: AtomicU64 = AtomicU64::new(0);
@@ -255,25 +306,12 @@ pub(super) async fn refresh_network_policy(
                 return Err(error.into());
             }
         };
-    let deferred_templates = DEFERRED_TEMPLATES
-        .lock()
-        .map(|deferred| deferred.clone())
-        .unwrap_or_default();
-    let deferred_inheritors = DEFERRED_INHERITORS
-        .lock()
-        .map(|deferred| deferred.clone())
-        .unwrap_or_default();
-    deferred_inheritors_first(&mut sandbox_ids, &deferred_inheritors, String::as_str);
+    let mut pass = PassRecordGuard::start(Some(progress.clone()));
+    deferred_inheritors_first(&mut sandbox_ids, &pass.deferred_inheritors, String::as_str);
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
         ..ReconcileStats::default()
-    };
-    let mut pass = PassRecord {
-        deferred_templates,
-        deferred_inheritors,
-        progress: Some(progress.clone()),
-        ..PassRecord::default()
     };
     if templates.is_empty() && sandbox_ids.is_empty() {
         finish_forward_rules_pass(full_pass.then_some(&pass.seen));
@@ -344,35 +382,33 @@ pub(super) async fn refresh_network_policy(
         Ok::<(), String>(())
     }
     .await;
-    pass.end();
     // Published after a failed pass too, but only a complete full pass knows
     // which held items are gone.
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
     if full_pass && passed.is_ok() {
         // A complete full pass saw every item the node still has.
-        pass.deferred_templates
-            .retain(|template| pass.seen.contains(&format!("template:{template}")));
-        pass.deferred_inheritors.retain(|sandbox_id, _| {
-            pass.seen
+        let record: &mut PassRecord = &mut pass;
+        record
+            .deferred_templates
+            .retain(|template| record.seen.contains(&format!("template:{template}")));
+        record.deferred_inheritors.retain(|sandbox_id, _| {
+            record
+                .seen
                 .contains(&NetworkPolicyTarget::sandbox(*sandbox_id).as_element_string())
         });
     }
-    if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
-        *deferred = pass.deferred_templates;
-    }
-    if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
-        *deferred = pass.deferred_inheritors;
-    }
+    let unattempted = std::mem::take(&mut pass.unattempted);
+    drop(pass);
     // Elements handed back before a failure still go back unattempted.
     match passed {
         Ok(()) => Ok(InboundFacetResult {
             stats,
             element_errors,
-            unattempted: pass.unattempted,
+            unattempted,
         }),
         Err(message) => Err(InboundFacetFailure {
             message,
-            unattempted: pass.unattempted,
+            unattempted,
         }),
     }
 }

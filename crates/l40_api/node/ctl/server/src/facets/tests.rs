@@ -2065,6 +2065,8 @@ struct FakeManagers {
     sandbox_refusals: BTreeMap<String, tonic::Status>,
     /// How long Sandbox Manager takes to refuse a sandbox.
     refusal_delay: Duration,
+    /// Sandboxes Sandbox Manager accepts but never answers.
+    unanswered_sandboxes: BTreeSet<String>,
     applied_templates: Vec<String>,
     applied_sandboxes: Vec<(String, bool)>,
     /// The generation of the template default each sandbox was sent with.
@@ -2117,6 +2119,9 @@ impl network_policy::PolicyManagers for FakeManagers {
             sandbox_id.to_owned(),
             expected_template_default.map(|default| default.generation),
         ));
+        if self.unanswered_sandboxes.contains(sandbox_id) {
+            std::future::pending::<()>().await;
+        }
         if let Some(status) = self.sandbox_refusals.get(sandbox_id) {
             tokio::time::sleep(self.refusal_delay).await;
             return Err(status.clone());
@@ -3143,6 +3148,85 @@ async fn a_send_that_used_the_whole_budget_goes_behind_the_inheritors_that_waite
     }
 
     assert_eq!(healthy_sends, 2);
+}
+
+/// A pass the watchdog or shutdown ends, here while a later send waits, still
+/// puts a send cut off having had the whole budget behind the inheritors that
+/// waited for it, so the next pass starts with them.
+#[tokio::test(start_paused = true)]
+async fn an_ended_pass_still_puts_a_whole_budget_send_behind_the_inheritors_that_waited() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let inheritor = |template: &str| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: template.to_owned(),
+    };
+    let slow = inheritor("slow");
+    let healthy = inheritor("healthy");
+    let stuck = SandboxNetworkPolicyState {
+        source: NetworkPolicySource::Override as i32,
+        template: String::new(),
+        ..inheritor("")
+    };
+    let mut managers = FakeManagers {
+        refusal_delay: Duration::from_secs(30),
+        unanswered_sandboxes: BTreeSet::from([stuck.sandbox_id.clone()]),
+        ..Default::default()
+    };
+    managers.sandbox_refusals.insert(
+        slow.sandbox_id.clone(),
+        tonic::Status::unavailable("sandbox-manager answered late"),
+    );
+    let response = |sandboxes: Vec<SandboxNetworkPolicyState>| GetNodeNetworkPolicyStateResponse {
+        templates: ["slow", "healthy"]
+            .map(|name| TemplateNetworkPolicyState {
+                template: name.to_owned(),
+                policy: Some(ProtoNetworkPolicyV1::default()),
+                generation: 2,
+            })
+            .to_vec(),
+        sandboxes,
+    };
+    let mut pass = network_policy::PassRecordGuard::start(None);
+    pass.deferred_templates.clear();
+    pass.deferred_inheritors.clear();
+
+    let ended = tokio::time::timeout(
+        Duration::from_secs(90),
+        network_policy::apply_network_policy_state(
+            response(vec![slow.clone(), healthy.clone(), stuck]),
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut pass,
+            &mut BTreeMap::new(),
+        ),
+    )
+    .await;
+    assert!(ended.is_err(), "the unanswered send keeps the pass waiting");
+    drop(pass);
+    let mut next = network_policy::PassRecordGuard::start(None);
+    let sent_before = managers.applied_sandboxes.len();
+    network_policy::apply_network_policy_state(
+        response(vec![slow, healthy.clone()]),
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut next,
+        &mut BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        managers.applied_sandboxes[sent_before].0,
+        healthy.sandbox_id
+    );
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next
