@@ -52,6 +52,7 @@ const LUKS2_SECONDARY_OFFSETS: [u64; 9] = [
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT4_SUPERBLOCK_LEN: usize = 1024;
 const EXT4_SUPERBLOCK_MAGIC: u16 = 0xEF53;
+const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
 const EXT4_FEATURE_RO_COMPAT_BIGALLOC: u32 = 0x0200;
 const EXT4_MAX_LOG_BLOCK_SIZE: u32 = 6;
@@ -696,16 +697,26 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
         return Err(unproven("rootfs.ext4 invalid ext4 superblock geometry"));
     }
     let block_size = 1024_u64 << log_bs;
-    let (cluster_size, group_units_ok) = if ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0 {
-        let ok = log_cs >= log_bs
-            && log_cs <= EXT4_MAX_LOG_CLUSTER_SIZE
-            && cpg > 0
-            && u64::from(cpg) <= 8 * block_size
-            && u64::from(cpg).checked_mul(1_u64 << (log_cs - log_bs)) == Some(u64::from(bpg));
-        (1024_u64.checked_shl(log_cs).unwrap_or(0), ok)
-    } else {
-        (block_size, u64::from(bpg) <= 8 * block_size)
-    };
+    let (cluster_size, cluster_ratio, group_units_ok) =
+        if ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0 {
+            let ratio = log_cs
+                .checked_sub(log_bs)
+                .filter(|_| log_cs <= EXT4_MAX_LOG_CLUSTER_SIZE)
+                .map(|shift| 1_u64 << shift);
+            let ok = incompat & EXT4_FEATURE_INCOMPAT_EXTENTS != 0
+                && cpg > 0
+                && cpg.is_multiple_of(8)
+                && u64::from(cpg) <= 8 * block_size
+                && ratio.and_then(|r| u64::from(cpg).checked_mul(r)) == Some(u64::from(bpg));
+            let cs = 1024_u64.checked_shl(log_cs).unwrap_or(0);
+            (cs, ratio.unwrap_or(0), ok)
+        } else {
+            let ok = log_cs == log_bs
+                && cpg == bpg
+                && bpg.is_multiple_of(8)
+                && u64::from(bpg) <= 8 * block_size;
+            (block_size, 1, ok)
+        };
     if !group_units_ok
         || first_data != u32::from(cluster_size == 1024)
         || inode_size < 128
@@ -720,7 +731,7 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
         .ok_or_else(|| unproven("rootfs.ext4 ext4 size overflow"))?;
     let data_blocks = blocks
         .checked_sub(u64::from(first_data))
-        .filter(|&d| blocks > 0 && d > 0)
+        .filter(|&d| blocks > 0 && d >= cluster_ratio)
         .ok_or_else(|| unproven("rootfs.ext4 size mismatches ext4 geometry"))?;
     let groups = data_blocks.div_ceil(u64::from(bpg));
     let inodes_per_block = block_size / u64::from(inode_size);
@@ -729,7 +740,8 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
         .and_then(|per_group| groups.checked_mul(per_group))
         .and_then(|m| m.checked_add(2));
     if u64::from(ipg) < inodes_per_block
-        || u64::from(ipg) % inodes_per_block != 0
+        || !ipg.is_multiple_of(8)
+        || !u64::from(ipg).is_multiple_of(inodes_per_block)
         || u64::from(ipg) > 8 * block_size
         || groups.checked_mul(u64::from(ipg)) != Some(u64::from(inodes))
         || !min_data_blocks.is_some_and(|min| data_blocks >= min)
