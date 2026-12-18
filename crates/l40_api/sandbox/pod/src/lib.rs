@@ -304,11 +304,11 @@ pub const SANDBOX_NODE_SERVICES_READY_AFFINITY_ENV: &str =
 pub const DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN: bool = false;
 /// Host-CPU-aware restore placement: when enabled, a restore from a remote
 /// full snapshot whose capture CPU is known renders a required `NotIn` term on
-/// [`HOST_CPU_LABEL`] listing the published CPUs that can't load it, the
-/// source-aware shortlist drops fallbacks labeled with one of them, and a
-/// local-only restore stranded on such a host switches to the snapshot's
-/// storage URI. Off by default, which places restores exactly as before the
-/// label existed; `SPACE_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED` enables it.
+/// [`HOST_CPU_LABEL`] listing the published CPUs that can't load it, and the
+/// source-aware shortlist drops fallbacks labeled with one of them; local-only
+/// restores are unchanged. Off by default, which places restores exactly as
+/// before the label existed; `SPACE_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED`
+/// enables it.
 pub const SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV: &str =
     "SPACE_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED";
 pub const DEFAULT_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED: bool = false;
