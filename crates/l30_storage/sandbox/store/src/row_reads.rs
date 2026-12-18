@@ -7,12 +7,8 @@
 //! `nodes`, which belongs to
 //! `pplx-space-node-registration-store`.
 //!
-//! [`existing`] answers which of a list of ids has a row.
-//!
 //! Plain reads: none takes a lock, and each runs on the executor its caller
 //! passes.
-
-use std::collections::BTreeSet;
 
 use pplx_space_accounts::{ClientId, NodeId, OrgId, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -174,23 +170,6 @@ pub async fn home_node_drain(
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
     .await?)
-}
-
-/// Which of `sandbox_ids` have a `sandboxes` row, whatever its lifecycle: a
-/// deleted row kept for retention counts. One primary-key lookup per id.
-pub async fn existing(
-    executor: impl Executor<'_>,
-    sandbox_ids: &[SandboxId],
-) -> Result<BTreeSet<SandboxId>, DbError> {
-    if sandbox_ids.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let ids: Vec<SandboxId> =
-        sqlx::query_scalar(sql!("SELECT id FROM sandboxes WHERE id = ANY($1)"))
-            .bind(sandbox_ids)
-            .fetch_all(executor.into_sqlx())
-            .await?;
-    Ok(ids.into_iter().collect())
 }
 
 #[cfg(test)]

@@ -640,14 +640,15 @@ async fn warm_pool_pods_holding(
             }
         })
         .collect();
-    let ids = warm_pods::sandbox_ids(&pods);
-    // No ids, no query.
-    let with_rows = pplx_space_sandbox_store::row_reads::existing(pool, &ids)
+    let (sandbox_ids, pod_names) = warm_pods::candidates(&pods);
+    // No candidates, no query.
+    let live = pplx_space_cluster_pool::WarmPoolStore::new(pool.clone().into())
+        .live_execution_pod_names(&sandbox_ids, &pod_names)
         .await
-        .map_err(|error| format!("reading their sandbox rows failed: {error}"))?;
+        .map_err(|error| format!("reading their executions failed: {error}"))?;
     Ok(pods
         .into_iter()
-        .filter(|pod| warm_pods::holds(pod, &with_rows))
+        .filter(|pod| warm_pods::holds(pod, &live))
         .collect())
 }
 

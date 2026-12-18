@@ -744,8 +744,8 @@ fn settling(report: &DrainReport) -> bool {
 /// recorded after the last re-read is read by the terminate transaction
 /// under the row's lock, which then fences that instance. A call refused because another one is in
 /// progress on the node (`Aborted`) changed nothing: the node stays
-/// `terminating` and the next tick checks again, its status saying so, as
-/// it does when [`gated_drain`] holds the call. With
+/// `terminating` and the next tick checks again, its status saying so. A
+/// call [`gated_drain`] holds is refused as a failed one is. With
 /// no terminating authority, the node isn't called: it waits for an
 /// operator, who may still undrain it.
 async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
@@ -837,15 +837,10 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
                 );
             }
             DrainAnswer::Aborted => return NodeOutcome::says(TERMINATE_WAITS_FOR_A_CALL),
-            // Held as a draining node's call is: it stays `terminating`, not
-            // fenced, and the fresh check runs again next tick.
-            DrainAnswer::Held(status) => {
-                return NodeOutcome::says(format!("terminate waiting: {status}"));
-            }
             DrainAnswer::Moved => return NodeOutcome::kept(),
-            // A failed fresh call changes no gauge: back in `drained`,
-            // nothing calls the node, so it isn't unanswered.
-            DrainAnswer::Failed(error) => {
+            // A failed or held fresh call changes no gauge: back in
+            // `drained`, nothing calls the node, so it isn't unanswered.
+            DrainAnswer::Failed(error) | DrainAnswer::Held(error) => {
                 return return_drained(
                     sink,
                     node,

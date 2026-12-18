@@ -1466,8 +1466,8 @@ async fn a_cleanup_recheck_cannot_outlive_the_terminating_drain() {
 /// than the one registration recorded isn't called: the call would reach
 /// another machine. The terminate is refused and the node returned to
 /// drained, saying why; the cancel records the error and is retried next
-/// tick. Any other cordon failure holds the terminate's call; the cancel's
-/// goes on.
+/// tick. Any other cordon failure refuses the terminate without a call; the
+/// cancel's call goes on.
 #[tokio::test]
 async fn a_cordon_on_another_machine_stops_the_terminate_and_the_cancel() {
     for (case, phase) in [("terminate", Some("terminating")), ("cancel", None)] {
@@ -4194,7 +4194,7 @@ async fn a_drain_call_waits_for_the_nodes_unclaimed_warm_pool_pods() {
     assert!(
         matches!(
             status_writes(&sink, &draining).as_slice(),
-            [Some(status)] if status.starts_with("waiting for 1 warm-pool pod with no sandbox row") && status.contains(&id)
+            [Some(status)] if status.starts_with("waiting for 1 warm-pool pod with no active execution") && status.contains(&id)
         ),
         "{:?}",
         sink.calls()
@@ -4265,29 +4265,41 @@ async fn a_hold_past_the_stall_bound_stalls_the_drain() {
     );
 }
 
-/// The terminate's fresh check waits as a draining node's call does: no
-/// call, no fence, and the node stays `terminating`, saying why.
+/// A terminate's fresh check that a warm-pool pod holds, or whose read of
+/// them fails, is refused as a failed call is: no call, no fence, and the
+/// node back in `drained`, saying why.
 #[tokio::test]
-async fn a_terminate_recheck_waits_for_the_nodes_unclaimed_warm_pool_pods() {
-    let terminating = node(Some("terminating"), Some(5));
-    let sink = FakeSink {
-        nodes: vec![terminating.clone()],
-        responses: HashMap::from([((terminating.id, false), Ok(response(5, &[])))]),
-        warm_pods: Mutex::new([Ok(vec![warm_pod()])].into()),
-        ..FakeSink::default()
-    };
-    let report = run_tick(&sink, &FakeAuthority::ok()).await;
-    assert!(sink.requests().is_empty(), "{:?}", sink.calls());
-    assert!(!fence_called(&sink));
-    assert!(report.returned.is_empty() && report.fenced.is_empty());
-    assert!(
-        matches!(
-            status_writes(&sink, &terminating).as_slice(),
-            [Some(status)] if status.starts_with("terminate waiting: waiting for 1 warm-pool pod")
+async fn a_terminate_recheck_held_by_warm_pool_pods_is_refused() {
+    for (case, read, why) in [
+        (
+            "a pod holds it",
+            Ok(vec![warm_pod()]),
+            "waiting for 1 warm-pool pod",
         ),
-        "{:?}",
-        sink.calls()
-    );
+        (
+            "the read failed",
+            Err("the API server timed out".to_owned()),
+            "reading the node's warm-pool pods failed: the API server timed out",
+        ),
+    ] {
+        let terminating = node(Some("terminating"), Some(5));
+        let sink = FakeSink {
+            nodes: vec![terminating.clone()],
+            responses: HashMap::from([((terminating.id, false), Ok(response(5, &[])))]),
+            warm_pods: Mutex::new([read].into()),
+            ..FakeSink::default()
+        };
+        let report = run_tick(&sink, &FakeAuthority::ok()).await;
+        let calls = sink.calls();
+        assert!(sink.requests().is_empty(), "{case}: {calls:?}");
+        assert!(!fence_called(&sink), "{case}: {calls:?}");
+        assert_eq!(report.returned, [terminating.id], "{case}");
+        let returned = format!("return {} 5 {TERMINATE_REFUSED}: {why}", terminating.id);
+        assert!(
+            calls.iter().any(|call| call.starts_with(&returned)),
+            "{case}: {calls:?}"
+        );
+    }
 }
 
 /// A cancel is never held: it unseals the node, and the pods don't matter.
