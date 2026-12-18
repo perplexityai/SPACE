@@ -1195,9 +1195,7 @@ impl SandboxManagerService {
             ));
         }
 
-        if sandbox.template == ORPHANED_SANDBOX_TEMPLATE
-            || sandbox.user.kind() == SandboxOwnerKind::Orphaned
-        {
+        if sandbox_is_orphaned(sandbox) {
             return Ok(EffectiveNetworkPolicy::new(
                 NetworkPolicyV1::deny_all(),
                 0,
@@ -1653,4 +1651,11 @@ fn require_started(sandbox: crate::db::SandboxRow) -> Result<crate::db::SandboxR
         )));
     }
     Ok(sandbox)
+}
+
+/// Whether `sandbox` is orphaned, which makes its effective network policy
+/// deny-all whatever its template's default.
+pub(super) fn sandbox_is_orphaned(sandbox: &crate::db::SandboxRow) -> bool {
+    sandbox.template == ORPHANED_SANDBOX_TEMPLATE
+        || sandbox.user.kind() == SandboxOwnerKind::Orphaned
 }

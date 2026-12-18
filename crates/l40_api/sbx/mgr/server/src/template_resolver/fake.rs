@@ -35,10 +35,6 @@ pub(crate) struct FakeTemplateResolver {
     answer: Box<Answer>,
     lookups: Mutex<Vec<Lookup>>,
     delay: std::time::Duration,
-    /// Each lookup's own delay in arrival order, replacing `delay` while any
-    /// is left; later lookups answer at once.
-    delays: Option<Vec<std::time::Duration>>,
-    started: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeTemplateResolver {
@@ -65,8 +61,6 @@ impl FakeTemplateResolver {
             answer: Box::new(answer),
             lookups: Mutex::new(Vec::new()),
             delay: std::time::Duration::ZERO,
-            delays: None,
-            started: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -76,22 +70,7 @@ impl FakeTemplateResolver {
         self
     }
 
-    /// Answer each lookup after its own delay in `delays`, in arrival order,
-    /// and later ones at once.
-    pub(crate) fn delayed_each(mut self, delays: Vec<std::time::Duration>) -> Self {
-        self.delays = Some(delays);
-        self
-    }
-
     async fn wait(&self) {
-        let started = self
-            .started
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(delays) = &self.delays {
-            let delay = delays.get(started).copied().unwrap_or_default();
-            tokio::time::sleep(delay).await;
-            return;
-        }
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }

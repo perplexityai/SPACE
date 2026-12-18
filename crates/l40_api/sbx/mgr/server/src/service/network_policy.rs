@@ -13,6 +13,12 @@ use pplx_space_net_common::{
 use tonic::Status;
 
 const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
+// A fetch that outlasted the foreground wait has no caller left waiting for
+// it. Its default is kept longer than node-controller's one-minute resend, so
+// the resent request, or a Create retry, finds it instead of starting another
+// fetch as slow, which could keep missing it. A change notification still
+// drops it at once.
+const SLOW_TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(300);
 const TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY: usize = 32;
 const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 // GetTemplate can materialize artifacts under the server's request budget.
@@ -375,6 +381,7 @@ impl TemplateNetworkPolicyCache {
             let pending = async move {
                 use crate::metrics::reconcile::NetworkPolicyFetchOutcome;
                 let started = std::time::Instant::now();
+                let fetch_began = tokio::time::Instant::now();
                 let (result, outcome) = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => (
@@ -403,7 +410,8 @@ impl TemplateNetworkPolicyCache {
                     }
                 };
                 crate::metrics::reconcile::network_policy_fetch(outcome, started);
-                cache.complete_fetch(fetch_template, &owner_claim, result).await
+                let outlasted_wait = fetch_began.elapsed() > TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
+                cache.complete_fetch(fetch_template, &owner_claim, outlasted_wait, result).await
             }.boxed().shared();
             let Some(weak) = pending.downgrade() else {
                 return Err(Status::internal("template policy fetch already completed"));
@@ -439,6 +447,7 @@ impl TemplateNetworkPolicyCache {
         &self,
         template: String,
         claim: &Arc<PolicyFetchClaim>,
+        outlasted_wait: bool,
         result: Result<EffectiveNetworkPolicy, Status>,
     ) -> Result<EffectiveNetworkPolicy, Status> {
         let mut state = self.inner.lock().await;
@@ -471,7 +480,12 @@ impl TemplateNetworkPolicyCache {
             template,
             CachedTemplateNetworkPolicy {
                 policy: policy.clone(),
-                refresh_after: now + TEMPLATE_NETWORK_POLICY_CACHE_TTL,
+                refresh_after: now
+                    + if outlasted_wait {
+                        SLOW_TEMPLATE_NETWORK_POLICY_CACHE_TTL
+                    } else {
+                        TEMPLATE_NETWORK_POLICY_CACHE_TTL
+                    },
             },
         );
         Ok(policy)

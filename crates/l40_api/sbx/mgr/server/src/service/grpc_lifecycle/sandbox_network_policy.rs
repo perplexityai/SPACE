@@ -159,13 +159,17 @@ impl SandboxManagerService {
         // generation conflicts with the override, which stays too. None of
         // them has a template default to check, so a conflict is answered
         // without waiting on it. A locally owned row without an override
-        // inherits the default, which the update must still check.
+        // inherits the default, which the update must still check. An
+        // orphaned sandbox takes deny-all, not its template's default.
         let override_stays = requested_authority == crate::db::PolicyAuthority::Cluster
             && sandbox.network_policy_override.is_some()
             && (sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
                 || (req.policy_generation != 0
                     && req.policy_generation <= sandbox.network_policy_generation));
-        let checked_template_default = if req.inherit_template && !override_stays {
+        let checked_template_default = if req.inherit_template
+            && !override_stays
+            && !crate::service::auth_lookup::sandbox_is_orphaned(&sandbox)
+        {
             self.require_expected_template_default(&sandbox.template, req)
                 .await?
         } else {

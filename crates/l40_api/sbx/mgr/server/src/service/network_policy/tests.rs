@@ -247,6 +247,7 @@ async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims(
             .complete_fetch(
                 "seed".to_string(),
                 &old_claim,
+                false,
                 Ok(EffectiveNetworkPolicy::new(
                     NetworkPolicyV1::allow_all(),
                     100,

@@ -1823,55 +1823,59 @@ async fn an_inheritor_recorded_as_locally_owned_still_waits_for_the_expected_def
 }
 
 /// node-controller sends the same clear on every full pass, about a minute
-/// apart. While Template Manager's first lookup outlasts Sandbox Manager's
-/// five-second wait, each send is refused with the dependency status and the
-/// override stays; a send joins the lookup still running rather than starting
-/// another. The first send after the lookup completes lets the override go.
+/// apart. While every Template Manager lookup outlasts Sandbox Manager's
+/// five-second wait, each send is refused with the dependency status within
+/// that wait and the override stays; a send joins the lookup still running
+/// rather than starting another. The first send after the lookup completes
+/// lets the override go with its result, however long it took.
 #[tokio::test(start_paused = true)]
 async fn a_clear_resent_through_a_slow_lookup_lets_the_override_go_once_it_is_in() {
     use std::time::Duration;
-    let template_manager = Arc::new(
-        fake_template_manager_serving(Egress::Allow, 5)
-            .delayed_each(vec![Duration::from_secs(150)]),
-    );
-    let (service, id) = override_with_cached_default(template_manager.clone()).await;
-    let started = tokio::time::Instant::now();
-    for pass in 0..3 {
-        tokio::time::sleep_until(started + Duration::from_secs(60 * pass)).await;
-        let error = service
+    for lookup in [6, 20, 150].map(Duration::from_secs) {
+        let template_manager =
+            Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
+        let (service, id) = override_with_cached_default(template_manager.clone()).await;
+        let started = tokio::time::Instant::now();
+        let mut send_at = started;
+        while send_at < started + lookup {
+            tokio::time::sleep_until(send_at).await;
+            let error = service
+                .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+                .await
+                .expect_err("the lookup is still running");
+            assert!(
+                pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+                "{lookup:?}: {error}"
+            );
+            assert!(send_at.elapsed() <= Duration::from_secs(5), "{lookup:?}");
+            assert!(
+                service
+                    .lookup_sandbox(&id)
+                    .unwrap()
+                    .network_policy_override
+                    .is_some(),
+                "{lookup:?}"
+            );
+            send_at += Duration::from_secs(60);
+        }
+
+        tokio::time::sleep_until(send_at).await;
+        service
             .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
             .await
-            .expect_err("the lookup is still running");
-        assert!(
-            pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
-            "pass {pass}: {error}"
-        );
+            .unwrap_or_else(|error| panic!("{lookup:?}: the lookup is in: {error}"));
+
         assert!(
             service
                 .lookup_sandbox(&id)
                 .unwrap()
                 .network_policy_override
-                .is_some(),
-            "pass {pass}"
+                .is_none(),
+            "{lookup:?}"
         );
+        assert_eq!(template_manager.lookups().len(), 1, "{lookup:?}");
+        drain_service_tasks(&service).await;
     }
-    assert!(template_manager.lookups().is_empty());
-
-    tokio::time::sleep_until(started + Duration::from_secs(180)).await;
-    service
-        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
-        .await
-        .expect("the lookup is in");
-
-    assert!(
-        service
-            .lookup_sandbox(&id)
-            .unwrap()
-            .network_policy_override
-            .is_none()
-    );
-    assert!(template_manager.lookups().len() <= 2);
-    drain_service_tasks(&service).await;
 }
 
 /// A clear checks the cached default, as Create and pool adoption do, and so
@@ -1967,6 +1971,34 @@ async fn an_older_cluster_clear_skips_without_a_template_lookup() {
     assert_eq!(response.apply_decision, Skip as i32);
     assert_eq!(response.effective_generation, 4);
     assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
+/// A cluster update at generation 0 carries no generation to compare, so the
+/// store applies it over a cluster override at any generation. Its expected
+/// default is checked like any other clear's.
+#[tokio::test]
+async fn a_generation_zero_cluster_clear_still_waits_for_the_expected_default() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 4)).await;
+    let mut request = inherit_expecting(&id, Egress::Allow, 5);
+    request.get_mut().policy_generation = 0;
+
+    let error = service
+        .set_network_policy(request)
+        .await
+        .expect_err("the served default is older than the expected one");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    assert_eq!(row.network_policy_generation, 2);
     drain_service_tasks(&service).await;
 }
 
@@ -2117,6 +2149,61 @@ async fn a_cluster_update_leaves_a_locally_owned_override_without_a_template_loo
         Some(NetworkPolicyV1::deny_all())
     );
     assert_eq!(row.network_policy_authority, PolicyAuthority::Local);
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
+/// An orphaned sandbox's effective policy is deny-all whatever its template's
+/// default, so an inheriting update clears its override without asking
+/// Template Manager, as it did before the check.
+#[tokio::test]
+async fn an_orphaned_inheritor_clears_its_override_without_a_template_lookup() {
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
+            "template-manager is restarting",
+        )),
+    );
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::reconcile::tests::insert_created_test_sandbox(
+        &conn,
+        &id,
+        SandboxState::Stopped,
+        &crate::service::reconcile::tests::TestCreate {
+            template: Some(pplx_space_template_model::ORPHANED_SANDBOX_TEMPLATE),
+            ..Default::default()
+        },
+    );
+    crate::db::set_network_policy_fields(
+        &conn,
+        &id,
+        Some(&stored_policy(Egress::Allow)),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager.clone(),
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+
+    let response = service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("an orphaned sandbox has no template default to wait for")
+        .into_inner();
+
+    assert_eq!(response.effective_policy, Some(wire_policy(Egress::Deny)));
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
     assert!(template_manager.lookups().is_empty());
     drain_service_tasks(&service).await;
 }
