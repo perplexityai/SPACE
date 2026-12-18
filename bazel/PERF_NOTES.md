@@ -100,7 +100,7 @@ tarball linearly once per `fileExistenceTest` entry:
   complexity does not justify the marginal critical-path gain.
 - **`exclusive-if-local` vs. `exclusive`.** Prefer `exclusive-if-local` over
   `exclusive`: it preserves local test serialization but allows parallel
-  execution on RBE with the [pinned Bazel](../.bazelversion) 9.4.0rc1
+  execution on RBE with the [pinned Bazel](../.bazelversion) 9.4.0
   ([bazelbuild/bazel#32921](https://github.com/bazelbuild/bazel/pull/32921)).
   Bazel 9.2.0 serialized these tests even on RBE.
 - **GitHub Actions `--repo_contents_cache` key & cache hygiene.** Keying
