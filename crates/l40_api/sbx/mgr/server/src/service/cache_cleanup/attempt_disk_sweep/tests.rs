@@ -1,6 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pplx_space_host_layout::paths::INTERNAL_OPERATION_SNAPSHOT_PREFIX;
@@ -1049,33 +1049,287 @@ fn durable_proof_refuses_unknown_future_cleanup_completion_with_and_without_keep
 }
 
 #[test]
-fn durable_proof_redacts_restore_operation_storage_uri_in_refusal_detail() {
-    let conn = crate::db::test_conn();
-    let id = SandboxId::new().to_string();
-    insert_test_sandbox(&conn, &id, SandboxState::Restoring);
-    let secret_uri = "s3://tenant-secret-bucket/snap/restore-1?region=us-east-1";
-    conn.raw()
-        .execute(
-            "UPDATE sandboxes SET restore_origin = 'remote', restore_phase = 'artifact_staging', restore_storage_uri = ?2 WHERE id = ?1",
-            params![id, secret_uri],
-        )
-        .unwrap();
+fn durable_proof_refuses_all_known_cleanup_completions_with_null_keep_at_read_three() {
+    const ALL_KNOWN_COMPLETIONS: [&str; 6] = [
+        "mark_created",
+        "mark_stopped",
+        "mark_suspended",
+        "mark_failed",
+        "delete_row",
+        "delete_pool_clone",
+    ];
 
-    match verify_attempt_disk_durable_proof(&conn, &id) {
-        DurableProof::AlertOnly {
-            reason: AttemptDiskSweepReason::RowState,
-            detail,
-        } => {
+    for state in [SandboxState::Stopped, SandboxState::Suspended] {
+        for completion in ALL_KNOWN_COMPLETIONS {
+            let mut conn = crate::db::test_conn();
+            let id = SandboxId::new().to_string();
+            insert_test_sandbox(&conn, &id, state);
+            conn.raw()
+                .execute(
+                    "UPDATE sandboxes SET cleanup_completion = ?2, cleanup_keep_filesystem = NULL WHERE id = ?1",
+                    params![id, completion],
+                )
+                .unwrap();
+
+            let row = crate::db::read::sandbox(&conn, &id)
+                .unwrap()
+                .expect("inserted sandbox must exist");
             assert!(
-                detail.contains("has_restore_operation=true"),
-                "expected presence marker in detail: {detail}"
+                row.cleanup_completion.is_some(),
+                "expected known completion {completion} to decode as Some"
             );
+            assert_eq!(row.cleanup_keep_filesystem, None);
+
+            let (proof, recorded) = trace_durable_proof(&mut conn, &id);
             assert!(
-                !detail.contains("s3://") && !detail.contains("tenant-secret-bucket"),
-                "restore_operation storage URI must not leak into refusal detail: {detail}"
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::RowState,
+                        ..
+                    }
+                ),
+                "known completion {completion} with NULL keep in state {state:?} must refuse, got {proof:?}"
+            );
+            let data_queries = strip_read_txn_envelope(&recorded);
+            assert_eq!(
+                data_queries.len(),
+                3,
+                "known completion {completion} with NULL keep in state {state:?} must refuse at read 3, got {data_queries:?}"
             );
         }
-        other => panic!("expected AlertOnly/RowState, got {other:?}"),
+    }
+}
+
+#[test]
+fn durable_proof_read_transaction_prevents_torn_reads_from_competing_connection() {
+    struct InterleavedWrite {
+        competing: crate::db::Connection,
+        sandbox_id: String,
+        select_count: usize,
+        write_result: Option<crate::db::Result<bool>>,
+    }
+
+    thread_local! {
+        static RACE: RefCell<Option<InterleavedWrite>> = const { RefCell::new(None) };
+    }
+
+    fn write_between_read_three_and_five(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        if !strip_leading_sql_comments(sql)
+            .is_ok_and(|trimmed| trimmed.to_ascii_uppercase().starts_with("SELECT"))
+        {
+            return;
+        }
+        RACE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(race) = slot.as_mut() else {
+                return;
+            };
+            race.select_count += 1;
+            // Fire right before read 5 executes (strictly after reads 3 and 4).
+            if race.select_count == 5 {
+                race.write_result = Some(crate::db::set_cleanup_intent(
+                    &race.competing,
+                    &race.sandbox_id,
+                    false,
+                    crate::db::CleanupCompletion::DeleteRow,
+                ));
+            }
+        });
+    }
+
+    // 1. WAL mode (production journal mode): row starts at t=0 with unknown
+    //    cleanup_completion='future_kind' and NULL keep. A competing connection
+    //    commits set_cleanup_intent(DeleteRow, false) between reads 3 and 5
+    //    without changing node_execution_id. Without Transaction::deferred, read
+    //    3 collapses 'future_kind' to None and read 5 sees DeleteRow -> Ok(false)
+    //    -> falsely returns Proven. With Transaction::deferred, read 5 reads the
+    //    pinned t=0 snapshot and refuses as AlertOnly/RowState.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal-race.db");
+        crate::db::create_test_schema_on_disk(&db_path);
+        let mut conn_a = crate::db::Connection::open_at(&db_path).unwrap();
+        conn_a.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn_a, &id, SandboxState::Stopped);
+        conn_a
+            .raw()
+            .execute(
+                "UPDATE sandboxes SET cleanup_completion = 'future_kind', cleanup_keep_filesystem = NULL WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        let original_exec = crate::db::read::sandbox(&conn_a, &id)
+            .unwrap()
+            .unwrap()
+            .node_execution_id;
+
+        let conn_b = crate::db::Connection::open_at(&db_path).unwrap();
+        conn_b.busy_timeout(Duration::from_secs(2)).unwrap();
+        RACE.with(|cell| {
+            *cell.borrow_mut() = Some(InterleavedWrite {
+                competing: conn_b,
+                sandbox_id: id.clone(),
+                select_count: 0,
+                write_result: None,
+            });
+        });
+        conn_a
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(write_between_read_three_and_five),
+            )
+            .unwrap();
+        let proof = verify_attempt_disk_durable_proof(&conn_a, &id);
+        conn_a.trace_v2(TraceEventCodes::empty(), None).unwrap();
+        let race = RACE.with(|cell| cell.borrow_mut().take()).unwrap();
+
+        assert!(
+            matches!(race.write_result, Some(Ok(true))),
+            "expected competing WAL write between reads 3 and 5 to commit, got {:?}",
+            race.write_result
+        );
+        let updated = crate::db::read::sandbox(&race.competing, &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated.cleanup_completion,
+            Some(crate::db::CleanupCompletion::DeleteRow)
+        );
+        assert_eq!(updated.cleanup_keep_filesystem, Some(false));
+        assert_eq!(updated.node_execution_id, original_exec);
+
+        assert!(
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::RowState,
+                    ..
+                }
+            ),
+            "WAL read transaction must keep read 5 on the t=0 snapshot and refuse, got {proof:?}"
+        );
+    }
+
+    // 2. Rollback-journal mode: the competing writer attempting
+    //    set_cleanup_intent(DeleteRow, false) between reads 3 and 5 is blocked
+    //    with SQLITE_BUSY by the enclosing read transaction's SHARED lock.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rollback-race.db");
+        crate::db::create_test_schema_on_disk(&db_path);
+        let mut conn_a = crate::db::Connection::open_at(&db_path).unwrap();
+        conn_a
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn_a, &id, SandboxState::Stopped);
+
+        let conn_b = crate::db::Connection::open_at(&db_path).unwrap();
+        conn_b.busy_timeout(Duration::ZERO).unwrap();
+        RACE.with(|cell| {
+            *cell.borrow_mut() = Some(InterleavedWrite {
+                competing: conn_b,
+                sandbox_id: id.clone(),
+                select_count: 0,
+                write_result: None,
+            });
+        });
+        conn_a
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(write_between_read_three_and_five),
+            )
+            .unwrap();
+        let _proof = verify_attempt_disk_durable_proof(&conn_a, &id);
+        conn_a.trace_v2(TraceEventCodes::empty(), None).unwrap();
+        let race = RACE.with(|cell| cell.borrow_mut().take()).unwrap();
+
+        match race.write_result {
+            Some(Err(err)) => assert!(
+                err.is_database_busy(),
+                "expected competing writer to be blocked with SQLITE_BUSY, got {err}"
+            ),
+            other => panic!(
+                "expected competing writer between reads 3 and 5 to be blocked by read txn, got {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn durable_proof_redacts_restore_operation_storage_uri_in_refusal_detail() {
+    // 1. Well-formed restore_storage_uri on a Restoring row -> AlertOnly/RowState
+    //    reports presence only, never the URI.
+    {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Restoring);
+        let secret_uri = "s3://tenant-secret-bucket/snap/restore-1?region=us-east-1";
+        conn.raw()
+            .execute(
+                "UPDATE sandboxes SET restore_origin = 'remote', restore_phase = 'artifact_staging', restore_storage_uri = ?2 WHERE id = ?1",
+                params![id, secret_uri],
+            )
+            .unwrap();
+
+        match verify_attempt_disk_durable_proof(&conn, &id) {
+            DurableProof::AlertOnly {
+                reason: AttemptDiskSweepReason::RowState,
+                detail,
+            } => {
+                assert!(
+                    detail.contains("has_restore_operation=true"),
+                    "expected presence marker in detail: {detail}"
+                );
+                assert!(
+                    !detail.contains("s3://") && !detail.contains("tenant-secret-bucket"),
+                    "restore_operation storage URI must not leak into refusal detail: {detail}"
+                );
+            }
+            other => panic!("expected AlertOnly/RowState, got {other:?}"),
+        }
+    }
+
+    // 2. Malformed restore_storage_uri (missing ?region=) -> decode fails via
+    //    StorageUriParseError whose Display includes the raw URI, but
+    //    DurableProof::DbError must never leak it.
+    {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Restoring);
+        let malformed_secret_uri = "s3://tenant-secret-bucket/snap/malformed-no-region";
+        conn.raw()
+            .execute(
+                "UPDATE sandboxes SET restore_origin = 'remote', restore_phase = 'artifact_staging', restore_storage_uri = ?2 WHERE id = ?1",
+                params![id, malformed_secret_uri],
+            )
+            .unwrap();
+
+        let Err(raw_err) = crate::db::read::sandbox(&conn, &id) else {
+            panic!("malformed restore_storage_uri must fail row decode");
+        };
+        let raw_err = raw_err.to_string();
+        assert!(
+            raw_err.contains("tenant-secret-bucket"),
+            "fixture must exercise a decode error whose Display contains the URI: {raw_err}"
+        );
+
+        match verify_attempt_disk_durable_proof(&conn, &id) {
+            DurableProof::DbError(detail) => {
+                assert!(
+                    !detail.contains("s3://")
+                        && !detail.contains("tenant-secret-bucket")
+                        && !detail.contains("malformed-no-region"),
+                    "malformed restore_storage_uri must not leak into DbError detail: {detail}"
+                );
+            }
+            other => panic!("expected DbError for malformed restore_storage_uri, got {other:?}"),
+        }
     }
 }
 
@@ -1168,20 +1422,7 @@ fn durable_proof_refuses_restore_scope_cleanup_episodes_and_encrypted_row() {
     }
 }
 
-/// Validates that `sql` is a read-only `SELECT` whose SQLite query plan is a
-/// single primary-key equality `SEARCH` on one of the three expected tables,
-/// rejecting table scans, ranges, secondary indexes, and multiple seeks.
-fn check_single_pk_equality_select(
-    conn: &crate::db::Connection,
-    sql: &str,
-    bind_param: &str,
-) -> Result<(), String> {
-    const EXPECTED_PK_TABLES: [(&str, &str); 3] = [
-        ("sandbox_restore_transfer_scopes", "sandbox_id"),
-        ("sandbox_cleanup_episodes", "sandbox_id"),
-        ("sandboxes", "id"),
-    ];
-
+fn strip_leading_sql_comments(sql: &str) -> Result<&str, String> {
     let mut trimmed = sql.trim_start();
     while let Some(after_open) = trimmed.strip_prefix("/*") {
         let Some((_, rest)) = after_open.split_once("*/") else {
@@ -1189,21 +1430,155 @@ fn check_single_pk_equality_select(
         };
         trimmed = rest.trim_start();
     }
+    Ok(trimmed)
+}
+
+fn trace_durable_proof(
+    conn: &mut crate::db::Connection,
+    sandbox_id: &str,
+) -> (DurableProof, Vec<String>) {
+    thread_local! {
+        static QUERIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_query(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            QUERIES.with(|cell| cell.borrow_mut().push(sql.to_owned()));
+        }
+    }
+
+    QUERIES.with(|cell| cell.borrow_mut().clear());
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
+        .unwrap();
+    let proof = verify_attempt_disk_durable_proof(conn, sandbox_id);
+    conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
+    let recorded = QUERIES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    (proof, recorded)
+}
+
+fn strip_read_txn_envelope(recorded: &[String]) -> &[String] {
+    assert!(
+        recorded.len() >= 2,
+        "expected BEGIN DEFERRED ... ROLLBACK envelope, got {recorded:?}"
+    );
+    assert!(
+        recorded[0].trim().eq_ignore_ascii_case("BEGIN DEFERRED"),
+        "expected first statement to be BEGIN DEFERRED, got {recorded:?}"
+    );
+    assert!(
+        recorded
+            .last()
+            .unwrap()
+            .trim()
+            .eq_ignore_ascii_case("ROLLBACK"),
+        "expected last statement to be ROLLBACK, got {recorded:?}"
+    );
+    &recorded[1..recorded.len() - 1]
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PkQueryViolation {
+    NonSelect,
+    PrepareFailed,
+    UnexpectedPlanStep,
+    MultipleSearches(usize),
+    UnexpectedTable,
+    NonPkEqualityPlan,
+    NonSingleEqualityPredicate,
+}
+
+fn is_single_pk_equality_sql_shape(trimmed_sql: &str, table: &str, pk_col: &str) -> bool {
+    let normalized = trimmed_sql
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let inner = if let Some(rest) = normalized
+        .strip_prefix("SELECT EXISTS(")
+        .or_else(|| normalized.strip_prefix("SELECT EXISTS ("))
+    {
+        let Some(unwrapped) = rest.strip_suffix(')') else {
+            return false;
+        };
+        unwrapped.trim()
+    } else {
+        normalized.as_str()
+    };
+
+    let Some(after_select) = inner.strip_prefix("SELECT ") else {
+        return false;
+    };
+    let table_upper = table.to_ascii_uppercase();
+    let pk_upper = pk_col.to_ascii_uppercase();
+    let suffix_p1 = format!(" FROM {table_upper} WHERE {pk_upper} = ?1");
+    let suffix_anon = format!(" FROM {table_upper} WHERE {pk_upper} = ?");
+    let Some(columns) = after_select
+        .strip_suffix(&suffix_p1)
+        .or_else(|| after_select.strip_suffix(&suffix_anon))
+    else {
+        return false;
+    };
+
+    let cols = columns.trim();
+    !cols.is_empty()
+        && cols
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',' | b' '))
+}
+
+/// Validates that `sql` is a read-only `SELECT` whose SQLite query plan AND
+/// SQL predicate are a single primary-key equality `SEARCH` on one of the three
+/// expected TEXT-PK tables, rejecting table scans, ranges, secondary indexes,
+/// `rowid` lookups, `IN (...)` multi-key predicates, and multiple seeks.
+fn check_single_pk_equality_select(
+    conn: &crate::db::Connection,
+    sql: &str,
+    bind_param: &str,
+) -> Result<(), (PkQueryViolation, String)> {
+    const EXPECTED_PK_TABLES: [(&str, &str); 3] = [
+        ("sandbox_restore_transfer_scopes", "sandbox_id"),
+        ("sandbox_cleanup_episodes", "sandbox_id"),
+        ("sandboxes", "id"),
+    ];
+
+    let trimmed =
+        strip_leading_sql_comments(sql).map_err(|msg| (PkQueryViolation::NonSelect, msg))?;
     let upper = trimmed.to_ascii_uppercase();
     if !upper.starts_with("SELECT") {
-        return Err(format!("non-SELECT statement: {sql}"));
+        return Err((
+            PkQueryViolation::NonSelect,
+            format!("non-SELECT statement: {sql}"),
+        ));
     }
 
     let mut plan = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .map_err(|e| format!("prepare EXPLAIN QUERY PLAN failed ({e}): {sql}"))?;
+        .map_err(|e| {
+            (
+                PkQueryViolation::PrepareFailed,
+                format!("prepare EXPLAIN QUERY PLAN failed ({e}): {sql}"),
+            )
+        })?;
     let details: Vec<String> = plan
         .query_map([bind_param], |row| row.get::<_, String>(3))
-        .map_err(|e| format!("execute EXPLAIN QUERY PLAN failed ({e}): {sql}"))?
-        .map(|row| row.map_err(|e| format!("read plan row failed ({e}): {sql}")))
+        .map_err(|e| {
+            (
+                PkQueryViolation::PrepareFailed,
+                format!("execute EXPLAIN QUERY PLAN failed ({e}): {sql}"),
+            )
+        })?
+        .map(|row| {
+            row.map_err(|e| {
+                (
+                    PkQueryViolation::PrepareFailed,
+                    format!("read plan row failed ({e}): {sql}"),
+                )
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut searches = Vec::new();
+    let mut unexpected_steps = Vec::new();
     for detail in &details {
         if detail == "SCAN CONSTANT ROW" || detail == "SCALAR SUBQUERY 1" {
             continue;
@@ -1212,50 +1587,93 @@ fn check_single_pk_equality_select(
             searches.push(detail.as_str());
             continue;
         }
-        return Err(format!(
-            "unexpected query plan step ({detail}) in {details:?}: {sql}"
-        ));
+        unexpected_steps.push(detail.as_str());
     }
 
+    // Check multi-seek count before compound-wrapper steps so compound queries
+    // like `UNION ALL` exercise the multiple-search violation directly.
+    if searches.len() > 1 {
+        return Err((
+            PkQueryViolation::MultipleSearches(searches.len()),
+            format!(
+                "expected exactly one primary-key SEARCH, got {} ({details:?}): {sql}",
+                searches.len()
+            ),
+        ));
+    }
+    if let Some(detail) = unexpected_steps.first() {
+        return Err((
+            PkQueryViolation::UnexpectedPlanStep,
+            format!("unexpected query plan step ({detail}) in {details:?}: {sql}"),
+        ));
+    }
     if searches.len() != 1 {
-        return Err(format!(
-            "expected exactly one primary-key SEARCH, got {} ({details:?}): {sql}",
-            searches.len()
+        return Err((
+            PkQueryViolation::MultipleSearches(searches.len()),
+            format!(
+                "expected exactly one primary-key SEARCH, got {} ({details:?}): {sql}",
+                searches.len()
+            ),
         ));
     }
 
     let search = searches[0];
-    let rest = search
-        .strip_prefix("SEARCH ")
-        .ok_or_else(|| format!("malformed SEARCH step ({search}): {sql}"))?;
-    let (table, using_clause) = rest
-        .split_once(" USING ")
-        .ok_or_else(|| format!("SEARCH step missing USING clause ({search}): {sql}"))?;
+    let rest = search.strip_prefix("SEARCH ").ok_or_else(|| {
+        (
+            PkQueryViolation::UnexpectedPlanStep,
+            format!("malformed SEARCH step ({search}): {sql}"),
+        )
+    })?;
+    let (table, using_clause) = rest.split_once(" USING ").ok_or_else(|| {
+        (
+            PkQueryViolation::UnexpectedPlanStep,
+            format!("SEARCH step missing USING clause ({search}): {sql}"),
+        )
+    })?;
 
     let &(_, pk_col) = EXPECTED_PK_TABLES
         .iter()
         .find(|&&(expected_table, _)| expected_table == table)
-        .ok_or_else(|| format!("SEARCH targeted unexpected table {table} ({search}): {sql}"))?;
+        .ok_or_else(|| {
+            (
+                PkQueryViolation::UnexpectedTable,
+                format!("SEARCH targeted unexpected table {table} ({search}): {sql}"),
+            )
+        })?;
 
     let mut pk_idx_stmt = conn
         .prepare(&format!("PRAGMA index_list({table})"))
-        .map_err(|e| format!("PRAGMA index_list({table}) failed: {e}"))?;
+        .map_err(|e| {
+            (
+                PkQueryViolation::PrepareFailed,
+                format!("PRAGMA index_list({table}) failed: {e}"),
+            )
+        })?;
     let pk_indexes: Vec<String> = pk_idx_stmt
         .query_map([], |row| {
             Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?))
         })
-        .map_err(|e| format!("query index_list({table}) failed: {e}"))?
-        .map(|row| row.map_err(|e| format!("read index_list({table}) failed: {e}")))
+        .map_err(|e| {
+            (
+                PkQueryViolation::PrepareFailed,
+                format!("query index_list({table}) failed: {e}"),
+            )
+        })?
+        .map(|row| {
+            row.map_err(|e| {
+                (
+                    PkQueryViolation::PrepareFailed,
+                    format!("read index_list({table}) failed: {e}"),
+                )
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter_map(|(name, origin)| (origin == "pk").then_some(name))
         .collect();
 
-    let mut allowed_clauses = vec![
-        format!("INTEGER PRIMARY KEY ({pk_col}=?)"),
-        "INTEGER PRIMARY KEY (rowid=?)".to_owned(),
-        format!("PRIMARY KEY ({pk_col}=?)"),
-    ];
+    // All three audited tables have TEXT primary keys; do not exempt `rowid`.
+    let mut allowed_clauses = vec![format!("PRIMARY KEY ({pk_col}=?)")];
     for idx in pk_indexes {
         allowed_clauses.push(format!("INDEX {idx} ({pk_col}=?)"));
         allowed_clauses.push(format!("COVERING INDEX {idx} ({pk_col}=?)"));
@@ -1265,8 +1683,20 @@ fn check_single_pk_equality_select(
         .iter()
         .any(|allowed| allowed == using_clause)
     {
-        return Err(format!(
-            "SEARCH is not a single primary-key equality lookup (got '{using_clause}', expected one of {allowed_clauses:?}): {sql}"
+        return Err((
+            PkQueryViolation::NonPkEqualityPlan,
+            format!(
+                "SEARCH is not a single primary-key equality lookup (got '{using_clause}', expected one of {allowed_clauses:?}): {sql}"
+            ),
+        ));
+    }
+
+    // EXPLAIN QUERY PLAN abbreviates `IN (...)` lists as `(pk=?)`; pin the
+    // exact FROM/WHERE single-equality SQL shape alongside the PK-index plan.
+    if !is_single_pk_equality_sql_shape(trimmed, table, pk_col) {
+        return Err((
+            PkQueryViolation::NonSingleEqualityPredicate,
+            format!("SQL predicate is not a single-equality PK lookup on {table}.{pk_col}: {sql}"),
         ));
     }
 
@@ -1276,38 +1706,23 @@ fn check_single_pk_equality_select(
 #[test]
 fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zero_writes_per_leftover()
  {
-    static QUERIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    static QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-    fn record_query(event: TraceEvent<'_>) {
-        if let TraceEvent::Stmt(_, sql) = event {
-            QUERY_COUNT.fetch_add(1, Ordering::SeqCst);
-            QUERIES.lock().unwrap().push(sql.to_owned());
-        }
-    }
-
     let assert_pk_budget = |conn: &mut crate::db::Connection,
                             sandbox_id: &str,
                             expected_max: usize,
                             label: &str,
                             check_outcome: &dyn Fn(DurableProof)| {
-        QUERIES.lock().unwrap().clear();
-        QUERY_COUNT.store(0, Ordering::SeqCst);
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
-            .unwrap();
-        let proof = verify_attempt_disk_durable_proof(conn, sandbox_id);
-        conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
+        let (proof, recorded) = trace_durable_proof(conn, sandbox_id);
         check_outcome(proof);
 
-        let recorded: Vec<String> = QUERIES.lock().unwrap().drain(..).collect();
+        let data_queries = strip_read_txn_envelope(&recorded);
         assert!(
-            !recorded.is_empty() && recorded.len() <= expected_max,
-            "{label}: expected 1..={expected_max} PK reads, got {}: {recorded:?}",
-            recorded.len()
+            !data_queries.is_empty() && data_queries.len() <= expected_max,
+            "{label}: expected 1..={expected_max} PK reads, got {}: {data_queries:?}",
+            data_queries.len()
         );
-        for sql in &recorded {
+        for sql in data_queries {
             check_single_pk_equality_select(conn, sql, sandbox_id)
-                .unwrap_or_else(|err| panic!("{label}: {err}"));
+                .unwrap_or_else(|(kind, err)| panic!("{label}: {kind:?}: {err}"));
         }
     };
 
@@ -1320,44 +1735,54 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
     insert_test_sandbox(&conn, &clean_id, SandboxState::Stopped);
     insert_test_sandbox(&conn, &leftover_id, SandboxState::Stopped);
 
-    // Mutation self-check: confirm our plan validator rejects indexed ranges,
-    // secondary unique indexes, multiple seeks, and table scans.
-    assert!(
-        check_single_pk_equality_select(
-            &conn,
+    // Mutation self-checks: assert the exact rejection reason for each mutant
+    // so a prepare/syntax failure can never silently pass.
+    let mutants: &[(&str, PkQueryViolation, &str)] = &[
+        (
             "SELECT id FROM sandboxes WHERE id > ?1",
-            &leftover_id
-        )
-        .is_err(),
-        "indexed range query must fail PK-equality validator"
-    );
-    assert!(
-        check_single_pk_equality_select(
-            &conn,
+            PkQueryViolation::NonPkEqualityPlan,
+            "indexed range query",
+        ),
+        (
             "SELECT sandbox_id FROM sandbox_restore_transfer_scopes WHERE transfer_scope_id = ?1",
-            &leftover_id
-        )
-        .is_err(),
-        "secondary index query must fail PK-equality validator"
-    );
-    assert!(
-        check_single_pk_equality_select(
-            &conn,
+            PkQueryViolation::NonPkEqualityPlan,
+            "secondary index query",
+        ),
+        (
             "SELECT id FROM sandboxes WHERE id = ?1 UNION ALL SELECT id FROM sandboxes WHERE id = ?1",
-            &leftover_id
-        )
-        .is_err(),
-        "multi-seek query must fail PK-equality validator"
-    );
-    assert!(
-        check_single_pk_equality_select(
-            &conn,
+            PkQueryViolation::MultipleSearches(2),
+            "multi-seek UNION ALL query",
+        ),
+        (
             "SELECT id FROM sandboxes WHERE template = ?1",
-            &leftover_id
-        )
-        .is_err(),
-        "table scan query must fail PK-equality validator"
-    );
+            PkQueryViolation::UnexpectedPlanStep,
+            "table scan query",
+        ),
+        (
+            "SELECT id FROM sandboxes WHERE id IN (?1, 'other')",
+            PkQueryViolation::NonSingleEqualityPredicate,
+            "single-parameter IN list on PK",
+        ),
+        (
+            "SELECT id FROM sandboxes WHERE rowid IN (1, length(?1))",
+            PkQueryViolation::NonPkEqualityPlan,
+            "rowid IN list",
+        ),
+        (
+            "UPDATE sandboxes SET state = 'stopped' WHERE id = ?1",
+            PkQueryViolation::NonSelect,
+            "write statement",
+        ),
+    ];
+    for &(mutant_sql, ref expected_violation, label) in mutants {
+        let (actual_violation, msg) =
+            check_single_pk_equality_select(&conn, mutant_sql, &leftover_id)
+                .expect_err(&format!("{label} must fail PK-equality validator"));
+        assert_eq!(
+            &actual_violation, expected_violation,
+            "{label}: unexpected violation reason ({msg})"
+        );
+    }
 
     let clean_snaps = cache.path().join(&clean_id).join("snapshots");
     std::fs::create_dir_all(clean_snaps.join("user-snap-1")).unwrap();
@@ -1373,15 +1798,21 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zer
     //    a DB handle, so this zero-query pin becomes meaningful end-to-end only
     //    when 3b-2 wires the full per-sandbox sweep pass (which must keep it
     //    pinned on the wired pass).
-    QUERIES.lock().unwrap().clear();
-    QUERY_COUNT.store(0, Ordering::SeqCst);
-    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
+    thread_local! {
+        static CLEAN_QUERIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn record_clean_query(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            CLEAN_QUERIES.with(|cell| cell.borrow_mut().push(sql.to_owned()));
+        }
+    }
+    CLEAN_QUERIES.with(|cell| cell.borrow_mut().clear());
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_clean_query))
         .unwrap();
     let clean_entries = list_attempt_disks(&clean_snaps).unwrap();
     conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
     assert!(clean_entries.is_empty());
-    assert_eq!(QUERY_COUNT.load(Ordering::SeqCst), 0);
-    assert!(QUERIES.lock().unwrap().is_empty());
+    CLEAN_QUERIES.with(|cell| assert!(cell.borrow().is_empty()));
 
     // 2. Candidate-Proven path: <= 5 single-PK-equality reads, 0 writes.
     let leftover_entries = list_attempt_disks(&leftover_snaps).unwrap();

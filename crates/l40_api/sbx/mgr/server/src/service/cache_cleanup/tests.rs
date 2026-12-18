@@ -1061,6 +1061,7 @@ const ALLOWED_SWEEP_PATHS: &[&str] = &[
     "crate::btrfs_via_nodemgr::BtrfsViaNodemgrError",
     "crate::db::CleanupCompletion",
     "crate::db::Connection",
+    "crate::db::Transaction",
     "crate::db::read::sandbox",
     "crate::db::read::sandbox_view",
     "crate::metrics::sandbox::worker::AttemptDiskSweepReason",

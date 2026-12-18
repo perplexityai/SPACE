@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
 use crate::db::read::{sandbox, sandbox_view};
-use crate::db::{CleanupCompletion, Connection};
+use crate::db::{CleanupCompletion, Connection, Transaction};
 use crate::metrics::sandbox::worker::AttemptDiskSweepReason;
 use crate::rootfs_encryption::ROOTFS_COW_FILE;
 
@@ -111,6 +111,14 @@ fn require_real_directory(path: &Path, label: &str) -> Result<(), Error> {
 /// symlinked or non-directory `snapshots/` root, or any attempt-named child
 /// that is a symlink, dangling link, non-directory, or vanished entry, fails
 /// closed with an error so callers surface it as alert-only and never discard.
+///
+/// This is a best-effort local discovery pre-check, not a TOCTOU-free guard:
+/// `symlink_metadata` runs before `read_dir` and only checks `snapshots_dir`
+/// and its direct children, not ancestor components. The 3b-2 per-sandbox sweep
+/// caller must validate the `<cache_dir>/<sandbox_id>` sandbox ancestor
+/// directory before calling this helper, while node-manager's pinned no-follow
+/// traversal on `InspectAttemptDisk` / `DiscardAttemptDisk` remains the
+/// authoritative guard against symlink swaps and path races.
 #[allow(dead_code)]
 pub(super) fn list_attempt_disks(snapshots_dir: &Path) -> Result<Vec<AttemptDiskEntry>, Error> {
     match symlink_metadata(snapshots_dir) {
@@ -162,6 +170,11 @@ pub(super) fn attempt_entry_present_on_relist(
 /// `ENCRYPTED_DISK_FILES`.
 ///
 /// Fails closed if `dir` is missing, vanished, symlinked, or not a directory.
+/// Like [`list_attempt_disks`], this is a best-effort local pre-check whose
+/// `symlink_metadata` precedes marker lookups (not TOCTOU-free, and it does not
+/// validate ancestor directories); the 3b-2 caller validates the sandbox
+/// ancestor and node-manager's pinned no-follow traversal is the authoritative
+/// guard.
 #[allow(dead_code)]
 pub(super) fn dir_has_encrypted_disk_marker(dir: &Path) -> Result<bool, Error> {
     require_real_directory(dir, "attempt disk directory")?;
@@ -175,28 +188,43 @@ pub(super) fn dir_has_encrypted_disk_marker(dir: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-/// Verifies durable disuse in a single synchronous DB scope (at most 5
-/// primary-key equality reads and 0 writes on the candidate-Proven path; early
-/// refusals stop at 4 or fewer reads).
+/// Verifies durable disuse in a single read-only deferred SQLite transaction
+/// (`Transaction::deferred`, rolled back on drop with 0 writes; at most 5
+/// primary-key equality reads on the candidate-Proven path, and at most 4 on
+/// early refusals).
 ///
-/// Callers must hold the sandbox's in-process exclusions and DB connection
-/// guard before calling this check and keep exclusions held across inspection
-/// and discard; runtime jail binding happens in `LaunchSandbox`'s jail bind,
-/// not `PrepareSandbox`, so holding exclusions plus proving an unowned idle
-/// row prevents any concurrent launch or restore from adopting the attempt
-/// disk.
+/// Running reads 1 through 5 inside one deferred read transaction pins a single
+/// SQLite snapshot across all five reads even when another connection or
+/// replica writes concurrently. Callers must still hold the sandbox's
+/// in-process exclusions and DB connection guard before calling this check and
+/// keep exclusions held across inspection and discard; runtime jail binding
+/// happens in `LaunchSandbox`'s jail bind, not `PrepareSandbox`, so holding
+/// exclusions plus proving an unowned idle row prevents any concurrent launch
+/// or restore from adopting the attempt disk.
 ///
 /// In-flight local restores (`Restoring` or any active restore transfer scope),
 /// cleanup episodes, encrypted rows, non-idle rows, cleanup intents (including
-/// unknown future `cleanup_completion` strings with `NULL` keep), missing
-/// execution fences, cross-read fence or ownership changes, and malformed
-/// fences (`previous == current`) all fail closed as `AlertOnly`.
-/// Store read and decode errors on earlier lookups fail closed as `DbError`,
-/// which the 3b-2 consumer must surface as an alert without discarding and
-/// while leaving the sandbox rediscoverable.
+/// unknown future `cleanup_completion` strings with `NULL` keep, caught by the
+/// strict read-5 decoder), missing execution fences, cross-read fence
+/// mismatches, and malformed fences (`previous == current`) all fail closed as
+/// `AlertOnly`. Ownership and state consistency across reads 1 through 5 come
+/// from the enclosing deferred read transaction, not from read 5 being an
+/// independent ownership re-check. Store read and decode errors on lookups
+/// 2-4 (or starting the read transaction) fail closed as `DbError` with
+/// sanitized messages that never echo raw error strings (such as malformed
+/// storage URIs); the 3b-2 consumer must surface `DbError` as an alert without
+/// discarding and while leaving the sandbox rediscoverable.
 #[allow(dead_code)]
 pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &str) -> DurableProof {
-    let view = sandbox_view(db, sandbox_id);
+    let tx = match Transaction::deferred(db) {
+        Ok(tx) => tx,
+        Err(_) => {
+            return DurableProof::DbError(
+                "failed to open durable proof read transaction".to_owned(),
+            );
+        }
+    };
+    let view = sandbox_view(&tx, sandbox_id);
 
     // 1. No restore transfer scope row (1 PK read).
     match view.restore_scope().scope() {
@@ -207,10 +235,10 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
                 detail: "restore transfer scope row is present".to_owned(),
             };
         }
-        Err(error) => {
+        Err(_) => {
             return DurableProof::AlertOnly {
                 reason: AttemptDiskSweepReason::ScopePresent,
-                detail: format!("unreadable restore transfer scope row: {error}"),
+                detail: "unreadable restore transfer scope row".to_owned(),
             };
         }
     }
@@ -225,15 +253,15 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
                 detail: "outstanding cleanup episode row is present".to_owned(),
             };
         }
-        Err(error) => {
-            return DurableProof::DbError(format!("cleanup episode lookup: {error}"));
+        Err(_) => {
+            return DurableProof::DbError("cleanup episode lookup failed".to_owned());
         }
     }
 
     // 3. Sandbox row exists, is unencrypted, and is in provably idle unowned
     //    Stopped or Suspended state (1 PK read). Restoring (including in-flight
     //    local restore) and all other states fail closed as alert-only.
-    let row = match sandbox(db, sandbox_id) {
+    let row = match sandbox(&tx, sandbox_id) {
         Ok(Some(row)) => row,
         Ok(None) => {
             return DurableProof::AlertOnly {
@@ -241,8 +269,10 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
                 detail: "sandbox row is missing".to_owned(),
             };
         }
-        Err(error) => {
-            return DurableProof::DbError(format!("sandbox lookup: {error}"));
+        Err(_) => {
+            // Do not interpolate the raw error Display: decode failures such as
+            // `StorageUriParseError` include the raw malformed storage URI.
+            return DurableProof::DbError("sandbox row lookup or decode failed".to_owned());
         }
     };
 
@@ -277,9 +307,9 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
     }
 
     // 4. Execution fence required by DiscardAttemptDisk (1 PK read).
-    //    A missing current execution fence, a fence change since read 3, or a
-    //    malformed duplicate (`previous == current`) fails closed as alert-only
-    //    with no discard.
+    //    A missing current execution fence, a fence mismatch against read 3, or
+    //    a malformed duplicate (`previous == current`) fails closed as
+    //    alert-only with no discard.
     let Some(row_execution_id) = row.node_execution_id else {
         return DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
@@ -309,26 +339,30 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
                 detail: "sandbox row has no node_execution_id fence".to_owned(),
             };
         }
-        Err(error) => {
-            return DurableProof::DbError(format!("node execution fence lookup: {error}"));
+        Err(_) => {
+            return DurableProof::DbError(
+                "node execution fence lookup or decode failed".to_owned(),
+            );
         }
     };
 
-    // 5. Strict cleanup_completion intent check (1 PK read, run last only when
-    //    everything else would prove). `db::read::sandbox` collapses unknown
-    //    non-NULL `cleanup_completion` strings to `None`; this strict read
-    //    parses `cleanup_completion` strictly and also re-checks cleanup
-    //    ownership, failing closed as alert-only on any unknown/malformed
-    //    intent, read error, or ownership transition.
+    // 5. Strict `cleanup_completion` decoder check (1 PK read, run last only
+    //    when everything else would prove). Exists solely to catch unknown
+    //    non-NULL `cleanup_completion` strings that `db::read::sandbox`
+    //    collapses to `None`: `cleanup_intent_current(Quarantine)` returns
+    //    `Ok(false)` for other cleanup states (such as owned `DeleteRow` or
+    //    `MarkStopped`), so ownership consistency across reads 3 through 5
+    //    comes from the enclosing deferred read transaction snapshot rather
+    //    than from this query acting as an independent ownership re-check.
     match view.cleanup_intent_current(CleanupCompletion::Quarantine) {
         Ok(false) => DurableProof::Proven { execution_fence },
         Ok(true) => DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
-            detail: "sandbox cleanup ownership appeared between durable proof reads".to_owned(),
+            detail: "sandbox cleanup ownership present on strict intent check".to_owned(),
         },
-        Err(error) => DurableProof::AlertOnly {
+        Err(_) => DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
-            detail: format!("strict cleanup_completion intent check failed: {error}"),
+            detail: "strict cleanup_completion intent check failed".to_owned(),
         },
     }
 }
