@@ -88,9 +88,11 @@ jobs:
     permissions:
       contents: read
 
+  # Always run bazel_guest_kernel directly on merge_group rather than skipping
+  # on Pull CI reuse: Pull CI skips Guest Kernel Smoke on no-impact diffs, so
+  # its reuse record does not certify guest-kernel smoke execution.
   bazel_guest_kernel:
-    needs: reuse
-    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
     uses: ./.github/workflows/bazel-guest-kernel-ci.yml
     permissions:
       contents: read
@@ -135,7 +137,7 @@ jobs:
             test "${BAZEL_RUST_STATIC_RESULT}" = skipped
             test "${RUST_STATIC_RESULT}" = skipped
             test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = skipped
-            test "${BAZEL_GUEST_KERNEL_RESULT}" = skipped
+            test "${BAZEL_GUEST_KERNEL_RESULT}" = success
             test "${COMMON_RESULT}" = skipped
             exit 0
           fi

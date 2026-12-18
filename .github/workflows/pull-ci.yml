@@ -189,23 +189,32 @@ jobs:
           KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
           KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
           KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
+          RECORD: ${{ needs.kind_paths.outputs.record }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           # Two pull_request events for one head start two runs at once, and
-          # the concurrency group cancels one. This job still runs there
-          # (always()), and its failure can post after the other run's
-          # success and turn the pull request red. When at least one job was
-          # cancelled and none failed, pass only if another run of this
-          # workflow for the same pull request and head has already succeeded;
-          # otherwise fail as before, so a cancelled run never stands in for
-          # the checks.
+          # the concurrency group cancels the earlier one. This job still runs
+          # there (always()), and its failure can post after the newer run's
+          # success and turn the pull request red. Pass only when a newer run
+          # of this workflow for the same PR, head, and base succeeded, and
+          # (whenever kind_paths computed the synthetic merge record) proved the
+          # exact same base+merge trees and Kind selection.
           cancelled_any=false
           failed_any=false
+          all_top_cancelled=true
+          for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
+            "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
+            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}"; do
+            if [ "${result}" != cancelled ]; then
+              all_top_cancelled=false
+            fi
+          done
           for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
             "${COMMON_RESULT}" "${KIND_PATHS_RESULT}" "${KIND_SMOKE_RESULT}"; do
@@ -215,13 +224,29 @@ jobs:
               *) failed_any=true ;;
             esac
           done
-          if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ]; then
-            passed="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
-              --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
-                and any(.pull_requests[]; .number == ${PR_NUMBER}))] | first | .id // empty")"
-            if [ -n "${passed}" ]; then
-              echo "This run was cancelled; run ${passed} for the same head passed."
-              exit 0
+          if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ] && [ "${KIND_NEEDED}" != deferred ]; then
+            if [ -n "${RECORD}" ] || [ "${all_top_cancelled}" = true ]; then
+              candidates="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
+                --jq ".workflow_runs[] | select(.id > ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
+                  and any(.pull_requests[]; .number == ${PR_NUMBER} and .base.sha == \"${BASE_SHA}\")) | .id")"
+              for candidate in ${candidates}; do
+                if [ -n "${RECORD}" ]; then
+                  has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
+                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"
+                  if [ "${has_record}" != true ]; then
+                    continue
+                  fi
+                  if [ "${KIND_NEEDED}" = true ]; then
+                    has_kind="$(gh api "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100" \
+                      --jq 'any(.jobs[]; (.name | startswith("kind_smoke /")) and .conclusion == "success")')"
+                    if [ "${has_kind}" != true ]; then
+                      continue
+                    fi
+                  fi
+                fi
+                echo "This run was cancelled; newer run ${candidate} for the same PR, head, base, and merge passed."
+                exit 0
+              done
             fi
           fi
           test "${BAZEL_RUST_STATIC_RESULT}" = success
