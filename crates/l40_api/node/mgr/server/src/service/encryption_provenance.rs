@@ -192,11 +192,18 @@ fn verify_discardable_plaintext_clone_with(
     instance: &File,
     mut check_dm: impl FnMut(&BTreeSet<u64>, &BTreeSet<(u64, u64)>) -> Result<(), NonPlaintextReason>,
 ) -> Result<(), NonPlaintextReason> {
-    verify_directory_with(instance, false, &mut check_dm).map_err(|reason| match reason {
-        NonPlaintextReason::NestedSubvolume => unproven("instance holds a nested subvolume"),
-        other => other,
-    })?;
-    verify_directory_with(clone, false, &mut check_dm).map(|_| ())
+    let mut refusal = None;
+    if let Err(reason) = verify_directory_with(instance, false, &mut check_dm) {
+        let mapped = match reason {
+            NonPlaintextReason::NestedSubvolume => unproven("instance holds a nested subvolume"),
+            other => other,
+        };
+        record_refusal(&mut refusal, mapped);
+    }
+    if let Err(reason) = verify_directory_with(clone, false, &mut check_dm) {
+        record_refusal(&mut refusal, reason);
+    }
+    refusal.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

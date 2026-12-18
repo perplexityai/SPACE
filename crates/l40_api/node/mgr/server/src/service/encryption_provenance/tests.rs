@@ -191,11 +191,8 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
 
 #[test]
 fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
-    let (luks, snap, sj) = (
-        &b"LUKS\xba\xbe\x00\x02"[..],
-        &b"SnAp\x00\x00\x00\x01"[..],
-        SNAPSHOT_JSON_FILE,
-    );
+    let (luks, snap) = (&b"LUKS\xba\xbe\x00\x02"[..], &b"SnAp\x00\x00\x00\x01"[..]);
+    let sj = SNAPSHOT_JSON_FILE;
     for (name, payload, reason) in [
         ("metadata.json", luks, R::LuksHeader),
         ("manifest.json", snap, R::SnapshotStoreHeader),
@@ -241,11 +238,8 @@ fn renamed_or_removed_marker_with_ciphertext_is_refused() {
     assert_unproven(nested.path());
 
     let p = tempfile::tempdir().unwrap();
-    put(
-        p.path(),
-        ROOTFS_FILE,
-        &synthetic_ext4(16 * 1024, 0, &LUKS_PRIMARY_MAGIC),
-    );
+    let hdr = synthetic_ext4(16 * 1024, 0, &LUKS_PRIMARY_MAGIC);
+    put(p.path(), ROOTFS_FILE, &hdr);
     assert_refused(p.path(), R::LuksHeader);
 
     for offset in [0x4000usize, 0x1_0000, 0x40_0000] {
@@ -255,15 +249,13 @@ fn renamed_or_removed_marker_with_ciphertext_is_refused() {
         put(temp.path(), ROOTFS_FILE, &bytes);
         assert_refused(temp.path(), R::LuksHeader);
     }
+    let snap = b"SnAp\x00\x00\x00\x01";
     for name in [
         crate::rootfs_dmcrypt::POOL_COW_FILE,
         "pool-store.dat",
         ROOTFS_FILE,
     ] {
-        assert_refused(
-            temp_rootfs(&[(name, b"SnAp\x00\x00\x00\x01")]).path(),
-            R::SnapshotStoreHeader,
-        );
+        assert_refused(temp_rootfs(&[(name, snap)]).path(), R::SnapshotStoreHeader);
     }
 }
 
@@ -382,23 +374,28 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
     });
 }
 
+fn assert_sidecar_err(dir: &File, plain: &File, (want, pfx): &(R, &str)) {
+    for err in [
+        verify_plaintext_directory(dir).unwrap_err(),
+        verify_non_composite_directory(dir).unwrap_err(),
+        verify_discardable_plaintext_clone(plain, dir).unwrap_err(),
+        verify_discardable_plaintext_clone(dir, plain).unwrap_err(),
+    ] {
+        let msg = err.to_string();
+        assert_eq!(&err, want);
+        assert!(msg.starts_with(*pfx), "{msg}");
+    }
+}
+
 #[test]
 fn missing_snapshot_sidecar_fails_closed_across_scanner_and_settlement() {
     let legacy = temp_rootfs(&[("vmstate", b"fc-vmstate"), ("memory", b"fc-memory")]);
     let (lp, plain) = (legacy.path(), temp_rootfs(&[]));
     let (lfd, pfd) = (open_dir(lp), open_dir(plain.path()));
     let (strict, settle) = (verify_plaintext_directory, verify_non_composite_directory);
+    let miss = (R::MissingSnapshotSidecar, "MISSING_SNAPSHOT_SIDECAR:");
     without_host_dm_probe(|| {
-        for err in [
-            strict(&lfd).unwrap_err(),
-            settle(&lfd).unwrap_err(),
-            verify_discardable_plaintext_clone(&pfd, &lfd).unwrap_err(),
-            verify_discardable_plaintext_clone(&lfd, &pfd).unwrap_err(),
-        ] {
-            let msg = err.to_string();
-            assert_eq!(err, R::MissingSnapshotSidecar);
-            assert!(msg.starts_with("MISSING_SNAPSHOT_SIDECAR:"), "{msg}");
-        }
+        assert_sidecar_err(&lfd, &pfd, &miss);
         put(lp, ROOTFS_FILE, b"corrupt-ext4");
         assert_eq!(strict(&lfd).unwrap_err(), R::MissingSnapshotSidecar);
         write_ext4(lp, ROOTFS_FILE);
@@ -428,7 +425,7 @@ fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
     let dup = br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#;
     let null_src = br#"{"encrypted":null,"rootfs_encryption_source":"s"}"#;
     without_host_dm_probe(|| {
-        for (payload, (want, pfx)) in [
+        for (payload, want) in [
             (&br#"{"version":2,"sandbox_id":"sbx"}"#[..], &omit),
             (br#"{"sandbox_id":"sbx","name":"s1","type":"full"}"#, &omit),
             (br#"{"label":"l"}"#, &omit),
@@ -444,16 +441,7 @@ fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
             (b"{\"note\":\"\xff\",\"encrypted\":false}", &bad),
         ] {
             put(cp, sj, payload);
-            for err in [
-                strict(&cfd).unwrap_err(),
-                settle(&cfd).unwrap_err(),
-                verify_discardable_plaintext_clone(&pfd, &cfd).unwrap_err(),
-                verify_discardable_plaintext_clone(&cfd, &pfd).unwrap_err(),
-            ] {
-                let msg = err.to_string();
-                assert_eq!(&err, want);
-                assert!(msg.starts_with(*pfx), "{msg}");
-            }
+            assert_sidecar_err(&cfd, &pfd, want);
         }
         put(cp, ROOTFS_FILE, b"corrupt-ext4");
         put(cp, sj, br#"{"sandbox_id":"sbx"}"#);
@@ -464,6 +452,10 @@ fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
         let dm = verify_directory_with(&cfd, false, |_, _| Err(R::BoundDeviceMapper));
         assert_eq!(dm.unwrap_err(), R::BoundDeviceMapper);
         put(cp, sj, br#"{"sandbox_id":"sbx"}"#);
+        let disc = verify_discardable_plaintext_clone;
+        put(plain.path(), "c.luks", b"LUKS\xba\xbe\x00\x02");
+        assert_eq!(disc(&pfd, &cfd), Err(R::LuksHeader));
+        std::fs::remove_file(plain.path().join("c.luks")).unwrap();
         put(cp, "metadata.json", br#"{"encrypted":true}"#);
         assert!(unp(strict(&cfd)));
         let ok_sj = br#"{"version":2,"encrypted":false,"rootfs_encryption_source":null}"#;
