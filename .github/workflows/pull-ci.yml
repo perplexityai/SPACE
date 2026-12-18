@@ -199,13 +199,23 @@ jobs:
           # Two pull_request events for one head start two runs at once, and
           # the concurrency group cancels one. This job still runs there
           # (always()), and its failure can post after the other run's
-          # success and turn the pull request red. When every job was
-          # cancelled, pass only if another run of this workflow for the same
-          # pull request and head has already succeeded; otherwise fail as
-          # before, so a cancelled run never stands in for the checks.
-          if [ "${BAZEL_RUST_STATIC_RESULT}" = cancelled ] && [ "${RUST_STATIC_RESULT}" = cancelled ] &&
-            [ "${BAZEL_DEPENDENCY_VETTING_RESULT}" = cancelled ] && [ "${BAZEL_GUEST_KERNEL_RESULT}" = cancelled ] &&
-            [ "${COMMON_RESULT}" = cancelled ] && [ "${KIND_PATHS_RESULT}" = cancelled ]; then
+          # success and turn the pull request red. When at least one job was
+          # cancelled and none failed, pass only if another run of this
+          # workflow for the same pull request and head has already succeeded;
+          # otherwise fail as before, so a cancelled run never stands in for
+          # the checks.
+          cancelled_any=false
+          failed_any=false
+          for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
+            "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
+            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}"; do
+            case "${result}" in
+              cancelled) cancelled_any=true ;;
+              success|skipped) ;;
+              *) failed_any=true ;;
+            esac
+          done
+          if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ]; then
             passed="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
               --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
                 and any(.pull_requests[]; .number == ${PR_NUMBER}))] | first | .id // empty")"

@@ -214,7 +214,6 @@ jobs:
     permissions:
       contents: read
       packages: read
-    secrets: inherit
 
   kind_smoke:
     if: github.repository == 'perplexityai/SPACE'
