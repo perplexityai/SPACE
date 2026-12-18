@@ -43,19 +43,18 @@ impl Backings {
     pub(super) fn matches_subvolume(&self, subvol_dev: libc::dev_t) -> bool {
         self.origin.0 == subvol_dev || self.cow.0 == subvol_dev
     }
+
+    /// Whether both backings live on btrfs subvolume `subvol_dev`.
+    pub(super) fn all_on_subvolume(&self, subvol_dev: libc::dev_t) -> bool {
+        self.origin.0 == subvol_dev && self.cow.0 == subvol_dev
+    }
 }
 
-/// The backings of the encrypted composite whose device number is `rdev`,
-/// read from sysfs: a `sbxroot-*` snapshot over one loop and its `-cow`
-/// crypt device, which is over one loop.
-///
-/// Returns `Ok(None)` only for a positively identified non-encrypted block
-/// device: a sysfs block device with no `dm/` directory, a `dm` device whose
-/// name doesn't start with `sbxroot-`, or a warm-pool `sbxroot-*` composite
-/// whose two slaves are both live bare loops. Missing sysfs nodes, incomplete
-/// `dm/` metadata, unexpected `sbxroot-*` slave shapes, or missing/detached
-/// loop backings return `Err` so callers never mistake an unreadable device
-/// for a plain non-composite file.
+/// The backings of the encrypted composite `rdev` from sysfs (`sbxroot-*` over
+/// one origin loop and a `-cow` crypt leg over one loop). Returns `Ok(None)`
+/// only for a positively identified non-encrypted block device (no `dm/`,
+/// non-`sbxroot-*` dm, or warm-pool `sbxroot-*` with two live bare loops);
+/// missing/incomplete sysfs metadata or detached loops return `Err`.
 #[cfg(target_os = "linux")]
 pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>> {
     composite_backings_in(Path::new("/sys"), rdev, loop_backing)
@@ -68,9 +67,6 @@ pub(super) fn composite_backings_in(
     mut read_loop: impl FnMut(&str) -> std::io::Result<Option<FileIdentity>>,
 ) -> std::io::Result<Option<Backings>> {
     let composite = sysfs_device(sysfs, rdev);
-    // Require the block device's sysfs directory itself to exist; if sysfs is
-    // unavailable or the device disappeared, fail closed instead of returning
-    // Ok(None).
     std::fs::metadata(&composite)?;
     let Some(name) = dm_name(&composite)? else {
         return Ok(None);
@@ -107,8 +103,6 @@ pub(super) fn composite_backings_in(
             };
             Ok(Some(Backings { origin, cow }))
         }
-        // Positively identified warm-pool composite: two live bare loops and
-        // no dm-crypt `-cow` leg.
         ([first, second], []) if read_loop(first)?.is_some() && read_loop(second)?.is_some() => {
             Ok(None)
         }
@@ -189,15 +183,4 @@ pub(super) fn booted_composite(
     #[cfg(not(target_os = "linux"))]
     let _ = stat;
     Ok(None)
-}
-
-/// What a jail's bound rootfs boots from. A bound encrypted composite stands
-/// for its origin file, so legacy single-identity callers compare against the
-/// `rootfs.ext4` it reads; anything else is its own identity.
-pub(super) fn booted_identity(stat: &nix::sys::stat::FileStat) -> Result<FileIdentity, Status> {
-    let own = (stat.st_dev, stat.st_ino);
-    if let Some(backings) = booted_composite(stat)? {
-        return Ok(backings.origin);
-    }
-    Ok(own)
 }
