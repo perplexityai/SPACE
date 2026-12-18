@@ -653,6 +653,12 @@ where
               WHERE id = $1
                 AND lifecycle = 'restoring'
                 AND ($2::uuid IS NULL OR restore_lease_token = $2)
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL
                 FOR UPDATE"
     ))
     .bind(sandbox_id)

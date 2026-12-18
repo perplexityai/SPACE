@@ -602,7 +602,14 @@ pub async fn finalize_evacuation_restore(
                 SET lifecycle = $2,
                     placement = 'on_node',
                     evacuation_restore_target = NULL
-              WHERE id = $1 AND lifecycle = 'restoring'"
+              WHERE id = $1
+                AND lifecycle = 'restoring'
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
     ))
     .bind(sandbox_id)
     .bind(target_lifecycle.as_str())
@@ -1340,6 +1347,12 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             AND NOT {stopped_spared}
             AND NOT {bound_elsewhere}
             AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = sandboxes.id AND e.active AND NOT (e.id = ANY($8)))
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
             AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
           RETURNING sandboxes.id, prior.lifecycle"
@@ -1358,6 +1371,12 @@ pub(crate) static LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyL
             AND NOT (s.lifecycle = 'suspending' AND s.evacuation_restore_target IS NOT NULL AND (SELECT {recoverable}))
             AND NOT (s.lifecycle = 'stopped' AND (SELECT {any_durable}))
             AND NOT (SELECT {bound_elsewhere})
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
           ORDER BY s.id FOR UPDATE SKIP LOCKED"
     ))
 });

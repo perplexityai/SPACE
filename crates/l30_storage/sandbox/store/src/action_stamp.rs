@@ -237,7 +237,13 @@ pub async fn stamp_action_lifecycle(
         "UPDATE sandboxes
             SET lifecycle = $1
           WHERE id = $2
-            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])"
+            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
     ))
     .bind(stamp.lifecycle().as_str())
     .bind(id)
@@ -275,7 +281,13 @@ pub async fn stamp_started_after_start(
                     ELSE current_local_artifact_origin
                 END
           WHERE id = $1
-            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])"
+            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
     ))
     .bind(id)
     .bind(ActionStamp::Start(substrate).admitted_values())

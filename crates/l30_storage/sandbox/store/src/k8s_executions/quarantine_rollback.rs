@@ -38,7 +38,7 @@ pub struct ActivationRollbackCandidateRow {
 }
 
 /// [`lock_activation_rollback_candidates`]'s statement.
-pub(crate) const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
+const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
     "SELECT s.id,
             input.transition_receipt_id,
             input.transition_receipt_execution_generation,

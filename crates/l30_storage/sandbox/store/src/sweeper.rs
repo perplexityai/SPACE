@@ -1079,7 +1079,7 @@ pub(crate) fn revert_to_suspended_query() -> String {
 /// the same guards, moving only the lifecycle. The execution, placement and
 /// placement clock stay, and the cleanup that follows retires the execution
 /// under the candidate's fence, refusing a pod that came up since.
-pub(crate) fn revert_to_suspended_lifecycle_only_query() -> String {
+fn revert_to_suspended_lifecycle_only_query() -> String {
     let ready_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", true);
