@@ -2945,6 +2945,7 @@ async fn ceiling_create(
         &IdempotencyKey::parse(key).map_err(|_| PublicApiError::internal())?,
         request,
         None,
+        pplx_space_tenant::Tenant::Unset,
         None,
         None,
         None,
