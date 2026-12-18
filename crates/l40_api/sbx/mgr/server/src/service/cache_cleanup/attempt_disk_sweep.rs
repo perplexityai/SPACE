@@ -1,12 +1,14 @@
 //! Leftover restore attempt-disk sweep.
 //!
 //! All node-manager calls from the sweep flow through [`AttemptDiskNodeClient`],
-//! a narrow capability handle constructed outside this module in
-//! `cache_cleanup.rs` that exposes only attempt inspection and fenced
-//! `DiscardAttemptDisk`. Named snapshot deletion is unreachable at the type and
-//! visibility level (`NodeRuntimeUpgradeEffects` is private to
-//! `service::runtime_upgrade`), and the module test suite adds a thin
-//! fail-closed escape/allowlist backstop over the production sweep sources.
+//! backed by an opaque handle from the sibling-private `attempt_disk_client`
+//! module, keeping service handles and `NodeManagerConnector` out of sweep
+//! signatures while `NodeRuntimeUpgradeEffects` stays private to
+//! `service::runtime_upgrade`. Because `pplx-space-sbx-mgr` still depends on
+//! the raw node-manager client crate, the narrow trait and sibling-private
+//! adapter limit the surface while the token audit in `cache_cleanup::tests` is
+//! the enforced backstop; true compile-time exclusion would require a separate
+//! crate, which is out of scope.
 
 use std::future::Future;
 
@@ -16,9 +18,9 @@ use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
 
 /// Narrow node-manager capability boundary for the leftover attempt-disk sweep.
 ///
-/// Only attempt inspection and fenced pending-only discard exist on this trait;
-/// concrete handles are constructed outside this module so the sweep never
-/// holds a `NodeManagerConnector` or calls `DeleteBtrfsSnapshot`.
+/// Exposes only attempt inspection and fenced pending-only discard; production
+/// handles are returned as an opaque `impl AttemptDiskNodeClient` from the
+/// sibling-private `attempt_disk_client` module.
 // Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 pub(super) trait AttemptDiskNodeClient {
