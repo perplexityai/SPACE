@@ -7,8 +7,10 @@ on:
 permissions:
   contents: read
 
+# The event is in the group so that a manual run never queues behind, or
+# displaces, the call a required check is waiting on for the same commit.
 concurrency:
-  group: bazel-gateway-traffic-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-gateway-traffic-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
