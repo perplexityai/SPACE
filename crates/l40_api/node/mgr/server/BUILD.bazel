@@ -408,6 +408,7 @@ space_rust_test(
         "src/service/launch_prepare.rs",
         "src/service/launch_prepare/tests.rs",
         "src/service/launch_source.rs",
+        "src/service/launch_source/discard_continuity_tests.rs",
         "src/service/launch_source/tests.rs",
         "src/service/network_helpers.rs",
         "src/service/network_pool_metrics.rs",
