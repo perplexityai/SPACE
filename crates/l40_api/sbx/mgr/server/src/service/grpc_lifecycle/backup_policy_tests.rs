@@ -2210,6 +2210,61 @@ async fn an_older_cluster_clear_skips_without_a_template_lookup() {
     drain_service_tasks(&service).await;
 }
 
+/// A cluster clear at the generation of the cluster override it would clear
+/// conflicts with it however the template default turns out, so it is
+/// answered without waiting on Template Manager.
+#[tokio::test(start_paused = true)]
+async fn a_cluster_clear_at_the_overrides_generation_conflicts_without_a_template_lookup() {
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5).delayed(std::time::Duration::from_secs(6)),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let mut request = inherit_expecting(&id, Egress::Allow, 5);
+    request.get_mut().policy_generation = 2;
+
+    let status = service
+        .set_network_policy(request)
+        .await
+        .expect_err("the clear conflicts with the override at its generation");
+
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(status.message(), "network policy generation conflict");
+    assert!(template_manager.lookups().is_empty());
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_some()
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// A clear sent with a selector shorter than the sandbox's id is finished for
+/// the sandbox the selector named when it began, even once another sandbox
+/// matches the selector too.
+#[tokio::test(start_paused = true)]
+async fn a_clear_by_selector_is_finished_for_the_sandbox_it_named() {
+    use std::time::Duration;
+    let lookup = Duration::from_secs(6);
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let selector: String = id.chars().filter(|c| *c != '-').take(24).collect();
+
+    service
+        .set_network_policy(inherit_expecting(&selector, Egress::Allow, 5))
+        .await
+        .expect_err("the attempt outlasts the wait");
+    let mut other = id.clone();
+    let last = if other.pop() == Some('0') { '1' } else { '0' };
+    other.push(last);
+    insert_test_sandbox(&service.db_conn().unwrap(), &other, SandboxState::Stopped);
+
+    assert!(override_gone_within(&service, &id, lookup).await);
+    drain_service_tasks(&service).await;
+}
+
 /// A locally owned default takes precedence over the cluster's, but the cached
 /// one can predate a local change whose invalidation hasn't arrived. Before an
 /// override goes, Sandbox Manager checks the local default Template Manager

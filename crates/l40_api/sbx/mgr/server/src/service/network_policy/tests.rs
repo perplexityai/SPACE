@@ -566,12 +566,9 @@ async fn clear_attempts_are_bounded_and_expire_without_another_clear() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     {
-        let state = cache.inner.lock().await;
-        assert_eq!(
-            state.refresh_floors.len(),
-            TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
-        );
-        assert!(!state.refresh_floors.contains_key("sandbox-0"));
+        let clears = cache.clears.lock().unwrap();
+        assert_eq!(clears.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY);
+        assert!(!clears.contains_key("sandbox-0"));
     }
 
     tokio::time::sleep(TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW).await;
@@ -580,9 +577,78 @@ async fn clear_attempts_are_bounded_and_expire_without_another_clear() {
         .await
         .expect_err("Template Manager refuses");
 
-    assert!(cache.inner.lock().await.refresh_floors.is_empty());
+    assert!(cache.clears.lock().unwrap().is_empty());
     cache.task_tracker.close();
     cache.task_tracker.wait().await;
+}
+
+/// A clear's background finish runs only for the sandbox's current attempts.
+/// One whose attempts another clear's replace, or a write ends, stops before
+/// it runs the update, rather than queueing for the wake lock to be refused.
+#[tokio::test(start_paused = true)]
+async fn a_finish_runs_only_for_the_sandbox_current_attempts() {
+    use pplx_space_net_common::proto;
+    let templates = Arc::new(
+        FakeTemplateResolver::new(|| {
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(proto::NetworkPolicyV1 {
+                        version: proto::NetworkPolicyVersion::V1 as i32,
+                        egress_default_action: proto::EgressDefaultAction::Deny as i32,
+                        ..Default::default()
+                    }),
+                    network_policy_generation: 1,
+                    network_policy_authority: proto::PolicyAuthority::Cluster as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+        .delayed(Duration::from_secs(40)),
+    );
+    let cache = TemplateNetworkPolicyCache::new(
+        tokio_util::sync::CancellationToken::new(),
+        tokio_util::task::TaskTracker::new(),
+        Arc::clone(&templates) as Arc<dyn crate::template_resolver::TemplateResolver>,
+    );
+    let hint = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        1,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let finished = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let finish = |label: &'static str| -> Option<FinishClear> {
+        let finished = Arc::clone(&finished);
+        Some(Box::new(move |_| {
+            Box::pin(async move { finished.lock().unwrap().push(label) })
+        }))
+    };
+
+    for (sandbox, transition, label) in [
+        ("replaced", "generation 3", "replaced at 3"),
+        ("replaced", "generation 4", "replaced at 4"),
+        ("written", "generation 3", "written"),
+    ] {
+        cache
+            .require_hint_fetched_since_first_attempt(
+                "t",
+                &hint,
+                sandbox,
+                transition,
+                None,
+                finish(label),
+            )
+            .await
+            .expect_err("the wait runs out on the 40-second lookup");
+    }
+    cache.forget_clear("written");
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    cache.task_tracker.close();
+    cache.task_tracker.wait().await;
+
+    assert_eq!(*finished.lock().unwrap(), ["replaced at 4"]);
 }
 
 #[test]
