@@ -719,6 +719,100 @@ fn discovery_parses_canonical_attempt_names_lists_sorted_and_detects_encrypted_m
 }
 
 #[test]
+fn discovery_fails_closed_on_symlinks_non_directories_and_missing_attempt_dirs() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let valid_id = "0193d1f4-6a2b-7c3d-8e4f-0123456789aa";
+    let entry_name = attempt_dir_name(valid_id);
+    let real_target = tmp.path().join("real-target");
+    std::fs::create_dir_all(&real_target).unwrap();
+
+    // Symlinked snapshots root fails closed.
+    let symlink_snaps = tmp.path().join("symlink-snaps");
+    symlink(&real_target, &symlink_snaps).unwrap();
+    assert_eq!(
+        list_attempt_disks(&symlink_snaps).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+
+    // Non-directory snapshots root fails closed.
+    let file_snaps = tmp.path().join("file-snaps");
+    std::fs::write(&file_snaps, b"not a dir").unwrap();
+    assert_eq!(
+        list_attempt_disks(&file_snaps).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+
+    // Symlinked attempt entry (pointing to a real directory) fails closed.
+    let snaps_with_symlink_entry = tmp.path().join("snaps-symlink-entry");
+    std::fs::create_dir_all(&snaps_with_symlink_entry).unwrap();
+    symlink(&real_target, snaps_with_symlink_entry.join(&entry_name)).unwrap();
+    assert_eq!(
+        list_attempt_disks(&snaps_with_symlink_entry)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+
+    // Dangling symlink attempt entry fails closed.
+    let snaps_with_dangling = tmp.path().join("snaps-dangling-entry");
+    std::fs::create_dir_all(&snaps_with_dangling).unwrap();
+    symlink(
+        tmp.path().join("does-not-exist"),
+        snaps_with_dangling.join(&entry_name),
+    )
+    .unwrap();
+    assert_eq!(
+        list_attempt_disks(&snaps_with_dangling).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+
+    // Non-directory (regular file) attempt entry fails closed.
+    let snaps_with_file = tmp.path().join("snaps-file-entry");
+    std::fs::create_dir_all(&snaps_with_file).unwrap();
+    std::fs::write(snaps_with_file.join(&entry_name), b"not a dir").unwrap();
+    assert_eq!(
+        list_attempt_disks(&snaps_with_file).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+
+    // Encrypted marker check fails closed on missing dir, symlinked dir,
+    // dangling symlink, and regular file.
+    assert_eq!(
+        dir_has_encrypted_disk_marker(&tmp.path().join("missing-attempt"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    let symlink_attempt = tmp.path().join("symlink-attempt");
+    symlink(&real_target, &symlink_attempt).unwrap();
+    assert_eq!(
+        dir_has_encrypted_disk_marker(&symlink_attempt)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let dangling_attempt = tmp.path().join("dangling-attempt");
+    symlink(tmp.path().join("vanished-target"), &dangling_attempt).unwrap();
+    assert_eq!(
+        dir_has_encrypted_disk_marker(&dangling_attempt)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    let file_attempt = tmp.path().join("file-attempt");
+    std::fs::write(&file_attempt, b"not a dir").unwrap();
+    assert_eq!(
+        dir_has_encrypted_disk_marker(&file_attempt)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn durable_proof_proves_unowned_stopped_and_suspended_with_execution_fence() {
     for state in [SandboxState::Stopped, SandboxState::Suspended] {
         let conn = crate::db::test_conn();
@@ -737,6 +831,51 @@ fn durable_proof_proves_unowned_stopped_and_suspended_with_execution_fence() {
             "state {state:?} must prove durable disuse"
         );
     }
+
+    // Distinct previous_node_execution_id != current node_execution_id proves
+    // and preserves both fence fields.
+    {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        let current = SandboxActivationAttemptId::new();
+        let previous = SandboxActivationAttemptId::new();
+        assert_ne!(current, previous);
+        conn.raw()
+            .execute(
+                "UPDATE sandboxes SET node_execution_id = ?2, previous_node_execution_id = ?3 WHERE id = ?1",
+                params![id, current.to_string(), previous.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            verify_attempt_disk_durable_proof(&conn, &id),
+            DurableProof::Proven {
+                execution_fence: ExecutionFence::new(current, Some(previous)),
+            }
+        );
+    }
+}
+
+#[test]
+fn durable_proof_refuses_duplicate_previous_execution_fence_as_invalid_fence() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let current = SandboxActivationAttemptId::new();
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET node_execution_id = ?2, previous_node_execution_id = ?2 WHERE id = ?1",
+            params![id, current.to_string()],
+        )
+        .unwrap();
+
+    assert!(matches!(
+        verify_attempt_disk_durable_proof(&conn, &id),
+        DurableProof::AlertOnly {
+            reason: AttemptDiskSweepReason::InvalidFence,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -747,6 +886,7 @@ fn durable_proof_refuses_restoring_non_idle_states_missing_row_intents_runtime_f
         MissingRow,
         CleanupStateOwned,
         CleanupCompletionSet,
+        CleanupKeepFilesystemOnly(bool),
         RuntimeFieldsSet,
         MissingExecutionFence,
         MissingCurrentFenceWithPreviousSet,
@@ -763,6 +903,8 @@ fn durable_proof_refuses_restoring_non_idle_states_missing_row_intents_runtime_f
         RowCase::MissingRow,
         RowCase::CleanupStateOwned,
         RowCase::CleanupCompletionSet,
+        RowCase::CleanupKeepFilesystemOnly(true),
+        RowCase::CleanupKeepFilesystemOnly(false),
         RowCase::RuntimeFieldsSet,
         RowCase::MissingExecutionFence,
         RowCase::MissingCurrentFenceWithPreviousSet,
@@ -793,6 +935,15 @@ fn durable_proof_refuses_restoring_non_idle_states_missing_row_intents_runtime_f
                     crate::db::CleanupCompletion::DeleteRow,
                 )
                 .unwrap();
+            }
+            RowCase::CleanupKeepFilesystemOnly(keep) => {
+                insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+                conn.raw()
+                    .execute(
+                        "UPDATE sandboxes SET cleanup_completion = NULL, cleanup_keep_filesystem = ?2 WHERE id = ?1",
+                        params![id, i64::from(keep)],
+                    )
+                    .unwrap();
             }
             RowCase::RuntimeFieldsSet => {
                 insert_test_sandbox(&conn, &id, SandboxState::Stopped);
@@ -835,6 +986,37 @@ fn durable_proof_refuses_restoring_non_idle_states_missing_row_intents_runtime_f
             ),
             "expected AlertOnly/RowState, got {proof:?}"
         );
+    }
+}
+
+#[test]
+fn durable_proof_redacts_restore_operation_storage_uri_in_refusal_detail() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Restoring);
+    let secret_uri = "s3://tenant-secret-bucket/snap/restore-1?region=us-east-1";
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET restore_origin = 'remote', restore_phase = 'artifact_staging', restore_storage_uri = ?2 WHERE id = ?1",
+            params![id, secret_uri],
+        )
+        .unwrap();
+
+    match verify_attempt_disk_durable_proof(&conn, &id) {
+        DurableProof::AlertOnly {
+            reason: AttemptDiskSweepReason::RowState,
+            detail,
+        } => {
+            assert!(
+                detail.contains("has_restore_operation=true"),
+                "expected presence marker in detail: {detail}"
+            );
+            assert!(
+                !detail.contains("s3://") && !detail.contains("tenant-secret-bucket"),
+                "restore_operation storage URI must not leak into refusal detail: {detail}"
+            );
+        }
+        other => panic!("expected AlertOnly/RowState, got {other:?}"),
     }
 }
 
@@ -927,6 +1109,104 @@ fn durable_proof_refuses_restore_scope_cleanup_episodes_and_encrypted_row() {
     }
 }
 
+/// Validates that `sql` is a read-only `SELECT` whose SQLite query plan is a
+/// single primary-key equality `SEARCH` on one of the three expected tables,
+/// rejecting table scans, ranges, secondary indexes, and multiple seeks.
+fn check_single_pk_equality_select(
+    conn: &crate::db::Connection,
+    sql: &str,
+    bind_param: &str,
+) -> Result<(), String> {
+    const EXPECTED_PK_TABLES: [(&str, &str); 3] = [
+        ("sandbox_restore_transfer_scopes", "sandbox_id"),
+        ("sandbox_cleanup_episodes", "sandbox_id"),
+        ("sandboxes", "id"),
+    ];
+
+    let upper = sql.trim_start().to_ascii_uppercase();
+    if !upper.starts_with("SELECT") {
+        return Err(format!("non-SELECT statement: {sql}"));
+    }
+
+    let mut plan = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .map_err(|e| format!("prepare EXPLAIN QUERY PLAN failed ({e}): {sql}"))?;
+    let details: Vec<String> = plan
+        .query_map([bind_param], |row| row.get::<_, String>(3))
+        .map_err(|e| format!("execute EXPLAIN QUERY PLAN failed ({e}): {sql}"))?
+        .map(|row| row.map_err(|e| format!("read plan row failed ({e}): {sql}")))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut searches = Vec::new();
+    for detail in &details {
+        if detail == "SCAN CONSTANT ROW" || detail == "SCALAR SUBQUERY 1" {
+            continue;
+        }
+        if detail.starts_with("SEARCH ") {
+            searches.push(detail.as_str());
+            continue;
+        }
+        return Err(format!(
+            "unexpected query plan step ({detail}) in {details:?}: {sql}"
+        ));
+    }
+
+    if searches.len() != 1 {
+        return Err(format!(
+            "expected exactly one primary-key SEARCH, got {} ({details:?}): {sql}",
+            searches.len()
+        ));
+    }
+
+    let search = searches[0];
+    let rest = search
+        .strip_prefix("SEARCH ")
+        .ok_or_else(|| format!("malformed SEARCH step ({search}): {sql}"))?;
+    let (table, using_clause) = rest
+        .split_once(" USING ")
+        .ok_or_else(|| format!("SEARCH step missing USING clause ({search}): {sql}"))?;
+
+    let &(_, pk_col) = EXPECTED_PK_TABLES
+        .iter()
+        .find(|&&(expected_table, _)| expected_table == table)
+        .ok_or_else(|| format!("SEARCH targeted unexpected table {table} ({search}): {sql}"))?;
+
+    let mut pk_idx_stmt = conn
+        .prepare(&format!("PRAGMA index_list({table})"))
+        .map_err(|e| format!("PRAGMA index_list({table}) failed: {e}"))?;
+    let pk_indexes: Vec<String> = pk_idx_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?))
+        })
+        .map_err(|e| format!("query index_list({table}) failed: {e}"))?
+        .map(|row| row.map_err(|e| format!("read index_list({table}) failed: {e}")))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter_map(|(name, origin)| (origin == "pk").then_some(name))
+        .collect();
+
+    let mut allowed_clauses = vec![
+        format!("INTEGER PRIMARY KEY ({pk_col}=?)"),
+        "INTEGER PRIMARY KEY (rowid=?)".to_owned(),
+        format!("PRIMARY KEY ({pk_col}=?)"),
+    ];
+    for idx in pk_indexes {
+        allowed_clauses.push(format!("INDEX {idx} ({pk_col}=?)"));
+        allowed_clauses.push(format!("COVERING INDEX {idx} ({pk_col}=?)"));
+    }
+
+    if !allowed_clauses
+        .iter()
+        .any(|allowed| allowed == using_clause)
+    {
+        return Err(format!(
+            "SEARCH is not a single primary-key equality lookup (got '{using_clause}', expected one of {allowed_clauses:?}): {sql}"
+        ));
+    }
+
+    Ok(())
+}
+
 #[test]
 fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zero_writes_per_leftover()
  {
@@ -940,6 +1220,31 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zer
         }
     }
 
+    let assert_pk_budget = |conn: &mut crate::db::Connection,
+                            sandbox_id: &str,
+                            expected_max: usize,
+                            label: &str,
+                            check_outcome: &dyn Fn(DurableProof)| {
+        QUERIES.lock().unwrap().clear();
+        QUERY_COUNT.store(0, Ordering::SeqCst);
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
+            .unwrap();
+        let proof = verify_attempt_disk_durable_proof(conn, sandbox_id);
+        conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
+        check_outcome(proof);
+
+        let recorded: Vec<String> = QUERIES.lock().unwrap().drain(..).collect();
+        assert!(
+            !recorded.is_empty() && recorded.len() <= expected_max,
+            "{label}: expected 1..={expected_max} PK reads, got {}: {recorded:?}",
+            recorded.len()
+        );
+        for sql in &recorded {
+            check_single_pk_equality_select(conn, sql, sandbox_id)
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+        }
+    };
+
     let cache = tempfile::tempdir().unwrap();
     let mut conn = crate::db::test_conn();
     let clean_id = SandboxId::new().to_string();
@@ -948,6 +1253,45 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zer
 
     insert_test_sandbox(&conn, &clean_id, SandboxState::Stopped);
     insert_test_sandbox(&conn, &leftover_id, SandboxState::Stopped);
+
+    // Mutation self-check: confirm our plan validator rejects indexed ranges,
+    // secondary unique indexes, multiple seeks, and table scans.
+    assert!(
+        check_single_pk_equality_select(
+            &conn,
+            "SELECT id FROM sandboxes WHERE id > ?1",
+            &leftover_id
+        )
+        .is_err(),
+        "indexed range query must fail PK-equality validator"
+    );
+    assert!(
+        check_single_pk_equality_select(
+            &conn,
+            "SELECT sandbox_id FROM sandbox_restore_transfer_scopes WHERE transfer_scope_id = ?1",
+            &leftover_id
+        )
+        .is_err(),
+        "secondary index query must fail PK-equality validator"
+    );
+    assert!(
+        check_single_pk_equality_select(
+            &conn,
+            "SELECT id FROM sandboxes WHERE id = ?1 UNION ALL SELECT id FROM sandboxes WHERE id = ?1",
+            &leftover_id
+        )
+        .is_err(),
+        "multi-seek query must fail PK-equality validator"
+    );
+    assert!(
+        check_single_pk_equality_select(
+            &conn,
+            "SELECT id FROM sandboxes WHERE template = ?1",
+            &leftover_id
+        )
+        .is_err(),
+        "table scan query must fail PK-equality validator"
+    );
 
     let clean_snaps = cache.path().join(&clean_id).join("snapshots");
     std::fs::create_dir_all(clean_snaps.join("user-snap-1")).unwrap();
@@ -959,55 +1303,168 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zer
     let leftover_snaps = cache.path().join(&leftover_id).join("snapshots");
     std::fs::create_dir_all(leftover_snaps.join(attempt_dir_name(&attempt))).unwrap();
 
-    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
-        .unwrap();
-
-    // 1. Clean sandbox: discovery finds no leftover entries -> strictly 0 DB queries.
+    // 1. Clean sandbox discovery pin: here `list_attempt_disks` does not accept
+    //    a DB handle, so this zero-query pin becomes meaningful end-to-end only
+    //    when 3b-2 wires the full per-sandbox sweep pass (which must keep it
+    //    pinned on the wired pass).
     QUERIES.lock().unwrap().clear();
     QUERY_COUNT.store(0, Ordering::SeqCst);
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
+        .unwrap();
     let clean_entries = list_attempt_disks(&clean_snaps).unwrap();
+    conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
     assert!(clean_entries.is_empty());
     assert_eq!(QUERY_COUNT.load(Ordering::SeqCst), 0);
     assert!(QUERIES.lock().unwrap().is_empty());
 
-    // 2. Leftover sandbox: <= 4 primary-key reads, 0 writes, zero table scans.
-    QUERIES.lock().unwrap().clear();
-    QUERY_COUNT.store(0, Ordering::SeqCst);
+    // 2. Proven path: <= 4 single-PK-equality reads, 0 writes.
     let leftover_entries = list_attempt_disks(&leftover_snaps).unwrap();
     assert_eq!(leftover_entries.len(), 1);
-    assert!(matches!(
-        verify_attempt_disk_durable_proof(&conn, &leftover_id),
-        DurableProof::Proven { .. }
-    ));
-    let recorded: Vec<String> = QUERIES.lock().unwrap().drain(..).collect();
+    assert_pk_budget(&mut conn, &leftover_id, 4, "proven", &|proof| {
+        assert!(
+            matches!(proof, DurableProof::Proven { .. }),
+            "got {proof:?}"
+        );
+    });
+
+    // 3. Refusal paths also obey the single-PK-equality read budget (0 writes).
+    // 3a. ScopePresent (1 PK read).
+    let scope_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &scope_id, SandboxState::Stopped);
     assert!(
-        !recorded.is_empty() && recorded.len() <= 4,
-        "expected 1..=4 PK reads per leftover attempt, got {}: {recorded:?}",
-        recorded.len()
+        crate::db::insert_restore_transfer_scope(
+            &conn,
+            &scope_id,
+            pplx_space_snapshot_model::TransferScopeId::new(),
+            None,
+            None,
+            "/space/cache/.restore-staging",
+        )
+        .unwrap()
+    );
+    assert_pk_budget(&mut conn, &scope_id, 1, "scope_present", &|proof| {
+        assert!(
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::ScopePresent,
+                    ..
+                }
+            ),
+            "got {proof:?}"
+        );
+    });
+
+    // 3b. EpisodePresent (<= 2 PK reads).
+    let episode_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &episode_id, SandboxState::Stopped);
+    conn.raw()
+        .execute(
+            "INSERT INTO sandbox_cleanup_episodes (
+                sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                activation_state, created_at, prepared_clone_root
+             ) VALUES (?1, ?2, 'mark_stopped', 1, 'armed', 'restoring', 1700000000, NULL)",
+            params![episode_id, SandboxCleanupEpisodeId::new().to_string()],
+        )
+        .unwrap();
+    assert_pk_budget(&mut conn, &episode_id, 2, "episode_present", &|proof| {
+        assert!(
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::EpisodePresent,
+                    ..
+                }
+            ),
+            "got {proof:?}"
+        );
+    });
+
+    // 3c. MissingRow (<= 3 PK reads).
+    let missing_id = SandboxId::new().to_string();
+    assert_pk_budget(&mut conn, &missing_id, 3, "missing_row", &|proof| {
+        assert!(
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::RowState,
+                    ..
+                }
+            ),
+            "got {proof:?}"
+        );
+    });
+
+    // 3d. Encrypted (<= 3 PK reads).
+    let encrypted_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &encrypted_id, SandboxState::Stopped);
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
+            [&encrypted_id],
+        )
+        .unwrap();
+    assert_pk_budget(&mut conn, &encrypted_id, 3, "encrypted", &|proof| {
+        assert!(
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::Encrypted,
+                    ..
+                }
+            ),
+            "got {proof:?}"
+        );
+    });
+
+    // 3e. Non-idle / keep-only / missing-fence RowState (<= 3 PK reads).
+    let keep_only_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &keep_only_id, SandboxState::Stopped);
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET cleanup_completion = NULL, cleanup_keep_filesystem = 1 WHERE id = ?1",
+            [&keep_only_id],
+        )
+        .unwrap();
+    assert_pk_budget(
+        &mut conn,
+        &keep_only_id,
+        3,
+        "keep_only_row_state",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::RowState,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
     );
 
-    conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
-    for sql in &recorded {
-        let upper = sql.trim_start().to_ascii_uppercase();
+    // 3f. Duplicate previous execution fence -> InvalidFence (<= 4 PK reads).
+    let invalid_fence_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &invalid_fence_id, SandboxState::Stopped);
+    let dup_exec = SandboxActivationAttemptId::new().to_string();
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET node_execution_id = ?2, previous_node_execution_id = ?2 WHERE id = ?1",
+            params![invalid_fence_id, dup_exec],
+        )
+        .unwrap();
+    assert_pk_budget(&mut conn, &invalid_fence_id, 4, "invalid_fence", &|proof| {
         assert!(
-            upper.starts_with("SELECT"),
-            "sweep must perform 0 DB writes, got: {sql}"
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::InvalidFence,
+                    ..
+                }
+            ),
+            "got {proof:?}"
         );
-        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let details: Vec<String> = plan
-            .query_map([&leftover_id], |row| row.get::<_, String>(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert!(
-            details.iter().any(|detail| detail.contains("SEARCH ")),
-            "sweep query must use an index/PK SEARCH ({details:?}): {sql}"
-        );
-        for detail in &details {
-            assert!(
-                !detail.contains("SCAN ") || detail == "SCAN CONSTANT ROW",
-                "sweep query must be a PK lookup, not a table scan ({detail}): {sql}"
-            );
-        }
-    }
+    });
 }

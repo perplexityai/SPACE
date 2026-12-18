@@ -10,6 +10,9 @@
 //! with proc-macro2) is the enforced backstop. Macro expansion and ancestor
 //! module edits remain a trust boundary; true compile-time exclusion would
 //! require a separate crate, which is out of scope.
+//!
+//! Note: the discovery and durable-proof helpers below carry `#[allow(dead_code)]`
+//! until the per-sandbox sweep pass is wired in 3b-2.
 
 use std::fs::{read_dir, symlink_metadata};
 use std::future::Future;
@@ -27,10 +30,8 @@ use crate::db::read::{sandbox, sandbox_view};
 use crate::metrics::sandbox::worker::AttemptDiskSweepReason;
 use crate::rootfs_encryption::ROOTFS_COW_FILE;
 
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 const ATTEMPT_DISK_SUBPREFIX: &str = "restore-upgrade-";
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 const ENCRYPTED_DISK_MARKERS: [&str; 2] = [ROOTFS_COW_FILE, "cow.plain"];
 
@@ -39,7 +40,6 @@ const ENCRYPTED_DISK_MARKERS: [&str; 2] = [ROOTFS_COW_FILE, "cow.plain"];
 /// Exposes only attempt inspection and fenced pending-only discard; production
 /// handles are returned as an opaque `impl AttemptDiskNodeClient` from the
 /// sibling-private `attempt_disk_client` module.
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 pub(super) trait AttemptDiskNodeClient {
     fn inspect_attempt_disk<'a>(
@@ -57,7 +57,6 @@ pub(super) trait AttemptDiskNodeClient {
 }
 
 /// One attempt-named child entry discovered under `<sandbox>/snapshots/`.
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AttemptDiskEntry {
@@ -67,7 +66,6 @@ pub(super) struct AttemptDiskEntry {
 
 /// Result of verifying durable disuse before inspecting or discarding an
 /// attempt disk.
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum DurableProof {
@@ -78,12 +76,14 @@ pub(super) enum DurableProof {
         reason: AttemptDiskSweepReason,
         detail: String,
     },
+    /// Fail-closed read or decode failure from the store. The 3b-2 consumer
+    /// must surface `DbError` as an alert without discarding any attempt disk
+    /// and leave the sandbox rediscoverable on future sweeps.
     DbError(String),
 }
 
 /// Parses a `snapshots/` child entry name as a leftover restore attempt disk:
 /// `d-operation-restore-upgrade-<canonical-lowercase-hyphenated-uuid>`.
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 pub(super) fn parse_attempt_disk_name(name: &str) -> Option<&str> {
     let rest = name
@@ -93,16 +93,41 @@ pub(super) fn parse_attempt_disk_name(name: &str) -> Option<&str> {
     (parsed.hyphenated().to_string() == rest).then_some(rest)
 }
 
-/// Lists attempt-named entries under `<cache_dir>/<sandbox_id>/snapshots`.
-/// Missing `snapshots/` directories return an empty list without error.
-// Used by the per-sandbox sweep pass in 3b-2.
+fn require_real_directory(path: &Path, label: &str) -> Result<(), Error> {
+    let file_type = symlink_metadata(path)?.file_type();
+    if file_type.is_symlink() || !file_type.is_dir() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("{label} is not a real directory"),
+        ));
+    }
+    Ok(())
+}
+
+/// Lists attempt-named real directory entries under
+/// `<cache_dir>/<sandbox_id>/snapshots`.
+///
+/// A missing `snapshots/` directory returns an empty list without error. A
+/// symlinked or non-directory `snapshots/` root, or any attempt-named child
+/// that is a symlink, dangling link, non-directory, or vanished entry, fails
+/// closed with an error so callers surface it as alert-only and never discard.
 #[allow(dead_code)]
 pub(super) fn list_attempt_disks(snapshots_dir: &Path) -> Result<Vec<AttemptDiskEntry>, Error> {
-    let entries = match read_dir(snapshots_dir) {
-        Ok(entries) => entries,
+    match symlink_metadata(snapshots_dir) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() || !file_type.is_dir() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "snapshots root is not a real directory",
+                ));
+            }
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
-    };
+    }
+
+    let entries = read_dir(snapshots_dir)?;
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -111,6 +136,7 @@ pub(super) fn list_attempt_disks(snapshots_dir: &Path) -> Result<Vec<AttemptDisk
             continue;
         };
         if let Some(attempt_id) = parse_attempt_disk_name(name) {
+            require_real_directory(&entry.path(), "attempt disk entry")?;
             found.push(AttemptDiskEntry {
                 entry_name: name.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -122,7 +148,6 @@ pub(super) fn list_attempt_disks(snapshots_dir: &Path) -> Result<Vec<AttemptDisk
 }
 
 /// Re-lists `snapshots_dir` and checks whether `entry_name` is still present.
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 pub(super) fn attempt_entry_present_on_relist(
     snapshots_dir: &Path,
@@ -132,11 +157,14 @@ pub(super) fn attempt_entry_present_on_relist(
     Ok(entries.iter().any(|entry| entry.entry_name == entry_name))
 }
 
-/// Returns `true` when `dir` contains an encrypted rootfs disk marker
-/// (`cow.luks` or `cow.plain`), matching node-manager's `ENCRYPTED_DISK_FILES`.
-// Used by the per-sandbox sweep pass in 3b-2.
+/// Returns `true` when real directory `dir` contains an encrypted rootfs disk
+/// marker (`cow.luks` or `cow.plain`), matching node-manager's
+/// `ENCRYPTED_DISK_FILES`.
+///
+/// Fails closed if `dir` is missing, vanished, symlinked, or not a directory.
 #[allow(dead_code)]
 pub(super) fn dir_has_encrypted_disk_marker(dir: &Path) -> Result<bool, Error> {
+    require_real_directory(dir, "attempt disk directory")?;
     for marker in ENCRYPTED_DISK_MARKERS {
         match symlink_metadata(dir.join(marker)) {
             Ok(_) => return Ok(true),
@@ -152,14 +180,16 @@ pub(super) fn dir_has_encrypted_disk_marker(dir: &Path) -> Result<bool, Error> {
 ///
 /// Callers must hold the sandbox's in-process exclusions before calling this
 /// check and keep them held across inspection and discard; runtime jail binding
-/// happens in `LaunchSandbox` (`launch_prepare.rs:569-578`), not
-/// `PrepareSandbox`, so holding exclusions plus proving an unowned idle row
-/// prevents any concurrent launch or restore from adopting the attempt disk.
+/// happens in `LaunchSandbox`'s jail bind, not `PrepareSandbox`, so holding
+/// exclusions plus proving an unowned idle row prevents any concurrent launch
+/// or restore from adopting the attempt disk.
 ///
 /// In-flight local restores (`Restoring` or any active restore transfer scope),
-/// cleanup episodes, encrypted rows, non-idle rows, and rows with a missing
-/// `node_execution_id` fence all fail closed as `AlertOnly`.
-// Used by the per-sandbox sweep pass in 3b-2.
+/// cleanup episodes, encrypted rows, non-idle rows, missing execution fences,
+/// and malformed fences (`previous == current`) all fail closed as `AlertOnly`.
+/// Store read and decode errors fail closed as `DbError`, which the 3b-2
+/// consumer must surface as an alert without discarding and while leaving the
+/// sandbox rediscoverable.
 #[allow(dead_code)]
 pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &str) -> DurableProof {
     let view = sandbox_view(db, sandbox_id);
@@ -219,28 +249,37 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
         };
     }
 
+    // Known store-reader limitation: `db::read::sandbox` collapses unknown
+    // non-NULL `cleanup_completion` strings to `None`, so rejecting an unknown
+    // future `cleanup_completion` value when `cleanup_keep_filesystem IS NULL`
+    // requires a store-API change outside this commit. Refusing any present
+    // `cleanup_keep_filesystem` closes the keep-only and known+keep gaps now.
     let state_is_idle = row.state.is_unowned(SandboxState::Stopped)
         || row.state.is_unowned(SandboxState::Suspended);
+    let has_restore_operation = row.restore_operation.is_some();
+    let has_runtime_fields = row.has_runtime_fields();
     if !state_is_idle
         || row.cleanup_completion.is_some()
-        || row.restore_operation.is_some()
-        || row.has_runtime_fields()
+        || row.cleanup_keep_filesystem.is_some()
+        || has_restore_operation
+        || has_runtime_fields
     {
         return DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
             detail: format!(
-                "row state {:?} (cleanup_completion={:?}, restore_operation={:?}, has_runtime_fields={}) is not provably idle",
+                "row state {:?} (cleanup_completion={:?}, cleanup_keep_filesystem={:?}, has_restore_operation={}, has_runtime_fields={}) is not provably idle",
                 row.state,
                 row.cleanup_completion,
-                row.restore_operation,
-                row.has_runtime_fields()
+                row.cleanup_keep_filesystem,
+                has_restore_operation,
+                has_runtime_fields
             ),
         };
     }
 
     // 4. Execution fence required by DiscardAttemptDisk (1 PK read).
-    //    A missing current execution fence fails closed as alert-only with no
-    //    discard, whether or not a previous_node_execution_id is recorded.
+    //    A missing current execution fence or a malformed duplicate
+    //    (`previous == current`) fails closed as alert-only with no discard.
     if row.node_execution_id.is_none() {
         return DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
@@ -248,7 +287,15 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
         };
     }
     match view.node_execution_fence() {
-        Ok(Some(execution_fence)) => DurableProof::Proven { execution_fence },
+        Ok(Some(execution_fence)) => {
+            if execution_fence.previous() == Some(execution_fence.current()) {
+                return DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::InvalidFence,
+                    detail: "sandbox execution fence previous_node_execution_id duplicates current node_execution_id".to_owned(),
+                };
+            }
+            DurableProof::Proven { execution_fence }
+        }
         Ok(None) => DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
             detail: "sandbox row has no node_execution_id fence".to_owned(),

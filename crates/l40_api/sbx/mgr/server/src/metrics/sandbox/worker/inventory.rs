@@ -250,7 +250,8 @@ impl fmt::Display for AttemptDiskSweepOutcome {
     }
 }
 
-// Remaining variants and as_str are used by the per-sandbox sweep pass in 3b-2.
+// Variants, `as_str`, and the emission helper below are wired by the
+// per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptDiskSweepReason {
@@ -266,6 +267,7 @@ pub enum AttemptDiskSweepReason {
     UnknownState,
     Encrypted,
     RowState,
+    InvalidFence,
     NodeRefused,
     AbsentMismatch,
     DatabaseError,
@@ -273,7 +275,6 @@ pub enum AttemptDiskSweepReason {
 }
 
 impl AttemptDiskSweepReason {
-    // Used by the per-sandbox sweep pass in 3b-2.
     #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -289,6 +290,7 @@ impl AttemptDiskSweepReason {
             Self::UnknownState => "unknown_state",
             Self::Encrypted => "encrypted",
             Self::RowState => "row_state",
+            Self::InvalidFence => "invalid_fence",
             Self::NodeRefused => "node_refused",
             Self::AbsentMismatch => "absent_mismatch",
             Self::DatabaseError => "database_error",
@@ -303,7 +305,6 @@ impl fmt::Display for AttemptDiskSweepReason {
     }
 }
 
-// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 pub fn attempt_disk_sweep(outcome: AttemptDiskSweepOutcome, reason: AttemptDiskSweepReason) {
     counter(
