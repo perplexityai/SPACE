@@ -386,13 +386,10 @@ pub(crate) fn loop_backing_of(device: &File) -> io::Result<Option<(u64, u64)>> {
     Ok(Some((info.device, info.inode)))
 }
 
-/// [`loop_backing_of`] for a loop device path, verifying without following
-/// symlinks that the opened node is a block device with `expected_rdev`.
+/// [`loop_backing_of`] for a loop device path without following symlinks,
+/// verifying the opened node is a block device with `expected_rdev`.
 #[cfg(target_os = "linux")]
-pub(crate) fn loop_backing_with_rdev(
-    device: &Path,
-    expected_rdev: u64,
-) -> io::Result<Option<(u64, u64)>> {
+pub(crate) fn loop_backing_with_rdev(device: &Path, rdev: u64) -> io::Result<Option<(u64, u64)>> {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let file = File::options()
@@ -400,9 +397,9 @@ pub(crate) fn loop_backing_with_rdev(
         .custom_flags(flags)
         .open(device)?;
     let stat = nix::sys::stat::fstat(&file).map_err(io::Error::from)?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFBLK || stat.st_rdev != expected_rdev {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFBLK || stat.st_rdev != rdev {
         return Err(io::Error::other(format!(
-            "loop node {} doesn't match expected rdev {expected_rdev:#x}",
+            "loop rdev mismatch on {}",
             device.display()
         )));
     }

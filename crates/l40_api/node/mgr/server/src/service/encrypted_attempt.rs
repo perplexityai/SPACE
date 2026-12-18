@@ -1,7 +1,7 @@
-//! Encrypted composite identity for booted-disk checks.
+//! Composite identity for booted-disk checks.
 use std::fs::File;
 #[cfg(target_os = "linux")]
-use std::path::Path;
+use std::{io, path::Path};
 
 use tonic::Status;
 
@@ -17,6 +17,12 @@ pub(super) struct Backings {
     pub(super) cow: FileIdentity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedComposite {
+    Encrypted(Backings),
+    Plaintext([FileIdentity; 2]),
+}
+
 impl Backings {
     pub(super) fn matches_both(&self, dir: &File) -> Result<bool, Status> {
         let id = |n| commit_exchange::file_identity(dir, n);
@@ -24,20 +30,13 @@ impl Backings {
     }
 }
 
-/// Resolve encrypted composite `rdev` from sysfs (`sbxroot-*` over origin loop
-/// and `-cow` crypt leg). `Ok(None)` only for positively non-encrypted devices;
-/// incomplete sysfs metadata or detached loops return `Err`.
-#[cfg(target_os = "linux")]
-pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>> {
-    composite_backings_in(Path::new("/sys"), rdev, loop_backing)
-}
-
+/// Resolve `sbxroot-*` composite `rdev` from sysfs (`Ok(None)` only for non-`sbxroot-*`).
 #[cfg(target_os = "linux")]
 pub(super) fn composite_backings_in(
     sysfs: &Path,
     rdev: u64,
-    mut read_loop: impl FnMut(&str, u64) -> std::io::Result<Option<FileIdentity>>,
-) -> std::io::Result<Option<Backings>> {
+    mut read_loop: impl FnMut(&str, u64) -> io::Result<Option<FileIdentity>>,
+) -> io::Result<Option<ResolvedComposite>> {
     let (maj, min) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
     let composite = sysfs.join(format!("dev/block/{maj}:{min}"));
     std::fs::metadata(&composite)?;
@@ -54,28 +53,25 @@ pub(super) fn composite_backings_in(
         std::fs::metadata(&device)?;
         match dm_name(&device)? {
             Some(s) if s == cow_name => crypt.push(device),
-            Some(other) => {
-                return Err(std::io::Error::other(format!(
-                    "unexpected dm slave {other}"
-                )));
-            }
+            Some(other) => return Err(io::Error::other(format!("unexpected dm slave {other}"))),
             None => loops.push((slave, sysfs_rdev(&device)?)),
         }
     }
     match (loops.as_slice(), crypt.as_slice()) {
         ([(origin, origin_rdev)], [crypt]) => {
             let origin = read_loop(origin, *origin_rdev)?
-                .ok_or_else(|| std::io::Error::other("composite origin loop has no backing"))?;
+                .ok_or_else(|| io::Error::other("composite origin loop has no backing"))?;
             let cow = crypt_backing(sysfs, crypt, &mut read_loop)?
-                .ok_or_else(|| std::io::Error::other("composite crypt leg has no loop backing"))?;
-            Ok(Some(Backings { origin, cow }))
+                .ok_or_else(|| io::Error::other("composite crypt leg has no loop backing"))?;
+            Ok(Some(ResolvedComposite::Encrypted(Backings { origin, cow })))
         }
-        ([(a, a_rdev), (b, b_rdev)], [])
-            if read_loop(a, *a_rdev)?.is_some() && read_loop(b, *b_rdev)?.is_some() =>
-        {
-            Ok(None)
+        ([(a, a_rdev), (b, b_rdev)], []) => {
+            let (Some(a), Some(b)) = (read_loop(a, *a_rdev)?, read_loop(b, *b_rdev)?) else {
+                return Err(io::Error::other("plaintext composite loop has no backing"));
+            };
+            Ok(Some(ResolvedComposite::Plaintext([a, b])))
         }
-        _ => Err(std::io::Error::other("incomplete slave set for composite")),
+        _ => Err(io::Error::other("incomplete slave set for composite")),
     }
 }
 
@@ -83,8 +79,8 @@ pub(super) fn composite_backings_in(
 fn crypt_backing(
     sysfs: &Path,
     crypt: &Path,
-    read_loop: &mut impl FnMut(&str, u64) -> std::io::Result<Option<FileIdentity>>,
-) -> std::io::Result<Option<FileIdentity>> {
+    read_loop: &mut impl FnMut(&str, u64) -> io::Result<Option<FileIdentity>>,
+) -> io::Result<Option<FileIdentity>> {
     match slaves(crypt)?.as_slice() {
         [cow] => read_loop(cow, sysfs_rdev(&sysfs.join("class/block").join(cow))?),
         _ => Ok(None),
@@ -92,18 +88,18 @@ fn crypt_backing(
 }
 
 #[cfg(target_os = "linux")]
-fn sysfs_rdev(device: &Path) -> std::io::Result<u64> {
+fn sysfs_rdev(device: &Path) -> io::Result<u64> {
     let raw = std::fs::read_to_string(device.join("dev"))?;
     let (maj, min) = raw
         .trim()
         .split_once(':')
-        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
-        .ok_or_else(|| std::io::Error::other("invalid sysfs dev"))?;
+        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+        .ok_or_else(|| io::Error::other("invalid sysfs dev"))?;
     Ok(nix::sys::stat::makedev(maj, min))
 }
 
 #[cfg(target_os = "linux")]
-fn loop_backing(name: &str, expected_rdev: u64) -> std::io::Result<Option<FileIdentity>> {
+fn loop_backing(name: &str, expected_rdev: u64) -> io::Result<Option<FileIdentity>> {
     if !name.starts_with("loop") || nix::sys::stat::major(expected_rdev) != 7 {
         return Ok(None);
     }
@@ -112,14 +108,14 @@ fn loop_backing(name: &str, expected_rdev: u64) -> std::io::Result<Option<FileId
 
 /// `<device>/dm/name`, or `Ok(None)` only when `<device>/dm` itself is absent.
 #[cfg(target_os = "linux")]
-fn dm_name(device: &Path) -> std::io::Result<Option<String>> {
-    let not_found = std::io::ErrorKind::NotFound;
+fn dm_name(device: &Path) -> io::Result<Option<String>> {
+    let nf = io::ErrorKind::NotFound;
     match std::fs::read_to_string(device.join("dm/name")) {
-        Ok(name) if name.trim().is_empty() => Err(std::io::Error::other("empty dm/name in sysfs")),
+        Ok(name) if name.trim().is_empty() => Err(io::Error::other("empty dm/name in sysfs")),
         Ok(name) => Ok(Some(name.trim().to_owned())),
-        Err(e) if e.kind() == not_found => match std::fs::metadata(device.join("dm")) {
-            Err(m) if m.kind() == not_found => Ok(None),
-            Ok(_) => Err(std::io::Error::other("sysfs dm directory is missing name")),
+        Err(e) if e.kind() == nf => match std::fs::metadata(device.join("dm")) {
+            Err(m) if m.kind() == nf => Ok(None),
+            Ok(_) => Err(io::Error::other("sysfs dm directory is missing name")),
             Err(m) => Err(m),
         },
         Err(e) => Err(e),
@@ -127,19 +123,20 @@ fn dm_name(device: &Path) -> std::io::Result<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn slaves(device: &Path) -> std::io::Result<Vec<String>> {
+fn slaves(device: &Path) -> io::Result<Vec<String>> {
     std::fs::read_dir(device.join("slaves"))?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect()
 }
 
-/// Encrypted composite backing `stat` when bound to `sbxroot-*`, else `None`.
+/// Resolved composite backing `stat` when bound to `sbxroot-*`, else `None`.
 pub(super) fn booted_composite(
     stat: &nix::sys::stat::FileStat,
-) -> Result<Option<Backings>, Status> {
+) -> Result<Option<ResolvedComposite>, Status> {
     #[cfg(target_os = "linux")]
     if stat.st_mode & libc::S_IFMT == libc::S_IFBLK {
-        return composite_backings(stat.st_rdev).map_err(super::artifact_fs::error);
+        return composite_backings_in(Path::new("/sys"), stat.st_rdev, loop_backing)
+            .map_err(super::artifact_fs::error);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = stat;
