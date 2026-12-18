@@ -170,7 +170,11 @@ fn completion_releases_only_element_refs_the_pass_did_not_get_to() {
 /// charged an attempt.
 #[tokio::test(start_paused = true)]
 async fn an_ended_pass_keeps_the_elements_it_handed_back() {
-    for shutdown in [true, false] {
+    for (shutdown, ends_after) in [
+        (true, Duration::from_secs(1)),
+        (false, Duration::from_secs(90)),
+    ] {
+        let started = tokio::time::Instant::now();
         let token = CancellationToken::new();
         let progress = FacetProgress::new();
         let pass = async {
@@ -195,6 +199,7 @@ async fn an_ended_pass_keeps_the_elements_it_handed_back() {
         );
 
         let failure = result.expect_err("the pass never finishes");
+        assert_eq!(started.elapsed(), ends_after, "shutdown: {shutdown}");
         assert_eq!(
             failure.unattempted,
             BTreeSet::from(["sandbox:a".to_owned()]),
