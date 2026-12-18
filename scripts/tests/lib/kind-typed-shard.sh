@@ -20,7 +20,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 LOG="${1:?usage: kind-typed-shard.sh <log>}"
 : "${SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE:?}" "${SPACE_SMOKE_KIND_COLD_RECEIPTS:?}"
 export SKIP_BOOTSTRAP=1 SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE SPACE_SMOKE_KIND_COLD_RECEIPTS
-[[ -n "${SPACE_M1_GENERATOR_MIRROR:-}" ]] || unset SPACE_M1_GENERATOR_MIRROR
+[[ -n "${SPACE_SDK_GENERATOR_MIRROR:-}" ]] || unset SPACE_SDK_GENERATOR_MIRROR
 
 # Fails the shard, with an annotation in GitHub Actions.
 error() {

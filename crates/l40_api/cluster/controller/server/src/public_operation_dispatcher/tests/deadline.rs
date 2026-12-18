@@ -1,4 +1,4 @@
-//! The M1 age deadline before an operation starts: Native work older than
+//! The Native age deadline before an operation starts: Native work older than
 //! the deadline expires instead of starting, except a delete. Work that has
 //! already started gets its attempt.
 
@@ -88,7 +88,7 @@ async fn assert_expired(
         .terminal_error
         .expect("an expired operation carries its error envelope");
     assert_eq!(error["reason"], "operation_deadline_exceeded");
-    assert_eq!(error["max_age_seconds"], DEFAULT_M1_MAX_AGE.as_secs());
+    assert_eq!(error["max_age_seconds"], DEFAULT_NATIVE_MAX_AGE.as_secs());
     assert_eq!(error["kind"], operation.kind.as_str());
     assert_eq!(error["attempts"], 0);
     let events = store

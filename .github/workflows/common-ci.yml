@@ -776,18 +776,18 @@ jobs:
             "$(space_test_dependency_postgres_image)" "$(space_test_dependency_redis_image)" \
             "$(space_test_dependency_redis_cluster_image)"
 
-      # The Rust tests' M1 SDK check runs the OpenAPI generator from Docker Hub,
+      # The Rust tests' SDK generation check runs the OpenAPI generator from Docker Hub,
       # whose anonymous pull limit these runners also share. Pull its
       # linux/amd64 image from the mirror as well. The check runs that copy when
-      # this daemon has it (SPACE_M1_GENERATOR_MIRROR below), and otherwise
+      # this daemon has it (SPACE_SDK_GENERATOR_MIRROR below), and otherwise
       # tries the mirror itself and then Docker Hub; see
-      # scripts/check-m1-sdk-generation.sh.
-      - name: Start pulling the M1 SDK generator's image
+      # scripts/check-sdk-generation.sh.
+      - name: Start pulling the SDK generator's image
         if: ${{ steps.scope.outputs.needed == 'true' && (matrix.name == 'Rust tests') }}
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: >-
-          bash ci/scripts/background-step.sh start m1-generator
+          bash ci/scripts/background-step.sh start sdk-generator
           bash ci/scripts/mirror-images.sh pull
           openapitools/openapi-generator-cli:v7.25.0@sha256:2ab0a9680222de65dc9d3baf861aa02b99e1b80c211d8221ebf3ae8f8a102524
 
@@ -948,9 +948,9 @@ jobs:
           services="$(bash ci/scripts/ci-test-services.sh start space-ci-tests "${SPACE_CI_TEST_SERVICES_OWNER}")"
           printf 'env<<EOF\n%s\nEOF\n' "${services}" >>"${GITHUB_OUTPUT}"
 
-      - name: Wait for the M1 SDK generator's image
+      - name: Wait for the SDK generator's image
         if: ${{ steps.scope.outputs.needed == 'true' && (matrix.name == 'Rust tests') }}
-        run: bash ci/scripts/background-step.sh wait m1-generator
+        run: bash ci/scripts/background-step.sh wait sdk-generator
 
       - name: Run ${{ matrix.name }}
         if: steps.scope.outputs.needed == 'true'
@@ -1011,7 +1011,7 @@ jobs:
             --env SPACE_RUST_FRONTEND_THREADS
             --env SPACE_CI_REQUIRE_TEST_DEPS=1
             --env SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
-            --env SPACE_M1_GENERATOR_MIRROR=ghcr.io/perplexityai/space-ci-mirror
+            --env SPACE_SDK_GENERATOR_MIRROR=ghcr.io/perplexityai/space-ci-mirror
           )
 
           # Only the Rust suite reads this, but passing it to every matrix
@@ -1090,7 +1090,7 @@ jobs:
       # The nextest group `privileged`: tests that need root, CAP_SYS_ADMIN,
       # a seccomp profile allowing pidfd_getfd, or a Docker socket, or whose
       # root path differs, plus NoCoW tests on a disposable btrfs filesystem.
-      # Other opt-in tests retain their own opt-ins. Also the M1 generator check. They run the binaries the step above built, whatever its result,
+      # Other opt-in tests retain their own opt-ins. Also the SDK generator check. They run the binaries the step above built, whatever its result,
       # without compiling; the script returns anything it creates as root to
       # the runner user. No host network: the setup scripts and testcontainers
       # reach their containers on the bridge network.
@@ -1126,7 +1126,7 @@ jobs:
             --env NEXTEST_TEST_THREADS=24
             --env SPACE_CI_REQUIRE_TEST_DEPS=1
             --env SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
-            --env SPACE_M1_GENERATOR_MIRROR=ghcr.io/perplexityai/space-ci-mirror
+            --env SPACE_SDK_GENERATOR_MIRROR=ghcr.io/perplexityai/space-ci-mirror
           )
           if [[ "${SPACE_CI_MAIN_ONLY_TESTS}" == true ]]; then
             docker_args+=(--env SPACE_CI_MAIN_ONLY_TESTS=1)

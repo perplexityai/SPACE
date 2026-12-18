@@ -77,7 +77,7 @@ To customize the sandbox, edit the request body in `create_sandbox`. The default
 
 The example reads the stream for at most 45 seconds. Keep the command deadline below that limit, or increase `STREAM_TIMEOUT` as well.
 
-Read `/openapi-m1.json` for exact request constraints and supported fields. This is an HTTP example, not a Python SDK.
+Read `/openapi-stable.json` for exact request constraints and supported fields. This is an HTTP example, not a Python SDK.
 
 <a id="command-output"></a>
 

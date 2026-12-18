@@ -1,5 +1,5 @@
 use super::schema_contract::collect_component_schema_references;
-use super::{OPENAPI_HTTP_METHODS, m1_sdk_openapi_value, public_openapi_value};
+use super::{OPENAPI_HTTP_METHODS, public_openapi_value, stable_openapi_value};
 use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use jsonschema::{Draft, Validator};
@@ -177,11 +177,11 @@ fn public_openapi_stub_is_public_only() {
 }
 
 #[test]
-fn m1_contract_is_frozen() {
-    let spec = m1_sdk_openapi_value();
+fn stable_contract_is_frozen() {
+    let spec = stable_openapi_value();
     let actual = spec["paths"]
         .as_object()
-        .expect("M1 paths should be an object")
+        .expect("Stable paths should be an object")
         .iter()
         .flat_map(|(path, item)| {
             item.as_object()
@@ -192,18 +192,18 @@ fn m1_contract_is_frozen() {
         })
         .collect::<BTreeSet<_>>();
     // Derived from the manifest rather than restated: the snapshot below is the
-    // freeze, and `m1_lifecycle_surface_is_pause_suspend_and_wake` pins the
+    // freeze, and `stable_lifecycle_surface_is_pause_suspend_and_wake` pins the
     // lifecycle subset, so a literal list here would be a third copy of the
     // same fact. What this assertion is actually for is the projection filter -
-    // that `m1_sdk_openapi_value` keeps exactly the supported operations.
+    // that `stable_openapi_value` keeps exactly the supported operations.
     let expected = pplx_space_public_api::routes::NATIVE_V1_OPERATIONS
         .iter()
-        .filter(|operation| operation.status().is_m1_supported())
+        .filter(|operation| operation.status().is_stable())
         .map(|operation| (operation.relative_path(), operation.method().openapi_name()))
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, expected);
     insta::assert_snapshot!(
-        serde_json::to_string(&m1_contract(&spec)).expect("M1 contract should serialize")
+        serde_json::to_string(&stable_contract(&spec)).expect("stable contract should serialize")
     );
 }
 
@@ -213,7 +213,7 @@ fn timeout_contract_is_synchronous_and_excluded_from_the_release_projection() {
     let path = pplx_space_public_api::routes::SET_SANDBOX_TIMEOUT.relative_path();
     let operation = &spec["paths"][path]["post"];
     assert_eq!(
-        operation[pplx_space_public_api::routes::M1_STATUS_EXTENSION],
+        operation[pplx_space_public_api::routes::STATUS_EXTENSION],
         "incubating"
     );
     assert_eq!(
@@ -249,7 +249,7 @@ fn timeout_contract_is_synchronous_and_excluded_from_the_release_projection() {
     assert!(validator.is_valid(&response));
     response["expires_at"] = json!(90);
     assert!(!validator.is_valid(&response));
-    let release = m1_sdk_openapi_value();
+    let release = stable_openapi_value();
     assert!(release["paths"].get(path).is_none());
     assert!(
         release["components"]["schemas"]
@@ -265,7 +265,7 @@ fn timeout_contract_is_synchronous_and_excluded_from_the_release_projection() {
 
 #[test]
 fn reference_examples_match_their_schemas() {
-    let spec = m1_sdk_openapi_value();
+    let spec = stable_openapi_value();
     for (path, schema) in [
         ("/sandboxes", "CreateSandboxRequest"),
         ("/sandboxes/{sandbox_id}/commands", "CreateCommandRequest"),
@@ -465,7 +465,7 @@ fn sandbox_create_schema_tracks_public_wire_parsing() {
     }
 }
 
-fn m1_contract(spec: &Value) -> Value {
+fn stable_contract(spec: &Value) -> Value {
     // The projection prunes unreferenced components, so the served document is
     // itself the frozen schema set. Recomputing the reference closure here would
     // only restate `retain_referenced_schemas`.
@@ -502,29 +502,29 @@ fn m1_contract(spec: &Value) -> Value {
 
 #[test]
 fn contract_freeze_ignores_response_samples_but_keeps_schema_constraints() {
-    let spec = m1_sdk_openapi_value();
-    let contract = m1_contract(&spec);
+    let spec = stable_openapi_value();
+    let contract = stable_contract(&spec);
     let response =
         "/paths/~1operations~1{operation_id}/get/responses/400/content/application~1json";
     let mut documented = spec.clone();
     let media = documented.pointer_mut(response).unwrap();
     media["examples"] = json!({"another_sample": {"value": {"code": "invalid_request"}}});
     media["example"] = json!({"code": "invalid_request"});
-    assert_eq!(m1_contract(&documented), contract);
+    assert_eq!(stable_contract(&documented), contract);
 
     let mut changed_response = spec.clone();
     changed_response.pointer_mut(response).unwrap()["schema"] = json!({"type": "string"});
-    assert_ne!(m1_contract(&changed_response), contract);
+    assert_ne!(stable_contract(&changed_response), contract);
 
     let mut changed_vocabulary = spec.clone();
     changed_vocabulary["components"]["schemas"]["PublicErrorCode"]["examples"] =
         json!(["different_code"]);
-    assert_ne!(m1_contract(&changed_vocabulary), contract);
+    assert_ne!(stable_contract(&changed_vocabulary), contract);
 
     let mut changed_property = spec.clone();
     changed_property["components"]["schemas"]["PublicErrorEnvelope"]["properties"]["examples"] =
         json!({"type": "string"});
-    assert_ne!(m1_contract(&changed_property), contract);
+    assert_ne!(stable_contract(&changed_property), contract);
 }
 
 /// Canonicalizes map order so the freeze records the contract rather than the
@@ -550,12 +550,12 @@ fn canonicalize_key_order(value: &Value) -> Value {
     }
 }
 
-/// The M1 document is what SDKs generate from, so it has to be self-contained
+/// The stable document is what SDKs generate from, so it has to be self-contained
 /// and free of incubating surface: every `$ref` must resolve inside it, and no
 /// schema may survive that nothing reaches.
 #[test]
-fn m1_openapi_components_are_exactly_the_reachable_closure() {
-    let spec = m1_sdk_openapi_value();
+fn stable_openapi_components_are_exactly_the_reachable_closure() {
+    let spec = stable_openapi_value();
     let schemas = spec["components"]["schemas"]
         .as_object()
         .expect("component schemas should be an object");
@@ -567,7 +567,7 @@ fn m1_openapi_components_are_exactly_the_reachable_closure() {
     let present = schemas.keys().cloned().collect::<BTreeSet<_>>();
     assert_eq!(
         reachable, present,
-        "M1 components must contain exactly the schemas the document reaches"
+        "Stable document components must contain exactly the schemas the document reaches"
     );
 }
 
@@ -577,7 +577,7 @@ fn sandbox_idle_response_fields_are_nullable_incubating_and_extensible() {
     let schema = &spec["components"]["schemas"]["PublicSandbox"];
     for field in ["expires_at", "idle_timeout", "idle_action"] {
         assert_eq!(
-            schema["properties"][field][pplx_space_public_api::routes::M1_STATUS_EXTENSION],
+            schema["properties"][field][pplx_space_public_api::routes::STATUS_EXTENSION],
             "incubating",
         );
     }
@@ -604,7 +604,7 @@ fn a_finished_operation_on_an_accepted_mutation_is_optional_and_incubating() {
     let spec = public_openapi_value();
     let schema = &spec["components"]["schemas"]["SandboxOperationResponse"];
     assert_eq!(
-        schema["properties"]["operation"][pplx_space_public_api::routes::M1_STATUS_EXTENSION],
+        schema["properties"]["operation"][pplx_space_public_api::routes::STATUS_EXTENSION],
         "incubating"
     );
     assert!(
@@ -653,7 +653,7 @@ fn sandbox_idle_create_fields_are_optional_and_actions_are_closed_on_input() {
     let schema = &spec["components"]["schemas"]["CreateSandboxRequest"];
     for field in ["idle_timeout", "idle_action"] {
         assert_eq!(
-            schema["properties"][field][pplx_space_public_api::routes::M1_STATUS_EXTENSION],
+            schema["properties"][field][pplx_space_public_api::routes::STATUS_EXTENSION],
             "incubating"
         );
         assert!(
@@ -682,8 +682,8 @@ fn sandbox_idle_create_fields_are_optional_and_actions_are_closed_on_input() {
 }
 
 #[test]
-fn m1_operation_results_are_generator_safe_tagged_variants() {
-    let spec = m1_sdk_openapi_value();
+fn stable_operation_results_are_generator_safe_tagged_variants() {
+    let spec = stable_openapi_value();
     let variants = spec["components"]["schemas"]["PublicOperationResult"]["oneOf"]
         .as_array()
         .expect("PublicOperationResult should be a tagged union");
@@ -1039,12 +1039,12 @@ fn component_validator(spec: &Value, name: &str) -> Validator {
 fn supported_success_examples_and_semantics_are_complete() {
     use pplx_space_public_api::routes::{NATIVE_V1_OPERATIONS, STREAM_SESSION_EVENTS};
 
-    let spec = m1_sdk_openapi_value();
+    let spec = stable_openapi_value();
     let mut json_responses = 0;
     for route in NATIVE_V1_OPERATIONS
         .iter()
         .copied()
-        .filter(|route| route.status().is_m1_supported())
+        .filter(|route| route.status().is_stable())
     {
         let operation = &spec["paths"][route.relative_path()][route.method().openapi_name()];
         assert!(!operation["description"].as_str().unwrap().is_empty());
@@ -1131,13 +1131,13 @@ fn supported_error_examples_match_envelopes_status_and_retryability() {
         routes::{NATIVE_V1_OPERATIONS, STREAM_SESSION_EVENTS},
     };
 
-    let spec = m1_sdk_openapi_value();
+    let spec = stable_openapi_value();
     let public_validator = component_validator(&spec, "PublicErrorEnvelope");
     let data_validator = component_validator(&spec, "DataPlaneHttpErrorEnvelope");
     for operation in NATIVE_V1_OPERATIONS
         .iter()
         .copied()
-        .filter(|operation| operation.status().is_m1_supported())
+        .filter(|operation| operation.status().is_stable())
     {
         let responses = spec["paths"][operation.relative_path()][operation.method().openapi_name()]
             ["responses"]
@@ -1262,13 +1262,13 @@ fn assert_local_references_resolve(document: &Value, value: &Value) {
 
 /// An accepted-but-incomplete mutation is only usable if the caller can learn
 /// how it ended, and `getOperation` is the only mechanism for that. It is
-/// filtered out of the M1 document while incubating, so promoting a `202`
+/// filtered out of the stable document while incubating, so promoting a `202`
 /// operation without it would ship an SDK that can start work it cannot
 /// observe. Enforced here rather than remembered, because the lifecycle actions
 /// promoted later are all `202` too.
 #[test]
-fn m1_accepted_operations_have_a_supported_completion_path() {
-    let spec = m1_sdk_openapi_value();
+fn stable_accepted_operations_have_a_supported_completion_path() {
+    let spec = stable_openapi_value();
     let accepted = spec["paths"]
         .as_object()
         .expect("paths should be an object")
@@ -1291,8 +1291,8 @@ fn m1_accepted_operations_have_a_supported_completion_path() {
         accepted.is_empty()
             || pplx_space_public_api::routes::GET_OPERATION
                 .status()
-                .is_m1_supported(),
-        "M1 exposes {accepted:?}, which are accepted asynchronously, but getOperation is not M1-supported"
+                .is_stable(),
+        "The stable document exposes {accepted:?}, which are accepted asynchronously, but getOperation is not stable"
     );
 }
 
@@ -1319,14 +1319,14 @@ fn every_lifecycle_action_has_a_documented_route() {
     );
 }
 
-/// M1 supports the three recovery verbs and nothing else from the lifecycle
+/// The stable surface supports the three recovery verbs and nothing else from the lifecycle
 /// surface. Pinned because promoting an action is a one-line change whose blast
 /// radius is the frozen contract.
 #[test]
-fn m1_lifecycle_surface_is_pause_suspend_and_wake() {
+fn stable_lifecycle_surface_is_pause_suspend_and_wake() {
     let promoted = pplx_space_public_api::routes::NATIVE_V1_OPERATIONS
         .iter()
-        .filter(|operation| operation.status().is_m1_supported())
+        .filter(|operation| operation.status().is_stable())
         .filter(|operation| operation.path().contains(":"))
         .filter(|operation| operation.path().starts_with("/v1/sandboxes/{sandbox_id}:"))
         .map(|operation| operation.operation_id())

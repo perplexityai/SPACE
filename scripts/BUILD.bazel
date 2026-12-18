@@ -59,7 +59,7 @@ exports_files(
 filegroup(
     name = "kind_host_inputs",
     srcs = [
-        "check-m1-sdk-generation.sh",
+        "check-sdk-generation.sh",
         "lib/space-loop-devices.sh",
         "lib/space-smoke-prereqs.sh",
     ],

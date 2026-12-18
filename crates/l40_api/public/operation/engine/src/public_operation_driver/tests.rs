@@ -17,13 +17,13 @@ fn execution_config_reads_the_dispatchers_settings() {
     assert_eq!(config(&env), OperationExecutionConfig::default());
 
     env.set(CLAIM_STALE_SECS_ENV, "9");
-    env.set(M1_MAX_AGE_ENV, "45");
+    env.set(NATIVE_MAX_AGE_ENV, "45");
     env.set(RETRY_DEFERRAL_ENABLED_ENV, "false");
     assert_eq!(
         config(&env),
         OperationExecutionConfig {
             claim_stale_after: Duration::from_secs(9),
-            m1_max_age: Some(Duration::from_secs(45)),
+            native_max_age: Some(Duration::from_secs(45)),
             defer_retry_waits: false,
             ..OperationExecutionConfig::default()
         }
@@ -31,13 +31,13 @@ fn execution_config_reads_the_dispatchers_settings() {
 
     // Zero turns the deadline off; it never makes a claim stale at once.
     env.set(CLAIM_STALE_SECS_ENV, "0");
-    env.set(M1_MAX_AGE_ENV, "0");
+    env.set(NATIVE_MAX_AGE_ENV, "0");
     assert_eq!(config(&env).claim_stale_after, DEFAULT_CLAIM_STALE_AFTER);
-    assert_eq!(config(&env).m1_max_age, None);
+    assert_eq!(config(&env).native_max_age, None);
 
     for malformed in ["", "soon", "-1"] {
         env.set(CLAIM_STALE_SECS_ENV, malformed);
-        env.set(M1_MAX_AGE_ENV, malformed);
+        env.set(NATIVE_MAX_AGE_ENV, malformed);
         env.set(RETRY_DEFERRAL_ENABLED_ENV, malformed);
         assert_eq!(
             config(&env),
@@ -156,7 +156,7 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
                 let exhausted = run(&store, claim, exhausted, executed(OperationState::Queued));
                 let claim = claimed(&store, wake, "sbx_passes_its_deadline").await?;
                 let overdue = OperationExecutionConfig {
-                    m1_max_age: Some(Duration::ZERO),
+                    native_max_age: Some(Duration::ZERO),
                     ..config
                 };
                 let overdue = run(&store, claim, overdue, executed(OperationState::Queued));

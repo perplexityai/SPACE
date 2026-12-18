@@ -22,7 +22,7 @@ const operations = Object.entries(spec.paths).flatMap(([path, item]) =>
 assert.equal(spec.openapi, '3.1.0');
 assert.ok(operations.length);
 assert.equal(new Set(operations.map(op => op.operationId)).size, operations.length);
-for (const op of operations) assert.equal(op['x-space-m1-status'], 'm1-supported');
+for (const op of operations) assert.equal(op['x-space-status'], 'stable');
 
 // Refuse unresolved or external references; browsing never fetches schemas.
 function checkRefs(value) {
@@ -126,7 +126,7 @@ const options = JSON.parse(readFileSync(resolve(here, 'redoc-options.json')));
 // in the field description; the downloaded document remains byte-identical.
 function annotateBounds(value, original) {
   if (!value || typeof value !== 'object') return;
-  if (value['x-space-m1-status'] === 'incubating') {
+  if (value['x-space-status'] === 'incubating') {
     value.description = `**Experimental: outside the supported contract.**\n\n${value.description || ''}`;
   }
   for (const key of ['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum']) {

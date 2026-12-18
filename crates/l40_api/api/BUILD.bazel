@@ -694,8 +694,8 @@ space_rust_test(
 )
 
 space_rust_binary(
-    name = "example_m1_openapi",
-    srcs = ["examples/m1_openapi.rs"],
+    name = "example_stable_openapi",
+    srcs = ["examples/stable_openapi.rs"],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
         "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
@@ -824,8 +824,8 @@ space_rust_binary(
         "kubernetes",
         "otel",
     ],
-    crate_name = "m1_openapi",
-    crate_root = "examples/m1_openapi.rs",
+    crate_name = "stable_openapi",
+    crate_root = "examples/stable_openapi.rs",
     edition = "2024",
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",

@@ -14,7 +14,7 @@ run needs, such as cargo-vet and cargo-deny, in the Dockerfile rather than
 installing them in a job.
 
 Every third-party image GitHub CI pulls or builds from is listed in
-`ci/mirrored-images.txt`, pinned by digest: the test containers, the M1 SDK
+`ci/mirrored-images.txt`, pinned by digest: the test containers, the SDK
 check's generator, the Dockerfile bases, the Kind charts' images, and the
 observability backends' images. Main
 pushes copy any new digest
@@ -59,7 +59,7 @@ its own subtree. Containers started through the socket are siblings on the
 Docker host, not children of this cgroup namespace. It runs from the first
 step's binaries through nextest's `--binaries-metadata` and
 `--cargo-metadata`, so it compiles nothing. It first confirms it selects the
-tests the first step listed, runs the M1 generator check, and returns any
+tests the first step listed, runs the SDK generator check, and returns any
 file it created to the runner user on every exit, including one during its
 toolchain preflight. The split keeps ordinary tests from mutating the host by
 accident; it is not a trust boundary. The unprivileged step mounts the whole

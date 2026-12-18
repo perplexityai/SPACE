@@ -160,7 +160,7 @@ async fn a_deferred_operation_past_its_window_fails_with_its_existing_error() ->
     let config = deferral_config();
     let max_age = config
         .execution
-        .m1_max_age
+        .native_max_age
         .expect("default config has an age deadline");
     let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
 
@@ -233,7 +233,7 @@ async fn a_carried_error_joins_the_evidence_of_either_failure() -> TestResult {
     let config = deferral_config();
     let max_age = config
         .execution
-        .m1_max_age
+        .native_max_age
         .expect("default config has an age deadline");
     let window = pplx_space_public_operation_engine::public_operation_driver::DEFERRED_RETRY_WINDOW;
 
@@ -574,7 +574,7 @@ async fn a_native_delete_waits_out_an_upload_without_spending_attempts() -> Test
     Ok(())
 }
 
-/// A native delete that reaches its M1 deadline while still behind an upload
+/// A native delete that reaches its Native deadline while still behind an upload
 /// (here it sat queued past the deadline before its first claim, so its own
 /// wait is still short) fails with the upload conflict, beside the deadline's
 /// own evidence, rather than with an error that hides the cause.
@@ -589,7 +589,7 @@ async fn a_native_delete_at_its_deadline_names_the_upload() -> TestResult {
     let config = deferral_config();
     let max_age = config
         .execution
-        .m1_max_age
+        .native_max_age
         .expect("default config has an age deadline");
 
     aged::operation_created_and_requested_secs_ago(

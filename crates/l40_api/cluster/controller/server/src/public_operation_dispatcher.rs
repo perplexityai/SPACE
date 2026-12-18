@@ -22,8 +22,8 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, PublicErrorCode};
 #[cfg(test)]
 use pplx_space_public_operation_engine::public_operation_driver::{
-    DEFAULT_CLAIM_STALE_AFTER, DEFAULT_M1_MAX_AGE, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_RETRY_AFTER,
-    M1_MAX_AGE_ENV, RETRY_DEFERRAL_ENABLED_ENV,
+    DEFAULT_CLAIM_STALE_AFTER, DEFAULT_MAX_RETRY_ATTEMPTS, DEFAULT_NATIVE_MAX_AGE,
+    DEFAULT_RETRY_AFTER, NATIVE_MAX_AGE_ENV, RETRY_DEFERRAL_ENABLED_ENV,
 };
 use pplx_space_public_operation_engine::public_operation_driver::{
     OperationExecutionConfig, OperationExecutor, claim_renewal_interval,

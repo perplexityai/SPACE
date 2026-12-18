@@ -128,7 +128,7 @@ pub(super) fn insert_success_examples(spec: &mut Value) {
     for route in NATIVE_V1_OPERATIONS
         .iter()
         .copied()
-        .filter(|route| route.status().is_m1_supported() && *route != STREAM_SESSION_EVENTS)
+        .filter(|route| route.status().is_stable() && *route != STREAM_SESSION_EVENTS)
     {
         let responses = spec
             .get_mut("paths")

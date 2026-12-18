@@ -113,7 +113,7 @@ jobs:
           SPACE_KIND_CLUSTER: space-local
           SPACE_CI_IMAGE_MIRROR: ghcr
           SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
-          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics
@@ -165,7 +165,7 @@ jobs:
           SPACE_KIND_TELEMETRY_MODE: off
           SPACE_CI_IMAGE_MIRROR: ghcr
           SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
-          SPACE_M1_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
+          SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles bazel-kind-diagnostics

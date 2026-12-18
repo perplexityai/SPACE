@@ -58,13 +58,13 @@ done
 # reports that must not be reused.
 t="${fixture}/t"
 mkdir -p "${t}/debug/build/a-tool/0123456789abcdef/fingerprint" "${t}/debug/build/a-tool/0123456789abcdef/out" \
-    "${t}/debug/examples" "${t}/debug/build/m1_openapi/0123456789abcdef/out" \
+    "${t}/debug/examples" "${t}/debug/build/stable_openapi/0123456789abcdef/out" \
     "${t}/debug/build/b/0123456789abcdef/out" "${t}/debug/incremental" "${t}/tmp" "${t}/cargo-timings"
 echo out >"${t}/debug/build/a-tool/0123456789abcdef/fingerprint/lib"
 head -c 200000 /dev/urandom >"${t}/debug/build/a-tool/0123456789abcdef/out/tool"
 ln "${t}/debug/build/a-tool/0123456789abcdef/out/tool" "${t}/debug/tool"
-echo ex >"${t}/debug/build/m1_openapi/0123456789abcdef/out/m1_openapi"
-ln "${t}/debug/build/m1_openapi/0123456789abcdef/out/m1_openapi" "${t}/debug/examples/m1_openapi"
+echo ex >"${t}/debug/build/stable_openapi/0123456789abcdef/out/stable_openapi"
+ln "${t}/debug/build/stable_openapi/0123456789abcdef/out/stable_openapi" "${t}/debug/examples/stable_openapi"
 echo stale >"${t}/debug/examples/removed-0123456789abcdef"
 echo script >"${t}/debug/build/b/0123456789abcdef/out/build_script_build"
 ln "${t}/debug/build/b/0123456789abcdef/out/build_script_build" \
@@ -81,7 +81,7 @@ old_ns="$(stat -c %.9Y "${t}/debug/build/a-tool/0123456789abcdef/out/tool")"
 # prepare keeps Cargo's layout only, records HEAD's tree and packs.
 run prepare t "${parts}" >"${tmp_dir}/prepare.log"
 expect_output "${tmp_dir}/prepare.log" "save=true"
-for path in t/debug/tool t/debug/examples/m1_openapi t/debug/examples/removed-0123456789abcdef t/tmp t/run.log t/cargo-timings; do
+for path in t/debug/tool t/debug/examples/stable_openapi t/debug/examples/removed-0123456789abcdef t/tmp t/run.log t/cargo-timings; do
     [ ! -e "${fixture}/${path}" ] || fail "prepare: ${path} was kept"
 done
 [ "$(find "${parts}" -name 'part-*.tar.zst' | wc -l)" -ge 2 ] || fail "prepare: expected several parts"
@@ -120,7 +120,7 @@ expect_output "${tmp_dir}/warm.log" "changed_paths=6"
 [ "$(cat "${t}/debug/build/b/0123456789abcdef/out/build-script-build")" = script ] ||
     fail "warm: a hard-linked build script was not restored"
 [ -s "${t}/.space-target-source/tree" ] || fail "warm: the source record was not restored"
-for path in t/debug/tool t/debug/examples/m1_openapi t/debug/examples/removed-0123456789abcdef; do
+for path in t/debug/tool t/debug/examples/stable_openapi t/debug/examples/removed-0123456789abcdef; do
     [ ! -e "${fixture}/${path}" ] || fail "warm: ${path} came back"
 done
 for path in a/keep.rs b/stay.rs c/sub/x.rs ci/scripts proto/importer.proto; do

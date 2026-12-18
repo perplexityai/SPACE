@@ -91,8 +91,8 @@ space_rust_test(
 )
 
 space_rust_binary(
-    name = "example_m1_openapi",
-    srcs = ["examples/m1_openapi.rs"],
+    name = "example_stable_openapi",
+    srcs = ["examples/stable_openapi.rs"],
     aliases = {
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
         "//crates/l10_foundation/request/id:lib": "pplx_space_request_id",
@@ -100,8 +100,8 @@ space_rust_binary(
         "//crates/l20_domain/public/api:lib": "pplx_space_public_api",
     },
     crate_features = ["default"],
-    crate_name = "m1_openapi",
-    crate_root = "examples/m1_openapi.rs",
+    crate_name = "stable_openapi",
+    crate_root = "examples/stable_openapi.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":lib"],

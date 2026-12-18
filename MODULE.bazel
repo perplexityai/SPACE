@@ -274,7 +274,7 @@ http_file(
     urls = ["https://github.com/DataDog/helm-charts/releases/download/datadog-3.233.0/datadog-3.233.0.tgz"],
 )
 
-# OpenAPI Generator v7.25.0, the release scripts/check-m1-sdk-generation.sh
+# OpenAPI Generator v7.25.0, the release scripts/check-sdk-generation.sh
 # takes as a container image. The digest matches Maven Central's published
 # SHA-1 for the same file (56a9bb79e3bb565f477eddca2c6daa288a9c6f35).
 http_file(

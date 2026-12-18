@@ -96,7 +96,10 @@ fn config_defaults_enabled() {
         config.execution.max_retry_attempts,
         DEFAULT_MAX_RETRY_ATTEMPTS
     );
-    assert_eq!(config.execution.m1_max_age, Some(DEFAULT_M1_MAX_AGE));
+    assert_eq!(
+        config.execution.native_max_age,
+        Some(DEFAULT_NATIVE_MAX_AGE)
+    );
 }
 
 #[test]
@@ -114,19 +117,19 @@ fn tick_defaults_to_25ms_and_the_test_override_takes_whole_seconds() {
 }
 
 #[test]
-fn m1_max_age_env_defaults_and_zero_disables() {
+fn native_max_age_env_defaults_and_zero_disables() {
     let mut env = pplx_space_test_env::TestEnv::default();
     assert_eq!(
         ReconcilerConfig::from_environment(&env)
             .execution
-            .m1_max_age,
+            .native_max_age,
         Some(Duration::from_secs(1_800))
     );
-    env.set(M1_MAX_AGE_ENV, "0");
+    env.set(NATIVE_MAX_AGE_ENV, "0");
     assert_eq!(
         ReconcilerConfig::from_environment(&env)
             .execution
-            .m1_max_age,
+            .native_max_age,
         None
     );
 }
@@ -743,8 +746,8 @@ async fn tick_does_not_exhaust_workflow_progress_requeues() -> TestResult {
 }
 
 #[tokio::test]
-async fn expired_native_m1_requeues_fail_with_evidence() -> TestResult {
-    for (reason, message, m1_max_age, expected_duration) in [
+async fn expired_native_requeues_fail_with_evidence() -> TestResult {
+    for (reason, message, native_max_age, expected_duration) in [
         (
             PublicOperationRequeueReason::WorkflowProgress,
             "sandbox workflow is still converging",
@@ -754,19 +757,19 @@ async fn expired_native_m1_requeues_fail_with_evidence() -> TestResult {
         (
             PublicOperationRequeueReason::ActivationBackpressure,
             "cluster admission rate limited",
-            DEFAULT_M1_MAX_AGE,
+            DEFAULT_NATIVE_MAX_AGE,
             "30m",
         ),
         (
             PublicOperationRequeueReason::TransientFailure,
             "node call temporarily unavailable",
-            DEFAULT_M1_MAX_AGE,
+            DEFAULT_NATIVE_MAX_AGE,
             "30m",
         ),
     ] {
         assert_deadline_failure(
             FixedExecutor::requeue(&[OperationKind::WakeSandbox], reason, message),
-            m1_max_age,
+            native_max_age,
             expected_duration,
         )
         .await?;
@@ -775,7 +778,7 @@ async fn expired_native_m1_requeues_fail_with_evidence() -> TestResult {
 }
 
 #[tokio::test]
-async fn backdated_fork_and_admin_operations_remain_outside_m1_deadline() -> TestResult {
+async fn backdated_fork_and_admin_operations_remain_outside_native_deadline() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
@@ -829,7 +832,7 @@ async fn backdated_fork_and_admin_operations_remain_outside_m1_deadline() -> Tes
 }
 
 #[tokio::test]
-async fn success_after_native_m1_age_threshold_still_wins() -> TestResult {
+async fn success_after_native_age_threshold_still_wins() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
@@ -1076,7 +1079,7 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
 
 async fn assert_deadline_failure(
     executor: FixedExecutor,
-    m1_max_age: Duration,
+    native_max_age: Duration,
     expected_duration: &str,
 ) -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
@@ -1089,13 +1092,13 @@ async fn assert_deadline_failure(
         OrgId::from_uuid(org_id),
         ApiProduct::Native,
         OperationKind::WakeSandbox,
-        "sbx_expired_m1",
+        "sbx_expired_native",
     )
     .await?;
     let config = ReconcilerConfig {
         execution: OperationExecutionConfig {
             max_retry_attempts: 10,
-            m1_max_age: Some(m1_max_age),
+            native_max_age: Some(native_max_age),
             ..single_claim_config().execution
         },
         ..single_claim_config()
@@ -1170,7 +1173,7 @@ async fn assert_deadline_failure(
         "operation_id": operation_id.to_string(),
         "kind": OperationKind::WakeSandbox.as_str(),
         "reason": "operation_deadline_exceeded",
-        "max_age_seconds": m1_max_age.as_secs(),
+        "max_age_seconds": native_max_age.as_secs(),
         "last_requeue_reason": executor.requeue_reason.as_str(),
         "last_progress_message": executor.progress_message,
         "attempts": 1,
@@ -1364,7 +1367,7 @@ impl PublicOperationExecutor for FixedExecutor {
     }
 }
 
-/// Runs `inner` after backdating the operation past the default M1 deadline,
+/// Runs `inner` after backdating the operation past the default Native deadline,
 /// so the deadline passes while the operation runs rather than before its
 /// claim, which would expire it unrun.
 #[derive(Clone)]

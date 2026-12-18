@@ -1,4 +1,4 @@
-"""The M1 conformance check's parsing, error classes, cleanup and SDK scope."""
+"""The SDK conformance check's parsing, error classes, cleanup and SDK scope."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from urllib.error import HTTPError
 import pydantic
 import urllib3
 
-from space_smoke import m1_conformance as m1
+from space_smoke import sdk_conformance
 from space_smoke.runtime import InvariantViolation, ScenarioTimedOut
 
 UPLOAD_CONFLICT = {
@@ -42,8 +42,8 @@ class FakeApiException(Exception):
         self.headers = headers or {}
 
 
-def fake_sdk() -> m1.GeneratedSdk:
-    return m1.GeneratedSdk(
+def fake_sdk() -> sdk_conformance.GeneratedSdk:
+    return sdk_conformance.GeneratedSdk(
         ApiClient=lambda configuration: SimpleNamespace(configuration=configuration),
         Configuration=lambda host, access_token: SimpleNamespace(host=host),
         DefaultApi=lambda client: mock.Mock(),
@@ -54,8 +54,8 @@ def fake_sdk() -> m1.GeneratedSdk:
     )
 
 
-def conformance() -> m1.M1Conformance:
-    return m1.M1Conformance(
+def conformance() -> sdk_conformance.SdkConformance:
+    return sdk_conformance.SdkConformance(
         fake_sdk(),
         api_url="http://127.0.0.1:8080",
         data_plane_url="http://127.0.0.1:8090",
@@ -101,7 +101,7 @@ class SseParsingTest(unittest.TestCase):
             b"\n",
         ]
         self.assertEqual(
-            list(m1.iter_sse_events(stream)),
+            list(sdk_conformance.iter_sse_events(stream)),
             [
                 {"event": None, "id": None, "data": {"type": "attached"}},
                 {"event": "stdout", "id": 7, "data": {"type": "stdout"}},
@@ -121,11 +121,11 @@ class OperationInventoryTest(unittest.TestCase):
         return {"paths": paths}
 
     def test_exactly_the_release_operations_pass(self) -> None:
-        m1.check_operations(self.document(set(m1.EXPECTED_OPERATIONS)))
+        sdk_conformance.check_operations(self.document(set(sdk_conformance.EXPECTED_OPERATIONS)))
 
     def test_a_missing_unexpected_or_malformed_operation_is_a_contract_failure(self) -> None:
-        missing = set(m1.EXPECTED_OPERATIONS) - {("GET", "/sandboxes", "listSandboxes")}
-        extra = set(m1.EXPECTED_OPERATIONS) | {("PATCH", "/sandboxes/{sandbox_id}", "updateSandbox")}
+        missing = set(sdk_conformance.EXPECTED_OPERATIONS) - {("GET", "/sandboxes", "listSandboxes")}
+        extra = set(sdk_conformance.EXPECTED_OPERATIONS) | {("PATCH", "/sandboxes/{sandbox_id}", "updateSandbox")}
         cases: list[tuple[object, str]] = [
             (self.document(missing), "listSandboxes"),
             (self.document(extra), "updateSandbox"),
@@ -137,7 +137,7 @@ class OperationInventoryTest(unittest.TestCase):
         ]
         for document, named in cases:
             with self.subTest(named=named), self.assertRaisesRegex(InvariantViolation, named):
-                m1.check_operations(document)
+                sdk_conformance.check_operations(document)
 
 
 def raised(call: Callable[[], object]) -> BaseException:
@@ -153,7 +153,7 @@ class ErrorClassTest(unittest.TestCase):
 
     def classify(self, error: BaseException) -> BaseException:
         try:
-            with m1.contract_errors(fake_sdk()):
+            with sdk_conformance.contract_errors(fake_sdk()):
                 raise error
         except BaseException as classified:
             return classified
@@ -161,10 +161,10 @@ class ErrorClassTest(unittest.TestCase):
 
     def test_contract_breaks_become_invariant_violations(self) -> None:
         cases = {
-            "malformed SSE data": lambda: list(m1.iter_sse_events([b"data: {no\n", b"\n"])),
-            "non-integer SSE id": lambda: list(m1.iter_sse_events([b"id: x\n", b"data: {}\n", b"\n"])),
-            "missing data_base64": lambda: m1.stdout_of([{"type": "stdout"}]),
-            "invalid data_base64": lambda: m1.stdout_of([{"type": "stdout", "data_base64": "!"}]),
+            "malformed SSE data": lambda: list(sdk_conformance.iter_sse_events([b"data: {no\n", b"\n"])),
+            "non-integer SSE id": lambda: list(sdk_conformance.iter_sse_events([b"id: x\n", b"data: {}\n", b"\n"])),
+            "missing data_base64": lambda: sdk_conformance.stdout_of([{"type": "stdout"}]),
+            "invalid data_base64": lambda: sdk_conformance.stdout_of([{"type": "stdout", "data_base64": "!"}]),
             "process_started without process_id": lambda: [
                 frame["process_id"] for frame in [{"type": "process_started"}]
             ],
@@ -188,9 +188,9 @@ class ErrorClassTest(unittest.TestCase):
             ConnectionResetError(),
             TimeoutError("operation did not complete"),
             ScenarioTimedOut("scenario execution timed out"),
-            m1.GeneratorUnavailable("no image"),
-            m1.GeneratedSdkLocationError("imported from elsewhere"),
-            *(FakeApiException(status) for status in sorted(m1.TRANSIENT_HTTP_STATUSES)),
+            sdk_conformance.GeneratorUnavailable("no image"),
+            sdk_conformance.GeneratedSdkLocationError("imported from elsewhere"),
+            *(FakeApiException(status) for status in sorted(sdk_conformance.TRANSIENT_HTTP_STATUSES)),
             FakeApiException(503, "<html>gateway</html>"),
             FakeApiException(503, envelope("service_unavailable", retryable=True)),
             FakeApiException(429, envelope("rate_limited", retryable=True)),
@@ -253,20 +253,20 @@ class ErrorEnvelopeTest(unittest.TestCase):
     def test_the_served_document_follows_the_same_rule(self) -> None:
         def answering(status: int, body: bytes) -> Callable[..., object]:
             def open_url(request: object, timeout: float) -> object:
-                raise HTTPError("http://api.invalid/openapi-m1.json", status, "error", {}, io.BytesIO(body))  # type: ignore[arg-type]
+                raise HTTPError("http://api.invalid/openapi-stable.json", status, "error", {}, io.BytesIO(body))  # type: ignore[arg-type]
 
             return open_url
 
         with self.assertRaises(HTTPError):
-            m1.fetch_document("http://api.invalid", timeout=1, open_url=answering(503, b"<html>"))
+            sdk_conformance.fetch_document("http://api.invalid", timeout=1, open_url=answering(503, b"<html>"))
         with self.assertRaisesRegex(InvariantViolation, "HTTP 503"):
-            m1.fetch_document(
+            sdk_conformance.fetch_document(
                 "http://api.invalid",
                 timeout=1,
                 open_url=answering(503, json.dumps(envelope("service_unavailable")).encode()),
             )
         with self.assertRaisesRegex(InvariantViolation, "HTTP 404"):
-            m1.fetch_document("http://api.invalid", timeout=1, open_url=answering(404, b""))
+            sdk_conformance.fetch_document("http://api.invalid", timeout=1, open_url=answering(404, b""))
 
 
 class DeleteTest(unittest.TestCase):
@@ -283,7 +283,7 @@ class DeleteTest(unittest.TestCase):
                     operation("failed", **{k: v for k, v in UPLOAD_CONFLICT.items() if k != "state"}),
                     operation("succeeded"),
                 ]
-                with mock.patch.object(m1.time, "sleep"):
+                with mock.patch.object(sdk_conformance.time, "sleep"):
                     check.delete_sandbox(cleanup=cleanup)
                 keys = [call.args[0] for call in check.api.delete_sandbox.call_args_list]
                 self.assertEqual(len(set(keys)), 2)
@@ -319,7 +319,7 @@ class CleanupTest(unittest.TestCase):
         check.api.get_operation.return_value = operation("succeeded")
         with self.assertRaises(InvariantViolation):
             check.run()
-        with mock.patch.object(m1.time, "sleep"):
+        with mock.patch.object(sdk_conformance.time, "sleep"):
             check.cleanup()
         replay = check.api.create_sandbox_without_preload_content.call_args
         self.assertEqual(replay.args[0], check.api.create_sandbox.call_args.args[0])
@@ -371,7 +371,7 @@ class GeneratedSdkScopeTest(unittest.TestCase):
             root = self.write_package(Path(directory))
             (root / "openapi_client" / "models" / "create_sandbox_request.py").unlink()
             with self.assertRaisesRegex(InvariantViolation, "ModuleNotFoundError"):
-                with m1.generated_sdk(root):
+                with sdk_conformance.generated_sdk(root):
                     pass
             self.assertNotIn("openapi_client", sys.modules)
 
@@ -379,16 +379,16 @@ class GeneratedSdkScopeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = self.write_package(Path(directory))
             elsewhere = SimpleNamespace(__file__="/elsewhere/openapi_client/__init__.py")
-            with mock.patch.object(m1.importlib, "import_module", return_value=elsewhere):
-                with self.assertRaises(m1.GeneratedSdkLocationError):
-                    with m1.generated_sdk(root):
+            with mock.patch.object(sdk_conformance.importlib, "import_module", return_value=elsewhere):
+                with self.assertRaises(sdk_conformance.GeneratedSdkLocationError):
+                    with sdk_conformance.generated_sdk(root):
                         pass
 
     def test_a_client_whose_construction_changed_is_a_contract_failure(self) -> None:
         sdk = fake_sdk()
-        changed = m1.GeneratedSdk(**{**sdk.__dict__, "Configuration": lambda: SimpleNamespace()})
+        changed = sdk_conformance.GeneratedSdk(**{**sdk.__dict__, "Configuration": lambda: SimpleNamespace()})
         with self.assertRaisesRegex(InvariantViolation, "TypeError"):
-            m1.M1Conformance(
+            sdk_conformance.SdkConformance(
                 changed,
                 api_url="http://127.0.0.1:8080",
                 data_plane_url="http://127.0.0.1:8090",
@@ -406,14 +406,14 @@ class GeneratedSdkScopeTest(unittest.TestCase):
             sys.modules, {"openapi_client": prior}
         ):
             root = self.write_package(Path(directory))
-            with m1.generated_sdk(root) as sdk:
+            with sdk_conformance.generated_sdk(root) as sdk:
                 self.assertTrue(issubclass(sdk.ApiException, Exception))
                 self.assertIsNot(sys.modules["openapi_client"], prior)
             self.assertIs(sys.modules["openapi_client"], prior)
             self.assertNotIn("openapi_client.exceptions", sys.modules)
             self.assertEqual(sys.path, path)
 
-            with self.assertRaises(RuntimeError), m1.generated_sdk(root):
+            with self.assertRaises(RuntimeError), sdk_conformance.generated_sdk(root):
                 raise RuntimeError("the run failed")
             self.assertIs(sys.modules["openapi_client"], prior)
             self.assertEqual(
@@ -425,7 +425,7 @@ class GeneratedSdkScopeTest(unittest.TestCase):
 class GenerationTest(unittest.TestCase):
     def generate(
         self, script: str, *, timeout: float = 30
-    ) -> tuple[m1.Generation | None, BaseException | None, list[int]]:
+    ) -> tuple[sdk_conformance.Generation | None, BaseException | None, list[int]]:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fake = root / "generate.sh"
@@ -434,13 +434,13 @@ class GenerationTest(unittest.TestCase):
             output = root / "generated"
             output.mkdir()
             with (
-                mock.patch.object(m1, "GENERATION_SCRIPT", fake),
-                mock.patch.object(m1, "_GENERATION_GRACE_SECONDS", 0.5),
-                mock.patch.object(m1, "remove_generator_containers") as remove,
+                mock.patch.object(sdk_conformance, "GENERATION_SCRIPT", fake),
+                mock.patch.object(sdk_conformance, "_GENERATION_GRACE_SECONDS", 0.5),
+                mock.patch.object(sdk_conformance, "remove_generator_containers") as remove,
                 mock.patch.dict(os.environ, {"CHILD_PID_FILE": str(pid_file)}),
             ):
                 try:
-                    result, error = m1.generate_sdk(root / "spec.json", output, timeout=timeout, label="k=v"), None
+                    result, error = sdk_conformance.generate_sdk(root / "spec.json", output, timeout=timeout, label="k=v"), None
                 except BaseException as raised_error:
                     result, error = None, raised_error
             remove.assert_called_once_with("k=v", strict=False)
@@ -458,7 +458,7 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(alive, [], "a generator child outlived generate_sdk")
 
     def test_exit_statuses_separate_contract_breaks_from_an_unavailable_generator(self) -> None:
-        for status, expected in ((0, None), (1, InvariantViolation), (m1.GENERATOR_UNAVAILABLE, m1.GeneratorUnavailable)):
+        for status, expected in ((0, None), (1, InvariantViolation), (sdk_conformance.GENERATOR_UNAVAILABLE, sdk_conformance.GeneratorUnavailable)):
             with self.subTest(status=status):
                 result, error, _ = self.generate(f"echo generated\nexit {status}\n")
                 assert result is not None and error is None
@@ -483,8 +483,8 @@ class GenerationTest(unittest.TestCase):
             """,
             timeout=1,
         )
-        self.assertIsInstance(error, m1.GenerationTimedOut)
-        assert isinstance(error, m1.GenerationTimedOut)
+        self.assertIsInstance(error, sdk_conformance.GenerationTimedOut)
+        assert isinstance(error, sdk_conformance.GenerationTimedOut)
         self.assertEqual(error.output, "started\n")
         self.assertEqual(len(children), 2)
         self.assert_ended(children)

@@ -458,9 +458,9 @@ pub fn internal_router() -> Router<AppState> {
 pub const PUBLIC_API_SHARED_ROOT: &str = "/api/v1";
 pub const E2B_API_PATH_ROOT: &str = "/e2b/api";
 
-/// Returns the same M1 OpenAPI document served at `/openapi-m1.json`.
-pub fn m1_openapi_document() -> serde_json::Value {
-    public_docs::m1_sdk_openapi_value()
+/// Returns the same stable OpenAPI document served at `/openapi-stable.json`.
+pub fn stable_openapi_document() -> serde_json::Value {
+    public_docs::stable_openapi_value()
 }
 
 /// Native public API route tree.
@@ -478,8 +478,8 @@ pub fn public_api_router(state: AppState) -> Router<AppState> {
             axum::routing::get(public_docs::openapi_json),
         )
         .route(
-            "/openapi-m1.json",
-            axum::routing::get(public_docs::m1_openapi_json),
+            "/openapi-stable.json",
+            axum::routing::get(public_docs::stable_openapi_json),
         )
         .route(
             "/openapi-full.json",
@@ -494,8 +494,8 @@ pub fn public_api_router(state: AppState) -> Router<AppState> {
             axum::routing::get(public_docs::openapi_json),
         )
         .route(
-            "/api/openapi-m1.json",
-            axum::routing::get(public_docs::m1_openapi_json),
+            "/api/openapi-stable.json",
+            axum::routing::get(public_docs::stable_openapi_json),
         )
         .route(
             "/api/openapi-full.json",

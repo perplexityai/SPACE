@@ -7,7 +7,7 @@
 # which decides how target/buildkite-tests is built (see rust-target-cache.sh
 # and "Name the Cargo target directory" in .github/workflows/common-ci.yml).
 # Nothing here may build in that directory except through a function defined
-# there, as the doctests and the M1 gate do. The feature-isolation checks build
+# there, as the doctests and the SDK gate do. The feature-isolation checks build
 # in their own directory, which is never cached.
 
 # Non-default feature configurations, each pinned to the one package whose
@@ -228,8 +228,8 @@ run_timed_side_check() {
 }
 
 # Runs beside nextest, after the test build, with its output captured by the
-# caller. Two lanes run at the same time: the doctests followed by the M1 gate,
-# and the feature-isolation checks. The M1 gate waits because it builds in the
+# caller. Two lanes run at the same time: the doctests followed by the SDK gate,
+# and the feature-isolation checks. The SDK gate waits because it builds in the
 # test build's directory: started at once, its build and the doctests' would
 # hold that directory's lock for seconds while nextest's own build waits for
 # it. The feature-isolation checks build in their own. Each lane takes about as
@@ -246,7 +246,7 @@ run_side_checks() {
     local -x NEXTEST_PROFILE=side-checks
     local isolation_job
     local doctest_status=0
-    local m1_status=0
+    local sdk_status=0
     local isolation_status=0
     run_timed_side_check run_feature_isolation_checks \
         >"${target_dir}/side-feature-isolation.log" 2>&1 &
@@ -254,14 +254,14 @@ run_side_checks() {
     run_timed_side_check run_workspace_doctests "${target_dir}" \
         >"${target_dir}/side-doctests.log" 2>&1 &
     wait "$!" || doctest_status=$?
-    run_timed_side_check run_m1_sdk_check "${target_dir}" \
-        >"${target_dir}/side-m1.log" 2>&1 &
-    wait "$!" || m1_status=$?
+    run_timed_side_check run_sdk_check "${target_dir}" \
+        >"${target_dir}/side-sdk.log" 2>&1 &
+    wait "$!" || sdk_status=$?
     wait "${isolation_job}" || isolation_status=$?
-    cat "${target_dir}/side-doctests.log" "${target_dir}/side-m1.log" \
+    cat "${target_dir}/side-doctests.log" "${target_dir}/side-sdk.log" \
         "${target_dir}/side-feature-isolation.log"
     local status
-    for status in "${doctest_status}" "${m1_status}" "${isolation_status}"; do
+    for status in "${doctest_status}" "${sdk_status}" "${isolation_status}"; do
         if [ "${status}" -ne 0 ]; then
             return "${status}"
         fi

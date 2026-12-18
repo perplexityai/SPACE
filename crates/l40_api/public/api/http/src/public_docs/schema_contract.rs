@@ -142,7 +142,7 @@ pub(super) fn insert_command_event_stream_schema(spec: &mut Value) {
     );
 }
 
-pub(super) fn insert_generated_m1_schemas(spec: &mut Value) {
+pub(super) fn insert_generated_stable_schemas(spec: &mut Value) {
     let settings = schemars::generate::SchemaSettings::draft2020_12().with(|settings| {
         settings.definitions_path = "/components/schemas".into();
         settings.meta_schema = None;
@@ -356,7 +356,7 @@ pub fn collect_component_schema_references(value: &Value, names: &mut BTreeSet<S
 ///
 /// Component schemas are shared across the whole native surface, so a
 /// projection that retains only some paths still carries every schema. A
-/// generator run against the M1 document would then emit models for the
+/// generator run against the stable document would then emit models for the
 /// incubating surface the projection exists to exclude.
 pub(super) fn retain_referenced_schemas(spec: &mut Value) {
     let mut reachable = BTreeSet::new();
