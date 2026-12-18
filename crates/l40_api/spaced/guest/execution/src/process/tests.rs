@@ -1589,7 +1589,7 @@ async fn wait_for_permits(semaphore: &Semaphore, permits: usize, what: &str) {
 // as under guest memory pressure, used to keep both admissions until the
 // kernel let them go, and refused every later start (a reconnect included)
 // with RESOURCE_EXHAUSTED for as long as that took. Past the hold limit they
-// trade their slots for detached-start slots and carry on, so a later start
+// trade their slots for their start slots and carry on, so a later start
 // is admitted.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1676,94 +1676,112 @@ async fn starts_stalled_in_spawn_release_admission_at_the_hold_limit() {
     shut_down(&service).await;
 }
 
-// Starts that carry on past the hold limit are capped: with one detached
-// slot left, only one of two stalled starts gives up its payload slots, the
-// other keeps them, and admission refuses again once a third start stalls.
+// Starts in flight are capped when they are admitted, not when they reach the
+// hold limit. With one start slot left, one start stalls and gives up its
+// payload slots at the hold limit; the next start is refused at once and
+// keeps none, so payload admission stays open for every other process RPC.
+// Before this, starts past the cap kept their payload slots and refused
+// input, signals and reads until the kernel let them go.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_detached_start_cap_keeps_admission_with_starts_past_it() {
+async fn starts_past_the_start_cap_are_refused_without_keeping_admission() {
     use pplx_space_spaced_guest_protocol::process_limits;
     let (service, placement) = stalled_placement_service();
-    let detached = service.inner.start_admission.detached_starts.clone();
-    let _taken = detached
+    let starts = service.inner.start_admission.starts.clone();
+    let _taken = starts
         .clone()
-        .try_acquire_many_owned(detached.available_permits() as u32 - 1)
-        .expect("leave one detached slot");
-    let start = |key: &'static str| {
-        let service = service.clone();
-        tokio::spawn(async move {
-            Process::start(
-                &service,
-                Request::new(StartRequest {
-                    command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
-                    idempotency_key: Some(key.into()),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map(drop)
-        })
-    };
-    let wait_for_owners = |owners: usize| {
-        let service = service.clone();
-        async move {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while service.inner.processes.records.len() < owners {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("starts reach their owners");
-        }
-    };
-    let stalled = [start("stalled-1"), start("stalled-2")];
-    wait_for_owners(2).await;
-    let slots = &service.inner.process_payload_slots;
-    // The exchange takes the detached slot before it returns the payload
-    // slots, so once these are back the detached slot is taken.
-    wait_for_permits(
-        slots,
-        process_limits::START_PAYLOAD_SLOTS as usize,
-        "one start returns its payload slots at the hold limit",
-    )
-    .await;
-    assert_eq!(
-        detached.available_permits(),
-        0,
-        "the detached slot is taken"
-    );
-    assert_eq!(
-        slots.available_permits(),
-        process_limits::START_PAYLOAD_SLOTS as usize,
-        "the start past the detached cap keeps its payload slots"
-    );
-
-    let third = start("third");
-    wait_for_owners(3).await;
-    let refused = Process::start(
-        &service,
+        .try_acquire_many_owned(starts.available_permits() as u32 - 1)
+        .expect("leave one start slot");
+    let start_request = |key: &'static str| {
         Request::new(StartRequest {
             command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
-            idempotency_key: Some("refused".into()),
+            idempotency_key: Some(key.into()),
             ..Default::default()
-        }),
-    )
-    .await
-    .map(drop)
-    .expect_err("admission refuses once the detached cap is reached");
+        })
+    };
+    let stalled = tokio::spawn({
+        let service = service.clone();
+        async move {
+            Process::start(&service, start_request("stalled"))
+                .await
+                .map(drop)
+        }
+    });
+    wait_for_start_owner(&service).await;
+    assert_eq!(
+        starts.available_permits(),
+        0,
+        "the stalled start holds the last start slot"
+    );
+
+    let refused = Process::start(&service, start_request("refused"))
+        .await
+        .map(drop)
+        .expect_err("a start past the start cap is refused");
     assert_eq!(
         refused.code(),
         tonic::Code::ResourceExhausted,
         "{refused:?}"
     );
+    assert!(
+        refused.message().contains("process starts exhausted"),
+        "{refused:?}"
+    );
+
+    let slots = &service.inner.process_payload_slots;
+    wait_for_permits(
+        slots,
+        process_limits::PAYLOAD_SLOTS,
+        "the stalled start returns its payload slots at the hold limit and the refused one keeps none",
+    )
+    .await;
+    assert!(
+        !stalled.is_finished(),
+        "the start is still stalled in spawn"
+    );
+    assert_eq!(
+        starts.available_permits(),
+        0,
+        "the stalled start keeps its start slot"
+    );
 
     placement.release();
-    for start in stalled.into_iter().chain([third]) {
-        start
-            .await
-            .unwrap()
-            .expect("a stalled start completes once its spawn resumes");
+    stalled
+        .await
+        .unwrap()
+        .expect("the stalled start completes once its spawn resumes");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while starts.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the finished start returns its start slot");
+    shut_down(&service).await;
+}
+
+// A start that finishes inside the hold limit returns its start slot with it,
+// so fast starts never count against starts that stall.
+#[tokio::test]
+async fn a_finished_start_returns_its_start_slot() {
+    let service = cancellation_service();
+    let starts = service.inner.start_admission.starts.clone();
+    let before = starts.available_permits();
+    let mut stream = Process::start(
+        &service,
+        Request::new(StartRequest {
+            command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            idempotency_key: Some("finished".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("start")
+    .into_inner();
+    while let Some(event) = stream.next().await {
+        event.expect("start event");
     }
+    assert_eq!(starts.available_permits(), before, "the start slot is back");
     shut_down(&service).await;
 }
 
