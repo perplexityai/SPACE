@@ -381,10 +381,7 @@ impl Drop for Unbind {
 
 #[cfg(target_os = "linux")]
 struct BusyCloseFixture {
-    // Dropped before `_temp` so the shared bind mount detaches before the
-    // backing directory is removed.
     _unbind: Option<Unbind>,
-    _temp: tempfile::TempDir,
     sandbox_id: SandboxId,
     mapper: String,
     backing_path: PathBuf,
@@ -396,11 +393,9 @@ struct BusyCloseFixture {
 #[cfg(target_os = "linux")]
 impl Drop for BusyCloseFixture {
     fn drop(&mut self) {
-        // Detach the volume mount in-process before `_unbind` and `_temp`
-        // drop. Kernel-global dm-crypt mapper recovery runs in the parent
-        // isolation harness after draining this child's process group so no
-        // child-side cleanup subprocess can escape the group or race parent
-        // teardown.
+        // Detach the volume mount in-process before `_unbind` drops. The parent
+        // isolation harness drains the child process group, cleans dm-crypt
+        // mappings, and only then removes the retained workdir.
         let _ = nix::mount::umount2(&self.mount_dir, nix::mount::MntFlags::MNT_DETACH);
     }
 }
@@ -410,8 +405,7 @@ impl BusyCloseFixture {
     fn enter(test_name: &str, shared_parent: bool) -> Option<Self> {
         let (root, sandbox_id) =
             crate::device_backing::tests::enter_isolated_btrfs_test(test_name)?;
-        let temp = tempfile::tempdir_in(root).unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = tempfile::tempdir_in(root).unwrap().keep();
         let unbind = if shared_parent {
             // A shared parent, like node-manager's Bidirectional /space/cache,
             // so the volume mount propagates into a slave namespace.
@@ -443,7 +437,6 @@ impl BusyCloseFixture {
         let memory = mount_dir.join("memory");
         Some(Self {
             _unbind: unbind,
-            _temp: temp,
             sandbox_id,
             mapper,
             backing_path,
@@ -922,8 +915,7 @@ async fn snapshot_volume_uses_direct_io() {
     ) else {
         return;
     };
-    let temp = tempfile::tempdir_in(root).unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = tempfile::tempdir_in(root).unwrap().keep();
     let mapper = mapper_name(&sandbox_id, "snapshot");
     let backing_path = root.join("snapshot.luks");
     let mount_dir = root.join("snapshot-vol");

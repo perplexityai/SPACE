@@ -12,8 +12,7 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
     ) else {
         return;
     };
-    let fixture = tempfile::tempdir_in(root).unwrap();
-    let root = fixture.path().canonicalize().unwrap();
+    let root = tempfile::tempdir_in(root).unwrap().keep();
     let origin = root.join("rootfs.ext4");
     File::create(&origin)
         .unwrap()

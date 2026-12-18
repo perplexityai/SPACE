@@ -934,7 +934,10 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     std::fs::create_dir(&plain).unwrap();
     let pfd = open(&plain);
     mk_sub(&pfd, "live");
-    btrfs::snapshot(&fx.instance(), &pfd, os("ro"), true).unwrap();
+    mk_sub(&pfd, "ro");
+    let rofd = open(&plain.join("ro"));
+    btrfs::snapshot(&fx.instance(), &rofd, os("nested"), true).unwrap();
+    btrfs::set_readonly(&rofd, true).unwrap();
     let (drop_p, live_d, cow) = (
         plain.join("drop.tmp"),
         plain.join("live"),
@@ -953,6 +956,7 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     let nest = |j, p: &Path| refuse_if_booted_for(j, &plain, p);
     let chk = nest(JailRootfs::Resolved(live), &drop_p).unwrap().unwrap();
     assert!(remove_checked(&chk, &drop_p).unwrap() && !drop_p.exists());
+    assert!(btrfs::is_readonly(&rofd).unwrap() && code(del_ok(&plain)) == fp);
     let chk_m = nest(JailRootfs::Resolved(live), &miss).unwrap().unwrap();
     assert!(!remove_checked(&chk_m, &miss).unwrap());
     std::fs::write(&drop_p, b"x").unwrap();
@@ -960,9 +964,8 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     for p in [&live_p, &sib_p, &live_d] {
         assert_eq!(code(nest(JailRootfs::Resolved(live), p)), fp);
     }
-    let unres = JailRootfs::UnresolvedBacking((0, 0), true, Status::failed_precondition("u"));
-    assert_eq!(code(nest(unres, &live_p)), fp);
     rm(&live_d);
+    btrfs::set_readonly(&rofd, false).unwrap();
     rm(&plain.join("ro"));
     std::fs::remove_dir_all(&plain).unwrap();
     btrfs::set_readonly(&ofd, true).unwrap();
@@ -1024,6 +1027,8 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
         let s = sp(&name);
         btrfs::snapshot(&fx.instance(), &fx.snapshots(), os(&name), true).unwrap();
         let chk = refuse_if_booted_at(&jail, &s, sysfs_err).unwrap().unwrap();
+        let unres = read_jail_rootfs(&jail, sysfs_err).unwrap();
+        assert_eq!(code(refuse_if_booted_for(unres, &s, &s.join(ROOTFS))), fp);
         assert_eq!(code(remove_checked(&chk, &s.join(ROOTFS))), fp);
         assert!(s.exists() && del_err(&s).unwrap() && !s.exists(), "{name}");
     }

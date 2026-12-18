@@ -761,8 +761,7 @@ async fn pinned_devices_survive_replacement_and_encrypted_reopen() {
     ) else {
         return;
     };
-    let temp = tempfile::tempdir_in(root).unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = tempfile::tempdir_in(root).unwrap().keep();
     let path = root.join("pinned");
     let backing = Backing::create(&path).unwrap();
     backing.resize(8 * 1024 * 1024).unwrap();
