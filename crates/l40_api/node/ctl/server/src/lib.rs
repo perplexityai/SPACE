@@ -596,9 +596,9 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
         }
         // Before the network-slot capacity: a sandbox pod requests a network
         // slot, so a new node takes none until that capacity is published,
-        // and labeling it first keeps a waiting restore's host-CPU `NotIn`
-        // term able to exclude it. A failed label write still publishes
-        // capacity; the node then reads as unlabeled.
+        // and labeling it first keeps a waiting restore's host-CPU `In` /
+        // `DoesNotExist` constraint able to reject incompatible CPUs. A failed
+        // label write still publishes capacity; the node then reads as unlabeled.
         if let Err(error) = self.reconcile_host_cpu().await {
             tracing::warn!(%error, "local Kubernetes host-cpu reconcile failed");
         }

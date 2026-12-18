@@ -191,11 +191,10 @@ pub const SANDBOX_MEMORY_MIB_RESOURCE: &str = "space.pplx.net/sandbox-memory-mib
 /// published by the node-local controller from `/proc/cpuinfo`.
 ///
 /// A suspend snapshot records the same identity at capture, and a restore pod
-/// for it renders a required `NotIn` term listing every identity the fleet
-/// publishes that can't load it, so kube-scheduler keeps it off hosts known to
-/// have such a CPU. `NotIn` is satisfied by an unlabeled node, like the
-/// exclusions below, so a node node-ctl hasn't labeled yet stays eligible as it
-/// was before the label existed. The API only renders the term while
+/// for it pairs each required term into `HOST_CPU_LABEL In allowed_host_cpus`
+/// OR `HOST_CPU_LABEL DoesNotExist`, admitting compatible and unlabeled nodes
+/// while rejecting incompatible CPUs (including newly joining unseen models).
+/// The API only renders the constraint while
 /// [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`] is on, and once some node
 /// the pod could land on publishes a CPU that can load the snapshot. A node
 /// whose CPU can't be identified carries no label.
@@ -303,12 +302,12 @@ pub const SANDBOX_NODE_SERVICES_READY_AFFINITY_ENV: &str =
     "SPACE_SANDBOX_NODE_SERVICES_READY_AFFINITY";
 pub const DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN: bool = false;
 /// Host-CPU-aware restore placement: when enabled, a restore from a remote
-/// full snapshot whose capture CPU is known renders a required `NotIn` term on
-/// [`HOST_CPU_LABEL`] listing the published CPUs that can't load it, and the
-/// source-aware shortlist drops fallbacks labeled with one of them; local-only
-/// restores are unchanged. Off by default, which places restores exactly as
-/// before the label existed; `SPACE_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED`
-/// enables it.
+/// full snapshot whose capture CPU is known pairs each required term into
+/// [`HOST_CPU_LABEL`] `In allowed_host_cpus` OR `DoesNotExist`, and the
+/// source-aware shortlist drops incompatible labeled fallbacks (capping at 31
+/// fallbacks so rendered terms stay within 64); local-only restores are
+/// unchanged. Off by default, which places restores exactly as before the label
+/// existed; `SPACE_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED` enables it.
 pub const SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV: &str =
     "SPACE_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED";
 pub const DEFAULT_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED: bool = false;
@@ -461,8 +460,8 @@ pub struct SandboxPodConfigValues {
     pub sandbox_memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
     /// Gate on host-CPU-aware restore placement. Like `node_group_placement`
     /// it doesn't reach [`SandboxPodConfig`]: it gates the API's resolution of
-    /// the excluded CPUs, and an empty exclusion is what "gate off" renders
-    /// as. See [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`].
+    /// `allowed_host_cpus`, and an empty list is what "gate off" renders as.
+    /// See [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`].
     pub restore_host_cpu_placement_enabled: bool,
     /// Which unequal host CPUs can load each other's snapshots; consulted
     /// before rendering, like `node_group_placement`. See
@@ -918,8 +917,9 @@ pub enum SandboxPodRequest<'a> {
         preferred_node_name: Option<&'a str>,
         /// Source-aware restore shortlist (source first, then fallback
         /// candidates), rendered under `restore_source_node_hard_pin` as ORed
-        /// required `matchFields: metadata.name` terms — one per node, each
-        /// carrying the shared hard exclusions. Bounding the candidate set to
+        /// required `matchFields: metadata.name` terms — one per node (or two
+        /// when `allowed_host_cpus` is non-empty), each carrying the shared
+        /// hard exclusions. Bounding the candidate set to
         /// well under kube-scheduler's 100-node prefilter floor guarantees
         /// every listed node is *scored*, so the weight-100 preferred source
         /// term wins whenever the source is feasible and a busy source lands
@@ -942,17 +942,19 @@ pub enum SandboxPodRequest<'a> {
         /// evacuation path passes `Some` with the active target cohort's
         /// key+value so evacuated sandboxes land only on the target MNG.
         extra_required_affinity: Option<(&'a str, &'a str)>,
-        /// CPU identities that can't load the restored VM state's capture CPU.
-        /// When non-empty, a required `NotIn` match on [`HOST_CPU_LABEL`]
-        /// listing them is ANDed into every required term, so kube-scheduler
-        /// keeps the pod off hosts known to have one of them. The API passes
-        /// it empty while [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`]
-        /// is off, for a disk-only restore or a fork's disk restore (no vCPU
-        /// state), for a local-only restore (no remote snapshot to read the
-        /// capture CPU from), when the capture CPU is unknown, and whenever no
-        /// node the pod could land on publishes a CPU that can load it; see
-        /// [`HOST_CPU_LABEL`].
-        excluded_host_cpus: &'a [pplx_space_host_cpu::HostCpu],
+        /// CPU identities that can load the restored VM state's capture CPU.
+        /// When non-empty, each required node-selector term is paired into
+        /// `HOST_CPU_LABEL In allowed_host_cpus` OR `HOST_CPU_LABEL DoesNotExist`,
+        /// so kube-scheduler admits only nodes publishing a compatible CPU or
+        /// unlabeled nodes, excluding both already-published incompatible CPUs
+        /// and any newly joining node with an unseen incompatible CPU label. The
+        /// API passes it empty while
+        /// [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`] is off, for a
+        /// disk-only restore or a fork's disk restore (no vCPU state), for a
+        /// local-only restore (no remote snapshot to read the capture CPU from),
+        /// when the capture CPU is unknown, and whenever no node the pod could
+        /// land on publishes a CPU that can load it; see [`HOST_CPU_LABEL`].
+        allowed_host_cpus: &'a [pplx_space_host_cpu::HostCpu],
     },
     Pooled {
         common: SandboxPodCommon<'a>,
@@ -1122,7 +1124,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
         restore_node_shortlist,
         extra_tolerations,
         extra_required_affinity,
-        excluded_host_cpus,
+        allowed_host_cpus,
         pool,
         node_pool,
         prefer_template_cache,
@@ -1171,7 +1173,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
             restore_node_shortlist,
             extra_tolerations,
             extra_required_affinity,
-            excluded_host_cpus,
+            allowed_host_cpus,
         } => {
             debug_assert!(
                 runtime_upgrade.is_none()
@@ -1215,7 +1217,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 restore_node_shortlist,
                 extra_tolerations,
                 extra_required_affinity,
-                excluded_host_cpus,
+                allowed_host_cpus,
                 None,
                 None,
                 true,
@@ -1845,7 +1847,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 preferred_template_label: preferred_template_label.as_deref(),
                 preferred_template_weight: template_cache_preference_weight,
                 extra_required_label: extra_required_affinity,
-                excluded_host_cpus,
+                allowed_host_cpus,
                 // Rendered unconditionally, including for a pre-bound
                 // (`spec.nodeName`) pod. kube-scheduler is skipped there, but
                 // kubelet's own admission re-evaluates `spec.nodeSelector` and
@@ -2091,7 +2093,7 @@ struct SandboxNodeAffinityInput<'a> {
     preferred_template_label: Option<&'a str>,
     preferred_template_weight: i32,
     extra_required_label: Option<(&'a str, &'a str)>,
-    excluded_host_cpus: &'a [pplx_space_host_cpu::HostCpu],
+    allowed_host_cpus: &'a [pplx_space_host_cpu::HostCpu],
     required_node_group_expressions: Vec<NodeSelectorRequirement>,
     /// The bound environment's node label, required in every term.
     required_environment: Option<NodeSelectorRequirement>,
@@ -2110,7 +2112,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         preferred_template_label,
         preferred_template_weight,
         extra_required_label,
-        excluded_host_cpus,
+        allowed_host_cpus,
         required_node_group_expressions,
         required_environment,
         preferred_dedicated_term,
@@ -2137,7 +2139,7 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
         && preferred_source_node_name.is_none()
         && preferred_template_label.is_none()
         && extra_required_label.is_none()
-        && excluded_host_cpus.is_empty()
+        && allowed_host_cpus.is_empty()
         && required_node_group_expressions.is_empty()
         && required_environment.is_none()
         && preferred_dedicated_term.is_none()
@@ -2169,18 +2171,6 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
             values: Some(vec![label_value.to_string()]),
         });
     }
-    if !excluded_host_cpus.is_empty() {
-        match_expressions.push(NodeSelectorRequirement {
-            key: HOST_CPU_LABEL.to_string(),
-            operator: "NotIn".to_string(),
-            values: Some(
-                excluded_host_cpus
-                    .iter()
-                    .map(|host_cpu| host_cpu.as_str().to_string())
-                    .collect(),
-            ),
-        });
-    }
     match_expressions.extend(required_node_group_expressions);
     match_expressions.extend(required_environment);
     if ssd_placement_block {
@@ -2193,10 +2183,36 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
     if node_services_ready_block {
         match_expressions.push(node_services_ready_requirement());
     }
+    // Pair each term into `HOST_CPU_LABEL In allowed` OR `DoesNotExist` so
+    // unlabeled nodes stay eligible while incompatible CPUs — including newly
+    // joining unseen CPUs while a pod waits — are rejected.
+    let expression_variants = if allowed_host_cpus.is_empty() {
+        vec![match_expressions]
+    } else {
+        let mut compatible = match_expressions.clone();
+        compatible.push(NodeSelectorRequirement {
+            key: HOST_CPU_LABEL.to_string(),
+            operator: "In".to_string(),
+            values: Some(
+                allowed_host_cpus
+                    .iter()
+                    .map(|cpu| cpu.as_str().to_string())
+                    .collect(),
+            ),
+        });
+        let mut unlabeled = match_expressions;
+        unlabeled.push(NodeSelectorRequirement {
+            key: HOST_CPU_LABEL.to_string(),
+            operator: "DoesNotExist".to_string(),
+            values: None,
+        });
+        vec![compatible, unlabeled]
+    };
     // Required source-node pin / shortlist. Kubernetes validation restricts a
     // `matchFields: metadata.name` requirement to a single value, so a
-    // multi-node shortlist renders as one ORed term per node — each term
-    // repeating the shared hard exclusions (terms OR, their contents AND).
+    // multi-node shortlist renders as one ORed term per node (two when
+    // `allowed_host_cpus` is non-empty) — each repeating the shared hard
+    // exclusions (terms OR, their contents AND).
     // kube-scheduler's NodeAffinity PreFilter unions the names across terms,
     // so only the listed nodes are evaluated regardless of the adaptive
     // `percentageOfNodesToScore` sample. A node that is full/blocked/gone
@@ -2207,21 +2223,29 @@ fn sandbox_node_affinity(input: SandboxNodeAffinityInput<'_>) -> Option<Affinity
     // expressions do: terms OR, so an exclusion missing from one term would
     // let the pod land on the node through it.
     let node_selector_terms: Vec<NodeSelectorTerm> = if required_source_node_names.is_empty() {
-        vec![NodeSelectorTerm {
-            match_expressions: (!match_expressions.is_empty()).then_some(match_expressions.clone()),
-            match_fields: (!excluded_node_fields.is_empty()).then(|| excluded_node_fields.clone()),
-        }]
+        expression_variants
+            .into_iter()
+            .map(|expressions| NodeSelectorTerm {
+                match_expressions: (!expressions.is_empty()).then_some(expressions),
+                match_fields: (!excluded_node_fields.is_empty())
+                    .then(|| excluded_node_fields.clone()),
+            })
+            .collect()
     } else {
         required_source_node_names
             .iter()
-            .map(|node_name| NodeSelectorTerm {
-                match_expressions: (!match_expressions.is_empty())
-                    .then_some(match_expressions.clone()),
-                match_fields: Some(
+            .flat_map(|node_name| {
+                let match_fields = Some(
                     std::iter::once(node_name_in(node_name))
                         .chain(excluded_node_fields.iter().cloned())
                         .collect(),
-                ),
+                );
+                expression_variants
+                    .iter()
+                    .map(move |expressions| NodeSelectorTerm {
+                        match_expressions: (!expressions.is_empty()).then(|| expressions.clone()),
+                        match_fields: match_fields.clone(),
+                    })
             })
             .collect()
     };

@@ -33,10 +33,10 @@ pub struct SnapshotCaptureHostRow {
 /// immutable `(sandbox_id, local_artifact_id, artifact_kind)` supplies it if
 /// one recorded it. The live uploading node fallback (`source_node_name`) is
 /// withheld when another row for the same immutable artifact names a different
-/// uploader, when the snapshot's recorded `generation` lacks a matching
-/// `sandbox_k8s_executions` row on the uploader's node (covering reuploads
-/// whose original row retention already pruned as well as executions pruned
-/// after a later generation), or for fork snapshots.
+/// uploader, when `generation` is unknown (`NULL`) or lacks a matching
+/// `sandbox_k8s_executions` row on the uploader's node (covering non-vouched
+/// reuploads, reuploads whose original row retention pruned, and pruned
+/// executions), or for fork snapshots.
 pub async fn for_storage_uri(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -77,10 +77,7 @@ pub async fn for_storage_uri(
                 CASE
                     WHEN t.source_node_id IS NOT NULL
                      AND (t.artifact_origin IS NULL OR t.artifact_origin <> 'fork')
-                     AND (
-                         t.generation IS NULL
-                         OR ske.k8s_node_name = nk.k8s_node_name
-                     )
+                     AND ske.k8s_node_name = nk.k8s_node_name
                      AND (
                          t.local_artifact_id IS NULL
                          OR NOT EXISTS (

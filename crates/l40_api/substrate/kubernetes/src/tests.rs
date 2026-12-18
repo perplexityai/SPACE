@@ -6638,7 +6638,7 @@ mod kubernetes_tests {
                     node_group_placement: None,
                     environment: None,
                     client_id: None,
-                    excluded_host_cpus: &[],
+                    allowed_host_cpus: &[],
                 },
                 PodCreateContext::OnDemand,
             );
@@ -6746,7 +6746,7 @@ mod kubernetes_tests {
                     node_group_placement: Some(&placement),
                     environment: None,
                     client_id: None,
-                    excluded_host_cpus: &[],
+                    allowed_host_cpus: &[],
                 },
                 context,
             );
@@ -9419,41 +9419,34 @@ mod kubernetes_tests {
     }
 
     /// The property: the API reads a node's CPU the way kube-scheduler matches
-    /// the `NotIn` term, by the raw label. A label that only matches after
-    /// normalization isn't one the term can exclude, so it reads as unlabeled.
+    /// the `In` term, by the raw label. A label that only matches after
+    /// normalization won't match `In`, so `node_host_cpu` returns `None` and
+    /// `node_matches_allowed_host_cpus` rejects it.
     #[test]
     fn a_non_canonical_host_cpu_label_reads_as_unlabeled() {
         let config = host_cpu_placement_on();
+        let canonical = node_with_host_cpu("canonical", &config, Some(SKYLAKE), false);
+        let uppercase =
+            node_with_host_cpu("uppercase", &config, Some("GenuineIntel-6-85-4"), false);
+        let unlabeled = node_with_host_cpu("unlabeled", &config, None, false);
+        let allowed = [HostCpu::parse(SKYLAKE).unwrap()];
         assert_eq!(
-            node_host_cpu(&node_with_host_cpu(
-                "canonical",
-                &config,
-                Some(SKYLAKE),
-                false
-            ))
-            .as_ref()
-            .map(HostCpu::as_str),
+            node_host_cpu(&canonical).as_ref().map(HostCpu::as_str),
             Some(SKYLAKE)
         );
-        assert_eq!(
-            node_host_cpu(&node_with_host_cpu(
-                "uppercase",
-                &config,
-                Some("GenuineIntel-6-85-4"),
-                false
-            )),
-            None
-        );
+        assert_eq!(node_host_cpu(&uppercase), None);
+        assert!(node_matches_allowed_host_cpus(&canonical, &allowed));
+        assert!(node_matches_allowed_host_cpus(&unlabeled, &allowed));
+        assert!(!node_matches_allowed_host_cpus(&uppercase, &allowed));
     }
 
     const SKYLAKE: &str = "genuineintel-6-85-4";
     const CASCADE_LAKE: &str = "genuineintel-6-85-7";
 
     /// The property: a fallback known to have another CPU must not take one of
-    /// the shortlist's slots. The pod builder ANDs the `host-cpu NotIn`
-    /// exclusion into every ORed term, so such an entry is a term no node
-    /// satisfies, and a list of only those leaves a busy source
-    /// `Unschedulable` instead of re-placed.
+    /// the shortlist's slots. The pod builder pairs every ORed shortlist term
+    /// with `(host-cpu In allowed) OR (host-cpu DoesNotExist)`, so such an
+    /// entry renders unsatisfiable terms and wastes shortlist slots.
     #[tokio::test(flavor = "current_thread")]
     async fn restore_shortlist_drops_fallbacks_on_another_cpu() {
         let config = host_cpu_placement_on();
@@ -9466,7 +9459,7 @@ mod kubernetes_tests {
             true,
             config,
         );
-        let excluded = [HostCpu::parse(SKYLAKE).unwrap()];
+        let allowed = [HostCpu::parse(CASCADE_LAKE).unwrap()];
 
         // Without a requirement every fallback is a candidate, so the
         // exclusions below are the CPU filter's doing.
@@ -9483,25 +9476,42 @@ mod kubernetes_tests {
             );
         }
 
-        let shortlist = substrate.restore_node_shortlist(
-            SandboxId::new(),
-            "source-node",
-            None,
-            None,
-            &excluded,
-        );
+        let shortlist =
+            substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &allowed);
         assert_eq!(shortlist[0], "source-node", "the source stays pinned first");
         assert!(shortlist.iter().any(|node| node == "fallback-same-cpu"));
         assert!(
             !shortlist.iter().any(|node| node == "fallback-other-cpu"),
             "a host on another CPU can't load the snapshot: {shortlist:?}"
         );
-        // `NotIn` passes a node without the label: one node-ctl hasn't
-        // labeled yet stays a fallback, as it was before the label existed.
+        // `In` OR `DoesNotExist` passes a node without the label: one node-ctl
+        // hasn't labeled yet stays a fallback, as it was before the label existed.
         assert!(
             shortlist.iter().any(|node| node == "fallback-unlabeled"),
             "an unlabeled host stays a fallback: {shortlist:?}"
         );
+
+        // A CPU-constrained shortlist caps at 1 source + 31 fallbacks = 32
+        // nodes so expanding each entry into `In` / `DoesNotExist` stays within
+        // the 64-term PodSpec ceiling.
+        let many_config = host_cpu_placement_on();
+        let many_nodes: Vec<Arc<Node>> = (0..40)
+            .map(|i| {
+                node_with_host_cpu(
+                    &format!("cascade-node-{i:02}"),
+                    &many_config,
+                    Some(CASCADE_LAKE),
+                    false,
+                )
+            })
+            .collect();
+        let many = substrate_with_node_cache_and_config(&many_nodes, true, many_config);
+        let capped =
+            many.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &allowed);
+        assert_eq!(capped.len(), 32);
+        let uncapped =
+            many.restore_node_shortlist(SandboxId::new(), "source-node", None, None, &[]);
+        assert_eq!(uncapped.len(), 41);
     }
 
     /// When every host of the capture CPU reads services-not-ready, the
@@ -9548,10 +9558,10 @@ mod kubernetes_tests {
             true,
             config,
         );
-        let excluded = [HostCpu::parse(SKYLAKE).unwrap()];
+        let allowed = [HostCpu::parse(CASCADE_LAKE).unwrap()];
 
         let shortlist =
-            substrate.restore_node_shortlist(SandboxId::new(), "skylake-b", None, None, &excluded);
+            substrate.restore_node_shortlist(SandboxId::new(), "skylake-b", None, None, &allowed);
 
         assert!(
             shortlist.iter().any(|node| node == "cascade-lake-a"),
@@ -9572,7 +9582,7 @@ mod kubernetes_tests {
                 "cascade-lake-source",
                 None,
                 None,
-                &excluded
+                &allowed
             ),
             vec!["cascade-lake-source".to_string()]
         );
@@ -9621,7 +9631,7 @@ mod kubernetes_tests {
             "skylake-b",
             None,
             None,
-            &excluded,
+            &allowed,
         );
         assert!(
             tainted_shortlist
@@ -9677,18 +9687,13 @@ mod kubernetes_tests {
                 .any(|node| node == "cascade-lake-usable"),
             "precondition: unfiltered 63-slot truncation drops cascade-lake-usable"
         );
-        let crowded_shortlist = crowded.restore_node_shortlist(
-            crowded_sandbox_id,
-            "skylake-b",
-            None,
-            None,
-            &excluded,
-        );
+        let crowded_shortlist =
+            crowded.restore_node_shortlist(crowded_sandbox_id, "skylake-b", None, None, &allowed);
         assert!(
             crowded_shortlist
                 .iter()
                 .any(|node| node == "cascade-lake-usable"),
-            "untolerated tainted nodes must not crowd out a usable fallback before 63-slot truncation: {crowded_shortlist:?}"
+            "untolerated tainted nodes must not crowd out a usable fallback before shortlist truncation: {crowded_shortlist:?}"
         );
         assert!(
             !crowded_shortlist
@@ -9698,20 +9703,18 @@ mod kubernetes_tests {
         );
     }
 
-    /// The exclusion lists every other identity the fleet publishes and
-    /// nothing else. An unlabeled node contributes nothing to it, and `NotIn`
-    /// passes a node without the label, so while node-ctl labels the fleet
-    /// gradually (or can't label some node) the unlabeled nodes keep taking
-    /// restores instead of funneling every one onto the few labeled so far.
+    /// The allowed set lists the capture CPU plus any configured loaders and
+    /// nothing else. Rendered as `In` ORed with `DoesNotExist`, unlabeled nodes
+    /// stay eligible while every incompatible labeled CPU — including unseen
+    /// CPU models joining later — is excluded.
     #[tokio::test(flavor = "current_thread")]
-    async fn host_cpu_exclusions_name_only_other_published_cpus() {
+    async fn allowed_host_cpus_name_only_compatible_loaders() {
         let config = host_cpu_placement_on();
         let substrate = substrate_with_node_cache_and_config(
             &[
                 node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
                 node_with_host_cpu("unlabeled-b", &config, None, false),
                 node_with_host_cpu("skylake-c", &config, Some(SKYLAKE), false),
-                node_with_host_cpu("skylake-d", &config, Some(SKYLAKE), false),
             ],
             true,
             config,
@@ -9719,10 +9722,10 @@ mod kubernetes_tests {
         let cascade_lake = HostCpu::parse(CASCADE_LAKE).unwrap();
 
         assert_eq!(
-            substrate.host_cpu_exclusions(Some(&cascade_lake)),
-            vec![HostCpu::parse(SKYLAKE).unwrap()]
+            substrate.allowed_host_cpus(Some(&cascade_lake)),
+            vec![cascade_lake]
         );
-        assert_eq!(substrate.host_cpu_exclusions(None), Vec::<HostCpu>::new());
+        assert_eq!(substrate.allowed_host_cpus(None), Vec::<HostCpu>::new());
     }
 
     fn skylake_loads_on_cascade_lake() -> SandboxPodConfigValues {
@@ -9739,9 +9742,9 @@ mod kubernetes_tests {
     /// restores. In a fleet with no Skylake host, a Skylake snapshot is
     /// constrained (Cascade Lake counts as a host that can take it) only
     /// because of the pair; without it nothing can, and the term is withheld.
-    /// The exclusions follow the same direction: Cascade Lake isn't excluded
-    /// for a Skylake snapshot, while Skylake stays excluded for a Cascade Lake
-    /// one.
+    /// The allowed set follows the same direction: Cascade Lake is allowed for
+    /// a Skylake snapshot, while a Cascade Lake snapshot allows only Cascade
+    /// Lake.
     #[tokio::test(flavor = "current_thread")]
     async fn a_listed_compatible_cpu_takes_the_restore() -> Result<(), BoxError> {
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
@@ -9783,17 +9786,17 @@ mod kubernetes_tests {
             &[SKYLAKE, CASCADE_LAKE, ICE_LAKE],
         );
         assert_eq!(
-            mixed.host_cpu_exclusions(Some(&HostCpu::parse(SKYLAKE).unwrap())),
-            vec![HostCpu::parse(ICE_LAKE).unwrap()],
-            "a Skylake snapshot excludes the unlisted Ice Lake, not Cascade Lake"
+            mixed.allowed_host_cpus(Some(&HostCpu::parse(SKYLAKE).unwrap())),
+            vec![
+                HostCpu::parse(SKYLAKE).unwrap(),
+                HostCpu::parse(CASCADE_LAKE).unwrap(),
+            ],
+            "a Skylake snapshot allows Skylake and Cascade Lake, not Ice Lake"
         );
         assert_eq!(
-            mixed.host_cpu_exclusions(Some(&HostCpu::parse(CASCADE_LAKE).unwrap())),
-            vec![
-                HostCpu::parse(ICE_LAKE).unwrap(),
-                HostCpu::parse(SKYLAKE).unwrap()
-            ],
-            "the pair is one-way: a Cascade Lake snapshot still excludes Skylake"
+            mixed.allowed_host_cpus(Some(&HostCpu::parse(CASCADE_LAKE).unwrap())),
+            vec![HostCpu::parse(CASCADE_LAKE).unwrap()],
+            "the pair is one-way: a Cascade Lake snapshot allows only Cascade Lake"
         );
         Ok(())
     }
@@ -9827,9 +9830,9 @@ mod kubernetes_tests {
         }
         sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
             "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
-                 execution_metadata, source_node_id)
+                 execution_metadata, source_node_id, generation)
              VALUES ($1, $2, 'full', 'ready', {timestamp_sql},
-                 '00000000-0000-0000-0000-000000000001', $3, $4)"
+                 '00000000-0000-0000-0000-000000000001', $3, $4, 1)"
         ))))
         .bind(snapshot_id)
         .bind(sandbox_id)
@@ -10135,6 +10138,18 @@ mod kubernetes_tests {
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
         let capturing_node = seed_k8s_node(&db.pool, "cascade-lake-a").await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             VALUES
+                 ($1, 1, $2, 'default', 'cascade-lake-a', 'terminated', false),
+                 ($1, 2, $3, 'default', 'skylake-a', 'terminated', false)"
+        ))
+        .bind(sandbox_id)
+        .bind(format!("sbx-{sandbox_id}-gen1"))
+        .bind(format!("sbx-{sandbox_id}-gen2"))
+        .execute(&db.pool)
+        .await?;
         let uri = "s3://space-test/suspend-snapshots/legacy-capture?region=us-east-1";
         seed_full_snapshot(
             &db.pool,
@@ -10193,9 +10208,9 @@ mod kubernetes_tests {
         let non_string_snap = SnapshotId::new();
         sqlx::query(sql!(
             "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
-                 execution_metadata, source_node_id)
+                 execution_metadata, source_node_id, generation)
              VALUES ($1, $2, 'full', 'ready', NOW(), '00000000-0000-0000-0000-000000000001',
-                 '{\"host_cpu\": 85}'::jsonb, $3)"
+                 '{\"host_cpu\": 85}'::jsonb, $3, 1)"
         ))
         .bind(non_string_snap)
         .bind(sandbox_id)
@@ -10307,9 +10322,9 @@ mod kubernetes_tests {
         ] {
             sqlx::query(sql!(
                 "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
-                     local_artifact_id, artifact_kind, artifact_origin, source_node_id)
+                     local_artifact_id, artifact_kind, artifact_origin, source_node_id, generation)
                  VALUES ($1, $2, 'full', 'ready', NOW(),
-                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4)"
+                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4, 2)"
             ))
             .bind(snap_id)
             .bind(sandbox_id)
@@ -10336,54 +10351,32 @@ mod kubernetes_tests {
 
         // Even after retention deletes the original uploader's row, the
         // surviving reupload carries the capturing execution's generation; when
-        // `sandbox_k8s_executions` shows that generation ran on another node
-        // (or the execution row itself was pruned), withhold the reuploader's
-        // live label. An unrelated execution in a different generation on
-        // another node must not veto a matching same-generation uploader.
+        // `sandbox_k8s_executions` shows that generation ran on another node,
+        // was pruned, or `generation` is unknown (`NULL`), withhold fallback.
         let pruned_orig_artifact = Uuid::now_v7();
-        let pruned_reupload_snap = SnapshotId::new();
         let pruned_reupload_uri =
             "s3://space-test/suspend-snapshots/pruned-orig-reupload?region=us-east-1";
-        let same_gen_snap = SnapshotId::new();
         let same_gen_uri = "s3://space-test/suspend-snapshots/same-gen-original?region=us-east-1";
-        let pruned_exec_snap = SnapshotId::new();
         let pruned_exec_uri =
             "s3://space-test/suspend-snapshots/pruned-exec-reupload?region=us-east-1";
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-             VALUES
-                 ($1, 1, $2, 'default', 'cascade-lake-a', 'terminated', false),
-                 ($1, 2, $3, 'default', 'skylake-a', 'terminated', false)"
-        ))
-        .bind(sandbox_id)
-        .bind(format!("sbx-{sandbox_id}-gen1"))
-        .bind(format!("sbx-{sandbox_id}-gen2"))
-        .execute(&db.pool)
-        .await?;
-        for (snap_id, artifact_id, node_id, generation, uri_str) in [
+        let null_gen_uri = "s3://space-test/suspend-snapshots/null-gen-reupload?region=us-east-1";
+        for (artifact_id, node_id, generation, uri_str) in [
             (
-                pruned_reupload_snap,
                 pruned_orig_artifact,
                 reuploader_node,
-                1i64,
+                Some(1i64),
                 pruned_reupload_uri,
             ),
+            (Uuid::now_v7(), capturing_node, Some(1i64), same_gen_uri),
             (
-                same_gen_snap,
-                Uuid::now_v7(),
-                capturing_node,
-                1i64,
-                same_gen_uri,
-            ),
-            (
-                pruned_exec_snap,
                 Uuid::now_v7(),
                 reuploader_node,
-                99i64,
+                Some(99i64),
                 pruned_exec_uri,
             ),
+            (Uuid::now_v7(), reuploader_node, None, null_gen_uri),
         ] {
+            let snap_id = SnapshotId::new();
             sqlx::query(sql!(
                 "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
                      local_artifact_id, artifact_kind, artifact_origin, source_node_id, generation)
@@ -10406,18 +10399,28 @@ mod kubernetes_tests {
             .execute(&db.pool)
             .await?;
         }
-        assert_eq!(
-            substrate_with(&fleet)
-                .restore_host_cpu_requirement(
-                    &sandbox,
-                    &portable_restore(pruned_reupload_uri),
-                    None,
-                    None
-                )
-                .await?,
-            None,
-            "reupload whose capturing execution ran on another node withholds live-node fallback even when sole remaining row"
-        );
+        for (uri_str, reason) in [
+            (
+                pruned_reupload_uri,
+                "reupload whose capturing execution ran on another node",
+            ),
+            (
+                pruned_exec_uri,
+                "snapshot whose capturing execution row was pruned",
+            ),
+            (
+                null_gen_uri,
+                "snapshot with unknown (NULL) capture generation",
+            ),
+        ] {
+            assert_eq!(
+                substrate_with(&fleet)
+                    .restore_host_cpu_requirement(&sandbox, &portable_restore(uri_str), None, None)
+                    .await?,
+                None,
+                "{reason} withholds live-node fallback"
+            );
+        }
         assert_eq!(
             substrate_with(&fleet)
                 .restore_host_cpu_requirement(&sandbox, &portable_restore(same_gen_uri), None, None)
@@ -10425,19 +10428,46 @@ mod kubernetes_tests {
                 .as_ref()
                 .map(HostCpu::as_str),
             Some(CASCADE_LAKE),
-            "sole uploader matching its capturing execution node keeps live-node fallback despite another generation on another node"
+            "sole uploader matching its capturing execution node keeps live-node fallback"
         );
+
+        // Separate sandbox with only a different-generation execution on the
+        // uploader node: deterministically fails if `ske.generation = t.generation`
+        // is dropped from the join.
+        let other_sbx_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, other_sbx_id, "suspended").await?;
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             VALUES ($1, 2, $2, 'default', 'cascade-lake-a', 'terminated', false)"
+        ))
+        .bind(other_sbx_id)
+        .bind(format!("sbx-{other_sbx_id}-gen2"))
+        .execute(&db.pool)
+        .await?;
+        let wrong_gen_uri = "s3://space-test/suspend-snapshots/other-gen-only?region=us-east-1";
+        seed_full_snapshot(
+            &db.pool,
+            other_sbx_id,
+            wrong_gen_uri,
+            None,
+            Some(capturing_node),
+            "NOW()",
+        )
+        .await?;
+        let mut other_sandbox = test_sandbox_with_lifecycle("suspended");
+        other_sandbox.id = other_sbx_id;
         assert_eq!(
             substrate_with(&fleet)
                 .restore_host_cpu_requirement(
-                    &sandbox,
-                    &portable_restore(pruned_exec_uri),
+                    &other_sandbox,
+                    &portable_restore(wrong_gen_uri),
                     None,
                     None
                 )
                 .await?,
             None,
-            "snapshot with a non-null generation whose execution row was pruned withholds live-node fallback"
+            "different-generation execution on the uploader node must not satisfy capture generation"
         );
 
         // A fork backup without recorded `host_cpu` may carry another host's
@@ -10446,9 +10476,9 @@ mod kubernetes_tests {
         let fork_uri = "s3://space-test/suspend-snapshots/fork-unrecorded?region=us-east-1";
         sqlx::query(sql!(
             "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
-                 artifact_kind, artifact_origin, source_node_id)
+                 artifact_kind, artifact_origin, source_node_id, generation)
              VALUES ($1, $2, 'full', 'ready', NOW(),
-                 '00000000-0000-0000-0000-000000000001', 'full', 'fork', $3)"
+                 '00000000-0000-0000-0000-000000000001', 'full', 'fork', $3, 1)"
         ))
         .bind(fork_snap)
         .bind(sandbox_id)

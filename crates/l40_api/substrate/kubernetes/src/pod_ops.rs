@@ -166,10 +166,10 @@ pub(super) struct SandboxPodRequestInputs<'a> {
     pub(super) environment: Option<PodEnvironment>,
     /// Rendered as the `space.pplx.net/client-id` label when `Some`.
     pub(super) client_id: Option<&'a ClientId>,
-    /// CPU identities the restore pod must stay off, from
-    /// [`KubernetesSubstrate::host_cpu_exclusions`]. Empty renders no CPU
+    /// CPU identities the restore pod accepts when a node is labeled, from
+    /// [`KubernetesSubstrate::allowed_host_cpus`]. Empty renders no CPU
     /// constraint; it's ignored for non-restore builds.
-    pub(super) excluded_host_cpus: &'a [HostCpu],
+    pub(super) allowed_host_cpus: &'a [HostCpu],
 }
 
 /// The required node-selector terms and tolerations a restore pod renders

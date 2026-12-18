@@ -76,14 +76,21 @@ spec:
       requiredDuringSchedulingIgnoredDuringExecution:
         nodeSelectorTerms:
           - matchExpressions:
-              - key: space.pplx.net/host-cpu
-                operator: NotIn
-                values:
-                  - genuineintel-6-85-7
               - key: space.pplx.net/ssd-placement-blocked
                 operator: NotIn
                 values:
                   - "true"
+              - key: space.pplx.net/host-cpu
+                operator: In
+                values:
+                  - genuineintel-6-85-7
+          - matchExpressions:
+              - key: space.pplx.net/ssd-placement-blocked
+                operator: NotIn
+                values:
+                  - "true"
+              - key: space.pplx.net/host-cpu
+                operator: DoesNotExist
   automountServiceAccountToken: false
   containers:
     - image: "registry.k8s.io/pause:3.10"

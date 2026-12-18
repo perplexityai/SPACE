@@ -1,5 +1,5 @@
 //! Host-CPU-aware restore placement: the capture CPU a restore pod must
-//! require and the published CPUs it stays off.
+//! require and the compatible CPU identities it accepts.
 
 use super::*;
 
@@ -8,48 +8,17 @@ impl KubernetesSubstrate {
     /// the snapshot's vCPU state can be loaded, or `None` to render no CPU
     /// constraint. Always `None` while
     /// [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`](pplx_space_sandbox_pod::SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV)
-    /// is off, which also leaves the source-aware shortlist unfiltered.
+    /// is off, for disk-only or local-only restores, when the capture CPU is
+    /// unknown (falling back to the uploader node's live label via
+    /// [`Self::capture_host_cpu`]), or when no reachable schedulable node
+    /// satisfies the pod's placement bounds with a compatible CPU
+    /// ([`Self::restore_schedulable_node_exists`]).
     ///
-    /// Only a restore from a remote full snapshot gets one. A disk-only
-    /// restore (a `stopped` sandbox, a stopped evacuation's re-placement, or a
-    /// cold-boot runtime upgrade) carries no vCPU state. A local-only
-    /// restore has no storage URI and is pre-bound to the node that holds its
-    /// bytes, so there's no snapshot row to read and no other node to choose.
-    /// A snapshot with no recorded CPU is constrained by the live label of
-    /// the node that uploaded it while that node is still in the cluster
-    /// ([`Self::capture_host_cpu`]), and stays unconstrained otherwise.
-    /// An evacuation's cohort pin, a required environment, and the node-group
-    /// set narrow which nodes count, since the pod builder ANDs all of them
-    /// with the CPU term.
-    ///
-    /// The capture CPU becomes a `NotIn` exclusion of every published identity
-    /// that can't load it ([`Self::host_cpu_exclusions`]), which leaves
-    /// unlabeled nodes eligible. It's withheld unless the node cache shows at
-    /// least one node a restore pod could land on whose CPU can load it
-    /// ([`Self::restore_schedulable_node_exists`]), so a cluster whose
-    /// node-ctl hasn't published labels yet, or that has lost every host able
-    /// to load it, keeps today's unconstrained placement rather than leaving
-    /// every such restore `Unschedulable`. A cold cache withholds it for the
-    /// same reason: it can't show that any node qualifies.
-    ///
-    /// The check is for existence, not capacity. When every node the pod may
-    /// use (those whose CPU can load it, and unlabeled ones) is full, the pod stays
-    /// `Unschedulable`, and the cross-node re-drive keeps the term, so the
-    /// restore waits for one of them. That's deliberate. The identity can't
-    /// tell which CPU pairs load each other's state (a CPU whose MSR set is a
-    /// superset of another's can load that one's state, but not the reverse),
-    /// so every unequal identity is excluded unless the configured
-    /// [`HostCpuCompatibility`](pplx_space_host_cpu::HostCpuCompatibility)
-    /// lists it as a loader. A restore that lands on a host that can't load it
-    /// fails on every retry, while one that waits succeeds once capacity
-    /// frees. Listing a known one-way pair removes the wait for that pair.
-    ///
-    /// The exclusion is fixed when the pod is built, so it only covers CPUs
-    /// some node published by then. A node whose CPU model the fleet has never
-    /// published, joining while a restore waits, isn't excluded, and the
-    /// restore can bind there and fail. node-ctl labels a node before it
-    /// advertises network-slot capacity, so a joining node of a published CPU
-    /// is excluded unless its label write fails.
+    /// Rendered as `(HOST_CPU_LABEL In allowed_host_cpus) OR (HOST_CPU_LABEL
+    /// DoesNotExist)`, leaving unlabeled nodes eligible while rejecting both
+    /// already-published incompatible CPUs and newly joining unseen CPUs. The
+    /// existence check intentionally ignores capacity so restores wait for a
+    /// compatible host rather than crash-looping on an incompatible one.
     pub(crate) async fn restore_host_cpu_requirement(
         &self,
         sandbox: &Sandbox,
@@ -113,10 +82,10 @@ impl KubernetesSubstrate {
         Ok(Some(host_cpu))
     }
 
-    /// The CPU identities a restore pod built from `context` stays off:
-    /// [`Self::host_cpu_exclusions`] of [`Self::restore_host_cpu_requirement`].
-    /// Empty renders no CPU constraint.
-    pub(super) async fn restore_excluded_host_cpus(
+    /// The CPU identities a restore pod built from `context` may land on when
+    /// labeled: [`Self::allowed_host_cpus`] of
+    /// [`Self::restore_host_cpu_requirement`]. Empty renders no CPU constraint.
+    pub(super) async fn restore_allowed_host_cpus(
         &self,
         sandbox: &Sandbox,
         context: &PodCreateContext<'_>,
@@ -126,7 +95,7 @@ impl KubernetesSubstrate {
         let capture = self
             .restore_host_cpu_requirement(sandbox, context, node_group_placement, environment)
             .await?;
-        Ok(self.host_cpu_exclusions(capture.as_ref()))
+        Ok(self.allowed_host_cpus(capture.as_ref()))
     }
 
     /// Whether `node` publishes a CPU that can load state captured on
@@ -144,28 +113,21 @@ impl KubernetesSubstrate {
             .can_load(capture, host)
     }
 
-    /// The CPU identities a restore pod for `capture` stays off: every
-    /// identity a node in the cache publishes that can't load `capture`'s
-    /// state (anything but `capture` itself and the loaders the configured
-    /// [`HostCpuCompatibility`](pplx_space_host_cpu::HostCpuCompatibility)
-    /// lists for it), sorted. Empty when `capture` is `None` or no labeled
-    /// node is excluded. Rendered as `NotIn`, the exclusion leaves unlabeled
-    /// nodes eligible, so a node node-ctl hasn't labeled yet, or can't, still
-    /// takes restores as it did before the label.
-    pub(crate) fn host_cpu_exclusions(&self, capture: Option<&HostCpu>) -> Vec<HostCpu> {
+    /// The CPU identities a restore pod for `capture` accepts when a node is
+    /// labeled: `capture` itself plus any loaders configured in
+    /// [`HostCpuCompatibility`](pplx_space_host_cpu::HostCpuCompatibility),
+    /// sorted. Empty when `capture` is `None`. Rendered as `In` ORed with
+    /// `DoesNotExist`, this leaves unlabeled nodes eligible while rejecting
+    /// every incompatible labeled CPU — including unseen CPU models that join
+    /// while a pod waits.
+    pub(crate) fn allowed_host_cpus(&self, capture: Option<&HostCpu>) -> Vec<HostCpu> {
         let Some(capture) = capture else {
             return Vec::new();
         };
         self.k8s
-            .caches
-            .nodes
-            .state()
-            .iter()
-            .filter_map(|node| node_host_cpu(node))
-            .filter(|host_cpu| !self.host_cpu_can_load(capture, host_cpu))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+            .sandbox_pod_config
+            .host_cpu_compatibility
+            .compatible_loaders(capture)
     }
 
     /// Whether the node cache shows a node a restore pod could land on that

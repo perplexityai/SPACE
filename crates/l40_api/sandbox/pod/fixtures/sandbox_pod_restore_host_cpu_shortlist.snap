@@ -49,28 +49,52 @@ spec:
       requiredDuringSchedulingIgnoredDuringExecution:
         nodeSelectorTerms:
           - matchExpressions:
-              - key: space.pplx.net/host-cpu
-                operator: NotIn
-                values:
-                  - genuineintel-6-85-7
               - key: space.pplx.net/ssd-placement-blocked
                 operator: NotIn
                 values:
                   - "true"
+              - key: space.pplx.net/host-cpu
+                operator: In
+                values:
+                  - genuineintel-6-85-7
             matchFields:
               - key: metadata.name
                 operator: In
                 values:
                   - space-worker-a
           - matchExpressions:
-              - key: space.pplx.net/host-cpu
-                operator: NotIn
-                values:
-                  - genuineintel-6-85-7
               - key: space.pplx.net/ssd-placement-blocked
                 operator: NotIn
                 values:
                   - "true"
+              - key: space.pplx.net/host-cpu
+                operator: DoesNotExist
+            matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                  - space-worker-a
+          - matchExpressions:
+              - key: space.pplx.net/ssd-placement-blocked
+                operator: NotIn
+                values:
+                  - "true"
+              - key: space.pplx.net/host-cpu
+                operator: In
+                values:
+                  - genuineintel-6-85-7
+            matchFields:
+              - key: metadata.name
+                operator: In
+                values:
+                  - space-worker-b
+          - matchExpressions:
+              - key: space.pplx.net/ssd-placement-blocked
+                operator: NotIn
+                values:
+                  - "true"
+              - key: space.pplx.net/host-cpu
+                operator: DoesNotExist
             matchFields:
               - key: metadata.name
                 operator: In

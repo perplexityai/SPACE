@@ -1150,8 +1150,8 @@ impl KubernetesSubstrate {
                 .await?;
             // The successor drops the source pin, not the capture CPU: landing
             // "anywhere" must still mean on a host that can load the snapshot.
-            let excluded_host_cpus = self
-                .restore_excluded_host_cpus(
+            let allowed_host_cpus = self
+                .restore_allowed_host_cpus(
                     sandbox,
                     &cross_node_context,
                     node_group_placement.placement(),
@@ -1186,7 +1186,7 @@ impl KubernetesSubstrate {
                         node_group_placement: node_group_placement.placement(),
                         environment,
                         client_id,
-                        excluded_host_cpus: &excluded_host_cpus,
+                        allowed_host_cpus: &allowed_host_cpus,
                     },
                     cross_node_context,
                 ),

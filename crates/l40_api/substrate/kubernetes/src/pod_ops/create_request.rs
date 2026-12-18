@@ -100,10 +100,10 @@ impl KubernetesSubstrate {
             .await
     }
 
-    /// [`Self::restore_excluded_host_cpus`] for a pod build whose execution
+    /// [`Self::restore_allowed_host_cpus`] for a pod build whose execution
     /// claim is already outstanding, which a failure retires as
     /// [`Self::resolve_node_group_placement_for_claim`] does.
-    pub(super) async fn resolve_restore_excluded_host_cpus_for_claim(
+    pub(super) async fn resolve_restore_allowed_host_cpus_for_claim(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
@@ -112,7 +112,7 @@ impl KubernetesSubstrate {
         environment: Option<&PodEnvironment>,
     ) -> Result<Vec<HostCpu>, SubstrateError> {
         let resolved = self
-            .restore_excluded_host_cpus(sandbox, context, node_group_placement, environment)
+            .restore_allowed_host_cpus(sandbox, context, node_group_placement, environment)
             .await;
         self.retire_unmaterialized_claim_on_error(
             sandbox,
@@ -390,7 +390,7 @@ impl KubernetesSubstrate {
             node_group_placement,
             environment,
             client_id,
-            excluded_host_cpus,
+            allowed_host_cpus,
         } = inputs;
         let disk_io_limits = u64::try_from(sandbox.disk_io_max_operations_per_sec)
             .ok()
@@ -483,7 +483,7 @@ impl KubernetesSubstrate {
                             source,
                             node_group_placement,
                             common.environment.as_ref(),
-                            excluded_host_cpus,
+                            allowed_host_cpus,
                         )
                     }
                     _ => Vec::new(),
@@ -515,7 +515,7 @@ impl KubernetesSubstrate {
                     restore_node_shortlist,
                     extra_tolerations: &[],
                     extra_required_affinity: None,
-                    excluded_host_cpus,
+                    allowed_host_cpus,
                     runtime_upgrade: runtime_upgrade.map(|upgrade| Box::new(upgrade.rendered())),
                     // Set only by the restore-upgrade admission path, which
                     // doesn't exist yet.
@@ -550,7 +550,7 @@ impl KubernetesSubstrate {
                 restore_node_shortlist: Vec::new(),
                 extra_tolerations,
                 extra_required_affinity,
-                excluded_host_cpus,
+                allowed_host_cpus,
                 runtime_upgrade: None,
                 cold_boot_target_environment: None,
             },

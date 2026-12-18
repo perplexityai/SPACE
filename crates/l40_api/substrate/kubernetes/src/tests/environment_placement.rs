@@ -827,7 +827,7 @@ async fn every_pod_build_path_renders_the_environment() {
                 node_group_placement: None,
                 environment: required(E1),
                 client_id: None,
-                excluded_host_cpus: &[],
+                allowed_host_cpus: &[],
             },
             context,
         );
@@ -1423,7 +1423,7 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
             node_group_placement: None,
             environment: required(E1),
             client_id: None,
-            excluded_host_cpus: &[],
+            allowed_host_cpus: &[],
         },
         PodCreateContext::Restore(RestoreContext::UserRestore {
             suspend_restore_storage_uri: Some(URI),
