@@ -990,6 +990,65 @@ fn durable_proof_refuses_restoring_non_idle_states_missing_row_intents_runtime_f
 }
 
 #[test]
+fn durable_proof_refuses_unknown_future_cleanup_completion_with_and_without_keep() {
+    // Newer-binary regression: idle row with unknown cleanup_completion='future_kind'
+    // and NULL cleanup_keep_filesystem must fail closed as AlertOnly/RowState,
+    // even though `db::read::sandbox` collapses unknown cleanup_completion to None.
+    for state in [SandboxState::Stopped, SandboxState::Suspended] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, state);
+        conn.raw()
+            .execute(
+                "UPDATE sandboxes SET cleanup_completion = 'future_kind', cleanup_keep_filesystem = NULL WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+
+        let row = crate::db::read::sandbox(&conn, &id)
+            .unwrap()
+            .expect("inserted sandbox must exist");
+        assert_eq!(row.cleanup_completion, None);
+        assert_eq!(row.cleanup_keep_filesystem, None);
+
+        assert!(
+            matches!(
+                verify_attempt_disk_durable_proof(&conn, &id),
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::RowState,
+                    ..
+                }
+            ),
+            "unknown cleanup_completion with NULL keep in state {state:?} must refuse"
+        );
+    }
+
+    // Unknown cleanup_completion with keep=true or keep=false also fails closed.
+    for keep in [true, false] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        conn.raw()
+            .execute(
+                "UPDATE sandboxes SET cleanup_completion = 'future_kind', cleanup_keep_filesystem = ?2 WHERE id = ?1",
+                params![id, i64::from(keep)],
+            )
+            .unwrap();
+
+        assert!(
+            matches!(
+                verify_attempt_disk_durable_proof(&conn, &id),
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::RowState,
+                    ..
+                }
+            ),
+            "unknown cleanup_completion with keep={keep} must refuse"
+        );
+    }
+}
+
+#[test]
 fn durable_proof_redacts_restore_operation_storage_uri_in_refusal_detail() {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
@@ -1123,7 +1182,14 @@ fn check_single_pk_equality_select(
         ("sandboxes", "id"),
     ];
 
-    let upper = sql.trim_start().to_ascii_uppercase();
+    let mut trimmed = sql.trim_start();
+    while let Some(after_open) = trimmed.strip_prefix("/*") {
+        let Some((_, rest)) = after_open.split_once("*/") else {
+            return Err(format!("unterminated leading SQL comment: {sql}"));
+        };
+        trimmed = rest.trim_start();
+    }
+    let upper = trimmed.to_ascii_uppercase();
     if !upper.starts_with("SELECT") {
         return Err(format!("non-SELECT statement: {sql}"));
     }
@@ -1208,7 +1274,7 @@ fn check_single_pk_equality_select(
 }
 
 #[test]
-fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zero_writes_per_leftover()
+fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_five_pk_reads_zero_writes_per_leftover()
  {
     static QUERIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -1317,17 +1383,17 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zer
     assert_eq!(QUERY_COUNT.load(Ordering::SeqCst), 0);
     assert!(QUERIES.lock().unwrap().is_empty());
 
-    // 2. Proven path: <= 4 single-PK-equality reads, 0 writes.
+    // 2. Candidate-Proven path: <= 5 single-PK-equality reads, 0 writes.
     let leftover_entries = list_attempt_disks(&leftover_snaps).unwrap();
     assert_eq!(leftover_entries.len(), 1);
-    assert_pk_budget(&mut conn, &leftover_id, 4, "proven", &|proof| {
+    assert_pk_budget(&mut conn, &leftover_id, 5, "proven", &|proof| {
         assert!(
             matches!(proof, DurableProof::Proven { .. }),
             "got {proof:?}"
         );
     });
 
-    // 3. Refusal paths also obey the single-PK-equality read budget (0 writes).
+    // 3. Early refusal paths stay at <= 4 single-PK-equality reads (0 writes).
     // 3a. ScopePresent (1 PK read).
     let scope_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &scope_id, SandboxState::Stopped);
@@ -1445,7 +1511,35 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zer
         },
     );
 
-    // 3f. Duplicate previous execution fence -> InvalidFence (<= 4 PK reads).
+    // 3f. Unknown cleanup_completion with keep set stops early at read 3 (<= 3 PK reads).
+    let unknown_with_keep_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &unknown_with_keep_id, SandboxState::Stopped);
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET cleanup_completion = 'future_kind', cleanup_keep_filesystem = 0 WHERE id = ?1",
+            [&unknown_with_keep_id],
+        )
+        .unwrap();
+    assert_pk_budget(
+        &mut conn,
+        &unknown_with_keep_id,
+        3,
+        "unknown_completion_with_keep",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::RowState,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
+
+    // 3g. Duplicate previous execution fence -> InvalidFence (<= 4 PK reads).
     let invalid_fence_id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &invalid_fence_id, SandboxState::Stopped);
     let dup_exec = SandboxActivationAttemptId::new().to_string();
@@ -1467,4 +1561,33 @@ fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zer
             "got {proof:?}"
         );
     });
+
+    // 4. Candidate-Proven caught by strict 5th read (unknown cleanup_completion
+    //    with NULL keep) stays within <= 5 single-PK-equality reads, 0 writes.
+    let unknown_null_keep_id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &unknown_null_keep_id, SandboxState::Stopped);
+    conn.raw()
+        .execute(
+            "UPDATE sandboxes SET cleanup_completion = 'future_kind', cleanup_keep_filesystem = NULL WHERE id = ?1",
+            [&unknown_null_keep_id],
+        )
+        .unwrap();
+    assert_pk_budget(
+        &mut conn,
+        &unknown_null_keep_id,
+        5,
+        "unknown_completion_null_keep",
+        &|proof| {
+            assert!(
+                matches!(
+                    proof,
+                    DurableProof::AlertOnly {
+                        reason: AttemptDiskSweepReason::RowState,
+                        ..
+                    }
+                ),
+                "got {proof:?}"
+            );
+        },
+    );
 }

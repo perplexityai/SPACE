@@ -25,8 +25,8 @@ use pplx_space_sbx_mgr_store::state::SandboxState;
 use uuid::Uuid;
 
 use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
-use crate::db::Connection;
 use crate::db::read::{sandbox, sandbox_view};
+use crate::db::{CleanupCompletion, Connection};
 use crate::metrics::sandbox::worker::AttemptDiskSweepReason;
 use crate::rootfs_encryption::ROOTFS_COW_FILE;
 
@@ -175,21 +175,25 @@ pub(super) fn dir_has_encrypted_disk_marker(dir: &Path) -> Result<bool, Error> {
     Ok(false)
 }
 
-/// Verifies durable disuse in a single synchronous DB scope (at most 4
-/// primary-key reads and 0 writes).
+/// Verifies durable disuse in a single synchronous DB scope (at most 5
+/// primary-key equality reads and 0 writes on the candidate-Proven path; early
+/// refusals stop at 4 or fewer reads).
 ///
-/// Callers must hold the sandbox's in-process exclusions before calling this
-/// check and keep them held across inspection and discard; runtime jail binding
-/// happens in `LaunchSandbox`'s jail bind, not `PrepareSandbox`, so holding
-/// exclusions plus proving an unowned idle row prevents any concurrent launch
-/// or restore from adopting the attempt disk.
+/// Callers must hold the sandbox's in-process exclusions and DB connection
+/// guard before calling this check and keep exclusions held across inspection
+/// and discard; runtime jail binding happens in `LaunchSandbox`'s jail bind,
+/// not `PrepareSandbox`, so holding exclusions plus proving an unowned idle
+/// row prevents any concurrent launch or restore from adopting the attempt
+/// disk.
 ///
 /// In-flight local restores (`Restoring` or any active restore transfer scope),
-/// cleanup episodes, encrypted rows, non-idle rows, missing execution fences,
-/// and malformed fences (`previous == current`) all fail closed as `AlertOnly`.
-/// Store read and decode errors fail closed as `DbError`, which the 3b-2
-/// consumer must surface as an alert without discarding and while leaving the
-/// sandbox rediscoverable.
+/// cleanup episodes, encrypted rows, non-idle rows, cleanup intents (including
+/// unknown future `cleanup_completion` strings with `NULL` keep), missing
+/// execution fences, cross-read fence or ownership changes, and malformed
+/// fences (`previous == current`) all fail closed as `AlertOnly`.
+/// Store read and decode errors on earlier lookups fail closed as `DbError`,
+/// which the 3b-2 consumer must surface as an alert without discarding and
+/// while leaving the sandbox rediscoverable.
 #[allow(dead_code)]
 pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &str) -> DurableProof {
     let view = sandbox_view(db, sandbox_id);
@@ -249,11 +253,6 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
         };
     }
 
-    // Known store-reader limitation: `db::read::sandbox` collapses unknown
-    // non-NULL `cleanup_completion` strings to `None`, so rejecting an unknown
-    // future `cleanup_completion` value when `cleanup_keep_filesystem IS NULL`
-    // requires a store-API change outside this commit. Refusing any present
-    // `cleanup_keep_filesystem` closes the keep-only and known+keep gaps now.
     let state_is_idle = row.state.is_unowned(SandboxState::Stopped)
         || row.state.is_unowned(SandboxState::Suspended);
     let has_restore_operation = row.restore_operation.is_some();
@@ -278,29 +277,59 @@ pub(super) fn verify_attempt_disk_durable_proof(db: &Connection, sandbox_id: &st
     }
 
     // 4. Execution fence required by DiscardAttemptDisk (1 PK read).
-    //    A missing current execution fence or a malformed duplicate
-    //    (`previous == current`) fails closed as alert-only with no discard.
-    if row.node_execution_id.is_none() {
+    //    A missing current execution fence, a fence change since read 3, or a
+    //    malformed duplicate (`previous == current`) fails closed as alert-only
+    //    with no discard.
+    let Some(row_execution_id) = row.node_execution_id else {
         return DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
             detail: "sandbox row has no node_execution_id fence".to_owned(),
         };
-    }
-    match view.node_execution_fence() {
+    };
+    let execution_fence = match view.node_execution_fence() {
         Ok(Some(execution_fence)) => {
+            if execution_fence.current() != row_execution_id {
+                return DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::InvalidFence,
+                    detail: "sandbox node_execution_id changed between durable proof reads"
+                        .to_owned(),
+                };
+            }
             if execution_fence.previous() == Some(execution_fence.current()) {
                 return DurableProof::AlertOnly {
                     reason: AttemptDiskSweepReason::InvalidFence,
                     detail: "sandbox execution fence previous_node_execution_id duplicates current node_execution_id".to_owned(),
                 };
             }
-            DurableProof::Proven { execution_fence }
+            execution_fence
         }
-        Ok(None) => DurableProof::AlertOnly {
+        Ok(None) => {
+            return DurableProof::AlertOnly {
+                reason: AttemptDiskSweepReason::RowState,
+                detail: "sandbox row has no node_execution_id fence".to_owned(),
+            };
+        }
+        Err(error) => {
+            return DurableProof::DbError(format!("node execution fence lookup: {error}"));
+        }
+    };
+
+    // 5. Strict cleanup_completion intent check (1 PK read, run last only when
+    //    everything else would prove). `db::read::sandbox` collapses unknown
+    //    non-NULL `cleanup_completion` strings to `None`; this strict read
+    //    parses `cleanup_completion` strictly and also re-checks cleanup
+    //    ownership, failing closed as alert-only on any unknown/malformed
+    //    intent, read error, or ownership transition.
+    match view.cleanup_intent_current(CleanupCompletion::Quarantine) {
+        Ok(false) => DurableProof::Proven { execution_fence },
+        Ok(true) => DurableProof::AlertOnly {
             reason: AttemptDiskSweepReason::RowState,
-            detail: "sandbox row has no node_execution_id fence".to_owned(),
+            detail: "sandbox cleanup ownership appeared between durable proof reads".to_owned(),
         },
-        Err(error) => DurableProof::DbError(format!("node execution fence lookup: {error}")),
+        Err(error) => DurableProof::AlertOnly {
+            reason: AttemptDiskSweepReason::RowState,
+            detail: format!("strict cleanup_completion intent check failed: {error}"),
+        },
     }
 }
 
