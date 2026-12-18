@@ -290,32 +290,26 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
     use super::super::encrypted_attempt::Backings;
     let Some(fx) = Fixture::new() else { return };
     let on_clone = fx.make_clone().unwrap();
-    let on_instance = file_identity(&fx.dir("instance"), ROOTFS).unwrap().unwrap();
-    // A split composite whose COW lives on the clone (even under another name)
-    // is refused as PENDING_BOOTED, and a live VM whose COW is elsewhere is
-    // refused as RUNNING.
-    let cow_on_clone = BootedFiles::Composite(Backings {
-        origin: on_instance,
-        cow: on_clone,
-    });
-    refused(
-        discard_in_booted(&fx.sandbox, &fx.disk, Some(cow_on_clone), true),
-        "PENDING_BOOTED",
+    let (inst, clone) = (
+        file_identity(&fx.dir("instance"), ROOTFS).unwrap().unwrap(),
+        on_clone,
     );
-    let other_dev = if on_instance.0.wrapping_add(1) == on_clone.0 {
-        on_instance.0.wrapping_add(2)
-    } else {
-        on_instance.0.wrapping_add(1)
-    };
+    let call = |b| discard_in_booted(&fx.sandbox, &fx.disk, || Ok(Some(b)), || Ok(true));
+    let cow_on_clone = BootedFiles::Composite(Backings {
+        origin: inst,
+        cow: clone,
+    });
+    refused(call(cow_on_clone), "PENDING_BOOTED");
+    let other_dev = [1, 2, 3]
+        .into_iter()
+        .find(|&d| d != inst.0 && d != clone.0)
+        .unwrap();
     let cow_elsewhere = BootedFiles::Composite(Backings {
-        origin: on_instance,
+        origin: inst,
         cow: (other_dev, 1),
     });
-    refused(
-        discard_in_booted(&fx.sandbox, &fx.disk, Some(cow_elsewhere), true),
-        "RUNNING",
-    );
-    assert!(discard_in(&fx.sandbox, &fx.disk, Some(on_instance), true).unwrap());
+    refused(call(cow_elsewhere), "RUNNING");
+    assert!(discard_in(&fx.sandbox, &fx.disk, Some(inst), true).unwrap());
     assert!(!fx.clone_path().exists());
     assert_eq!(bytes(&fx.root.join("instance")), b"E0");
     fx.remove_subvolumes();
@@ -329,4 +323,8 @@ fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
     assert!(!discard_in(&sandbox, &disk, None, true).unwrap());
     std::fs::create_dir(temp.path().join("snapshots")).unwrap();
     assert!(!discard_in(&sandbox, &disk, None, false).unwrap());
+    let (bad_jail, gone) = (temp.path().join("bad-jail"), temp.path().join("gone"));
+    std::fs::write(&bad_jail, "").unwrap();
+    assert!(!discard_at(temp.path(), &bad_jail, &disk, || unreachable!()).unwrap());
+    assert!(!discard_at(&gone, &bad_jail, &disk, || unreachable!()).unwrap());
 }

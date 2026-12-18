@@ -37,7 +37,12 @@ pub(super) fn discard_in(
     booted: Option<FileIdentity>,
     live: bool,
 ) -> Result<bool, Status> {
-    discard_in_booted(sandbox, disk, booted.map(BootedFiles::File), live)
+    discard_in_booted(
+        sandbox,
+        disk,
+        || Ok(booted.map(BootedFiles::File)),
+        || Ok(live),
+    )
 }
 
 /// Delete `disk`'s clone if it's a writable snapshot of the current
@@ -49,8 +54,8 @@ pub(super) fn discard_in(
 fn discard_in_booted(
     sandbox: &File,
     disk: &AttemptDisk,
-    booted: Option<BootedFiles>,
-    live: bool,
+    booted: impl FnOnce() -> Result<Option<BootedFiles>, Status>,
+    live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
     let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
@@ -72,6 +77,8 @@ fn discard_in_booted(
         Ok(AttemptDiskState::Absent) => return Ok(false),
         Err(error) => return Err(refuse("UNPROVEN", &name, error.message())),
     }
+    let booted = booted()?;
+    let live = live()?;
     // Each btrfs subvolume has its own st_dev, so this holds even after the
     // bound rootfs or COW is renamed or replaced inside the clone.
     let dev = |directory: &File| {
@@ -125,21 +132,17 @@ fn discard_in_booted(
     }
 }
 
-/// The handler's work under its locks: find what the jail at `jail_root`
-/// boots, then whether a VM is `live`, then discard from the sandbox at
-/// `sandbox_dir`. A missing sandbox has nothing to discard.
+/// The handler's work under its locks: confirm the sandbox and attempt clone
+/// exist, then inspect `jail_root` and whether a VM is `live` before discarding.
+/// A missing sandbox or already-removed clone is an idempotent no-op.
 fn discard_at(
     sandbox_dir: &Path,
     jail_root: &Path,
     disk: &AttemptDisk,
     live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
-    // Any rootfs still bound into the jail counts as booted, even without a
-    // running VM: fail closed.
-    let booted = booted_files_at(jail_root)?;
-    let live = live()?;
     match trusted_paths::open_directory(sandbox_dir) {
-        Ok(sandbox) => discard_in_booted(&sandbox, disk, booted, live),
+        Ok(sandbox) => discard_in_booted(&sandbox, disk, || booted_files_at(jail_root), live),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
         Err(error) => Err(error),
     }
