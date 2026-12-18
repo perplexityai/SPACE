@@ -828,12 +828,15 @@ live resize, counted once node-manager has applied the clamped host cgroup
 fails first counts nothing. Sandbox-manager logs each clamp at WARN — as
 `clamped sandbox guest memory` for `start` and `clamped sandbox host cgroup
 memory` for `update` — with the sandbox ID, requested and effective sizes,
-`applied_cgroup_memory_mib`, and node limits. With
-`SPACE_API_MAX_SANDBOX_MEMORY_MIB` set to the workers' guest maximum the API
-refuses such requests, so an increment means the two have drifted: a ceiling
-raised on the API before the workers, a node group with a smaller maximum, or a
-sandbox whose stored size predates a lowered maximum. Alert on it above zero
-once the ceiling is set.
+`applied_cgroup_memory_mib`, and node limits.
+
+`SPACE_API_MAX_SANDBOX_MEMORY_MIB` checks only explicit `memory_mib` requests.
+If a create omits it, a template default above the worker's maximum can trigger
+a clamp even when the API and worker limits match. A sandbox's stored size can
+also predate a lower limit. Before alerting on every increment, check template
+defaults and existing sandbox sizes. For unexpected clamps, compare the API
+ceiling with each worker group's maximum and check whether the API ceiling
+was raised before the workers were updated.
 
 ## Sandbox identity
 
