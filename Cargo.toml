@@ -19,6 +19,9 @@ members = [
     "crates/l50_app/node/runtime/manager/cli",
     "crates/l50_app/node/runtime/manager/svc",
     "crates/l50_app/node/runtime/supervisor/svc",
+    "crates/l20_domain/openshell/protocol",
+    "crates/l40_api/openshell/driver",
+    "crates/l50_app/openshell/driver/svc",
     "crates/l50_app/sbx/mgr/cli",
     "crates/l50_app/sbx/mgr/svc",
     "crates/l50_app/admin/cli",
@@ -593,6 +596,8 @@ pplx-space-node-mgr-client = { path = "crates/l40_api/node/mgr/client" }
 pplx-space-node-drain = { path = "crates/l20_domain/node/drain" }
 pplx-space-node-mgr-protocol = { path = "crates/l20_domain/node/mgr/protocol" }
 pplx-space-node-model = { path = "crates/l20_domain/node/model" }
+pplx-space-openshell-protocol = { path = "crates/l20_domain/openshell/protocol" }
+pplx-space-openshell-driver = { path = "crates/l40_api/openshell/driver" }
 pplx-space-node-group-store = { path = "crates/l30_storage/node/group/store" }
 pplx-space-node-registration-store = { path = "crates/l30_storage/node/registration/store" }
 pplx-space-node-runtime-core = { path = "crates/l40_api/node/runtime/core" }
