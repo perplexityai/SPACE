@@ -427,11 +427,7 @@ pub(super) fn refuse_instance_replacement_during_trial(
     sandbox: &File,
     sandbox_id: &str,
 ) -> Result<(), Status> {
-    match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
-        Ok(snapshots) => refuse_trial_clones_except(&snapshots, None)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(artifact_fs::error(error)),
-    }
+    refuse_legacy_trial_clones(sandbox)?;
     let Ok(id) = trusted_paths::canonical_sandbox_id(sandbox_id) else {
         return Ok(());
     };

@@ -1177,6 +1177,15 @@ fn an_attempt_clone_left_in_snapshots_blocks_new_trials_but_is_never_adopted() {
     assert_eq!(code(launch_source::inspect(&fx.dirs(), &fx.disk)), fp);
     assert_eq!(code(commit_in(&fx.dirs(), &fx.disk, None)), fp);
     assert!(!btrfs::is_readonly(&legacy).unwrap(), "left as it was");
+    // Rollback and instance restore wait for it while it's writable, and
+    // pass once it's sealed.
+    let id = fx.disk.sandbox_id().to_string();
+    let replace = || {
+        launch_source::refuse_instance_replacement_during_trial(&fx.attempt_root, &fx.sandbox, &id)
+    };
+    assert_eq!(code(replace()), fp);
+    artifact_fs::set_readonly(&fx.root.join(SNAPSHOTS).join(&name), true).unwrap();
+    replace().unwrap();
     assert!(
         launch_source::same_subvolume(
             &fx.instance(),
