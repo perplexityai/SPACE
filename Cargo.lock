@@ -8373,7 +8373,6 @@ dependencies = [
 name = "pplx-space-openshell-driver"
 version = "0.8.2"
 dependencies = [
- "anyhow",
  "hyper-util",
  "pplx-space-openshell-protocol",
  "serde_json",

@@ -1,32 +1,52 @@
 //! Unix domain socket gRPC server for [`SpaceComputeDriver`].
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::Context;
 use pplx_space_openshell_protocol::openshell::compute::v1::compute_driver_server::ComputeDriverServer;
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 
-use crate::config::DriverConfig;
+use crate::config::{ConfigError, DriverConfig};
 use crate::service::SpaceComputeDriver;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("invalid SPACE OpenShell driver configuration")]
+    Config(#[from] ConfigError),
+    #[error("failed to prepare Unix socket at {path}")]
+    Prepare {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to bind Unix socket at {path}")]
+    Bind {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("OpenShell ComputeDriver gRPC server failed")]
+    Transport(#[from] tonic::transport::Error),
+}
 
 /// Binds the configured Unix domain socket and serves `ComputeDriver` until
 /// `shutdown` resolves.
-pub async fn serve<F>(config: DriverConfig, shutdown: F) -> anyhow::Result<()>
+pub async fn serve<F>(config: DriverConfig, shutdown: F) -> Result<(), ServeError>
 where
     F: Future<Output = ()> + Send,
 {
-    config
-        .validate()
-        .context("invalid SPACE OpenShell driver configuration")?;
+    config.validate()?;
 
     let socket_path = config.socket_path.clone();
-    prepare_socket_path(&socket_path)?;
+    prepare_socket_path(&socket_path).map_err(|source| ServeError::Prepare {
+        path: socket_path.clone(),
+        source,
+    })?;
 
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("failed to bind Unix socket at {}", socket_path.display()))?;
+    let listener = UnixListener::bind(&socket_path).map_err(|source| ServeError::Bind {
+        path: socket_path.clone(),
+        source,
+    })?;
     let incoming = UnixListenerStream::new(listener);
 
     tracing::info!(
@@ -40,7 +60,7 @@ where
         .add_service(ComputeDriverServer::new(service))
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await
-        .context("OpenShell ComputeDriver gRPC server failed");
+        .map_err(ServeError::Transport);
 
     if let Err(err) = std::fs::remove_file(&socket_path)
         && err.kind() != std::io::ErrorKind::NotFound
@@ -55,26 +75,16 @@ where
     result
 }
 
-fn prepare_socket_path(socket_path: &Path) -> anyhow::Result<()> {
+fn prepare_socket_path(socket_path: &Path) -> std::io::Result<()> {
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create parent directory {} for Unix socket",
-                parent.display()
-            )
-        })?;
+        std::fs::create_dir_all(parent)?;
     }
     if let Err(err) = std::fs::remove_file(socket_path)
         && err.kind() != std::io::ErrorKind::NotFound
     {
-        return Err(err).with_context(|| {
-            format!(
-                "failed to clear stale Unix socket at {}",
-                socket_path.display()
-            )
-        });
+        return Err(err);
     }
     Ok(())
 }

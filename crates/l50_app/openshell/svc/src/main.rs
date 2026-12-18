@@ -55,7 +55,8 @@ async fn main() -> anyhow::Result<()> {
         gateway_manages_lifecycle: cli.gateway_manages_lifecycle,
     };
 
-    serve(config, shutdown_signal()).await
+    serve(config, shutdown_signal()).await?;
+    Ok(())
 }
 
 async fn shutdown_signal() {
