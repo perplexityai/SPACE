@@ -1,0 +1,26 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  workdir: "/space"
+  user: "1000:1000"
+  entrypoint: ["/space/bin/space-openshell-driver-svc"]
+  labels:
+    - key: "org.opencontainers.image.title"
+      value: "space-openshell-driver"
+    - key: "org.opencontainers.image.description"
+      value: ".+"
+      isRegex: true
+    - key: "org.opencontainers.image.revision"
+      value: ".+"
+      isRegex: true
+
+fileExistenceTests:
+  - name: "space-openshell-driver-svc"
+    path: "/space/bin/space-openshell-driver-svc"
+    shouldExist: true
+  - name: "ca-certificates"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    shouldExist: true
+  - name: "build-git-sha"
+    path: "/etc/space/build-git-sha"
+    shouldExist: true

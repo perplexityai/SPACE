@@ -1,0 +1,11 @@
+# Local Kind values: plaintext listener, unauthenticated user calls and a
+# throwaway signing bundle. Never use these outside local development.
+driver:
+  spaceApiEndpoint: http://space-api:8080
+gateway:
+  tls:
+    disabled: true
+  auth:
+    allowUnauthenticatedUsers: true
+  localPki:
+    generate: true

@@ -9,6 +9,7 @@ MAIN_CI_BUNDLE_IMAGES = {
     "builder": "builder_bundle_image",
     "cluster-controller": "cluster_controller_image",
     "data-plane": "data_plane_image",
+    "openshell-driver": "openshell_driver_image",
     "rollout-mng": "rollout_mng_image",
     "ui": "ui_image",
     "worker": "worker_image",

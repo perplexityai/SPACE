@@ -17,6 +17,7 @@ exports_files(
         "Dockerfile.kind-fake-ec2",
         "Dockerfile.kind-key-broker",
         "Dockerfile.kind-sts-bridge",
+        "Dockerfile.openshell-driver",
         "Dockerfile.rust-artifacts-host",
         "Dockerfile.rust-build-common",
         "Dockerfile.rust-build-common.dockerignore",
@@ -80,6 +81,7 @@ expand_template(
         ("api_image", "space-api", "Deployable SPACE API image."),
         ("data_plane_image", "space-data-plane", "Deployable SPACE public data-plane stream gateway."),
         ("cluster_controller_image", "space-cluster-controller", "Deployable SPACE cluster-controller image hosting cluster-singleton reconciler loops."),
+        ("openshell_driver_image", "space-openshell-driver", "SPACE external compute driver for the upstream OpenShell Gateway."),
         ("builder_bundle_image", "space-buildmgr-bundle", "Deployable SPACE build manager artifact bundle for packer and CI validation."),
         ("worker_image", "space-worker", "SPACE worker node services (node-manager + sandbox-manager)"),
         ("ui_image", "space-ui", "Deployable SPACE UI image."),
@@ -242,6 +244,35 @@ oci_image(
         ":etc_build_git_sha_layer",
     ],
     user = "953:953",
+    visibility = ["//visibility:public"],
+    workdir = "/space",
+)
+
+# ---------------------------------------------------------------------------
+# space-openshell-driver
+# ---------------------------------------------------------------------------
+
+pkg_tar(
+    name = "openshell_driver_bins_layer",
+    srcs = ["//crates/l50_app/openshell/driver/svc:space-openshell-driver-svc"],
+    mode = "0755",
+    package_dir = "/space/bin",
+)
+
+# Runs as the upstream OpenShell Gateway image's account (1000:1000): the
+# gateway connects to the driver's Unix socket, which only its owner can open.
+oci_image(
+    name = "openshell_driver_image",
+    base = "@oci_debian_bookworm_slim",
+    entrypoint = ["/space/bin/space-openshell-driver-svc"],
+    labels = ":openshell_driver_image_labels",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":ca_certificates_layer",
+        ":openshell_driver_bins_layer",
+        ":etc_build_git_sha_layer",
+    ],
+    user = "1000:1000",
     visibility = ["//visibility:public"],
     workdir = "/space",
 )

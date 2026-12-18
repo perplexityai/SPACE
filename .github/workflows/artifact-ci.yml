@@ -57,6 +57,8 @@ jobs:
             runner: ubuntu-24.04-16core
           - feature: cluster-controller
             runner: ubuntu-24.04-16core
+          - feature: openshell-driver
+            runner: ubuntu-24.04-16core
           - feature: ui
             runner: ubuntu-24.04
           - feature: rollout-mng

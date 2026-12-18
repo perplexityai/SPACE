@@ -1,0 +1,116 @@
+# Both containers run as the upstream gateway image's account. The gateway
+# connects to the driver's Unix socket, which only its owner can open.
+runAsUser: 1000
+runAsGroup: 1000
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+imagePullSecrets: []
+terminationGracePeriodSeconds: 60
+
+service:
+  name: space-openshell-gateway
+  type: ClusterIP
+  port: 8080
+
+# The driver's Unix socket, in an emptyDir both containers mount.
+socket:
+  directory: /run/openshell
+  name: space.sock
+
+driver:
+  image:
+    repository: space-openshell-driver
+    tag: local
+    pullPolicy: IfNotPresent
+  # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required.
+  spaceApiEndpoint: ""
+  # SPACE template advertised as the default sandbox image
+  # (SPACE_DEFAULT_IMAGE).
+  defaultImage: seed:latest
+  # OPENSHELL_GATEWAY_MANAGES_LIFECYCLE. Leave off until the driver implements
+  # StartSandbox and StopSandbox.
+  gatewayManagesLifecycle: false
+  # RUST_LOG filter.
+  logLevel: info
+  # Extra environment entries, in Kubernetes form. Deliver secrets with
+  # valueFrom.secretKeyRef, never as a literal value.
+  extraEnv: []
+  # Time the driver has to bind its socket before the pod is restarted.
+  startupProbe:
+    periodSeconds: 1
+    timeoutSeconds: 1
+    failureThreshold: 60
+  resources: {}
+
+gateway:
+  # NVIDIA's upstream release, unmodified, pinned by version and by the digest
+  # of its multi-platform image index. Change tag, digest and Chart.yaml's
+  # appVersion together with the driver's protocol bindings
+  # (proto/openshell/README.md).
+  image:
+    repository: quay.io/ai-openshell/gateway
+    tag: "0.1.13"
+    digest: sha256:63233dfd1b4b4bda687cadf8bc9948f90406eb5eda0efa901169faad518a006b
+    pullPolicy: IfNotPresent
+  # Name the gateway registers the driver under. Not a built-in driver name.
+  computeDriverName: space
+  # Operator-facing gateway name; defaults to the release name.
+  name: ""
+  logLevel: info
+  healthPort: 8081
+  # 0 leaves the Prometheus listener off.
+  metricsPort: 0
+
+  tls:
+    # Serve plaintext. Only for a gateway behind something that terminates
+    # TLS, or for local development.
+    disabled: false
+    # kubernetes.io/tls Secret with the listener's tls.crt and tls.key.
+    # Required unless disabled.
+    secretName: ""
+    # Secret whose ca.crt verifies client certificates (mTLS). Optional.
+    clientCaSecretName: ""
+
+  # Signing bundle for the credentials the gateway mints for sandboxes.
+  jwt:
+    # Secret with signing.pem, public.pem and kid. Required unless
+    # localPki.generate is on.
+    secretName: ""
+    # Issuer identity; defaults to the release name.
+    gatewayId: ""
+    ttlSeconds: 3600
+
+  auth:
+    # Accept user calls without OIDC or mTLS. Unsafe outside local
+    # development or a trusted proxy.
+    allowUnauthenticatedUsers: false
+
+  # Local development only: an init container generates a throwaway signing
+  # bundle into an emptyDir, so each new pod has a new signing key.
+  localPki:
+    generate: false
+
+  database:
+    # OPENSHELL_DB_URL when existingSecret.name is empty: SQLite on the state
+    # volume.
+    url: sqlite:/var/openshell/openshell.db
+    # Secret key holding the database URL, for example a Postgres URL with
+    # its credentials. Takes precedence over url.
+    existingSecret:
+      name: ""
+      key: url
+
+  # /var/openshell, where the SQLite database lives. Without existingClaim
+  # the volume is an emptyDir and the state is lost with the pod.
+  state:
+    existingClaim: ""
+
+  # TOML appended to the rendered gateway.toml, for tables this chart does
+  # not render (for example [openshell.gateway.oidc]).
+  extraConfig: ""
+  extraEnv: []
+  resources: {}

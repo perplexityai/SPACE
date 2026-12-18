@@ -1,0 +1,45 @@
+{{- include "space-openshell-gateway.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.service.name }}-config
+  labels:
+    {{- include "space-openshell-gateway.labels" . | nindent 4 }}
+data:
+  gateway.toml: |
+    [openshell]
+    version = 2
+
+    [openshell.gateway]
+    compute_driver = {{ .Values.gateway.computeDriverName | quote }}
+    {{- if .Values.gateway.tls.disabled }}
+    disable_tls = true
+    {{- end }}
+
+    [openshell.gateway.auth]
+    allow_unauthenticated_users = {{ .Values.gateway.auth.allowUnauthenticatedUsers | ternary "true" "false" }}
+    {{- if not .Values.gateway.tls.disabled }}
+
+    [openshell.gateway.tls]
+    cert_path = "/etc/openshell-tls/server/tls.crt"
+    key_path = "/etc/openshell-tls/server/tls.key"
+    {{- if .Values.gateway.tls.clientCaSecretName }}
+    client_ca_path = "/etc/openshell-tls/client-ca/ca.crt"
+    {{- end }}
+    {{- end }}
+    {{- if .Values.gateway.jwt.secretName }}
+
+    [openshell.gateway.gateway_jwt]
+    signing_key_path = "/etc/openshell-jwt/signing.pem"
+    public_key_path = "/etc/openshell-jwt/public.pem"
+    kid_path = "/etc/openshell-jwt/kid"
+    gateway_id = {{ .Values.gateway.jwt.gatewayId | default .Release.Name | quote }}
+    ttl_secs = {{ int .Values.gateway.jwt.ttlSeconds }}
+    {{- end }}
+
+    [openshell.drivers.{{ .Values.gateway.computeDriverName }}]
+    socket_path = {{ include "space-openshell-gateway.socketPath" . | quote }}
+    {{- with .Values.gateway.extraConfig }}
+    {{ "" }}
+    {{- . | nindent 4 }}
+    {{- end }}

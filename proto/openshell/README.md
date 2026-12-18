@@ -57,7 +57,14 @@ newer releases.
 2. Update the path in `build.rs`, the `OPENSHELL_RELEASE_VERSION` constant and
    module declarations in [lib.rs](../../crates/l20_domain/openshell/protocol/src/lib.rs),
    and the links, import tree and verification command here. Run the check.
-3. Review RPC and capability changes, run
+3. Pin the same Gateway release in the deployment chart: `gateway.image.tag`
+   and `gateway.image.digest` in
+   [values.yaml](../../infra/space/openshell/chart/values.yaml) and
+   `appVersion` in its `Chart.yaml`
+   ([how to read the digest](../../infra/space/openshell/README.md#gateway-pin)).
+   `scripts/tests/test_openshell_gateway_chart.py` fails while the chart and
+   the bindings name different releases.
+4. Review RPC and capability changes, run
    `cargo test -p pplx-space-openshell-protocol -p pplx-space-openshell-driver`,
    and verify the handshake against the target Gateway. Matching bytes alone
    do not prove compatibility.

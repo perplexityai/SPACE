@@ -21,6 +21,7 @@ locals {
     "space/builder",
     "space/cluster-controller",
     "space/data-plane",
+    "space/openshell-driver",
     "space/rollout-mng",
     "space/ui",
     "space/worker",

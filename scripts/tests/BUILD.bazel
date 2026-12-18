@@ -815,6 +815,21 @@ space_py_test(
 )
 
 space_py_test(
+    name = "test_openshell_gateway_chart_test",
+    srcs = ["test_openshell_gateway_chart.py"],
+    data = [
+        "//:openshell_chart",
+        "//crates/l20_domain/openshell/protocol:src/lib.rs",
+    ],
+    system_tools = ["//bazel/system_tools:helm"],
+    deps = [
+        ":kind_chart_render",
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
+)
+
+space_py_test(
     name = "test_package_cache_test",
     srcs = ["test_package_cache.py"],
     data = [

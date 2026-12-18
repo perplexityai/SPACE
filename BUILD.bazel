@@ -432,6 +432,12 @@ filegroup(
 )
 
 filegroup(
+    name = "openshell_chart",
+    srcs = glob(["infra/space/openshell/chart/**"]),
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
+filegroup(
     name = "observability_charts",
     srcs = glob(
         ["infra/space/observability/charts/**"],
