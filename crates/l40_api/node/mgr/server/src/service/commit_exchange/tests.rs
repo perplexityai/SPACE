@@ -4,6 +4,17 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::service::artifact_fs::{self, btrfs};
 
+fn refuse_if_booted_from(
+    booted: Option<FileIdentity>,
+    snapshot_dir: &Path,
+) -> Result<Option<CheckedSnapshot>, Status> {
+    let booted = match booted {
+        None => JailRootfs::Absent,
+        Some(id) => JailRootfs::Resolved(BootedFiles::File(id)),
+    };
+    refuse_if_booted_for(booted, snapshot_dir)
+}
+
 const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 const MIB: usize = 1 << 20;
@@ -591,4 +602,384 @@ fn a_vm_booted_from_instance_is_captured_without_reading_snapshots() {
     refuse_resident_trial_in(&sandbox, other).unwrap_err();
     // A failed jail lookup still refuses the capture before any shortcut.
     refuse_resident_trial_at(&failing_lookup(&temp), temp.path()).unwrap_err();
+}
+
+#[test]
+fn a_non_attempt_snapshot_deletes_when_backing_lookup_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let jail = root.join("jail");
+    let snapshots = root.join(SNAPSHOTS);
+    std::fs::create_dir(&jail).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    std::fs::write(jail.join(ROOTFS), "jail-disk").unwrap();
+    let sysfs_error =
+        |_: &nix::sys::stat::FileStat| Err(artifact_fs::error(std::io::Error::other("sysfs EIO")));
+    let on_btrfs = artifact_fs::btrfs::is_on_btrfs(&File::open(&root).unwrap()).unwrap();
+
+    for name in [
+        "d-1m-20990101T000000Z",
+        "d-operation-runtime-upgrade-019a0000-0000-7000-8000-000000000001",
+    ] {
+        let snapshot = snapshots.join(name);
+        std::fs::create_dir(&snapshot).unwrap();
+        std::fs::write(snapshot.join(ROOTFS), "other-disk").unwrap();
+        if on_btrfs {
+            // Plain directories on btrfs aren't read-only subvolumes, so they stay fail-closed.
+            delete_unless_booted_with(&jail, &snapshot, sysfs_error, |_| {
+                unreachable!("plain directory on btrfs stays fail-closed")
+            })
+            .unwrap_err();
+            assert!(snapshot.exists(), "{name}");
+        } else {
+            assert!(
+                delete_unless_booted_with(&jail, &snapshot, sysfs_error, |_| {
+                    unreachable!("fallback returns a CheckedSnapshot and deletes through it")
+                })
+                .unwrap(),
+                "{name}"
+            );
+            assert!(!snapshot.exists(), "{name}");
+        }
+    }
+
+    if !on_btrfs {
+        // Off btrfs, a wrapper directory holding a nested subdirectory (e.g. a moved
+        // instance/ or trial) stays fail-closed instead of deleting recursively.
+        let nested = snapshots.join("d-1m-20990101T000400Z");
+        std::fs::create_dir_all(nested.join("instance")).unwrap();
+        std::fs::write(nested.join("instance/cow.luks"), "cow").unwrap();
+        delete_unless_booted_with(&jail, &nested, sysfs_error, |_| {
+            unreachable!("nested wrapper directory stays fail-closed")
+        })
+        .unwrap_err();
+        assert!(nested.join("instance/cow.luks").exists());
+
+        // Fallback uses the bound node's (st_dev, st_ino), so a matching file still refuses.
+        let booted = snapshots.join("d-1m-20990101T000100Z");
+        std::fs::create_dir(&booted).unwrap();
+        std::fs::hard_link(jail.join(ROOTFS), booted.join(ROOTFS)).unwrap();
+        let refused = delete_unless_booted_with(&jail, &booted, sysfs_error, |_| {
+            unreachable!("a matching bound node isn't deleted")
+        });
+        assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+        assert!(booted.join(ROOTFS).exists());
+    }
+
+    // A failed jail lookup itself still refuses even for a non-attempt snapshot.
+    let untouched = snapshots.join("d-1m-20990101T000200Z");
+    std::fs::create_dir(&untouched).unwrap();
+    delete_unless_booted_with(&failing_lookup(&temp), &untouched, sysfs_error, |_| {
+        unreachable!("a failed jail lookup never deletes")
+    })
+    .unwrap_err();
+    assert!(untouched.exists());
+}
+
+#[test]
+fn an_attempt_or_ambiguous_name_refuses_when_backing_lookup_fails() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let jail = root.join("jail");
+    let snapshots = root.join(SNAPSHOTS);
+    std::fs::create_dir(&jail).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    std::fs::write(jail.join(ROOTFS), "jail-disk").unwrap();
+    let sysfs_error =
+        |_: &nix::sys::stat::FileStat| Err(artifact_fs::error(std::io::Error::other("sysfs EIO")));
+
+    // Fail-closed callers (attempt paths) always propagate the lookup error.
+    assert!(matches!(
+        read_jail_rootfs(&jail, sysfs_error).unwrap(),
+        JailRootfs::UnresolvedBacking { .. }
+    ));
+
+    // A resolved encrypted composite refuses a snapshot holding either its origin
+    // or its COW backing file.
+    let cow_holder = snapshots.join("d-1m-20990101T000500Z");
+    std::fs::create_dir(&cow_holder).unwrap();
+    std::fs::write(cow_holder.join(ROOTFS), "other-origin").unwrap();
+    std::fs::write(cow_holder.join("cow.luks"), "live-cow").unwrap();
+    let cow_dir = File::open(&cow_holder).unwrap();
+    let cow_id = file_identity(&cow_dir, "cow.luks").unwrap().unwrap();
+    let composite = super::super::encrypted_attempt::Backings {
+        origin: (0, 0),
+        cow: cow_id,
+    };
+    let refused_cow = delete_unless_booted_with(
+        &jail,
+        &cow_holder,
+        |_| Ok(Some(composite)),
+        |_| unreachable!("a snapshot holding the live composite's COW isn't deleted"),
+    );
+    assert_eq!(code(refused_cow), tonic::Code::FailedPrecondition);
+    assert!(cow_holder.join("cow.luks").exists());
+    std::fs::remove_dir_all(&cow_holder).unwrap();
+
+    let attempt = snapshots.join(format!("d-operation-restore-upgrade-{ATTEMPT}"));
+    let uppercase_attempt = snapshots.join(format!("D-OPERATION-RESTORE-UPGRADE-{ATTEMPT}"));
+    let malformed_attempt = snapshots.join("d-operation-restore-upgrade-not-a-uuid");
+    let bare_prefix = snapshots.join("restore-upgrade-0193d1f4");
+    let instance_under_snapshots = snapshots.join("instance");
+    let nested_snapshots = snapshots.join(SNAPSHOTS);
+    let hidden = snapshots.join(".hidden");
+    let gc_pending = snapshots.join("d-1m-20990101T000000Z.gc-pending-123");
+    let invalid = snapshots.join("not valid name");
+    let outside = root.join("d-1m-20990101T000000Z");
+    let existing = [
+        attempt,
+        uppercase_attempt,
+        malformed_attempt,
+        bare_prefix,
+        instance_under_snapshots,
+        nested_snapshots,
+        hidden,
+        gc_pending,
+        invalid,
+        outside,
+    ];
+    for dir in &existing {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join(ROOTFS), "disk").unwrap();
+    }
+
+    // Off btrfs, a directory with an ordinary name that still holds a COW file
+    // stays fail-closed as well.
+    let encrypted_off_btrfs = snapshots.join("d-1m-20990101T000300Z");
+    std::fs::create_dir(&encrypted_off_btrfs).unwrap();
+    std::fs::write(encrypted_off_btrfs.join(ROOTFS), "disk").unwrap();
+    std::fs::write(encrypted_off_btrfs.join("cow.luks"), "cow").unwrap();
+
+    // Unnormalized paths and non-UTF8 names also stay fail-closed.
+    let ordinary = snapshots.join("d-1m-20990101T000000Z");
+    std::fs::create_dir(&ordinary).unwrap();
+    let trailing_slash = PathBuf::from(format!("{}/", ordinary.display()));
+    let dot_segment = snapshots.join(".").join("d-1m-20990101T000000Z");
+    let parent_segment = snapshots
+        .join("..")
+        .join(SNAPSHOTS)
+        .join("d-1m-20990101T000000Z");
+    let relative = PathBuf::from("snapshots/d-1m-20990101T000000Z");
+    let non_utf8 = snapshots.join(OsStr::from_bytes(b"d-1m-\xff"));
+
+    let mut targets: Vec<&Path> = existing.iter().map(PathBuf::as_path).collect();
+    targets.extend([
+        trailing_slash.as_path(),
+        dot_segment.as_path(),
+        parent_segment.as_path(),
+        relative.as_path(),
+        non_utf8.as_path(),
+    ]);
+    for path in &targets {
+        assert!(
+            !is_provably_non_attempt_snapshot(path),
+            "{} must not qualify as provably non-attempt",
+            path.display()
+        );
+    }
+    targets.push(encrypted_off_btrfs.as_path());
+    for path in targets {
+        assert!(
+            refuse_if_booted_at(&jail, path, sysfs_error).is_err(),
+            "refuse_if_booted_at must stay fail-closed for {}",
+            path.display()
+        );
+        assert!(
+            delete_unless_booted_with(&jail, path, sysfs_error, |_| {
+                unreachable!("must stay fail-closed for {}", path.display())
+            })
+            .is_err(),
+            "delete_unless_booted_with must stay fail-closed for {}",
+            path.display()
+        );
+    }
+    for dir in existing.iter().chain(std::iter::once(&encrypted_off_btrfs)) {
+        assert!(dir.join(ROOTFS).exists(), "{}", dir.display());
+    }
+    assert!(ordinary.exists());
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
+    let Some(fx) = Fixture::new() else {
+        return;
+    };
+    let jail = fx.root.join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    std::fs::write(jail.join(ROOTFS), "jail-disk").unwrap();
+    let sysfs_error =
+        |_: &nix::sys::stat::FileStat| Err(artifact_fs::error(std::io::Error::other("sysfs EIO")));
+
+    // A writable subvolume stays fail-closed even if renamed to an ordinary name
+    // and regardless of whether instance/ is intact, absent, a plain directory,
+    // or a fresh unrelated subvolume.
+    fx.make_clone(false);
+    let moved = fx.root.join("snapshots/renamed-trial");
+    std::fs::rename(fx.clone_path(), &moved).unwrap();
+    let assert_refused = |target: &Path| {
+        delete_unless_booted_with(&jail, target, sysfs_error, |_| {
+            unreachable!("{} must stay fail-closed", target.display())
+        })
+        .unwrap_err();
+        assert!(target.exists(), "{}", target.display());
+    };
+    assert_refused(&moved);
+
+    let instance_path = fx.root.join("instance");
+    let stashed_instance = fx.root.join("instance-stashed");
+    std::fs::rename(&instance_path, &stashed_instance).unwrap();
+    assert_refused(&moved);
+
+    std::fs::create_dir(&instance_path).unwrap();
+    assert_refused(&moved);
+    std::fs::remove_dir(&instance_path).unwrap();
+
+    btrfs::create(&fx.sandbox, OsStr::new("instance")).unwrap();
+    assert_refused(&moved);
+    artifact_fs::remove_at(&fx.sandbox, OsStr::new("instance")).unwrap();
+    std::fs::rename(&stashed_instance, &instance_path).unwrap();
+
+    // An ordinary directory wrapping a moved writable trial also stays fail-closed.
+    let wrapper = fx.root.join("snapshots/d-1m-20990101T000200Z");
+    std::fs::create_dir(&wrapper).unwrap();
+    let wrapped_trial = wrapper.join("trial");
+    std::fs::rename(&moved, &wrapped_trial).unwrap();
+    assert_refused(&wrapper);
+    std::fs::rename(&wrapped_trial, &moved).unwrap();
+    std::fs::remove_dir(&wrapper).unwrap();
+
+    // A read-only subvolume STILL stays fail-closed while a live loop device
+    // backs any file inside it (btrfs lets an owner flip a subvolume read-only
+    // without detaching an active loop device).
+    std::fs::write(moved.join(ROOTFS), vec![0u8; 4096]).unwrap();
+    let moved_fd = trusted_paths::open_directory(&moved).unwrap();
+    let backing = crate::device_backing::Backing::open_pinned(
+        moved_fd.try_clone().unwrap(),
+        OsStr::new(ROOTFS),
+    )
+    .unwrap();
+    let live_loop = crate::device_backing::LoopDevice::attach(&backing, false).unwrap();
+    btrfs::set_readonly(&moved_fd, true).unwrap();
+    assert_refused(&moved);
+    drop(live_loop);
+    drop(backing);
+    btrfs::set_readonly(&moved_fd, false).unwrap();
+
+    // A read-only subvolume holding a nested subvolume fails non-recursively
+    // with FailedPrecondition instead of removing the nested subvolume.
+    let outer = fx.root.join("snapshots/d-1m-20990101T000300Z");
+    btrfs::create(&fx.snapshots(), OsStr::new("d-1m-20990101T000300Z")).unwrap();
+    let outer_fd = trusted_paths::open_directory(&outer).unwrap();
+    btrfs::snapshot(&fx.instance(), &outer_fd, OsStr::new("nested"), false).unwrap();
+    btrfs::set_readonly(&outer_fd, true).unwrap();
+    let nested_err = delete_unless_booted_with(&jail, &outer, sysfs_error, |_| {
+        unreachable!("degraded delete never calls recursive fallback")
+    });
+    assert_eq!(code(nested_err), tonic::Code::FailedPrecondition);
+    assert!(outer.join("nested").exists());
+
+    // A single read-only non-attempt snapshot refuses nested subpath removal,
+    // and deletes cleanly as a whole subvolume when backing lookup fails.
+    let sealed = fx.root.join("snapshots/d-1m-20990101T000000Z");
+    btrfs::snapshot(
+        &fx.instance(),
+        &fx.snapshots(),
+        OsStr::new("d-1m-20990101T000000Z"),
+        true,
+    )
+    .unwrap();
+    let checked = refuse_if_booted_at(&jail, &sealed, sysfs_error)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        code(remove_checked(&checked, &sealed.join(ROOTFS))),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(sealed.exists());
+    assert!(
+        delete_unless_booted_with(&jail, &sealed, sysfs_error, |_| {
+            unreachable!("checked delete handles removal")
+        })
+        .unwrap()
+    );
+    assert!(!sealed.exists());
+
+    btrfs::set_readonly(&outer_fd, false).unwrap();
+    artifact_fs::remove_at(&outer_fd, OsStr::new("nested")).unwrap();
+    artifact_fs::remove_at(&fx.snapshots(), OsStr::new("d-1m-20990101T000300Z")).unwrap();
+    artifact_fs::remove_at(&fx.snapshots(), OsStr::new("renamed-trial")).unwrap();
+    artifact_fs::remove_at(&fx.sandbox, OsStr::new("instance")).unwrap();
+}
+
+/// With an encrypted composite over a pending clone bound into `jail/rootfs.ext4`,
+/// booted-identity resolution sees through the block device to the clone's origin
+/// and refuses both snapshot deletion and capture of `instance/`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
+async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture() {
+    let Some(fx) = Fixture::new() else {
+        return;
+    };
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    let clone = fx.make_clone(false);
+    let clone_path = fx.clone_path();
+    let origin_path = clone_path.join(ROOTFS);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&origin_path)
+        .unwrap()
+        .set_len(32 * MIB as u64)
+        .unwrap();
+    let cow_path = clone_path.join(super::super::encrypted_volumes::ROOTFS_COW_FILE);
+    let dek = [0x42u8; 32];
+    let prepared = crate::rootfs_dmcrypt::prepare(crate::rootfs_dmcrypt::PrepareParams {
+        sandbox_id,
+        origin_path: origin_path.clone(),
+        cow_path,
+        restore_cow_source: None,
+        rootfs_size_bytes: 0,
+        dek: &dek,
+    })
+    .await
+    .unwrap();
+
+    let jail = fx.root.join("jail");
+    std::fs::create_dir(&jail).unwrap();
+    let jail_rootfs = jail.join(ROOTFS);
+    std::fs::write(&jail_rootfs, b"").unwrap();
+    nix::mount::mount(
+        Some(&prepared.mapper_path),
+        &jail_rootfs,
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let clone_origin = file_identity(&clone, ROOTFS).unwrap();
+        assert_eq!(jail_rootfs_at(&jail).unwrap(), clone_origin);
+
+        let delete_err = delete_unless_booted(&jail, &clone_path, |_| {
+            unreachable!("live encrypted trial must never be deleted")
+        });
+        assert_eq!(code(delete_err), tonic::Code::FailedPrecondition);
+        assert!(clone_path.exists());
+
+        let capture_err = refuse_resident_trial_at(&jail, &fx.root);
+        assert_eq!(code(capture_err), tonic::Code::FailedPrecondition);
+    }));
+
+    unmount(&jail_rootfs);
+    crate::rootfs_dmcrypt::release(&sandbox_id, &origin_path)
+        .await
+        .unwrap();
+    fx.remove_subvolumes();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
