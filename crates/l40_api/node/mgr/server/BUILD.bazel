@@ -410,6 +410,7 @@ space_rust_test(
         "src/service/launch_source.rs",
         "src/service/launch_source/tests.rs",
         "src/service/network_helpers.rs",
+        "src/service/network_helpers/tests.rs",
         "src/service/network_pool_metrics.rs",
         "src/service/node_artifacts.rs",
         "src/service/node_artifacts/selection.rs",
