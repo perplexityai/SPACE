@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use super::super::{PrepareParams, prepare, release};
 use super::*;
 use std::os::unix::fs::MetadataExt;
@@ -142,6 +144,14 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
     disk.sync_all().unwrap();
     drop(disk);
     release(&child, &origin).await.unwrap();
+    // The source is unlinked below, so check its loops while it still exists.
+    assert!(
+        super::super::loops_for_file(&source_cow)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a loop still backs the source COW"
+    );
     std::fs::remove_file(&source_cow).unwrap();
     // Replaying against the canonical child must not need its source anymore.
     stage(child, &source_cow, &child_cow, b"revoked", &child_key)
@@ -154,7 +164,5 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
     assert_eq!(&bytes, b"child writes!");
     drop(disk);
     release(&child, &origin).await.unwrap();
-    nodes
-        .remove(&[source, child], &[&origin, &source_cow, &child_cow])
-        .await;
+    nodes.remove(&[source, child], &[&origin, &child_cow]).await;
 }
