@@ -15,15 +15,22 @@ export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_INCREMENTAL=0
 if [[ -n "${SPACE_API_DOCS_RUST_IMAGE:-}" ]]; then
   # CI uses the repository-owned Rust/protoc image; no daemon is needed locally.
-  # SPACE_API_DOCS_CARGO_REGISTRY optionally mounts a host Cargo registry, so
-  # the build reads crates CI already restored instead of downloading them.
+  # SPACE_API_DOCS_CARGO_REGISTRY and SPACE_API_DOCS_CARGO_GIT optionally mount
+  # host Cargo caches, so the build reads crates and git dependencies CI already
+  # restored instead of downloading them.
   registry_args=()
   if [[ -n "${SPACE_API_DOCS_CARGO_REGISTRY:-}" ]]; then
-    registry_args=(--volume "$SPACE_API_DOCS_CARGO_REGISTRY:/usr/local/cargo/registry")
+    registry_args+=(--volume "$SPACE_API_DOCS_CARGO_REGISTRY:/usr/local/cargo/registry")
+  fi
+  if [[ -n "${SPACE_API_DOCS_CARGO_GIT:-}" ]]; then
+    mkdir -p "$SPACE_API_DOCS_CARGO_GIT"
+    registry_args+=(--volume "$SPACE_API_DOCS_CARGO_GIT:/usr/local/cargo/git")
   fi
   docker run --rm --volume "$root:/workspace" ${registry_args[@]+"${registry_args[@]}"} --workdir /workspace \
     --env CARGO_PROFILE_DEV_DEBUG=0 \
     --env CARGO_INCREMENTAL=0 \
+    ${GIT_HTTP_LOW_SPEED_LIMIT:+--env GIT_HTTP_LOW_SPEED_LIMIT} \
+    ${GIT_HTTP_LOW_SPEED_TIME:+--env GIT_HTTP_LOW_SPEED_TIME} \
     "$SPACE_API_DOCS_RUST_IMAGE" \
     cargo run --locked -p pplx-space-api --example stable_openapi > "$spec"
 else

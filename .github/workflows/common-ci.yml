@@ -34,6 +34,12 @@ permissions:
   contents: read
   packages: read
 
+env:
+  # Abort stalled git-over-HTTPS transfers (e.g. Cargo git dependencies) after
+  # 30s below 1 KiB/s so Cargo's [net].retry recovers instead of hanging.
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '30'
+
 jobs:
   guidebook:
     if: github.repository == 'perplexityai/SPACE'
@@ -347,11 +353,13 @@ jobs:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Cargo unpacks sources from the .crate archives on demand, and
-          # resolves a complete Cargo.lock offline from the index's cache.
+          # Cargo unpacks sources from the .crate archives on demand, checks out
+          # git dependencies locally from git/db, and resolves a complete
+          # Cargo.lock offline from the index's cache.
           path: |
             ${{ runner.temp }}/cargo-home/registry/cache
             ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/git/db
           key: ${{ steps.cargo-registry-key.outputs.key }}
           restore-keys: |
             ${{ steps.cargo-registry-key.outputs.lock }}
@@ -365,7 +373,7 @@ jobs:
         env:
           MATCHED_KEY: ${{ steps.restore-cargo-registry.outputs.cache-matched-key }}
         run: >-
-          python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home/registry"
+          python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home"
           "${MATCHED_KEY}" --lockfile Cargo.lock
 
       - *install-mdbook
@@ -385,6 +393,7 @@ jobs:
         env:
           SPACE_API_DOCS_RUST_IMAGE: space-ci:${{ github.sha }}
           SPACE_API_DOCS_CARGO_REGISTRY: ${{ runner.temp }}/cargo-home/registry
+          SPACE_API_DOCS_CARGO_GIT: ${{ runner.temp }}/cargo-home/git
           SPACE_DOCS_NPM_CI_DONE: '1'
         run: bash scripts/build-docs.sh
 
@@ -399,7 +408,7 @@ jobs:
         if: ${{ steps.scope.outputs.needed == 'true' && (always()) }}
         env:
           PACKAGE_CACHE: ${{ runner.temp }}/space-ci-helpers/package-cache.py
-        run: python3 -I "${PACKAGE_CACHE}" report cargo "${RUNNER_TEMP}/cargo-home/registry"
+        run: python3 -I "${PACKAGE_CACHE}" report cargo "${RUNNER_TEMP}/cargo-home"
 
       - name: Check standalone outputs and the combined site
         if: steps.scope.outputs.needed == 'true'
@@ -615,6 +624,7 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo-home/registry/cache
             ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/git/db
           key: ${{ steps.package-cache-keys.outputs.cargo-key }}
           restore-keys: |
             ${{ steps.package-cache-keys.outputs.cargo-lock }}
@@ -667,7 +677,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${CARGO_REGISTRY}" ]]; then
-            python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home/registry" \
+            python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home" \
               "${CARGO_KEY}" --lockfile Cargo.lock
           fi
           if [[ -n "${GO_MODULES}" ]]; then
@@ -908,22 +918,25 @@ jobs:
           # front end off.
           SPACE_RUST_FRONTEND_THREADS: ${{ vars.SPACE_RUST_FRONTEND_THREADS }}
           SPACE_CI_CARGO_REGISTRY: ${{ runner.temp }}/cargo-home/registry
+          SPACE_CI_CARGO_GIT: ${{ runner.temp }}/cargo-home/git
           SPACE_CI_GO_MOD_CACHE: ${{ runner.temp }}/go-mod
           SPACE_CI_UV_CACHE: ${{ runner.temp }}/uv-cache
         run: |
           set -euo pipefail
 
-          # Mount Cargo's registry, under the CI image's CARGO_HOME, from the
-          # runner. It holds any crates restored or prefetched above, and it
-          # keeps their tens of thousands of unpacked source files out of the
-          # container, which --rm would otherwise delete one by one before the
-          # step ends. Go's module cache and uv's cache come from the runner
-          # too, with what the steps above restored.
-          mkdir -p "${SPACE_CI_CARGO_REGISTRY}" "${SPACE_CI_GO_MOD_CACHE}" "${SPACE_CI_UV_CACHE}"
+          # Mount Cargo's registry and git directories, under the CI image's
+          # CARGO_HOME, from the runner. They hold any crates and git checkouts
+          # restored or prefetched above, and keep their tens of thousands of
+          # unpacked source files out of the container, which --rm would
+          # otherwise delete one by one before the step ends. Go's module cache
+          # and uv's cache come from the runner too, with what the steps above
+          # restored.
+          mkdir -p "${SPACE_CI_CARGO_REGISTRY}" "${SPACE_CI_CARGO_GIT}" "${SPACE_CI_GO_MOD_CACHE}" "${SPACE_CI_UV_CACHE}"
           docker_args=(
             --rm
             --volume "${GITHUB_WORKSPACE}:/workspace"
             --volume "${SPACE_CI_CARGO_REGISTRY}:/usr/local/cargo/registry"
+            --volume "${SPACE_CI_CARGO_GIT}:/usr/local/cargo/git"
             --volume "${SPACE_CI_GO_MOD_CACHE}:/go-mod-cache"
             --volume "${SPACE_CI_UV_CACHE}:/uv-cache"
             --workdir /workspace
@@ -932,6 +945,8 @@ jobs:
             --env CI=true
             --env CARGO_INCREMENTAL=0
             --env GITHUB_ACTIONS=true
+            --env GIT_HTTP_LOW_SPEED_LIMIT
+            --env GIT_HTTP_LOW_SPEED_TIME
             # 24 tests at once on the 16-vCPU runner, whose CPUs the test
             # Postgres and Redis and the side checks share with the tests. At
             # 30, CPU-heavy tests ran slower and crowded the duration gate.
@@ -1033,10 +1048,12 @@ jobs:
         env:
           SPACE_CI_MAIN_ONLY_TESTS: ${{ inputs.main_only_tests }}
           SPACE_CI_CARGO_REGISTRY: ${{ runner.temp }}/cargo-home/registry
+          SPACE_CI_CARGO_GIT: ${{ runner.temp }}/cargo-home/git
         run: |
           set -euo pipefail
           source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
+          mkdir -p "${SPACE_CI_CARGO_REGISTRY}" "${SPACE_CI_CARGO_GIT}"
           docker_args=(
             --rm
             --user root
@@ -1055,9 +1072,12 @@ jobs:
             --volume /var/run/docker.sock:/var/run/docker.sock
             --volume "${GITHUB_WORKSPACE}:/workspace"
             --volume "${SPACE_CI_CARGO_REGISTRY}:/usr/local/cargo/registry"
+            --volume "${SPACE_CI_CARGO_GIT}:/usr/local/cargo/git"
             --workdir /workspace
             --env CI=true
             --env GITHUB_ACTIONS=true
+            --env GIT_HTTP_LOW_SPEED_LIMIT
+            --env GIT_HTTP_LOW_SPEED_TIME
             --env NEXTEST_TEST_THREADS=24
             --env SPACE_CI_REQUIRE_TEST_DEPS=1
             --env SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
@@ -1202,7 +1222,7 @@ jobs:
             fi
           }
           if [[ -n "${CARGO_REGISTRY}" ]]; then
-            report cargo "${RUNNER_TEMP}/cargo-home/registry" "$([[ "${CARGO_REGISTRY}" == save ]] && echo true)" \
+            report cargo "${RUNNER_TEMP}/cargo-home" "$([[ "${CARGO_REGISTRY}" == save ]] && echo true)" \
               "${CARGO_KEY}" "${CARGO_MATCHED_KEY}"
           fi
           if [[ -n "${GO_MODULES}" ]]; then
@@ -1236,7 +1256,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${CARGO_SAVE}" == true ]]; then
-            python3 -I "${PACKAGE_CACHE}" trim cargo "${RUNNER_TEMP}/cargo-home/registry" Cargo.lock
+            sudo chown -R "$(id -u):$(id -g)" "${RUNNER_TEMP}/cargo-home"
+            python3 -I "${PACKAGE_CACHE}" trim cargo "${RUNNER_TEMP}/cargo-home" Cargo.lock
           fi
           if [[ "${GO_SAVE}" == true ]]; then
             sudo chown -R "$(id -u):$(id -g)" "${SPACE_CI_GO_MOD_CACHE}/cache/download"
@@ -1256,6 +1277,7 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo-home/registry/cache
             ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/git/db
           key: ${{ steps.package-cache-keys.outputs.cargo-key }}
 
       - name: Save the Go module cache
