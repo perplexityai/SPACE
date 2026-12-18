@@ -218,12 +218,12 @@ fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
         (ROOTFS_ZST_FILE, bad_zst_res),
         (sj, br#"{"version":2,"encrypted":true}"#),
         (sj, br#"{"rootfs_encryption_source":"s"}"#),
-        (sj, br#"{"encrypted":false,"encrypted":false}"#),
-        (
-            sj,
-            br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#,
-        ),
-        (sj, b"{\"note\":\"\xff\",\"encrypted\":false}"),
+        (sj, br#"{"encrypted":false,"rootfs_encryption_source":"s"}"#),
+        (sj, br#"{"encrypted":false,"rootfs_encryption_source":""}"#),
+        ("metadata.json", br#"{"encrypted":true}"#),
+        ("metadata.json", br#"{"rootfs_encryption_source":"s"}"#),
+        ("runtime.json", br#"{"encrypted":true}"#),
+        (".transfer.json", br#"{"encrypted":true}"#),
         ("runtime.json", b"not-json"),
         (".transfer.json", b"[1,2]"),
     ] {
@@ -413,6 +413,70 @@ fn missing_snapshot_sidecar_fails_closed_across_scanner_and_settlement() {
         assert!(strict(&lfd).is_ok() && settle(&lfd).is_ok());
         verify_discardable_plaintext_clone(&pfd, &lfd).unwrap();
         verify_discardable_plaintext_clone(&lfd, &pfd).unwrap();
+    });
+}
+
+#[test]
+fn undeclared_and_contradictory_snapshot_sidecars_fail_closed() {
+    let ckpt = temp_rootfs(&[("vmstate", b"fc-vmstate"), ("memory", b"fc-memory")]);
+    let (cp, plain) = (ckpt.path(), temp_rootfs(&[]));
+    let (cfd, pfd) = (open_dir(cp), open_dir(plain.path()));
+    let (strict, settle) = (verify_plaintext_directory, verify_non_composite_directory);
+    without_host_dm_probe(|| {
+        for payload in [
+            &b"{}"[..],
+            br#"{"version":2,"sandbox_id":"sbx"}"#,
+            br#"{"encrypted":null}"#,
+            br#"{"encrypted":"false"}"#,
+            b"",
+            b"{bad",
+            b"[1,2]",
+            br#"{"encrypted":false,"encrypted":false}"#,
+            br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#,
+            b"{\"note\":\"\xff\",\"encrypted\":false}",
+        ] {
+            put(cp, SNAPSHOT_JSON_FILE, payload);
+            for err in [
+                strict(&cfd).unwrap_err(),
+                settle(&cfd).unwrap_err(),
+                verify_discardable_plaintext_clone(&pfd, &cfd).unwrap_err(),
+                verify_discardable_plaintext_clone(&cfd, &pfd).unwrap_err(),
+            ] {
+                let msg = err.to_string();
+                assert_eq!(err, R::UndeclaredSnapshotSidecar);
+                assert!(msg.starts_with("UNDECLARED_SNAPSHOT_SIDECAR:"), "{msg}");
+            }
+        }
+        put(cp, SNAPSHOT_JSON_FILE, b"{}");
+        put(cp, ROOTFS_FILE, b"corrupt-ext4");
+        assert_eq!(strict(&cfd).unwrap_err(), R::UndeclaredSnapshotSidecar);
+        write_ext4(cp, ROOTFS_FILE);
+        let dm = verify_directory_with(&cfd, false, |_, _| Err(R::BoundDeviceMapper));
+        assert_eq!(dm.unwrap_err(), R::BoundDeviceMapper);
+        put(
+            cp,
+            SNAPSHOT_JSON_FILE,
+            br#"{"version":2,"encrypted":false,"rootfs_encryption_source":"sbx-1"}"#,
+        );
+        assert!(matches!(strict(&cfd), Err(R::Unproven(_))));
+        assert!(matches!(settle(&cfd), Err(R::Unproven(_))));
+        put(
+            cp,
+            SNAPSHOT_JSON_FILE,
+            br#"{"version":2,"encrypted":false,"rootfs_encryption_source":null}"#,
+        );
+        put(cp, "metadata.json", br#"{"encrypted":true}"#);
+        assert!(matches!(strict(&cfd), Err(R::Unproven(_))));
+        put(cp, "metadata.json", br#"{"sandbox_id":"sbx"}"#);
+        for marker in ["cow.luks", "snapshot.luks"] {
+            put(cp, marker, b"marker");
+            assert!(matches!(strict(&cfd), Err(R::Unproven(_))));
+            assert!(matches!(settle(&cfd), Err(R::Unproven(_))));
+            std::fs::remove_file(cp.join(marker)).unwrap();
+        }
+        assert!(strict(&cfd).is_ok() && settle(&cfd).is_ok());
+        verify_discardable_plaintext_clone(&pfd, &cfd).unwrap();
+        verify_discardable_plaintext_clone(&cfd, &pfd).unwrap();
     });
 }
 

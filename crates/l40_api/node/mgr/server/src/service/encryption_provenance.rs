@@ -5,9 +5,10 @@
 //! directory's subvolumes or inodes, rather than trusting filenames like
 //! `cow.luks`. Fails closed on any unreadable entry, symlink, special file,
 //! hard link, mount crossing, subdirectory, unknown header, missing or
-//! malformed ext4 superblock, or device-mapper lookup error. A missing
-//! `snapshot.json` sidecar alongside `vmstate` or `memory` counts as unknown
-//! (never proof of plaintext) and fails closed. Callers must hold
+//! malformed ext4 superblock, or device-mapper lookup error. A missing, empty,
+//! malformed, or undeclared `snapshot.json` sidecar (lacking affirmative
+//! `"encrypted": false` or contradicted by encryption metadata) counts as
+//! unknown (never proof of plaintext) and fails closed. Callers must hold
 //! per-sandbox mutation exclusion across verification and subsequent use so no
 //! concurrent writer mutates directory entries, links, mounts, or bytes inside
 //! pinned inodes.
@@ -40,6 +41,8 @@ const MEMORY_FILE: &str = "memory";
 const READY_MARKER_FILE: &str = ".space-prepared-rootfs-ready";
 /// Stable error prefix emitted when checkpoint state files lack `snapshot.json`.
 pub(super) const MISSING_SNAPSHOT_SIDECAR_CODE: &str = "MISSING_SNAPSHOT_SIDECAR";
+/// Stable error prefix emitted when `snapshot.json` lacks affirmative `"encrypted": false`.
+pub(super) const UNDECLARED_SNAPSHOT_SIDECAR_CODE: &str = "UNDECLARED_SNAPSHOT_SIDECAR";
 const MAX_METADATA_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_MANIFEST_SIBLING_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_READY_MARKER_BYTES: u64 = 11;
@@ -116,6 +119,7 @@ pub(super) enum NonPlaintextReason {
     NestedSubvolume,
     MissingRootfs,
     MissingSnapshotSidecar,
+    UndeclaredSnapshotSidecar,
     ProbeUnavailable(String),
     Unproven(String),
 }
@@ -128,7 +132,7 @@ impl NonPlaintextReason {
             Self::BoundDeviceMapper => 6,
             Self::NestedSubvolume => 5,
             Self::ProbeUnavailable(_) => 4,
-            Self::MissingSnapshotSidecar => 3,
+            Self::MissingSnapshotSidecar | Self::UndeclaredSnapshotSidecar => 3,
             Self::Unproven(_) => 2,
             Self::MissingRootfs => 1,
         }
@@ -149,6 +153,10 @@ impl fmt::Display for NonPlaintextReason {
             Self::MissingSnapshotSidecar => write!(
                 f,
                 "{MISSING_SNAPSHOT_SIDECAR_CODE}: checkpoint state files without snapshot.json sidecar count as unknown"
+            ),
+            Self::UndeclaredSnapshotSidecar => write!(
+                f,
+                "{UNDECLARED_SNAPSHOT_SIDECAR_CODE}: snapshot.json lacks affirmative plaintext declaration"
             ),
             Self::ProbeUnavailable(detail) => write!(f, "provenance probe unavailable: {detail}"),
             Self::Unproven(detail) => write!(f, "unproven disk state: {detail}"),
@@ -587,7 +595,9 @@ fn classify_regular_file(
     match name.to_str() {
         Some(MANIFEST_JSON_FILE) => parse_manifest_json(file, len).map(FileRole::Manifest),
         Some(s) if METADATA_JSON_FILES.contains(&s) => {
-            parse_strict_json_object(file, len, s).map(|_| FileRole::Known)
+            let obj = parse_strict_json_object(file, len, s)?;
+            reject_encryption_markers(&obj, s)?;
+            Ok(FileRole::Known)
         }
         Some(SNAPSHOT_JSON_FILE) => validate_snapshot_json(file, len).map(|()| FileRole::Known),
         Some(READY_MARKER_FILE) => validate_ready_marker(file, len).map(|()| FileRole::Known),
@@ -608,6 +618,7 @@ fn parse_manifest_json(
     len: u64,
 ) -> Result<BTreeMap<String, ManifestSibling>, NonPlaintextReason> {
     let root = parse_strict_json_object(file, len, MANIFEST_JSON_FILE)?;
+    reject_encryption_markers(&root, MANIFEST_JSON_FILE)?;
     let mut siblings = BTreeMap::new();
     let Some(files) = root.get("files") else {
         return Ok(siblings);
@@ -888,15 +899,37 @@ fn parse_strict_json_object(
     }
 }
 
-fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
-    let obj = parse_strict_json_object(file, len, SNAPSHOT_JSON_FILE)?;
+fn reject_encryption_markers(
+    obj: &BTreeMap<String, StrictJson>,
+    name: &str,
+) -> Result<(), NonPlaintextReason> {
     if !matches!(obj.get("encrypted"), None | Some(StrictJson::Bool(false)))
         || !matches!(
             obj.get("rootfs_encryption_source"),
             None | Some(StrictJson::Null)
         )
     {
-        return Err(unproven("snapshot.json indicates encrypted snapshot"));
+        return Err(unproven(format!("{name} indicates encrypted metadata")));
+    }
+    Ok(())
+}
+
+fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
+    let obj = match parse_strict_json_object(file, len, SNAPSHOT_JSON_FILE) {
+        Ok(obj) => obj,
+        Err(err @ NonPlaintextReason::ProbeUnavailable(_)) => return Err(err),
+        Err(_) => return Err(NonPlaintextReason::UndeclaredSnapshotSidecar),
+    };
+    if matches!(obj.get("encrypted"), Some(StrictJson::Bool(true)))
+        || !matches!(
+            obj.get("rootfs_encryption_source"),
+            None | Some(StrictJson::Null)
+        )
+    {
+        return Err(unproven("snapshot.json contradicts plaintext declaration"));
+    }
+    if !matches!(obj.get("encrypted"), Some(StrictJson::Bool(false))) {
+        return Err(NonPlaintextReason::UndeclaredSnapshotSidecar);
     }
     Ok(())
 }
