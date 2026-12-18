@@ -225,6 +225,9 @@ async fn canary_pins_started_work_and_rotates_unstarted_across_mixed_versions() 
         }
 
         let l_exp = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        if kind == K::SandboxForceRestarts {
+            assert!(mark_run_started(pool, &l_exp[0]).await?);
+        }
         sqlx::query(sql!("UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE campaign_id = $1 AND subject_id = $2"))
             .bind(cid)
             .bind(l_exp[0].subject_id)
@@ -840,6 +843,9 @@ async fn unstarted_release_clears_started_after_empty_retry_and_preserves_receip
 
         // 2. Adjacent control: Retry with non-empty error -> Release("busy") preserves started=TRUE.
         let l3 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
+        if kind == K::SandboxForceRestarts {
+            assert!(mark_run_started(pool, &l3[0]).await?);
+        }
         fin(pool, &l3[0], ItemOutcome::Retry(ItemError::new("rpc err"))).await?;
         let l4 = lease_selected_items(&db, cid, &[ids[1]], LEASE, 1).await?;
         fin(pool, &l4[0], ItemOutcome::Release(ItemError::new("busy"))).await?;
@@ -1042,6 +1048,9 @@ async fn expired_canary_on_unreachable_worker_pauses_after_recovery_deadline() -
         let leased = lease_selected_items(&db, cid, &[sbx_a], LEASE, 1).await?;
         assert_eq!(leased.len(), 1);
         assert_eq!(leased[0].subject_id, sbx_a);
+        if kind == Fr {
+            assert!(mark_run_started(pool, &leased[0]).await?);
+        }
         set_reach(pool, w_dead, false).await?;
         sqlx::query(sql!(
             "UPDATE runtime_upgrade_items

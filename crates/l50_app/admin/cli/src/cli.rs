@@ -345,6 +345,8 @@ pub(crate) enum RuntimeCampaignKindArg {
     Sandboxes,
     #[value(name = "sandbox_memory_drops")]
     SandboxMemoryDrops,
+    #[value(name = "sandbox_force_restarts")]
+    SandboxForceRestarts,
 }
 
 impl RuntimeCampaignKindArg {
@@ -353,6 +355,7 @@ impl RuntimeCampaignKindArg {
             Self::Templates => "templates",
             Self::Sandboxes => "sandboxes",
             Self::SandboxMemoryDrops => "sandbox_memory_drops",
+            Self::SandboxForceRestarts => "sandbox_force_restarts",
         }
     }
 }

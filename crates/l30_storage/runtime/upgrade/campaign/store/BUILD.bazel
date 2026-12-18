@@ -91,6 +91,7 @@ space_rust_test(
         "src/tests/kinds.rs",
         "src/tests/memory_drops.rs",
         "src/tests/operator.rs",
+        "src/tests/receipts.rs",
         "src/tests/sandboxes.rs",
         "src/tests/stored_items.rs",
         "src/tests/twin_readers.rs",

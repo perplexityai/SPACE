@@ -107,10 +107,15 @@ pub use create::{
 };
 pub use items::{
     ItemOutcome, LeaseError, LeasedItem, RETIRED_ATTEMPTS, RedriveReport,
+    clear_leased_starting_on_target, clear_starting_on_target, continuing_run,
     fast_complete_twinned_template_items, finish_item, finish_item_phase, insert_pending,
     lease_items, lease_items_after, lease_selected_items, leased_partial_move_recorded,
-    lock_leasing_campaign, mark_leased_partial_move, redrive_expired, release_lapsed_in_finished,
-    renew_lease, retire_skipped,
+    lock_leasing_campaign, mark_leased_partial_move, mark_leased_started_on_target,
+    mark_leased_starting_on_target, mark_leased_target_start_failed,
+    mark_leased_target_start_failed_cleanup_pending, mark_run_started, mark_started_on_target,
+    mark_starting_on_target, pending_target_start_failure, redrive_expired,
+    release_lapsed_in_finished, renew_lease, retire_skipped, share_lock_leasing_force_restarts,
+    started_on_target, starting_on_target,
 };
 pub use nodeless_stranded::{PendingNodelessPage, pending_nodeless_subjects};
 pub use phase::{

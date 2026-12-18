@@ -404,31 +404,46 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
     let retry = |m: &str| ItemOutcome::Retry(ItemError::new(m));
     let rel_busy = ItemOutcome::Release(ItemError::new("busy"));
     let r_stop = retry("stopped on target");
-    let r_settled = retry("after target start settled");
-    let r_starting = retry("while starting on target: poll lost");
-    for (id, partial, out) in [
-        (s_pub, false, rel_busy),
-        (t_stopped, true, r_stop),
-        (t_settled, true, r_settled),
-        (t_deleted, true, r_starting),
+    let r_starting = retry("poll lost");
+    for (id, partial, starting, out) in [
+        (s_pub, false, false, rel_busy),
+        (t_stopped, true, false, r_stop),
+        (t_deleted, true, true, r_starting),
     ] {
         let item = lease_1(id).await;
         if partial {
             let mut tx = store_db.begin().await?;
             assert!(mark_leased_partial_move(&mut tx, &item).await?);
+            if starting {
+                assert!(mark_leased_starting_on_target(&mut tx, &item).await?);
+            }
             tx.commit().await?;
         }
         assert!(finish_item(pool, &item, &out).await?);
     }
-    for id in [t_settled, t_deleted] {
-        lease_1(id).await;
-    }
+    // Mark `t_settled` started on target after starting its run, then return it
+    // to pending with its settled target receipt intact.
+    let item_settled = lease_1(t_settled).await;
+    let mut tx = store_db.begin().await?;
+    assert!(mark_leased_partial_move(&mut tx, &item_settled).await?);
+    assert!(mark_started_on_target(&mut tx, campaign, Sbx, t_settled).await?);
+    tx.commit().await?;
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items
+         SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL
+         WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(campaign)
+    .bind(t_settled)
+    .execute(pool)
+    .await?;
+    lease_1(t_deleted).await;
     super::lapse_in(pool, campaign, -1_000).await?;
     assert_eq!(
         redrive_expired(pool, campaign, MAX_ATTEMPTS)
             .await?
             .requeued,
-        2
+        1
     );
 
     type Spt = crate::StartedPendingTargetSandbox;
@@ -443,7 +458,18 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
     };
     let st_items: Vec<_> = st_page.items.iter().map(st_row).collect();
     assert_eq!(st_items, vec![(t_stopped, Some(1), 1)]);
-    assert!(finish_item(pool, &held_settled, &retry("after target start settled")).await?);
+    // Return `t_settled` to pending with its settled target receipt intact so
+    // `started_pending_target_sandboxes` observes both settled and starting items.
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items
+         SET phase = 'pending', lease_token = NULL, lease_expires_at = NULL
+         WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(campaign)
+    .bind(t_settled)
+    .execute(pool)
+    .await?;
+    let _ = held_settled;
     let started_q = async |nodes: &[NodeId], cur, lim| {
         started_pending_target_sandboxes(pool, campaign, k8s, nodes, cur, lim).await
     };
@@ -481,14 +507,22 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
         .collect();
     assert_eq!(nl_pairs, vec![(t_settled, None), (t_deleted, None)]);
     for item in &leased_nl {
-        assert!(finish_item(pool, item, &retry("rpc timeout")).await?);
+        let want = if item.subject_id == t_settled {
+            ItemPhase::Done
+        } else {
+            ItemPhase::Pending
+        };
+        assert_eq!(
+            finish_item_phase(pool, item, &retry("rpc timeout")).await?,
+            Some(want)
+        );
     }
     set_reach(true).await?;
     let w1 = started_q(&[], None, 2).await?;
     let w2 = started_q(&[], w1.last_probed, 10).await?;
     assert_eq!(
         (w1.probed + w2.probed, w1.items.len() + w2.items.len()),
-        (4, 3)
+        (3, 2)
     );
     let t_k8s = insert_sandbox(pool, k8s, Stopped, Some(node_a)).await?;
     let t_space = insert_sandbox(pool, SubstrateKind::Space, Stopped, Some(node_a)).await?;
@@ -520,15 +554,20 @@ async fn force_restart_candidates_and_pending_target_queries_enforce_scope_gates
     assert!(finish_item(pool, &u2, &ItemOutcome::Release(ItemError::new("busy"))).await?);
     let cleanup = format!(
         "{}err",
-        crate::sandboxes::TARGET_START_FAILED_CLEANUP_PREFIX
+        crate::items::receipts::TARGET_START_FAILED_RECOVERY_CLEANUP_PREFIX
     );
-    for (id, err) in [
-        (t_k8s, cleanup.as_str()),
-        (t_space, cleanup.as_str()),
-        (t_space_settled, crate::sandboxes::TARGET_START_SETTLED),
-    ] {
+    for (id, settled) in [(t_k8s, false), (t_space, false), (t_space_settled, true)] {
         let item = lease_1(id).await;
-        assert!(finish_item(pool, &item, &retry(err)).await?);
+        let mut tx = pool.begin().await?;
+        assert!(crate::mark_leased_partial_move(&mut *tx, &item).await?);
+        assert!(crate::mark_leased_starting_on_target(&mut *tx, &item).await?);
+        if settled {
+            assert!(crate::mark_leased_started_on_target(&mut *tx, &item).await?);
+        } else {
+            assert!(crate::mark_leased_target_start_failed(&mut *tx, &item, "err").await?);
+        }
+        tx.commit().await?;
+        assert!(finish_item(pool, &item, &retry("err")).await?);
     }
     let cross: Vec<_> = started_q(&[], None, 10)
         .await?
