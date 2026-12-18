@@ -253,13 +253,16 @@ resource "aws_eks_node_group" "general_blue_green" {
 
   labels = local.node_pools.general.labels
 
-  # Staged, it comes up empty with room for one node; its serving sizes stay
-  # recorded for when it serves.
+  # Staged, it uses general_staging_sizes (0/0/1 by default, or explicit
+  # scaling_config); its serving sizes stay recorded for when it serves.
   scaling_config {
     desired_size = local.general_staging_target == "general-2" ? local.general_staging_sizes.desired_size : var.general_blue_green_node_group.recorded_active_size
     max_size     = local.general_staging_target == "general-2" ? local.general_staging_sizes.max_size : var.general_blue_green_node_group.max_size
-    # As on general: the recorded floor only while this pool serves.
-    min_size = var.general_serving_node_group == "general-2" ? var.general_blue_green_node_group.recorded_active_size : 0
+    # As on general: staged sizes while staged, the recorded floor while
+    # serving, and zero when parked.
+    min_size = local.general_staging_target == "general-2" ? local.general_staging_sizes.min_size : (
+      var.general_serving_node_group == "general-2" ? var.general_blue_green_node_group.recorded_active_size : 0
+    )
   }
 
   update_config {

@@ -7,12 +7,21 @@ variable "general_staging_node_group" {
 
     The staged group runs on general's launch template, role, subnets and
     labels, as it would serving, with these differences:
-    - Its sizes are min_size 0, desired_size 0 and max_size 1, whatever
-      general_min_size, general_desired_size, general_max_size or
-      general-2's recorded_active_size and max_size say, so it comes up
-      empty. Those inputs keep deciding the serving group's sizes.
+    - By default (when scaling_config is omitted or null), its sizes are
+      min_size 0, desired_size 0 and max_size 1, whatever general_min_size,
+      general_desired_size, general_max_size or general-2's
+      recorded_active_size and max_size say, so it comes up empty. Setting
+      scaling_config opts into explicit min_size, desired_size and max_size
+      for the staged group independent of the serving group (including
+      min_size < desired_size and full serving capacity up to the staged
+      group's serving max_size), while leaving the serving group's inputs
+      unchanged. Because desired_size is held by ignore_changes,
+      scaling_config.desired_size applies only when this apply creates the
+      group: staging an existing group keeps its live desired_size (with a
+      check warning when it differs) and fails the plan if live desired_size
+      falls outside [min_size, max_size].
     - It carries cohort_taint with effect NO_SCHEDULE on top of
-      general_taints, so a node it does launch only runs pods that tolerate
+      general_taints, so any node it launches only runs pods that tolerate
       the taint.
     - It's created on release_version, an AL2023 x86_64 standard EKS AMI
       release for kubernetes_version, such as "1.36.1-20260801". The plan
@@ -35,12 +44,17 @@ variable "general_staging_node_group" {
 
     Before the apply that creates the group, setting this back to null
     withdraws it and gives the plan it had before. Once the group exists,
-    null lifts its taint and size cap in place without rolling its nodes;
-    removing the group itself goes through general_node_group_retired or
-    general_blue_green_node_group. Empty it first: the check that refuses
-    removing a group that still runs instances covers only the cases the
-    comment before data.aws_eks_clusters.retiring_general lists, and
-    dropping general-2 while general serves with no per-AZ groups isn't one.
+    null lifts its taint and staging bounds in place without rolling its
+    nodes (scaling_config.max_size is capped at the group's serving max_size,
+    so lifting staging never lowers max_size; while another group still
+    serves, min_size returns to zero). To abort a populated staged group,
+    lower min_size to zero, drain and scale its live desired_size to zero
+    through EKS, then drop scaling_config or remove the group through
+    general_node_group_retired or general_blue_green_node_group. Empty it
+    first: the check that refuses removing a group that still runs instances
+    covers only the cases the comment before
+    data.aws_eks_clusters.retiring_general lists, and dropping general-2
+    while general serves with no per-AZ groups isn't one.
 
     A staged general-2 takes its ownership tags from
     general_blue_green_node_group.node_group_tags.
@@ -52,6 +66,11 @@ variable "general_staging_node_group" {
       key   = string
       value = string
     })
+    scaling_config = optional(object({
+      min_size     = number
+      desired_size = number
+      max_size     = number
+    }))
   })
   default = null
 
@@ -84,6 +103,52 @@ variable "general_staging_node_group" {
     )
     error_message = "general_staging_node_group.cohort_taint needs a Kubernetes taint key and value, and a key general_taints doesn't already use."
   }
+
+  validation {
+    # Nested conditionals rather than `&&`: Terraform before 1.12 evaluates
+    # both operands even when the left side is false.
+    condition = var.general_staging_node_group == null ? true : (
+      var.general_staging_node_group.scaling_config == null ? true : (
+        anytrue([
+          var.general_staging_node_group.scaling_config.min_size == null,
+          var.general_staging_node_group.scaling_config.desired_size == null,
+          var.general_staging_node_group.scaling_config.max_size == null,
+          ]) ? false : (
+          floor(var.general_staging_node_group.scaling_config.min_size) == var.general_staging_node_group.scaling_config.min_size &&
+          floor(var.general_staging_node_group.scaling_config.desired_size) == var.general_staging_node_group.scaling_config.desired_size &&
+          floor(var.general_staging_node_group.scaling_config.max_size) == var.general_staging_node_group.scaling_config.max_size &&
+          var.general_staging_node_group.scaling_config.min_size >= 0 &&
+          var.general_staging_node_group.scaling_config.min_size <= var.general_staging_node_group.scaling_config.desired_size &&
+          var.general_staging_node_group.scaling_config.desired_size <= var.general_staging_node_group.scaling_config.max_size &&
+          var.general_staging_node_group.scaling_config.max_size >= 1
+        )
+      )
+    )
+    error_message = "general_staging_node_group.scaling_config must use whole numbers with 0 <= min_size <= desired_size <= max_size and max_size >= 1."
+  }
+
+  validation {
+    # Nested conditionals rather than `||`: Terraform before 1.12 evaluates
+    # both operands even when the left side is true.
+    condition = var.general_staging_node_group == null ? true : (
+      var.general_staging_node_group.scaling_config == null ? true : (
+        var.general_staging_node_group.scaling_config.max_size == null ? true : (
+          var.general_staging_node_group.name == "general-2" ? (
+            var.general_blue_green_node_group == null ? true : (
+              var.general_blue_green_node_group.max_size == null ? true : (
+                var.general_staging_node_group.scaling_config.max_size <= var.general_blue_green_node_group.max_size
+              )
+            )
+            ) : var.general_staging_node_group.name == "general" ? (
+            var.general_max_size == null ? false : (
+              var.general_staging_node_group.scaling_config.max_size <= var.general_max_size
+            )
+          ) : true
+        )
+      )
+    )
+    error_message = "general_staging_node_group.scaling_config.max_size requires a non-null serving max_size and can't exceed it (general_blue_green_node_group.max_size for general-2, general_max_size for general), or lifting staging would fail or lower max_size."
+  }
 }
 
 locals {
@@ -93,8 +158,19 @@ locals {
     key    = var.general_staging_node_group.cohort_taint.key
     value  = var.general_staging_node_group.cohort_taint.value
   }]
-  # The staged group's sizes: empty, with room for one node.
-  general_staging_sizes = { min_size = 0, desired_size = 0, max_size = 1 }
+  # Default staged sizes: empty, with room for one node. Explicit
+  # scaling_config opts into pre-sizing the fenced staged group.
+  general_staging_sizes = var.general_staging_node_group == null ? {
+    min_size     = 0
+    desired_size = 0
+    max_size     = 1
+    } : (
+    var.general_staging_node_group.scaling_config != null ? var.general_staging_node_group.scaling_config : {
+      min_size     = 0
+      desired_size = 0
+      max_size     = 1
+    }
+  )
 }
 
 # Confirms the release exists for the AMI type both general groups run
@@ -139,5 +215,23 @@ check "general_staging_release_on_general_2" {
   assert {
     condition     = length(local.general_2_off_staging_release) == 0
     error_message = "general-2 already exists on AMI release ${join(", ", local.general_2_off_staging_release)}, not general_staging_node_group.release_version, and an apply doesn't move it; the release applies only when the group is created."
+  }
+}
+
+# A warning: desired_size is held by ignore_changes on both general and
+# general-2, so scaling_config.desired_size decides only what a newly created
+# group comes up with. Staging an existing group at another desired_size leaves
+# its live size untouched.
+locals {
+  general_staging_off_desired_size = local.general_staging_target == null ? [] : [
+    for name, group in local.general_node_groups : "${name} (live ${group.scaling_config[0].desired_size}, requested ${local.general_staging_sizes.desired_size})"
+    if name == local.general_staging_target && group.scaling_config[0].desired_size != local.general_staging_sizes.desired_size
+  ]
+}
+
+check "general_staging_desired_size" {
+  assert {
+    condition     = length(local.general_staging_off_desired_size) == 0
+    error_message = "Staged node group ${join(", ", local.general_staging_off_desired_size)} already exists at another desired_size, and an apply doesn't resize it; general_staging_node_group.scaling_config.desired_size applies only when the group is created (resize an existing group through the EKS API)."
   }
 }

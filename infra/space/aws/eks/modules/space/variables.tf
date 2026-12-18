@@ -1047,7 +1047,7 @@ variable "general_taints" {
 }
 
 variable "general_blue_green_node_group" {
-  description = "Optional permanent general-2 MNG used for additive blue/green swaps. recorded_active_size is the pool's size at creation, its min_size while general_serving_node_group names it (zero otherwise), and the floor capacity checks use. min_size and max_size are applied by Terraform; desired_size is left to operators or, while the pool serves, cluster-autoscaler. general_staging_node_group can stage it empty instead. node_group_tags are extra tags for the general-2 node group resource only, merged over common_tags: its launch template, instances, volumes and role keep their tags, the module's Name tag can't be set, and changing them is an in-place tag update that doesn't roll its nodes."
+  description = "Optional permanent general-2 MNG used for additive blue/green swaps. recorded_active_size is the pool's size at creation, its min_size while general_serving_node_group names it (zero otherwise), and the floor capacity checks use. min_size and max_size are applied by Terraform (max_size is capped at max(20, general_max_size) so general-2 can match a larger cluster's general pool ceiling while keeping the 20-node guard on smaller clusters); desired_size is left to operators or, while the pool serves, cluster-autoscaler. general_staging_node_group can stage it fenced (empty by default, or pre-sized via scaling_config) instead. node_group_tags are extra tags for the general-2 node group resource only, merged over common_tags: its launch template, instances, volumes and role keep their tags, the module's Name tag can't be set, and changing them is an in-place tag update that doesn't roll its nodes."
   type = object({
     instance_types       = list(string)
     recorded_active_size = number
@@ -1057,14 +1057,29 @@ variable "general_blue_green_node_group" {
   default = null
 
   validation {
+    # Nested conditionals rather than `&&`: Terraform before 1.12 evaluates
+    # both operands even when the left side is false.
     condition = var.general_blue_green_node_group == null ? true : (
-      length(var.general_blue_green_node_group.instance_types) == 1 &&
-      trimspace(var.general_blue_green_node_group.instance_types[0]) != "" &&
-      var.general_blue_green_node_group.recorded_active_size >= 1 &&
-      var.general_blue_green_node_group.recorded_active_size <= var.general_blue_green_node_group.max_size &&
-      var.general_blue_green_node_group.max_size <= 20
+      var.general_blue_green_node_group.instance_types == null ? false : (
+        length(var.general_blue_green_node_group.instance_types) != 1 ? false : (
+          var.general_blue_green_node_group.instance_types[0] == null ? false : (
+            trimspace(var.general_blue_green_node_group.instance_types[0]) == "" ? false : (
+              anytrue([
+                var.general_blue_green_node_group.recorded_active_size == null,
+                var.general_blue_green_node_group.max_size == null,
+                ]) ? false : (
+                floor(var.general_blue_green_node_group.recorded_active_size) == var.general_blue_green_node_group.recorded_active_size &&
+                floor(var.general_blue_green_node_group.max_size) == var.general_blue_green_node_group.max_size &&
+                var.general_blue_green_node_group.recorded_active_size >= 1 &&
+                var.general_blue_green_node_group.recorded_active_size <= var.general_blue_green_node_group.max_size &&
+                var.general_blue_green_node_group.max_size <= max(20, var.general_max_size == null ? 0 : var.general_max_size)
+              )
+            )
+          )
+        )
+      )
     )
-    error_message = "general_blue_green_node_group must select exactly one instance type and use 1 <= recorded_active_size <= max_size <= 20."
+    error_message = "general_blue_green_node_group must select exactly one instance type and use whole numbers with 1 <= recorded_active_size <= max_size <= max(20, general_max_size)."
   }
 
   validation {

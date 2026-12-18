@@ -300,7 +300,7 @@ locals {
     for name, pool in local.core_pool_definitions : name => {
       instance_types                          = pool.instance_types
       capacity_type                           = pool.capacity_type
-      min_size                                = pool.min_size
+      min_size                                = local.general_staging_target == name ? local.general_staging_sizes.min_size : pool.min_size
       desired_size                            = local.general_staging_target == name ? local.general_staging_sizes.desired_size : pool.desired_size
       max_size                                = local.general_staging_target == name ? local.general_staging_sizes.max_size : pool.max_size
       disk_size_gib                           = pool.disk_size_gib

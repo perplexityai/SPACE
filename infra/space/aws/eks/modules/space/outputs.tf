@@ -161,8 +161,13 @@ output "general_serving_node_group" {
 }
 
 output "general_serving_min_size" {
-  description = "Largest configured minimum among the declared general groups: the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero. A root-owned DaemonSet that must roll on the general pool gates on this; referencing it also orders the consumer after a floor update."
-  value       = max([for group in values(local.general_node_groups) : group.scaling_config[0].min_size]...)
+  description = "Largest configured minimum among the serving general groups: the serving group's floor, or the largest zone floor while the per-AZ groups serve. A root-owned DaemonSet that must roll on the general pool gates on this; referencing it also orders the consumer after a floor update."
+  value       = max([for group in values(local.serving_general_node_groups) : group.scaling_config[0].min_size]...)
+}
+
+output "general_node_group_asg_names" {
+  description = "Backing Auto Scaling Group names keyed by declared general node group name (general when not retired, general-2 when declared, and general-<zone> for each per-AZ group). Keys are known at plan time and values carry direct resource dependencies across node group creation and replacement."
+  value       = { for name, group in local.general_node_groups : name => group.asg_names }
 }
 
 output "vpc_cni_service_account_role_arn" {
