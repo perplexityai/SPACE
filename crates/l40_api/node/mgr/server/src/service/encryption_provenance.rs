@@ -23,7 +23,8 @@ use std::path::Path;
 
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, fstatat};
-use sha2::{Digest, Sha256};
+use pplx_space_content_digest::Digest as ContentDigest;
+use sha2::{Digest as _, Sha256};
 
 use super::artifact_fs;
 
@@ -236,6 +237,7 @@ fn verify_final_identities(
     expected: &BTreeMap<std::ffi::OsString, super::commit_exchange::FileIdentity>,
     checked: &CheckedPlaintextRootfs,
 ) -> Result<(), NonPlaintextReason> {
+    let changed = || unproven("disk directory changed during verification");
     let mut final_ids = BTreeMap::new();
     for name in bounded_entries(directory)? {
         let stat = fstatat(directory, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
@@ -246,14 +248,11 @@ fn verify_final_identities(
                 .matches_file_identity(id)
                 .map_err(|e| probe_unavailable(e.message()))?
         {
-            return Err(unproven("disk directory changed during verification"));
+            return Err(changed());
         }
         final_ids.insert(name, id);
     }
-    if final_ids != *expected {
-        return Err(unproven("disk directory changed during verification"));
-    }
-    Ok(())
+    (final_ids == *expected).then_some(()).ok_or_else(changed)
 }
 
 fn unproven(msg: impl Into<String>) -> NonPlaintextReason {
@@ -265,13 +264,14 @@ fn probe_unavailable(msg: impl Into<String>) -> NonPlaintextReason {
 }
 
 fn classify_io_error(context: &str, error: &io::Error) -> NonPlaintextReason {
+    let msg = format!("{context}: {error}");
     match error.kind() {
         io::ErrorKind::NotFound
         | io::ErrorKind::NotADirectory
         | io::ErrorKind::InvalidInput
-        | io::ErrorKind::UnexpectedEof => unproven(format!("{context}: {error}")),
-        _ if error.raw_os_error() == Some(libc::ELOOP) => unproven(format!("{context}: {error}")),
-        _ => probe_unavailable(format!("{context}: {error}")),
+        | io::ErrorKind::UnexpectedEof => unproven(msg),
+        _ if error.raw_os_error() == Some(libc::ELOOP) => unproven(msg),
+        _ => probe_unavailable(msg),
     }
 }
 
@@ -289,7 +289,7 @@ fn record_refusal(slot: &mut Option<NonPlaintextReason>, candidate: NonPlaintext
 }
 
 struct ManifestSibling {
-    sha256: [u8; 32],
+    digest: Option<ContentDigest>,
     size: Option<u64>,
 }
 
@@ -327,18 +327,13 @@ impl WalkState {
 #[cfg(target_os = "linux")]
 fn mount_id(fd: &File, entry: Option<&OsStr>) -> Result<Option<u64>, NonPlaintextReason> {
     use rustix::fs::{AtFlags, StatxFlags};
-    let (name, flags, label) = match entry {
-        Some(n) => (n, AtFlags::SYMLINK_NOFOLLOW, "entry"),
-        None => (OsStr::new(""), AtFlags::EMPTY_PATH, "directory"),
-    };
-    let stat = rustix::fs::statx(fd, name, flags, StatxFlags::MNT_ID).map_err(|e| {
-        classify_io_error(
-            &format!("{label} statx mount probe failed"),
-            &io::Error::from(e),
-        )
-    })?;
+    let (name, flags) = entry.map_or((OsStr::new(""), AtFlags::EMPTY_PATH), |n| {
+        (n, AtFlags::SYMLINK_NOFOLLOW)
+    });
+    let stat = rustix::fs::statx(fd, name, flags, StatxFlags::MNT_ID)
+        .map_err(|e| classify_io_error("statx mount probe failed", &io::Error::from(e)))?;
     if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
-        return Err(probe_unavailable(format!("{label} statx missing mount id")));
+        return Err(probe_unavailable("statx missing mount id"));
     }
     Ok(Some(stat.stx_mnt_id))
 }
@@ -471,19 +466,24 @@ fn scan_entry(
                 require_ext4,
             )?;
             if is_rootfs {
-                let identity = (meta.dev(), meta.ino());
-                state.rootfs = Some(CheckedPlaintextRootfs { file, identity });
+                state.rootfs = Some(CheckedPlaintextRootfs {
+                    file,
+                    identity: (meta.dev(), meta.ino()),
+                });
             } else {
                 match role {
                     FileRole::Manifest(siblings) => state.manifest_siblings = siblings,
-                    FileRole::DeferredSibling(name, len) => {
-                        validate_manifest_sibling(
-                            &state.manifest_siblings,
-                            &mut state.remaining_hash_budget,
-                            &name,
-                            &file,
-                            len,
-                        )?;
+                    FileRole::ZstdArchive(len) => {
+                        let want = state
+                            .manifest_siblings
+                            .get(ROOTFS_ZST_FILE)
+                            .and_then(|s| s.size);
+                        if want.is_some_and(|w| len != w) {
+                            return Err(unproven("rootfs.ext4.zst size mismatches manifest.json"));
+                        }
+                    }
+                    FileRole::DeferredSibling(n, len) => {
+                        validate_manifest_sibling(state, &n, &file, len)?;
                     }
                     FileRole::Known => match name.to_str() {
                         Some(SNAPSHOT_JSON_FILE) => state.saw_snapshot_json = true,
@@ -495,15 +495,14 @@ fn scan_entry(
             }
             Ok(())
         }
-        _ => Err(unproven(
-            "non-regular entry (symlink or special file) in disk directory",
-        )),
+        _ => Err(unproven("non-regular entry in disk directory")),
     }
 }
 
 enum FileRole {
     Known,
     Manifest(BTreeMap<String, ManifestSibling>),
+    ZstdArchive(u64),
     DeferredSibling(String, u64),
 }
 
@@ -579,7 +578,9 @@ fn classify_regular_file(
         }
         Some(SNAPSHOT_JSON_FILE) => validate_snapshot_json(file, len).map(|()| FileRole::Known),
         Some(READY_MARKER_FILE) => validate_ready_marker(file, len).map(|()| FileRole::Known),
-        Some(ROOTFS_ZST_FILE) => validate_zstd_archive(file, len).map(|()| FileRole::Known),
+        Some(ROOTFS_ZST_FILE) => {
+            validate_zstd_archive(file, len).map(|()| FileRole::ZstdArchive(len))
+        }
         Some(VMSTATE_FILE | MEMORY_FILE) if len > 0 => Ok(FileRole::Known),
         Some(s @ (VMSTATE_FILE | MEMORY_FILE)) => Err(unproven(format!("{s} is empty"))),
         Some(s) if is_safe_manifest_sibling_name(s) => {
@@ -605,71 +606,79 @@ fn parse_manifest_json(
         if !is_safe_manifest_sibling_name(name) {
             continue;
         }
+        let is_zst = name == ROOTFS_ZST_FILE;
         let StrictJson::Obj(obj) = spec else {
+            if is_zst {
+                return Err(unproven("manifest.json rootfs.ext4.zst entry invalid"));
+            }
             continue;
         };
-        let Some(StrictJson::Str(digest)) = obj.get("digest") else {
-            continue;
+        let digest = match obj.get("digest") {
+            Some(StrictJson::Str(d)) => d.parse::<ContentDigest>().ok(),
+            _ => None,
         };
-        let mut sha256 = [0u8; 32];
-        let Some(hex_digest) = digest.strip_prefix("sha256:") else {
-            continue;
-        };
-        if hex_digest.len() != 64 || hex::decode_to_slice(hex_digest, &mut sha256).is_err() {
-            continue;
-        }
         let size = match obj.get("size") {
             None | Some(StrictJson::Null) => None,
             Some(StrictJson::U64(n)) => Some(*n),
+            Some(_) if is_zst => {
+                return Err(unproven("manifest.json rootfs.ext4.zst size invalid"));
+            }
             Some(_) => continue,
         };
-        siblings.insert(name.clone(), ManifestSibling { sha256, size });
+        if digest.is_some() || (is_zst && size.is_some()) {
+            siblings.insert(name.clone(), ManifestSibling { digest, size });
+        }
     }
     Ok(siblings)
 }
 
 fn validate_manifest_sibling(
-    manifest_siblings: &BTreeMap<String, ManifestSibling>,
-    remaining_budget: &mut u64,
+    state: &mut WalkState,
     name: &str,
     file: &File,
     len: u64,
 ) -> Result<(), NonPlaintextReason> {
-    let Some(spec) = manifest_siblings.get(name) else {
-        return Err(unproven(format!(
-            "unexpected regular file {name} in disk directory"
-        )));
-    };
-    if spec.size.is_some_and(|expected| len != expected) {
-        return Err(unproven(format!(
-            "manifest sibling {name} size mismatches manifest.json"
-        )));
+    let err = |m| unproven(format!("manifest sibling {name} {m}"));
+    let spec = state
+        .manifest_siblings
+        .get(name)
+        .ok_or_else(|| unproven(format!("unexpected regular file {name} in disk directory")))?;
+    let expected = spec.digest.ok_or_else(|| err("missing supported digest"))?;
+    if spec.size.is_some_and(|want| len != want) {
+        return Err(err("size mismatches manifest.json"));
     }
-    *remaining_budget = remaining_budget
+    state.remaining_hash_budget = state
+        .remaining_hash_budget
         .checked_sub(len)
-        .ok_or_else(|| unproven(format!("manifest sibling {name} exceeds hash budget")))?;
+        .ok_or_else(|| err("exceeds hash budget"))?;
     let mut buf = [0u8; 64 * 1024];
-    let mut hasher = Sha256::new();
+    let mut sha = matches!(expected, ContentDigest::Sha256(_)).then(Sha256::new);
+    let mut b3 =
+        matches!(expected, ContentDigest::Blake3(_)).then(|| Box::new(blake3::Hasher::new()));
     let mut offset = 0u64;
     while offset < len {
         let chunk = usize::try_from((len - offset).min(buf.len() as u64)).unwrap_or(buf.len());
-        let slice = buf
-            .get_mut(..chunk)
-            .ok_or_else(|| unproven("bad chunk slice"))?;
+        let slice = buf.get_mut(..chunk).ok_or_else(|| unproven("bad chunk"))?;
         read_exact_at(file, offset, slice)?;
-        hasher.update(slice);
+        if let Some(h) = &mut sha {
+            h.update(&*slice);
+        }
+        if let Some(h) = &mut b3 {
+            h.update(&*slice);
+        }
         offset += chunk as u64;
     }
-    let mut extra = [0u8; 1];
     let trailing = file
-        .read_at(&mut extra, len)
+        .read_at(&mut [0u8; 1], len)
         .map_err(|e| classify_io_error("manifest sibling EOF check failed", &e))?;
-    if trailing != 0 || hasher.finalize().as_slice() != spec.sha256 {
-        return Err(unproven(format!(
-            "manifest sibling {name} digest mismatches manifest.json"
-        )));
-    }
-    Ok(())
+    let actual = match (sha, b3) {
+        (Some(h), _) => ContentDigest::sha256(h.finalize().into()),
+        (_, Some(h)) => ContentDigest::blake3(*h.finalize().as_bytes()),
+        _ => return Err(err("unsupported digest algorithm")),
+    };
+    (trailing == 0 && actual == expected)
+        .then_some(())
+        .ok_or_else(|| err("digest mismatches manifest.json"))
 }
 
 fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlaintextReason> {
@@ -683,72 +692,89 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
     if u16_at(0x38)? != EXT4_SUPERBLOCK_MAGIC {
         return Err(unproven("rootfs.ext4 missing ext4 superblock magic"));
     }
+    let bad = || unproven("rootfs.ext4 invalid ext4 superblock geometry");
+    let mismatch = || unproven("rootfs.ext4 size mismatches ext4 geometry");
     let (inodes, blocks_lo, first_data) = (u32_at(0x00)?, u32_at(0x04)?, u32_at(0x14)?);
     let (log_bs, log_cs) = (u32_at(0x18)?, u32_at(0x1c)?);
     let (bpg, cpg, ipg) = (u32_at(0x20)?, u32_at(0x24)?, u32_at(0x28)?);
     let (rev_level, incompat, ro_compat) = (u32_at(0x4c)?, u32_at(0x60)?, u32_at(0x64)?);
-    let blocks_hi = if incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0 {
-        u32_at(0x150)?
+    let is_64bit = incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0;
+    let (blocks_hi, desc_size) = if is_64bit {
+        (u32_at(0x150)?, u16_at(0xfe)?)
     } else {
-        0
+        (0, 32)
     };
-    let inode_size = if rev_level == 0 { 128 } else { u16_at(0x58)? };
+    let (first_ino, inode_size) = if rev_level == 0 {
+        (11, 128)
+    } else {
+        (u32_at(0x54)?, u16_at(0x58)?)
+    };
     if log_bs > EXT4_MAX_LOG_BLOCK_SIZE || inodes == 0 || bpg == 0 || ipg == 0 {
-        return Err(unproven("rootfs.ext4 invalid ext4 superblock geometry"));
+        return Err(bad());
     }
-    let block_size = 1024_u64 << log_bs;
-    let (cluster_size, cluster_ratio, group_units_ok) =
-        if ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0 {
-            let ratio = log_cs
-                .checked_sub(log_bs)
-                .filter(|_| log_cs <= EXT4_MAX_LOG_CLUSTER_SIZE)
-                .map(|shift| 1_u64 << shift);
-            let ok = incompat & EXT4_FEATURE_INCOMPAT_EXTENTS != 0
-                && cpg > 0
-                && cpg.is_multiple_of(8)
-                && u64::from(cpg) <= 8 * block_size
-                && ratio.and_then(|r| u64::from(cpg).checked_mul(r)) == Some(u64::from(bpg));
-            let cs = 1024_u64.checked_shl(log_cs).unwrap_or(0);
-            (cs, ratio.unwrap_or(0), ok)
-        } else {
-            let ok = log_cs == log_bs
-                && cpg == bpg
-                && bpg.is_multiple_of(8)
-                && u64::from(bpg) <= 8 * block_size;
-            (block_size, 1, ok)
-        };
-    if !group_units_ok
-        || first_data != u32::from(cluster_size == 1024)
+    let bs = 1024_u64 << log_bs;
+    let (cs, ratio, units_ok) = if ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0 {
+        let r = log_cs
+            .checked_sub(log_bs)
+            .filter(|_| log_cs <= EXT4_MAX_LOG_CLUSTER_SIZE)
+            .map(|s| 1_u64 << s);
+        let ok = incompat & EXT4_FEATURE_INCOMPAT_EXTENTS != 0
+            && cpg > 0
+            && cpg.is_multiple_of(8)
+            && u64::from(cpg) <= 8 * bs
+            && r.and_then(|r| u64::from(cpg).checked_mul(r)) == Some(u64::from(bpg));
+        (
+            1024_u64.checked_shl(log_cs).unwrap_or(0),
+            r.unwrap_or(0),
+            ok,
+        )
+    } else {
+        (
+            bs,
+            1,
+            log_cs == log_bs && cpg == bpg && bpg.is_multiple_of(8) && u64::from(bpg) <= 8 * bs,
+        )
+    };
+    let desc_ok = !is_64bit
+        || ((64..=1024).contains(&desc_size)
+            && desc_size.is_power_of_two()
+            && u64::from(desc_size) <= bs);
+    if !units_ok
+        || !desc_ok
+        || first_data != u32::from(cs == 1024)
+        || !(11..=inodes).contains(&first_ino)
         || inode_size < 128
         || !inode_size.is_power_of_two()
-        || u64::from(inode_size) > block_size
+        || u64::from(inode_size) > bs
     {
-        return Err(unproven("rootfs.ext4 invalid ext4 superblock geometry"));
+        return Err(bad());
     }
     let blocks = u64::from(blocks_lo) | (u64::from(blocks_hi) << 32);
     let fs_bytes = blocks
-        .checked_mul(block_size)
+        .checked_mul(bs)
         .ok_or_else(|| unproven("rootfs.ext4 ext4 size overflow"))?;
     let data_blocks = blocks
         .checked_sub(u64::from(first_data))
-        .filter(|&d| blocks > 0 && d >= cluster_ratio)
-        .ok_or_else(|| unproven("rootfs.ext4 size mismatches ext4 geometry"))?;
-    let groups = data_blocks.div_ceil(u64::from(bpg));
-    let inodes_per_block = block_size / u64::from(inode_size);
-    let min_data_blocks = 2_u64
-        .checked_add(u64::from(ipg) / inodes_per_block)
-        .and_then(|per_group| groups.checked_mul(per_group))
+        .filter(|&d| blocks > 0 && d >= ratio)
+        .ok_or_else(mismatch)?;
+    let (groups, ipb) = (
+        data_blocks.div_ceil(u64::from(bpg)),
+        bs / u64::from(inode_size),
+    );
+    let min_data = 2_u64
+        .checked_add(u64::from(ipg) / ipb)
+        .and_then(|g| groups.checked_mul(g))
         .and_then(|m| m.checked_add(2));
-    if u64::from(ipg) < inodes_per_block
+    if u64::from(ipg) < ipb
         || !ipg.is_multiple_of(8)
-        || !u64::from(ipg).is_multiple_of(inodes_per_block)
-        || u64::from(ipg) > 8 * block_size
+        || !u64::from(ipg).is_multiple_of(ipb)
+        || u64::from(ipg) > 8 * bs
         || groups.checked_mul(u64::from(ipg)) != Some(u64::from(inodes))
-        || !min_data_blocks.is_some_and(|min| data_blocks >= min)
+        || !min_data.is_some_and(|min| data_blocks >= min)
         || fs_bytes < EXT4_SUPERBLOCK_OFFSET + EXT4_SUPERBLOCK_LEN as u64
         || fs_bytes > file_len
     {
-        return Err(unproven("rootfs.ext4 size mismatches ext4 geometry"));
+        return Err(mismatch());
     }
     Ok(())
 }
@@ -851,27 +877,36 @@ fn parse_strict_json_object(
 
 fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
     let obj = parse_strict_json_object(file, len, SNAPSHOT_JSON_FILE)?;
-    if !matches!(obj.get("encrypted"), None | Some(StrictJson::Bool(false))) {
+    if !matches!(obj.get("encrypted"), None | Some(StrictJson::Bool(false)))
+        || !matches!(
+            obj.get("rootfs_encryption_source"),
+            None | Some(StrictJson::Null)
+        )
+    {
         return Err(unproven("snapshot.json indicates encrypted snapshot"));
-    }
-    if !matches!(
-        obj.get("rootfs_encryption_source"),
-        None | Some(StrictJson::Null)
-    ) {
-        return Err(unproven("snapshot.json sets rootfs_encryption_source"));
     }
     Ok(())
 }
 
 fn validate_zstd_archive(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
-    let mut magic = [0u8; 4];
-    if len < 4 {
-        return Err(unproven("rootfs.ext4.zst too small for zstd"));
+    if len < 9 {
+        return Err(unproven("rootfs.ext4.zst too small for zstd frame"));
     }
-    read_exact_at(file, 0, &mut magic)?;
-    (magic == ZSTD_FRAME_MAGIC)
+    let mut head = [0u8; 5];
+    read_exact_at(file, 0, &mut head)?;
+    let fhd = head[4];
+    if head[..4] != ZSTD_FRAME_MAGIC || (fhd & 0x08) != 0 {
+        return Err(unproven("rootfs.ext4.zst invalid zstd frame header"));
+    }
+    let single_seg = (fhd & 0x20) != 0;
+    let dict = (fhd & 0x03).checked_sub(1).map_or(0_u64, |s| 1_u64 << s);
+    let fcs = (fhd >> 6)
+        .checked_sub(1)
+        .map_or(u64::from(single_seg), |s| 2_u64 << s);
+    let min_len = 8 + u64::from(!single_seg) + dict + fcs + u64::from((fhd & 0x04) != 0) * 4;
+    (len >= min_len)
         .then_some(())
-        .ok_or_else(|| unproven("rootfs.ext4.zst missing zstd magic"))
+        .ok_or_else(|| unproven("rootfs.ext4.zst truncated zstd frame"))
 }
 
 fn validate_ready_marker(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
@@ -879,6 +914,7 @@ fn validate_ready_marker(file: &File, len: u64) -> Result<(), NonPlaintextReason
     std::str::from_utf8(&buf)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
+        .and_then(|mib| pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(mib).ok())
         .map(|_| ())
         .ok_or_else(|| unproven(".space-prepared-rootfs-ready invalid MiB"))
 }
@@ -890,7 +926,7 @@ fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), NonPlai
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
-enum TestDmProbe {
+pub(super) enum TestDmProbe {
     Real,
     Skip,
     Unavailable,
@@ -901,8 +937,9 @@ std::thread_local! {
     static TEST_DM_PROBE: std::cell::Cell<TestDmProbe> = const { std::cell::Cell::new(TestDmProbe::Real) };
 }
 
+/// Override the host dm probe for unprivileged unit tests and fault injection.
 #[cfg(test)]
-fn with_test_dm_probe<T>(mode: TestDmProbe, f: impl FnOnce() -> T) -> T {
+pub(super) fn with_test_dm_probe<T>(mode: TestDmProbe, f: impl FnOnce() -> T) -> T {
     struct Reset(TestDmProbe);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -913,40 +950,24 @@ fn with_test_dm_probe<T>(mode: TestDmProbe, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Isolate unprivileged unit tests from unrelated root-owned host loop devices.
-#[cfg(test)]
-pub(super) fn without_host_dm_probe<T>(f: impl FnOnce() -> T) -> T {
-    with_test_dm_probe(TestDmProbe::Skip, f)
-}
-
-#[cfg(test)]
-pub(super) fn with_dm_probe_unavailable<T>(f: impl FnOnce() -> T) -> T {
-    with_test_dm_probe(TestDmProbe::Unavailable, f)
-}
-
 fn check_bound_dm_devices(
     subvol_devs: &BTreeSet<u64>,
     observed_inodes: &BTreeSet<(u64, u64)>,
 ) -> Result<(), NonPlaintextReason> {
     #[cfg(test)]
     match TEST_DM_PROBE.with(std::cell::Cell::get) {
-        TestDmProbe::Skip => {
-            let _ = (subvol_devs, observed_inodes);
-            return Ok(());
-        }
+        TestDmProbe::Skip => return Ok(()),
         TestDmProbe::Unavailable => return Err(probe_unavailable("injected probe failure")),
         TestDmProbe::Real => {}
     }
     #[cfg(target_os = "linux")]
-    {
-        check_bound_dm_in(
-            Path::new("/sys"),
-            subvol_devs,
-            observed_inodes,
-            read_linux_loop_backing,
-            read_linux_dm_status,
-        )
-    }
+    return check_bound_dm_in(
+        Path::new("/sys"),
+        subvol_devs,
+        observed_inodes,
+        read_linux_loop_backing,
+        read_linux_dm_status,
+    );
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (subvol_devs, observed_inodes);
@@ -997,41 +1018,48 @@ fn check_bound_dm_in(
     let entries = read_dir_names(&block_dir)
         .map_err(|e| probe_unavailable(format!("sysfs class/block: {e}")))?;
 
+    let mut refusal = None;
     for name in entries {
-        let Some(parent_name) = loop_parent_name(&name) else {
+        let Some(parent) = loop_parent_name(&name) else {
             continue;
         };
-        let entry_dir = block_dir.join(&name);
-        let dir_gone = || matches!(std::fs::metadata(&entry_dir), Err(e) if e.kind() == io::ErrorKind::NotFound);
-        let holders = match read_dir_names(&entry_dir.join("holders")) {
-            Ok(h) if h.is_empty() => continue,
-            Ok(h) => h,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && dir_gone() => continue,
-            Err(e) => return Err(probe_unavailable(format!("loop {name} holders: {e}"))),
-        };
-        let (maj, min) = read_sysfs_dev(&block_dir.join(parent_name))
-            .map_err(|e| probe_unavailable(format!("loop {parent_name} dev: {e}")))?;
-        if maj != 7 {
-            return Err(probe_unavailable(format!("loop {parent_name} major {maj}")));
-        }
-        let backing = read_loop(parent_name, maj, min)
-            .map_err(|e| probe_unavailable(format!("loop {parent_name} backing: {e}")))?;
-        let Some((dev, ino)) = backing else {
-            match read_dir_names(&entry_dir.join("holders")) {
-                Ok(after) if after.is_empty() => continue,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && dir_gone() => continue,
-                _ => {
-                    return Err(probe_unavailable(format!(
-                        "detached loop {name} has holders"
-                    )));
-                }
+        let err = |w: &str, e: io::Error| probe_unavailable(format!("loop {parent} {w}: {e}"));
+        let mut check_one = || -> Result<(), NonPlaintextReason> {
+            let entry_dir = block_dir.join(&name);
+            let gone = || matches!(std::fs::metadata(&entry_dir), Err(e) if e.kind() == io::ErrorKind::NotFound);
+            let holders = match read_dir_names(&entry_dir.join("holders")) {
+                Ok(h) if h.is_empty() => return Ok(()),
+                Ok(h) => h,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && gone() => return Ok(()),
+                Err(e) => return Err(probe_unavailable(format!("loop {name} holders: {e}"))),
+            };
+            let (maj, min) = read_sysfs_dev(&block_dir.join(parent)).map_err(|e| err("dev", e))?;
+            if maj != 7 {
+                return Err(probe_unavailable(format!("loop {parent} major {maj}")));
             }
+            let Some((dev, ino)) = read_loop(parent, maj, min).map_err(|e| err("backing", e))?
+            else {
+                return match read_dir_names(&entry_dir.join("holders")) {
+                    Ok(after) if after.is_empty() => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && gone() => Ok(()),
+                    _ => Err(probe_unavailable(format!(
+                        "detached loop {name} has holders"
+                    ))),
+                };
+            };
+            if subvol_devs.contains(&dev) || observed_inodes.contains(&(dev, ino)) {
+                inspect_bound_holders(sysfs, holders, &mut dm_status)?;
+            }
+            Ok(())
         };
-        if subvol_devs.contains(&dev) || observed_inodes.contains(&(dev, ino)) {
-            inspect_bound_holders(sysfs, holders, &mut dm_status)?;
+        if let Err(reason) = check_one() {
+            if reason == NonPlaintextReason::BoundDeviceMapper {
+                return Err(reason);
+            }
+            record_refusal(&mut refusal, reason);
         }
     }
-    Ok(())
+    refusal.map_or(Ok(()), Err)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1043,42 +1071,50 @@ fn inspect_bound_holders(
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::from(initial_holders);
     let mut saw_holder = false;
+    let mut refusal = None;
 
     while let Some(holder) = queue.pop_front() {
         if !visited.insert(holder.clone()) {
             continue;
         }
         if visited.len() > MAX_DM_NODES {
-            return Err(unproven("device-mapper holder graph limit exceeded"));
+            record_refusal(&mut refusal, unproven("dm holder graph limit exceeded"));
+            break;
         }
-        if holder.is_empty()
-            || matches!(holder.as_str(), "." | "..")
-            || holder.contains(['/', '\0'])
-        {
-            return Err(unproven(format!("invalid sysfs holder: {holder:?}")));
+        let err = |w: &str, e: io::Error| probe_unavailable(format!("holder {holder} {w}: {e}"));
+        let mut inspect_one = || -> Result<Vec<String>, NonPlaintextReason> {
+            if holder.is_empty()
+                || matches!(holder.as_str(), "." | "..")
+                || holder.contains(['/', '\0'])
+            {
+                return Err(unproven(format!("invalid sysfs holder: {holder:?}")));
+            }
+            saw_holder = true;
+            let dir = sysfs.join("class/block").join(&holder);
+            let (maj, min) = read_sysfs_dev(&dir).map_err(|e| err("dev", e))?;
+            let uuid =
+                std::fs::read_to_string(dir.join("dm/uuid")).map_err(|e| err("dm/uuid", e))?;
+            if uuid.trim().starts_with("CRYPT-") {
+                return Err(NonPlaintextReason::BoundDeviceMapper);
+            }
+            let status = dm_status(maj, min).map_err(|e| err("dm status", e))?;
+            if dm_status_has_encrypted_or_snapshot_target(&status)? {
+                return Err(NonPlaintextReason::BoundDeviceMapper);
+            }
+            read_dir_names(&dir.join("holders")).map_err(|e| err("holders", e))
+        };
+        match inspect_one() {
+            Ok(next) => queue.extend(next.into_iter().filter(|c| !visited.contains(c))),
+            Err(r @ NonPlaintextReason::BoundDeviceMapper) => return Err(r),
+            Err(reason) => record_refusal(&mut refusal, reason),
         }
-        saw_holder = true;
-        let dir = sysfs.join("class/block").join(&holder);
-        let (maj, min) = read_sysfs_dev(&dir)
-            .map_err(|e| probe_unavailable(format!("holder {holder} dev: {e}")))?;
-        let dm_uuid = std::fs::read_to_string(dir.join("dm/uuid"))
-            .map_err(|e| probe_unavailable(format!("holder {holder} dm/uuid: {e}")))?;
-        if dm_uuid.trim().starts_with("CRYPT-") {
-            return Err(NonPlaintextReason::BoundDeviceMapper);
-        }
-        let status = dm_status(maj, min)
-            .map_err(|e| probe_unavailable(format!("holder {holder} dm status: {e}")))?;
-        if dm_status_has_encrypted_or_snapshot_target(&status)? {
-            return Err(NonPlaintextReason::BoundDeviceMapper);
-        }
-        let next = read_dir_names(&dir.join("holders"))
-            .map_err(|e| probe_unavailable(format!("holder {holder} holders: {e}")))?;
-        queue.extend(next.into_iter().filter(|c| !visited.contains(c)));
     }
-    if saw_holder {
-        return Err(unproven("unexpected device-mapper holder over disk loop"));
+    if let Some(reason) = refusal {
+        return Err(reason);
     }
-    Ok(())
+    (!saw_holder)
+        .then_some(())
+        .ok_or_else(|| unproven("unexpected device-mapper holder over disk loop"))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1086,11 +1122,10 @@ fn dm_status_has_encrypted_or_snapshot_target(status: &str) -> Result<bool, NonP
     let mut saw_line = false;
     for trimmed in status.lines().map(str::trim).filter(|l| !l.is_empty()) {
         saw_line = true;
-        let Some(target) = trimmed.split_whitespace().nth(2) else {
-            return Err(probe_unavailable(format!(
-                "malformed dm status: {trimmed:?}"
-            )));
-        };
+        let target = trimmed
+            .split_whitespace()
+            .nth(2)
+            .ok_or_else(|| probe_unavailable(format!("malformed dm status: {trimmed:?}")))?;
         if matches!(
             target,
             "crypt" | "snapshot" | "snapshot-origin" | "snapshot-merge"
@@ -1098,10 +1133,9 @@ fn dm_status_has_encrypted_or_snapshot_target(status: &str) -> Result<bool, NonP
             return Ok(true);
         }
     }
-    if !saw_line {
-        return Err(probe_unavailable("empty dmsetup status output"));
-    }
-    Ok(false)
+    saw_line
+        .then_some(false)
+        .ok_or_else(|| probe_unavailable("empty dmsetup status output"))
 }
 
 /// Return the owning whole-loop name (`loop<N>`) for `loop<N>` or `loop<N>p<M>`.

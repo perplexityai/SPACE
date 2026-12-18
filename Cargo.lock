@@ -7766,6 +7766,7 @@ name = "pplx-space-node-mgr"
 version = "0.8.2"
 dependencies = [
  "arc-swap",
+ "blake3",
  "dashmap",
  "futures-util",
  "h2",
