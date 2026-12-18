@@ -402,6 +402,38 @@ pub(super) fn refuse_other_trial_in(
     }
 }
 
+/// An attempt capture refuses its own name under `snapshots/`, sealed or not:
+/// an older node-manager may have committed it there, and a second clone
+/// under the same id would hide that.
+pub(super) fn refuse_legacy_name_at(
+    snapshots: &std::path::Path,
+    name: &OsStr,
+) -> Result<(), Status> {
+    match std::fs::symlink_metadata(snapshots.join(name)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(artifact_fs::error(error)),
+        Ok(_) => Err(Status::failed_precondition(
+            "this attempt's disk is under snapshots/ from an older node-manager",
+        )),
+    }
+}
+
+/// Replacing `instance/` under a pending trial would break the clone's
+/// lineage, so commit and discard could never settle it. Rollback and
+/// instance restore refuse instead.
+pub(super) fn refuse_instance_replacement_during_trial(
+    root: &AttemptRoot,
+    sandbox_id: &str,
+) -> Result<(), Status> {
+    let Ok(id) = trusted_paths::canonical_sandbox_id(sandbox_id) else {
+        return Ok(());
+    };
+    match root.open_if_made(&id)? {
+        Some(attempts) => refuse_trial_clones_except(&attempts, None),
+        None => Ok(()),
+    }
+}
+
 /// Only a confirmed absence of `snapshots/` passes: a lookup that fails for
 /// another reason, such as EIO, refuses instead of reading as "no trial".
 pub(super) fn refuse_pending_trial_at(snapshots: &std::path::Path) -> Result<(), Status> {

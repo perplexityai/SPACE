@@ -143,3 +143,37 @@ fn a_failed_snapshots_lookup_refuses_an_ordinary_launch() {
     assert!(refuse_pending_trial_at(&file.join(SNAPSHOTS)).is_err());
     refuse_pending_trial_at(&temp.path().join(SNAPSHOTS)).unwrap();
 }
+
+#[test]
+fn an_attempt_capture_refuses_its_name_under_snapshots_sealed_or_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let snapshots = temp.path().join("snapshots");
+    let name = AttemptDisk::parse(SANDBOX, ATTEMPT)
+        .unwrap()
+        .snapshot_name();
+    // No snapshots/ at all, then an empty one.
+    refuse_legacy_name_at(&snapshots, name.as_ref()).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    refuse_legacy_name_at(&snapshots, name.as_ref()).unwrap();
+    // Whatever is there under the name, it's never captured over.
+    std::fs::create_dir(snapshots.join(&name)).unwrap();
+    let error = refuse_legacy_name_at(&snapshots, name.as_ref()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+}
+
+#[test]
+fn instance_replacement_waits_for_a_trial_in_the_namespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
+    let root = AttemptRoot::at(&top);
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    // Never made, a non-canonical id, and an empty level all pass.
+    refuse_instance_replacement_during_trial(&root, SANDBOX).unwrap();
+    root.create(disk.sandbox_id()).unwrap();
+    refuse_instance_replacement_during_trial(&root, SANDBOX).unwrap();
+    refuse_instance_replacement_during_trial(&root, "not-a-sandbox").unwrap();
+    // A trial there, which a plain directory can't even prove sealed, refuses.
+    std::fs::create_dir(root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())).unwrap();
+    refuse_instance_replacement_during_trial(&root, SANDBOX).unwrap_err();
+}

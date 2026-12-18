@@ -140,10 +140,9 @@ fn a_read_only_attempt_capture_is_refused_before_anything_is_made() {
 fn an_attempt_capture_lands_only_in_the_private_namespace() {
     use super::super::attempt_namespace::AttemptRoot;
     use super::super::launch_source::{self, AttemptDisk, AttemptDiskState};
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+    let Some(root) = crate::device_backing::tests::btrfs_fixture_dir() else {
         return;
     };
-    assert!(nix::unistd::geteuid().is_root());
     let fixture = tempfile::tempdir_in(root).unwrap();
     let top = fixture.path().canonicalize().unwrap();
     let disk = AttemptDisk::parse(

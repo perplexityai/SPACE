@@ -124,15 +124,11 @@ fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
             BETWEEN_ROOT_LOOKUPS.get().is_none(),
             "{case}: the second lookup didn't run"
         );
-        // A later open either sees no attempts or verifies what's there.
-        if case == "recreated loose" {
-            refused(root.open(&sandbox_id()));
-        } else {
-            assert!(
-                root.open(&sandbox_id()).unwrap().attempts.is_none(),
-                "{case}"
-            );
-        }
+        // A later open sees no attempts either; only creating verifies.
+        assert!(
+            root.open(&sandbox_id()).unwrap().attempts.is_none(),
+            "{case}"
+        );
         if case == "removed" {
             assert!(!remove_sandbox(&root, &sandbox_id()).unwrap());
             root.create(&sandbox_id()).unwrap();
@@ -225,9 +221,9 @@ fn a_level_that_isnt_a_private_directory_is_refused_and_left_alone() {
     let id = sandbox_id();
     type Plant = fn(&Path);
     // The bool says whether the root still reads as made: one that isn't a
-    // directory reads as never made for ordinary work.
+    // private directory reads as never made for ordinary work.
     let cases: [(&str, bool, Plant); 6] = [
-        ("loose root", true, |ns| chmod(ns, 0o750)),
+        ("loose root", false, |ns| chmod(ns, 0o750)),
         ("loose sandbox level", true, |ns| {
             chmod(&ns.join(SANDBOX), 0o705)
         }),
@@ -326,11 +322,7 @@ fn a_symlinked_or_absent_firecracker_directory_is_refused() {
 /// `/space/cache` is. `None` unless opted in.
 #[cfg(target_os = "linux")]
 fn btrfs_top() -> Option<tempfile::TempDir> {
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-        eprintln!("not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory");
-        return None;
-    };
-    assert!(nix::unistd::geteuid().is_root());
+    let root = crate::device_backing::tests::btrfs_fixture_dir()?;
     let temp = tempfile::tempdir_in(root).unwrap();
     chmod(temp.path(), 0o755);
     Some(temp)

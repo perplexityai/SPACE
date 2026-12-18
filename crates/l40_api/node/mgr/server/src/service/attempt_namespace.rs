@@ -184,9 +184,16 @@ impl AttemptRoot {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(artifact_fs::error(error)),
         };
-        if metadata.is_dir() && metadata.uid() == self.owner {
+        if metadata.is_dir()
+            && metadata.uid() == self.owner
+            && metadata.mode() & 0o777 == PRIVATE_MODE
+        {
             return Ok(true);
         }
+        // node-manager makes the root private and nothing but root can loosen
+        // it, so a loose one on firecracker/'s own mount is a directory a peer
+        // moved in, such as a root-owned artifact directory, and reads as
+        // never made rather than failing every sandbox's ordinary work.
         // A peer can only create an entry on firecracker/'s own mount. A
         // mount at the root is root's doing, so it's verified instead.
         // The peer can remove its entry between the lookups, which is the

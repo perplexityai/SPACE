@@ -1139,6 +1139,7 @@ impl NodeManagerService {
                 // node-manager blocks new ones, as it does preparation.
                 // Checked before the source's permissions are prepared.
                 super::launch_source::refuse_pending_trial_at(Path::new(&snapshots_dir))?;
+                super::launch_source::refuse_legacy_name_at(Path::new(&snapshots_dir), name)?;
                 // So does another trial in the namespace; a retry of this one
                 // passes.
                 super::launch_source::refuse_other_trial_in(
@@ -1378,6 +1379,10 @@ impl NodeManagerService {
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
             super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
+            super::launch_source::refuse_instance_replacement_during_trial(
+                &super::attempt_namespace::AttemptRoot::node(),
+                &sandbox_id,
+            )?;
             restore_instance_snapshot_in(
                 &sandbox,
                 &snapshot_name,
@@ -1474,6 +1479,10 @@ impl NodeManagerService {
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
             super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
+            super::launch_source::refuse_instance_replacement_during_trial(
+                &super::attempt_namespace::AttemptRoot::node(),
+                &sandbox_id,
+            )?;
             // An upgrade's preserved copy of a staged encrypted checkpoint holds
             // only its COW.
             restore_instance_snapshot_in(
