@@ -7,7 +7,8 @@
 //! hard link, mount crossing, subdirectory, unknown header, missing or
 //! malformed ext4 superblock, or device-mapper lookup error. Callers must hold
 //! per-sandbox mutation exclusion across verification and subsequent use so no
-//! concurrent writer mutates bytes inside pinned inodes.
+//! concurrent writer mutates directory entries, links, mounts, or bytes inside
+//! pinned inodes.
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
@@ -52,7 +53,9 @@ const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT4_SUPERBLOCK_LEN: usize = 1024;
 const EXT4_SUPERBLOCK_MAGIC: u16 = 0xEF53;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT4_FEATURE_RO_COMPAT_BIGALLOC: u32 = 0x0200;
 const EXT4_MAX_LOG_BLOCK_SIZE: u32 = 6;
+const EXT4_MAX_LOG_CLUSTER_SIZE: u32 = 18;
 const MAX_PROVENANCE_ENTRIES: usize = 4096;
 #[cfg(any(target_os = "linux", test))]
 const MAX_DM_NODES: usize = 128;
@@ -218,23 +221,38 @@ fn verify_directory_with(
     if rescan.observed_inodes != scan.observed_inodes
         || rescan.subvol_devs != scan.subvol_devs
         || rescan.root_mnt_id != scan.root_mnt_id
-        || rescan.entry_names != scan.entry_names
+        || rescan.entry_identities != scan.entry_identities
         || rescan_checked.identity() != checked.identity()
     {
         return Err(unproven("disk directory changed during verification"));
     }
-    // Re-check directory names and rootfs identity after inline sibling hashing finishes.
-    let final_names: BTreeSet<_> = bounded_entries(directory)?.into_iter().collect();
-    let rootfs_stat = fstatat(directory, ROOTFS_FILE, AtFlags::AT_SYMLINK_NOFOLLOW)
-        .map_err(|e| classify_errno("final rootfs stat failed", e))?;
-    if final_names != rescan.entry_names
-        || !rescan_checked
-            .matches_file_identity((rootfs_stat.st_dev, rootfs_stat.st_ino))
-            .map_err(|e| probe_unavailable(e.message()))?
-    {
+    verify_final_identities(directory, &rescan.entry_identities, &rescan_checked)?;
+    Ok(rescan_checked)
+}
+
+fn verify_final_identities(
+    directory: &File,
+    expected: &BTreeMap<std::ffi::OsString, super::commit_exchange::FileIdentity>,
+    checked: &CheckedPlaintextRootfs,
+) -> Result<(), NonPlaintextReason> {
+    let mut final_ids = BTreeMap::new();
+    for name in bounded_entries(directory)? {
+        let stat = fstatat(directory, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map_err(|e| classify_errno("final entry stat failed", e))?;
+        let id = (stat.st_dev, stat.st_ino);
+        if name == ROOTFS_FILE
+            && !checked
+                .matches_file_identity(id)
+                .map_err(|e| probe_unavailable(e.message()))?
+        {
+            return Err(unproven("disk directory changed during verification"));
+        }
+        final_ids.insert(name, id);
+    }
+    if final_ids != *expected {
         return Err(unproven("disk directory changed during verification"));
     }
-    Ok(rescan_checked)
+    Ok(())
 }
 
 fn unproven(msg: impl Into<String>) -> NonPlaintextReason {
@@ -279,7 +297,7 @@ struct WalkState {
     root_mnt_id: Option<u64>,
     subvol_devs: BTreeSet<u64>,
     observed_inodes: BTreeSet<(u64, u64)>,
-    entry_names: BTreeSet<std::ffi::OsString>,
+    entry_identities: BTreeMap<std::ffi::OsString, super::commit_exchange::FileIdentity>,
     saw_top_level_rootfs: bool,
     saw_snapshot_json: bool,
     saw_vmstate: bool,
@@ -370,7 +388,6 @@ fn scan_directory(directory: &File, require_ext4: bool, state: &mut WalkState) {
         Ok(entries) => entries,
         Err(reason) => return state.refuse(reason),
     };
-    state.entry_names = entries.iter().cloned().collect();
     if let Some(pos) = entries.iter().position(|n| n == MANIFEST_JSON_FILE) {
         entries.swap(0, pos);
     }
@@ -430,11 +447,19 @@ fn scan_entry(
                 openat(directory, name, REGULAR_FILE_FLAGS, Mode::empty())
                     .map_err(|e| classify_errno("file open failed", e))?,
             );
+            let fstat =
+                nix::sys::stat::fstat(&file).map_err(|e| classify_errno("file fstat failed", e))?;
+            if (fstat.st_dev, fstat.st_ino) != (stat.st_dev, stat.st_ino) {
+                return Err(unproven("disk directory changed during verification"));
+            }
             let meta = file
                 .metadata()
                 .map_err(|e| classify_io_error("file fstat failed", &e))?;
             if meta.is_file() {
                 state.observed_inodes.insert((meta.dev(), meta.ino()));
+                state
+                    .entry_identities
+                    .insert(name.to_os_string(), (fstat.st_dev, fstat.st_ino));
             }
             let role = classify_regular_file(
                 &file,
@@ -549,7 +574,7 @@ fn classify_regular_file(
     match name.to_str() {
         Some(MANIFEST_JSON_FILE) => parse_manifest_json(file, len).map(FileRole::Manifest),
         Some(s) if METADATA_JSON_FILES.contains(&s) => {
-            validate_metadata_json(file, len, s).map(|()| FileRole::Known)
+            parse_strict_json_object(file, len, s).map(|_| FileRole::Known)
         }
         Some(SNAPSHOT_JSON_FILE) => validate_snapshot_json(file, len).map(|()| FileRole::Known),
         Some(READY_MARKER_FILE) => validate_ready_marker(file, len).map(|()| FileRole::Known),
@@ -657,52 +682,57 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
     if u16_at(0x38)? != EXT4_SUPERBLOCK_MAGIC {
         return Err(unproven("rootfs.ext4 missing ext4 superblock magic"));
     }
-    let (inodes, blocks_lo, first_data, log_bs, bpg, ipg, rev_level, incompat) = (
-        u32_at(0x00)?,
-        u32_at(0x04)?,
-        u32_at(0x14)?,
-        u32_at(0x18)?,
-        u32_at(0x20)?,
-        u32_at(0x28)?,
-        u32_at(0x4c)?,
-        u32_at(0x60)?,
-    );
+    let (inodes, blocks_lo, first_data) = (u32_at(0x00)?, u32_at(0x04)?, u32_at(0x14)?);
+    let (log_bs, log_cs) = (u32_at(0x18)?, u32_at(0x1c)?);
+    let (bpg, cpg, ipg) = (u32_at(0x20)?, u32_at(0x24)?, u32_at(0x28)?);
+    let (rev_level, incompat, ro_compat) = (u32_at(0x4c)?, u32_at(0x60)?, u32_at(0x64)?);
     let blocks_hi = if incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0 {
         u32_at(0x150)?
     } else {
         0
     };
     let inode_size = if rev_level == 0 { 128 } else { u16_at(0x58)? };
-    if log_bs > EXT4_MAX_LOG_BLOCK_SIZE
-        || inodes == 0
-        || bpg == 0
-        || ipg == 0
-        || first_data != u32::from(log_bs == 0)
-    {
+    if log_bs > EXT4_MAX_LOG_BLOCK_SIZE || inodes == 0 || bpg == 0 || ipg == 0 {
         return Err(unproven("rootfs.ext4 invalid ext4 superblock geometry"));
     }
     let block_size = 1024_u64 << log_bs;
+    let (cluster_size, group_units_ok) = if ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0 {
+        let ok = log_cs >= log_bs
+            && log_cs <= EXT4_MAX_LOG_CLUSTER_SIZE
+            && cpg > 0
+            && u64::from(cpg) <= 8 * block_size
+            && u64::from(cpg).checked_mul(1_u64 << (log_cs - log_bs)) == Some(u64::from(bpg));
+        (1024_u64.checked_shl(log_cs).unwrap_or(0), ok)
+    } else {
+        (block_size, u64::from(bpg) <= 8 * block_size)
+    };
+    if !group_units_ok
+        || first_data != u32::from(cluster_size == 1024)
+        || inode_size < 128
+        || !inode_size.is_power_of_two()
+        || u64::from(inode_size) > block_size
+    {
+        return Err(unproven("rootfs.ext4 invalid ext4 superblock geometry"));
+    }
     let blocks = u64::from(blocks_lo) | (u64::from(blocks_hi) << 32);
     let fs_bytes = blocks
         .checked_mul(block_size)
         .ok_or_else(|| unproven("rootfs.ext4 ext4 size overflow"))?;
-    let Some(data_blocks) = blocks.checked_sub(u64::from(first_data)) else {
-        return Err(unproven("rootfs.ext4 size mismatches ext4 geometry"));
-    };
+    let data_blocks = blocks
+        .checked_sub(u64::from(first_data))
+        .filter(|&d| blocks > 0 && d > 0)
+        .ok_or_else(|| unproven("rootfs.ext4 size mismatches ext4 geometry"))?;
     let groups = data_blocks.div_ceil(u64::from(bpg));
-    let inode_tbl_blocks = u64::from(ipg)
-        .saturating_mul(u64::from(inode_size))
-        .div_ceil(block_size);
-    let min_group_meta = 4_u64.saturating_add(inode_tbl_blocks);
-    if blocks == 0
-        || data_blocks < min_group_meta
-        || u64::from(bpg) > 8 * block_size
+    let inodes_per_block = block_size / u64::from(inode_size);
+    let min_data_blocks = 2_u64
+        .checked_add(u64::from(ipg) / inodes_per_block)
+        .and_then(|per_group| groups.checked_mul(per_group))
+        .and_then(|m| m.checked_add(2));
+    if u64::from(ipg) < inodes_per_block
+        || u64::from(ipg) % inodes_per_block != 0
         || u64::from(ipg) > 8 * block_size
-        || inode_size < 128
-        || !inode_size.is_power_of_two()
-        || u64::from(inode_size) > block_size
-        || u64::from(ipg) > u64::from(inodes)
-        || u64::from(inodes) > groups.saturating_mul(u64::from(ipg))
+        || groups.checked_mul(u64::from(ipg)) != Some(u64::from(inodes))
+        || !min_data_blocks.is_some_and(|min| data_blocks >= min)
         || fs_bytes < EXT4_SUPERBLOCK_OFFSET + EXT4_SUPERBLOCK_LEN as u64
         || fs_bytes > file_len
     {
@@ -807,10 +837,6 @@ fn parse_strict_json_object(
     }
 }
 
-fn validate_metadata_json(file: &File, len: u64, name: &str) -> Result<(), NonPlaintextReason> {
-    parse_strict_json_object(file, len, name).map(|_| ())
-}
-
 fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
     let obj = parse_strict_json_object(file, len, SNAPSHOT_JSON_FILE)?;
     if !matches!(obj.get("encrypted"), None | Some(StrictJson::Bool(false))) {
@@ -826,10 +852,10 @@ fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReaso
 }
 
 fn validate_zstd_archive(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
-    if len < ZSTD_FRAME_MAGIC.len() as u64 {
+    let mut magic = [0u8; 4];
+    if len < 4 {
         return Err(unproven("rootfs.ext4.zst too small for zstd"));
     }
-    let mut magic = [0u8; 4];
     read_exact_at(file, 0, &mut magic)?;
     (magic == ZSTD_FRAME_MAGIC)
         .then_some(())

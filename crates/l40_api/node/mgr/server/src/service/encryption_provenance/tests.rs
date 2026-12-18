@@ -17,7 +17,7 @@ pub(crate) fn synthetic_ext4(len: usize, fill: u8, tag: &[u8]) -> Vec<u8> {
     let sb = &mut bytes[sb_start..sb_start + EXT4_SUPERBLOCK_LEN];
     sb.fill(0);
     let blocks = u32::try_from(len / 1024).unwrap();
-    let bpg = (blocks - 1).min(8192);
+    let bpg = 8192_u32;
     let groups = (blocks - 1).div_ceil(bpg);
     let ipg = 16_u32;
     for (o, v) in [
@@ -26,6 +26,7 @@ pub(crate) fn synthetic_ext4(len: usize, fill: u8, tag: &[u8]) -> Vec<u8> {
         (0x14, 1),
         (0x18, 0),
         (0x20, bpg),
+        (0x24, bpg),
         (0x28, ipg),
         (0x4c, 1),
     ] {
@@ -44,14 +45,21 @@ fn classify_content(path: &Path) -> DiskProvenance {
     without_host_dm_probe(|| classify_directory(&open_dir(path)))
 }
 
-fn write_ext4(dir: &Path, name: &str) {
-    std::fs::write(dir.join(name), synthetic_ext4(16 * 1024, 0, b"ext4")).unwrap();
+fn put(dir: &Path, name: &str, bytes: &[u8]) {
+    std::fs::write(dir.join(name), bytes).unwrap();
 }
 
-fn write_files(dir: &Path, files: &[(&str, &[u8])]) {
+fn write_ext4(dir: &Path, name: &str) {
+    put(dir, name, &synthetic_ext4(16 * 1024, 0, b"ext4"));
+}
+
+fn temp_rootfs(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_ext4(dir.path(), ROOTFS_FILE);
     for &(f, b) in files {
-        std::fs::write(dir.join(f), b).unwrap();
+        put(dir.path(), f, b);
     }
+    dir
 }
 
 fn assert_refused(path: &Path, reason: R) {
@@ -68,20 +76,15 @@ fn assert_unproven(path: &Path) {
 
 #[test]
 fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
-    let temp = tempfile::tempdir().unwrap();
-    write_ext4(temp.path(), ROOTFS_FILE);
-    write_files(
-        temp.path(),
-        &[
-            ("metadata.json", br#"{"template":"base","version":1}"#),
-            (
-                "manifest.json",
-                br#"{"bootable_artifact":"rootfs.ext4","files":{}}"#,
-            ),
-            (ROOTFS_ZST_FILE, &[0x28, 0xB5, 0x2F, 0xFD, 0]),
-            (READY_MARKER_FILE, b"1000\n"),
-        ],
-    );
+    let temp = temp_rootfs(&[
+        ("metadata.json", br#"{"template":"base","version":1}"#),
+        (
+            "manifest.json",
+            br#"{"bootable_artifact":"rootfs.ext4","files":{}}"#,
+        ),
+        (ROOTFS_ZST_FILE, &[0x28, 0xB5, 0x2F, 0xFD, 0]),
+        (READY_MARKER_FILE, b"1000\n"),
+    ]);
     let dir = open_dir(temp.path());
     let checked = without_host_dm_probe(|| verify_plaintext_directory(&dir)).unwrap();
     let meta = std::fs::metadata(temp.path().join(ROOTFS_FILE)).unwrap();
@@ -89,18 +92,13 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
     assert_eq!(classify_content(temp.path()), DiskProvenance::Plaintext);
 
     // Coherent plaintext full-checkpoint siblings preserved by subvolume rollback are allowed.
-    let ckpt = tempfile::tempdir().unwrap();
-    write_ext4(ckpt.path(), ROOTFS_FILE);
-    write_files(
-        ckpt.path(),
-        &[
-            ("vmstate", b"fc-vmstate"),
-            ("memory", b"fc-memory-pages"),
-            (SNAPSHOT_JSON_FILE, br#"{"version":2,"encrypted":false}"#),
-            ("runtime.json", br#"{"runtime_family":"firecracker"}"#),
-            (".transfer.json", br#"{"from":"n1"}"#),
-        ],
-    );
+    let ckpt = temp_rootfs(&[
+        ("vmstate", b"fc-vmstate"),
+        ("memory", b"fc-memory-pages"),
+        (SNAPSHOT_JSON_FILE, br#"{"version":2,"encrypted":false}"#),
+        ("runtime.json", br#"{"runtime_family":"firecracker"}"#),
+        (".transfer.json", br#"{"from":"n1"}"#),
+    ]);
     assert_eq!(classify_content(ckpt.path()), DiskProvenance::Plaintext);
 
     // Lone, empty, or metadata-less checkpoint state files fail closed.
@@ -112,13 +110,9 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
         &[("vmstate", b""), ("memory", b"m"), (SNAPSHOT_JSON_FILE, ok)],
         &[("vmstate", b"v"), ("memory", b""), (SNAPSHOT_JSON_FILE, ok)],
     ] {
-        let bad = tempfile::tempdir().unwrap();
-        write_ext4(bad.path(), ROOTFS_FILE);
-        write_files(bad.path(), setup);
-        assert_unproven(bad.path());
+        assert_unproven(temp_rootfs(setup).path());
     }
-
-    std::fs::write(temp.path().join(".space-prepared-rootfs-in-progress"), b"1").unwrap();
+    put(temp.path(), ".space-prepared-rootfs-in-progress", b"1");
     assert_unproven(temp.path());
 
     // Manifest-declared template siblings pass with exact SHA-256 + size; isolated single-variable
@@ -137,53 +131,45 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
         )
     };
     let mk_sib = |extra: &str, extra_file: Option<(&str, &[u8])>, k: &[u8]| {
-        let dir = tempfile::tempdir().unwrap();
-        write_ext4(dir.path(), ROOTFS_FILE);
-        write_files(
-            dir.path(),
-            &[
-                ("kernel", k),
-                ("extra-config.json", cfg),
-                (MANIFEST_JSON_FILE, mjson(k, k.len(), extra).as_bytes()),
-            ],
-        );
+        let dir = temp_rootfs(&[
+            ("kernel", k),
+            ("extra-config.json", cfg),
+            (MANIFEST_JSON_FILE, mjson(k, k.len(), extra).as_bytes()),
+        ]);
         if let Some((n, b)) = extra_file {
-            std::fs::write(dir.path().join(n), b).unwrap();
+            put(dir.path(), n, b);
         }
         dir
     };
     let sib = mk_sib("", None, kern);
     assert_eq!(classify_content(sib.path()), DiskProvenance::Plaintext);
-    std::fs::write(sib.path().join("kernel"), b"vmlinux-tampered").unwrap();
+    put(sib.path(), "kernel", b"vmlinux-tampered");
     assert_unproven(sib.path());
-    std::fs::write(sib.path().join("kernel"), kern).unwrap();
-    std::fs::write(
-        sib.path().join(MANIFEST_JSON_FILE),
-        mjson(kern, kern.len() + 1, ""),
-    )
-    .unwrap();
+    put(sib.path(), "kernel", kern);
+    put(
+        sib.path(),
+        MANIFEST_JSON_FILE,
+        mjson(kern, kern.len() + 1, "").as_bytes(),
+    );
     assert_unproven(sib.path());
-    for reserved in [
+    for res in [
         "cow.luks",
         crate::rootfs_dmcrypt::POOL_COW_FILE,
         "k.zst.zst",
     ] {
-        let e = format!(
-            r#","{reserved}":{{"digest":"{}","size":8}}"#,
-            h(b"00000000")
-        );
-        assert_unproven(mk_sib(&e, Some((reserved, b"00000000")), kern).path());
+        let e = format!(r#","{res}":{{"digest":"{}","size":8}}"#, h(b"00000000"));
+        assert_unproven(mk_sib(&e, Some((res, b"00000000")), kern).path());
     }
     let dup = format!(
         r#","kernel":{{"digest":"{}","size":{}}}"#,
         h(kern),
         kern.len()
     );
-    std::fs::write(
-        sib.path().join(MANIFEST_JSON_FILE),
-        mjson(kern, kern.len(), &dup),
-    )
-    .unwrap();
+    put(
+        sib.path(),
+        MANIFEST_JSON_FILE,
+        mjson(kern, kern.len(), &dup).as_bytes(),
+    );
     assert_unproven(sib.path());
     assert_refused(
         mk_sib("", None, b"LUKS\xba\xbe\x00\x02").path(),
@@ -198,7 +184,7 @@ fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
         &b"SnAp\x00\x00\x00\x01"[..],
         SNAPSHOT_JSON_FILE,
     );
-    let cases: &[(&str, &[u8], Option<R>)] = &[
+    for &(name, payload, ref expected) in &[
         ("metadata.json", luks, Some(R::LuksHeader)),
         ("manifest.json", snap, Some(R::SnapshotStoreHeader)),
         (READY_MARKER_FILE, luks, Some(R::LuksHeader)),
@@ -220,11 +206,8 @@ fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
         (sj, b"{\"note\":\"\xff\",\"encrypted\":false}", None),
         ("runtime.json", b"not-json", None),
         (".transfer.json", b"[1,2]", None),
-    ];
-    for &(name, payload, ref expected) in cases {
-        let temp = tempfile::tempdir().unwrap();
-        write_ext4(temp.path(), ROOTFS_FILE);
-        std::fs::write(temp.path().join(name), payload).unwrap();
+    ] {
+        let temp = temp_rootfs(&[(name, payload)]);
         match expected {
             Some(r) => assert_refused(temp.path(), r.clone()),
             None => assert_unproven(temp.path()),
@@ -234,45 +217,39 @@ fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
 
 #[test]
 fn renamed_or_removed_marker_with_ciphertext_is_refused() {
-    let luks = b"LUKS\xba\xbe\x00\x02";
-    let temp = tempfile::tempdir().unwrap();
-    write_ext4(temp.path(), ROOTFS_FILE);
-    std::fs::write(temp.path().join("mystery.bin"), luks).unwrap();
-    assert_refused(temp.path(), R::LuksHeader);
+    assert_refused(
+        temp_rootfs(&[("mystery.bin", b"LUKS\xba\xbe\x00\x02")]).path(),
+        R::LuksHeader,
+    );
+    let nested = temp_rootfs(&[]);
+    std::fs::create_dir(nested.path().join("nested")).unwrap();
+    put(nested.path(), "nested/hidden.bin", b"LUKS\xba\xbe\x00\x02");
+    assert_unproven(nested.path());
 
-    let temp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        temp.path().join(ROOTFS_FILE),
-        synthetic_ext4(16 * 1024, 0, &LUKS_PRIMARY_MAGIC),
-    )
-    .unwrap();
-    assert_refused(temp.path(), R::LuksHeader);
+    let p = tempfile::tempdir().unwrap();
+    put(
+        p.path(),
+        ROOTFS_FILE,
+        &synthetic_ext4(16 * 1024, 0, &LUKS_PRIMARY_MAGIC),
+    );
+    assert_refused(p.path(), R::LuksHeader);
 
     for offset in [0x4000usize, 0x1_0000, 0x40_0000] {
         let temp = tempfile::tempdir().unwrap();
         let mut bytes = synthetic_ext4(offset + 64, 0, b"wiped");
         bytes[offset..offset + 6].copy_from_slice(&LUKS2_SECONDARY_MAGIC);
-        std::fs::write(temp.path().join(ROOTFS_FILE), bytes).unwrap();
+        put(temp.path(), ROOTFS_FILE, &bytes);
         assert_refused(temp.path(), R::LuksHeader);
     }
-
-    let temp = tempfile::tempdir().unwrap();
-    write_ext4(temp.path(), ROOTFS_FILE);
-    std::fs::create_dir(temp.path().join("nested")).unwrap();
-    std::fs::write(temp.path().join("nested/hidden.bin"), luks).unwrap();
-    assert_unproven(temp.path());
-
-    for file_name in [
+    for name in [
         crate::rootfs_dmcrypt::POOL_COW_FILE,
         "pool-store.dat",
         ROOTFS_FILE,
     ] {
-        let temp = tempfile::tempdir().unwrap();
-        if file_name != ROOTFS_FILE {
-            write_ext4(temp.path(), ROOTFS_FILE);
-        }
-        std::fs::write(temp.path().join(file_name), b"SnAp\x00\x00\x00\x01").unwrap();
-        assert_refused(temp.path(), R::SnapshotStoreHeader);
+        assert_refused(
+            temp_rootfs(&[(name, b"SnAp\x00\x00\x00\x01")]).path(),
+            R::SnapshotStoreHeader,
+        );
     }
 }
 
@@ -307,6 +284,26 @@ fn directory_or_rootfs_mutated_during_dm_probe_fails_closed() {
         run(|p| std::fs::write(p.join("extra.bin"), b"x").unwrap()),
         R::Unproven(_)
     ));
+
+    let fin = temp_rootfs(&[("metadata.json", br#"{"v":1}"#)]);
+    let dir = open_dir(fin.path());
+    let mut scan = WalkState::new();
+    scan_directory(&dir, true, &mut scan);
+    let checked = finish_scan(&mut scan).unwrap();
+    assert_eq!(
+        verify_final_identities(&dir, &scan.entry_identities, &checked),
+        Ok(())
+    );
+    put(fin.path(), "metadata.json.new", br#"{"v":2}"#);
+    std::fs::rename(
+        fin.path().join("metadata.json.new"),
+        fin.path().join("metadata.json"),
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_final_identities(&dir, &scan.entry_identities, &checked),
+        Err(R::Unproven(_))
+    ));
 }
 
 #[test]
@@ -316,20 +313,19 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
     std::fs::create_dir(&inst).unwrap();
     std::fs::create_dir(&clone).unwrap();
     write_ext4(&inst, ROOTFS_FILE);
-    std::fs::write(clone.join(ROOTFS_FILE), vec![0u8; 2048]).unwrap();
+    put(&clone, ROOTFS_FILE, &vec![0u8; 2048]);
     let (inst_fd, clone_fd) = (open_dir(&inst), open_dir(&clone));
     let check = || verify_discardable_plaintext_clone(&clone_fd, &inst_fd);
 
     without_host_dm_probe(|| {
         let _ = verify_plaintext_directory(&clone_fd).unwrap_err();
         assert_eq!(check(), Ok(()));
-        // Legacy non-ext4 instance + clone settle cleanly; LUKS on either refuses discard.
-        std::fs::write(inst.join(ROOTFS_FILE), vec![0u8; 2048]).unwrap();
+        put(&inst, ROOTFS_FILE, &vec![0u8; 2048]);
         assert_eq!(check(), Ok(()));
-        std::fs::write(clone.join(ROOTFS_FILE), b"LUKS\xba\xbe\x00\x02").unwrap();
+        put(&clone, ROOTFS_FILE, b"LUKS\xba\xbe\x00\x02");
         assert_eq!(check(), Err(R::LuksHeader));
-        std::fs::write(clone.join(ROOTFS_FILE), vec![0u8; 2048]).unwrap();
-        std::fs::write(inst.join(ROOTFS_FILE), b"LUKS\xba\xbe\x00\x02").unwrap();
+        put(&clone, ROOTFS_FILE, &vec![0u8; 2048]);
+        put(&inst, ROOTFS_FILE, b"LUKS\xba\xbe\x00\x02");
         assert_eq!(check(), Err(R::LuksHeader));
     });
 
@@ -340,7 +336,7 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
     let raced = verify_discardable_plaintext_clone_with(&clone_fd, &inst_fd, |_, _| {
         n += 1;
         if n == 1 {
-            std::fs::write(clone.join("late.luks"), b"LUKS\xba\xbe\x00\x02").unwrap();
+            put(&clone, "late.luks", b"LUKS\xba\xbe\x00\x02");
         }
         Ok(())
     });
@@ -367,28 +363,23 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
         let checked = verify_plaintext_directory(&clone_fd).unwrap();
         assert!(checked.matches_file_identity(id).unwrap());
         assert!(!checked.matches_file_identity((id.0, id.1 + 1)).unwrap());
-        let pinned = checked.into_file();
-        let meta = pinned.metadata().unwrap();
-        assert_eq!(meta.ino(), id.1);
-        let wrong_dir = tempfile::tempdir().unwrap();
-        write_ext4(wrong_dir.path(), ROOTFS_FILE);
+        assert_eq!(checked.into_file().metadata().unwrap().ino(), id.1);
+        let wrong = temp_rootfs(&[]);
         assert!(matches!(
-            verify_plaintext_directory(&open_dir(wrong_dir.path()))
+            verify_plaintext_directory(&open_dir(wrong.path()))
                 .unwrap()
                 .matches_file_identity(id),
             Ok(false)
         ));
     });
     with_dm_probe_unavailable(|| {
-        assert!(matches!(
-            verify_plaintext_directory(&clone_fd),
-            Err(R::ProbeUnavailable(_))
-        ));
-        assert!(matches!(
-            verify_non_composite_directory(&clone_fd),
-            Err(R::ProbeUnavailable(_))
-        ));
-        assert!(matches!(check(), Err(R::ProbeUnavailable(_))));
+        for r in [
+            verify_plaintext_directory(&clone_fd).map(|_| ()),
+            verify_non_composite_directory(&clone_fd).map(|_| ()),
+            check(),
+        ] {
+            assert!(matches!(r, Err(R::ProbeUnavailable(_))));
+        }
     });
 }
 
@@ -413,20 +404,46 @@ fn fail_closed_on_bad_superblock_subdirs_special_files_and_io_errors() {
     std::fs::write(temp.path().join(ROOTFS_FILE), vec![0u8; 1500]).unwrap();
     assert_unproven(temp.path());
 
-    // Accidental 0xEF53 magic with invalid or unrealizable ext4 superblock geometry.
-    for mutate in [
-        |sb: &mut [u8]| sb[0x00..0x04].copy_from_slice(&0_u32.to_le_bytes()),
-        |sb: &mut [u8]| sb[0x04..0x08].copy_from_slice(&999_u32.to_le_bytes()),
-        |sb: &mut [u8]| sb[0x04..0x08].copy_from_slice(&2_u32.to_le_bytes()),
-        |sb: &mut [u8]| sb[0x18..0x1c].copy_from_slice(&7_u32.to_le_bytes()),
-        |sb: &mut [u8]| sb[0x14..0x18].copy_from_slice(&0_u32.to_le_bytes()),
-        |sb: &mut [u8]| sb[0x58..0x5a].copy_from_slice(&200_u16.to_le_bytes()),
-    ] {
+    // Ext4 superblock geometry: valid (rev0, 2/4 KiB, multi-group, 64-bit, bigalloc) vs invalid.
+    let (f64, fba) = (EXT4_FEATURE_INCOMPAT_64BIT, EXT4_FEATURE_RO_COMPAT_BIGALLOC);
+    type SbCase<'a> = (usize, bool, &'a [(usize, u32)], Option<u16>);
+    #[rustfmt::skip]
+    let sb_cases: &[SbCase<'_>] = &[
+        (16 * 1024, true,  &[(0x4c, 0)], None),
+        (64 * 1024, true,  &[(0x00, 32), (0x04, 32), (0x14, 0), (0x18, 1), (0x20, 16384), (0x24, 16384), (0x28, 32)], None),
+        (64 * 1024, true,  &[(0x00, 16), (0x04, 16), (0x14, 0), (0x18, 2), (0x20, 32768), (0x24, 32768), (0x28, 16), (0x60, f64)], Some(256)),
+        (32 * 1024, true,  &[(0x00, 32), (0x04, 32), (0x20, 16), (0x24, 16), (0x28, 16)], None),
+        (64 * 1024, true,  &[(0x00, 32), (0x04, 16), (0x14, 0), (0x18, 2), (0x1c, 4), (0x20, 131_072), (0x24, 32_768), (0x28, 32), (0x64, fba)], None),
+        (16 * 1024, true,  &[(0x00, 16), (0x04, 16), (0x14, 0), (0x18, 0), (0x1c, 2), (0x20, 32_768), (0x24, 8_192), (0x28, 16), (0x64, fba)], None),
+        (16 * 1024, false, &[(0x00, 0)], None),
+        (16 * 1024, false, &[(0x04, 999)], None),
+        (16 * 1024, false, &[(0x04, 2)], None),
+        (16 * 1024, false, &[(0x18, 7)], None),
+        (16 * 1024, false, &[(0x14, 0)], None),
+        (16 * 1024, false, &[], Some(200)),
+        (16 * 1024, false, &[(0x20, 8)], None),
+        (16 * 1024, false, &[(0x00, 112), (0x20, 8), (0x24, 8), (0x28, 56)], None),
+        (16 * 1024, false, &[(0x00, 12), (0x28, 12)], None),
+        (16 * 1024, false, &[(0x20, 8_193)], None),
+        (16 * 1024, false, &[(0x14, 0), (0x1c, 2), (0x20, 16_384), (0x24, 8_192), (0x64, fba)], None),
+        (16 * 1024, false, &[(0x60, f64), (0x150, 1)], None),
+    ];
+    for &(len, ok, patches, ino_sz) in sb_cases {
         let temp = tempfile::tempdir().unwrap();
-        let mut img = synthetic_ext4(16 * 1024, 0, b"ext4");
-        mutate(&mut img[1024..2048]);
+        let mut img = synthetic_ext4(len, 0, b"ext4");
+        let sb = &mut img[1024..2048];
+        for &(o, v) in patches {
+            sb[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        if let Some(sz) = ino_sz {
+            sb[0x58..0x5a].copy_from_slice(&sz.to_le_bytes());
+        }
         std::fs::write(temp.path().join(ROOTFS_FILE), img).unwrap();
-        assert_unproven(temp.path());
+        if ok {
+            assert_eq!(classify_content(temp.path()), DiskProvenance::Plaintext);
+        } else {
+            assert_unproven(temp.path());
+        }
     }
 
     // Deterministic refusal precedence across retryable vs terminal outcomes in both orders.
@@ -447,12 +464,11 @@ fn fail_closed_on_bad_superblock_subdirs_special_files_and_io_errors() {
         record_refusal(&mut s1, b.clone());
         record_refusal(&mut s2, b);
         record_refusal(&mut s2, a);
-        assert_eq!(s1, Some(win.clone()));
-        assert_eq!(s2, Some(win));
+        assert_eq!((s1, s2), (Some(win.clone()), Some(win)));
     }
 
     // Extra unknown regular file, empty subdir, symlink, FIFO.
-    with_rootfs(|p| std::fs::write(p.join("opaque.dat"), vec![0u8; 4096]).unwrap());
+    with_rootfs(|p| put(p, "opaque.dat", &vec![0u8; 4096]));
     with_rootfs(|p| std::fs::create_dir(p.join("empty-sub")).unwrap());
     with_rootfs(|p| symlink("/dev/null", p.join("extra")).unwrap());
     with_rootfs(|p| {
@@ -470,9 +486,8 @@ fn fail_closed_on_bad_superblock_subdirs_special_files_and_io_errors() {
     // Unreadable file when running unprivileged (EACCES fails closed as ProbeUnavailable).
     if !nix::unistd::geteuid().is_root() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = temp_rootfs(&[]);
         let rootfs = temp.path().join(ROOTFS_FILE);
-        write_ext4(temp.path(), ROOTFS_FILE);
         std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert!(matches!(
             classify_content(temp.path()),
@@ -497,161 +512,119 @@ fn write_sysfs_block(sysfs: &Path, name: &str, dev: &str, holders: &[&str], dm_u
 
 #[test]
 fn bound_dm_seam_catches_crypt_snapshot_partitions_and_probe_errors() {
-    let (clone_dev, other_dev) = (777u64, 888u64);
-    let (subvol_devs, inodes) = (BTreeSet::from([clone_dev]), BTreeSet::new());
-    type Block<'a> = (&'a str, &'a str, &'a [&'a str], Option<&'a str>);
-    let mk = |blocks: &[Block<'_>]| {
-        let dir = tempfile::tempdir().unwrap();
-        for &(n, dev, h, u) in blocks {
-            write_sysfs_block(dir.path(), n, dev, h, u);
+    let (cdev, odev) = (777u64, 888u64);
+    let (devs, inos) = (BTreeSet::from([cdev]), BTreeSet::new());
+    type B<'a> = (&'a str, &'a str, &'a [&'a str], Option<&'a str>);
+    let mk = |bs: &[B<'_>]| {
+        let d = tempfile::tempdir().unwrap();
+        for &(n, dev, h, u) in bs {
+            write_sysfs_block(d.path(), n, dev, h, u);
         }
-        dir
+        d
     };
-    let on_clone = |_: &str, _: u32, _: u32| Ok(Some((clone_dev, 1)));
-    let no_loop = |_: &str, _: u32, _: u32| unreachable!();
-    let no_dm = |_: u32, _: u32| unreachable!();
-    type LoopProbe<'a> = &'a mut dyn FnMut(&str, u32, u32) -> io::Result<Option<(u64, u64)>>;
-    type DmProbe<'a> = &'a mut dyn FnMut(u32, u32) -> io::Result<String>;
-    let run = |s: &Path, rl: LoopProbe<'_>, dm: DmProbe<'_>| {
-        check_bound_dm_in(s, &subvol_devs, &inodes, rl, dm)
+    let on = |_: &str, _: u32, _: u32| Ok(Some((cdev, 1)));
+    let no_l = |_: &str, _: u32, _: u32| unreachable!();
+    let no_d = |_: u32, _: u32| unreachable!();
+    let unavail = |r: Result<(), R>| assert!(matches!(r, Err(R::ProbeUnavailable(_))));
+    type ReadLoopFn<'a> = &'a mut dyn FnMut(&str, u32, u32) -> io::Result<Option<(u64, u64)>>;
+    let run = |p: &Path, rl: ReadLoopFn<'_>, st: &mut dyn FnMut(u32, u32) -> io::Result<String>| {
+        check_bound_dm_in(p, &devs, &inos, rl, st)
     };
-    let is_unavail = |r: Result<(), R>| assert!(matches!(r, Err(R::ProbeUnavailable(_))));
-
-    // 1. Lone crypt leg via CRYPT-* dm/uuid.
-    let s = mk(&[
-        ("loop5", "7:5", &["dm-2"], None),
-        ("dm-2", "253:2", &[], Some("CRYPT-LUKS2-abc")),
-    ]);
+    #[rustfmt::skip]
+    let (s1, s2, s3, s4, s5, s6) = (
+        mk(&[("loop5", "7:5", &["dm-2"], None), ("dm-2", "253:2", &[], Some("CRYPT-LUKS2-a"))]),
+        mk(&[("loop5", "7:5", &["dm-2"], None), ("dm-2", "253:2", &[], Some(""))]),
+        mk(&[("loop5", "7:5", &["dm-0"], None), ("dm-0", "253:0", &["dm-1"], Some("")), ("dm-1", "253:1", &[], Some(""))]),
+        mk(&[("loop0", "7:0", &[], None), ("loop0p1", "259:0", &["dm-4"], None), ("dm-4", "253:4", &[], Some("CRYPT-LUKS2-p"))]),
+        mk(&[("loop0", "7:0", &[], None), ("loop1", "7:1", &["dm-9"], None), ("dm-9", "253:9", &[], Some("CRYPT-LUKS2-o"))]),
+        mk(&[("loop3", "7:3", &["dm-3"], None)]),
+    );
     assert_eq!(
-        run(s.path(), &mut { on_clone }, &mut { no_dm }),
+        run(s1.path(), &mut { on }, &mut { no_d }),
         Err(R::BoundDeviceMapper)
     );
-
-    // 2. Lone plain dm-crypt (empty dm/uuid, caught by dmsetup status).
-    let s = mk(&[
-        ("loop5", "7:5", &["dm-2"], None),
-        ("dm-2", "253:2", &[], Some("")),
-    ]);
-    let r = run(s.path(), &mut { on_clone }, &mut |maj, min| {
-        assert_eq!((maj, min), (253, 2));
+    let st2 = &mut |j, m| {
+        assert_eq!((j, m), (253, 2));
         Ok("0 8192 crypt\n".into())
-    });
-    assert_eq!(r, Err(R::BoundDeviceMapper));
-
-    // 3. Multi-hop loop -> linear -> snapshot target.
-    let s = mk(&[
-        ("loop5", "7:5", &["dm-0"], None),
-        ("dm-0", "253:0", &["dm-1"], Some("")),
-        ("dm-1", "253:1", &[], Some("")),
-    ]);
-    let r = run(s.path(), &mut { on_clone }, &mut |maj, min| {
-        assert_eq!(maj, 253);
-        Ok(if min == 0 {
+    };
+    assert_eq!(run(s2.path(), &mut { on }, st2), Err(R::BoundDeviceMapper));
+    let st3 = &mut |j, m| {
+        assert_eq!(j, 253);
+        Ok(if m == 0 {
             "0 8192 linear\n"
         } else {
             "0 8192 snapshot 16/8192 16\n"
         }
         .into())
-    });
-    assert_eq!(r, Err(R::BoundDeviceMapper));
+    };
+    assert_eq!(run(s3.path(), &mut { on }, st3), Err(R::BoundDeviceMapper));
 
-    // 4. Loop partition (`loop0p1`) resolves parent `loop0` and fails closed if `loop0/dev` vanishes.
-    let s = mk(&[
-        ("loop0", "7:0", &[], None),
-        ("loop0p1", "259:0", &["dm-4"], None),
-        ("dm-4", "253:4", &[], Some("CRYPT-LUKS2-part")),
-    ]);
-    let r = run(
-        s.path(),
-        &mut |n, maj, min| {
-            assert_eq!((n, maj, min), ("loop0", 7, 0));
-            Ok(Some((clone_dev, 1)))
-        },
-        &mut { no_dm },
+    let rl4 = &mut |n: &str, j, m| {
+        assert_eq!((n, j, m), ("loop0", 7, 0));
+        Ok(Some((cdev, 1)))
+    };
+    assert_eq!(
+        run(s4.path(), rl4, &mut { no_d }),
+        Err(R::BoundDeviceMapper)
     );
-    assert_eq!(r, Err(R::BoundDeviceMapper));
-    std::fs::remove_file(s.path().join("class/block/loop0/dev")).unwrap();
-    is_unavail(run(s.path(), &mut { no_loop }, &mut { no_dm }));
+    std::fs::remove_file(s4.path().join("class/block/loop0/dev")).unwrap();
+    unavail(run(s4.path(), &mut { no_l }, &mut { no_d }));
 
-    // 5. Unrelated loop on another subvolume + idle loop with no holders: allowed.
-    let s = mk(&[
-        ("loop0", "7:0", &[], None),
-        ("loop1", "7:1", &["dm-9"], None),
-        ("dm-9", "253:9", &[], Some("CRYPT-LUKS2-other")),
-    ]);
-    let r = run(
-        s.path(),
-        &mut |n, _, _| {
-            assert_eq!(n, "loop1", "idle loop0 must not be opened");
-            Ok(Some((other_dev, 42)))
-        },
-        &mut { no_dm },
-    );
-    assert_eq!(r, Ok(()));
-
-    // 6. Parallel teardown: detached loop allowed only if holders also vanished.
-    let s = mk(&[("loop3", "7:3", &["dm-3"], None)]);
-    let holder = s.path().join("class/block/loop3/holders/dm-3");
-    let r = run(
-        s.path(),
-        &mut |_, _, _| {
-            std::fs::remove_file(&holder).unwrap();
-            Ok(None)
-        },
-        &mut { no_dm },
-    );
-    assert_eq!(r, Ok(()));
-    let s = mk(&[("loop3", "7:3", &["dm-3"], None)]);
-    is_unavail(run(s.path(), &mut |_, _, _| Ok(None), &mut { no_dm }));
-
-    // Probe errors return ProbeUnavailable; unexpected linear dm holder returns Unproven.
-    let s = mk(&[("loop5", "7:5", &["dm-2"], Some(""))]);
-    is_unavail(run(
-        s.path(),
-        &mut |_, _, _| Err(io::Error::other("EACCES")),
-        &mut { no_dm },
+    let rl5 = &mut |n: &str, _, _| {
+        assert_eq!(n, "loop1");
+        Ok(Some((odev, 42)))
+    };
+    assert_eq!(run(s5.path(), rl5, &mut { no_d }), Ok(()));
+    let h6 = s6.path().join("class/block/loop3/holders/dm-3");
+    let rl6 = &mut |_: &str, _, _| {
+        std::fs::remove_file(&h6).unwrap();
+        Ok(None)
+    };
+    assert_eq!(run(s6.path(), rl6, &mut { no_d }), Ok(()));
+    unavail(run(
+        mk(&[("loop3", "7:3", &["dm-3"], None)]).path(),
+        &mut |_, _, _| Ok(None),
+        &mut { no_d },
     ));
-    let s = mk(&[
-        ("loop5", "7:5", &["dm-2"], None),
-        ("dm-2", "253:2", &[], Some("")),
-    ]);
+
+    let se = mk(&[("loop5", "7:5", &["dm-2"], Some(""))]);
+    unavail(run(
+        se.path(),
+        &mut |_, _, _| Err(io::Error::other("EACCES")),
+        &mut { no_d },
+    ));
     for bad in [
         Err(io::Error::other("dmsetup EIO")),
         Ok(String::new()),
         Ok("malformed\n".into()),
     ] {
         let mut slot = Some(bad);
-        is_unavail(run(s.path(), &mut { on_clone }, &mut |_, _| {
+        unavail(run(s2.path(), &mut { on }, &mut |_, _| {
             slot.take().unwrap()
         }));
     }
-    let lin = run(s.path(), &mut { on_clone }, &mut |_, _| {
-        Ok("0 8192 linear\n".into())
-    });
-    assert!(matches!(lin, Err(R::Unproven(_))));
-    is_unavail(run(
-        tempfile::tempdir().unwrap().path(),
-        &mut { no_loop },
-        &mut { no_dm },
+    assert!(matches!(
+        run(s2.path(), &mut { on }, &mut |_, _| Ok(
+            "0 8192 linear\n".into()
+        )),
+        Err(R::Unproven(_))
     ));
-
-    // Inode-only matching when subvol_devs is empty: exact (dev, ino) matches, same-dev other-ino does not.
-    let s = mk(&[
-        ("loop5", "7:5", &["dm-2"], None),
-        ("dm-2", "253:2", &[], Some("CRYPT-LUKS2-ino")),
-    ]);
-    let (empty_devs, only_ino) = (BTreeSet::new(), BTreeSet::from([(clone_dev, 42)]));
-    let run_ino = |ino| {
+    unavail(run(
+        tempfile::tempdir().unwrap().path(),
+        &mut { no_l },
+        &mut { no_d },
+    ));
+    let (ed, oi) = (BTreeSet::new(), BTreeSet::from([(cdev, 42)]));
+    let ri = |ino| {
         check_bound_dm_in(
-            s.path(),
-            &empty_devs,
-            &only_ino,
-            move |_, _, _| Ok(Some((clone_dev, ino))),
-            no_dm,
+            s1.path(),
+            &ed,
+            &oi,
+            move |_, _, _| Ok(Some((cdev, ino))),
+            no_d,
         )
     };
-    assert_eq!(run_ino(42), Err(R::BoundDeviceMapper));
-    assert_eq!(run_ino(99), Ok(()));
+    assert_eq!((ri(42), ri(99)), (Err(R::BoundDeviceMapper), Ok(())));
 }
 
 #[cfg(target_os = "linux")]
@@ -733,29 +706,25 @@ mod linux_btrfs {
     struct DmGuard(Option<String>);
 
     impl DmGuard {
-        fn run(args: &[&str]) -> std::process::Output {
+        fn run(args: &[&str], check: bool) {
             let mut cmd = crate::host_command::Command::new("dmsetup");
             cmd.args(args);
-            crate::host_command::output(&mut cmd, crate::host_command::MUTATION_BUDGET, &[])
-                .unwrap()
-        }
-        fn create(name: String, table: &str) -> Self {
-            let out = Self::run(&["create", &name, "--table", table]);
+            let out =
+                crate::host_command::output(&mut cmd, crate::host_command::MUTATION_BUDGET, &[])
+                    .unwrap();
             assert!(
-                out.status.success(),
-                "dmsetup create: {}",
+                !check || out.status.success(),
+                "dmsetup {args:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+        fn create(name: String, table: &str) -> Self {
+            Self::run(&["create", &name, "--table", table], true);
             Self(Some(name))
         }
         fn remove(mut self) {
             if let Some(name) = self.0.take() {
-                let out = Self::run(&["remove", "--retry", &name]);
-                assert!(
-                    out.status.success(),
-                    "dmsetup remove: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                Self::run(&["remove", "--retry", &name], true);
             }
         }
     }
@@ -763,7 +732,7 @@ mod linux_btrfs {
     impl Drop for DmGuard {
         fn drop(&mut self) {
             if let Some(name) = self.0.take() {
-                let _ = Self::run(&["remove", "--retry", &name]);
+                Self::run(&["remove", "--retry", &name], false);
             }
         }
     }
@@ -773,10 +742,7 @@ mod linux_btrfs {
             classify_directory(clone),
             DiskProvenance::NonPlaintext(expected.clone())
         );
-        assert_eq!(
-            verify_non_composite_directory(clone).unwrap_err(),
-            expected.clone()
-        );
+        assert_eq!(verify_non_composite_directory(clone).unwrap_err(), expected);
         assert_eq!(
             verify_discardable_plaintext_clone(clone, &fx.dir("instance")).unwrap_err(),
             expected
@@ -799,7 +765,7 @@ mod linux_btrfs {
             ),
         ] {
             let clone = fx.make_clone();
-            std::fs::write(fx.clone_path().join(name), bytes).unwrap();
+            put(&fx.clone_path(), name, bytes);
             assert_clone_refused(&fx, &clone, reason);
             fx.remove_clone();
         }
@@ -807,10 +773,8 @@ mod linux_btrfs {
         let checked = verify_plaintext_directory(&clone).unwrap();
         let em = std::fs::metadata(fx.clone_path().join(ROOTFS_FILE)).unwrap();
         assert_eq!(checked.identity(), (em.dev(), em.ino()));
-        let rootfs = checked.into_file();
-        let om = rootfs.metadata().unwrap();
+        let om = checked.into_file().metadata().unwrap();
         assert_eq!((om.dev(), om.ino()), (em.dev(), em.ino()));
-        drop(rootfs);
         verify_discardable_plaintext_clone(&clone, &fx.dir("instance")).unwrap();
         fx.remove_clone();
         assert!(fx.root.join("instance").join(ROOTFS_FILE).exists());
