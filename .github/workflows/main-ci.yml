@@ -108,6 +108,12 @@ jobs:
     permissions:
       contents: read
 
+  bazel_gateway_traffic:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
+    permissions:
+      contents: read
+
   common:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/common-ci.yml
@@ -437,6 +443,7 @@ jobs:
       - bazel_rust_static
       - rust_static
       - bazel_dependency_vetting
+      - bazel_gateway_traffic
       - common
       - artifacts
       - guest_kernel
@@ -448,6 +455,7 @@ jobs:
           BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
+          BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           COMMON_RESULT: ${{ needs.common.result }}
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           GUEST_KERNEL_RESULT: ${{ needs.guest_kernel.result }}
@@ -459,6 +467,7 @@ jobs:
             "${BAZEL_RUST_STATIC_RESULT}" \
             "${RUST_STATIC_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
             "${COMMON_RESULT}" \
             "${ARTIFACTS_RESULT}" \
             "${GUEST_KERNEL_RESULT}" \

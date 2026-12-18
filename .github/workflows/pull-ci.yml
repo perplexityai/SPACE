@@ -52,6 +52,13 @@ jobs:
       contents: read
       packages: read
 
+  # The gateway's traffic suites run via Bazel, on a host runner.
+  bazel_gateway_traffic:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
+    permissions:
+      contents: read
+
   # Reads the CI image from this repository's GHCR package; see ci/scripts/ci-image.sh.
   common:
     if: github.repository == 'perplexityai/SPACE'
@@ -175,6 +182,7 @@ jobs:
       - rust_static
       - bazel_dependency_vetting
       - bazel_guest_kernel
+      - bazel_gateway_traffic
       - common
       - kind_paths
       - kind_smoke
@@ -185,6 +193,7 @@ jobs:
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
+          BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           COMMON_RESULT: ${{ needs.common.result }}
           KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
           KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
@@ -210,6 +219,7 @@ jobs:
           all_top_cancelled=true
           for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
             "${COMMON_RESULT}" "${KIND_PATHS_RESULT}"; do
             if [ "${result}" != cancelled ]; then
               all_top_cancelled=false
@@ -217,6 +227,7 @@ jobs:
           done
           for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
             "${COMMON_RESULT}" "${KIND_PATHS_RESULT}" "${KIND_SMOKE_RESULT}"; do
             case "${result}" in
               cancelled) cancelled_any=true ;;
@@ -253,6 +264,7 @@ jobs:
           test "${RUST_STATIC_RESULT}" = success
           test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = success
           test "${BAZEL_GUEST_KERNEL_RESULT}" = success
+          test "${BAZEL_GATEWAY_TRAFFIC_RESULT}" = success
           test "${COMMON_RESULT}" = success
           # An unknown selection fails rather than skipping Kind.
           test "${KIND_PATHS_RESULT}" = success
