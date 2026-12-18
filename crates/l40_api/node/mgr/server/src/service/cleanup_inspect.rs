@@ -402,10 +402,15 @@ impl NodeManagerService {
         // claim and locks held above exclude every writer of the level until
         // removal checks it again.
         if !req.keep_filesystem {
-            refuse_unremovable_attempts(
-                &super::attempt_namespace::AttemptRoot::node(),
-                sandbox_id,
-            )?;
+            let sandbox_id = sandbox_id.to_owned();
+            spawn_lifecycle_blocking(&_lifecycle_permit, move || {
+                refuse_unremovable_attempts(
+                    &super::attempt_namespace::AttemptRoot::node(),
+                    &sandbox_id,
+                )
+            })
+            .await
+            .map_err(|error| Status::internal(format!("attempt-level check failed: {error}")))??;
         }
         let force = req.force;
         let immediate_kill = req.immediate_kill;
