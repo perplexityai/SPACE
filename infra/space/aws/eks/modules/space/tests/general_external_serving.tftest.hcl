@@ -185,6 +185,10 @@ run "external_serving_over_general_sets_addon_flag" {
     target = data.aws_eks_node_groups.external_general
     values = { names = ["general", "general-ext"] }
   }
+  override_data {
+    target = data.aws_eks_node_groups.retiring_general
+    values = { names = ["general", "general-ext"] }
+  }
   assert {
     condition     = output.general_serving_node_group == "general-ext" && output.external_node_group_hosts_addons
     error_message = "External serving override over internal general must set external_node_group_hosts_addons."
@@ -449,8 +453,15 @@ run "reject_concurrent_retirement" {
     values = { names = ["general", "general-2", "general-ext"] }
   }
   override_data {
+    target = data.aws_eks_node_group.retiring_general
+    values = {
+      resources      = [{ autoscaling_groups = [{ name = "asg-general" }] }]
+      scaling_config = [{ min_size = 0, desired_size = 0, max_size = 8 }]
+    }
+  }
+  override_data {
     target = data.aws_autoscaling_group.retiring_general
-    values = { desired_capacity = 0, tag = [] }
+    values = { min_size = 0, desired_capacity = 0, tag = [] }
   }
   override_data {
     target = data.aws_instances.retiring_general
@@ -474,6 +485,10 @@ run "reject_concurrent_general_2_removal_when_general_retained" {
   override_data {
     target = data.aws_eks_node_groups.external_general
     values = { names = ["general", "general-2", "general-ext"] }
+  }
+  override_data {
+    target = data.aws_eks_node_groups.retiring_general
+    values = { names = ["general", "general-ext"] }
   }
   expect_failures = [output.general_serving_node_group]
 }
@@ -501,6 +516,10 @@ run "reject_concurrent_rollback_instance_type_reorder" {
   }
   override_data {
     target = data.aws_eks_node_groups.external_general
+    values = { names = ["general", "general-ext"] }
+  }
+  override_data {
+    target = data.aws_eks_node_groups.retiring_general
     values = { names = ["general", "general-ext"] }
   }
   override_data {

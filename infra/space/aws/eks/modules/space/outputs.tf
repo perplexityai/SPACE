@@ -121,11 +121,13 @@ output "general_serving_node_group" {
   }
 
   precondition {
-    condition = alltrue([
-      for name, asg in data.aws_autoscaling_group.retiring_general :
-      asg.desired_capacity == 0 && length(data.aws_instances.retiring_general[name].ids) == 0
-    ])
-    error_message = "Removing a general node group (general_node_group_retired, dropping general_blue_green_node_group, or dropping a zone from general_per_az_node_groups) deletes it, and it still wants or runs instances. Drain its nodes, scale it to zero through EKS and wait for its nodes to leave, then remove it."
+    condition     = length(local.retiring_general_incomplete_evidence) == 0
+    error_message = "Cannot safely remove general node group(s) (${join(", ", local.retiring_general_incomplete_evidence)}): AWS returned incomplete node group, Auto Scaling group, or EC2 instance evidence. Verify the group's EKS status, backing ASG, and running instances before removing it."
+  }
+
+  precondition {
+    condition     = length(local.retiring_general_occupied) == 0
+    error_message = "Removing a general node group (${join(", ", local.retiring_general_occupied)}) deletes it, and it still wants or runs instances. Drain its nodes, scale it to zero through EKS and wait for its nodes to leave, then remove it."
   }
 
   # A group whose ASG still carries the discovery tag is one cluster-autoscaler
@@ -134,29 +136,33 @@ output "general_serving_node_group" {
   # again by the apply. The tag is read live, so a plan that moves serving off
   # the group in the same apply doesn't pass.
   precondition {
-    condition = alltrue([
-      for asg in data.aws_autoscaling_group.retiring_general :
-      !anytrue([for tag in asg.tag : tag.key == module.controllers.cluster_autoscaler_discovery_tag_key])
-    ])
-    error_message = "Removing a general node group that cluster-autoscaler still discovers (${join(", ", [for name, group in data.aws_eks_node_group.retiring_general : name])} among those being removed) lets it scale the group up again before the apply deletes it. Move general_serving_node_group off the group in an earlier apply, then park it and remove it."
+    condition     = length(local.retiring_general_discovered) == 0
+    error_message = "Removing a general node group that cluster-autoscaler still discovers (${join(", ", local.retiring_general_discovered)} among those being removed) lets it scale the group up again before the apply deletes it. Move general_serving_node_group off the group in an earlier apply, then park it and remove it."
   }
 
   precondition {
-    condition = length(local.general_per_az_replacing) == 0 || (
-      var.general_serving_node_group != "general-per-az" &&
-      alltrue([for group in values(local.general_per_az_replacing) : group.scaling_config[0].desired_size == 0]) &&
-      alltrue([for instances in data.aws_instances.general_per_az_replacing : length(instances.ids) == 0]) &&
-      alltrue([
-        for asg in data.aws_autoscaling_group.general_per_az_replacing :
-        !anytrue([for tag in asg.tag : tag.key == module.controllers.cluster_autoscaler_discovery_tag_key])
-      ])
-    )
+    condition     = length(local.general_per_az_replacing) == 0 || (var.general_serving_node_group != "general-per-az" && local.general_per_az_replacing_safe)
     error_message = "Changing the instance type, capacity type, AMI type or subnet of ${join(", ", keys(local.general_per_az_replacing))} replaces it, and EKS deletes the old group with its nodes before the new one exists. For instance_types, serve from general or general-2 in an earlier apply, so cluster-autoscaler no longer discovers these groups, then drain them and scale them to zero through EKS, then change it. general_capacity_type also sets general's and general-2's capacity type and replaces them too, so it has no safe path while any general group serves."
   }
 
   precondition {
-    condition     = !var.general_node_group_retired || alltrue([for clusters in data.aws_eks_clusters.retiring_general : contains(clusters.names, local.name)])
+    condition     = !var.general_node_group_retired || try(contains(data.aws_eks_clusters.retiring_general.names, local.name), false)
     error_message = "general_node_group_retired retires a general that exists, and cluster ${local.name} doesn't exist yet. Create it with general, cut over to general-2 or the per-AZ groups, park general at zero, then retire it."
+  }
+
+  precondition {
+    condition     = length(local.general_staging_incomplete_evidence) == 0
+    error_message = "Cannot safely stage existing general node group (${join(", ", local.general_staging_incomplete_evidence)}): AWS returned incomplete node group, Auto Scaling group, or EC2 instance evidence. Verify the group's EKS status, backing ASG, and instances before staging it."
+  }
+
+  precondition {
+    condition     = length(local.general_staging_not_released) == 0
+    error_message = "Cannot stage existing general node group (${join(", ", local.general_staging_not_released)}) while it is still serving or discovered by cluster-autoscaler (live min_size > 0 or discovery tag still present). Transfer general_serving_node_group off the group in an earlier apply, then empty it before setting general_staging_node_group."
+  }
+
+  precondition {
+    condition     = length(local.general_staging_occupied) == 0
+    error_message = "Cannot stage existing general node group (${join(", ", local.general_staging_occupied)}) while it still wants or runs instances (including desired_size = 1 or transitioning EC2 instances). Drain its nodes, scale it to zero through EKS and wait for all instances to terminate, then stage it."
   }
 
   precondition {

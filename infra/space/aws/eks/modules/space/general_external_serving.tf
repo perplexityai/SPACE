@@ -95,10 +95,9 @@ locals {
   ]) : []
   external_general_asg_name = length(local.external_general_asg_names) == 1 ? local.external_general_asg_names[0] : null
 
-  # Detect any undeclared internal general group still present in EKS (even
-  # when retiring_general_checked is false, e.g. dropping general-2 beside a
-  # retained general) and any ForceNew replacement of the single-pool rollback
-  # group during the external serving apply.
+  # Detect any undeclared internal general group still present in EKS (such as
+  # dropping general-2 beside a retained general) and any ForceNew replacement
+  # of the single-pool rollback group during the external serving apply.
   external_general_undeclared_internal_groups = local.external_general_cluster_exists ? [
     for name in data.aws_eks_node_groups.external_general[0].names : name
     if can(regex(local.general_node_group_name_pattern, name)) && !contains(local.declared_general_node_group_names, name)
