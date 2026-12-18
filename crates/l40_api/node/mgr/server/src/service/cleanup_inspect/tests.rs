@@ -1049,13 +1049,19 @@ async fn cleanup_keeps_the_instance_when_the_attempt_level_is_refused() {
     let Some(fixture) = crate::device_backing::tests::btrfs_fixture_dir() else {
         return;
     };
-    let same =
-        |a: &std::fs::Metadata, b: &std::fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+    // Directories can't be hard-linked, so one reached by two real paths is
+    // bind-mounted, as the wrapper mounts its fresh filesystem on the cache.
+    let place = |path: &std::path::Path| {
+        let path = std::fs::canonicalize(path).ok()?;
+        let metadata = std::fs::metadata(&path).ok()?;
+        Some((path, metadata.dev(), metadata.ino()))
+    };
     let fresh = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR")
-        .and_then(|fresh| std::fs::metadata(fresh).ok());
-    let cache = std::fs::metadata(pplx_space_host_layout::paths::SPACE_CACHE_DIR).ok();
+        .and_then(|fresh| place(std::path::Path::new(&fresh)));
+    let cache = place(pplx_space_host_layout::paths::SPACE_CACHE_DIR.as_ref());
     assert!(
-        matches!((&fresh, &cache), (Some(fresh), Some(cache)) if same(fresh, cache)),
+        matches!((&fresh, &cache), (Some(fresh), Some(cache))
+            if fresh.0 != cache.0 && (fresh.1, fresh.2) == (cache.1, cache.2)),
         "needs the /space/cache that ci/scripts/with-nocow-test-filesystem.sh mounts"
     );
     let elsewhere = tempfile::tempdir_in(&fixture).unwrap();
