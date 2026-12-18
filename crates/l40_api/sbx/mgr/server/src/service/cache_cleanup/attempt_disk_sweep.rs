@@ -7,8 +7,9 @@
 //! `service::runtime_upgrade`. Because `pplx-space-sbx-mgr` still depends on
 //! the raw node-manager client crate, the narrow trait and sibling-private
 //! adapter limit the surface while the `cache_cleanup::tests` audit (tokenized
-//! with proc-macro2) is the enforced backstop; true compile-time exclusion
-//! would require a separate crate, which is out of scope.
+//! with proc-macro2) is the enforced backstop. Macro expansion and ancestor
+//! module edits remain a trust boundary; true compile-time exclusion would
+//! require a separate crate, which is out of scope.
 
 use std::future::Future;
 
