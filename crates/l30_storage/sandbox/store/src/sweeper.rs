@@ -185,17 +185,19 @@ fn restoring_ownership_guards(
     episode_deadline: Option<EpisodeDeadlineBinds>,
 ) -> String {
     let owned = restoring_unowned(age_param);
-    match episode_deadline {
-        None => format!(
-            "\n                AND {owned}\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
-        ),
-        Some(binds) => {
-            let overdue = restoring_episode_overdue(binds);
-            format!(
-                "\n                AND (({owned}) OR {overdue})\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
-            )
-        }
-    }
+    let ownership = match episode_deadline {
+        None => owned,
+        Some(binds) => format!("(({owned}) OR {})", restoring_episode_overdue(binds)),
+    };
+    format!(
+        "\n                AND {ownership}
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
+    )
 }
 
 /// Whether no restore may still own a `restoring` row: the condition
@@ -326,14 +328,21 @@ fn evacuation_guards(
     };
     let ownership_guards = if lifecycle == SandboxLifecycle::Restoring {
         restoring_ownership_guards("$3", episode_deadline)
-    } else if is_activation_owned(lifecycle) {
-        let owner_guard = activation_owner_guard("$3");
-        format!(
-            "{owner_guard}\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
-        )
     } else {
-        "\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
-            .to_string()
+        let owner_guard = if is_activation_owned(lifecycle) {
+            activation_owner_guard("$3")
+        } else {
+            String::new()
+        };
+        format!(
+            "{owner_guard}
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
+        )
     };
     format!(
         "AND (sandboxes.evacuation_restore_target IS NULL OR sandboxes.lifecycle = 'suspending')
@@ -971,12 +980,12 @@ pub(crate) fn converge_restoring_query() -> String {
         AND (restore_lease_expires_at IS NULL
              OR restore_lease_expires_at < NOW() - make_interval(secs => $2::BIGINT))
         AND {routable_execution}{owner_guard}
-        AND NOT EXISTS (
+        AND (
             SELECT 1
               FROM sandbox_runtime_upgrade_dispatches d
              WHERE d.sandbox_id = sandboxes.id
                AND d.settled_at IS NULL
-        )
+        ) IS NULL
         AND id = $3
       RETURNING id"
     )
@@ -1324,12 +1333,12 @@ fn unrestorable_restoring_guards() -> String {
             AND NOT {pinnable_pre_claim}
             AND NOT (sandboxes.managed_by = $4 AND {k8s_source})
             AND NOT {inflight_upload}
-            AND NOT EXISTS (
+            AND (
                 SELECT 1
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            )
+            ) IS NULL
             AND sandboxes.placement_changed_at IS NOT NULL
             AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)"
     )

@@ -57,6 +57,12 @@ pub async fn complete_wake(
                 LOWER(TRIM(lifecycle)) <> 'suspended'
                 OR $2 = FALSE
             )
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
         RETURNING TRUE"
     ))
     .bind(sandbox_id)
@@ -88,7 +94,13 @@ fn fenced_completion_cas() -> String {
           WHERE id = $1
             AND lifecycle = 'restoring'
             AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-            AND {routable}"
+            AND {routable}
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
     )
 }
 

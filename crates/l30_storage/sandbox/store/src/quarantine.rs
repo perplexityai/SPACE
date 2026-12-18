@@ -16,52 +16,6 @@ use pplx_space_sandbox_portability::{
 };
 use pplx_space_sql_locator::sql;
 
-/// [`converge_activation_rollback`]'s `Suspended`-target lock statement.
-pub(crate) const CONVERGE_ACTIVATION_ROLLBACK_LOCK_QUERY: &str = sql!(
-    "SELECT COALESCE(LOWER(TRIM(lifecycle)) = 'restoring', FALSE)
-               FROM sandboxes
-              WHERE id = $1
-                AND active_node_id = $2
-                AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandboxes.id
-                       AND d.settled_at IS NULL
-                )
-              FOR UPDATE"
-);
-
-/// [`converge_activation_rollback`]'s lifecycle convergence `UPDATE`.
-pub(crate) const CONVERGE_ACTIVATION_ROLLBACK_UPDATE_QUERY: &str = sql!(
-    "UPDATE sandboxes
-            SET lifecycle = CASE WHEN $5 THEN lifecycle ELSE $3 END,
-                placement = 'unplaced',
-                target_node_id = COALESCE(target_node_id, active_node_id),
-                active_node_id = NULL,
-                command_ready_pending = FALSE,
-                lifecycle_changed_at = CASE WHEN $5 THEN lifecycle_changed_at ELSE NOW() END,
-                placement_changed_at = CASE
-                    WHEN $4 AND NOT (
-                        $5
-                        AND lifecycle_changed_at IS NOT NULL
-                        AND placement_changed_at < lifecycle_changed_at
-                    ) THEN NULL
-                    ELSE placement_changed_at
-                END,
-                restore_lease_expires_at = CASE WHEN $5 THEN NULL ELSE restore_lease_expires_at END,
-                restore_lease_token = CASE WHEN $5 THEN NULL ELSE restore_lease_token END
-          WHERE id = $1
-            AND active_node_id = $2
-            AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            )"
-);
-
 /// Converge a sandbox whose node rolled back an activation to the receipt's
 /// `target_state`, unplaced, keeping the node as its `target_node_id` when it
 /// has none. Returns `true` when the row converged. **Observed projection**:
@@ -73,14 +27,13 @@ pub(crate) const CONVERGE_ACTIVATION_ROLLBACK_UPDATE_QUERY: &str = sql!(
 /// ([`restore_revert_forfeits_source_window`]), `lifecycle` and
 /// `lifecycle_changed_at` stay as stored and the restore lease pair is cleared
 /// so the next wake retries against the original claim boundary. The write
-/// re-checks that the row is still on `node_id`, outside the `quarantined`,
-/// `deleted` and `deleting` lifecycles (compared exactly), and has no
-/// unsettled `sandbox_runtime_upgrade_dispatches` row; it checks no execution:
-/// the caller fences the receipt by first retiring the exact execution
-/// generation and activation attempt it names, and its candidate selection
-/// holds the row `FOR UPDATE` in the same transaction. The caller treats
-/// `false` as lost ownership and rolls back. The caller must pass its open
-/// transaction.
+/// re-checks that the row is still on `node_id` and outside the `quarantined`,
+/// `deleted` and `deleting` lifecycles, compared exactly, and checks no
+/// execution: the caller fences the receipt by first retiring the exact
+/// execution generation and activation attempt it names, and its candidate
+/// selection holds the row `FOR UPDATE` in the same transaction. The caller
+/// treats `false` as lost ownership and rolls back. The caller must pass its
+/// open transaction.
 pub async fn converge_activation_rollback<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -92,12 +45,24 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     let keep = if target_state == SandboxTransitionTargetState::Suspended {
-        let is_restoring: Option<bool> =
-            sqlx::query_scalar(CONVERGE_ACTIVATION_ROLLBACK_LOCK_QUERY)
-                .bind(sandbox_id)
-                .bind(node_id)
-                .fetch_optional((&mut *tx).into_sqlx())
-                .await?;
+        let is_restoring: Option<bool> = sqlx::query_scalar(sql!(
+            "SELECT COALESCE(LOWER(TRIM(lifecycle)) = 'restoring', FALSE)
+               FROM sandboxes
+              WHERE id = $1
+                AND active_node_id = $2
+                AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL
+              FOR UPDATE"
+        ))
+        .bind(sandbox_id)
+        .bind(node_id)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
         match is_restoring {
             None => return Ok(false),
             Some(false) => false,
@@ -124,14 +89,41 @@ where
     } else {
         false
     };
-    let converged = sqlx::query(CONVERGE_ACTIVATION_ROLLBACK_UPDATE_QUERY)
-        .bind(sandbox_id)
-        .bind(node_id)
-        .bind(target_state.as_str())
-        .bind(clear_placement_changed_at)
-        .bind(keep)
-        .execute(tx.into_sqlx())
-        .await?;
+    let converged = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = CASE WHEN $5 THEN lifecycle ELSE $3 END,
+                placement = 'unplaced',
+                target_node_id = COALESCE(target_node_id, active_node_id),
+                active_node_id = NULL,
+                command_ready_pending = FALSE,
+                lifecycle_changed_at = CASE WHEN $5 THEN lifecycle_changed_at ELSE NOW() END,
+                placement_changed_at = CASE
+                    WHEN $4 AND NOT (
+                        $5
+                        AND lifecycle_changed_at IS NOT NULL
+                        AND placement_changed_at < lifecycle_changed_at
+                    ) THEN NULL
+                    ELSE placement_changed_at
+                END,
+                restore_lease_expires_at = CASE WHEN $5 THEN NULL ELSE restore_lease_expires_at END,
+                restore_lease_token = CASE WHEN $5 THEN NULL ELSE restore_lease_token END
+          WHERE id = $1
+            AND active_node_id = $2
+            AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(target_state.as_str())
+    .bind(clear_placement_changed_at)
+    .bind(keep)
+    .execute(tx.into_sqlx())
+    .await?;
     Ok(converged.rows_affected() == 1)
 }
 

@@ -207,6 +207,12 @@ fn suspended_projection_candidates_query() -> String {
                         OR LOWER(TRIM(s.lifecycle)) != 'restoring'
                     )
                     AND {eligible}
+                    AND (
+                        SELECT 1
+                          FROM sandbox_runtime_upgrade_dispatches d
+                         WHERE d.sandbox_id = s.id
+                           AND d.settled_at IS NULL
+                    ) IS NULL
                     AND (susp_ev.node_evidence
                          OR NOT (susp_ev.clear_marker OR s.current_local_artifact_id IS NULL)
                          OR {k8s_current})

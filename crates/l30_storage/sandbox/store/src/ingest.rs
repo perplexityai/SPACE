@@ -169,6 +169,12 @@ pub async fn mark_published_failed(
                    'deleted',
                    'deleting'
                )
+               AND (
+                   SELECT 1
+                     FROM sandbox_runtime_upgrade_dispatches d
+                    WHERE d.sandbox_id = s.id
+                      AND d.settled_at IS NULL
+               ) IS NULL
              FOR NO KEY UPDATE OF s
          )
          UPDATE sandboxes s
@@ -325,16 +331,24 @@ where
         );
         sql!(format!(
             "WITH candidate AS (
-             SELECT *
+             SELECT raw.*
                FROM UNNEST(
                    $1::UUID[], $2::BOOL[], $3::UUID[], $4::TEXT[], $5::TEXT[],
                    $6::BIGINT[], $7::TEXT[], $8::BOOL[], $9::UUID[]
-               ) AS candidate(
+               ) AS raw(
                    id, clear_marker, published_artifact_id,
                    published_artifact_kind, published_artifact_origin,
                    published_execution_generation, published_pod_uid,
                    published_pod_uid_was_missing, captured_artifact_id
                )
+               JOIN sandboxes s ON s.id = raw.id
+              WHERE LOWER(TRIM(s.lifecycle)) = 'quarantined'
+                 OR (
+                     SELECT 1
+                       FROM sandbox_runtime_upgrade_dispatches d
+                      WHERE d.sandbox_id = s.id
+                        AND d.settled_at IS NULL
+                 ) IS NULL
          ),
          retired_execution AS (
              UPDATE sandbox_k8s_executions e
@@ -446,11 +460,35 @@ where
     finalize_suspended_with_captures(tx, &mapped).await
 }
 
-/// [`converge_published_restoring_to_started`]'s SQL statement.
-pub(crate) fn converge_published_restoring_to_started_query() -> String {
+/// Converge the publisher's `restoring` rows it published `started` to
+/// `lifecycle = 'started'`, returning the ids that converged. **Observed
+/// projection**: the node reported the restored runtime running.
+///
+/// `rows` is a recordset of `{sandbox_id, published_lifecycle,
+/// transition_receipt_kind}`.
+/// The write re-checks that the row is on `node_id` and still `restoring`, and
+/// leaves alone a row whose publication carries an activation-completed
+/// receipt (the receipt path owns it), a row marked for the node-drain
+/// redrive (`evacuation_restore_target`), and a Kubernetes row with no
+/// routable execution
+/// ([`pplx_space_sandbox_routability::routable_execution_or_non_k8s`]), which
+/// stays `restoring` so the next connect can hydrate the in-flight pod.
+pub async fn converge_published_restoring_to_started(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    rows: JsonValue,
+) -> Result<Vec<SandboxId>, DbError> {
+    // Publishing `started` proves the node-local runtime finished, but for
+    // Kubernetes sandboxes the control plane also needs a routable active
+    // execution row. The blocking wake/restore path is what hydrates that row
+    // with `running` + pod IP; if it timed out first, keep the row in
+    // `restoring` so the next connect can wait on and hydrate the in-flight
+    // pod instead of treating it as a started sandbox with a broken execution.
+    // Evacuation-marked rows are owned by the node-drain redrive (the same
+    // exemption the sweeper makes) and are left alone.
     let routable_execution =
         pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
-    format!(
+    let restored_convergence_query = format!(
         "WITH input AS (
              SELECT *
              FROM jsonb_to_recordset($2::jsonb) AS input(
@@ -469,44 +507,14 @@ pub(crate) fn converge_published_restoring_to_started_query() -> String {
            AND input.transition_receipt_kind IS DISTINCT FROM $3
            AND LOWER(TRIM(s.lifecycle)) = 'restoring'
            AND {routable_execution}
-           AND NOT EXISTS (
+           AND (
                SELECT 1
                  FROM sandbox_runtime_upgrade_dispatches d
                 WHERE d.sandbox_id = s.id
                   AND d.settled_at IS NULL
-           )
+           ) IS NULL
          RETURNING s.id"
-    )
-}
-
-/// Converge the publisher's `restoring` rows it published `started` to
-/// `lifecycle = 'started'`, returning the ids that converged. **Observed
-/// projection**: the node reported the restored runtime running.
-///
-/// `rows` is a recordset of `{sandbox_id, published_lifecycle,
-/// transition_receipt_kind}`.
-/// The write re-checks that the row is on `node_id` and still `restoring`, and
-/// leaves alone a row whose publication carries an activation-completed
-/// receipt (the receipt path owns it), a row marked for the node-drain
-/// redrive (`evacuation_restore_target`), a row with an unsettled
-/// `sandbox_runtime_upgrade_dispatches` record, and a Kubernetes row with no
-/// routable execution
-/// ([`pplx_space_sandbox_routability::routable_execution_or_non_k8s`]), which
-/// stays `restoring` so the next connect can hydrate the in-flight pod.
-pub async fn converge_published_restoring_to_started(
-    executor: impl Executor<'_>,
-    node_id: NodeId,
-    rows: JsonValue,
-) -> Result<Vec<SandboxId>, DbError> {
-    // Publishing `started` proves the node-local runtime finished, but for
-    // Kubernetes sandboxes the control plane also needs a routable active
-    // execution row. The blocking wake/restore path is what hydrates that row
-    // with `running` + pod IP; if it timed out first, keep the row in
-    // `restoring` so the next connect can wait on and hydrate the in-flight
-    // pod instead of treating it as a started sandbox with a broken execution.
-    // Evacuation-marked rows are owned by the node-drain redrive (the same
-    // exemption the sweeper makes) and are left alone.
-    let restored_convergence_query = converge_published_restoring_to_started_query();
+    );
     Ok(sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(sql!(
         restored_convergence_query.as_str()
     )))
@@ -694,51 +702,6 @@ pub async fn record_published_idle_deadlines(
     Ok(())
 }
 
-/// [`converge_published_stopped`]'s SQL statement.
-pub(crate) const CONVERGE_PUBLISHED_STOPPED_QUERY: &str = sql!(
-    "WITH input AS (
-         SELECT *
-         FROM jsonb_to_recordset($2::jsonb) AS input(
-             sandbox_id UUID,
-             published_lifecycle TEXT
-         )
-     )
-     UPDATE sandboxes s
-     SET lifecycle = 'stopped'
-     FROM input
-     WHERE s.id = input.sandbox_id
-       AND s.active_node_id = $1
-       AND input.published_lifecycle = 'stopped'
-       AND LOWER(TRIM(s.lifecycle)) IN (
-           'started',
-           'paused',
-           'suspended',
-           'stopping',
-           'restoring'
-       )
-       -- A `restoring` row marked for a stopped re-placement is the
-       -- drain's restore in flight (the `restoring -> started`
-       -- convergence above exempts every marked row for the same
-       -- reason). Its node reports `stopped` as soon as the shim has
-       -- staged the disk, before the drain has confirmed it; promoting
-       -- it here would take the row out from under the drain's
-       -- finalize, which then misses its CAS and never releases the
-       -- materialization pod. A row marked `started` or `paused` still
-       -- converges: a node reporting `stopped` for it means the restore
-       -- ended in a stopped VM, which the drain's re-drive can't recover.
-       AND NOT (
-           LOWER(TRIM(s.lifecycle)) = 'restoring'
-           AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
-       )
-       AND NOT EXISTS (
-           SELECT 1
-             FROM sandbox_runtime_upgrade_dispatches d
-            WHERE d.sandbox_id = s.id
-              AND d.settled_at IS NULL
-       )
-     RETURNING s.id"
-);
-
 /// Converge the publisher's rows it published `stopped` to
 /// `lifecycle = 'stopped'`, returning the ids that converged. **Observed
 /// projection**: the node reported the runtime stopped.
@@ -746,32 +709,99 @@ pub(crate) const CONVERGE_PUBLISHED_STOPPED_QUERY: &str = sql!(
 /// `rows` is a recordset of `{sandbox_id, published_lifecycle}`. The write
 /// re-checks that the row is on `node_id` and that its lifecycle, compared
 /// with `LOWER(TRIM(..))`, is `started`, `paused`, `suspended`, `stopping` or
-/// `restoring`, and skips any sandbox with an unsettled
-/// `sandbox_runtime_upgrade_dispatches` row. No locking read selects its rows
-/// first: the `UPDATE` locks each row it writes, and under the caller's READ
-/// COMMITTED transaction a row a concurrent writer holds is re-checked against
-/// its latest committed version once that writer ends. It has no substrate
-/// predicate. Unlike [`converge_published_restoring_to_started`], which exempts
-/// every row marked for the node-drain redrive (`evacuation_restore_target`),
-/// it exempts only a `restoring` row marked for a stopped re-placement, the
-/// drain's restore in flight; the statement's comment says why.
+/// `restoring`. No locking read selects its rows first: the `UPDATE` locks
+/// each row it writes, and under the caller's READ COMMITTED transaction a row
+/// a concurrent writer holds is re-checked against its latest committed
+/// version once that writer ends. It has no substrate predicate. Unlike
+/// [`converge_published_restoring_to_started`], which exempts every row marked
+/// for the node-drain redrive (`evacuation_restore_target`), it exempts only a
+/// `restoring` row marked for a stopped re-placement, the drain's restore in
+/// flight; the statement's comment says why.
 pub async fn converge_published_stopped(
     executor: impl Executor<'_>,
     node_id: NodeId,
     rows: JsonValue,
 ) -> Result<Vec<SandboxId>, DbError> {
-    Ok(
-        sqlx::query_scalar::<_, SandboxId>(CONVERGE_PUBLISHED_STOPPED_QUERY)
-            .bind(node_id)
-            .bind(Json(rows))
-            .fetch_all(executor.into_sqlx())
-            .await?,
-    )
+    Ok(sqlx::query_scalar::<_, SandboxId>(sql!(
+        "WITH input AS (
+             SELECT *
+             FROM jsonb_to_recordset($2::jsonb) AS input(
+                 sandbox_id UUID,
+                 published_lifecycle TEXT
+             )
+         )
+         UPDATE sandboxes s
+         SET lifecycle = 'stopped'
+         FROM input
+         WHERE s.id = input.sandbox_id
+           AND s.active_node_id = $1
+           AND input.published_lifecycle = 'stopped'
+           AND LOWER(TRIM(s.lifecycle)) IN (
+               'started',
+               'paused',
+               'suspended',
+               'stopping',
+               'restoring'
+           )
+           -- A `restoring` row marked for a stopped re-placement is the
+           -- drain's restore in flight (the `restoring -> started`
+           -- convergence above exempts every marked row for the same
+           -- reason). Its node reports `stopped` as soon as the shim has
+           -- staged the disk, before the drain has confirmed it; promoting
+           -- it here would take the row out from under the drain's
+           -- finalize, which then misses its CAS and never releases the
+           -- materialization pod. A row marked `started` or `paused` still
+           -- converges: a node reporting `stopped` for it means the restore
+           -- ended in a stopped VM, which the drain's re-drive can't recover.
+           AND NOT (
+               LOWER(TRIM(s.lifecycle)) = 'restoring'
+               AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+           )
+           AND (
+               SELECT 1
+                 FROM sandbox_runtime_upgrade_dispatches d
+                WHERE d.sandbox_id = s.id
+                  AND d.settled_at IS NULL
+           ) IS NULL
+         RETURNING s.id"
+    ))
+    .bind(node_id)
+    .bind(Json(rows))
+    .fetch_all(executor.into_sqlx())
+    .await?)
 }
 
-/// [`release_completed_activations`]'s SQL statement.
-pub(crate) fn release_completed_activations_query() -> String {
-    format!(
+/// Release the exact activation attempts that published activation-completed
+/// receipts, and project each receipt's target lifecycle onto its sandbox,
+/// returning the ids projected. **Operation step**: ends the in-flight
+/// activation the receipt names.
+///
+/// `rows` is a recordset of [`TRANSITION_RECEIPT_RECORD_COLUMNS`]. The
+/// execution release requires an activation-completed receipt whose
+/// published lifecycle equals its target state, naming the active execution's
+/// generation, activation attempt and target state; a route activation to be
+/// present; and either a `created` lifecycle (for a `created` target) or a
+/// running execution with a pod IP (for `started` and `paused`). Only matching
+/// receipts lock sandboxes still on `node_id`, before updating their executions
+/// to match teardown's lock order. The lifecycle projection also requires
+/// that the row is outside the suspend, hold and delete lifecycles: if a newer
+/// suspend owns the row, the attempt is still released but its stale target
+/// is not projected.
+///
+/// A projected `started` target also clears `command_ready_pending`. The node
+/// writes an activation-completed receipt only once the guest has passed its
+/// readiness gate, so the receipt for the attempt a create gave up waiting on
+/// is the evidence the marker was waiting for. A receipt that releases
+/// nothing leaves the marker to the data-plane confirmation. A projected
+/// `started` or `paused` target also clears a `disk` local-artifact pin (matching
+/// `action_stamp::stamp_started_after_start`), while preserving a `full`
+/// suspend pin for started-recovery until guest activity invalidates it.
+pub async fn release_completed_activations(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    rows: JsonValue,
+) -> Result<Vec<SandboxId>, DbError> {
+    let query = format!(
         "WITH input AS (
              SELECT *
                FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
@@ -803,12 +833,12 @@ pub(crate) fn release_completed_activations_query() -> String {
                         AND execution.pod_ip IS NOT NULL
                     )
                 )
-                AND NOT EXISTS (
+                AND (
                     SELECT 1
                       FROM sandbox_runtime_upgrade_dispatches d
                      WHERE d.sandbox_id = sandbox.id
                        AND d.settled_at IS NULL
-                )
+                ) IS NULL
               ORDER BY sandbox.id
               FOR NO KEY UPDATE OF sandbox
          ), released AS (
@@ -871,41 +901,7 @@ pub(crate) fn release_completed_activations_query() -> String {
                 'suspending', 'suspended', 'quarantined', 'deleting', 'deleted'
             )
          RETURNING sandbox.id"
-    )
-}
-
-/// Release the exact activation attempts that published activation-completed
-/// receipts, and project each receipt's target lifecycle onto its sandbox,
-/// returning the ids projected. **Operation step**: ends the in-flight
-/// activation the receipt names.
-///
-/// `rows` is a recordset of [`TRANSITION_RECEIPT_RECORD_COLUMNS`]. The
-/// execution release requires an activation-completed receipt whose
-/// published lifecycle equals its target state, naming the active execution's
-/// generation, activation attempt and target state; a route activation to be
-/// present; either a `created` lifecycle (for a `created` target) or a
-/// running execution with a pod IP (for `started` and `paused`); and no
-/// unsettled `sandbox_runtime_upgrade_dispatches` row. Only matching
-/// receipts lock sandboxes still on `node_id`, before updating their executions
-/// to match teardown's lock order. The lifecycle projection also requires
-/// that the row is outside the suspend, hold and delete lifecycles: if a newer
-/// suspend owns the row, the attempt is still released but its stale target
-/// is not projected.
-///
-/// A projected `started` target also clears `command_ready_pending`. The node
-/// writes an activation-completed receipt only once the guest has passed its
-/// readiness gate, so the receipt for the attempt a create gave up waiting on
-/// is the evidence the marker was waiting for. A receipt that releases
-/// nothing leaves the marker to the data-plane confirmation. A projected
-/// `started` or `paused` target also clears a `disk` local-artifact pin (matching
-/// `action_stamp::stamp_started_after_start`), while preserving a `full`
-/// suspend pin for started-recovery until guest activity invalidates it.
-pub async fn release_completed_activations(
-    executor: impl Executor<'_>,
-    node_id: NodeId,
-    rows: JsonValue,
-) -> Result<Vec<SandboxId>, DbError> {
-    let query = release_completed_activations_query();
+    );
     Ok(
         sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
             .bind(node_id)

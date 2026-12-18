@@ -83,12 +83,12 @@ pub(crate) const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
         AND LOWER(TRIM(s.lifecycle)) NOT IN (
             'quarantined', 'deleted', 'deleting'
         )
-        AND NOT EXISTS (
+        AND (
             SELECT 1
               FROM sandbox_runtime_upgrade_dispatches d
              WHERE d.sandbox_id = s.id
                AND d.settled_at IS NULL
-        )
+        ) IS NULL
       FOR UPDATE OF s, execution"
 );
 
@@ -182,7 +182,13 @@ pub async fn retire_rolled_back_execution(
               WHERE sandbox_id = $1
                 AND generation = $2
                 AND activation_attempt_id = $4
-                AND active"
+                AND active
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandbox_k8s_executions.sandbox_id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
     ))
     .bind(sandbox_id)
     .bind(generation)

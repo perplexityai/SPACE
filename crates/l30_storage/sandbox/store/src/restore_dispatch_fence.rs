@@ -253,9 +253,29 @@ where
     Ok(())
 }
 
-/// [`take_over_unsent_user_restore`]'s execution-fence `UPDATE`.
-pub(crate) const TAKE_OVER_UNSENT_USER_RESTORE_FENCE_QUERY: &str = sql!(
-    "UPDATE sandbox_k8s_executions e
+/// Take over the user restore of a markerless `restoring` row whose active
+/// execution carries an expired fence bound to the row's current restore
+/// lease token: clear that fence, expire the dead owner's activation attempt
+/// so the new owner takes its own, and write a new restore lease under
+/// `restore_lease_token` for `lease_ttl_secs`. Writes an **operation step**
+/// (the claim). Returns the claimed row, or `None` when there is no such
+/// fence.
+///
+/// The caller holds the sandbox row lock in `tx`, which the owner's
+/// [`clear_for_dispatch`] path also takes, so an owner that clears its fence
+/// first leaves nothing to take over, and one that comes second finds the
+/// token changed. The caller must pass its open transaction.
+pub async fn take_over_unsent_user_restore<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+) -> Result<Option<RestoreClaimRow>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let fenced = sqlx::query_scalar::<_, i64>(sql!(
+        "UPDATE sandbox_k8s_executions e
             SET restore_dispatch_fence_token = NULL,
                 restore_dispatch_fence_expires_at = NULL,
                 activation_attempt_expires_at = CASE
@@ -271,40 +291,17 @@ pub(crate) const TAKE_OVER_UNSENT_USER_RESTORE_FENCE_QUERY: &str = sql!(
             AND s.evacuation_restore_target IS NULL
             AND e.restore_dispatch_fence_token = s.restore_lease_token
             AND e.restore_dispatch_fence_expires_at <= NOW()
-            AND NOT EXISTS (
-              SELECT 1
-                FROM sandbox_runtime_upgrade_dispatches d
-               WHERE d.sandbox_id = s.id
-                 AND d.settled_at IS NULL
-            )
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
          RETURNING e.generation"
-);
-
-/// Take over the user restore of a markerless `restoring` row whose active
-/// execution carries an expired fence bound to the row's current restore
-/// lease token: clear that fence, expire the dead owner's activation attempt
-/// so the new owner takes its own, and write a new restore lease under
-/// `restore_lease_token` for `lease_ttl_secs`. Writes an **operation step**
-/// (the claim). Returns the claimed row, or `None` when there is no such
-/// fence or an unsettled `sandbox_runtime_upgrade_dispatches` row exists.
-///
-/// The caller holds the sandbox row lock in `tx`, which the owner's
-/// [`clear_for_dispatch`] path also takes, so an owner that clears its fence
-/// first leaves nothing to take over, and one that comes second finds the
-/// token changed. The caller must pass its open transaction.
-pub async fn take_over_unsent_user_restore<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    restore_lease_token: Uuid,
-) -> Result<Option<RestoreClaimRow>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    let fenced = sqlx::query_scalar::<_, i64>(TAKE_OVER_UNSENT_USER_RESTORE_FENCE_QUERY)
-        .bind(sandbox_id)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await?;
+    ))
+    .bind(sandbox_id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
     if fenced.is_none() {
         return Ok(None);
     }
@@ -360,38 +357,6 @@ where
     Ok(released.is_some())
 }
 
-/// [`take_over_reverted_user_restore`]'s execution-fence `UPDATE`.
-pub(crate) const TAKE_OVER_REVERTED_USER_RESTORE_FENCE_QUERY: &str = sql!(
-    "UPDATE sandbox_k8s_executions e
-            SET restore_dispatch_fence_token = $2,
-                restore_dispatch_fence_expires_at = NOW() + make_interval(secs => $3),
-                activation_attempt_expires_at = CASE
-                    WHEN e.activation_attempt_expires_at IS NULL THEN NULL
-                    ELSE LEAST(e.activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp()))
-                END,
-                updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
-           FROM sandboxes s
-          WHERE e.sandbox_id = $1
-            AND e.active
-            AND s.id = e.sandbox_id
-            AND s.lifecycle = 'suspended'
-            AND s.evacuation_restore_target IS NULL
-            AND s.current_local_artifact_kind IS DISTINCT FROM 'disk'
-            AND (
-              s.restore_lease_expires_at IS NULL
-              OR s.restore_lease_expires_at <= NOW()
-            )
-            AND e.restore_dispatch_fence_expires_at <= NOW()
-            AND e.restore_dispatch_fence_expires_at >= s.lifecycle_changed_at
-            AND NOT EXISTS (
-              SELECT 1
-                FROM sandbox_runtime_upgrade_dispatches d
-               WHERE d.sandbox_id = s.id
-                 AND d.settled_at IS NULL
-            )
-         RETURNING e.generation"
-);
-
 /// Take over the user restore of a markerless `suspended` row that holds no
 /// live restore lease and whose active execution still carries an expired
 /// fence that was in force when the row last changed lifecycle: bind that
@@ -399,8 +364,7 @@ pub(crate) const TAKE_OVER_REVERTED_USER_RESTORE_FENCE_QUERY: &str = sql!(
 /// reverted owner's activation attempt, and claim the row back to `restoring`
 /// under `restore_lease_token` for `lease_ttl_secs`. Writes an **operation
 /// step** (the claim). Returns the claimed row, whose `lifecycle` is the
-/// `suspended` it was claimed from, or `None` when there is no such fence or
-/// an unsettled `sandbox_runtime_upgrade_dispatches` row exists.
+/// `suspended` it was claimed from, or `None` when there is no such fence.
 ///
 /// Such a fence belongs to a restore rolled back before its Wake: a
 /// fence-writing owner clears its fence before any Wake, and only while the
@@ -430,13 +394,42 @@ pub async fn take_over_reverted_user_restore<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let fenced = sqlx::query_scalar::<_, i64>(TAKE_OVER_REVERTED_USER_RESTORE_FENCE_QUERY)
-        .bind(sandbox_id)
-        .bind(restore_lease_token)
-        .bind(fence_ttl_secs as f64)
-        .fetch_optional((&mut *tx).into_sqlx())
-        .await
-        .map_err(DbError::from)?;
+    let fenced = sqlx::query_scalar::<_, i64>(sql!(
+        "UPDATE sandbox_k8s_executions e
+            SET restore_dispatch_fence_token = $2,
+                restore_dispatch_fence_expires_at = NOW() + make_interval(secs => $3),
+                activation_attempt_expires_at = CASE
+                    WHEN e.activation_attempt_expires_at IS NULL THEN NULL
+                    ELSE LEAST(e.activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp()))
+                END,
+                updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
+           FROM sandboxes s
+          WHERE e.sandbox_id = $1
+            AND e.active
+            AND s.id = e.sandbox_id
+            AND s.lifecycle = 'suspended'
+            AND s.evacuation_restore_target IS NULL
+            AND s.current_local_artifact_kind IS DISTINCT FROM 'disk'
+            AND (
+              s.restore_lease_expires_at IS NULL
+              OR s.restore_lease_expires_at <= NOW()
+            )
+            AND e.restore_dispatch_fence_expires_at <= NOW()
+            AND e.restore_dispatch_fence_expires_at >= s.lifecycle_changed_at
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
+         RETURNING e.generation"
+    ))
+    .bind(sandbox_id)
+    .bind(restore_lease_token)
+    .bind(fence_ttl_secs as f64)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await
+    .map_err(DbError::from)?;
     if fenced.is_none() {
         return Ok(None);
     }

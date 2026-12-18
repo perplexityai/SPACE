@@ -1,26 +1,30 @@
-//! Regression, concurrency, and EXPLAIN-plan proofs for the unsettled
-//! `sandbox_runtime_upgrade_dispatches` existence guard.
+//! Regression, concurrency, and EXPLAIN plan tests for the R1 unsettled
+//! `sandbox_runtime_upgrade_dispatches` guard across restore claims, sweeps,
+//! rollback, suspended projection, and published/wake completion paths.
 
 use std::time::Duration;
 
-use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{
-    SEED_ORG_ID, SEED_USER_ID, try_pg_test_db, try_pg_test_db_with_max_connections,
+    SEED_ORG_ID, SEED_USER_ID,
+    plan::{PLAN_CACHE_MODES, PlanNode},
+    try_pg_test_db, try_pg_test_db_with_max_connections,
 };
 use pplx_space_durations::PositiveDuration;
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_sandbox_model::{
-    ExecutionGeneration, SandboxId, SandboxLifecycle as Life, SandboxTransitionReceiptKind,
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxId, SandboxLifecycle as Life,
+    SandboxQuarantineRecoveryPolicy, SandboxQuarantineSource, SandboxTransitionReceiptKind,
     SandboxTransitionTargetState as TargetLc,
 };
-use pplx_space_snapshot_model::SnapshotId;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use serde_json::{Value, json};
-use sqlx::{Connection as _, PgPool, Postgres, Transaction};
-use tokio::sync::oneshot;
+use sqlx::{Connection as _, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
@@ -28,36 +32,103 @@ use super::{
     RuntimeUpgradeDispatchTargetState as TargetState, SettlementFence::KeepEpochIfSandboxUnchanged,
     record_attempt_id, record_dispatch, settle,
 };
-use crate::k8s_executions::quarantine_rollback as qr;
 use crate::{
-    direct, ingest, published_quarantine_candidates as pqc, quarantine as q,
-    restore_dispatch_fence as rdf, restore_lease as rl, sweeper as sw,
+    direct, drain, evacuation_restores,
+    ingest::{
+        self, PublishedExecutionIdentity, PublishedSuspendArtifact,
+        SuspendedCaptureFinalizationCandidate,
+    },
+    k8s_executions::quarantine_rollback as qr,
+    pod_tracking, published_quarantine_candidates as pqc, quarantine as q,
+    quarantine_publication::{SuspendedProjectionBinds, lock_suspended_projection_candidates},
+    ready_suspend_projection, restore_dispatch_fence as rdf, restore_lease as rl,
+    sweeper::{self as sw, FailGuard},
+    wake,
 };
 
-const MODES: [&str; 2] = ["force_custom_plan", "force_generic_plan"];
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const K8S: &str = "k8s";
+const PROJECTION_BINDS: SuspendedProjectionBinds = SuspendedProjectionBinds {
+    recovery_receipt_kind: SandboxTransitionReceiptKind::QuarantineRecovery,
+    quarantine_source: SandboxQuarantineSource::SbxManager,
+    exact_policy: SandboxQuarantineRecoveryPolicy::ExactSuspendArtifact,
+    exact_or_pre_quarantine_policy:
+        SandboxQuarantineRecoveryPolicy::ExactOrPreQuarantineSuspendArtifact,
+};
 
-fn env(ch: char) -> EnvironmentReference {
+#[derive(Clone, Copy)]
+enum DispatchState {
+    Absent,
+    Unsettled,
+    Settled,
+}
+
+impl DispatchState {
+    const ALL: [Self; 3] = [Self::Absent, Self::Unsettled, Self::Settled];
+    fn allows(self) -> bool {
+        !matches!(self, Self::Unsettled)
+    }
+}
+
+fn env_ref(ch: char) -> EnvironmentReference {
     format!("sha256:{}", ch.to_string().repeat(64))
         .parse()
         .unwrap()
 }
 
-async fn insert_sbx(
+fn new_dispatch(id: SandboxId, node: NodeId, gen_num: i64) -> (Uuid, AttemptId, NewDispatch) {
+    let (op, pre) = (Uuid::now_v7(), AttemptId::pre_create(Uuid::now_v7()));
+    let d = NewDispatch::pod(
+        (id, op, pre.clone()),
+        (node, Some(ExecutionGeneration::new(gen_num).unwrap())),
+        (TargetState::Started, env_ref('a'), Some(SnapshotId::new())),
+        0,
+    );
+    (op, pre, d)
+}
+
+async fn apply_dispatch(
     pool: &PgPool,
     id: SandboxId,
+    node: NodeId,
+    st: DispatchState,
+) -> TestResult {
+    if matches!(st, DispatchState::Absent) {
+        return Ok(());
+    }
+    let (op, pre, d) = new_dispatch(id, node, 1);
+    let aid = AttemptId::new(format!("att-{}", id.as_uuid()))?;
+    assert!(record_dispatch(pool, &d).await?.is_some());
+    assert!(record_attempt_id(pool, id, op, &pre, &aid).await?);
+    if matches!(st, DispatchState::Settled) {
+        let row = crate::get(pool, id).await?.unwrap();
+        let fence = KeepEpochIfSandboxUnchanged {
+            attempt_id: &aid,
+            lifecycle: row.lifecycle.parse()?,
+            sandbox_updated_at: row.updated_at,
+        };
+        assert_eq!(settle(pool, id, op, fence).await?, Some(0));
+    }
+    Ok(())
+}
+
+async fn seed_sbx(
+    pool: &PgPool,
     sub: SubstrateKind,
     lc: &str,
-    pl: &str,
     node: Option<NodeId>,
-) -> TestResult {
+) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    let pl = if node.is_some() {
+        "on_node"
+    } else {
+        "unplaced"
+    };
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
-             id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+             id, user_id, org_id, managed_by, lifecycle, placement, active_node_id, target_node_id,
              placement_changed_at, lifecycle_changed_at, network_policy_generation
-         ) VALUES (
-             $1, $2, $3, $4, $5, $6, $7,
-             NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours', 1
-         )"
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours', 1)"
     ))
     .bind(id)
     .bind(SEED_USER_ID)
@@ -68,262 +139,229 @@ async fn insert_sbx(
     .bind(node)
     .execute(pool)
     .await?;
-    Ok(())
-}
-
-async fn seed_k8s(pool: &PgPool, lc: &str, node: Option<NodeId>) -> TestResult<SandboxId> {
-    let id = SandboxId::new();
-    let pl = if node.is_some() {
-        "on_node"
-    } else {
-        "unplaced"
-    };
-    insert_sbx(pool, id, SubstrateKind::Kubernetes, lc, pl, node).await?;
     Ok(id)
 }
 
-async fn set_lease(pool: &PgPool, id: SandboxId, tok: Uuid, off: &str) -> TestResult {
-    let s = format!(
-        "UPDATE sandboxes SET restore_lease_token=$2, restore_lease_expires_at=NOW() {off} WHERE id=$1"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(s))
-        .bind(id)
-        .bind(tok)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn set_fence(pool: &PgPool, id: SandboxId, tok: Uuid, off: &str) -> TestResult {
-    let s = format!(
-        "UPDATE sandbox_k8s_executions
-            SET restore_dispatch_fence_token=$2, restore_dispatch_fence_expires_at=NOW() {off}
-          WHERE sandbox_id=$1 AND active"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(s))
-        .bind(id)
-        .bind(tok)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-async fn add_snap(pool: &PgPool, sbx: SandboxId) -> TestResult {
+async fn set_age(
+    pool: &PgPool,
+    id: SandboxId,
+    lc_age: i64,
+    lease_off: Option<i64>,
+    evac: Option<&str>,
+) -> TestResult {
     sqlx::query(sql!(
-        "WITH ins AS (
-             INSERT INTO snapshots (
-                 id, sandbox_id, type, state, timestamp, local_artifact_id,
-                 artifact_kind, artifact_origin, generation, org_id
-             ) VALUES (
-                 $1, $2, 'full', 'ready', NOW() - INTERVAL '3 hours', $3,
-                 'full', 'suspend', 1, $4
-             ) RETURNING id, org_id
-         )
-         INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-         SELECT id, 's3://test-bucket/snap/' || id::text, org_id FROM ins"
+        "UPDATE sandboxes
+            SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
+                restore_lease_token = CASE WHEN $3::BIGINT IS NULL THEN NULL ELSE COALESCE(restore_lease_token, gen_random_uuid()) END,
+                restore_lease_expires_at = CASE WHEN $3::BIGINT IS NULL THEN NULL ELSE NOW() + make_interval(secs => $3::BIGINT) END,
+                evacuation_restore_target = $4
+          WHERE id = $1"
     ))
-    .bind(SnapshotId::new())
-    .bind(sbx)
-    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(lc_age)
+    .bind(lease_off)
+    .bind(evac)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn seed_snap(
+    pool: &PgPool,
+    id: SandboxId,
+    node: NodeId,
+    kind: &str,
+    origin: &str,
+    age_secs: i64,
+) -> TestResult<(SnapshotId, LocalArtifactId)> {
+    let (snap, art) = (SnapshotId::new(), LocalArtifactId::new());
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (
+             id, sandbox_id, org_id, type, state, timestamp, source_node_id,
+             local_artifact_id, artifact_kind, artifact_origin, generation
+         ) VALUES ($1, $2, $3, $4, 'ready', NOW() - make_interval(secs => $7::BIGINT), $8, $5, $4, $6, 1)"
+    ))
+    .bind(snap)
+    .bind(id)
+    .bind(SEED_ORG_ID)
+    .bind(kind)
+    .bind(art)
+    .bind(origin)
+    .bind(age_secs)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id) VALUES ($1, $2, $3)"
+    ))
+    .bind(snap)
+    .bind(format!("s3://test-bucket/{}", snap.as_uuid()))
     .bind(SEED_ORG_ID)
     .execute(pool)
     .await?;
-    Ok(())
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET current_local_artifact_id = $2, current_local_artifact_kind = $3, current_local_artifact_origin = $4 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(art)
+    .bind(kind)
+    .bind(origin)
+    .execute(pool)
+    .await?;
+    Ok((snap, art))
 }
 
-async fn add_exec(
+async fn seed_exec(
     pool: &PgPool,
-    sbx: SandboxId,
+    id: SandboxId,
     state: &str,
     ip: Option<&str>,
-    att: Option<Uuid>,
-    route: Option<Uuid>,
+    attempt: Option<(SandboxActivationAttemptId, bool)>,
 ) -> TestResult {
+    let (att, target, att_secs) = match attempt {
+        Some((a, live)) => (
+            Some(a),
+            Some("started"),
+            Some(if live { 300_i64 } else { -3600 }),
+        ),
+        None => (None, None, None),
+    };
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, active, pod_name, pod_namespace, pod_uid, pod_ip, state,
-             activation_attempt_id, activation_attempt_expires_at,
-             activation_attempt_target_state, route_activation_id, created_at, updated_at
+             sandbox_id, generation, pod_name, pod_namespace, pod_uid, active, state, pod_ip,
+             route_activation_id, activation_attempt_id, activation_attempt_target_state,
+             activation_attempt_expires_at, updated_at
          ) VALUES (
-             $1, 1, TRUE, $2, 'space-sandboxes', $3, $4::inet, $5, $6,
-             CASE WHEN $6 IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END,
-             CASE WHEN $6 IS NULL THEN NULL ELSE 'started' END,
-             $7, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour'
+             $1, 1, $8, 'ns', 'uid-1', TRUE, $2, $3::inet, $4, $5, $6,
+             CASE WHEN $7::BIGINT IS NULL THEN NULL ELSE NOW() + make_interval(secs => $7::BIGINT) END,
+             NOW() - INTERVAL '1 hour'
          )"
     ))
-    .bind(sbx)
-    .bind(format!("sbx-{sbx}-g1"))
-    .bind(format!("uid-{sbx}-g1"))
-    .bind(ip)
+    .bind(id)
     .bind(state)
+    .bind(ip)
+    .bind(att.map(|_| Uuid::now_v7()))
     .bind(att)
-    .bind(route)
+    .bind(target)
+    .bind(att_secs)
+    .bind(format!("pod-{}", id.as_uuid()))
     .execute(pool)
     .await?;
     Ok(())
 }
 
-async fn add_dispatch(
+async fn seed_fence(
     pool: &PgPool,
-    sbx: SandboxId,
-    node: NodeId,
-    tag: &str,
-) -> TestResult<(Uuid, AttemptId)> {
-    let op = Uuid::now_v7();
-    let pre = AttemptId::pre_create(Uuid::now_v7());
-    let uid = AttemptId::new(tag)?;
-    let d = NewDispatch::pod(
-        (sbx, op, pre.clone()),
-        (node, Some(ExecutionGeneration::new(1)?)),
-        (TargetState::Started, env('a'), Some(SnapshotId::new())),
-        0,
-    );
-    let mut tx = pool.begin().await?;
-    assert!(record_dispatch(&mut *tx, &d).await?.is_some());
-    assert!(record_attempt_id(&mut *tx, sbx, op, &pre, &uid).await?);
-    tx.commit().await?;
-    Ok((op, uid))
-}
-
-async fn settle_one(pool: &PgPool, sbx: SandboxId, op: Uuid, uid: &AttemptId) -> TestResult {
-    let row = crate::get(pool, sbx).await?.unwrap();
-    let mut tx = pool.begin().await?;
-    let fence = KeepEpochIfSandboxUnchanged {
-        attempt_id: uid,
-        lifecycle: row.lifecycle.parse()?,
-        sandbox_updated_at: row.updated_at,
-    };
-    assert_eq!(settle(&mut *tx, sbx, op, fence).await?, Some(0));
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn p1(pool: &PgPool, sbx: SandboxId) -> TestResult<bool> {
-    let r = rl::claim_user_restore_checked(pool, sbx, 60, Uuid::now_v7(), 60, None).await?;
-    Ok(r.is_some())
-}
-
-async fn p2(pool: &PgPool, sbx: SandboxId) -> TestResult<bool> {
-    let r = rl::claim_markerless_restoring_lease(pool, sbx, 60, Uuid::now_v7(), 60).await?;
-    Ok(r.is_some())
-}
-
-fn rb_row(sbx: SandboxId, att: Uuid) -> Value {
-    json!({
-        "sandbox_id": sbx.as_uuid(), "published_lifecycle": "suspended",
-        "transition_receipt_id": Uuid::now_v7(), "transition_receipt_kind": "activation_rollback",
-        "transition_receipt_target_state": "suspended",
-        "transition_receipt_execution_generation": 1, "transition_receipt_reason_code": "restore_failed",
-        "transition_receipt_recovery_policy": "rollback_to_target",
-        "transition_receipt_activation_attempt_id": att, "failure_reason": "test rollback",
-        "current_local_artifact_id": null, "current_local_artifact_kind": null,
-        "current_local_artifact_origin": null, "execution_generation": 1,
-        "pod_uid": format!("uid-{sbx}-g1")
-    })
-}
-
-fn comp_row(sbx: SandboxId, att: Uuid) -> Value {
-    json!({
-        "sandbox_id": sbx.as_uuid(), "published_lifecycle": "started",
-        "transition_receipt_kind": "activation_completed",
-        "transition_receipt_execution_generation": 1,
-        "transition_receipt_activation_attempt_id": att,
-        "transition_receipt_target_state": "started"
-    })
-}
-
-#[tokio::test]
-async fn restore_claims_and_takeovers_skip_unsettled_and_preserve_absent_and_settled() -> TestResult
-{
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let node = NodeId::new();
-    insert_ready_worker_node(pool, node).await?;
-
-    // 1. P1 on suspended: absent -> ok; unsettled -> blocked; settled -> ok.
-    let sbx = seed_k8s(pool, "suspended", None).await?;
-    assert!(p1(pool, sbx).await?);
-
-    let sbx = seed_k8s(pool, "suspended", None).await?;
-    let (op, uid) = add_dispatch(pool, sbx, node, "p1-uid").await?;
-    assert!(!p1(pool, sbx).await?);
-    settle_one(pool, sbx, op, &uid).await?;
-    assert!(p1(pool, sbx).await?);
-
-    // 2. P1 + P2 on expired-lease restoring row.
-    let sbx = seed_k8s(pool, "restoring", None).await?;
-    set_lease(pool, sbx, Uuid::now_v7(), "- INTERVAL '5 minutes'").await?;
-    let (op, uid) = add_dispatch(pool, sbx, node, "p2-uid").await?;
-    assert!(!p1(pool, sbx).await? && !p2(pool, sbx).await?);
-    settle_one(pool, sbx, op, &uid).await?;
-    assert!(p2(pool, sbx).await?);
-
-    // 3. Evacuation restore claim + Direct restore claim.
-    let sbx = seed_k8s(pool, "suspended", None).await?;
-    let eq = sql!("UPDATE sandboxes SET evacuation_restore_target='started' WHERE id=$1");
-    sqlx::query(eq).bind(sbx).execute(pool).await?;
-    let (op, uid) = add_dispatch(pool, sbx, node, "evac-uid").await?;
-    let r = rl::claim_evacuation_restore_checked(pool, sbx, 60, 60, Some(Life::Started)).await?;
-    assert!(r.is_none());
-    settle_one(pool, sbx, op, &uid).await?;
-    let r = rl::claim_evacuation_restore_checked(pool, sbx, 60, 60, Some(Life::Started)).await?;
-    assert!(r.is_some());
-
-    let sbx = SandboxId::new();
-    insert_sbx(
-        pool,
-        sbx,
-        SubstrateKind::Space,
-        "suspended",
-        "unplaced",
-        None,
-    )
+    id: SandboxId,
+    lease_tok: Option<Uuid>,
+    mins: i64,
+) -> TestResult {
+    let f_tok = lease_tok.unwrap_or_else(Uuid::now_v7);
+    if let Some(tok) = lease_tok {
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(tok)
+        .execute(pool)
+        .await?;
+    }
+    seed_exec(pool, id, "creating", None, None).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET restore_dispatch_fence_token = $2,
+                restore_dispatch_fence_expires_at = NOW() - make_interval(mins => $3::INT)
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(id)
+    .bind(f_tok)
+    .bind(mins as i32)
+    .execute(pool)
     .await?;
-    let (op, uid) = add_dispatch(pool, sbx, node, "dir-uid").await?;
-    let r = direct::claim_restore_lease_checked(pool, sbx, 60, Uuid::now_v7()).await?;
-    assert!(r.is_none());
-    settle_one(pool, sbx, op, &uid).await?;
-    let r = direct::claim_restore_lease_checked(pool, sbx, 60, Uuid::now_v7()).await?;
-    assert!(r.is_some());
-
-    // 4. restore_dispatch_fence::take_over_unsent_user_restore & take_over_reverted_user_restore.
-    let sbx = seed_k8s(pool, "restoring", Some(node)).await?;
-    let tok = Uuid::now_v7();
-    set_lease(pool, sbx, tok, "+ INTERVAL '5 minutes'").await?;
-    add_exec(pool, sbx, "creating", None, Some(Uuid::now_v7()), None).await?;
-    set_fence(pool, sbx, tok, "- INTERVAL '1 minute'").await?;
-    let (op, uid) = add_dispatch(pool, sbx, node, "unsent-uid").await?;
-    let mut tx = pool.begin().await?;
-    let r = rdf::take_over_unsent_user_restore(&mut *tx, sbx, 60, Uuid::now_v7()).await?;
-    assert!(r.is_none());
-    tx.commit().await?;
-    settle_one(pool, sbx, op, &uid).await?;
-    let mut tx = pool.begin().await?;
-    let r = rdf::take_over_unsent_user_restore(&mut *tx, sbx, 60, Uuid::now_v7()).await?;
-    assert!(r.is_some());
-    tx.commit().await?;
-
-    let sbx = seed_k8s(pool, "suspended", Some(node)).await?;
-    add_exec(pool, sbx, "creating", None, Some(Uuid::now_v7()), None).await?;
-    set_fence(pool, sbx, Uuid::now_v7(), "- INTERVAL '30 minutes'").await?;
-    let (op, uid) = add_dispatch(pool, sbx, node, "rev-uid").await?;
-    let mut tx = pool.begin().await?;
-    let r = rdf::take_over_reverted_user_restore(&mut *tx, sbx, 60, Uuid::now_v7(), 60).await?;
-    assert!(r.is_none());
-    tx.commit().await?;
-    settle_one(pool, sbx, op, &uid).await?;
-    let mut tx = pool.begin().await?;
-    let r = rdf::take_over_reverted_user_restore(&mut *tx, sbx, 60, Uuid::now_v7(), 60).await?;
-    assert!(r.is_some());
-    tx.commit().await?;
     Ok(())
 }
 
+fn rb_row(id: SandboxId, att: SandboxActivationAttemptId) -> Value {
+    json!({
+        "sandbox_id": id.as_uuid(),
+        "published_lifecycle": "suspended",
+        "transition_receipt_id": Uuid::now_v7(),
+        "transition_receipt_kind": "activation_rollback",
+        "transition_receipt_target_state": "suspended",
+        "transition_receipt_execution_generation": 1,
+        "transition_receipt_reason_code": "restore_failed",
+        "transition_receipt_activation_attempt_id": att.as_uuid(),
+    })
+}
+
+fn sp_row(id: SandboxId, art: LocalArtifactId) -> Value {
+    json!({
+        "sandbox_id": id.as_uuid(),
+        "published_lifecycle": "suspended",
+        "current_local_artifact_id": art.as_uuid(),
+        "current_local_artifact_kind": "full",
+        "current_local_artifact_origin": "suspend",
+        "execution_generation": 1,
+        "pod_uid": "uid-1",
+        "pod_uid_was_missing": false,
+    })
+}
+
+fn rel_row(id: SandboxId, att: SandboxActivationAttemptId) -> Value {
+    json!({
+        "sandbox_id": id.as_uuid(),
+        "published_lifecycle": "started",
+        "transition_receipt_kind": "activation_completed",
+        "transition_receipt_target_state": "started",
+        "transition_receipt_execution_generation": 1,
+        "transition_receipt_activation_attempt_id": att.as_uuid(),
+    })
+}
+
+fn suspend_candidate(id: SandboxId, art: LocalArtifactId) -> SuspendedCaptureFinalizationCandidate {
+    SuspendedCaptureFinalizationCandidate {
+        sandbox_id: id,
+        clear_marker: false,
+        published_artifact: Some(PublishedSuspendArtifact {
+            id: art,
+            kind: ArtifactKind::Full,
+            origin: ArtifactOrigin::Suspend,
+        }),
+        published_execution_identity: Some(PublishedExecutionIdentity {
+            generation: ExecutionGeneration::new(1).unwrap(),
+            pod_uid: PodUid::parse("uid-1").unwrap(),
+            pod_uid_was_missing: false,
+        }),
+        captured_artifact: Some(art),
+    }
+}
+
+async fn wait_for_blocked_by(pool: &PgPool, holder_pid: i32, fragment: &str) -> TestResult {
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE state = 'active' AND $1 = ANY(pg_blocking_pids(pid)) AND strpos(query, $2) > 0
+             )"
+        ))
+        .bind(holder_pid)
+        .bind(fragment)
+        .fetch_one(pool)
+        .await?;
+        if blocked {
+            return Ok(());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for query containing {fragment:?} to block on pid {holder_pid}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
-async fn sweeper_skips_unsettled_across_overdue_expiry_revert_fail_converge_and_unrestorable()
--> TestResult {
+async fn restore_claims_evacuation_direct_and_fences_respect_unsettled_dispatch() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -331,102 +369,228 @@ async fn sweeper_skips_unsettled_across_overdue_expiry_revert_fail_converge_and_
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
 
-    let age = PositiveDuration::new(Duration::from_secs(60)).unwrap();
-    let dl = Some(PositiveDuration::new(Duration::from_secs(120)).unwrap());
-    let k8s = SubstrateKind::Kubernetes.as_str();
-    let org = OrgId::from_uuid(SEED_ORG_ID);
-    let fg = sw::FailGuard::Aged;
+    for st in DispatchState::ALL {
+        let allow = st.allows();
 
-    // Overdue (live lease + snapshot), unowned, absent sibling, routable, unrestorable, starting.
-    let s_ov = seed_k8s(pool, "restoring", None).await?;
-    add_snap(pool, s_ov).await?;
-    set_lease(pool, s_ov, Uuid::now_v7(), "+ INTERVAL '30 minutes'").await?;
-    let d_ov = add_dispatch(pool, s_ov, node, "ov-uid").await?;
+        // P1: claim_user_restore_checked on both suspended and expired-lease restoring rows
+        for lc in ["suspended", "restoring"] {
+            let id = seed_sbx(pool, SubstrateKind::Kubernetes, lc, None).await?;
+            set_age(pool, id, 600, Some(-120), None).await?;
+            apply_dispatch(pool, id, node, st).await?;
+            let claimed =
+                rl::claim_user_restore_checked(pool, id, 60, Uuid::now_v7(), 30, None).await?;
+            assert_eq!(claimed.is_some(), allow);
+        }
 
-    let s_un = seed_k8s(pool, "restoring", None).await?;
-    add_snap(pool, s_un).await?;
-    let d_un = add_dispatch(pool, s_un, node, "un-uid").await?;
-    let s_sib = seed_k8s(pool, "restoring", None).await?;
-    add_snap(pool, s_sib).await?;
+        // P2: claim_markerless_restoring_lease
+        let p2 = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", None).await?;
+        set_age(pool, p2, 600, Some(-120), None).await?;
+        apply_dispatch(pool, p2, node, st).await?;
+        let r = rl::claim_markerless_restoring_lease(pool, p2, 60, Uuid::now_v7(), 30).await?;
+        assert_eq!(r.is_some(), allow);
 
-    let s_cv = seed_k8s(pool, "restoring", Some(node)).await?;
-    add_exec(pool, s_cv, "running", Some("10.0.0.9"), None, None).await?;
-    let d_cv = add_dispatch(pool, s_cv, node, "cv-uid").await?;
-    let s_ur = seed_k8s(pool, "restoring", None).await?;
-    let d_ur = add_dispatch(pool, s_ur, node, "ur-uid").await?;
-    let s_st = seed_k8s(pool, "starting", None).await?;
-    let d_st = add_dispatch(pool, s_st, node, "st-uid").await?;
+        // Evacuation pending / restore_eligible (full + disk) / claim_evacuation_restore_checked
+        for (lc, kind, origin, tgt) in [
+            ("suspended", "full", "suspend", Life::Started),
+            ("stopped", "disk", "stop", Life::Stopped),
+        ] {
+            let ev = seed_sbx(pool, SubstrateKind::Kubernetes, lc, None).await?;
+            set_age(pool, ev, 600, None, Some(tgt.as_str())).await?;
+            seed_snap(pool, ev, node, kind, origin, 900).await?;
+            apply_dispatch(pool, ev, node, st).await?;
+            assert_eq!(
+                evacuation_restores::pending(pool, tgt == Life::Started)
+                    .await?
+                    .iter()
+                    .any(|r| r.id == ev),
+                allow
+            );
+            assert_eq!(
+                evacuation_restores::restore_eligible(pool, ev, tgt).await?,
+                Some(allow)
+            );
+            if tgt == Life::Started {
+                let c = rl::claim_evacuation_restore_checked(pool, ev, 60, 30, Some(tgt)).await?;
+                assert_eq!(c.is_some(), allow);
+            }
+        }
 
-    let ids = |v: Vec<sw::AgedTransientRow>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    let aged = ids(sw::list_aged_transient(pool, k8s, Life::Restoring, age, 50, dl).await?);
-    assert!(aged.contains(&s_sib) && !aged.contains(&s_ov) && !aged.contains(&s_un));
-    assert!(!aged.contains(&s_cv));
-    let aged_s = ids(sw::list_aged_transient(pool, k8s, Life::Starting, age, 50, None).await?);
-    assert!(!aged_s.contains(&s_st));
-
-    for sbx in [s_ov, s_un] {
+        // Direct claim_restore_lease_checked & adopt_live_execution
+        let dc = seed_sbx(pool, SubstrateKind::Space, "restoring", None).await?;
+        set_age(pool, dc, 600, Some(-120), None).await?;
+        apply_dispatch(pool, dc, node, st).await?;
+        assert_eq!(
+            direct::claim_restore_lease_checked(pool, dc, 60, Uuid::now_v7())
+                .await?
+                .is_some(),
+            allow
+        );
+        let da = seed_sbx(pool, SubstrateKind::Space, "restoring", None).await?;
+        apply_dispatch(pool, da, node, st).await?;
         let mut tx = pool.begin().await?;
-        let r1 = sw::revert_to_suspended(&mut *tx, sbx, k8s, Life::Restoring, age, dl).await?;
-        let r2 =
-            sw::revert_to_suspended_lifecycle_only(&mut *tx, sbx, k8s, Life::Restoring, age, dl)
-                .await?;
-        assert!(r1.is_none() && r2.is_none());
+        assert_eq!(
+            direct::adopt_live_execution(&mut *tx, da, node, Life::Restoring, true, true).await?,
+            allow
+        );
+        tx.commit().await?;
+
+        // Restore-dispatch fence takeovers: unsent & reverted
+        let f_un = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        seed_fence(pool, f_un, Some(Uuid::now_v7()), 5).await?;
+        apply_dispatch(pool, f_un, node, st).await?;
+        let mut tx = pool.begin().await?;
+        let r = rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, Uuid::now_v7()).await?;
+        assert_eq!(r.is_some(), allow);
+        tx.commit().await?;
+
+        let f_rev = seed_sbx(pool, SubstrateKind::Kubernetes, "suspended", None).await?;
+        set_age(pool, f_rev, 600, Some(-120), None).await?;
+        seed_fence(pool, f_rev, None, 2).await?;
+        apply_dispatch(pool, f_rev, node, st).await?;
+        let mut tx = pool.begin().await?;
+        let r =
+            rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, Uuid::now_v7(), 60).await?;
+        assert_eq!(r.is_some(), allow);
         tx.commit().await?;
     }
-    assert!(
-        sw::fail_aged_candidate(pool, s_un, k8s, Life::Restoring, age, fg)
-            .await?
-            .is_none()
-    );
-    assert!(
-        sw::fail_aged_candidate(pool, s_st, k8s, Life::Starting, age, fg)
-            .await?
-            .is_none()
-    );
-    let mut tx = pool.begin().await?;
-    assert!(!sw::converge_restoring(&mut *tx, s_cv, k8s, Life::Started, age).await?);
-    tx.commit().await?;
-
-    let ulist: Vec<SandboxId> = sw::list_unrestorable_restoring(pool, k8s, age, 50)
-        .await?
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert!(!ulist.contains(&s_ur));
-    assert!(!sw::restoring_unrestorable(pool, org, s_ur, age).await?);
-    assert!(!sw::fail_unrestorable_restoring(pool, s_ur, k8s, age).await?);
-
-    for (sbx, (op, uid)) in [
-        (s_ov, d_ov),
-        (s_un, d_un),
-        (s_cv, d_cv),
-        (s_ur, d_ur),
-        (s_st, d_st),
-    ] {
-        settle_one(pool, sbx, op, &uid).await?;
-    }
-    let after = ids(sw::list_aged_transient(pool, k8s, Life::Restoring, age, 50, dl).await?);
-    assert!(after.contains(&s_ov) && after.contains(&s_un));
-    let mut tx = pool.begin().await?;
-    let r1 = sw::revert_to_suspended(&mut *tx, s_ov, k8s, Life::Restoring, age, dl).await?;
-    let r2 = sw::revert_to_suspended_lifecycle_only(&mut *tx, s_un, k8s, Life::Restoring, age, dl)
-        .await?;
-    assert!(r1.is_some() && r2.is_some());
-    assert!(sw::converge_restoring(&mut *tx, s_cv, k8s, Life::Started, age).await?);
-    tx.commit().await?;
-    assert!(
-        sw::fail_aged_candidate(pool, s_st, k8s, Life::Starting, age, fg)
-            .await?
-            .is_some()
-    );
-    assert!(sw::restoring_unrestorable(pool, org, s_ur, age).await?);
-    assert!(sw::fail_unrestorable_restoring(pool, s_ur, k8s, age).await?);
     Ok(())
 }
 
 #[tokio::test]
-async fn rollback_and_published_completions_skip_unsettled_while_quarantine_stays_open()
--> TestResult {
+async fn sweeper_drain_and_pod_cleanup_respect_unsettled_dispatch() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = NodeId::new();
+    insert_ready_worker_node(pool, node).await?;
+    sqlx::query(sql!(
+        "UPDATE nodes SET drain_phase = 'draining', drain_engine = NULL WHERE id = $1"
+    ))
+    .bind(node)
+    .execute(pool)
+    .await?;
+    let age = PositiveDuration::new_panic(Duration::from_secs(60));
+    let ep = PositiveDuration::new_panic(Duration::from_secs(120));
+
+    for st in DispatchState::ALL {
+        let allow = st.allows();
+
+        // Overdue restoring episode: live lease overridden by overdue deadline, blocked by dispatch
+        let ov = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        set_age(pool, ov, 600, Some(300), None).await?;
+        seed_snap(pool, ov, node, "full", "suspend", 900).await?;
+        apply_dispatch(pool, ov, node, st).await?;
+        let listed =
+            sw::list_aged_transient(pool, K8S, Life::Restoring, age, 100, Some(ep)).await?;
+        assert_eq!(listed.iter().any(|r| r.id == ov), allow);
+
+        let aged_r = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        set_age(pool, aged_r, 600, Some(-600), None).await?;
+        apply_dispatch(pool, aged_r, node, st).await?;
+        let mut tx = pool.begin().await?;
+        let r =
+            sw::fail_aged_candidate(&mut *tx, aged_r, K8S, Life::Restoring, age, FailGuard::Aged)
+                .await?;
+        assert_eq!(r.is_some(), allow);
+        tx.commit().await?;
+
+        let susp = seed_sbx(pool, SubstrateKind::Kubernetes, "suspending", Some(node)).await?;
+        set_age(pool, susp, 600, None, None).await?;
+        apply_dispatch(pool, susp, node, st).await?;
+        let ls = sw::list_aged_transient(pool, K8S, Life::Suspending, age, 100, None).await?;
+        assert_eq!(ls.iter().any(|r| r.id == susp), allow);
+        let mut tx = pool.begin().await?;
+        let r = sw::fail_aged_candidate(
+            &mut *tx,
+            susp,
+            K8S,
+            Life::Suspending,
+            age,
+            FailGuard::NoPendingReceipt,
+        )
+        .await?;
+        assert_eq!(r.is_some(), allow);
+        tx.commit().await?;
+
+        for lc_only in [false, true] {
+            let rev = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+            set_age(pool, rev, 600, Some(300), None).await?;
+            seed_snap(pool, rev, node, "full", "suspend", 900).await?;
+            apply_dispatch(pool, rev, node, st).await?;
+            let mut tx = pool.begin().await?;
+            let got = if lc_only {
+                sw::revert_to_suspended_lifecycle_only(
+                    &mut *tx,
+                    rev,
+                    K8S,
+                    Life::Restoring,
+                    age,
+                    Some(ep),
+                )
+                .await?
+            } else {
+                sw::revert_to_suspended(&mut *tx, rev, K8S, Life::Restoring, age, Some(ep)).await?
+            };
+            tx.commit().await?;
+            assert_eq!(got.is_some(), allow);
+        }
+
+        let conv = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        set_age(pool, conv, 600, Some(-600), None).await?;
+        seed_exec(pool, conv, "running", Some("10.0.0.5"), None).await?;
+        apply_dispatch(pool, conv, node, st).await?;
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            sw::converge_restoring(&mut *tx, conv, K8S, Life::Started, age).await?,
+            allow
+        );
+        tx.commit().await?;
+
+        let unrest = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", None).await?;
+        set_age(pool, unrest, 600, None, None).await?;
+        apply_dispatch(pool, unrest, node, st).await?;
+        assert_eq!(
+            sw::list_unrestorable_restoring(pool, K8S, age, 100)
+                .await?
+                .iter()
+                .any(|r| r.id == unrest),
+            allow
+        );
+        assert_eq!(
+            sw::fail_unrestorable_restoring(pool, unrest, K8S, age).await?,
+            allow
+        );
+
+        let dr = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        set_age(pool, dr, 600, None, None).await?;
+        apply_dispatch(pool, dr, node, st).await?;
+        assert_eq!(
+            drain::abandon_stale_resident_sandboxes(pool, node, age, &["restoring"])
+                .await?
+                .iter()
+                .any(|(id, _)| *id == dr),
+            allow
+        );
+
+        let pod = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        set_age(pool, pod, 600, Some(-120), None).await?;
+        seed_snap(pool, pod, node, "full", "suspend", 900).await?;
+        apply_dispatch(pool, pod, node, st).await?;
+        let mut tx = pool.begin().await?;
+        pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?;
+        tx.commit().await?;
+        let lc: String = sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(pod)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(lc, if allow { "suspended" } else { "restoring" });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_projection_quarantine_and_completions_respect_unsettled_dispatch() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -434,536 +598,673 @@ async fn rollback_and_published_completions_skip_unsettled_while_quarantine_stay
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
 
-    let s_u = seed_k8s(pool, "restoring", Some(node)).await?;
-    let s_ok = seed_k8s(pool, "restoring", Some(node)).await?;
-    add_snap(pool, s_u).await?;
-    add_snap(pool, s_ok).await?;
-    let (att_u, att_ok) = (Uuid::now_v7(), Uuid::now_v7());
-    add_exec(
-        pool,
-        s_u,
-        "running",
-        Some("10.0.0.10"),
-        Some(att_u),
-        Some(Uuid::now_v7()),
-    )
-    .await?;
-    add_exec(
-        pool,
-        s_ok,
-        "running",
-        Some("10.0.0.11"),
-        Some(att_ok),
-        Some(Uuid::now_v7()),
-    )
-    .await?;
-    let (op_u, uid_u) = add_dispatch(pool, s_u, node, "rb-uid").await?;
+    for st in DispatchState::ALL {
+        let allow = st.allows();
 
-    // 1. Batch rollback lock omits s_u without poisoning sibling s_ok.
-    let rb = json!([rb_row(s_u, att_u), rb_row(s_ok, att_ok)]);
-    let kind = SandboxTransitionReceiptKind::ActivationRollback;
-    let mut tx = pool.begin().await?;
-    let locked =
-        qr::lock_activation_rollback_candidates(&mut *tx, node, rb.clone(), kind, "stopped")
-            .await?;
-    assert_eq!(locked.len(), 1);
-    assert_eq!(locked[0].sandbox_id, s_ok);
-    tx.rollback().await?;
-
-    // 2. Direct converge_activation_rollback skips unsettled for Suspended & Stopped targets.
-    for target in [TargetLc::Suspended, TargetLc::Stopped] {
+        let rb = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        let att = SandboxActivationAttemptId::new();
+        seed_exec(pool, rb, "running", Some("10.0.0.6"), Some((att, true))).await?;
+        apply_dispatch(pool, rb, node, st).await?;
         let mut tx = pool.begin().await?;
-        assert!(!q::converge_activation_rollback(&mut *tx, node, s_u, target, true).await?);
-        tx.rollback().await?;
+        let locked = qr::lock_activation_rollback_candidates(
+            &mut *tx,
+            node,
+            json!([rb_row(rb, att)]),
+            SandboxTransitionReceiptKind::ActivationRollback,
+            "stopped",
+        )
+        .await?;
+        assert_eq!(locked.len() == 1, allow);
+        assert_eq!(
+            qr::retire_rolled_back_execution(&mut *tx, rb, 1, "suspended", att).await?,
+            allow
+        );
+        assert_eq!(
+            q::converge_activation_rollback(&mut *tx, node, rb, TargetLc::Suspended, true).await?,
+            allow
+        );
+        tx.commit().await?;
+
+        let sp = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        let (snap_id, art_id) = seed_snap(pool, sp, node, "full", "suspend", 0).await?;
+        seed_exec(pool, sp, "running", Some("10.0.0.7"), None).await?;
+        apply_dispatch(pool, sp, node, st).await?;
+        let mut tx = pool.begin().await?;
+        let sp_locked = lock_suspended_projection_candidates(
+            &mut *tx,
+            node,
+            json!([sp_row(sp, art_id)]),
+            PROJECTION_BINDS,
+        )
+        .await?;
+        assert_eq!(sp_locked.iter().any(|r| r.0 == sp), allow);
+        let ready = ready_suspend_projection::lock_candidates(&mut *tx, snap_id).await?;
+        assert_eq!(ready.iter().any(|r| r.sandbox_id == sp), allow);
+        let fin =
+            ingest::finalize_suspended_with_captures(&mut *tx, &[suspend_candidate(sp, art_id)])
+                .await?;
+        assert_eq!(fin.iter().any(|(id, _)| *id == sp), allow);
+        tx.commit().await?;
+
+        let cs = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        seed_exec(pool, cs, "running", Some("10.0.0.8"), None).await?;
+        apply_dispatch(pool, cs, node, st).await?;
+        let got = ingest::converge_published_restoring_to_started(
+            pool,
+            node,
+            json!([{"sandbox_id": cs.as_uuid(), "published_lifecycle": "started"}]),
+        )
+        .await?;
+        assert_eq!(got == vec![cs], allow);
+
+        let cstop = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        apply_dispatch(pool, cstop, node, st).await?;
+        let got = ingest::converge_published_stopped(
+            pool,
+            node,
+            json!([{"sandbox_id": cstop.as_uuid(), "published_lifecycle": "stopped"}]),
+        )
+        .await?;
+        assert_eq!(got == vec![cstop], allow);
+
+        let rel = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        let rel_att = SandboxActivationAttemptId::new();
+        seed_exec(
+            pool,
+            rel,
+            "running",
+            Some("10.0.0.9"),
+            Some((rel_att, true)),
+        )
+        .await?;
+        apply_dispatch(pool, rel, node, st).await?;
+        let released =
+            ingest::release_completed_activations(pool, node, json!([rel_row(rel, rel_att)]))
+                .await?;
+        assert_eq!(released == vec![rel], allow);
+        let rem: Option<Uuid> = sqlx::query_scalar(sql!(
+            "SELECT activation_attempt_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        ))
+        .bind(rel)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(rem.is_none(), allow);
+
+        let pf = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        apply_dispatch(pool, pf, node, st).await?;
+        let failed = ingest::mark_published_failed(
+            pool,
+            node,
+            json!([{"sandbox_id": pf.as_uuid(), "published_lifecycle": "failed"}]),
+        )
+        .await?;
+        assert_eq!(failed.iter().any(|(id, _)| *id == pf), allow);
+
+        let w1 = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        apply_dispatch(pool, w1, node, st).await?;
+        assert_eq!(wake::complete_wake(pool, w1, true).await?, allow);
+
+        let w2 = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+        set_age(pool, w2, 600, Some(-120), None).await?;
+        seed_exec(pool, w2, "running", Some("10.0.0.10"), None).await?;
+        apply_dispatch(pool, w2, node, st).await?;
+        assert_eq!(wake::complete_redriven_wake(pool, w2).await?, allow);
     }
 
-    // 3. PublishNodeState completion projections skip s_u while converging s_ok.
-    let comp = json!([comp_row(s_u, att_u), comp_row(s_ok, att_ok)]);
+    // Protective quarantine admission & recovery stay open even with an unsettled dispatch
+    let qid = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    let (_, qart) = seed_snap(pool, qid, node, "full", "suspend", 0).await?;
+    seed_exec(pool, qid, "running", Some("10.0.0.11"), None).await?;
+    apply_dispatch(pool, qid, node, DispatchState::Unsettled).await?;
+    let qrec = Uuid::now_v7();
     let mut tx = pool.begin().await?;
-    assert_eq!(
-        ingest::release_completed_activations(&mut *tx, node, comp).await?,
-        vec![s_ok]
-    );
-    tx.rollback().await?;
-
-    let st = json!([
-        {"sandbox_id": s_u.as_uuid(), "published_lifecycle": "started"},
-        {"sandbox_id": s_ok.as_uuid(), "published_lifecycle": "started"}
-    ]);
-    let mut tx = pool.begin().await?;
-    let out = ingest::converge_published_restoring_to_started(&mut *tx, node, st).await?;
-    assert_eq!(out, vec![s_ok]);
-    tx.rollback().await?;
-
-    let sp = json!([
-        {"sandbox_id": s_u.as_uuid(), "published_lifecycle": "stopped"},
-        {"sandbox_id": s_ok.as_uuid(), "published_lifecycle": "stopped"}
-    ]);
-    let mut tx = pool.begin().await?;
-    assert_eq!(
-        ingest::converge_published_stopped(&mut *tx, node, sp).await?,
-        vec![s_ok]
-    );
-    tx.rollback().await?;
-
-    // 4. published_quarantine admission remains open so worker quarantine holds still land.
-    let q_rows = json!([{
-        "sandbox_id": s_u.as_uuid(), "failure_reason": "upgrade failed", "source": "worker",
-        "reason_code": "restore_upgrade_failed", "quarantine_id": Uuid::now_v7(),
-        "history_id": Uuid::now_v7(), "execution_generation": 1, "pod_uid": format!("uid-{s_u}-g1")
-    }]);
-    let qc = pqc::list(pool, node, q_rows).await?;
-    assert_eq!(qc.len(), 1);
-    assert_eq!(qc[0].id, s_u.as_uuid());
-    let claim = json!([{
-        "sandbox_id": s_u.as_uuid(), "from_lifecycle": "restoring",
-        "execution_generation": 1, "pod_uid": format!("uid-{s_u}-g1")
-    }]);
-    let mut tx = pool.begin().await?;
-    assert_eq!(
-        ingest::mark_published_quarantined(&mut *tx, node, claim).await?,
-        vec![s_u]
-    );
-    tx.rollback().await?;
-
-    // 5. Settling s_u immediately restores rollback & batch locking.
-    settle_one(pool, s_u, op_u, &uid_u).await?;
-    let mut tx = pool.begin().await?;
-    let locked =
-        qr::lock_activation_rollback_candidates(&mut *tx, node, rb, kind, "stopped").await?;
-    assert_eq!(locked.len(), 2);
-    assert!(q::converge_activation_rollback(&mut *tx, node, s_u, TargetLc::Suspended, true).await?);
-    tx.rollback().await?;
-    Ok(())
-}
-
-async fn lock_and_record(
-    tx: &mut Transaction<'_, Postgres>,
-    sbx: SandboxId,
-    node: NodeId,
-    ch: char,
-) -> TestResult {
-    let _: SandboxId = sqlx::query_scalar(sql!("SELECT id FROM sandboxes WHERE id=$1 FOR UPDATE"))
-        .bind(sbx)
-        .fetch_one(&mut **tx)
-        .await?;
-    let d = NewDispatch::pod(
-        (sbx, Uuid::now_v7(), AttemptId::pre_create(Uuid::now_v7())),
-        (node, Some(ExecutionGeneration::new(1)?)),
-        (TargetState::Started, env(ch), Some(SnapshotId::new())),
-        0,
-    );
-    assert!(record_dispatch(&mut **tx, &d).await?.is_some());
+    let admitted = pqc::list(
+        &mut *tx,
+        node,
+        json!([{
+            "sandbox_id": qid.as_uuid(),
+            "failure_reason": "runtime_upgrade_failed",
+            "source": "sbx_manager",
+            "reason_code": "runtime_upgrade_failed",
+            "next_action": "recover",
+            "quarantine_id": qrec,
+            "history_id": Uuid::now_v7(),
+            "execution_generation": 1,
+            "pod_uid": "uid-1",
+            "pod_uid_was_missing": false,
+        }]),
+    )
+    .await?;
+    assert_eq!(admitted.len(), 1);
+    let marked = ingest::mark_published_quarantined(
+        &mut *tx,
+        node,
+        json!([{"sandbox_id": qid.as_uuid(), "from_lifecycle": "restoring", "execution_generation": 1, "pod_uid": "uid-1"}]),
+    )
+    .await?;
+    assert_eq!(marked, vec![qid]);
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_quarantine_state (
+             sandbox_id, quarantine_id, entered_from_lifecycle, source, reason_code, next_action
+         ) VALUES ($1, $2, 'restoring', 'sbx_manager', 'runtime_upgrade_failed', 'recover')"
+    ))
+    .bind(qid)
+    .bind(qrec)
+    .execute(&mut *tx)
+    .await?;
+    let rec_locked = lock_suspended_projection_candidates(
+        &mut *tx,
+        node,
+        json!([{
+            "sandbox_id": qid.as_uuid(),
+            "published_lifecycle": "suspended",
+            "current_local_artifact_id": qart.as_uuid(),
+            "current_local_artifact_kind": "full",
+            "current_local_artifact_origin": "suspend",
+            "transition_receipt_id": qrec,
+            "transition_receipt_kind": "quarantine_recovery",
+            "transition_receipt_target_state": "suspended",
+            "transition_receipt_reason_code": "runtime_upgrade_failed",
+            "transition_receipt_recovery_policy": "exact_suspend_artifact",
+            "transition_receipt_execution_generation": 1,
+            "execution_generation": 1,
+            "pod_uid": "uid-1",
+            "pod_uid_was_missing": false,
+        }]),
+        PROJECTION_BINDS,
+    )
+    .await?;
+    assert_eq!(rec_locked.len(), 1);
+    let fin =
+        ingest::finalize_suspended_with_captures(&mut *tx, &[suspend_candidate(qid, qart)]).await?;
+    assert_eq!(fin.len(), 1);
+    tx.commit().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn concurrent_dispatch_insert_and_settle_atomicity_and_lock_order() -> TestResult {
+async fn concurrent_dispatch_insert_reopen_rollback_and_settle_races() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(8).await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
-    let age = PositiveDuration::new(Duration::from_secs(60)).unwrap();
-    let dl = Some(PositiveDuration::new(Duration::from_secs(120)).unwrap());
-    let k8s = SubstrateKind::Kubernetes.as_str();
 
-    // Race 1: Concurrent producer locks sandboxes FOR UPDATE, sets restoring + live lease, and
-    // records dispatch while P1 waits (EPQ refuses; post-expiry NOT EXISTS refuses P1 & P2).
-    {
-        let sbx = seed_k8s(pool, "suspended", None).await?;
+    // 1. Fresh insert AND reopen of settled dispatch under lock order + EPQ-visible live lease
+    for pre_settled in [false, true] {
+        let id = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", None).await?;
+        set_age(pool, id, 600, Some(-120), None).await?;
+        if pre_settled {
+            apply_dispatch(pool, id, node, DispatchState::Settled).await?;
+        }
         let mut t1 = pool.begin().await?;
-        lock_and_record(&mut t1, sbx, node, 'b').await?;
+        let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+            .fetch_one(&mut *t1)
+            .await?;
+        sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+            .bind(id)
+            .fetch_one(&mut *t1)
+            .await?;
+        let t1_tok = Uuid::now_v7();
         sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle='restoring', restore_lease_token=$2,
-                    restore_lease_expires_at=NOW()+INTERVAL '60 seconds' WHERE id=$1"
+            "UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '120 seconds' WHERE id = $1"
         ))
-        .bind(sbx)
-        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(t1_tok)
         .execute(&mut *t1)
         .await?;
-        let (tx_go, rx_go) = oneshot::channel();
+        let (_, _, d) = new_dispatch(id, node, 2);
+        assert!(record_dispatch(&mut *t1, &d).await?.is_some());
+
         let pool2 = pool.clone();
-        let t2 = tokio::spawn(async move {
-            let _ = tx_go.send(());
-            rl::claim_user_restore_checked(&pool2, sbx, 60, Uuid::now_v7(), 60, None).await
+        let waiter = tokio::spawn(async move {
+            rl::claim_user_restore_checked(&pool2, id, 60, Uuid::now_v7(), 30, None).await
         });
-        rx_go.await?;
-        wait_blocked(pool, "sandboxes").await?;
+        wait_for_blocked_by(pool, pid, "WITH candidate AS").await?;
         t1.commit().await?;
-        assert!(t2.await??.is_none());
-        set_lease(pool, sbx, Uuid::now_v7(), "- INTERVAL '1 minute'").await?;
-        assert!(!p1(pool, sbx).await? && !p2(pool, sbx).await?);
+        assert!(
+            tokio::time::timeout(LOCK_WAIT_TIMEOUT, waiter)
+                .await???
+                .is_none()
+        );
+        let kept: Option<Uuid> = sqlx::query_scalar(sql!(
+            "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(kept, Some(t1_tok));
     }
 
-    // Race 2: Concurrent dispatch insert (no sandboxes UPDATE) vs prior-locked sweeper revert.
-    {
-        let sbx = seed_k8s(pool, "restoring", None).await?;
-        add_snap(pool, sbx).await?;
-        let mut t1 = pool.begin().await?;
-        lock_and_record(&mut t1, sbx, node, 'c').await?;
-        let (tx_go, rx_go) = oneshot::channel();
-        let pool2 = pool.clone();
-        let t2 = tokio::spawn(async move {
-            let mut tx = pool2.begin().await?;
-            let _ = tx_go.send(());
-            let _ = sw::lock_placement_changed_at(&mut *tx, sbx, k8s).await?;
-            let r = sw::revert_to_suspended(&mut *tx, sbx, k8s, Life::Restoring, age, dl).await?;
-            tx.commit().await?;
-            Ok::<_, pplx_space_postgres_pool::DbError>(r)
-        });
-        rx_go.await?;
-        wait_blocked(pool, "sandboxes").await?;
-        t1.commit().await?;
-        assert!(t2.await??.is_none());
-    }
+    // 2. Concurrent dispatch insert while rollback lock waits: retire_rolled_back_execution rechecks fresh snapshot
+    let raced = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    let sib = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    let (a1, a2) = (
+        SandboxActivationAttemptId::new(),
+        SandboxActivationAttemptId::new(),
+    );
+    seed_exec(pool, raced, "running", Some("10.0.0.21"), Some((a1, true))).await?;
+    seed_exec(pool, sib, "running", Some("10.0.0.22"), Some((a2, true))).await?;
+    let mut t1 = pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *t1)
+        .await?;
+    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(raced)
+        .fetch_one(&mut *t1)
+        .await?;
+    let (_, _, d) = new_dispatch(raced, node, 1);
+    assert!(record_dispatch(&mut *t1, &d).await?.is_some());
+    let pool2 = pool.clone();
+    let waiter = tokio::spawn(async move {
+        let mut tx = pool2.begin().await?;
+        let locked = qr::lock_activation_rollback_candidates(
+            &mut *tx,
+            node,
+            json!([rb_row(raced, a1), rb_row(sib, a2)]),
+            SandboxTransitionReceiptKind::ActivationRollback,
+            "stopped",
+        )
+        .await?;
+        let mut out = Vec::new();
+        for c in locked {
+            if !qr::retire_rolled_back_execution(
+                &mut *tx,
+                c.sandbox_id,
+                c.execution_generation,
+                "suspended",
+                c.activation_attempt_id,
+            )
+            .await?
+            {
+                continue;
+            }
+            assert!(
+                q::converge_activation_rollback(
+                    &mut *tx,
+                    node,
+                    c.sandbox_id,
+                    TargetLc::Suspended,
+                    true
+                )
+                .await?
+            );
+            out.push(c.sandbox_id);
+        }
+        tx.commit().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(out)
+    });
+    wait_for_blocked_by(pool, pid, "jsonb_to_recordset").await?;
+    t1.commit().await?;
+    assert_eq!(
+        tokio::time::timeout(LOCK_WAIT_TIMEOUT, waiter).await???,
+        vec![sib]
+    );
+    let active: bool = sqlx::query_scalar(sql!(
+        "SELECT active FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"
+    ))
+    .bind(raced)
+    .fetch_one(pool)
+    .await?;
+    assert!(active);
 
-    // Race 3: Concurrent dispatch insert (under sandboxes FOR UPDATE) vs converge_activation_rollback.
-    {
-        let sbx = seed_k8s(pool, "restoring", Some(node)).await?;
-        add_snap(pool, sbx).await?;
-        let mut t1 = pool.begin().await?;
-        lock_and_record(&mut t1, sbx, node, 'd').await?;
-        let (tx_go, rx_go) = oneshot::channel();
-        let pool2 = pool.clone();
-        let t2 = tokio::spawn(async move {
-            let mut tx = pool2.begin().await?;
-            let _ = tx_go.send(());
-            let ok =
-                q::converge_activation_rollback(&mut *tx, node, sbx, TargetLc::Suspended, true)
-                    .await?;
-            tx.commit().await?;
-            Ok::<_, pplx_space_postgres_pool::DbError>(ok)
-        });
-        rx_go.await?;
-        wait_blocked(pool, "sandboxes").await?;
-        t1.commit().await?;
-        assert!(!t2.await??);
-    }
+    // 3. Settle in flight: stale MVCC snapshot defers immediately without blocking; retry succeeds
+    let sid = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", None).await?;
+    set_age(pool, sid, 600, Some(-120), None).await?;
+    let (op, pre, d) = new_dispatch(sid, node, 1);
+    assert!(record_dispatch(pool, &d).await?.is_some());
+    let aid = AttemptId::new(format!("att-{}", sid.as_uuid()))?;
+    assert!(record_attempt_id(pool, sid, op, &pre, &aid).await?);
+    let row = crate::get(pool, sid).await?.unwrap();
+    let mut t1 = pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(sid)
+        .fetch_one(&mut *t1)
+        .await?;
+    let fence = KeepEpochIfSandboxUnchanged {
+        attempt_id: &aid,
+        lifecycle: row.lifecycle.parse()?,
+        sandbox_updated_at: row.updated_at,
+    };
+    assert_eq!(settle(&mut *t1, sid, op, fence).await?, Some(0));
+    assert!(
+        rl::claim_markerless_restoring_lease(pool, sid, 60, Uuid::now_v7(), 30)
+            .await?
+            .is_none()
+    );
+    t1.commit().await?;
+    assert!(
+        rl::claim_markerless_restoring_lease(pool, sid, 60, Uuid::now_v7(), 30)
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
 
-    // Race 4: Concurrent settle (locks sandboxes FOR NO KEY UPDATE then updates dispatch) vs P1.
+fn collect_dispatch_scans<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+    if node.get("Relation Name").and_then(Value::as_str)
+        == Some("sandbox_runtime_upgrade_dispatches")
     {
-        let sbx = seed_k8s(pool, "suspended", None).await?;
-        let updated_at = crate::get(pool, sbx).await?.unwrap().updated_at;
-        let (op, uid) = add_dispatch(pool, sbx, node, "settle-race").await?;
-        let mut t1 = pool.begin().await?;
-        let fence = KeepEpochIfSandboxUnchanged {
-            attempt_id: &uid,
-            lifecycle: Life::Suspended,
-            sandbox_updated_at: updated_at,
-        };
-        assert_eq!(settle(&mut *t1, sbx, op, fence).await?, Some(0));
-        assert!(!p1(pool, sbx).await?);
-        t1.commit().await?;
-        assert!(p1(pool, sbx).await?);
+        out.push(node);
+    }
+    if let Some(plans) = node.get("Plans").and_then(Value::as_array) {
+        for child in plans {
+            collect_dispatch_scans(child, out);
+        }
+    }
+}
+
+async fn capture_last_guarded(
+    conn: &mut PgConnection,
+    label: &str,
+) -> TestResult<(String, Vec<String>)> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(sql!(
+        "SELECT statement, parameter_types::text[]
+           FROM pg_prepared_statements
+          WHERE NOT from_sql
+            AND strpos(statement, 'sandbox_runtime_upgrade_dispatches') > 0
+            AND strpos(statement, 'pg_prepared_statements') = 0
+          ORDER BY prepare_time DESC"
+    ))
+    .persistent(false)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .next()
+        .ok_or_else(|| format!("no cached guarded statement captured for {label}").into())
+}
+
+async fn verify_pk_plan(
+    pool: &PgPool,
+    label: &str,
+    stmt: &str,
+    types: &[String],
+    args: &str,
+) -> TestResult {
+    let prep = if types.is_empty() {
+        format!("PREPARE q AS {stmt}")
+    } else {
+        format!("PREPARE q({}) AS {stmt}", types.join(", "))
+    };
+    let exec = if args.is_empty() {
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE q".to_string()
+    } else {
+        format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE q({args})")
+    };
+    for mode in PLAN_CACHE_MODES {
+        let mut conn = pool.acquire().await?;
+        let mut tx = conn.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL plan_cache_mode = {mode}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(prep.as_str()))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("{label} ({mode}) PREPARE failed: {e}"))?;
+        let raw: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(exec.as_str()))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| format!("{label} ({mode}) EXECUTE failed ({types:?} / {args}): {e}"))?;
+        sqlx::query(sql!("DEALLOCATE q")).execute(&mut *tx).await?;
+        tx.rollback().await?;
+
+        let root = &raw[0]["Plan"];
+        let plan_node: PlanNode = serde_json::from_value(root.clone())?;
+        let mut scans = Vec::new();
+        collect_dispatch_scans(root, &mut scans);
+        assert!(
+            !scans.is_empty(),
+            "{label} ({mode}): missing dispatch scan:{}",
+            plan_node.outline()
+        );
+        for scan in scans {
+            let ntype = scan["Node Type"].as_str().unwrap_or("");
+            let idx = scan["Index Name"].as_str().unwrap_or("");
+            let cond = scan["Index Cond"].as_str().unwrap_or("");
+            let loops = scan["Actual Loops"].as_f64().unwrap_or(0.0);
+            let rows = scan["Actual Rows"].as_f64().unwrap_or(0.0)
+                + scan["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            assert!(
+                matches!(ntype, "Index Scan" | "Index Only Scan")
+                    && idx == "sandbox_runtime_upgrade_dispatches_pkey"
+                    && cond.contains("sandbox_id"),
+                "{label} ({mode}): expected PK probe on sandbox_id, got {ntype}/{idx} ({cond}):{}",
+                plan_node.outline()
+            );
+            assert!(
+                loops >= 1.0,
+                "{label} ({mode}): guard short-circuited (loops={loops})"
+            );
+            assert!(
+                rows <= 1.0,
+                "{label} ({mode}): expected <=1 row/candidate, got {rows}"
+            );
+        }
     }
     Ok(())
 }
 
-async fn wait_blocked(pool: &PgPool, table_hint: &str) -> TestResult {
-    let q = sql!(
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-          WHERE datname=current_database() AND pid<>pg_backend_pid()
-            AND wait_event_type='Lock' AND query ILIKE $1)"
-    );
-    for _ in 0..80 {
-        let hit: bool = sqlx::query_scalar(q)
-            .bind(format!("%{table_hint}%"))
-            .fetch_one(pool)
-            .await?;
-        if hit {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    Err("timed out waiting for concurrent session to block on row lock".into())
-}
-
-fn collect_scans(v: &Value, out: &mut Vec<(String, Option<String>, f64, f64)>) {
-    if v.get("Relation Name").and_then(Value::as_str) == Some("sandbox_runtime_upgrade_dispatches")
-    {
-        let f = |k| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        let nt = v["Node Type"].as_str().unwrap_or_default().to_owned();
-        let idx = v
-            .get("Index Name")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let rows =
-            f("Actual Rows") + f("Rows Removed by Filter") + f("Rows Removed by Index Recheck");
-        out.push((nt, idx, rows, f("Actual Loops")));
-    }
-    if let Some(arr) = v.get("Plans").and_then(Value::as_array) {
-        for c in arr {
-            collect_scans(c, out);
-        }
-    }
-}
-
-async fn explain(pool: &PgPool, sig: &str, q: &str, args: &str, mode: &str) -> TestResult<Value> {
-    let mut conn = pool.acquire().await?.detach();
-    let prep = format!("PREPARE p({sig}) AS {q}");
-    let set = format!("SET plan_cache_mode = {mode}");
-    let exp = format!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) EXECUTE p({args})");
-    sqlx::query(sqlx::AssertSqlSafe(prep))
-        .execute(&mut conn)
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(set))
-        .execute(&mut conn)
-        .await?;
-    sqlx::query("BEGIN").execute(&mut conn).await?;
-    let raw: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(exp))
-        .fetch_one(&mut conn)
-        .await?;
-    sqlx::query("ROLLBACK").execute(&mut conn).await?;
-    conn.close().await?;
-    Ok(raw[0]["Plan"].clone())
-}
-
 #[tokio::test]
-async fn explain_plans_use_dispatch_pk_probe_per_candidate_for_every_guarded_query() -> TestResult {
+async fn explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
-
-    let ts = seed_k8s(pool, "suspended", Some(node)).await?;
-    let tr = seed_k8s(pool, "restoring", Some(node)).await?;
-    let td = SandboxId::new();
-    insert_sbx(
-        pool,
-        td,
-        SubstrateKind::Space,
-        "suspended",
-        "unplaced",
-        None,
-    )
-    .await?;
-    add_snap(pool, ts).await?;
-    add_snap(pool, tr).await?;
-    let att = Uuid::now_v7();
-    add_exec(
-        pool,
-        tr,
-        "running",
-        Some("10.0.0.42"),
-        Some(att),
-        Some(Uuid::now_v7()),
-    )
-    .await?;
-    add_exec(pool, ts, "creating", None, Some(Uuid::now_v7()), None).await?;
-
     sqlx::query(sql!(
-        "WITH gen AS (SELECT gen_random_uuid() AS id, g FROM generate_series(1, 4000) AS g),
-         ins_sbx AS (
-             INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement,
-                                    active_node_id, placement_changed_at, network_policy_generation)
-             SELECT id, $1, $2, $3,
-                    CASE WHEN g<=4 THEN 'restoring' WHEN g<=1000 THEN 'started'
-                         WHEN g<=2000 THEN 'suspended' WHEN g<=3000 THEN 'stopped'
-                         ELSE 'deleted' END,
-                    'unplaced', NULL, NOW() - INTERVAL '2 hours', 1 FROM gen RETURNING id
+        "UPDATE nodes SET drain_phase = 'draining', drain_engine = NULL WHERE id = $1"
+    ))
+    .bind(node)
+    .execute(pool)
+    .await?;
+
+    // Multi-page cardinality: 1,500 unrelated unsettled dispatches make PK probing strictly
+    // cheaper than seq-scan and catch any decorrelated index/hash anti-join immediately.
+    sqlx::query(sql!(
+        "WITH ins AS (
+             INSERT INTO sandboxes (
+                 id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                 target_node_id, network_policy_generation, lifecycle_changed_at, placement_changed_at
+             )
+             SELECT gen_random_uuid(), $1, $2, 'k8s', 'started', 'on_node',
+                    $3, $3, 1, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours'
+               FROM generate_series(1, 1500)
+             RETURNING id
          )
          INSERT INTO sandbox_runtime_upgrade_dispatches (
-             sandbox_id, operation_id, attempt_id, node_id, target_state,
-             target_environment_ref, dispatched_at, settled_at, fence_epoch
+             sandbox_id, operation_id, attempt_id, node_id, execution_generation, target_state,
+             target_environment_ref, checkpoint_id, disk_backup_owed, fence_epoch, dispatched_at, settled_at
          )
-         SELECT id, gen_random_uuid(), 'uid-' || id::text, $4, 'started', $5,
-                NOW() - INTERVAL '1 hour',
-                CASE WHEN (row_number() OVER ()) <= 50 THEN NULL ELSE NOW() END, 0 FROM ins_sbx"
+         SELECT id, gen_random_uuid(), 'att-' || id::text, $3, 1,
+                'started', $4, gen_random_uuid(), FALSE, 0, clock_timestamp(), NULL
+           FROM ins"
     ))
     .bind(SEED_USER_ID)
     .bind(SEED_ORG_ID)
-    .bind(SubstrateKind::Kubernetes)
     .bind(node)
-    .bind(env('e').to_string())
+    .bind(env_ref('a').to_string())
     .execute(pool)
     .await?;
-    let tbls = [
-        "sandboxes",
-        "sandbox_k8s_executions",
-        "snapshots",
-        "sandbox_runtime_upgrade_dispatches",
-    ];
-    for tbl in tbls {
-        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {tbl}")))
-            .execute(pool)
-            .await?;
+
+    let p1 = seed_sbx(pool, SubstrateKind::Kubernetes, "suspended", None).await?;
+    set_age(pool, p1, 600, Some(-120), None).await?;
+    apply_dispatch(pool, p1, node, DispatchState::Settled).await?;
+
+    let p2 = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    set_age(pool, p2, 600, Some(-600), None).await?;
+    let (p2_snap, p2_art) = seed_snap(pool, p2, node, "full", "suspend", 0).await?;
+    let p2_att = SandboxActivationAttemptId::new();
+    seed_exec(
+        pool,
+        p2,
+        "running",
+        Some("10.0.0.50"),
+        Some((p2_att, false)),
+    )
+    .await?;
+
+    let evac = seed_sbx(pool, SubstrateKind::Kubernetes, "suspended", None).await?;
+    set_age(pool, evac, 600, None, Some("started")).await?;
+    seed_snap(pool, evac, node, "full", "suspend", 900).await?;
+
+    let evac_disk = seed_sbx(pool, SubstrateKind::Kubernetes, "stopped", None).await?;
+    set_age(pool, evac_disk, 600, None, Some("stopped")).await?;
+    seed_snap(pool, evac_disk, node, "disk", "stop", 900).await?;
+
+    let dir = seed_sbx(pool, SubstrateKind::Space, "restoring", None).await?;
+    set_age(pool, dir, 600, Some(-120), None).await?;
+
+    let f_un = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    seed_fence(pool, f_un, Some(Uuid::now_v7()), 5).await?;
+
+    let f_rev = seed_sbx(pool, SubstrateKind::Kubernetes, "suspended", None).await?;
+    set_age(pool, f_rev, 600, Some(-120), None).await?;
+    seed_fence(pool, f_rev, None, 2).await?;
+
+    let rev = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    set_age(pool, rev, 600, Some(300), None).await?;
+    seed_snap(pool, rev, node, "full", "suspend", 900).await?;
+
+    let unrest = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", None).await?;
+    set_age(pool, unrest, 600, None, None).await?;
+
+    let susp = seed_sbx(pool, SubstrateKind::Kubernetes, "suspending", Some(node)).await?;
+    set_age(pool, susp, 600, None, None).await?;
+
+    let pod = seed_sbx(pool, SubstrateKind::Kubernetes, "restoring", Some(node)).await?;
+    set_age(pool, pod, 600, Some(-120), None).await?;
+    seed_snap(pool, pod, node, "full", "suspend", 900).await?;
+
+    sqlx::query(sql!(
+        "VACUUM ANALYZE sandboxes, sandbox_runtime_upgrade_dispatches, sandbox_k8s_executions, snapshots, snapshot_storage_locations"
+    ))
+    .execute(pool)
+    .await?;
+
+    let age = PositiveDuration::new_panic(Duration::from_secs(60));
+    let ep = PositiveDuration::new_panic(Duration::from_secs(120));
+    let tok = Uuid::now_v7();
+    let mut cap = pool.acquire().await?;
+
+    macro_rules! check {
+        ($label:expr; $args:expr; $tx:ident => $ok:expr) => {{
+            cap.clear_cached_statements().await?;
+            let mut $tx = cap.begin().await?;
+            assert!($ok, "{} returned no candidate during capture", $label);
+            let (stmt, tys) = capture_last_guarded(&mut $tx, $label).await?;
+            $tx.rollback().await?;
+            verify_pk_plan(pool, $label, &stmt, &tys, $args).await?;
+        }};
     }
 
-    let (k8s, tok) = (SubstrateKind::Kubernetes.as_str(), Uuid::now_v7());
-    let rb = json!([rb_row(tr, att)]).to_string();
-    let st = json!([{"sandbox_id": tr.as_uuid(), "published_lifecycle": "started"}]).to_string();
-    let sp = json!([{"sandbox_id": tr.as_uuid(), "published_lifecycle": "stopped"}]).to_string();
-    let cp = json!([comp_row(tr, att)]).to_string();
+    let (u_p1, u_p2, u_ev, u_ed, u_dir) = (
+        p1.as_uuid(),
+        p2.as_uuid(),
+        evac.as_uuid(),
+        evac_disk.as_uuid(),
+        dir.as_uuid(),
+    );
+    let (u_fun, u_frev, u_rev, u_unr, u_susp, u_pod, u_nd) = (
+        f_un.as_uuid(),
+        f_rev.as_uuid(),
+        rev.as_uuid(),
+        unrest.as_uuid(),
+        susp.as_uuid(),
+        pod.as_uuid(),
+        node.as_uuid(),
+    );
+    let rb_j = json!([rb_row(p2, p2_att)]);
+    let sp_j = json!([sp_row(p2, p2_art)]);
+    let st_j = json!([{"sandbox_id": u_p2, "published_lifecycle": "started"}]);
+    let so_j = json!([{"sandbox_id": u_p2, "published_lifecycle": "stopped"}]);
+    let rl_j = json!([rel_row(p2, p2_att)]);
+    let fl_j = json!([{"sandbox_id": u_p2, "published_lifecycle": "failed"}]);
+    let sp_args = format!(
+        "'{u_nd}', '{sp_j}', '{}', '{}', '{}', '{}'",
+        PROJECTION_BINDS.recovery_receipt_kind.as_str(),
+        PROJECTION_BINDS.quarantine_source.as_str(),
+        PROJECTION_BINDS.exact_policy.as_str(),
+        PROJECTION_BINDS.exact_or_pre_quarantine_policy.as_str(),
+    );
+    let fin_args = format!(
+        "ARRAY['{u_p2}']::uuid[], ARRAY[FALSE], ARRAY['{}']::uuid[], ARRAY['full'], ARRAY['suspend'], ARRAY[1]::bigint[], ARRAY['uid-1'], ARRAY[FALSE], ARRAY['{}']::uuid[]",
+        p2_art.as_uuid(),
+        p2_art.as_uuid(),
+    );
 
-    let q_list_aged = sw::list_aged_transient_query(Life::Restoring);
-    let q_fail_aged = sw::fail_candidate_query(Life::Restoring, sw::FailGuard::Aged);
-    let q_rev = sw::revert_to_suspended_query();
-    let q_rev_lc = sw::revert_to_suspended_lifecycle_only_query();
-    let q_conv = sw::converge_restoring_query();
-    let q_list_ur = sw::list_unrestorable_restoring_query();
-    let q_fail_ur = sw::fail_unrestorable_restoring_query();
-    let q_obs_ur = sw::restoring_unrestorable_query();
-    let q_pub_st = ingest::converge_published_restoring_to_started_query();
-    let q_rel_cp = ingest::release_completed_activations_query();
-
-    let cases: [(&str, &str, &str, String); 20] = [
-        (
-            "P1 claim_user_restore",
-            "UUID,BIGINT,UUID,BIGINT,TEXT",
-            rl::CLAIM_USER_RESTORE_QUERY,
-            format!("'{ts}',60,'{tok}',60,NULL"),
-        ),
-        (
-            "P2 claim_markerless",
-            "UUID,BIGINT,UUID,BIGINT",
-            rl::CLAIM_MARKERLESS_RESTORING_LEASE_QUERY,
-            format!("'{tr}',60,'{tok}',60"),
-        ),
-        (
-            "claim_evacuation_restore",
-            "UUID,BIGINT,UUID,BIGINT,TEXT",
-            rl::CLAIM_EVACUATION_RESTORE_QUERY,
-            format!("'{ts}',60,'{tok}',60,'started'"),
-        ),
-        (
-            "direct::claim_restore",
-            "UUID,BIGINT,UUID",
-            direct::CLAIM_RESTORE_LEASE_QUERY,
-            format!("'{td}',60,'{tok}'"),
-        ),
-        (
-            "take_over_unsent",
-            "UUID",
-            rdf::TAKE_OVER_UNSENT_USER_RESTORE_FENCE_QUERY,
-            format!("'{tr}'"),
-        ),
-        (
-            "take_over_reverted",
-            "UUID,UUID,DOUBLE PRECISION",
-            rdf::TAKE_OVER_REVERTED_USER_RESTORE_FENCE_QUERY,
-            format!("'{ts}','{tok}',60.0"),
-        ),
-        (
-            "sweeper::list_aged_transient",
-            "TEXT,TEXT,BIGINT,BIGINT,TEXT,BIGINT",
-            &q_list_aged,
-            format!("'{k8s}','restoring',60,50,'{k8s}',120"),
-        ),
-        (
-            "sweeper::fail_aged_candidate",
-            "TEXT,TEXT,BIGINT,UUID",
-            &q_fail_aged,
-            format!("'{k8s}','restoring',60,'{tr}'"),
-        ),
-        (
-            "sweeper::revert_to_suspended",
-            "TEXT,TEXT,BIGINT,UUID,BIGINT,TEXT",
-            &q_rev,
-            format!("'{k8s}','restoring',60,'{tr}',120,'{k8s}'"),
-        ),
-        (
-            "sweeper::revert_lifecycle_only",
-            "TEXT,TEXT,BIGINT,UUID,BIGINT,TEXT",
-            &q_rev_lc,
-            format!("'{k8s}','restoring',60,'{tr}',120,'{k8s}'"),
-        ),
-        (
-            "sweeper::converge_restoring",
-            "TEXT,BIGINT,UUID,TEXT,TEXT",
-            &q_conv,
-            format!("'{k8s}',60,'{tr}','started','{k8s}'"),
-        ),
-        (
-            "sweeper::list_unrestorable",
-            "TEXT,BIGINT,BIGINT,TEXT",
-            &q_list_ur,
-            format!("'{k8s}',60,50,'{k8s}'"),
-        ),
-        (
-            "sweeper::fail_unrestorable",
-            "TEXT,BIGINT,UUID,TEXT",
-            &q_fail_ur,
-            format!("'{k8s}',60,'{tr}','{k8s}'"),
-        ),
-        (
-            "sweeper::restoring_unrestorable",
-            "UUID,BIGINT,UUID,TEXT",
-            &q_obs_ur,
-            format!("'{tr}',60,'{SEED_ORG_ID}','{k8s}'"),
-        ),
-        (
-            "lock_rollback_candidates",
-            "UUID,JSONB,TEXT,TEXT",
-            qr::LOCK_ACTIVATION_ROLLBACK_CANDIDATES,
-            format!("'{node}','{rb}'::jsonb,'activation_rollback','stopped'"),
-        ),
-        (
-            "converge_rollback(lock)",
-            "UUID,UUID",
-            q::CONVERGE_ACTIVATION_ROLLBACK_LOCK_QUERY,
-            format!("'{tr}','{node}'"),
-        ),
-        (
-            "converge_rollback(update)",
-            "UUID,UUID,TEXT,BOOLEAN,BOOLEAN",
-            q::CONVERGE_ACTIVATION_ROLLBACK_UPDATE_QUERY,
-            format!("'{tr}','{node}','suspended',true,false"),
-        ),
-        (
-            "ingest::converge_started",
-            "UUID,JSONB,TEXT,TEXT",
-            &q_pub_st,
-            format!("'{node}','{st}'::jsonb,'activation_completed','{k8s}'"),
-        ),
-        (
-            "ingest::converge_stopped",
-            "UUID,JSONB",
-            ingest::CONVERGE_PUBLISHED_STOPPED_QUERY,
-            format!("'{node}','{sp}'::jsonb"),
-        ),
-        (
-            "ingest::release_completed",
-            "UUID,JSONB,TEXT",
-            &q_rel_cp,
-            format!("'{node}','{cp}'::jsonb,'activation_completed'"),
-        ),
-    ];
-
-    let mut fails = Vec::new();
-    for (label, sig, q_sql, args) in cases {
-        for mode in MODES {
-            let plan = explain(pool, sig, q_sql, &args, mode).await?;
-            let mut scans = Vec::new();
-            collect_scans(&plan, &mut scans);
-            eprintln!("EXPLAIN [{label}] ({mode}) => {scans:?}");
-            if scans.is_empty() {
-                fails.push(format!("{label} ({mode}): missing dispatch probe"));
-            }
-            for (nt, idx, rows, loops) in scans {
-                let is_idx = nt == "Index Scan" || nt == "Index Only Scan";
-                let is_pk = idx.as_deref() == Some("sandbox_runtime_upgrade_dispatches_pkey");
-                let is_unsettled = idx.as_deref()
-                    == Some("sandbox_runtime_upgrade_dispatches_settled_dispatched_idx");
-                if !is_idx {
-                    fails.push(format!(
-                        "{label} ({mode}): {nt} idx={idx:?} rows={rows} loops={loops}"
-                    ));
-                } else if is_pk && rows > 1.0 {
-                    fails.push(format!("{label} ({mode}): PK probe rows/loop={rows} > 1"));
-                } else if is_unsettled && label.starts_with("sweeper::list_") {
-                    if rows > 50.0 {
-                        fails.push(format!("{label} ({mode}): unsettled idx rows={rows} > 50"));
-                    }
-                } else if !is_pk {
-                    fails.push(format!("{label} ({mode}): unexpected index {idx:?}"));
-                }
-            }
-        }
-    }
-    assert!(fails.is_empty(), "EXPLAIN failures:\n{}", fails.join("\n"));
+    check!("claim_user_restore_checked"; &format!("'{u_p1}', 60, '{tok}', 30, NULL"); tx =>
+        rl::claim_user_restore_checked(&mut tx, p1, 60, tok, 30, None).await?.is_some());
+    check!("claim_markerless_restoring_lease"; &format!("'{u_p2}', 60, '{tok}', 30"); tx =>
+        rl::claim_markerless_restoring_lease(&mut *tx, p2, 60, tok, 30).await?.is_some());
+    check!("claim_evacuation_restore_checked"; &format!("'{u_ev}', 60, NULL, 30, 'started'"); tx =>
+        rl::claim_evacuation_restore_checked(&mut tx, evac, 60, 30, Some(Life::Started)).await?.is_some());
+    check!("evacuation_restores::pending(true)"; ""; tx =>
+        !evacuation_restores::pending(&mut *tx, true).await?.is_empty());
+    check!("evacuation_restores::pending(false)"; ""; tx =>
+        !evacuation_restores::pending(&mut *tx, false).await?.is_empty());
+    check!("evacuation_restores::restore_eligible(snap)"; &format!("'{u_ev}'"); tx =>
+        evacuation_restores::restore_eligible(&mut *tx, evac, Life::Started).await? == Some(true));
+    check!("evacuation_restores::restore_eligible(disk)"; &format!("'{u_ed}'"); tx =>
+        evacuation_restores::restore_eligible(&mut *tx, evac_disk, Life::Stopped).await? == Some(true));
+    check!("direct::claim_restore_lease_checked"; &format!("'{u_dir}', 60, '{tok}'"); tx =>
+        direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
+    check!("direct::adopt_live_execution"; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space'"); tx =>
+        direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
+    check!("take_over_unsent_user_restore"; &format!("'{u_fun}'"); tx =>
+        rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, tok).await?.is_some());
+    check!("take_over_reverted_user_restore"; &format!("'{u_frev}', '{tok}', 60.0"); tx =>
+        rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, tok, 60).await?.is_some());
+    check!("sweeper::list_aged_transient(restoring+overdue)"; &format!("'{K8S}', 'restoring', 60, 100, '{K8S}', 120"); tx =>
+        !sw::list_aged_transient(&mut *tx, K8S, Life::Restoring, age, 100, Some(ep)).await?.is_empty());
+    check!("sweeper::list_aged_transient(suspending)"; &format!("'{K8S}', 'suspending', 60, 100, '{K8S}', NULL"); tx =>
+        !sw::list_aged_transient(&mut *tx, K8S, Life::Suspending, age, 100, None).await?.is_empty());
+    check!("sweeper::fail_aged_candidate(restoring)"; &format!("'{K8S}', 'restoring', 60, '{u_p2}'"); tx =>
+        sw::fail_aged_candidate(&mut *tx, p2, K8S, Life::Restoring, age, FailGuard::Aged).await?.is_some());
+    check!("sweeper::fail_aged_candidate(suspending)"; &format!("'{K8S}', 'suspending', 60, '{u_susp}'"); tx =>
+        sw::fail_aged_candidate(&mut *tx, susp, K8S, Life::Suspending, age, FailGuard::NoPendingReceipt).await?.is_some());
+    check!("sweeper::revert_to_suspended"; &format!("'{K8S}', 'restoring', 60, '{u_rev}', 120, '{K8S}'"); tx =>
+        sw::revert_to_suspended(&mut *tx, rev, K8S, Life::Restoring, age, Some(ep)).await?.is_some());
+    check!("sweeper::revert_to_suspended_lifecycle_only"; &format!("'{K8S}', 'restoring', 60, '{u_rev}', 120, '{K8S}'"); tx =>
+        sw::revert_to_suspended_lifecycle_only(&mut *tx, rev, K8S, Life::Restoring, age, Some(ep)).await?.is_some());
+    check!("sweeper::converge_restoring"; &format!("'{K8S}', 60, '{u_p2}', 'started', '{K8S}'"); tx =>
+        sw::converge_restoring(&mut *tx, p2, K8S, Life::Started, age).await?);
+    check!("sweeper::list_unrestorable_restoring"; &format!("'{K8S}', 60, 100, '{K8S}'"); tx =>
+        !sw::list_unrestorable_restoring(&mut *tx, K8S, age, 100).await?.is_empty());
+    check!("sweeper::fail_unrestorable_restoring"; &format!("'{K8S}', 60, '{u_unr}', '{K8S}'"); tx =>
+        sw::fail_unrestorable_restoring(&mut *tx, unrest, K8S, age).await?);
+    check!("drain::abandon_stale_resident_sandboxes"; &format!("'{u_nd}', 60, ARRAY['restoring']::text[]"); tx =>
+        !drain::abandon_stale_resident_sandboxes(&mut *tx, node, age, &["restoring"]).await?.is_empty());
+    check!("pod_tracking::recover_markerless"; &format!("'{u_pod}'"); tx => {
+        pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?;
+        true
+    });
+    check!("lock_activation_rollback_candidates"; &format!("'{u_nd}', '{rb_j}', 'activation_rollback', 'stopped'"); tx =>
+        !qr::lock_activation_rollback_candidates(&mut *tx, node, rb_j.clone(), SandboxTransitionReceiptKind::ActivationRollback, "stopped").await?.is_empty());
+    check!("retire_rolled_back_execution"; &format!("'{u_p2}', 1, 'suspended', '{}'", p2_att.as_uuid()); tx =>
+        qr::retire_rolled_back_execution(&mut *tx, p2, 1, "suspended", p2_att).await?);
+    check!("converge_activation_rollback"; &format!("'{u_p2}', '{u_nd}', 'stopped', TRUE, FALSE"); tx =>
+        q::converge_activation_rollback(&mut *tx, node, p2, TargetLc::Stopped, true).await?);
+    check!("lock_suspended_projection_candidates"; &sp_args; tx =>
+        !lock_suspended_projection_candidates(&mut *tx, node, sp_j.clone(), PROJECTION_BINDS).await?.is_empty());
+    check!("ready_suspend_projection::lock_candidates"; &format!("'{}'", p2_snap.as_uuid()); tx =>
+        !ready_suspend_projection::lock_candidates(&mut *tx, p2_snap).await?.is_empty());
+    check!("ingest::finalize_suspended_with_captures"; &fin_args; tx =>
+        !ingest::finalize_suspended_with_captures(&mut *tx, &[suspend_candidate(p2, p2_art)]).await?.is_empty());
+    check!("ingest::converge_published_restoring_to_started"; &format!("'{u_nd}', '{st_j}', 'activation_completed', '{K8S}'"); tx =>
+        !ingest::converge_published_restoring_to_started(&mut *tx, node, st_j.clone()).await?.is_empty());
+    check!("ingest::converge_published_stopped"; &format!("'{u_nd}', '{so_j}'"); tx =>
+        !ingest::converge_published_stopped(&mut *tx, node, so_j.clone()).await?.is_empty());
+    check!("ingest::release_completed_activations"; &format!("'{u_nd}', '{rl_j}', 'activation_completed'"); tx =>
+        !ingest::release_completed_activations(&mut *tx, node, rl_j.clone()).await?.is_empty());
+    check!("ingest::mark_published_failed"; &format!("'{u_nd}', '{fl_j}', '{K8S}'"); tx =>
+        !ingest::mark_published_failed(&mut *tx, node, fl_j.clone()).await?.is_empty());
+    check!("wake::complete_wake"; &format!("'{u_p2}', TRUE"); tx =>
+        wake::complete_wake(&mut *tx, p2, true).await?);
+    check!("wake::complete_redriven_wake"; &format!("'{u_p2}', '{K8S}'"); tx =>
+        wake::complete_redriven_wake(&mut *tx, p2).await?);
     Ok(())
 }

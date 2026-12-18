@@ -1221,6 +1221,12 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
                 AND {recoverable}
             )
             AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
             AND EXISTS (
                 SELECT 1 FROM nodes
                  WHERE id = $1
