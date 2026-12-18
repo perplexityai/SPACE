@@ -8,6 +8,7 @@ use std::time::Duration;
 use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
 use pplx_space_execution_spec::RuntimeKind;
 use pplx_space_node_runtime_core::runtime_inventory::{RuntimeInstallationRoot, RuntimeInventory};
+use pplx_space_rpc_contracts::artifact_backup_signals::NODE_MANAGER_SANDBOX_BUSY_MARKER;
 use pplx_space_sandbox_model::SandboxId;
 use tonic::Code;
 
@@ -26,6 +27,7 @@ use crate::service::tests::service_tests::{
 
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 const ATTEMPT_DISK_DISABLED: &str = "attempt-disk launch is disabled on this node";
+const SIMULATED_SUPERVISOR_FAILURE: &str = "simulated supervisor failure";
 
 type BoxRpc<'a> = Pin<Box<dyn Future<Output = Result<(), tonic::Status>> + 'a>>;
 
@@ -41,12 +43,63 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
+/// Pins the sole worker thread of a `max_blocking_threads(1)` Tokio runtime so
+/// subsequent `spawn_blocking` / `off_runtime` calls queue with their captured
+/// guards still held until `release()` (or drop on unwind).
+struct BlockingPoolBlocker {
+    release: Option<mpsc::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BlockingPoolBlocker {
+    async fn occupy() -> Self {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.await.expect("blocking worker never started");
+        Self {
+            release: Some(release_tx),
+            task: Some(task),
+        }
+    }
+
+    async fn release(mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.await.unwrap();
+        }
+    }
+}
+
+impl Drop for BlockingPoolBlocker {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn run_single_blocking_thread<F: Future<Output = ()>>(future: F) {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future);
+}
+
 struct TestCtx {
     svc: NodeManagerService,
     id: String,
     uid: u32,
     fence: ExecutionFence,
     calls: Arc<AtomicUsize>,
+    baseline_filesystem_permits: usize,
 }
 
 impl TestCtx {
@@ -74,6 +127,12 @@ impl TestCtx {
         if block_host_work {
             refuse_host_work(&mut svc).await;
         }
+        // `refuse_host_work` pins a cancelled `ArtifactWork` sentinel holding
+        // one `Filesystem` permit for the lifetime of `svc`.
+        let baseline_filesystem_permits = svc
+            .lifecycle_limiter
+            .snapshot(LifecycleMethod::Filesystem)
+            .0;
         let fence = bind_test_execution(&svc, &id);
         let uid = allocate_test_lease(&svc, &id).sandbox_uid;
         Self {
@@ -82,6 +141,7 @@ impl TestCtx {
             uid,
             fence,
             calls,
+            baseline_filesystem_permits,
         }
     }
 
@@ -93,11 +153,21 @@ impl TestCtx {
         scripted_in_process_client(SupervisorScript {
             launch: Some(Arc::new(move |_| {
                 if let Some((entered, release)) = pause.lock().unwrap().take() {
-                    let _ = entered.send(());
-                    let _ = release.recv_timeout(Duration::from_secs(10));
+                    entered
+                        .send(())
+                        .expect("test dropped launch rendezvous receiver");
+                    match release.recv_timeout(Duration::from_secs(10)) {
+                        Ok(()) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("timed out waiting for test to release parked LaunchSandbox");
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            panic!("test dropped launch release channel without releasing");
+                        }
+                    }
                 }
                 calls.fetch_add(1, Ordering::SeqCst);
-                Err(tonic::Status::unavailable("simulated supervisor failure"))
+                Err(tonic::Status::unavailable(SIMULATED_SUPERVISOR_FAILURE))
             })),
             ..Default::default()
         })
@@ -190,17 +260,12 @@ impl TestCtx {
             .map(drop)
     }
 
-    fn lifecycle_op(&self, is_launch: bool) -> (LifecycleMethod, Code, BoxRpc<'_>) {
+    fn lifecycle_op(&self, is_launch: bool) -> (LifecycleMethod, BoxRpc<'_>) {
         if is_launch {
-            (
-                LifecycleMethod::LaunchSandbox,
-                Code::Cancelled,
-                Box::pin(self.launch()),
-            )
+            (LifecycleMethod::LaunchSandbox, Box::pin(self.launch()))
         } else {
             (
                 LifecycleMethod::PrepareSandbox,
-                Code::NotFound,
                 Box::pin(self.prepare(None)),
             )
         }
@@ -221,19 +286,34 @@ impl TestCtx {
             .err()
             .expect("sandbox mutation claim should be busy");
         assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+        assert!(
+            err.message().contains(NODE_MANAGER_SANDBOX_BUSY_MARKER),
+            "{err:?}"
+        );
     }
 
     async fn assert_artifact_rpcs_unavailable(&self) {
-        for err in [
-            self.discard().await.unwrap_err(),
-            self.clone_attempt().await.unwrap_err(),
-            self.commit().await.unwrap_err(),
+        for (name, fut) in [
+            ("DiscardAttemptDisk", self.artifact_op(false)),
+            (
+                "CreateBtrfsSnapshot",
+                Box::pin(self.clone_attempt()) as BoxRpc<'_>,
+            ),
+            ("CommitAttemptDisk", self.artifact_op(true)),
         ] {
-            assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+            let err = tokio::time::timeout(Duration::from_secs(2), fut)
+                .await
+                .unwrap_or_else(|_| panic!("{name} hung instead of failing fast while busy"))
+                .unwrap_err();
+            assert_eq!(err.code(), Code::Unavailable, "{name}: {err:?}");
+            assert!(
+                err.message().contains(NODE_MANAGER_SANDBOX_BUSY_MARKER),
+                "{name}: {err:?}"
+            );
         }
     }
 
-    async fn assert_guards_released(&self) {
+    async fn assert_guards_released(&self, sandbox_id: &SandboxId) {
         drop(self.artifact_lock().await.try_lock().unwrap());
         drop(
             self.svc
@@ -242,7 +322,35 @@ impl TestCtx {
                 .try_write()
                 .unwrap(),
         );
+        drop(
+            NodeManagerService::sandbox_cgroup_family_lock(
+                &self.svc.sandbox_vm_cgroup_locks,
+                &self.id,
+            )
+            .await
+            .try_lock()
+            .unwrap(),
+        );
+        drop(
+            self.svc
+                .sandbox_device_stack_lock(sandbox_id)
+                .await
+                .try_lock()
+                .unwrap(),
+        );
         drop(self.svc.claim_sandbox_mutation(&self.id).unwrap());
+        for method in LifecycleMethod::ALL {
+            let expected = if *method == LifecycleMethod::Filesystem {
+                (self.baseline_filesystem_permits, 0)
+            } else {
+                (0, 0)
+            };
+            assert_eq!(
+                self.svc.lifecycle_limiter.snapshot(*method),
+                expected,
+                "leaked lifecycle permit for {method:?}"
+            );
+        }
     }
 }
 
@@ -252,17 +360,15 @@ async fn poll_until_parked<T>(
     request: &mut Pin<Box<impl Future<Output = T> + ?Sized>>,
     parked: impl Fn() -> bool,
 ) {
-    let reach = std::future::poll_fn(|cx| {
-        assert!(
-            Future::poll(request.as_mut(), cx).is_pending(),
-            "request completed before reaching the held guard"
-        );
-        if parked() {
-            return Poll::Ready(());
+    let reach = async {
+        loop {
+            assert_pending(request).await;
+            if parked() {
+                return;
+            }
+            tokio::task::yield_now().await;
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    });
+    };
     tokio::time::timeout(Duration::from_secs(10), reach)
         .await
         .expect("never reached held guard");
@@ -279,12 +385,18 @@ async fn assert_pending<T>(request: &mut Pin<Box<impl Future<Output = T> + ?Size
     .await;
 }
 
-async fn finish_err(request: BoxRpc<'_>, expected: Code) {
+async fn finish_err(request: BoxRpc<'_>, expected: Code) -> tonic::Status {
     let err = tokio::time::timeout(Duration::from_secs(10), request)
         .await
         .expect("request stayed stuck after guard dropped")
         .unwrap_err();
     assert_eq!(err.code(), expected, "{err:?}");
+    err
+}
+
+async fn finish_err_exact(request: BoxRpc<'_>, expected: Code, message: &str) {
+    let err = finish_err(request, expected).await;
+    assert_eq!(err.message(), message, "{err:?}");
 }
 
 /// Pins mutual exclusion across `DiscardAttemptDisk`, `CommitAttemptDisk`, and
@@ -297,72 +409,103 @@ async fn finish_err(request: BoxRpc<'_>, expected: Code) {
 /// Lock lifetime is verified deterministically without sleeps:
 /// - `CreateBtrfsSnapshot` is parked on `sandbox_device_stack_lock` while
 ///   holding both `run_artifact_mutation` and the `lock_sandbox_cgroups` write
-///   lock, with live `try_lock` probes and competing RPCs in flight.
-/// - `DiscardAttemptDisk` and `CommitAttemptDisk` have no post-`lock_sandbox_cgroups`
-///   async seam without production hooks (they move `gate` directly into
-///   `off_runtime` at `attempt_discard.rs:168` and `commit_exchange.rs:1010`),
-///   so each is parked on `lock_sandbox_cgroups` while its outer guards are
-///   verified against competing RPCs and `try_lock` probes.
-#[tokio::test]
-async fn exclusivity_discard_commit_and_create_btrfs_snapshot() {
-    let (_rt, paths) = installed_runtime();
-    let sandbox_id = SandboxId::new();
-    let id = sandbox_id.to_string();
-    let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-
-    // Outer layer: holding either guard refuses all three handlers immediately.
-    let artifacts = ctx.artifact_lock().await;
-    {
-        let _guard = artifacts.lock_owned().await;
-        ctx.assert_artifact_rpcs_unavailable().await;
-    }
-    {
-        let _mutation = ctx.svc.claim_sandbox_mutation(&id).unwrap();
-        ctx.assert_artifact_rpcs_unavailable().await;
-    }
-
-    // CreateBtrfsSnapshot parked on `sandbox_device_stack_lock` while holding
-    // `run_artifact_mutation` AND the `lock_sandbox_cgroups` write lock.
-    {
+///   lock, with live `try_lock` probes and bounded competing RPCs in flight.
+/// - `DiscardAttemptDisk` and `CommitAttemptDisk` are parked at `off_runtime`
+///   dispatch (`attempt_discard.rs:168`, `commit_exchange.rs:1010`,
+///   `cleanup_helpers.rs:94-105`) by occupying the sole blocking worker of a
+///   `max_blocking_threads(1)` runtime until `device_op_tasks.len()` grows by
+///   2, proving `gate` is acquired and still held when the blocking closure is
+///   queued (dropping `gate` inside the blocking closure once it begins
+///   executing still isn't covered without a production hook).
+#[test]
+fn exclusivity_discard_commit_and_create_btrfs_snapshot() {
+    run_single_blocking_thread(async {
+        let (_rt, paths) = installed_runtime();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
         let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-        let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
-        let artifacts = ctx.artifact_lock().await;
-        let dev = ctx
-            .svc
-            .sandbox_device_stack_lock(&sandbox_id)
-            .await
-            .lock_owned()
-            .await;
-        let mut clone_req: BoxRpc<'_> = Box::pin(ctx.clone_attempt());
-        poll_until_parked(&mut clone_req, || gate.try_read().is_err()).await;
-        artifacts.try_lock().unwrap_err();
-        ctx.assert_mutation_busy();
-        assert!(ctx.svc.pool.try_claim_sandbox_work(&id).is_none());
-        ctx.assert_artifact_rpcs_unavailable().await;
-        assert_pending(&mut clone_req).await;
-        ctx.svc.artifact_work_cancel.cancel();
-        drop(dev);
-        finish_err(clone_req, Code::Cancelled).await;
-        ctx.assert_guards_released().await;
-    }
 
-    // Inner layer: holding `lock_sandbox_cgroups` parks Discard and Commit
-    // after they acquire `run_artifact_mutation`.
-    for is_commit in [false, true] {
-        let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+        // Outer layer: holding either guard refuses all three handlers immediately.
         let artifacts = ctx.artifact_lock().await;
-        let gate = ctx.svc.lock_sandbox_cgroups(&id).await;
-        let mut req = ctx.artifact_op(is_commit);
-        poll_until_parked(&mut req, || artifacts.try_lock().is_err()).await;
-        ctx.assert_mutation_busy();
-        assert!(ctx.svc.pool.try_claim_sandbox_work(&id).is_none());
-        ctx.assert_artifact_rpcs_unavailable().await;
-        assert_pending(&mut req).await;
-        ctx.svc.artifact_work_cancel.cancel();
-        drop(gate);
-        finish_err(req, Code::Cancelled).await;
-        ctx.assert_guards_released().await;
-    }
+        {
+            let _guard = artifacts.lock_owned().await;
+            ctx.assert_artifact_rpcs_unavailable().await;
+        }
+        {
+            let _mutation = ctx.svc.claim_sandbox_mutation(&id).unwrap();
+            ctx.assert_artifact_rpcs_unavailable().await;
+        }
+
+        // CreateBtrfsSnapshot parked on `sandbox_device_stack_lock` while holding
+        // `run_artifact_mutation` AND the `lock_sandbox_cgroups` write lock.
+        {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
+            let artifacts = ctx.artifact_lock().await;
+            let dev = ctx
+                .svc
+                .sandbox_device_stack_lock(&sandbox_id)
+                .await
+                .lock_owned()
+                .await;
+            let mut clone_req: BoxRpc<'_> = Box::pin(ctx.clone_attempt());
+            poll_until_parked(&mut clone_req, || gate.try_read().is_err()).await;
+            artifacts.try_lock().unwrap_err();
+            ctx.assert_mutation_busy();
+            assert!(ctx.svc.pool.try_claim_sandbox_work(&id).is_none());
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut clone_req).await;
+            ctx.svc.artifact_work_cancel.cancel();
+            drop(dev);
+            finish_err(clone_req, Code::Cancelled).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
+
+        // Discard and Commit parked at `off_runtime` dispatch (blocking pool
+        // occupied): `device_op_tasks.len()` grows by 2 (`run_artifact_mutation`
+        // + `off_runtime`), proving `lock_sandbox_cgroups` write lock was taken
+        // and remains held across dispatch.
+        for is_commit in [false, true] {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
+            let artifacts = ctx.artifact_lock().await;
+            let base_tasks = ctx.svc.device_op_tasks.len();
+            let blocker = BlockingPoolBlocker::occupy().await;
+            let mut req = ctx.artifact_op(is_commit);
+            poll_until_parked(&mut req, || ctx.svc.device_op_tasks.len() >= base_tasks + 2).await;
+            gate.try_read()
+                .expect_err("cgroup write lock must be held across off_runtime dispatch");
+            artifacts.try_lock().unwrap_err();
+            ctx.assert_mutation_busy();
+            assert!(ctx.svc.pool.try_claim_sandbox_work(&id).is_none());
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut req).await;
+            ctx.svc.artifact_work_cancel.cancel();
+            blocker.release().await;
+            finish_err(req, Code::Cancelled).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
+
+        // Inner layer contention: holding `lock_sandbox_cgroups` parks Discard
+        // and Commit after `run_artifact_mutation` and before `off_runtime`.
+        for is_commit in [false, true] {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let artifacts = ctx.artifact_lock().await;
+            let base_tasks = ctx.svc.device_op_tasks.len();
+            let gate = ctx.svc.lock_sandbox_cgroups(&id).await;
+            let mut req = ctx.artifact_op(is_commit);
+            poll_until_parked(&mut req, || artifacts.try_lock().is_err()).await;
+            assert_eq!(ctx.svc.device_op_tasks.len(), base_tasks + 1);
+            ctx.assert_mutation_busy();
+            assert!(ctx.svc.pool.try_claim_sandbox_work(&id).is_none());
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut req).await;
+            ctx.svc.artifact_work_cancel.cancel();
+            drop(gate);
+            finish_err(req, Code::Cancelled).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
+    });
 }
 
 /// Pins mutual exclusion between artifact mutations (`DiscardAttemptDisk`,
@@ -372,87 +515,169 @@ async fn exclusivity_discard_commit_and_create_btrfs_snapshot() {
 ///   `wait_for_sandbox_work` (`launch_prepare.rs:311, 885`, `service.rs:700-713`);
 /// - inner cgroup gate: `lock_sandbox_cgroups` write lock (`service.rs:594-599`)
 ///   vs `lock_sandbox_vm_cgroup_launch` read lock (`launch_prepare.rs:67, 379`,
-///   `service.rs:601-615`).
-#[tokio::test]
-async fn exclusivity_discard_and_prepare_or_launch() {
-    let (_rt, paths) = installed_runtime();
-    let sandbox_id = SandboxId::new();
-    let id = sandbox_id.to_string();
+///   `service.rs:601-615`);
+/// - post-family-lock seam: `PrepareSandbox` parked inside `resolve_clone_dir`
+///   (`launch_source.rs:290`) via `max_blocking_threads(1)`, proving the cgroup
+///   read lock and VM-family mutex stay held across clone-dir resolution.
+#[test]
+fn exclusivity_discard_and_prepare_or_launch() {
+    run_single_blocking_thread(async {
+        let (_rt, paths) = installed_runtime();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
 
-    // Prepare / Launch parked on `sandbox_vm_cgroup_locks` while holding both
-    // `wait_for_sandbox_work` and the cgroup gate read lock.
-    for is_launch in [false, true] {
-        let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-        let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
-        let family =
-            NodeManagerService::sandbox_cgroup_family_lock(&ctx.svc.sandbox_vm_cgroup_locks, &id)
-                .await
-                .lock_owned()
-                .await;
-        let (method, expected, mut req) = ctx.lifecycle_op(is_launch);
-        poll_until_parked(&mut req, || gate.try_write().is_err()).await;
-        assert_eq!(ctx.svc.lifecycle_limiter.snapshot(method), (1, 0));
-        ctx.assert_mutation_busy();
-        ctx.assert_artifact_rpcs_unavailable().await;
-        assert_pending(&mut req).await;
-        drop(family);
-        finish_err(req, expected).await;
-        ctx.assert_guards_released().await;
-    }
-
-    // Real parked `CreateBtrfsSnapshot` (holding outer mutation claim + inner
-    // cgroup write lock) blocks Prepare and Launch before permit acquisition.
-    for is_launch in [false, true] {
-        let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-        let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
-        let dev = ctx
-            .svc
-            .sandbox_device_stack_lock(&sandbox_id)
+        // Prepare / Launch parked on `sandbox_vm_cgroup_locks` while holding both
+        // `wait_for_sandbox_work` and the cgroup gate read lock. Closing the
+        // attempt-disk gate while parked makes post-release refusal host-independent.
+        for is_launch in [false, true] {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
+            let family = NodeManagerService::sandbox_cgroup_family_lock(
+                &ctx.svc.sandbox_vm_cgroup_locks,
+                &id,
+            )
             .await
             .lock_owned()
             .await;
-        let mut clone_req: BoxRpc<'_> = Box::pin(ctx.clone_attempt());
-        poll_until_parked(&mut clone_req, || gate.try_read().is_err()).await;
-        let (method, expected, mut req) = ctx.lifecycle_op(is_launch);
-        assert_pending(&mut req).await;
-        assert_eq!(ctx.svc.lifecycle_limiter.snapshot(method), (0, 0));
-        ctx.svc.artifact_work_cancel.cancel();
-        drop(dev);
-        finish_err(clone_req, Code::Cancelled).await;
-        finish_err(req, expected).await;
-        ctx.assert_guards_released().await;
-    }
+            let (method, mut req) = ctx.lifecycle_op(is_launch);
+            poll_until_parked(&mut req, || gate.try_write().is_err()).await;
+            assert_eq!(ctx.svc.lifecycle_limiter.snapshot(method), (1, 0));
+            ctx.assert_mutation_busy();
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut req).await;
+            ctx.svc.attempt_disk_gate.set_open(false);
+            drop(family);
+            finish_err_exact(req, Code::FailedPrecondition, ATTEMPT_DISK_DISABLED).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
 
-    // Inner read lock -> Discard & Commit; inner write lock -> Prepare & Launch.
-    for is_commit in [false, true] {
-        let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-        let artifacts = ctx.artifact_lock().await;
-        let vm_guard = ctx.svc.lock_sandbox_vm_cgroup_launch(&id).await;
-        let mut req = ctx.artifact_op(is_commit);
-        poll_until_parked(&mut req, || artifacts.try_lock().is_err()).await;
-        ctx.assert_artifact_rpcs_unavailable().await;
-        assert_pending(&mut req).await;
-        ctx.svc.artifact_work_cancel.cancel();
-        drop(vm_guard);
-        finish_err(req, Code::Cancelled).await;
-        ctx.assert_guards_released().await;
-    }
-    for is_launch in [false, true] {
-        let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-        let gate = ctx.svc.lock_sandbox_cgroups(&id).await;
-        let (method, expected, mut req) = ctx.lifecycle_op(is_launch);
-        poll_until_parked(&mut req, || {
-            ctx.svc.lifecycle_limiter.snapshot(method).0 == 1
-        })
-        .await;
-        ctx.assert_mutation_busy();
-        ctx.assert_artifact_rpcs_unavailable().await;
-        assert_pending(&mut req).await;
-        drop(gate);
-        finish_err(req, expected).await;
-        ctx.assert_guards_released().await;
-        assert_eq!(ctx.calls.load(Ordering::SeqCst), 0);
-    }
+        // Prepare parked AFTER the VM-family lock inside `resolve_clone_dir`
+        // (`launch_source.rs:290`) using the occupied single blocking worker:
+        // first park Prepare on `family` so `runtime_inventory()` finishes its
+        // own `spawn_blocking` check (`service.rs:511`), then occupy the sole
+        // blocking worker and release `family` so Prepare enters
+        // `resolve_clone_dir` while holding `gate` + `family`.
+        {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
+            let family = NodeManagerService::sandbox_cgroup_family_lock(
+                &ctx.svc.sandbox_vm_cgroup_locks,
+                &id,
+            )
+            .await;
+            let family_guard = family.clone().lock_owned().await;
+            let mut req: BoxRpc<'_> = Box::pin(ctx.prepare(None));
+            poll_until_parked(&mut req, || gate.try_write().is_err()).await;
+            let blocker = BlockingPoolBlocker::occupy().await;
+            drop(family_guard);
+            poll_until_parked(&mut req, || family.try_lock().is_err()).await;
+            family
+                .try_lock()
+                .expect_err("VM-family lock must be held across resolve_clone_dir");
+            gate.try_write()
+                .expect_err("cgroup read lock must be held across resolve_clone_dir");
+            assert_eq!(
+                ctx.svc
+                    .lifecycle_limiter
+                    .snapshot(LifecycleMethod::PrepareSandbox),
+                (1, 0)
+            );
+            ctx.assert_mutation_busy();
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut req).await;
+            blocker.release().await;
+            let err = tokio::time::timeout(Duration::from_secs(10), req)
+                .await
+                .expect("PrepareSandbox stayed stuck after blocking pool released")
+                .unwrap_err();
+            // `resolve_clone_dir` (`launch_source.rs:291`) opens the sandbox
+            // dir after the attempt-disk gate check: hosts with `/space` report
+            // `NotFound` (`trusted_paths.rs:117`); hosts without `/space` report
+            // `FailedPrecondition` (`trusted_paths.rs:21, 94`).
+            match err.code() {
+                Code::NotFound => assert_eq!(
+                    err.message(),
+                    "privileged directory component is absent",
+                    "{err:?}"
+                ),
+                Code::FailedPrecondition => assert!(
+                    err.message()
+                        .starts_with("unsafe or unavailable privileged path:"),
+                    "{err:?}"
+                ),
+                other => panic!("unexpected resolve_clone_dir status {other:?}: {err:?}"),
+            }
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
+
+        // Real parked `CreateBtrfsSnapshot` (holding outer mutation claim + inner
+        // cgroup write lock) blocks Prepare and Launch before permit acquisition
+        // and before `run_owned_operation` spawns on `device_op_tasks` (`service.rs:735-748`).
+        for is_launch in [false, true] {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
+            let dev = ctx
+                .svc
+                .sandbox_device_stack_lock(&sandbox_id)
+                .await
+                .lock_owned()
+                .await;
+            let mut clone_req: BoxRpc<'_> = Box::pin(ctx.clone_attempt());
+            poll_until_parked(&mut clone_req, || gate.try_read().is_err()).await;
+            let tasks_while_clone_parked = ctx.svc.device_op_tasks.len();
+            let (method, mut req) = ctx.lifecycle_op(is_launch);
+            assert_pending(&mut req).await;
+            assert_eq!(ctx.svc.lifecycle_limiter.snapshot(method), (0, 0));
+            assert_eq!(
+                ctx.svc.device_op_tasks.len(),
+                tasks_while_clone_parked,
+                "Prepare/Launch spawned an owned task while mutation claim was held"
+            );
+            ctx.svc.attempt_disk_gate.set_open(false);
+            drop(dev);
+            finish_err_exact(clone_req, Code::FailedPrecondition, ATTEMPT_DISK_DISABLED).await;
+            finish_err_exact(req, Code::FailedPrecondition, ATTEMPT_DISK_DISABLED).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
+
+        // Inner read lock -> Discard & Commit (proves write-preferring waiter
+        // queues on `gate` via `gate.try_read().is_err()` while read guard is held).
+        for is_commit in [false, true] {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
+            let artifacts = ctx.artifact_lock().await;
+            let vm_guard = ctx.svc.lock_sandbox_vm_cgroup_launch(&id).await;
+            drop(gate.try_read().unwrap());
+            let mut req = ctx.artifact_op(is_commit);
+            poll_until_parked(&mut req, || gate.try_read().is_err()).await;
+            artifacts.try_lock().unwrap_err();
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut req).await;
+            ctx.svc.artifact_work_cancel.cancel();
+            drop(vm_guard);
+            finish_err(req, Code::Cancelled).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+        }
+
+        // Inner write lock -> Prepare & Launch.
+        for is_launch in [false, true] {
+            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
+            let gate = ctx.svc.lock_sandbox_cgroups(&id).await;
+            let (method, mut req) = ctx.lifecycle_op(is_launch);
+            poll_until_parked(&mut req, || {
+                ctx.svc.lifecycle_limiter.snapshot(method).0 == 1
+            })
+            .await;
+            ctx.assert_mutation_busy();
+            ctx.assert_artifact_rpcs_unavailable().await;
+            assert_pending(&mut req).await;
+            ctx.svc.attempt_disk_gate.set_open(false);
+            drop(gate);
+            finish_err_exact(req, Code::FailedPrecondition, ATTEMPT_DISK_DISABLED).await;
+            ctx.assert_guards_released(&sandbox_id).await;
+            assert_eq!(ctx.calls.load(Ordering::SeqCst), 0);
+        }
+    });
 }
 
 /// Pins coordinator requirement (a) for the attempt-disk gate: when
@@ -495,7 +720,7 @@ mod privileged_btrfs {
     use pplx_space_sandbox_model::SandboxId;
     use tonic::Code;
 
-    use super::{ATTEMPT, TestCtx};
+    use super::{ATTEMPT, SIMULATED_SUPERVISOR_FAILURE, TestCtx};
     use crate::proto::{AttemptDiskState, InspectAttemptDiskRequest};
     use crate::service::artifact_fs::{self, btrfs};
     use crate::service::commit_exchange::{
@@ -514,29 +739,57 @@ mod privileged_btrfs {
         rootfs_owner_mode: (u32, u32, u32),
     }
 
+    /// Resolves the disposable btrfs fixture root for privileged tests:
+    /// checks root first, prefers `SPACE_NODEMGR_TEST_BTRFS_DIR` and falls
+    /// back to `SPACE_NOCOW_TEST_BTRFS_DIR`, verifies the resolved directory
+    /// is on btrfs (`BTRFS_SUPER_MAGIC`, failing closed whether `REQUIRE` is
+    /// set or not), and honors `SPACE_CI_REQUIRE_TEST_PRIVILEGE` when neither
+    /// env var is set.
+    fn btrfs_fixture_dir() -> Option<PathBuf> {
+        if !pplx_space_test_env::root_or_skip("run privileged attempt-disk continuity tests") {
+            return None;
+        }
+        let picked = ["SPACE_NODEMGR_TEST_BTRFS_DIR", "SPACE_NOCOW_TEST_BTRFS_DIR"]
+            .into_iter()
+            .find_map(|var| {
+                std::env::var_os(var)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (var, PathBuf::from(value)))
+            });
+        let Some((var, root)) = picked else {
+            let required = std::env::var_os(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE)
+                .is_some_and(|value| !value.is_empty() && value != "0");
+            assert!(
+                !required,
+                "CI must provide SPACE_NODEMGR_TEST_BTRFS_DIR or SPACE_NOCOW_TEST_BTRFS_DIR when {} is set",
+                pplx_space_test_env::REQUIRE_TEST_PRIVILEGE,
+            );
+            eprintln!(
+                "SKIPPED: set SPACE_NODEMGR_TEST_BTRFS_DIR or SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs dir"
+            );
+            return None;
+        };
+        let fs_type = nix::sys::statfs::statfs(&root)
+            .unwrap_or_else(|err| panic!("statfs {var}={}: {err}", root.display()))
+            .filesystem_type();
+        assert_eq!(
+            fs_type,
+            nix::sys::statfs::BTRFS_SUPER_MAGIC,
+            "{var}={} is not on btrfs (f_type={fs_type:?}, expected BTRFS_SUPER_MAGIC)",
+            root.display(),
+        );
+        Some(root)
+    }
+
     /// Runs `body` inside a private mount namespace where `/space/cache` is
-    /// bind-mounted from a disposable tempdir under `SPACE_NODEMGR_TEST_BTRFS_DIR`
-    /// and `/space/run` lives on a private tmpfs. Fails closed when
-    /// `SPACE_CI_REQUIRE_TEST_PRIVILEGE` is set to anything other than empty or `0`.
+    /// bind-mounted from a fresh tempdir under `btrfs_fixture_dir()` and
+    /// `/space/run` lives on a private tmpfs.
     fn run_in_btrfs_namespace<F, Fut>(body: F)
     where
         F: FnOnce(NamespaceHarness) -> Fut + Send,
         Fut: std::future::Future<Output = ()>,
     {
-        if !pplx_space_test_env::root_or_skip("run privileged attempt-disk continuity tests") {
-            return;
-        }
-        let Some(btrfs_root) =
-            std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR").filter(|value| !value.is_empty())
-        else {
-            let required = std::env::var_os(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE)
-                .is_some_and(|value| !value.is_empty() && value != "0");
-            assert!(
-                !required,
-                "CI must provide SPACE_NODEMGR_TEST_BTRFS_DIR when {} is set",
-                pplx_space_test_env::REQUIRE_TEST_PRIVILEGE,
-            );
-            eprintln!("SKIPPED: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs dir");
+        let Some(btrfs_root) = btrfs_fixture_dir() else {
             return;
         };
         let cache_temp = tempfile::tempdir_in(btrfs_root).unwrap();
@@ -566,7 +819,7 @@ mod privileged_btrfs {
         unshare(CloneFlags::CLONE_NEWNS).unwrap();
         let none: Option<&str> = None;
         mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none).unwrap();
-        // Stage outside `/space` before overmounting `/space` so `SPACE_NODEMGR_TEST_BTRFS_DIR`
+        // Stage outside `/space` before overmounting `/space` so the fixture root
         // works even when it lives under `/space/cache` (as in `with-nocow-test-filesystem.sh`).
         let stage = tempfile::tempdir().unwrap();
         bind(cache_backing, stage.path());
@@ -626,8 +879,16 @@ mod privileged_btrfs {
         paths
     }
 
+    fn expected_supervisor_failure_message() -> String {
+        format!(
+            "runtime-supervisor launch failed: {}",
+            tonic::Status::unavailable(SIMULATED_SUPERVISOR_FAILURE)
+        )
+    }
+
     struct NamespaceHarness {
         ctx: TestCtx,
+        sandbox_id: SandboxId,
         disk: AttemptDisk,
         runtime_root: PathBuf,
     }
@@ -656,7 +917,8 @@ mod privileged_btrfs {
         async fn new() -> Self {
             let runtime_root = PathBuf::from("/space/cache/test-runtime");
             let runtime_paths = runtime_paths_in(&runtime_root, true);
-            let id = SandboxId::new().to_string();
+            let sandbox_id = SandboxId::new();
+            let id = sandbox_id.to_string();
             let disk = AttemptDisk::parse(&id, ATTEMPT).unwrap();
             let sandbox_dir = PathBuf::from(disk.sandbox_dir());
             fs::create_dir_all(&sandbox_dir).unwrap();
@@ -666,12 +928,16 @@ mod privileged_btrfs {
             fs::create_dir(sandbox_dir.join("snapshots")).unwrap();
             Self {
                 ctx: TestCtx::new(id, runtime_paths, true, false).await,
+                sandbox_id,
                 disk,
                 runtime_root,
             }
         }
 
-        async fn restarted(&self) -> TestCtx {
+        /// Builds a fresh `NodeManagerService` over the retained on-disk
+        /// btrfs and jail state (in-memory service rebind, not a full process
+        /// restart).
+        async fn fresh_service(&self) -> TestCtx {
             let paths = runtime_paths_in(&self.runtime_root, false);
             TestCtx::new(self.ctx.id.clone(), paths, true, false).await
         }
@@ -732,7 +998,11 @@ mod privileged_btrfs {
             self.clone_and_stage_config().await;
             let err = self.ctx.launch().await.unwrap_err();
             assert_eq!(err.code(), Code::Internal, "{err:?}");
-            assert!(err.message().contains("simulated supervisor failure"));
+            assert_eq!(
+                err.message(),
+                expected_supervisor_failure_message(),
+                "{err:?}"
+            );
             assert_eq!(self.ctx.calls.load(Ordering::SeqCst), 1);
             assert!(booted_files_at(&self.jail_root()).unwrap().is_some());
         }
@@ -745,14 +1015,15 @@ mod privileged_btrfs {
     }
 
     /// Pins mid-launch lock lifetime AND post-launch bound-jail discard refusal
-    /// across node-manager restart:
+    /// on both the original service and a fresh `NodeManagerService` over
+    /// retained filesystem state (in-memory rebind, not a process restart):
     /// 1. While `LaunchSandbox` is parked inside the supervisor after real
     ///    attempt-clone bind-mounting, it holds both its outer work claim and
     ///    inner cgroup read lock, refusing `DiscardAttemptDisk`,
     ///    `CommitAttemptDisk`, and `CreateBtrfsSnapshot` with `Unavailable`.
     /// 2. Once `LaunchSandbox` exits (no live VM, jail still bound),
     ///    `DiscardAttemptDisk` refuses (`FailedPrecondition` / `PENDING_BOOTED`)
-    ///    on both original and restarted `NodeManagerService` instances,
+    ///    on both the original and fresh `NodeManagerService` instances,
     ///    preserving the clone and `instance/`. After jail teardown, discard
     ///    succeeds.
     #[test]
@@ -788,22 +1059,30 @@ mod privileged_btrfs {
                 .unwrap()
                 .unwrap_err();
             assert_eq!(err.code(), Code::Internal, "{err:?}");
-            assert!(err.message().contains("simulated supervisor failure"));
+            assert_eq!(
+                err.message(),
+                expected_supervisor_failure_message(),
+                "{err:?}"
+            );
             assert_eq!(h.ctx.calls.load(Ordering::SeqCst), 1);
             assert!(booted_files_at(&h.jail_root()).unwrap().is_some());
-            h.ctx.assert_guards_released().await;
+            h.ctx.assert_guards_released(&h.sandbox_id).await;
 
-            let restarted = h.restarted().await;
-            for ctx in [&h.ctx, &restarted] {
+            let expected_pending_booted = format!(
+                "PENDING_BOOTED: attempt disk {} holds the jail's rootfs",
+                h.disk.snapshot_name()
+            );
+            let fresh = h.fresh_service().await;
+            for ctx in [&h.ctx, &fresh] {
                 let err = ctx.discard().await.unwrap_err();
                 assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-                assert!(err.message().contains("PENDING_BOOTED"), "{err:?}");
+                assert_eq!(err.message(), expected_pending_booted, "{err:?}");
                 assert_eq!(fs::read(h.clone_rootfs()).unwrap(), b"E1");
                 assert_eq!(h.instance_state(), instance_before);
             }
 
             h.teardown_jail();
-            assert!(restarted.discard().await.unwrap());
+            assert!(fresh.discard().await.unwrap());
             assert!(!Path::new(&h.disk.clone_dir()).exists());
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E0");
             assert_eq!(h.instance_state(), instance_before);
@@ -853,12 +1132,13 @@ mod privileged_btrfs {
         });
     }
 
-    /// Pins the inspect-to-discard race across a node-manager restart
-    /// (`attempt_discard.rs:37-60`): if a commit exchange (`commit_exchange.rs:71-95`)
-    /// lands after `InspectAttemptDisk` reported `Pending` and before a restarted
-    /// node-manager handles `DiscardAttemptDisk`, discard refuses
-    /// (`FailedPrecondition` with `COMMITTED`) and deletes neither the committed
-    /// `instance/` nor the displaced origin snapshot.
+    /// Pins the inspect-to-discard race across a fresh `NodeManagerService`
+    /// over retained filesystem state (`attempt_discard.rs:64-74`): if a commit
+    /// exchange (`commit_exchange.rs:71-95`) lands after `InspectAttemptDisk`
+    /// reported `Pending` and before a fresh `NodeManagerService` (in-memory
+    /// rebind, not a process restart) handles `DiscardAttemptDisk`, discard
+    /// refuses (`FailedPrecondition` with `COMMITTED`) and deletes neither the
+    /// committed `instance/` nor the displaced origin snapshot.
     #[test]
     fn inspect_to_discard_race_with_intervening_commit_refuses_discard_and_preserves_disk() {
         run_in_btrfs_namespace(|h| async move {
@@ -889,18 +1169,20 @@ mod privileged_btrfs {
             let committed_state = h.instance_state();
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E1");
 
-            // Restart node-manager between inspect and discard; even after jail
-            // teardown, Discard refuses with COMMITTED and preserves both
-            // committed `instance/` and displaced origin `E0`.
+            // Bind a fresh `NodeManagerService` over retained on-disk state
+            // between inspect and discard; even after jail teardown, Discard
+            // refuses with COMMITTED and preserves both committed `instance/`
+            // and displaced origin `E0`.
             h.teardown_jail();
-            let restarted = h.restarted().await;
-            assert_eq!(inspect(&restarted).await, AttemptDiskState::Committed);
-            let err = restarted.discard().await.unwrap_err();
-            assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-            assert!(
-                err.message().contains("COMMITTED"),
-                "expected COMMITTED: {err:?}"
+            let fresh = h.fresh_service().await;
+            assert_eq!(inspect(&fresh).await, AttemptDiskState::Committed);
+            let expected_committed = format!(
+                "COMMITTED: attempt disk {} is committed, so its name holds the displaced original",
+                h.disk.snapshot_name()
             );
+            let err = fresh.discard().await.unwrap_err();
+            assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+            assert_eq!(err.message(), expected_committed, "{err:?}");
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E1");
             assert_eq!(h.instance_state(), committed_state);
             assert_eq!(fs::read(h.clone_rootfs()).unwrap(), b"E0");
