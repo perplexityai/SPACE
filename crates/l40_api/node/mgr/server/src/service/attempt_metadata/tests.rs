@@ -26,7 +26,7 @@ use {
     std::os::unix::fs::{MetadataExt, PermissionsExt},
     std::os::unix::process::CommandExt,
     std::path::PathBuf,
-    std::process::Command,
+    std::process::{Command, Stdio},
 };
 
 const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-111111111111";
@@ -167,7 +167,14 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     let orphan_temp = format!("{STAGE_TMP_PREFIX}{}.orphan.tmp", disk.attempt_id());
     let sibling_temp = format!("{STAGE_TMP_PREFIX}{sibling_attempt}.sibling.tmp");
     use FailStep::*;
-    for step in [ParentDirFsync, Write, Fsync, Rename, DirFsync] {
+    for step in [
+        RootDirParentFsync,
+        SandboxDirParentFsync,
+        Write,
+        Fsync,
+        Rename,
+        DirFsync,
+    ] {
         let sub = cache.join(format!("crash-{step:?}"));
         let sub_sbx_dir = sub.join(SANDBOX);
         fs::create_dir_all(&sub_sbx_dir).unwrap();
@@ -184,10 +191,23 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
             }
         }
         if step == DirFsync {
+            assert_eq!(
+                inspect_record_phase_in(sub_layout, &disk).unwrap(),
+                Some((Staged, clone_uuid))
+            );
             sub_verify().unwrap();
+        } else {
+            assert_eq!(inspect_record_phase_in(sub_layout, &disk).unwrap(), None);
+            assert_precond(sub_verify());
         }
         assert_eq!(read_meta(&sub_sbx_dir), sub_e0);
         let sub_stage_dir = sub.join(STAGING_ROOT_NAME).join(SANDBOX);
+        if step == RootDirParentFsync {
+            assert!(sub.join(STAGING_ROOT_NAME).is_dir());
+            assert!(!sub_stage_dir.exists());
+        } else if step == SandboxDirParentFsync {
+            assert!(sub_stage_dir.is_dir());
+        }
         let seeded_temps = sub_stage_dir.is_dir();
         if seeded_temps {
             fs::write(sub_stage_dir.join(&orphan_temp), b"partial").unwrap();
@@ -288,21 +308,46 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
 mod linux_helpers {
     use super::*;
     use nix::mount::{MsFlags, mount};
-    pub(super) struct UnmountOnDrop(pub(super) PathBuf);
-    impl Drop for UnmountOnDrop {
-        fn drop(&mut self) {
-            let _ = crate::service::cleanup_helpers::unmount_if_present(&self.0);
+    pub(super) struct UnmountOnDrop(Option<PathBuf>);
+    impl UnmountOnDrop {
+        pub(super) fn unmount(mut self) {
+            if let Some(path) = self.0.take() {
+                crate::service::cleanup_helpers::unmount_if_present(&path).unwrap();
+            }
         }
     }
-    pub(super) struct ClearFlags(pub(super) File);
+    impl Drop for UnmountOnDrop {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take()
+                && let Err(err) = crate::service::cleanup_helpers::unmount_if_present(&path)
+            {
+                eprintln!("fallback unmount {} failed: {err}", path.display());
+            }
+        }
+    }
+    pub(super) struct ClearFlags(Option<File>);
+    impl ClearFlags {
+        pub(super) fn new(file: File) -> Self {
+            Self(Some(file))
+        }
+        pub(super) fn clear(mut self) {
+            if let Some(file) = self.0.take() {
+                ioctl_setflags(&file, IFlags::empty()).unwrap();
+            }
+        }
+    }
     impl Drop for ClearFlags {
         fn drop(&mut self) {
-            let _ = ioctl_setflags(&self.0, IFlags::empty());
+            if let Some(file) = self.0.take()
+                && let Err(err) = ioctl_setflags(&file, IFlags::empty())
+            {
+                eprintln!("fallback ioctl_setflags cleanup failed: {err}");
+            }
         }
     }
     pub(super) fn bind_mount(src: &Path, dst: &Path) -> UnmountOnDrop {
         mount(Some(src), dst, None::<&str>, MsFlags::MS_BIND, None::<&str>).unwrap();
-        UnmountOnDrop(dst.to_path_buf())
+        UnmountOnDrop(Some(dst.to_path_buf()))
     }
     pub(super) fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -417,24 +462,32 @@ fn root_only_staging_blocks_cache_group_peer_and_recovers_setgid_parent() {
 
     // Non-root peer in space-cache-rw CAN reach firecracker/, but CANNOT
     // list, read, or rename .attempt-metadata or rename firecracker/.
-    let peer = |cmd: &str| {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", cmd]).uid(65534).gid(gids::SPACE_CACHE_RW);
+    let peer = |program: &str, args: &[&OsStr]| {
+        let mut c = Command::new(program);
+        c.args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .uid(65534)
+            .gid(gids::SPACE_CACHE_RW);
         c.status().unwrap().success()
     };
     assert!(
-        peer(&format!("ls '{}' >/dev/null", fc_dir.display())),
+        peer("ls", &[fc_dir.as_os_str()]),
         "non-root space-cache-rw peer couldn't reach {} — ensure SPACE_NODEMGR_TEST_BTRFS_DIR and its ancestors are 0755",
         fc_dir.display()
     );
-    let mv = |a: &Path, b: &Path| format!("mv '{}' '{}'", a.display(), b.display());
-    for cmd in [
-        format!("ls '{}'", stage_root.display()),
-        format!("cat '{}'", staged.display()),
-        mv(&stage_root, &fc_dir.join(".hidden")),
-        mv(&fc_dir, &base.join(".hidden-fc")),
+    let hidden_stage = fc_dir.join(".hidden");
+    let hidden_fc = base.join(".hidden-fc");
+    for (program, args) in [
+        ("ls", [stage_root.as_os_str()].as_slice()),
+        ("cat", [staged.as_os_str()].as_slice()),
+        (
+            "mv",
+            [stage_root.as_os_str(), hidden_stage.as_os_str()].as_slice(),
+        ),
+        ("mv", [fc_dir.as_os_str(), hidden_fc.as_os_str()].as_slice()),
     ] {
-        assert!(!peer(&cmd));
+        assert!(!peer(program, args));
     }
 
     drop(instance);
@@ -493,25 +546,26 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         fs::create_dir(&foreign).unwrap();
         chmod(&foreign, 0o2700);
         fs::create_dir(&stage_root).unwrap();
-        let _unmount = bind_mount(&foreign, &stage_root);
+        let unmount = bind_mount(&foreign, &stage_root);
         assert_precond(ensure_staging_root_if_parent_exists(layout));
         assert_precond(stage_in(layout, &sandbox, &disk, clone_uuid, &e1));
         assert_precond(inspect_record_phase_in(layout, &disk));
         assert_eq!(mode_of(&foreign), 0o2700);
         assert!(!foreign.join(SANDBOX).exists());
-        drop(_unmount);
+        unmount.unmount();
         fs::remove_dir(&stage_root).unwrap();
         fs::remove_dir(&foreign).unwrap();
     }
     {
         let bind_dir = cache.join("separate-bind-mount");
         fs::create_dir(&bind_dir).unwrap();
-        let _unmount = bind_mount(&sandbox_dir, &bind_dir);
+        let unmount = bind_mount(&sandbox_dir, &bind_dir);
         let bind_sandbox = open_dir(&bind_dir);
         assert_precond(stage_in(layout, &bind_sandbox, &disk, clone_uuid, &e1));
         assert!(!cache.join(STAGING_ROOT_NAME).exists());
         stage_in(layout, &sandbox, &disk, clone_uuid, &e1).unwrap();
         assert_precond(verify(&bind_sandbox, clone_uuid));
+        unmount.unmount();
     }
 
     // 2. Canonical staging leaves metadata.json at E0; launch accepts exact clone UUID
@@ -544,14 +598,16 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     fs::copy(&staged, &foreign_record).unwrap();
     chmod(&foreign_record, 0o600);
     {
-        let _unmount = bind_mount(&foreign_record, &staged);
+        let unmount = bind_mount(&foreign_record, &staged);
         assert_precond(inspect_record_phase_in(layout, &disk));
         assert_precond(launch());
+        unmount.unmount();
     }
     {
-        let _unmount = bind_mount(&sandbox_dir, &sandbox_dir);
+        let unmount = bind_mount(&sandbox_dir, &sandbox_dir);
         assert_precond(stage_in(layout, &sandbox, &disk, clone_uuid, &e1));
         assert_precond(launch());
+        unmount.unmount();
     }
     for (src, dst) in [
         (snaps_path.as_path(), snaps_path.as_path()),
@@ -560,8 +616,9 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         (&inst_path.join(ROOTFS), &clone_path.join(ROOTFS)),
         (&foreign_record, &meta_path),
     ] {
-        let _unmount = bind_mount(src, dst);
+        let unmount = bind_mount(src, dst);
         assert_precond(launch());
+        unmount.unmount();
     }
     let clone_rootfs = clone_path.join(ROOTFS);
     for (target, flag, keep_inspect) in [
@@ -580,7 +637,7 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         (File::open(&staged).unwrap(), IFlags::APPEND, true),
     ] {
         ioctl_setflags(&target, flag).unwrap();
-        let _clear = ClearFlags(target);
+        let clear = ClearFlags::new(target);
         assert_precond(launch());
         if keep_inspect {
             assert_eq!(
@@ -588,6 +645,7 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
                 Some((AttemptStagePhase::Staged, clone_uuid))
             );
         }
+        clear.clear();
     }
 
     // 4. Mid-validation races: same-nlink rootfs swap, zero-length swap/truncation,
@@ -648,7 +706,7 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     ] {
         let mut hold = None;
         race(&mut || hold = Some(bind_mount(target, target)));
-        drop(hold);
+        hold.take().unwrap().unmount();
     }
 
     // Mid-scan encrypted-disk markers or read-only toggle on the pinned clone.

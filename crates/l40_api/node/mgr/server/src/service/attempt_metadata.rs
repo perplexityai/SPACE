@@ -99,7 +99,8 @@ mod failpoint {
     use std::cell::Cell;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum FailStep {
-        ParentDirFsync,
+        RootDirParentFsync,
+        SandboxDirParentFsync,
         Write,
         Fsync,
         Rename,
@@ -257,7 +258,12 @@ fn ensure_private_dir(
         rfs::fchmod(&dir, mode_bits(0o700)).map_err(|e| unavail(&format!("chmod {label}"), e))?;
     }
     verify_private_dir(&dir, owner, label, false)?;
-    fail_point!(ParentDirFsync);
+    #[cfg(test)]
+    if name == OsStr::new(STAGING_ROOT_NAME) {
+        fail_point!(RootDirParentFsync);
+    } else {
+        fail_point!(SandboxDirParentFsync);
+    }
     parent
         .sync_all()
         .map_err(|e| unavail(&format!("fsync parent of {label}"), e))?;
@@ -641,7 +647,13 @@ pub(super) fn stage_in(
     sweep_attempt_temps(&stage_dir, disk.attempt_id())
 }
 
-#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    all(test, not(target_os = "linux")),
+    expect(
+        dead_code,
+        reason = "only exercised by Linux-gated btrfs tests; RPC callers arrive in follow-up"
+    )
+)]
 fn open_verified_clone_and_rootfs(
     sandbox_dir: &File,
     disk: &AttemptDisk,
@@ -661,7 +673,13 @@ fn open_verified_clone_and_rootfs(
     Ok((clone, rootfs))
 }
 
-#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    all(test, not(target_os = "linux")),
+    expect(
+        dead_code,
+        reason = "only exercised by Linux-gated btrfs tests; RPC callers arrive in follow-up"
+    )
+)]
 pub(super) fn verify_for_launch_with_clone(
     layout: StagingLayout<'_>,
     sandbox_dir: &File,
