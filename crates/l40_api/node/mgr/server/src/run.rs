@@ -736,6 +736,20 @@ pub async fn run(
 
     #[cfg(target_os = "linux")]
     {
+        // Pre-create the root-only staging root before accepting RPCs so cache peers can't
+        // pre-claim the name; non-fatal if the cache isn't ready (store lookups fail closed).
+        match tokio::task::spawn_blocking(crate::service::ensure_attempt_metadata_staging_root)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "ensure private attempt metadata staging root")
+            }
+            Err(error) => {
+                tracing::error!(%error, "attempt metadata staging root startup task panicked")
+            }
+        }
+
         // Loop-device capacity, before any sandbox can ask for a device. A node
         // whose loop module loaded without the image's max_loop drop-in in
         // effect is stuck at the kernel default of 8, which a handful of

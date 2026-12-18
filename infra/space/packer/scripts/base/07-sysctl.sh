@@ -217,6 +217,11 @@ chmod 0775 \
 # create entries there, but cannot rename away the root-owned kernel and asset
 # roots beneath them.
 chmod 1775 /space/cache /space/cache/firecracker
+if [ ! -e /space/cache/firecracker/.attempt-metadata ] && [ ! -L /space/cache/firecracker/.attempt-metadata ]; then
+  mkdir -m 0700 /space/cache/firecracker/.attempt-metadata
+  chown 0:0 /space/cache/firecracker/.attempt-metadata
+  chmod 00700 /space/cache/firecracker/.attempt-metadata
+fi
 
 # ── Runtime manager ────────────────────────────────────────────────────────
 # Node-manager creates a separate managed store at startup; do not relocate

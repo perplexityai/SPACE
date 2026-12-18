@@ -68,12 +68,15 @@ if mountpoint -q /space/cache || [[ -d /space/cache && -n "$(ls -A /space/cache)
     exit 1
 fi
 if [[ ! -d /space/cache ]]; then
-    mkdir -p /space/cache
+    (umask 022 && mkdir -p /space/cache)
     cache_created=true
 fi
 mount --bind "$fixture/mount" /space/cache
 cache_mounted=true
 mkdir -p /space/cache/nodemgr-fixture /space/cache/nodemgr-btrfs /space/cache/firecracker/sandboxes
+# Keep the fixture root traversable so non-root peer isolation tests (running as
+# a cache-group uid) can reach their per-test subdirectory regardless of umask.
+chmod 0755 /space/cache /space/cache/nodemgr-btrfs
 export SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR=/space/cache/nodemgr-fixture
 export SPACE_NODEMGR_TEST_BTRFS_DIR=/space/cache/nodemgr-btrfs
 "$@"

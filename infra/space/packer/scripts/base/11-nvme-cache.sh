@@ -199,6 +199,11 @@ for tree in /space/cache/firecracker/kernels /space/cache/firecracker/assets; do
   find "$tree" -xdev -type f -exec chmod u=rw,go=r,ug-s,a-t {} +
 done
 chmod +t /space/cache /space/cache/firecracker
+if [ ! -e /space/cache/firecracker/.attempt-metadata ] && [ ! -L /space/cache/firecracker/.attempt-metadata ]; then
+  mkdir -m 0700 /space/cache/firecracker/.attempt-metadata
+  chown 0:0 /space/cache/firecracker/.attempt-metadata
+  chmod 00700 /space/cache/firecracker/.attempt-metadata
+fi
 
 echo "Mounted /space/cache on NVMe instance store (btrfs RAID0)"
 df -Th /space/cache

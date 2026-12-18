@@ -73,6 +73,10 @@ impl AttemptDisk {
         &self.sandbox_id
     }
 
+    pub(super) fn attempt_id(&self) -> Uuid {
+        self.attempt_id
+    }
+
     pub(super) fn snapshot_name(&self) -> String {
         format!(
             "{INTERNAL_OPERATION_SNAPSHOT_PREFIX}{ATTEMPT_DISK_PREFIX}{}",
@@ -114,10 +118,18 @@ pub(super) fn is_attempt_name(name: &OsStr) -> bool {
 /// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
 /// directory. The returned directory is the pinned clone.
 pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+    open_pending_clone_parts(sandbox, disk).map(|(_, _, clone, _)| clone)
+}
+
+/// Open and validate `(snapshots, instance, clone, rootfs)` once so callers enforce
+/// lineage, read-only, plaintext rootfs, exclusivity, and mounts on one tuple.
+pub(super) fn open_pending_clone_parts(
+    sandbox: &File,
+    disk: &AttemptDisk,
+) -> Result<(File, File, File, File), Status> {
     let name = disk.snapshot_name();
-    let (instance, clone) = match open_pair(sandbox, &name)? {
-        Some(pair) => pair,
-        None => return Err(Status::not_found(format!("attempt disk {name} is absent"))),
+    let Some((snapshots, instance, clone)) = open_parts(sandbox, &name)? else {
+        return Err(Status::not_found(format!("attempt disk {name} is absent")));
     };
     if state_of(&instance, &clone)? != AttemptDiskState::Pending {
         return Err(Status::failed_precondition(format!(
@@ -129,8 +141,8 @@ pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<F
             "attempt disk {name} is read-only"
         )));
     }
-    require_plaintext_rootfs(&clone, &name)?;
-    Ok(clone)
+    let rootfs = require_plaintext_rootfs(&clone, &name)?;
+    Ok((snapshots, instance, clone, rootfs))
 }
 
 /// Report the clone's state without changing anything.
@@ -209,7 +221,16 @@ pub(super) fn state_of(instance: &File, clone: &File) -> Result<AttemptDiskState
     }
 }
 
-fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<(), Status> {
+fn same_inode(left: &File, right: &File) -> Result<bool, Status> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (l, r) = (
+        left.metadata().map_err(artifact_fs::error)?,
+        right.metadata().map_err(artifact_fs::error)?,
+    );
+    Ok(l.dev() == r.dev() && l.ino() == r.ino())
+}
+
+fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<File, Status> {
     use pplx_space_sandbox_model::sandbox_storage::DiskFile;
     for file in ENCRYPTED_DISK_FILES {
         if artifact_fs::disk_file_at(clone, file)? != DiskFile::Absent {
@@ -218,12 +239,14 @@ fn require_plaintext_rootfs(clone: &File, name: &str) -> Result<(), Status> {
             )));
         }
     }
-    if artifact_fs::disk_file_at(clone, ROOTFS)? != DiskFile::Present {
+    let rootfs = trusted_paths::open_regular_file(clone, ROOTFS.as_ref())?;
+    let meta = rootfs.metadata().map_err(artifact_fs::error)?;
+    if !meta.is_file() || meta.len() == 0 {
         return Err(Status::failed_precondition(format!(
             "attempt disk {name} has no rootfs"
         )));
     }
-    Ok(())
+    Ok(rootfs)
 }
 
 /// The launch's attempt disk. It's a cold boot of a plaintext disk, so it's
@@ -259,10 +282,64 @@ pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
 }
 
 pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
-    let clone = open_pending_clone(sandbox, disk)?;
+    let (_, _, _, rootfs) = open_pinned_clone_and_rootfs_in(sandbox, disk)?;
+    Ok(rootfs)
+}
+
+pub(super) fn open_pinned_clone_and_rootfs_in(
+    sandbox: &File,
+    disk: &AttemptDisk,
+) -> Result<(File, File, File, File), Status> {
+    open_pinned_clone_and_rootfs_with(sandbox, disk, || {})
+}
+
+pub(super) fn open_pinned_clone_and_rootfs_with(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    before_exclusivity_scan: impl FnOnce(),
+) -> Result<(File, File, File, File), Status> {
+    let name = disk.snapshot_name();
+    let (snapshots, instance, clone, rootfs) = open_pending_clone_parts(sandbox, disk)?;
+    for fd in [&snapshots, &instance, &clone] {
+        super::attempt_metadata::verify_same_mount_id(sandbox, fd)?;
+    }
+    super::attempt_metadata::verify_same_mount(&clone, &rootfs)?;
+    before_exclusivity_scan();
     // The shared VM config was prepared for the one writable trial.
-    refuse_other_trial_clones(sandbox, disk)?;
-    trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
+    refuse_trial_clones_except(&snapshots, Some(&name))?;
+    // Revalidate canonical directory, mount-ID, plaintext-disk, and rootfs identities.
+    let moved = || {
+        Status::failed_precondition(format!(
+            "attempt disk {name} moved during launch validation"
+        ))
+    };
+    let (cur_snaps, cur_inst, cur_clone) = open_parts(sandbox, &name)?.ok_or_else(moved)?;
+    for (pinned, cur) in [
+        (&snapshots, &cur_snaps),
+        (&instance, &cur_inst),
+        (&clone, &cur_clone),
+    ] {
+        if !same_inode(pinned, cur)? {
+            return Err(moved());
+        }
+        super::attempt_metadata::verify_same_mount_id(pinned, cur)?;
+    }
+    if artifact_fs::btrfs::is_readonly(&cur_clone).map_err(artifact_fs::error)? {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} is read-only"
+        )));
+    }
+    let cur_rootfs = require_plaintext_rootfs(&cur_clone, &name)?;
+    super::attempt_metadata::verify_same_mount(&rootfs, &cur_rootfs)?;
+    let meta = rootfs.metadata().map_err(artifact_fs::error)?;
+    use std::os::unix::fs::MetadataExt as _;
+    if !same_inode(&rootfs, &cur_rootfs)? || !meta.is_file() || meta.nlink() != 1 || meta.len() == 0
+    {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} rootfs changed during launch validation"
+        )));
+    }
+    Ok((snapshots, instance, clone, rootfs))
 }
 
 /// Launch's rootfs bind. The source opens before the jail is touched, so a

@@ -778,6 +778,7 @@ impl NodeManagerService {
 mod adapter;
 pub(crate) mod artifact_fs;
 mod attempt_disk_gate;
+mod attempt_metadata;
 pub mod btrfs_balance;
 mod btrfs_delegation;
 mod btrfs_send_source;
@@ -821,6 +822,8 @@ mod tests;
 pub(crate) mod trusted_paths;
 pub(crate) mod validation;
 
+#[cfg(target_os = "linux")]
+pub(crate) use attempt_metadata::ensure_host_staging_root as ensure_attempt_metadata_staging_root;
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;
 pub(crate) use firewall_sync::SYNC_ENABLED_ENV as FIREWALL_RULES_SYNC_ENABLED_ENV;
