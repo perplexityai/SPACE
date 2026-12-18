@@ -9,8 +9,11 @@ use crate::SubvolumeInfo;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
+mod extents;
 #[cfg(target_os = "linux")]
 mod send_signals;
+
+pub use extents::{ExtentBytes, extent_bytes};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -123,6 +126,37 @@ pub fn info(directory: &File) -> io::Result<(u64, SubvolumeInfo)> {
         let _ = directory;
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+/// The subvolume that holds a file, and when that subvolume began.
+#[cfg(target_os = "linux")]
+struct Subvolume {
+    treeid: u64,
+    otransid: u64,
+    snapshot: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Subvolume {
+    /// The first generation whose writes belong to this subvolume. A fresh
+    /// subvolume can be written in its creation transaction; a snapshot is
+    /// taken while that transaction commits, so data from it was inherited.
+    fn origin_generation(&self) -> u64 {
+        self.otransid + u64::from(self.snapshot)
+    }
+}
+
+/// GET_SUBVOL_INFO on any descriptor reports the subvolume containing it.
+#[cfg(target_os = "linux")]
+fn subvolume_of(file: &File) -> io::Result<Subvolume> {
+    let mut args = Info::default();
+    // SAFETY: Info is the complete writable GET_SUBVOL_INFO buffer.
+    ioctl_result(unsafe { libc::ioctl(file.as_raw_fd(), 0x81f8_943cu32 as _, &mut args) })?;
+    Ok(Subvolume {
+        treeid: args.treeid,
+        otransid: args.transids[1],
+        snapshot: args.parent_uuid != [0; 16],
+    })
 }
 
 pub fn is_readonly(directory: &File) -> io::Result<bool> {
@@ -307,6 +341,7 @@ struct Info {
     uuid: [u8; 16],
     parent_uuid: [u8; 16],
     received_uuid: [u8; 16],
+    // ctransid, otransid, stransid, rtransid.
     transids: [u64; 4],
     times: [u64; 8],
     reserved: [u64; 8],

@@ -1,4 +1,12 @@
 //! Read-only node-local disk metrics emitted by node-manager.
+//!
+//! Byte values are written bytes ([`super::disk::BtrfsDiskUsage::written_bytes`]):
+//! what each template, suspend checkpoint and active instance wrote after its
+//! own origin, so a reflinked or snapshotted template extent is attributed once,
+//! to the template, rather than to whichever holder btrfs happens to consider
+//! exclusive. Named btrfs snapshots are counted but not sized: a snapshot writes
+//! nothing itself, and its exclusive bytes need a back-reference walk whose
+//! cost grows with fan-out, which this loop must never issue.
 
 mod rootfs_backing;
 
@@ -17,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
-use super::disk::{DirectoryBudget, btrfs_du_exclusive};
+use super::disk::{DirectoryBudget, btrfs_extent_usage};
 use super::{CACHE_DIR, TEMPLATE_DIR};
 
 const DISK_USAGE_CONCURRENCY: usize = 8;
@@ -145,7 +153,6 @@ impl DiskMetricTargets {
             .iter()
             .chain(self.snapshotted_sandboxes.iter())
             .chain(self.active_sandboxes.iter())
-            .chain(self.btrfs_snapshots.iter())
             .cloned()
             .collect()
     }
@@ -156,7 +163,6 @@ struct DiskMetricSnapshot {
     templates_bytes: u64,
     snapshotted_sandbox_bytes: u64,
     active_sandbox_bytes: u64,
-    btrfs_snapshot_bytes: u64,
     template_count: u64,
     snapshotted_sandbox_count: u64,
     active_sandbox_count: u64,
@@ -180,9 +186,6 @@ impl DiskMetricSnapshot {
         if self.should_emit_byte_gauge(DiskUsageCategory::ActiveInstance) {
             crate::metrics::node_disk::active_sandbox_bytes(self.active_sandbox_bytes);
         }
-        if self.should_emit_byte_gauge(DiskUsageCategory::BtrfsSnapshot) {
-            crate::metrics::node_disk::btrfs_snapshot_bytes(self.btrfs_snapshot_bytes);
-        }
         crate::metrics::node_disk::template_count(self.template_count);
         crate::metrics::node_disk::snapshotted_sandbox_count(self.snapshotted_sandbox_count);
         crate::metrics::node_disk::btrfs_snapshot_count(self.btrfs_snapshot_count);
@@ -203,7 +206,7 @@ impl DiskMetricSnapshot {
 }
 
 enum DiskUsageProbe {
-    Usage { path: String, exclusive_bytes: u64 },
+    Usage { path: String, written_bytes: u64 },
     Missing { path: String },
     Error { path: String, error: String },
     Unmeasured { path: String },
@@ -247,8 +250,8 @@ struct DiskMeasurementReport {
 }
 
 impl DiskMeasurementReport {
-    fn record_usage(&mut self, path: String, exclusive_bytes: u64) {
-        self.record(path, DiskMeasurementOutcome::Usage(exclusive_bytes));
+    fn record_usage(&mut self, path: String, written_bytes: u64) {
+        self.record(path, DiskMeasurementOutcome::Usage(written_bytes));
     }
 
     fn record_missing(&mut self, path: String) {
@@ -266,7 +269,7 @@ impl DiskMeasurementReport {
 
     fn usage_bytes(&self, path: &str) -> Option<u64> {
         match self.outcomes.get(path)? {
-            DiskMeasurementOutcome::Usage(exclusive_bytes) => Some(*exclusive_bytes),
+            DiskMeasurementOutcome::Usage(written_bytes) => Some(*written_bytes),
             DiskMeasurementOutcome::Missing
             | DiskMeasurementOutcome::Error
             | DiskMeasurementOutcome::Unmeasured => None,
@@ -283,7 +286,6 @@ impl DiskMeasurementReport {
 enum DiskUsageCategory {
     Template,
     SuspendCheckpoint,
-    BtrfsSnapshot,
     ActiveInstance,
 }
 
@@ -291,7 +293,7 @@ enum DiskUsageCategory {
 struct DiskUsageDiagnosticEntry {
     category: DiskUsageCategory,
     identifier: String,
-    exclusive_bytes: u64,
+    written_bytes: u64,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -400,7 +402,7 @@ fn collect_targets() -> std::io::Result<DiskMetricTargets> {
 
 async fn measure_paths(paths: Vec<String>, cursor: &mut Option<String>) -> DiskMeasurementReport {
     measure_paths_with(paths, cursor, |path, budget| async move {
-        tokio::task::spawn_blocking(move || btrfs_du_exclusive(&path, budget))
+        tokio::task::spawn_blocking(move || btrfs_extent_usage(&path, budget))
             .await
             .map_err(|error| format!("join btrfs disk usage task: {error}"))?
     })
@@ -447,7 +449,7 @@ where
                 match work.await {
                     Ok(Some(usage)) => DiskUsageProbe::Usage {
                         path,
-                        exclusive_bytes: usage.exclusive_bytes,
+                        written_bytes: usage.written_bytes,
                     },
                     Ok(None) => DiskUsageProbe::Missing { path },
                     Err(error) => DiskUsageProbe::Error { path, error },
@@ -466,9 +468,9 @@ where
             }
             DiskUsageProbe::Usage {
                 path,
-                exclusive_bytes,
+                written_bytes,
             } => {
-                measurement.record_usage(path, exclusive_bytes);
+                measurement.record_usage(path, written_bytes);
             }
             DiskUsageProbe::Missing { path } => {
                 warn!(path, "node disk metric path missing during measurement");
@@ -505,7 +507,6 @@ fn build_snapshot(
         templates_bytes: sum_usage(&targets.templates, measurement),
         snapshotted_sandbox_bytes: sum_usage(&targets.snapshotted_sandboxes, measurement),
         active_sandbox_bytes: sum_usage(&targets.active_sandboxes, measurement),
-        btrfs_snapshot_bytes: sum_usage(&targets.btrfs_snapshots, measurement),
         template_count: targets.templates.len() as u64,
         snapshotted_sandbox_count: targets.snapshotted_sandboxes.len() as u64,
         active_sandbox_count: targets.active_sandboxes.len() as u64,
@@ -532,7 +533,6 @@ fn measurement_counts_by_category(
             DiskUsageCategory::SuspendCheckpoint,
             &targets.snapshotted_sandboxes,
         ),
-        (DiskUsageCategory::BtrfsSnapshot, &targets.btrfs_snapshots),
         (DiskUsageCategory::ActiveInstance, &targets.active_sandboxes),
     ]
     .into_iter()
@@ -566,7 +566,6 @@ fn emit_disk_usage_diagnostic(
         top_per_category_n = cfg.top_consumer_count_per_category,
         templates_bytes = snapshot.templates_bytes,
         suspend_checkpoint_bytes = snapshot.snapshotted_sandbox_bytes,
-        btrfs_snapshot_bytes = snapshot.btrfs_snapshot_bytes,
         active_instance_bytes = snapshot.active_sandbox_bytes,
         template_count = snapshot.template_count,
         suspend_checkpoint_count = snapshot.snapshotted_sandbox_count,
@@ -596,7 +595,6 @@ fn build_disk_usage_diagnostic(
     for category in [
         DiskUsageCategory::Template,
         DiskUsageCategory::SuspendCheckpoint,
-        DiskUsageCategory::BtrfsSnapshot,
         DiskUsageCategory::ActiveInstance,
     ] {
         let category_entries = entries
@@ -639,14 +637,6 @@ fn measured_diagnostic_entries(
                 measurement,
             )
         }))
-        .chain(targets.btrfs_snapshots.iter().filter_map(|path| {
-            measured_diagnostic_entry(
-                DiskUsageCategory::BtrfsSnapshot,
-                btrfs_snapshot_identifier(path),
-                path,
-                measurement,
-            )
-        }))
         .chain(targets.active_sandboxes.iter().filter_map(|path| {
             measured_diagnostic_entry(
                 DiskUsageCategory::ActiveInstance,
@@ -667,7 +657,7 @@ fn measured_diagnostic_entry(
     Some(DiskUsageDiagnosticEntry {
         category,
         identifier: identifier.unwrap_or_else(|| path.to_string()),
-        exclusive_bytes: measurement.usage_bytes(path)?,
+        written_bytes: measurement.usage_bytes(path)?,
     })
 }
 
@@ -677,8 +667,8 @@ fn select_top_consumers(
 ) -> Vec<DiskUsageDiagnosticEntry> {
     entries.sort_by(|left, right| {
         right
-            .exclusive_bytes
-            .cmp(&left.exclusive_bytes)
+            .written_bytes
+            .cmp(&left.written_bytes)
             .then_with(|| left.category.cmp(&right.category))
             .then_with(|| left.identifier.cmp(&right.identifier))
     });
@@ -700,13 +690,6 @@ fn active_sandbox_identifier(path: &str) -> Option<SandboxId> {
         return None;
     }
     SandboxId::from_str(path.parent()?.file_name()?.to_str()?).ok()
-}
-
-fn btrfs_snapshot_identifier(path: &str) -> Option<String> {
-    let path = Path::new(path);
-    let snapshot_name = path_component(path)?;
-    let sandbox_id = path.parent()?.parent().and_then(path_component)?;
-    Some(format!("{sandbox_id}/{snapshot_name}"))
 }
 
 fn path_component(path: &Path) -> Option<String> {
