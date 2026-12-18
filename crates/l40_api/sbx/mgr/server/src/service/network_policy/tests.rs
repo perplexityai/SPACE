@@ -221,47 +221,6 @@ async fn custom_policy_override_does_not_require_template_owner_progress() {
     assert!(templates.lookups().is_empty());
 }
 
-/// A read that needs a fetch begun after a given instant waits for an earlier
-/// fetch in flight rather than ending it, so that fetch's other waiters still
-/// get its policy, and then fetches again.
-#[tokio::test(start_paused = true)]
-async fn a_read_needing_a_newer_fetch_waits_for_an_older_one_instead_of_ending_it() {
-    let cache = refusing_cache().0;
-    let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let mut older = Box::pin(cache.get_or_fetch_with("seed", |_| async move {
-        released.await.unwrap();
-        Ok(EffectiveNetworkPolicy::new(
-            NetworkPolicyV1::deny_all(),
-            4,
-            crate::db::PolicyAuthority::Cluster,
-            true,
-        ))
-    }));
-    assert!(futures_util::poll!(&mut older).is_pending());
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
-    let since = tokio::time::Instant::now();
-    let mut newer = Box::pin(cache.get_or_fetch_with_since(
-        "seed",
-        |_| async move {
-            Ok(EffectiveNetworkPolicy::new(
-                NetworkPolicyV1::allow_all(),
-                5,
-                crate::db::PolicyAuthority::Cluster,
-                true,
-            ))
-        },
-        Some(since),
-    ));
-    assert!(futures_util::poll!(&mut newer).is_pending());
-
-    release.send(()).unwrap();
-
-    assert_eq!(older.await.unwrap().generation, 4);
-    assert_eq!(newer.await.unwrap().generation, 5);
-    cache.task_tracker.close();
-    cache.task_tracker.wait().await;
-}
-
 #[tokio::test(start_paused = true)]
 async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims() {
     let cache = refusing_cache().0;
@@ -288,7 +247,6 @@ async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims(
             .complete_fetch(
                 "seed".to_string(),
                 &old_claim,
-                tokio::time::Instant::now(),
                 Ok(EffectiveNetworkPolicy::new(
                     NetworkPolicyV1::allow_all(),
                     100,
@@ -537,139 +495,6 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
     assert_eq!(waiting.await.unwrap_err().code(), tonic::Code::Unavailable);
     cache.task_tracker.close();
     cache.task_tracker.wait().await;
-}
-
-/// An attempt that ends without a finish leaves nothing behind: the next
-/// attempt takes only a default fetched after it began, so there is nothing
-/// for it to share.
-#[tokio::test(start_paused = true)]
-async fn an_attempt_without_a_finish_leaves_no_attempt_behind() {
-    let cache = refusing_cache().0;
-    let hint = EffectiveNetworkPolicy::new(
-        NetworkPolicyV1::deny_all(),
-        1,
-        crate::db::PolicyAuthority::Cluster,
-        true,
-    );
-    cache
-        .require_hint_fetched_since_attempt("t", &hint, "sandbox", "clear", None, None)
-        .await
-        .expect_err("Template Manager refuses");
-
-    assert!(cache.clears.lock().unwrap().is_empty());
-    cache.task_tracker.close();
-    cache.task_tracker.wait().await;
-}
-
-/// Full clear attempts make room by dropping the one attempted longest ago
-/// whose clear isn't finishing, so another sandbox's clear doesn't cancel a
-/// finish while an attempt without one can go.
-#[tokio::test(start_paused = true)]
-async fn full_clear_attempts_spare_a_finishing_one() {
-    let cache = refusing_cache().0;
-    let hint = EffectiveNetworkPolicy::new(
-        NetworkPolicyV1::deny_all(),
-        1,
-        crate::db::PolicyAuthority::Cluster,
-        true,
-    );
-    let finishing = tokio_util::sync::CancellationToken::new();
-    {
-        let started = tokio::time::Instant::now();
-        let mut clears = cache.clears.lock().unwrap();
-        for i in 0..TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY {
-            let attempted = started + Duration::from_millis(i as u64);
-            clears.insert(
-                format!("sandbox-{i}"),
-                RefreshFloor {
-                    template: "t".to_string(),
-                    transition: "clear".to_string(),
-                    since: attempted,
-                    finishing: (i == 0).then(|| finishing.clone().drop_guard()),
-                },
-            );
-        }
-    }
-
-    cache
-        .require_hint_fetched_since_attempt("t", &hint, "another", "clear", None, None)
-        .await
-        .expect_err("Template Manager refuses");
-
-    let clears = cache.clears.lock().unwrap();
-    assert!(clears.contains_key("sandbox-0"));
-    assert!(!clears.contains_key("sandbox-1"));
-    assert_eq!(clears.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY - 1);
-    assert!(!finishing.is_cancelled());
-}
-
-/// A clear's background finish runs only for the sandbox's current attempts.
-/// One whose attempts another clear's replace, or a write ends, stops before
-/// it runs the update, rather than queueing for the wake lock to be refused.
-#[tokio::test(start_paused = true)]
-async fn a_finish_runs_only_for_the_sandbox_current_attempts() {
-    use pplx_space_net_common::proto;
-    let templates = Arc::new(
-        FakeTemplateResolver::new(|| {
-            let mut response =
-                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
-                    network_policy: Some(proto::NetworkPolicyV1 {
-                        version: proto::NetworkPolicyVersion::V1 as i32,
-                        egress_default_action: proto::EgressDefaultAction::Deny as i32,
-                        ..Default::default()
-                    }),
-                    network_policy_generation: 1,
-                    network_policy_authority: proto::PolicyAuthority::Cluster as i32,
-                    ..Default::default()
-                });
-            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
-                .receipt(&mut response);
-            Ok(response)
-        })
-        .delayed(Duration::from_secs(40)),
-    );
-    let cache = TemplateNetworkPolicyCache::new(
-        tokio_util::sync::CancellationToken::new(),
-        tokio_util::task::TaskTracker::new(),
-        Arc::clone(&templates) as Arc<dyn crate::template_resolver::TemplateResolver>,
-    );
-    let hint = EffectiveNetworkPolicy::new(
-        NetworkPolicyV1::deny_all(),
-        1,
-        crate::db::PolicyAuthority::Cluster,
-        true,
-    );
-    let finished = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let finish = |label: &'static str| -> Option<FinishClear> {
-        let finished = Arc::clone(&finished);
-        Some(Box::new(move |_| {
-            Box::pin(async move { finished.lock().unwrap().push(label) })
-        }))
-    };
-
-    for (sandbox, transition, label) in [
-        ("replaced", "generation 3", "replaced at 3"),
-        ("replaced", "generation 4", "replaced at 4"),
-        ("written", "generation 3", "written"),
-    ] {
-        cache
-            .require_hint_fetched_since_attempt(
-                "t",
-                &hint,
-                sandbox,
-                transition,
-                None,
-                finish(label),
-            )
-            .await
-            .expect_err("the wait runs out on the 40-second lookup");
-    }
-    cache.forget_clear("written");
-    tokio::time::sleep(Duration::from_secs(200)).await;
-    cache.task_tracker.close();
-    cache.task_tracker.wait().await;
-
-    assert_eq!(*finished.lock().unwrap(), ["replaced at 4"]);
 }
 
 #[test]

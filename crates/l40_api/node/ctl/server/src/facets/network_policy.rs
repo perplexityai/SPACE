@@ -1012,8 +1012,8 @@ where
             // Sandbox Manager couldn't serve the template's default: the
             // sandbox keeps its override, or already inherits and only the
             // reply failed. Either way the cluster retries the item. A wait
-            // that ran out holds back only this sandbox; Sandbox Manager
-            // finishes a clear it began once its lookup is in.
+            // that ran out holds back only this sandbox: the lookup it waited
+            // on keeps running in Sandbox Manager for a later send to use.
             Err(status) if pplx_space_sbx_mgr_client::is_template_policy_dependency(&status) => {
                 if inherit_template && status.code() != tonic::Code::DeadlineExceeded {
                     pass.templates_not_served.insert(sandbox.template.clone());

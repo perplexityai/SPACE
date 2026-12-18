@@ -199,10 +199,6 @@ pub(crate) struct TemplateNetworkPolicyCache {
     shutdown_token: tokio_util::sync::CancellationToken,
     task_tracker: tokio_util::task::TaskTracker,
     templates: Arc<dyn crate::template_resolver::TemplateResolver>,
-    // Keyed by the caller of `require_hint_fetched_since_attempt`. Its
-    // lock is never held across an await, so a write that ends a sandbox's
-    // attempts does so without a point where a dropped request stops it.
-    clears: Arc<std::sync::Mutex<BTreeMap<String, RefreshFloor>>>,
 }
 
 #[derive(Default)]
@@ -213,51 +209,12 @@ struct TemplateNetworkPolicyCacheState {
     pending_fetches: BTreeMap<String, PendingTemplateNetworkPolicy>,
 }
 
-/// A sandbox's latest attempt to clear its override, kept while it runs or
-/// its finish waits.
-struct RefreshFloor {
-    template: String,
-    /// What the attempt asks for and the row it found.
-    transition: String,
-    /// When the attempt began. It takes only a default fetched since.
-    since: tokio::time::Instant,
-    /// Set while a background task waits for a default fetched since `since`
-    /// to run the update again. Dropped with the attempt, which cancels that
-    /// task before it runs the update: when a later attempt replaces it, a
-    /// write ends it, or it makes room for another sandbox's.
-    finishing: Option<tokio_util::sync::DropGuard>,
-}
-
-/// A sandbox's attempt to clear its override, as an update run again to
-/// finish it names it. It goes ahead only while that is still the sandbox's
-/// latest attempt.
-#[derive(Clone, Debug)]
-pub(crate) struct ClearAttempt {
-    since: tokio::time::Instant,
-    transition: String,
-    /// Cancelled when the attempt ends, for a finish still waiting to run.
-    ended: tokio_util::sync::CancellationToken,
-}
-
-impl ClearAttempt {
-    /// Completes once the attempt has ended: a later attempt replaced it, a
-    /// write ended it, or it made room for another sandbox's.
-    pub(crate) async fn ended(&self) {
-        self.ended.cancelled().await;
-    }
-}
-
-/// Runs a clear's update again once a default fetched since its attempt began
-/// is in.
-pub(crate) type FinishClear = Box<dyn FnOnce(ClearAttempt) -> BoxFuture<'static, ()> + Send>;
-
 const TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY: usize = 1024;
 type PolicyFetch = BoxFuture<'static, Result<EffectiveNetworkPolicy, Status>>;
 
 struct PendingTemplateNetworkPolicy {
     fetch: WeakShared<PolicyFetch>,
     claim: Arc<PolicyFetchClaim>,
-    started: tokio::time::Instant,
 }
 
 #[derive(Default)]
@@ -268,7 +225,6 @@ struct PolicyFetchClaim {
 struct CachedTemplateNetworkPolicy {
     policy: EffectiveNetworkPolicy,
     refresh_after: tokio::time::Instant,
-    fetch_started: tokio::time::Instant,
 }
 
 impl TemplateNetworkPolicyCache {
@@ -285,18 +241,7 @@ impl TemplateNetworkPolicyCache {
             shutdown_token,
             task_tracker,
             templates,
-            clears: Arc::default(),
         }
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "The lock protects only owned attempts; no caller callbacks run while held"
-    )]
-    fn clears(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RefreshFloor>> {
-        self.clears
-            .lock()
-            .expect("template clear attempts mutex poisoned")
     }
 
     /// Resolve within five seconds, including capacity admission. A timeout or
@@ -305,25 +250,10 @@ impl TemplateNetworkPolicyCache {
         &self,
         template: &str,
     ) -> Result<EffectiveNetworkPolicy, Status> {
-        self.get_or_fetch_since(template, None).await
-    }
-
-    /// As `get_or_fetch`, taking only a default whose fetch began at or after
-    /// `since`. A fetch in flight that began earlier is awaited, not ended,
-    /// and another is started once it completes.
-    async fn get_or_fetch_since(
-        &self,
-        template: &str,
-        since: Option<tokio::time::Instant>,
-    ) -> Result<EffectiveNetworkPolicy, Status> {
         let templates = Arc::clone(&self.templates);
-        self.get_or_fetch_with_since(
-            template,
-            |template| async move {
-                fetch_template_default_network_policy(templates.as_ref(), &template).await
-            },
-            since,
-        )
+        self.get_or_fetch_with(template, |template| async move {
+            fetch_template_default_network_policy(templates.as_ref(), &template).await
+        })
         .await
     }
 
@@ -341,187 +271,6 @@ impl TemplateNetworkPolicyCache {
             return Ok(None);
         }
         let policy = self.get_or_fetch(template).await?;
-        self.check_hint(template, policy, hint).await
-    }
-
-    /// As `require_hint` for an inheriting caller, taking only a default
-    /// fetched after this attempt at `transition` began. A cached default can
-    /// predate an owner change whose invalidation hasn't arrived, and so can
-    /// one fetched for an earlier attempt.
-    ///
-    /// When the attempt's wait runs out, `finish` waits in the background for
-    /// a default fetched since the attempt began, however slow the lookup, and
-    /// then runs the update again, which checks the hint against that default
-    /// when it is in rather than at a retry minutes later. One such task runs
-    /// per sandbox, for its latest attempt only: a later attempt or a write
-    /// ends it. `resumed` names the attempt such an update finishes: it is
-    /// refused ABORTED unless that is still the sandbox's latest attempt, and
-    /// it doesn't start another.
-    pub(crate) async fn require_hint_fetched_since_attempt(
-        &self,
-        template: &str,
-        hint: &EffectiveNetworkPolicy,
-        caller: &str,
-        transition: &str,
-        resumed: Option<&ClearAttempt>,
-        finish: Option<FinishClear>,
-    ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
-        let attempt = {
-            let mut clears = self.clears();
-            if let Some(resumed) = resumed {
-                // The row it finds now must be the one the attempt found:
-                // another writer, such as pool adoption, doesn't end it.
-                let current = transition == resumed.transition
-                    && clears.get(caller).is_some_and(|floor| {
-                        floor.template == template
-                            && floor.transition == resumed.transition
-                            && floor.since == resumed.since
-                    });
-                if !current {
-                    return Err(Status::aborted(
-                        "the clear being finished has since changed or ended",
-                    ));
-                }
-                resumed.clone()
-            } else {
-                // As many sandboxes as the cache keeps templates. The one
-                // whose attempt began longest ago makes room, sparing those
-                // whose clear is finishing while any other can go. One whose
-                // finish is cancelled is left to its caller's retry.
-                if !clears.contains_key(caller)
-                    && clears.len() >= TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
-                    && let Some(oldest) = clears
-                        .iter()
-                        .min_by_key(|(_, floor)| (floor.finishing.is_some(), floor.since))
-                        .map(|(caller, _)| caller.clone())
-                {
-                    clears.remove(&oldest);
-                }
-                let attempt = ClearAttempt {
-                    since: tokio::time::Instant::now(),
-                    transition: transition.to_string(),
-                    ended: tokio_util::sync::CancellationToken::new(),
-                };
-                // This attempt replaces any earlier one, ending its finish.
-                clears.insert(
-                    caller.to_string(),
-                    RefreshFloor {
-                        template: template.to_string(),
-                        transition: attempt.transition.clone(),
-                        since: attempt.since,
-                        finishing: None,
-                    },
-                );
-                attempt
-            }
-        };
-        let checked = match self.get_or_fetch_since(template, Some(attempt.since)).await {
-            Ok(policy) => self.check_hint(template, policy, hint).await,
-            Err(status) => {
-                if status.code() == tonic::Code::DeadlineExceeded
-                    && let Some(finish) = finish
-                {
-                    self.finish_clear_after_lookup(template, caller, attempt, finish);
-                    return Err(status);
-                }
-                Err(status)
-            }
-        };
-        // A finish's task ends its attempt once the update has run, so the
-        // update's one more lookup after an unavailable one still finishes it.
-        if resumed.is_none() {
-            self.end_attempt(caller, &attempt);
-        }
-        checked
-    }
-
-    /// Start `caller`'s background finish for `attempt`, unless a later
-    /// attempt or a write has ended it.
-    fn finish_clear_after_lookup(
-        &self,
-        template: &str,
-        caller: &str,
-        attempt: ClearAttempt,
-        finish: FinishClear,
-    ) {
-        let finishing = {
-            let mut clears = self.clears();
-            let Some(floor) = clears.get_mut(caller) else {
-                return;
-            };
-            if floor.finishing.is_some()
-                || floor.since != attempt.since
-                || floor.transition != attempt.transition
-            {
-                return;
-            }
-            let finishing = self.shutdown_token.child_token();
-            floor.finishing = Some(finishing.clone().drop_guard());
-            finishing
-        };
-        let attempt = ClearAttempt {
-            ended: finishing.clone(),
-            ..attempt
-        };
-        let cache = self.clone();
-        let template = template.to_string();
-        let caller = caller.to_string();
-        self.task_tracker.spawn(async move {
-            let resolve = || {
-                let templates = Arc::clone(&cache.templates);
-                cache.resolve_with(
-                    &template,
-                    |template| async move {
-                        fetch_template_default_network_policy(templates.as_ref(), &template).await
-                    },
-                    Some(attempt.since),
-                    None,
-                )
-            };
-            // As in the foreground, a fetch a change notification ended gets
-            // one more. Shutdown, or the attempt ending, stops the wait.
-            let fetched = tokio::select! {
-                biased;
-                _ = finishing.cancelled() => return,
-                fetched = async {
-                    match resolve().await {
-                        Err(status) if status.code() == tonic::Code::Unavailable => resolve().await,
-                        fetched => fetched,
-                    }
-                } => fetched,
-            };
-            match fetched {
-                Ok(_) => finish(attempt.clone()).await,
-                Err(error) => {
-                    tracing::debug!(%error, template, "no template default to finish a clear with");
-                }
-            }
-            cache.end_attempt(&caller, &attempt);
-        });
-    }
-
-    /// End `caller`'s `attempt`, unless a later one has replaced it.
-    fn end_attempt(&self, caller: &str, attempt: &ClearAttempt) {
-        let mut clears = self.clears();
-        if clears.get(caller).is_some_and(|floor| {
-            floor.since == attempt.since && floor.transition == attempt.transition
-        }) {
-            clears.remove(caller);
-        }
-    }
-
-    /// End `caller`'s clear attempt, and any finish waiting on it: its row
-    /// has changed since it began.
-    pub(crate) fn forget_clear(&self, caller: &str) {
-        self.clears().remove(caller);
-    }
-
-    async fn check_hint(
-        &self,
-        template: &str,
-        policy: EffectiveNetworkPolicy,
-        hint: &EffectiveNetworkPolicy,
-    ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
         let result = require_template_policy_hint(&policy, hint);
         if result.is_err() {
             // A failed precondition must not pin a stale cache entry until TTL.
@@ -532,7 +281,6 @@ impl TemplateNetworkPolicyCache {
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
     }
 
-    #[cfg(test)]
     pub(super) async fn get_or_fetch_with<F, Fut>(
         &self,
         template: &str,
@@ -542,24 +290,11 @@ impl TemplateNetworkPolicyCache {
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
     {
-        self.get_or_fetch_with_since(template, fetch, None).await
-    }
-
-    async fn get_or_fetch_with_since<F, Fut>(
-        &self,
-        template: &str,
-        fetch: F,
-        since: Option<tokio::time::Instant>,
-    ) -> Result<EffectiveNetworkPolicy, Status>
-    where
-        F: FnOnce(String) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
-    {
         use crate::metrics::reconcile::NetworkPolicyWaitOutcome;
         let mut observation = crate::metrics::reconcile::network_policy_wait();
         let result = tokio::time::timeout(
             TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
-            self.resolve_with(template, fetch, since, Some(&mut observation)),
+            self.resolve_with(template, fetch, &mut observation),
         )
         .await;
         observation.finish(match &result {
@@ -587,8 +322,7 @@ impl TemplateNetworkPolicyCache {
         &self,
         template: &str,
         fetch: F,
-        since: Option<tokio::time::Instant>,
-        mut observation: Option<&mut crate::metrics::reconcile::NetworkPolicyWait>,
+        observation: &mut crate::metrics::reconcile::NetworkPolicyWait,
     ) -> Result<EffectiveNetworkPolicy, Status>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
@@ -606,34 +340,19 @@ impl TemplateNetworkPolicyCache {
                     "template policy cache is shutting down",
                 ));
             }
-            let fresh_enough =
-                |started: tokio::time::Instant| since.is_none_or(|since| started >= since);
             if let Some(cached) = state.cached.get(template)
                 && tokio::time::Instant::now() < cached.refresh_after
-                && fresh_enough(cached.fetch_started)
             {
-                if let Some(observation) = observation.as_deref_mut() {
-                    observation.set_path(NetworkPolicyWaitPath::Cached);
-                }
+                observation.set_path(NetworkPolicyWaitPath::Cached);
                 return Ok(cached.policy.clone());
             }
-            if let Some(observation) = observation.as_deref_mut() {
-                observation.set_path(NetworkPolicyWaitPath::Fetch);
-            }
+            observation.set_path(NetworkPolicyWaitPath::Fetch);
             if let Some(pending) = state.pending_fetches.get(template)
                 && let Some(fetch) = pending.fetch.upgrade()
             {
-                let started = pending.started;
                 drop(state);
                 drop(permit);
-                if fresh_enough(started) {
-                    return fetch.await;
-                }
-                // Ending it would also fail its other waiters. Its result is
-                // older than this caller takes, so fetch again after it.
-                let _ = fetch.await;
-                permit = None;
-                continue;
+                return fetch.await;
             }
             let Some(permit) = permit.take() else {
                 // Never hold the cache lock while waiting for capacity. Recheck
@@ -650,13 +369,12 @@ impl TemplateNetworkPolicyCache {
             };
             let claim = Arc::new(PolicyFetchClaim::default());
             let owner_claim = Arc::clone(&claim);
-            let started = tokio::time::Instant::now();
             let cache = self.clone();
             let shutdown = self.shutdown_token.clone();
             let fetch_template = template.to_string();
             let pending = async move {
                 use crate::metrics::reconcile::NetworkPolicyFetchOutcome;
-                let fetch_started = std::time::Instant::now();
+                let started = std::time::Instant::now();
                 let (result, outcome) = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => (
@@ -684,19 +402,15 @@ impl TemplateNetworkPolicyCache {
                         }
                     }
                 };
-                crate::metrics::reconcile::network_policy_fetch(outcome, fetch_started);
-                cache.complete_fetch(fetch_template, &owner_claim, started, result).await
+                crate::metrics::reconcile::network_policy_fetch(outcome, started);
+                cache.complete_fetch(fetch_template, &owner_claim, result).await
             }.boxed().shared();
             let Some(weak) = pending.downgrade() else {
                 return Err(Status::internal("template policy fetch already completed"));
             };
             state.pending_fetches.insert(
                 template.to_string(),
-                PendingTemplateNetworkPolicy {
-                    fetch: weak,
-                    claim,
-                    started,
-                },
+                PendingTemplateNetworkPolicy { fetch: weak, claim },
             );
             let owner = pending.clone();
             self.task_tracker.spawn(async move {
@@ -725,7 +439,6 @@ impl TemplateNetworkPolicyCache {
         &self,
         template: String,
         claim: &Arc<PolicyFetchClaim>,
-        fetch_started: tokio::time::Instant,
         result: Result<EffectiveNetworkPolicy, Status>,
     ) -> Result<EffectiveNetworkPolicy, Status> {
         let mut state = self.inner.lock().await;
@@ -759,7 +472,6 @@ impl TemplateNetworkPolicyCache {
             CachedTemplateNetworkPolicy {
                 policy: policy.clone(),
                 refresh_after: now + TEMPLATE_NETWORK_POLICY_CACHE_TTL,
-                fetch_started,
             },
         );
         Ok(policy)

@@ -570,9 +570,6 @@ impl SandboxManagerService {
                     transaction
                         .commit()
                         .map_err(|e| Status::internal(format!("db commit failed: {e}")))?;
-                    // Adoption's policy is newer intent than a clear pending
-                    // for this row, even when it writes the same values.
-                    self.template_network_policies.forget_clear(&id);
                     crate::db::emit_auto_lifecycle_delete_receipt_superseded_if_present(
                         sandbox_id,
                         retired_receipt,

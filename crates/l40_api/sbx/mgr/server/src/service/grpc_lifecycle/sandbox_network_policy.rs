@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::gateway_capabilities::ForwardRulesGate;
-use crate::service::network_policy::{ClearAttempt, FinishClear};
 use pplx_space_common_grpc::GrpcRetryContext;
 
 /// How a deadline-bounded capability check ended.
@@ -42,27 +41,17 @@ pub(super) async fn check_before_refresh<T>(
 impl SandboxManagerService {
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
-    /// an older default Template Manager has already replaced. The cached
-    /// default can predate an owner change whose invalidation hasn't arrived,
-    /// including a switch to a locally owned default that takes precedence
-    /// over the expected one, so before an override goes Sandbox Manager takes
-    /// only a default fetched since this attempt began. A retry takes none
-    /// fetched for an earlier attempt. When an attempt's wait runs out, the
-    /// update `finish` returns runs again in the background once a default
-    /// fetched since then is in, so a lookup slower than the wait still lets
-    /// the override go, checked against that default when it arrives. A later
-    /// attempt or a write ends that run. `resumed` is that run. An unavailable answer,
-    /// such as from a fetch a change notification ended, gets one more fetch.
-    /// A sandbox that already inherits has no override to clear, so its
-    /// update checks the cached default. Refusals carry the template-policy
+    /// an older default Template Manager has already replaced. The check reads
+    /// the cached default, as Create and pool adoption do. A cached default
+    /// older than the expected one is dropped, and a fetch a change
+    /// notification ended was for a superseded default, so either answer gets
+    /// one more check against a new fetch. Refusals carry the template-policy
     /// dependency marker; a malformed hint is invalid. Returns the served
     /// default the hint was checked against, or `None` without a hint.
     async fn require_expected_template_default(
         &self,
-        sandbox: &crate::db::SandboxRow,
+        template: &str,
         req: &SetNetworkPolicyRequest,
-        resumed: Option<&ClearAttempt>,
-        finish: impl Fn() -> Option<FinishClear>,
     ) -> Result<Option<crate::service::network_policy::EffectiveNetworkPolicy>, Status> {
         let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
             req.template_network_policy.as_ref(),
@@ -73,43 +62,10 @@ impl SandboxManagerService {
             return Ok(None);
         };
         let policies = &self.template_network_policies;
-        let template = sandbox.template.as_str();
-        let clear = sandbox.network_policy_override.as_ref().map(|current| {
-            format!(
-                "request {}/{}/{}; expected {}/{}/{}; row {}/{}/{}",
-                req.policy_generation,
-                req.authority,
-                req.inherit_template,
-                expected.generation,
-                expected.authority.as_str(),
-                expected.policy_hash,
-                sandbox.network_policy_generation,
-                sandbox.network_policy_authority.as_str(),
-                pplx_space_net_common::network_policy_hash(current),
-            )
-        });
-        if resumed.is_some() && clear.is_none() {
-            return Err(Status::aborted("the clear being finished has since ended"));
-        }
-        let check = || async {
-            match &clear {
-                Some(transition) => {
-                    policies
-                        .require_hint_fetched_since_attempt(
-                            template,
-                            &expected,
-                            &sandbox.id,
-                            transition,
-                            resumed,
-                            finish(),
-                        )
-                        .await
-                }
-                None => policies.require_hint(template, &expected, true).await,
+        match policies.require_hint(template, &expected, true).await {
+            Err(status) if status.code() == tonic::Code::Unavailable => {
+                policies.require_hint(template, &expected, true).await
             }
-        };
-        match check().await {
-            Err(status) if status.code() == tonic::Code::Unavailable => check().await,
             checked => checked,
         }
     }
@@ -156,69 +112,7 @@ impl SandboxManagerService {
             "SetNetworkPolicy",
             ALLOW_SANDBOX_NETWORK_POLICY_OPERATOR,
         )?;
-        let publish_node_state = !should_skip_node_publish(&request);
-        self.update_network_policy(
-            request.get_ref(),
-            &budget,
-            peer.principal(),
-            publish_node_state,
-            None,
-        )
-        .await
-    }
-
-    /// The update that runs `req` again with `resumed` to finish a clear of
-    /// `sandbox_id`, the sandbox `req` named when it began, whatever else its
-    /// selector matches by then. A synchronous caller isn't given one: it is
-    /// told whether the gateway took the policy, and one whose attempt failed
-    /// may roll back.
-    fn finish_clear(
-        &self,
-        req: &SetNetworkPolicyRequest,
-        sandbox_id: &str,
-        principal: UdsPeerPrincipal,
-        publish_node_state: bool,
-    ) -> Option<FinishClear> {
-        if req.sync_to_gateway {
-            return None;
-        }
-        let service = self.clone();
-        let req = SetNetworkPolicyRequest {
-            sandbox_id: sandbox_id.to_string(),
-            ..req.clone()
-        };
-        Some(Box::new(move |attempts: ClearAttempt| {
-            Box::pin(async move {
-                if let Err(status) = service
-                    .update_network_policy(
-                        &req,
-                        &GrpcRetryContext::none(),
-                        principal,
-                        publish_node_state,
-                        Some(&attempts),
-                    )
-                    .await
-                {
-                    tracing::debug!(
-                        sandbox_id = %req.sandbox_id,
-                        %status,
-                        "a clear finished after its template lookup didn't apply"
-                    );
-                }
-            })
-        }))
-    }
-
-    /// `SetNetworkPolicy` for a caller authorized as `principal`. `resumed`
-    /// runs it again to finish a clear (`require_expected_template_default`).
-    async fn update_network_policy(
-        &self,
-        req: &SetNetworkPolicyRequest,
-        budget: &GrpcRetryContext,
-        principal: UdsPeerPrincipal,
-        publish_node_state: bool,
-        resumed: Option<&ClearAttempt>,
-    ) -> Result<Response<SetNetworkPolicyResponse>, Status> {
+        let req = request.get_ref();
         let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
         // Serialize against the pre-wake network-policy gate. The resume path
         // holds this sandbox's wake lock across [gate confirm -> VM thaw] and
@@ -238,16 +132,7 @@ impl SandboxManagerService {
         // canonical id. Locking on the request spelling would take a different
         // map entry for the same sandbox and silently lose the mutual exclusion.
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox.id);
-        // A finish whose attempt ends while it waits gives up its place.
-        let _guard = match resumed {
-            Some(attempt) => tokio::select! {
-                guard = wake_lock.lock() => guard,
-                () = attempt.ended() => {
-                    return Err(Status::aborted("the clear being finished has since ended"));
-                }
-            },
-            None => wake_lock.lock().await,
-        };
+        let _guard = wake_lock.lock().await;
         // Re-read under the lock: an in-flight wake we queued behind may have
         // changed the sandbox state or policy while we waited to acquire it.
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
@@ -265,9 +150,10 @@ impl SandboxManagerService {
         }
         let policy_override =
             network_policy_override_from_set_request(req.inherit_template, req.policy.as_ref())?;
+        let publish_node_state = !should_skip_node_publish(&request);
         let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        require_local_authority_peer(principal, requested_authority)?;
+        require_local_authority_peer(peer.principal(), requested_authority)?;
         // A cluster update leaves a locally owned override in place, and so
         // does one older than the row's cluster generation. One at that
         // generation conflicts with the override, which stays too. None of
@@ -280,16 +166,8 @@ impl SandboxManagerService {
                 || (req.policy_generation != 0
                     && req.policy_generation <= sandbox.network_policy_generation));
         let checked_template_default = if req.inherit_template && !override_stays {
-            let finish = || {
-                resumed
-                    .is_none()
-                    .then(|| self.finish_clear(req, &sandbox.id, principal, publish_node_state))
-                    .flatten()
-            };
-            self.require_expected_template_default(&sandbox, req, resumed, finish)
+            self.require_expected_template_default(&sandbox.template, req)
                 .await?
-        } else if resumed.is_some() {
-            return Err(Status::aborted("the clear being finished has since ended"));
         } else {
             None
         };
@@ -350,15 +228,6 @@ impl SandboxManagerService {
                 "network policy generation conflict",
             ));
         }
-        // Local writes all carry generation 0, so a row written away and back
-        // looks unchanged to a clear that began before those writes, and so
-        // does one that writes the local policy it already has. Each is newer
-        // intent than that clear. A cluster update the store skips isn't.
-        if outcome.decision == crate::db::NetworkPolicyOverrideUpdate::Apply
-            || requested_authority == crate::db::PolicyAuthority::Local
-        {
-            self.template_network_policies.forget_clear(&sandbox.id);
-        }
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self
             .effective_network_policy_with_default(&sandbox, checked_template_default)
@@ -377,7 +246,7 @@ impl SandboxManagerService {
             }
         };
         let gate = if req.sync_to_gateway && effective_policy.policy.has_egress_forward_rules() {
-            check_before_refresh(budget, check).await
+            check_before_refresh(&budget, check).await
         } else {
             PolicyCheck::Done(check.await)
         };
