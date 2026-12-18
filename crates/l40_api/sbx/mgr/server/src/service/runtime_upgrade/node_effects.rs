@@ -652,6 +652,13 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
 }
 
 /// Internal snapshot name for a restore-upgrade pre-write backup copy.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "cold-boot restore activation names pre-write backup snapshots in a later change"
+    )
+)]
 pub(in crate::service) fn backup_snapshot_name(
     attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
 ) -> String {
@@ -661,7 +668,8 @@ pub(in crate::service) fn backup_snapshot_name(
 /// Refuse any checkpoint adoption or backup path when the sandbox row already
 /// records a different execution environment than the checkpoint's producer
 /// sidecar (stale E0 `snapshot/` left behind after a crash between E1 commit
-/// and retirement).
+/// and retirement). Legacy unbound and default E0 bindings stay interoperable
+/// so pre-binding rows and sidecarless E0 checkpoints still work.
 pub(in crate::service) fn refuse_superseded_checkpoint(
     sandbox: &crate::db::SandboxRow,
     snapshot_dir: &Path,
@@ -670,18 +678,20 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
         return Ok(());
     };
     let snapshot_dir_str = snapshot_dir.to_string_lossy();
-    let producer =
-        crate::service::tail_support::checkpoint_execution_metadata(&snapshot_dir_str)
-            .map_err(|error| {
-                Status::failed_precondition(format!(
-                    "refusing superseded or unreadable checkpoint for sandbox {}: {error}",
-                    sandbox.id
-                ))
-            })?
-            .into_execution();
+    let producer = crate::service::tail_support::checkpoint_execution_metadata(&snapshot_dir_str)
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "refusing superseded or unreadable checkpoint for sandbox {}: {error}",
+                sandbox.id
+            ))
+        })?
+        .into_execution();
+    let environment_superseded = saved.environment() != producer.environment()
+        && (crate::service::validation::is_non_default_execution(saved)
+            || crate::service::validation::is_non_default_execution(&producer));
     if saved.runtime().kind != producer.runtime().kind
         || saved.guest() != producer.guest()
-        || saved.environment() != producer.environment()
+        || environment_superseded
     {
         return Err(Status::failed_precondition(format!(
             "checkpoint execution ({:?}) was superseded by sandbox {} binding ({:?})",

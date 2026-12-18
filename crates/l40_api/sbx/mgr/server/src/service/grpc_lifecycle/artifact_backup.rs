@@ -841,13 +841,7 @@ impl SandboxManagerService {
                         admit_producer(&mut guard)?;
                         let sandbox_dir = self.cache_root().join(&sandbox.id);
                         let canonical_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-                        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
-                            &sandbox,
-                            &canonical_snapshot_dir,
-                        )?;
-                        let local_path = canonical_snapshot_dir
-                            .to_string_lossy()
-                            .into_owned();
+                        let local_path = canonical_snapshot_dir.to_string_lossy().into_owned();
                         require_artifact_backup_files(
                             self.retained_source_inspector.as_ref(),
                             &sandbox.id,
@@ -859,6 +853,10 @@ impl SandboxManagerService {
                             },
                         )
                         .await?;
+                        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                            &sandbox,
+                            &canonical_snapshot_dir,
+                        )?;
                         pre_adoption_upload_config = Some(reupload_resolution_to_config(
                             self.resolve_org_snapshot_upload_config(&sandbox.id).await,
                             self.snapshot_upload_config.is_some(),
@@ -974,6 +972,19 @@ impl SandboxManagerService {
         {
             return Err(Status::failed_precondition(hold.reason()));
         }
+        let is_suspend_checkpoint = artifact.artifact_kind
+            == pplx_space_snapshot_model::ArtifactKind::Full
+            && artifact.artifact_origin == pplx_space_snapshot_model::ArtifactOrigin::Suspend;
+        if is_suspend_checkpoint
+            && std::path::Path::new(&artifact.local_path)
+                .join("vmstate")
+                .exists()
+        {
+            super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                &sandbox,
+                std::path::Path::new(&artifact.local_path),
+            )?;
+        }
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
@@ -1073,6 +1084,12 @@ impl SandboxManagerService {
             },
         )
         .await?;
+        if is_suspend_checkpoint {
+            super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                &sandbox,
+                std::path::Path::new(&artifact.local_path),
+            )?;
+        }
 
         let parsed_upload_config = match pre_adoption_upload_config {
             Some(config) => config,
@@ -1258,13 +1275,7 @@ impl SandboxManagerService {
 
         let sandbox_dir = self.cache_root().join(&sandbox.id);
         let canonical_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
-            &sandbox,
-            &canonical_snapshot_dir,
-        )?;
-        let snapshot_dir = canonical_snapshot_dir
-            .to_string_lossy()
-            .into_owned();
+        let snapshot_dir = canonical_snapshot_dir.to_string_lossy().into_owned();
         // The reupload codec must match what the original suspend wrote.
         // Sniff the on-disk sidecar to learn it; absence of the file
         // (older snapshots that pre-date the sidecar) is treated as
@@ -1283,6 +1294,10 @@ impl SandboxManagerService {
             BackupFilesPolicy::Reupload,
         )
         .await?;
+        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+            &sandbox,
+            &canonical_snapshot_dir,
+        )?;
 
         // Backup admission must distinguish a transient cluster-api lookup
         // failure (retryable — surface as `Internal` so the reconciler keeps

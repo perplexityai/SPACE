@@ -1612,6 +1612,7 @@ impl SandboxManagerService {
                     open_activation_claim_eligible: false,
                     restored_snapshot: RestoredSnapshotProvenance::default(),
                     expected_node_execution: None,
+                    allow_execution_rollback: true,
                 })
                 .await
                 .map_err(|status| {
