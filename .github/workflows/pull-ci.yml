@@ -208,7 +208,7 @@ jobs:
           failed_any=false
           for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
-            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}"; do
+            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}" "${KIND_SMOKE_RESULT}"; do
             case "${result}" in
               cancelled) cancelled_any=true ;;
               success|skipped) ;;
