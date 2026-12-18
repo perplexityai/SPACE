@@ -8,10 +8,9 @@ fn capture_idle(i: &Path, s: &Path, n: &std::ffi::OsStr, w: bool, e: bool) -> Re
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn encrypted_capture_publishes_only_the_copy_permissions() {
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+    let Some(root) = crate::device_backing::tests::btrfs_fixture_dir() else {
         return;
     };
-    assert!(nix::unistd::geteuid().is_root());
     let fixture = tempfile::tempdir_in(root).unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let parent = super::super::trusted_paths::open_directory(&root).unwrap();
