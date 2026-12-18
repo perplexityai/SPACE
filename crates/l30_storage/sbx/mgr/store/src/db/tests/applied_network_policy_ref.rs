@@ -258,3 +258,30 @@ fn a_local_template_default_after_a_cluster_one_records_its_confirmation() {
     );
     assert_eq!(applied_reference(&conn), "local-2");
 }
+
+/// An orphaned sandbox without an override has a generation-0, locally owned
+/// deny-all that isn't inherited, so its gateway confirms it as an override.
+#[test]
+fn an_orphans_deny_all_without_an_override_records_its_confirmation() {
+    let conn = started_with_gateway(4_242);
+    set_network_policy_fields(&conn, "sandbox-1", None, 0, PolicyAuthority::Local).unwrap();
+
+    assert!(mark_owned(
+        &conn,
+        0,
+        PolicyAuthority::Local,
+        4_242,
+        "deny-all"
+    ));
+
+    let sandbox = get_sandbox(&conn, "sandbox-1").unwrap().unwrap();
+    assert_eq!(
+        sandbox.applied_network_policy_source,
+        NetworkPolicyAppliedSource::Override
+    );
+    assert_eq!(sandbox.applied_network_policy_ref, "deny-all");
+    assert!(
+        !mark_owned(&conn, 3, PolicyAuthority::Cluster, 4_242, "override-3"),
+        "an override confirmation for a sandbox with no override records nothing"
+    );
+}

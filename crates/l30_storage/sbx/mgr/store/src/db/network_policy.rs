@@ -504,7 +504,10 @@ pub fn delete_node_dirty_refs(conn: &Connection, refs: &[NodeDirtyRefRow]) -> Re
 /// the sandbox has now: its generation and owner. One of the template default
 /// is recorded unless the sandbox has an override or the confirmation is of an
 /// older generation from the owner already recorded; cluster and local
-/// defaults number their generations separately.
+/// defaults number their generations separately. An orphaned sandbox without
+/// an override has a generation-0, locally owned deny-all that isn't
+/// inherited, and that confirmation counts as an override's; a locally
+/// owned override never has generation 0.
 pub fn mark_network_policy_applied(
     conn: &Connection,
     id: &str,
@@ -527,9 +530,10 @@ pub fn mark_network_policy_applied(
          WHERE id = ?4
            AND netgtw_pid IS ?5
            AND CASE ?2
-               WHEN 'override' THEN network_policy_override_json IS NOT NULL
-                   AND network_policy_generation = ?1
-                   AND network_policy_authority = ?7
+               WHEN 'override' THEN CASE
+                   WHEN network_policy_override_json IS NULL THEN ?1 = 0 AND ?7 = ?8
+                   ELSE network_policy_generation = ?1 AND network_policy_authority = ?7
+               END
                ELSE network_policy_override_json IS NULL
                    AND (
                        ?1 >= applied_network_policy_generation
@@ -553,7 +557,8 @@ pub fn mark_network_policy_applied(
             id,
             netgtw_pid,
             applied_network_policy_ref,
-            applied_network_policy_authority.as_str()
+            applied_network_policy_authority.as_str(),
+            PolicyAuthority::Local.as_str()
         ],
     )?;
     Ok(changed != 0)
