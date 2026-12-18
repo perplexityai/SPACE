@@ -217,8 +217,7 @@ impl TemplateManagerService {
                 ));
             }
             let mut response = build_get_template_response(
-                self.artifact_store.root.clone(),
-                self.db.clone(),
+                self,
                 TemplateSelection {
                     name: template_id.clone(),
                     content_hash: req_hash,
@@ -383,8 +382,7 @@ impl TemplateManagerService {
 
         // First attempt: local-only lookup.
         match build_get_template_response(
-            self.artifact_store.root.clone(),
-            self.db.clone(),
+            self,
             selection(req_hash.clone()),
             snapshot_selector,
             policy_snapshot_memory_mib,
@@ -449,8 +447,7 @@ impl TemplateManagerService {
                 let req_hash_for_err = requested_hash.clone();
                 let req_tag_for_err = req_tag.clone();
                 build_get_template_response(
-                    self.artifact_store.root.clone(),
-                    self.db.clone(),
+                    self,
                     selection(req_hash),
                     snapshot_selector,
                     policy_snapshot_memory_mib,

@@ -1533,13 +1533,26 @@ struct CachedBaseFixture {
     hash_b: String,
 }
 
+fn lookup_hash(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn write_lookup_rootfs(build_dir: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(build_dir).unwrap();
+    std::fs::write(build_dir.join(TEMPLATE_ROOTFS_FILE), bytes).unwrap();
+}
+
 #[rstest::fixture]
 fn cached_base_fixture() -> CachedBaseFixture {
     let root = tempfile::tempdir().unwrap();
     let conn = crate::db::test_conn();
     let org = OrgId::new();
-    let hash_a = format!("sha256:{}", "a".repeat(64));
-    let hash_b = format!("sha256:{}", "b".repeat(64));
+    let hash_a = lookup_hash(b"first");
+    let hash_b =
+        "blake3:6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85".to_string();
+    write_lookup_rootfs(&root.path().join("base").join(&hash_a), b"first");
+    write_lookup_rootfs(&root.path().join("base").join(&hash_b), b"abc");
     insert_ready_build(&conn, "base", &hash_a);
     insert_ready_build_dated(&conn, "base", &hash_b, "2026-09-16T00:00:00Z");
     crate::db::try_upsert_template_network_policy(
@@ -1707,6 +1720,32 @@ async fn get_template_authorizes_and_resolves_before_using_cached_builds(
     }
 }
 
+#[tokio::test]
+async fn lookup_rechecks_a_replaced_rootfs_before_serving_it() {
+    let CachedBaseFixture {
+        root,
+        service,
+        hash_a,
+        ..
+    } = cached_base_fixture();
+    let lookup = || {
+        let mut request = cached_only_lookup(Some(hash_a.clone()));
+        request.get_mut().cached_only = false;
+        get_cached_only(&service, request)
+    };
+    let (first, second) = tokio::join!(lookup(), lookup());
+    first.unwrap();
+    second.unwrap();
+
+    let dir = root.path().join("base").join(&hash_a);
+    let replacement = dir.join("replacement");
+    std::fs::write(&replacement, b"other").unwrap();
+    std::fs::rename(replacement, dir.join(TEMPLATE_ROOTFS_FILE)).unwrap();
+    assert_eq!(lookup().await.unwrap_err().code(), tonic::Code::DataLoss);
+    write_lookup_rootfs(&dir, b"first");
+    lookup().await.unwrap();
+}
+
 fn cached_only_lookup(hash: Option<String>) -> Request<crate::proto::GetTemplateRequest> {
     internal_request(crate::proto::GetTemplateRequest {
         template: Some(crate::proto::TemplateRef {
@@ -1752,7 +1791,7 @@ async fn get_cached_only(
 #[tokio::test]
 async fn a_cached_only_lookup_skips_a_rowless_dir_for_a_verified_sibling() {
     let root = tempfile::tempdir().unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
+    let hash = lookup_hash(b"partial");
     let build_dir = root.path().join("base").join(&hash);
     std::fs::create_dir_all(&build_dir).unwrap();
     std::fs::write(build_dir.join("rootfs.ext4"), b"partial").unwrap();
@@ -1826,7 +1865,7 @@ fn sized_ready_build(
 #[tokio::test]
 async fn a_cached_only_hit_refreshes_its_build_s_lru_recency() {
     let root = tempfile::tempdir().unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
+    let hash = lookup_hash(b"partial");
     let (service, _) = sized_ready_build(root.path(), &hash, |rootfs| {
         std::fs::write(rootfs, b"partial").unwrap()
     });
@@ -1855,7 +1894,7 @@ async fn a_cached_only_lookup_needs_a_regular_rootfs_file() {
     let root = tempfile::tempdir().unwrap();
     let elsewhere = root.path().join("elsewhere");
     std::fs::write(&elsewhere, b"partial").unwrap();
-    let hash = format!("sha256:{}", "a".repeat(64));
+    let hash = lookup_hash(b"partial");
     let (service, build_dir) = sized_ready_build(root.path(), &hash, |rootfs| {
         std::os::unix::fs::symlink(&elsewhere, rootfs).unwrap()
     });

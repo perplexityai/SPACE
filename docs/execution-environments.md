@@ -3379,6 +3379,21 @@ waits. Startup recovery skips a
 digest someone holds during its scan, then waits for each one and checks it if
 the directory is still there.
 
+A pull accepts an omitted boot filename for legacy releases, but any explicit
+name must be `rootfs.ext4`. Recovery expects that normalized name. For a build
+with a row, startup still checks recorded sizes without hashing the cache.
+Before returning a build, `GetTemplate` hashes its local `rootfs.ext4` against
+the resolved release or exact request digest. An offline name-only lookup
+checks the selected catalog digest, not an independently resolved release.
+A mismatch returns `DATA_LOSS` without deleting the build.
+
+Concurrent lookups share a read of the same file version. Up to two reads
+run at once, and each processes at most the observed file size. Only a
+verified read-only Btrfs subvolume can reuse a successful check across
+requests. The process holds at most 1,024 checks, keyed by partition path,
+digest, subvolume UUID and file identity. Restart or eviction requires a
+fresh check. Other files need a full read on each non-overlapping lookup.
+
 Each template-cache GC tick runs startup recovery's check on a few build
 directories without a row: a valid one gets its row back, a permanently invalid
 one is removed, and one whose read still fails waits for a later tick. An
