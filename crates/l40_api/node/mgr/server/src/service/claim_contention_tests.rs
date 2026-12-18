@@ -748,3 +748,155 @@ async fn in_flight_launch_or_snapshot_load_admits_concurrent_startup_rpcs() {
         assert_unowned(&service, &sandbox_id, in_flight.rpc);
     }
 }
+
+async fn confirm_paused(
+    service: &NodeManagerService,
+    sandbox_id: &str,
+    fence: Option<crate::proto::ExecutionFence>,
+) -> Result<crate::proto::VmState, Status> {
+    service
+        .get_vm_state_exclusive(root(crate::proto::GetVmStateExclusiveRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            execution_fence: fence,
+        }))
+        .await
+        .map(|response| response.into_inner().state())
+}
+
+fn resume(
+    service: &NodeManagerService,
+    sandbox_id: &str,
+    fence: crate::proto::ExecutionFence,
+) -> impl std::future::Future<Output = Result<(), Status>> + 'static {
+    let service = service.clone();
+    let sandbox_id = sandbox_id.to_owned();
+    async move {
+        service
+            .resume_sandbox(root(ResumeSandboxRequest {
+                sandbox_id,
+                execution_fence: Some(fence),
+            }))
+            .await
+            .map(drop)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_vm_state_exclusive_refuses_at_once_while_any_claim_is_held() {
+    let service = service_for_unit_tests().await;
+    let sandbox_id = SandboxId::new().to_string();
+    let fence = super::tests::service_tests::bind_test_execution(&service, &sandbox_id);
+    for holder in [Holder::StartupWork, Holder::CleanupOrReset] {
+        let context = format!("GetVmStateExclusive during {holder:?}");
+        let owner = holder.claim(&service, &sandbox_id);
+        let result = returns(
+            confirm_paused(&service, &sandbox_id, Some(fence.clone())),
+            &context,
+        )
+        .await;
+        assert_refused(result.map(drop), MUTATION_REFUSED, &context);
+        drop(owner);
+        assert_unowned(&service, &sandbox_id, &context);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_vm_state_exclusive_refuses_behind_a_resume_whose_caller_went_away() {
+    let service = service_for_unit_tests().await;
+    let sandbox_id = SandboxId::new().to_string();
+    let fence = super::tests::service_tests::bind_test_execution(&service, &sandbox_id);
+    // Park the resume's owned work on the VM lock, then cancel its caller.
+    let parked = service.lock_sandbox_vm_cgroup_launch(&sandbox_id).await;
+    let mut queued = Box::pin(resume(&service, &sandbox_id, fence.clone()));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(queued);
+    tokio::task::yield_now().await;
+
+    let context = "GetVmStateExclusive behind a cancelled resume";
+    let result = returns(confirm_paused(&service, &sandbox_id, Some(fence)), context).await;
+    assert_refused(result.map(drop), MUTATION_REFUSED, context);
+    // The abandoned resume still holds its claim. The VM lock stays held to
+    // the end of the test, so that resume never reaches the runtime.
+    assert!(
+        service
+            .pool
+            .try_claim_sandbox_mutation(&sandbox_id)
+            .is_none()
+    );
+    drop(parked);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_vm_state_exclusive_refuses_a_missing_or_superseded_fence() {
+    let service = service_for_unit_tests().await;
+    let sandbox_id = SandboxId::new().to_string();
+    super::tests::service_tests::bind_test_execution(&service, &sandbox_id);
+    for fence in [None, Some(super::tests::service_tests::stale_test_fence())] {
+        let context = format!("GetVmStateExclusive with fence {fence:?}");
+        let error = returns(confirm_paused(&service, &sandbox_id, fence), &context)
+            .await
+            .expect_err(&context);
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{context}");
+        assert_eq!(error.message(), NO_EXECUTION, "{context}");
+        assert_unowned(&service, &sandbox_id, &context);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exclusive_state_read_answers_the_state_it_reads() {
+    use pplx_space_node_runtime_core::vm_state::VmState;
+    let service = service_for_unit_tests().await;
+    let sandbox_id = SandboxId::new();
+    let fence = super::tests::service_tests::bind_test_execution(&service, &sandbox_id.to_string());
+    for state in [VmState::Paused, VmState::Running] {
+        let read = service
+            .read_state_exclusively(sandbox_id, Some(fence.clone()), || async move { Ok(state) })
+            .await
+            .unwrap();
+        assert_eq!(read, state);
+        assert_unowned(&service, &sandbox_id.to_string(), "exclusive state read");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_arriving_during_an_exclusive_state_read_waits_for_it() {
+    use pplx_space_node_runtime_core::vm_state::VmState;
+    let service = service_for_unit_tests().await;
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    let fence = super::tests::service_tests::bind_test_execution(&service, &id);
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let mut confirm = Box::pin(service.read_state_exclusively(
+        sandbox_id,
+        Some(fence.clone()),
+        || async move { Ok(answered.await.unwrap()) },
+    ));
+    assert!(futures_util::poll!(&mut confirm).is_pending());
+
+    let mut arriving = Box::pin(resume(&service, &id, fence));
+    assert!(
+        futures_util::poll!(&mut arriving).is_pending(),
+        "a resume must wait for the read rather than refuse"
+    );
+    assert!(service.pool.try_claim_sandbox_work(&id).is_none());
+    assert!(futures_util::poll!(&mut arriving).is_pending());
+
+    answer.send(VmState::Paused).unwrap();
+    assert_eq!(
+        returns(confirm, "exclusive state read").await.unwrap(),
+        VmState::Paused
+    );
+    // The read released its claim and the VM lock. Hold the VM lock for the
+    // rest of the test: the resume is admitted, takes its claim and stops
+    // on the lock, before its fence check and before the runtime.
+    let parked = service.lock_sandbox_vm_cgroup_launch(&id).await;
+    assert!(futures_util::poll!(&mut arriving).is_pending());
+    tokio::task::yield_now().await;
+    assert!(
+        service.pool.try_claim_sandbox_mutation(&id).is_none(),
+        "the resume must hold its claim once the read released it"
+    );
+    assert!(futures_util::poll!(&mut arriving).is_pending());
+    drop(arriving);
+    drop(parked);
+}

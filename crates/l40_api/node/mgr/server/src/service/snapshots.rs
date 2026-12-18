@@ -332,33 +332,97 @@ impl NodeManagerService {
             .sandbox_id
             .parse::<SandboxId>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let state = tokio::time::timeout(FIRECRACKER_VM_STATE_TIMEOUT, async {
-            let execution = self.recorded_execution(sandbox_id.to_string()).await?;
-            // Only absent historical metadata selects Firecracker. Present but
-            // invalid evidence cannot select a different control protocol.
-            let runtime = execution.as_ref().map_or(
-                pplx_space_execution_spec::RuntimeKind::Firecracker,
-                |execution| execution.runtime().kind,
-            );
-            let control = self
-                .runtime_control(runtime, &sandbox_id.to_string())
-                .await?;
-            control.state().await.map_err(|error| {
-                Status::unavailable(format!("runtime state probe failed: {error}"))
-            })
-        })
+        let state = tokio::time::timeout(
+            FIRECRACKER_VM_STATE_TIMEOUT,
+            self.read_runtime_state(sandbox_id),
+        )
         .await
         .map_err(|_| Status::deadline_exceeded("runtime state probe timed out"))??;
-        use pplx_space_node_runtime_core::vm_state::VmState;
-        let state = match state {
-            VmState::NotStarted => crate::proto::VmState::NotStarted,
-            VmState::Running => crate::proto::VmState::Running,
-            VmState::Paused => crate::proto::VmState::Paused,
-            VmState::Shutdown => crate::proto::VmState::Shutdown,
-        };
         Ok(Response::new(GetVmStateResponse {
-            state: state.into(),
+            state: wire_vm_state(state).into(),
         }))
+    }
+
+    pub(super) async fn get_vm_state_exclusive(
+        &self,
+        request: Request<crate::proto::GetVmStateExclusiveRequest>,
+    ) -> Result<Response<crate::proto::GetVmStateExclusiveResponse>, Status> {
+        self.authorize_peer(&request, "GetVmStateExclusive", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+        let req = request.into_inner();
+        let sandbox_id = req
+            .sandbox_id
+            .parse::<SandboxId>()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let state = self
+            .read_state_exclusively(sandbox_id, req.execution_fence, || {
+                self.read_runtime_state(sandbox_id)
+            })
+            .await?;
+        Ok(Response::new(crate::proto::GetVmStateExclusiveResponse {
+            state: wire_vm_state(state).into(),
+        }))
+    }
+
+    /// Read the runtime state of `sandbox_id`'s fenced execution while this
+    /// call holds the sandbox's exclusive claim.
+    ///
+    /// The claim is taken without waiting, so a held work or exclusive
+    /// claim, including one an owned operation keeps after its caller went
+    /// away, refuses at once with a retryable status, and no other claim
+    /// holder runs during the read. Nothing is queued or spawned: dropping
+    /// the call releases the claim and the VM lock. Work that asks for the
+    /// sandbox while the read runs waits for the claim. Acquiring the VM
+    /// lock, the fence check pause and resume use, and the read share the
+    /// bound `GetVmState` puts on its read.
+    ///
+    /// Work without a claim is not excluded. `GetVmState` is ungated and may
+    /// overlap, and a cgroup writer that holds the VM lock without a claim
+    /// can make this call wait for the lock within that bound. Pause and
+    /// resume release their claim when the runtime timeout expires, while
+    /// their request may already be on the runtime's socket; a caller that
+    /// must exclude that case needs evidence of its own, as sandbox-manager's
+    /// repeated probes and age guard provide.
+    pub(super) async fn read_state_exclusively<Read, ReadFuture>(
+        &self,
+        sandbox_id: SandboxId,
+        fence: Option<crate::proto::ExecutionFence>,
+        read: Read,
+    ) -> Result<pplx_space_node_runtime_core::vm_state::VmState, Status>
+    where
+        Read: FnOnce() -> ReadFuture,
+        ReadFuture: std::future::Future<
+                Output = Result<pplx_space_node_runtime_core::vm_state::VmState, Status>,
+            >,
+    {
+        let sandbox_id = sandbox_id.to_string();
+        let _claim = self.claim_sandbox_mutation(&sandbox_id)?;
+        tokio::time::timeout(FIRECRACKER_VM_STATE_TIMEOUT, async {
+            let _gate = self.lock_sandbox_vm_cgroup_launch(&sandbox_id).await;
+            self.check_execution(&sandbox_id, fence.as_ref(), false)?;
+            read().await
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("exclusive runtime state read timed out"))?
+    }
+
+    async fn read_runtime_state(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<pplx_space_node_runtime_core::vm_state::VmState, Status> {
+        let execution = self.recorded_execution(sandbox_id.to_string()).await?;
+        // Only absent historical metadata selects Firecracker. Present but
+        // invalid evidence cannot select a different control protocol.
+        let runtime = execution.as_ref().map_or(
+            pplx_space_execution_spec::RuntimeKind::Firecracker,
+            |execution| execution.runtime().kind,
+        );
+        let control = self
+            .runtime_control(runtime, &sandbox_id.to_string())
+            .await?;
+        control
+            .state()
+            .await
+            .map_err(|error| Status::unavailable(format!("runtime state probe failed: {error}")))
     }
 
     pub(super) async fn pause_sandbox(
@@ -1852,6 +1916,16 @@ fn snapshot_boot_source(
         .map(pplx_space_node_runtime_core::boot::BootSource::from_execution)
         .transpose()
         .map_err(|error| Status::failed_precondition(error.to_string()))
+}
+
+fn wire_vm_state(state: pplx_space_node_runtime_core::vm_state::VmState) -> crate::proto::VmState {
+    use pplx_space_node_runtime_core::vm_state::VmState;
+    match state {
+        VmState::NotStarted => crate::proto::VmState::NotStarted,
+        VmState::Running => crate::proto::VmState::Running,
+        VmState::Paused => crate::proto::VmState::Paused,
+        VmState::Shutdown => crate::proto::VmState::Shutdown,
+    }
 }
 
 #[cfg(test)]

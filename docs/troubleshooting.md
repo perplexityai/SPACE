@@ -216,6 +216,94 @@ holds it; the node reports the sandbox missing; and a ready suspend snapshot
 taken before the quarantine covers all of the sandbox's recorded activity. That
 snapshot doesn't include the writes the discarded filesystem held.
 
+## A sandbox quarantined after a failed resume or pause
+
+When sandbox-manager can't tell whether a pause or a resident resume left the
+VM running or paused, it quarantines the sandbox with reason `pause_failed` or
+`resident_resume_failed`. While it's quarantined, sandbox-manager refuses its
+teardown suspend, so on Kubernetes the pod stays `Terminating`, and a v2 drain
+reports the sandbox as quarantined.
+
+The watchdog recovers a `pause_failed` sandbox on its own once two
+consecutive Firecracker probes in the same lifecycle read the same definitive
+state: `Running` recovers it to started and `Paused` to paused.
+
+The watchdog also recovers a `resident_resume_failed` sandbox to paused, but
+only when all of these hold:
+
+- Two consecutive probes read `Paused`.
+- The quarantine is at least twice node-manager's gRPC request timeout old.
+  That bounds a request the failed attempt still had in flight.
+- The sandbox's execution generation is greater than 1.
+- Its idle policy has no stop stage.
+- It runs on Kubernetes, and its route records a pod identity and its node
+  execution.
+- It is not a warm-pool member.
+- No cleanup episode or restore transfer scope exists for it.
+- node-manager then reads the VM as paused through `GetVmStateExclusive`.
+  node-manager answers only while it holds the sandbox's exclusive claim, so
+  no other node-manager work that takes a claim runs during the read.
+
+A busy node-manager, an error, a timeout, or a node-manager too old to answer
+leaves the sandbox quarantined for a later pass. So does a VM that reads
+`Running`, not started, shut down, or can't be read, and so does a missing or
+unreadable value for any of the conditions above. The watchdog never changes
+the VM.
+
+Every generation-1 sandbox stays quarantined. sandbox-manager can't see the
+pod's teardown-protocol annotation, and deleting an unannotated generation-1
+pod stops the sandbox rather than suspending it. That would destroy the VM
+and its filesystem after a recovery. Left quarantined, the pod stays
+`Terminating` with the VM intact, annotated or not: the teardown suspend is
+refused while the sandbox is quarantined.
+
+A sandbox whose idle policy contains a stop stage also stays quarantined,
+whether or not that stage has fired. After a recovery, an idle stop would stop
+the paused sandbox and discard its memory, and the control plane, which still
+holds it quarantined, could not follow the stop. Idle delete stages are not
+affected by this rule.
+
+To confirm that a node recovered a sandbox, look for sandbox-manager's log line
+`recovered sbx-manager quarantine from repeated Firecracker evidence` with
+`reason=resident_resume_failed`, and for its state event with operation
+`recover_resident_resume_failed_quarantine_to_paused`. The node then reports
+the sandbox `paused`, while the control plane still reports it quarantined.
+
+Until the control plane finalizes the recovery, it keeps reporting the sandbox
+quarantined although the node holds it paused. Control-plane lifecycle
+requests, ECW connect and new command sessions stay refused in that interval. A
+guest data-plane call (files, processes, the spaced bridge) is not refused by
+the control plane, which gives it a route token. When the sandbox's idle policy
+wakes it on access (or on command, for a command), the node then wakes the
+paused sandbox for that call, which the node refused before this recovery
+existed; without such a wake policy the node answers that the sandbox is
+paused. If the wake happens, the node reports the sandbox `started` while the
+control plane still shows it quarantined. The two come back together when the
+node next suspends the sandbox, by a pod deletion, a v2 drain or an idle
+suspend: the control plane then finalizes it from that `suspended` publication
+as described below.
+
+Deleting the pod is the supported next step: it runs a teardown suspend. A v2
+drain also suspends it. An idle timeout suspends it only when the sandbox's
+idle action is suspend.
+
+After a recovery, the idle policy applies again from where it stood, as after
+a resume that rolled back to paused. Only idle stages already processed while
+the sandbox was quarantined are used up. A stage that comes due after the
+recovery fires as it would for any paused sandbox.
+
+A sandbox that was never quarantined is unaffected: deleting a generation-1
+pod stops it unless the pod carries the durable-suspend teardown-protocol
+annotation, and deleting a later generation's pod suspends it. The control
+plane takes the node's `suspended` publication for a recovered sandbox only
+when it names the sandbox's active execution exactly, by generation and pod
+UID. It must also name a full suspend capture the node first registered at or
+after the time the quarantine began, and that capture must be ready and have at
+least one storage location that is not orphaned. A sandbox the node reports
+`suspended` stays quarantined in the control plane until all of this holds. The
+control plane then retires that execution and records the recovery in the
+quarantine history.
+
 ## A sandbox whose pod is gone while its node still holds it
 
 When a Kubernetes sandbox's pod disappears, the cluster controller's

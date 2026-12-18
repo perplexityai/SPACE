@@ -312,6 +312,15 @@ impl NodeManager for NodeManagerService {
             .map_err(runtime_operation_status)
     }
 
+    async fn get_vm_state_exclusive(
+        &self,
+        request: Request<crate::proto::GetVmStateExclusiveRequest>,
+    ) -> Result<Response<crate::proto::GetVmStateExclusiveResponse>, Status> {
+        NodeManagerService::get_vm_state_exclusive(self, request)
+            .await
+            .map_err(runtime_operation_status)
+    }
+
     async fn capture_vm_state(
         &self,
         request: Request<crate::proto::CaptureVmStateRequest>,

@@ -1,3 +1,11 @@
+/// Longest node-manager lets a request wait for a sandbox claim before it
+/// answers `UNAVAILABLE`.
+pub const SANDBOX_CLAIM_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Node-manager's server timeout for every method except `CaptureVmState`,
+/// which has its own budget.
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// A capture's waiter allows the provider's maximum 900-second memory budget
 /// plus staging overhead. Expiry does not cancel node-owned capture work.
 pub const MEMORY_CAPTURE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(960);
