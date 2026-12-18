@@ -147,10 +147,6 @@ where
         .is_some())
 }
 
-/// Record inside `tx` that `item`'s live `in_flight` lease committed partial
-/// progress, fenced by the campaign phase lock, handoff lock, `canary`
-/// exclusivity, and `sandbox_memory_drops` single-drop finality. Pass an open
-/// transaction.
 async fn lock_partial_move_campaign_phase<C>(
     tx: &mut C,
     id: CampaignId,
@@ -195,6 +191,10 @@ where
     Ok(None)
 }
 
+/// Record inside `tx` that `item`'s live `in_flight` lease committed partial
+/// progress, fenced by the campaign phase lock, handoff lock, `canary`
+/// exclusivity, and `sandbox_memory_drops` single-drop finality. Pass an open
+/// transaction.
 pub async fn mark_leased_partial_move<C>(tx: &mut C, item: &LeasedItem) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -203,12 +203,25 @@ where
         return Ok(false);
     };
     lock_lease_handoff(&mut *tx, item.subject_kind, Handoff::Renewal).await?;
+    let q0 = sql!(
+        "SELECT 1 FROM runtime_upgrade_items WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 FOR UPDATE"
+    );
+    sqlx::query(q0)
+        .bind(item.campaign_id)
+        .bind(item.subject_kind.as_str())
+        .bind(item.subject_id)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+    // O(1) PK fast path: once this lease already carries a partial-move receipt,
+    // skip the redundant UPDATE and pending-receipt scan (except single-drop finality
+    // refusal). Evaluated after FOR UPDATE so lease expiry is fenced across lock waits.
+    // In canary, still check that no sibling finished Done or holds an in-flight receipt,
+    // without deadlocking against another pending rolling receipt.
     let row: Option<(bool, Option<bool>)> = sqlx::query_as(sql!(
         "SELECT started, (last_error = $4 OR starts_with(last_error, $5))
          FROM runtime_upgrade_items
          WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3
-           AND phase = $6 AND lease_token = $7 AND lease_expires_at > clock_timestamp()
-         FOR UPDATE"
+           AND phase = $6 AND lease_token = $7 AND lease_expires_at > clock_timestamp()"
     ))
     .bind(item.campaign_id)
     .bind(item.subject_kind.as_str())
@@ -222,10 +235,30 @@ where
     let Some((started, has_receipt)) = row else {
         return Ok(false);
     };
-    // O(1) PK fast path: once this lease already pinned the item with a partial-move
-    // receipt, skip the competing-receipt scan (except single-drop finality refusal).
     if started && has_receipt == Some(true) {
-        return Ok(lk != CampaignKind::SandboxMemoryDrops.as_str());
+        if lk == CampaignKind::SandboxMemoryDrops.as_str() {
+            return Ok(false);
+        }
+        if lp != CampaignPhase::Canary {
+            return Ok(true);
+        }
+        let ok: bool = sqlx::query_scalar(sql!(
+            "SELECT NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $3 AND o.subject_id <> $2)
+                AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $4 AND o.subject_id <> $2
+                                AND o.last_error IS NOT NULL AND (o.last_error = $5 OR starts_with(o.last_error, $6)
+                                    OR o.last_error = ANY($7) OR EXISTS (SELECT 1 FROM unnest($8::text[]) p WHERE starts_with(o.last_error, p))))"
+        ))
+        .bind(item.campaign_id)
+        .bind(item.subject_id)
+        .bind(ItemPhase::Done.as_str())
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(RUN_STARTED)
+        .bind(STARTED_HOLD_PREFIX)
+        .bind(TARGET_RECEIPT_EXACT)
+        .bind(TARGET_RECEIPT_PREFIXES)
+        .fetch_one((&mut *tx).into_sqlx())
+        .await?;
+        return Ok(ok);
     }
     let q = sqlx::query(sql!(
         "UPDATE runtime_upgrade_items

@@ -514,6 +514,36 @@ async fn mark_leased_partial_move_fences_item_lock_wait_and_cross_campaign_lease
     assert!(!sp.await??);
     finish_item(&db.pool, &lp, &ItemOutcome::Done).await?;
 
+    // Fast-path re-stamp on an already-stamped rolling Templates item must also recheck expiry after the row lock wait.
+    let tpl_roll = camp(&db.pool, Templates, Rolling, 71, 4).await?;
+    let t_past = Uuid::from_u128(0x95);
+    enq(&sdb, tpl_roll, TemplateRelease, &[t_past], 2).await?;
+    let tl = pick(&sdb, tpl_roll, t_past).await?;
+    assert!(stamp(&sdb, None, &tl).await?);
+    let mut ttries = 0;
+    let (ht, st) = loop {
+        ttries += 1;
+        super::lapse_in(&db.pool, tpl_roll, 600).await?;
+        let htx = lock_row(&db.pool, tpl_roll, t_past).await?;
+        let live: bool = sqlx::query_scalar(sql!(
+            "SELECT lease_expires_at > clock_timestamp() FROM runtime_upgrade_items WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(tpl_roll).bind(t_past).fetch_one(&db.pool).await?;
+        if !live {
+            htx.rollback().await?;
+            assert!(ttries < 5);
+            continue;
+        }
+        let (d3, l3) = (sdb.clone(), tl.clone());
+        let t = tokio::spawn(async move { stamp(&d3, None, &l3).await });
+        super::wait_for_lock_waiter(&db.pool).await?;
+        break (htx, t);
+    };
+    super::wait_for_committed_lapse(&db.pool, tpl_roll).await?;
+    ht.rollback().await?;
+    assert!(!st.await??);
+    finish_item(&db.pool, &tl, &ItemOutcome::Done).await?;
+
     let shared = add_sbx(&db.pool, None).await?;
     let holder = camp(&db.pool, MemDrops, Rolling, 72, 4).await?;
     let cont = camp(&db.pool, Sandboxes, Rolling, 74, 4).await?;

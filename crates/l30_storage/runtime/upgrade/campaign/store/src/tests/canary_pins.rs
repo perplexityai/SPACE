@@ -994,6 +994,33 @@ async fn template_canary_upgrade_preserves_legacy_retry_over_newer_untouched_rel
             .await?
             .is_empty()
     );
+    // Rolling campaign paused+resumed into canary with two partial-move receipts:
+    // while both are in flight, re-stamping refuses; once one releases to pending, the other
+    // can continue re-stamping (no mutual-exclusion livelock); once a sibling finishes Done,
+    // re-stamping is refused so canary exclusivity holds.
+    let rc = seed_cmp(pool, (3, 2, 3, 3), Tpl, Rolling).await?;
+    let [ra, rb, rd] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    insert_pending(&db, rc, SubjectKind::TemplateRelease, &[ra, rb, rd], 5).await?;
+    let rl = lease_items_after(&db, rc, &mut None, LEASE, 3).await?;
+    assert_eq!(rl.len(), 3);
+    let mut rtx = db.begin().await?;
+    assert!(mark_leased_partial_move(&mut rtx, &rl[0]).await?);
+    assert!(mark_leased_partial_move(&mut rtx, &rl[0]).await?);
+    assert!(mark_leased_partial_move(&mut rtx, &rl[1]).await?);
+    rtx.commit().await?;
+    pause_campaign(&db, rc, &PhaseChange::default()).await?;
+    resume_campaign(&db, rc, &PhaseChange::default(), false).await?;
+    let mut c_both = db.begin().await?;
+    assert!(!mark_leased_partial_move(&mut c_both, &rl[0]).await?);
+    c_both.rollback().await?;
+    assert!(finish_item(pool, &rl[1], &ItemOutcome::Release(ItemError::new("yield"))).await?);
+    let mut c_one = db.begin().await?;
+    assert!(mark_leased_partial_move(&mut c_one, &rl[0]).await?);
+    c_one.commit().await?;
+    assert!(finish_item(pool, &rl[2], &ItemOutcome::Done).await?);
+    let mut c_done = db.begin().await?;
+    assert!(!mark_leased_partial_move(&mut c_done, &rl[0]).await?);
+    c_done.rollback().await?;
     Ok(())
 }
 

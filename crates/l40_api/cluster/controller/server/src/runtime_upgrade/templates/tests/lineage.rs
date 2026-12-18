@@ -474,17 +474,27 @@ async fn existing_base_twin_pool_copy_pins_canary_and_lost_lease_rolls_back() ->
     fx.set_default(fx.e1).await?;
     let cid = fx.campaign(CampaignPhase::Canary, 1).await?;
     let expire = format!(
-        "CREATE FUNCTION exp_l() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN          IF NEW.template_name='base' THEN          UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second'          WHERE campaign_id='{cid}' AND subject_id='{derived}'; END IF; RETURN NEW; END $$;          CREATE TRIGGER exp_l AFTER INSERT ON template_releases FOR EACH ROW EXECUTE FUNCTION exp_l();"
+        "CREATE FUNCTION exp_l() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN          IF NEW.template_name='base' THEN          UPDATE runtime_upgrade_items SET lease_expires_at = clock_timestamp() - interval '1 second'          WHERE campaign_id='{cid}' AND subject_id='{derived}' AND phase='in_flight'; END IF; RETURN NEW; END $$;          CREATE TRIGGER exp_l AFTER INSERT ON template_releases FOR EACH ROW EXECUTE FUNCTION exp_l();"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(expire))
         .execute(fx.pool())
         .await?;
     let rec = fx.reconciler();
-    for _ in 0..2 {
-        fx.tick(&rec).await;
-    }
+    fx.tick(&rec).await;
     assert!(fx.twin("base", &bh).await?.is_none() && fx.twin("derived", &dh).await?.is_none());
     assert_eq!(fx.counts(cid).await?.pending, 2);
+    let der_item = store::test_support::item(fx.pool(), cid, derived)
+        .await?
+        .expect("derived item");
+    assert_eq!((der_item.phase.as_str(), der_item.attempts), ("pending", 0));
+    assert!(
+        der_item
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("lease")),
+        "expected lease-loss release, got {:?}",
+        der_item.last_error
+    );
 
     // (b) Existing base twin + copied manual pool config (new=false, copied>0) pins derived across default hold.
     let Some(fx2) = Fixture::new().await? else {
