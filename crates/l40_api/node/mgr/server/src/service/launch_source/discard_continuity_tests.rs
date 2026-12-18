@@ -385,10 +385,15 @@ async fn assert_pending<T>(request: &mut Pin<Box<impl Future<Output = T> + ?Size
     .await;
 }
 
-async fn finish_err(request: BoxRpc<'_>, expected: Code) -> tonic::Status {
-    let err = tokio::time::timeout(Duration::from_secs(10), request)
+async fn within_timeout<T>(label: &str, fut: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), fut)
         .await
-        .expect("request stayed stuck after guard dropped")
+        .unwrap_or_else(|_| panic!("{label} timed out"))
+}
+
+async fn finish_err(request: BoxRpc<'_>, expected: Code) -> tonic::Status {
+    let err = within_timeout("request stayed stuck after guard dropped", request)
+        .await
         .unwrap_err();
     assert_eq!(err.code(), expected, "{err:?}");
     err
@@ -717,7 +722,7 @@ mod privileged_btrfs {
     use pplx_space_sandbox_model::SandboxId;
     use tonic::Code;
 
-    use super::{ATTEMPT, SIMULATED_SUPERVISOR_FAILURE, TestCtx, finish_err_exact};
+    use super::{ATTEMPT, SIMULATED_SUPERVISOR_FAILURE, TestCtx, finish_err_exact, within_timeout};
     use crate::device_backing::tests::btrfs_fixture_dir;
     use crate::proto::{AttemptDiskState, InspectAttemptDiskRequest};
     use crate::service::artifact_fs::{self, btrfs};
@@ -748,13 +753,23 @@ mod privileged_btrfs {
         let Some(btrfs_root) = btrfs_fixture_dir() else {
             return;
         };
+        if !Path::new("/space").is_dir() {
+            let required = std::env::var_os(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE)
+                .is_some_and(|value| !value.is_empty() && value != "0");
+            assert!(
+                !required,
+                "CI requires privileged btrfs coverage: /space mountpoint is absent"
+            );
+            eprintln!(
+                "SKIPPED: /space mountpoint is absent; run through the btrfs fixture wrapper"
+            );
+            return;
+        }
         let cache_temp = tempfile::tempdir_in(btrfs_root).unwrap();
         let cache_backing = cache_temp.path().canonicalize().unwrap();
-        let created_space = std::sync::atomic::AtomicBool::new(false);
         let result = std::thread::scope(|s| {
-            let created_space = &created_space;
             s.spawn(move || {
-                enter_private_space_namespace(&cache_backing, created_space);
+                enter_private_space_namespace(&cache_backing);
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(3)
                     .enable_all()
@@ -764,19 +779,13 @@ mod privileged_btrfs {
             })
             .join()
         });
-        if created_space.load(Ordering::SeqCst) {
-            let _ = fs::remove_dir("/space");
-        }
         drop(cache_temp);
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
     }
 
-    fn enter_private_space_namespace(
-        cache_backing: &Path,
-        created_space: &std::sync::atomic::AtomicBool,
-    ) {
+    fn enter_private_space_namespace(cache_backing: &Path) {
         let bind = |s: &Path, d: &Path| {
             mount(Some(s), d, None::<&str>, MsFlags::MS_BIND, None::<&str>).unwrap();
         };
@@ -787,11 +796,6 @@ mod privileged_btrfs {
         // works even when it lives under `/space/cache` (as in `with-nocow-test-filesystem.sh`).
         let stage = tempfile::tempdir().unwrap();
         bind(cache_backing, stage.path());
-        match fs::create_dir("/space") {
-            Ok(()) => created_space.store(true, Ordering::SeqCst),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => panic!("create /space mountpoint: {err}"),
-        }
         mount(
             Some("tmpfs"),
             "/space",
@@ -952,7 +956,9 @@ mod privileged_btrfs {
         /// `vm-config.json` directly until `PrepareSandbox` accepts attempt
         /// clone directories.
         async fn clone_and_stage_config(&self) {
-            self.ctx.clone_attempt().await.unwrap();
+            within_timeout("CreateBtrfsSnapshot", self.ctx.clone_attempt())
+                .await
+                .unwrap();
             fs::write(self.clone_rootfs(), b"E1").unwrap();
             let run_dir = PathBuf::from(RUN_DIR).join(&self.ctx.id);
             fs::create_dir_all(&run_dir).unwrap();
@@ -964,13 +970,12 @@ mod privileged_btrfs {
         /// runs while the jail stays bound.
         async fn clone_and_bind_jail(&self) {
             self.clone_and_stage_config().await;
-            let err = self.ctx.launch().await.unwrap_err();
-            assert_eq!(err.code(), Code::Internal, "{err:?}");
-            assert_eq!(
-                err.message(),
-                expected_supervisor_failure_message(),
-                "{err:?}"
-            );
+            finish_err_exact(
+                Box::pin(self.ctx.launch()),
+                Code::Internal,
+                &expected_supervisor_failure_message(),
+            )
+            .await;
             assert_eq!(self.ctx.calls.load(Ordering::SeqCst), 1);
             assert!(booted_files_at(&self.jail_root()).unwrap().is_some());
         }
@@ -1021,9 +1026,8 @@ mod privileged_btrfs {
             assert_eq!(h.instance_state(), instance_before);
 
             drop(release);
-            let err = tokio::time::timeout(Duration::from_secs(10), launch_task)
+            let err = within_timeout("LaunchSandbox", launch_task)
                 .await
-                .unwrap()
                 .unwrap()
                 .unwrap_err();
             assert_eq!(err.code(), Code::Internal, "{err:?}");
@@ -1055,9 +1059,8 @@ mod privileged_btrfs {
 
             h.teardown_jail();
             assert!(
-                tokio::time::timeout(Duration::from_secs(10), fresh.discard())
+                within_timeout("DiscardAttemptDisk after teardown", fresh.discard())
                     .await
-                    .expect("DiscardAttemptDisk timed out after teardown")
                     .unwrap()
             );
             fresh.assert_guards_released(&h.sandbox_id).await;
@@ -1080,13 +1083,14 @@ mod privileged_btrfs {
         run_in_btrfs_namespace(|h| async move {
             let seeded_identity = h.instance_state().identity;
             let absent_msg = format!("attempt disk {} is absent", h.disk.snapshot_name());
-            h.ctx.clone_attempt().await.unwrap();
+            within_timeout("CreateBtrfsSnapshot", h.ctx.clone_attempt())
+                .await
+                .unwrap();
             let instance_before = h.instance_state();
             assert_eq!(instance_before.identity, seeded_identity);
             assert!(
-                tokio::time::timeout(Duration::from_secs(10), h.ctx.discard())
+                within_timeout("DiscardAttemptDisk", h.ctx.discard())
                     .await
-                    .expect("DiscardAttemptDisk timed out")
                     .unwrap()
             );
             h.ctx.assert_guards_released(&h.sandbox_id).await;
@@ -1135,10 +1139,13 @@ mod privileged_btrfs {
                 let svc = ctx.svc.clone();
                 let id = ctx.id.clone();
                 async move {
-                    svc.inspect_attempt_disk(root_request(InspectAttemptDiskRequest {
-                        sandbox_id: id,
-                        attempt_id: ATTEMPT.into(),
-                    }))
+                    within_timeout(
+                        "InspectAttemptDisk",
+                        svc.inspect_attempt_disk(root_request(InspectAttemptDiskRequest {
+                            sandbox_id: id,
+                            attempt_id: ATTEMPT.into(),
+                        })),
+                    )
                     .await
                     .unwrap()
                     .into_inner()
