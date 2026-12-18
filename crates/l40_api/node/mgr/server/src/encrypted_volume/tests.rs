@@ -480,6 +480,35 @@ impl BusyCloseFixture {
         reopened.expect("reopen succeeds after the holder exits");
     }
 
+    async fn attached_loops(&self) -> Vec<String> {
+        let out = run("losetup", &["-j", self.backing_path.to_str().unwrap()])
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|line| line.split(':').next().map(str::trim))
+            .filter(|dev| !dev.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn wait_for_attached_loops(&self, expected: &[String]) {
+        let mut loops = self.attached_loops().await;
+        for _ in 0..25 {
+            if loops == expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            loops = self.attached_loops().await;
+        }
+        assert_eq!(
+            loops,
+            expected,
+            "unexpected loop devices on {}",
+            self.backing_path.display()
+        );
+    }
+
     async fn release_cleanly_and_assert_gone(&self) {
         release(
             &self.sandbox_id,
@@ -499,6 +528,7 @@ impl BusyCloseFixture {
             !String::from_utf8_lossy(&names).contains(&self.mapper),
             "no mapping of this volume, renamed or not, survives"
         );
+        self.wait_for_attached_loops(&[]).await;
     }
 }
 
@@ -691,15 +721,34 @@ async fn busy_close_seals_a_raw_dm_holder_and_keeps_the_loop_writable() {
             .contains("still holds this volume's dm UUID"),
         "{error}"
     );
-    assert_ne!(
-        std::fs::read_to_string(format!("/sys/block/{sealed_loop}/ro"))
-            .unwrap()
-            .trim(),
-        "1",
-        "the seal left {sealed_loop} read-only"
-    );
+    let assert_loop_writable = |loop_name: &str| {
+        assert_ne!(
+            std::fs::read_to_string(format!("/sys/block/{loop_name}/ro"))
+                .unwrap()
+                .trim(),
+            "1",
+            "the seal left {loop_name} read-only"
+        );
+    };
+    // Check only this fixture's loops rather than scanning all `/sys/block/loop*`:
+    // `tests-privileged` runs parallel tests and hosts may carry unrelated
+    // read-only loop devices (such as squashfs/snap or sibling test loops).
+    assert_loop_writable(&sealed_loop);
+    fx.wait_for_attached_loops(&[format!("/dev/{sealed_loop}")])
+        .await;
     drop(raw);
     fx.reopen().await;
+    let reopen_deps = run("dmsetup", &["deps", "-o", "devname", &fx.mapper])
+        .await
+        .unwrap();
+    let reopen_loop = loop_dep(&String::from_utf8_lossy(&reopen_deps))
+        .expect("reopened volume has a backing loop device")
+        .strip_prefix("/dev/")
+        .expect("loop_dep returns a /dev/loopN path")
+        .to_owned();
+    assert_loop_writable(&reopen_loop);
+    fx.wait_for_attached_loops(&[format!("/dev/{reopen_loop}")])
+        .await;
     assert_eq!(std::fs::read(&fx.memory).unwrap(), b"vmstate");
     fx.release_cleanly_and_assert_gone().await;
 }
