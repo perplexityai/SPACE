@@ -56,6 +56,10 @@ pub const DEFAULT_SERVER_DRAIN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_TRANSFER_DRAIN_TIMEOUT_SECS: u64 = 100;
 pub const DEFAULT_SERVICE_MUTEX_TIMEOUT_SECS: u64 = 150;
 const VOLMGR_GRPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// Pause between orphan staging deletes after startup. Each unlink of a large
+/// reflinked file is btrfs metadata work; pacing leaves room for live
+/// reflinks and restores on the same filesystem.
+const ORPHAN_REAP_PAUSE: Duration = Duration::from_secs(1);
 
 /// A `MIN_PRIORITY:CONCURRENCY:ACTIVE_JOBS` pull capacity band.
 ///
@@ -587,17 +591,28 @@ pub async fn run(
         },
     )?;
 
-    // Drop staging files that belong to jobs no longer in `pending` /
+    // Freeze the staging files that belong to jobs no longer in `pending` /
     // `running` (completed, permanently failed, or vanished from the DB
     // entirely). Must run BEFORE `worker.recover_and_log` so the keep-set
-    // sees the same active-jobs snapshot the recover step will revive.
-    match service.cleanup_staging_orphans() {
-        Ok(removed) if removed > 0 => {
-            tracing::info!(removed, "vol-mgr: cleaned up orphan staging files")
+    // sees the same active-jobs snapshot the recover step will revive. The
+    // deletes run in the background after the socket is bound: each unlink
+    // of a large reflinked file can take seconds, and the node is
+    // schedulable while the socket is missing.
+    let orphan_plan = match service.plan_staging_orphans() {
+        Ok(plan) => {
+            if !plan.is_empty() {
+                tracing::info!(
+                    orphans = plan.len(),
+                    "vol-mgr: planned orphan staging cleanup; deleting after the socket is bound"
+                );
+            }
+            Some(plan)
         }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "vol-mgr: staging-orphan cleanup failed"),
-    }
+        Err(error) => {
+            tracing::warn!(%error, "vol-mgr: staging-orphan planning failed; skipping cleanup this start");
+            None
+        }
+    };
 
     let worker = service.worker();
     let shadow_comparisons = service.shadow_comparison_controller();
@@ -655,6 +670,14 @@ pub async fn run(
     );
     health_server.activate(config.socket_path.clone());
     let mut service_mutex = Some(service_mutex);
+    let orphan_reaper_token = shutdown_token.child_token();
+    let orphan_reaper = orphan_plan.filter(|plan| !plan.is_empty()).map(|plan| {
+        tokio::spawn(crate::staging::reap_orphans(
+            plan,
+            ORPHAN_REAP_PAUSE,
+            orphan_reaper_token.clone(),
+        ))
+    });
 
     // The production server owns a separate token. Process shutdown stops
     // starting transfers and lets running ones finish while the production UDS
@@ -714,6 +737,14 @@ pub async fn run(
     source_cleanup_token.cancel();
     if let Err(error) = source_cleanup.await {
         tracing::warn!(%error, "send source cleanup task failed");
+    }
+    // Stops before the next file; joined while the mutex is still held so no
+    // delete from this process overlaps the successor's start.
+    orphan_reaper_token.cancel();
+    if let Some(orphan_reaper) = orphan_reaper
+        && let Err(error) = orphan_reaper.await
+    {
+        tracing::warn!(%error, "orphan staging reaper task failed");
     }
     pruner_token.cancel();
     queue_metrics_token.cancel();

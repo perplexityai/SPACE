@@ -2306,10 +2306,8 @@ impl TransferExecutor {
     /// from which it will not be re-tried. A Retriable error on an attempt
     /// that still has budget left keeps the file around so the next try
     /// reads the same bytes; the last-attempt case (or a Permanent /
-    /// success) removes it. The startup [`cleanup_orphans`] sweep is the
-    /// safety net for process crashes between these branches.
-    ///
-    /// [`cleanup_orphans`]: crate::staging::cleanup_orphans
+    /// success) removes it. The startup orphan plan and its background
+    /// reaper are the safety net for process crashes between these branches.
     async fn cleanup_staged_on_terminal(
         &self,
         job: &Job,
