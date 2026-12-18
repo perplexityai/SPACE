@@ -38,6 +38,29 @@ pub(super) async fn check_before_refresh<T>(
     }
 }
 
+/// Whether an update must first check the template default its sandbox
+/// would inherit. A cluster update leaves a locally owned override in place,
+/// and so does one older than the row's cluster generation. One at that
+/// generation conflicts with the override, which stays too. None of them has
+/// a template default to check, so a conflict is answered without waiting on
+/// it. A locally owned row without an override inherits the default, which
+/// the update must still check. An orphaned sandbox takes deny-all, not its
+/// template's default.
+fn update_checks_template_default(
+    sandbox: &crate::db::SandboxRow,
+    req: &SetNetworkPolicyRequest,
+    authority: crate::db::PolicyAuthority,
+) -> bool {
+    let override_stays = authority == crate::db::PolicyAuthority::Cluster
+        && sandbox.network_policy_override.is_some()
+        && (sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
+            || (req.policy_generation != 0
+                && req.policy_generation <= sandbox.network_policy_generation));
+    req.inherit_template
+        && !override_stays
+        && !crate::service::auth_lookup::sandbox_is_orphaned(sandbox)
+}
+
 impl SandboxManagerService {
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
@@ -114,6 +137,22 @@ impl SandboxManagerService {
         )?;
         let req = request.get_ref();
         let sandbox = self.lookup_sandbox(&req.sandbox_id)?;
+        let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        require_local_authority_peer(peer.principal(), requested_authority)?;
+        // The template check can wait on Template Manager, so it runs before
+        // the wake lock instead of holding back a wake. Only the checked
+        // default crosses into the locked section, which decides the update
+        // from the row it reads there.
+        let template_default_check =
+            if update_checks_template_default(&sandbox, req, requested_authority) {
+                let checked = self
+                    .require_expected_template_default(&sandbox.template, req)
+                    .await?;
+                Some((sandbox.template.clone(), checked))
+            } else {
+                None
+            };
         // Serialize against the pre-wake network-policy gate. The resume path
         // holds this sandbox's wake lock across [gate confirm -> VM thaw] and
         // re-reads the desired policy fresh inside the gate. Taking the same
@@ -151,30 +190,26 @@ impl SandboxManagerService {
         let policy_override =
             network_policy_override_from_set_request(req.inherit_template, req.policy.as_ref())?;
         let publish_node_state = !should_skip_node_publish(&request);
-        let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        require_local_authority_peer(peer.principal(), requested_authority)?;
-        // A cluster update leaves a locally owned override in place, and so
-        // does one older than the row's cluster generation. One at that
-        // generation conflicts with the override, which stays too. None of
-        // them has a template default to check, so a conflict is answered
-        // without waiting on it. A locally owned row without an override
-        // inherits the default, which the update must still check. An
-        // orphaned sandbox takes deny-all, not its template's default.
-        let override_stays = requested_authority == crate::db::PolicyAuthority::Cluster
-            && sandbox.network_policy_override.is_some()
-            && (sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
-                || (req.policy_generation != 0
-                    && req.policy_generation <= sandbox.network_policy_generation));
-        let checked_template_default = if req.inherit_template
-            && !override_stays
-            && !crate::service::auth_lookup::sandbox_is_orphaned(&sandbox)
-        {
-            self.require_expected_template_default(&sandbox.template, req)
-                .await?
-        } else {
-            None
-        };
+        let checked_template_default =
+            if update_checks_template_default(&sandbox, req, requested_authority) {
+                match template_default_check {
+                    Some((template, checked)) if template == sandbox.template => checked,
+                    // The row changed while the update waited for the lock,
+                    // and now needs a check the update didn't make. The next
+                    // send makes it.
+                    _ => {
+                        return Err(
+                            pplx_space_sbx_mgr_client::template_policy_dependency_status(
+                                Status::unavailable(
+                                    "the sandbox changed while the update waited; send it again",
+                                ),
+                            ),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
         let desired_generation = set_network_policy_desired_generation(
             &sandbox,
             &policy_override,

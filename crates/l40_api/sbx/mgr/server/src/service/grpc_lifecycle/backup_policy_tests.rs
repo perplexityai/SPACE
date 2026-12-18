@@ -2002,6 +2002,125 @@ async fn a_generation_zero_cluster_clear_still_waits_for_the_expected_default() 
     drain_service_tasks(&service).await;
 }
 
+/// The template lookup can wait on Template Manager for seconds. A wake of
+/// the same sandbox doesn't wait behind it.
+#[tokio::test(start_paused = true)]
+async fn a_clear_waits_for_its_template_lookup_without_holding_the_wake_lock() {
+    use std::time::Duration;
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(3)));
+    let (service, id) = override_with_cached_default(template_manager).await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the lookup is still running: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+
+    assert!(
+        service.auto_lifecycle.wake_lock(&id).try_lock().is_ok(),
+        "a wake would wait behind the template lookup"
+    );
+    clear.await.expect("the lookup completes within the wait");
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// Inventory can remove a row while its update waits on the template lookup,
+/// and a create can put back a row with the same ID. The update is decided
+/// against the row it finds under the wake lock, as the same update sent
+/// after the create would be.
+#[tokio::test(start_paused = true)]
+async fn a_clear_is_decided_against_the_row_found_after_its_template_lookup() {
+    use std::time::Duration;
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(3)));
+    let (service, id) = override_with_cached_default(template_manager).await;
+    let mut request = inherit_expecting(&id, Egress::Allow, 5);
+    request.get_mut().policy_generation = 0;
+    let clear = service.set_network_policy(request);
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the lookup is still running: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    {
+        let conn = service.db_conn().unwrap();
+        crate::db::delete_sandbox(&conn, &id).unwrap();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        crate::db::set_network_policy_fields(
+            &conn,
+            &id,
+            Some(&NetworkPolicyV1::deny_all()),
+            7,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+    }
+
+    clear.await.expect("the lookup completes within the wait");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_override, None);
+    assert_eq!(row.network_policy_generation, 8);
+    drain_service_tasks(&service).await;
+}
+
+/// An update read a row whose override stays, so it checked no template
+/// default. While it waited for the wake lock, the row changed to one that
+/// inherits. The update has no check for that row; it is refused with the
+/// dependency status, and the next send makes the check.
+#[tokio::test(start_paused = true)]
+async fn a_clear_whose_row_came_to_need_a_template_check_while_it_waited_is_refused() {
+    use std::time::Duration;
+    let template_manager = Arc::new(fake_template_manager_serving(Egress::Allow, 5));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let mut request = inherit_expecting(&id, Egress::Allow, 5);
+    request.get_mut().policy_generation = 2;
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(request);
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        1,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    drop(wake);
+
+    let error = clear
+        .await
+        .expect_err("the row now needs a check the update didn't make");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
 /// A cluster clear at the generation of the cluster override it would clear
 /// conflicts with it however the template default turns out, so it is
 /// answered without waiting on Template Manager.
