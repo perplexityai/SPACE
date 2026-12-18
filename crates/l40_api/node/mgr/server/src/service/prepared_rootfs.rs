@@ -859,26 +859,37 @@ pub(super) fn reject_active_or_invalid_handoff_in(
 /// Variant of [`reject_active_or_invalid_handoff_in`] for directories whose
 /// `rootfs.ext4` isn't opened for binding or reowning by the caller (such as
 /// `instance/` during attempt-clone validation). Uses no-follow `fstatat` so
-/// the protected original disk isn't opened before commit, and returns any
-/// validated `Ready` size in MiB so callers can enforce origin-size parity.
+/// the protected original disk isn't opened before commit, validates any
+/// `Ready` marker against `rootfs.ext4`, and returns `(origin_bytes, ready_mib)`
+/// so callers can enforce origin-size parity even when no marker is present.
 pub(super) fn reject_active_or_invalid_handoff_and_rootfs_in(
     directory: &std::fs::File,
     dir_path: &Path,
-) -> Result<Option<u32>, Status> {
+) -> Result<(u64, Option<u32>), Status> {
     let ready_size_mib = reject_active_or_invalid_handoff_in(directory, dir_path)?;
+    let rootfs_path = dir_path.join("rootfs.ext4");
+    let actual_bytes =
+        stat_rootfs_bytes_in(directory, &rootfs_path).map_err(PreparedRootfsError::into_status)?;
     if let Some(rootfs_size_mib) = ready_size_mib {
-        validate_rootfs_stat_in(directory, &dir_path.join("rootfs.ext4"), rootfs_size_mib)
-            .map_err(PreparedRootfsError::into_status)?;
+        let expected_bytes = validate_rootfs_mib(rootfs_size_mib)
+            .map_err(|e| PreparedRootfsError::from(e).into_status())?
+            .as_bytes();
+        if actual_bytes != expected_bytes {
+            return Err(PreparedRootfsError::FileSizeMismatch {
+                path: rootfs_path,
+                expected_bytes,
+                actual_bytes,
+            }
+            .into_status());
+        }
     }
-    Ok(ready_size_mib)
+    Ok((actual_bytes, ready_size_mib))
 }
 
-fn validate_rootfs_stat_in(
+fn stat_rootfs_bytes_in(
     directory: &std::fs::File,
     rootfs_path: &Path,
-    rootfs_size_mib: u32,
-) -> Result<(), PreparedRootfsError> {
-    let expected_bytes = validate_rootfs_mib(rootfs_size_mib)?.as_bytes();
+) -> Result<u64, PreparedRootfsError> {
     let stat = nix::sys::stat::fstatat(
         directory,
         "rootfs.ext4",
@@ -898,14 +909,14 @@ fn validate_rootfs_stat_in(
         });
     }
     let actual_bytes = u64::try_from(stat.st_size).unwrap_or(0);
-    if actual_bytes != expected_bytes {
+    if actual_bytes == 0 {
         return Err(PreparedRootfsError::FileSizeMismatch {
             path: rootfs_path.to_path_buf(),
-            expected_bytes,
+            expected_bytes: 1,
             actual_bytes,
         });
     }
-    Ok(())
+    Ok(actual_bytes)
 }
 
 /// Validate a ready handoff marker's recorded size against an already-opened

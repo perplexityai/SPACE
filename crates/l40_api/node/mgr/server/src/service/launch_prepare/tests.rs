@@ -1643,7 +1643,8 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
     std::fs::remove_file(&clone_ready).unwrap();
 
     // A ready marker on instance/ must enforce size parity against both instance/
-    // (via fstatat) and the opened clone rootfs, while a matching marker passes.
+    // (via fstatat) and the opened clone rootfs, including when the clone has no
+    // marker of its own and only clone/rootfs.ext4 drifted from instance/.
     let instance_ready = sandbox_dir.join("instance/.space-prepared-rootfs-ready");
     std::fs::write(&instance_ready, "2").unwrap();
     assert_eq!(
@@ -1665,11 +1666,85 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
         tonic::Code::FailedPrecondition
     );
     std::fs::remove_file(&clone_ready).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&clone_rootfs)
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        service
+            .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&clone_rootfs)
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
     service
         .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
         .await
         .expect("matching ready marker on instance/ should be allowed");
     std::fs::remove_file(&instance_ready).unwrap();
+
+    // Even when neither instance/ nor the clone has a ready marker, an expanded
+    // or truncated clone rootfs must be refused at preflight, prepare, and launch.
+    for drifted_bytes in [2 * 1024 * 1024u64, 512 * 1024u64] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&clone_rootfs)
+            .unwrap()
+            .set_len(drifted_bytes)
+            .unwrap();
+        assert_eq!(
+            super::super::launch_source::resolve_clone_dir_in(
+                &cache_root,
+                &sandbox_id,
+                base_request.launch_disk_source.as_ref(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service
+                .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&clone_rootfs)
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .expect("markerless clone matching instance/ byte length should be allowed");
+    super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+        .expect("markerless clone matching instance/ byte length should open for launch");
 
     // A competing second writable trial clone must be refused during preflight
     // before prepare adopts the lease or mutates the run directory.

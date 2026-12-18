@@ -117,11 +117,13 @@ pub(super) fn is_attempt_name(name: &OsStr) -> bool {
 }
 
 /// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
-/// directory. The returned directory is the pinned clone.
+/// directory. Returns the pinned clone directory, `instance/rootfs.ext4`'s
+/// exact byte length (obtained via no-follow `fstatat`), and any validated
+/// ready-handoff size in MiB.
 pub(super) fn open_pending_clone(
     sandbox: &File,
     disk: &AttemptDisk,
-) -> Result<(File, Option<u32>), Status> {
+) -> Result<(File, u64, Option<u32>), Status> {
     let name = disk.snapshot_name();
     let (instance, clone) = match open_pair(sandbox, &name)? {
         Some(pair) => pair,
@@ -138,7 +140,7 @@ pub(super) fn open_pending_clone(
         )));
     }
     require_plaintext_rootfs(&clone, &name)?;
-    let instance_ready_mib =
+    let (origin_bytes, instance_ready_mib) =
         super::prepared_rootfs::reject_active_or_invalid_handoff_and_rootfs_in(
             &instance,
             std::path::Path::new("instance"),
@@ -147,14 +149,47 @@ pub(super) fn open_pending_clone(
         &clone,
         std::path::Path::new(&name),
     )?;
-    if let (Some(instance_mib), Some(clone_mib)) = (instance_ready_mib, clone_ready_mib)
-        && instance_mib != clone_mib
-    {
+    if let Some(clone_mib) = clone_ready_mib {
+        let clone_ready_bytes = u64::from(clone_mib)
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| Status::failed_precondition("attempt disk ready size overflows"))?;
+        if clone_ready_bytes != origin_bytes {
+            return Err(Status::failed_precondition(format!(
+                "attempt disk {name} ready handoff size {clone_mib} MiB disagrees with instance size {origin_bytes} bytes"
+            )));
+        }
+    }
+    Ok((clone, origin_bytes, clone_ready_mib.or(instance_ready_mib)))
+}
+
+fn validate_clone_rootfs_fd(
+    rootfs: &File,
+    name: &str,
+    origin_bytes: u64,
+    ready_mib: Option<u32>,
+) -> Result<(), Status> {
+    if let Some(size_mib) = ready_mib {
+        super::prepared_rootfs::validate_ready_rootfs_fd(
+            rootfs,
+            &std::path::Path::new(name).join(ROOTFS),
+            size_mib,
+        )?;
+    }
+    let stat = nix::sys::stat::fstat(rootfs)
+        .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))?;
+    let is_regular = (stat.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    if !is_regular || stat.st_nlink != 1 {
         return Err(Status::failed_precondition(format!(
-            "attempt disk {name} ready handoff size {clone_mib} MiB disagrees with instance size {instance_mib} MiB"
+            "attempt disk {name} rootfs isn't an unshared regular file"
         )));
     }
-    Ok((clone, clone_ready_mib.or(instance_ready_mib)))
+    let actual_bytes = u64::try_from(stat.st_size).unwrap_or(0);
+    if actual_bytes != origin_bytes {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} rootfs size {actual_bytes} bytes disagrees with instance size {origin_bytes} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// Report the clone's state without changing anything.
@@ -283,17 +318,11 @@ pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
 }
 
 pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
-    let (clone, clone_ready_mib) = open_pending_clone(sandbox, disk)?;
+    let (clone, origin_bytes, ready_mib) = open_pending_clone(sandbox, disk)?;
     // The shared VM config was prepared for the one writable trial.
     refuse_other_trial_clones(sandbox, disk)?;
     let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
-    if let Some(size_mib) = clone_ready_mib {
-        super::prepared_rootfs::validate_ready_rootfs_fd(
-            &rootfs,
-            &std::path::Path::new(&disk.snapshot_name()).join(ROOTFS),
-            size_mib,
-        )?;
-    }
+    validate_clone_rootfs_fd(&rootfs, &disk.snapshot_name(), origin_bytes, ready_mib)?;
     Ok(rootfs)
 }
 
@@ -323,16 +352,10 @@ pub(super) async fn resolve_clone_dir_in(
     let sandbox_dir = cache_root.join(disk.sandbox_id().to_string());
     tokio::task::spawn_blocking(move || {
         let sandbox = trusted_paths::open_directory(&sandbox_dir)?;
-        let (clone, clone_ready_mib) = open_pending_clone(&sandbox, &disk)?;
+        let (clone, origin_bytes, ready_mib) = open_pending_clone(&sandbox, &disk)?;
         refuse_other_trial_clones(&sandbox, &disk)?;
-        if let Some(size_mib) = clone_ready_mib {
-            let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
-            super::prepared_rootfs::validate_ready_rootfs_fd(
-                &rootfs,
-                &std::path::Path::new(&disk.snapshot_name()).join(ROOTFS),
-                size_mib,
-            )?;
-        }
+        let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
+        validate_clone_rootfs_fd(&rootfs, &disk.snapshot_name(), origin_bytes, ready_mib)?;
         Ok(Some(disk))
     })
     .await
@@ -358,19 +381,13 @@ pub(super) fn prepare_pinned_clone_in(
     disk: &AttemptDisk,
     uid: u32,
 ) -> Result<(), Status> {
-    let (clone, clone_ready_mib) = open_pending_clone(sandbox, disk)?;
+    let (clone, origin_bytes, ready_mib) = open_pending_clone(sandbox, disk)?;
     refuse_other_trial_clones(sandbox, disk)?;
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
         .map_err(artifact_fs::error)?;
     super::launch_prepare::validate_rootfs_file(&rootfs.file)?;
-    if let Some(size_mib) = clone_ready_mib {
-        super::prepared_rootfs::validate_ready_rootfs_fd(
-            &rootfs.file,
-            &std::path::Path::new(&disk.snapshot_name()).join(ROOTFS),
-            size_mib,
-        )?;
-    }
+    validate_clone_rootfs_fd(&rootfs.file, &disk.snapshot_name(), origin_bytes, ready_mib)?;
     trusted_paths::reown(&rootfs.file, uid)?;
     trusted_paths::reown(&clone, uid)?;
     trusted_paths::set_permissions(&clone, Some(super::gids::SPACE_CACHE_RW), 0o2710)
