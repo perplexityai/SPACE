@@ -63,10 +63,7 @@ impl Call {
 
 #[tokio::test]
 async fn gated_spaced_calls_capture_the_endpoint_proof_from_node_manager() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     // Exposure re-apply during a wake in flight: after a suspend, the

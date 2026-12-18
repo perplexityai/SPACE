@@ -188,8 +188,8 @@ async fn admission_enabled_applies_the_env_master_first_policy() {
 
     // Env on with nothing resolved, by either route: no provider installed and
     // a provider with no assignment both take the flag's declaration, which is
-    // on for this guardrail. That is the point — an unreachable Eppo can never
-    // silently drop it.
+    // on for this guardrail. That is the point — an unreachable flag provider
+    // can never silently drop it.
     assert!(with_flags(true, no_provider()).admission_enabled());
     assert!(
         with_flags(true, FeatureFlagClient::fixed_bools([("other", true)])).admission_enabled()

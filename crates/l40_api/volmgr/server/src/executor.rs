@@ -217,9 +217,9 @@ pub struct TransferPayload {
         skip_serializing_if = "PullExistingPolicy::is_legacy_skip_present"
     )]
     pub existing_file_policy: PullExistingPolicy,
-    /// Sparse-decompression rollout assignment captured when the job was
-    /// submitted. Persisting it makes retries deterministic even if the Eppo
-    /// allocation changes while a transfer is queued or running.
+    /// Sparse-decompression mode captured when the job was submitted.
+    /// Persisting it makes retries deterministic across queue and execution
+    /// boundaries.
     #[serde(default, skip_serializing_if = "MaterializationMode::is_disabled")]
     pub materialization_mode: MaterializationMode,
     /// Rootfs-specific sparse-decompression assignment. `None` identifies a

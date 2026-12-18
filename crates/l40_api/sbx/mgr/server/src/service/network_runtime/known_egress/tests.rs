@@ -179,7 +179,7 @@ fn an_empty_known_egress_envelope_reads_as_no_domains() {
         serde_json::json!({"domains": null}),
         serde_json::json!({"domains": []}),
         serde_json::json!([]),
-        // Eppo's `get_json_assignment` can return a top-level null. Without its
+        // A flag provider's JSON assignment can return a top-level null. Without its
         // own arm it fails array parsing and incorrectly reinstates the local list.
         serde_json::json!(null),
         // And an empty string under the key, which is an operator clearing the
@@ -217,7 +217,7 @@ fn an_empty_known_egress_envelope_reads_as_no_domains() {
 // Known-egress configuration
 // ---------------------------------------------------------------------------
 
-/// A client that serves `names` for the known-egress flag, as Eppo does.
+/// A client that serves `names` as a bare JSON array for the known-egress flag.
 fn client_serving(names: &[&str]) -> FeatureFlagClient {
     FeatureFlagClient::fixed_json([(
         SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS_FLAG.key(),
@@ -321,7 +321,7 @@ fn an_empty_assignment_is_an_answer_and_not_a_fallthrough() {
 }
 
 /// The local list goes through the same `DomainName` validation an assignment
-/// does, so a name Eppo would reject is rejected here too.
+/// does, so a name a flag assignment would reject is rejected here too.
 #[test]
 fn the_local_list_is_normalized_and_validated_like_an_assignment() {
     assert_eq!(

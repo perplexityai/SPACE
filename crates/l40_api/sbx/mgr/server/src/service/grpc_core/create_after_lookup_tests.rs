@@ -25,10 +25,7 @@ pub(super) const CREATE_WAIT: Duration = Duration::from_secs(30);
 /// settings, so service construction cannot start a provider. Call before
 /// constructing any service; return when false.
 pub(super) fn enter_isolated_test_process() -> bool {
-    crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ])
+    crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)])
 }
 
 /// The environment rows are seeded with, distinct from every request's.

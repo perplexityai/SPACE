@@ -374,10 +374,7 @@ async fn sweep_every_source_state(cleanup: Cleanup) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn stop_admission_answers_every_source_state() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     sweep_every_source_state(Cleanup::Stop).await;
@@ -385,10 +382,7 @@ async fn stop_admission_answers_every_source_state() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn delete_admission_answers_every_source_state() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     sweep_every_source_state(Cleanup::Delete).await;
@@ -399,10 +393,7 @@ async fn delete_admission_answers_every_source_state() {
 /// lets the shim tell the two apart.
 #[tokio::test(flavor = "current_thread")]
 async fn stop_refused_before_admission_is_marked_not_admitted() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     let conn = crate::db::test_conn();
@@ -439,10 +430,7 @@ async fn stop_refused_before_admission_is_marked_not_admitted() {
 /// pins.
 #[tokio::test(flavor = "current_thread")]
 async fn stop_rpc_admits_nothing_without_a_live_runtime() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     for blocking in [true, false] {

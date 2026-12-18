@@ -111,10 +111,7 @@ async fn restore_persists_consumer_before_allocation_and_reselects_from_checkpoi
     use pplx_space_cpu_arch::Arch;
     use pplx_space_execution_common::environment::EnvironmentDefinition;
     use pplx_space_execution_spec::{EnvironmentDescriptor, RuntimeBinding};
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     let mut catalog =
@@ -333,10 +330,7 @@ async fn a_runtime_upgrade_fence_refuses_a_concurrent_restore_before_allocation(
         ResolveExecutionEnvironmentRequest, ResolveExecutionEnvironmentResponse,
     };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     let compiled =

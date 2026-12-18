@@ -230,7 +230,7 @@ spec:
             {{- end }}
             # The env masters, then the provider. Env off is a hard off no
             # assignment can reopen, so these two are what a bench with no
-            # EPPO_SDK_KEY sets instead of a flag. Rendered unconditionally
+            # feature-flag provider sets instead of a flag. Rendered unconditionally
             # and empty by default: an empty value reads as "not configured"
             # and leaves the binary's own default, so the chart offers the
             # knob without asserting a value.

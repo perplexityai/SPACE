@@ -40,7 +40,7 @@
 //!
 //! Only **recognized** client ids get their own per-client bucket. The
 //! allowlist is `known_clients` (env-configured; defaults to empty) plus any id
-//! present in the Eppo `overrides` map, less any entry that's reserved or isn't
+//! present in the flag `overrides` map, less any entry that's reserved or isn't
 //! a valid Kubernetes label value (see [`check_client_id`]). Every other
 //! request — no `X-Client-ID`, **or** an unrecognized id — shares one
 //! [`ClientKey::Unspecified`] bucket with a deliberately tighter cap. This
@@ -48,7 +48,7 @@
 //! mint a new full-cap bucket each time and never throttle; funnelling all
 //! unrecognized ids into one shared bucket closes that bypass.
 //!
-//! # Caps: env defaults, Eppo runtime overrides
+//! # Caps: env defaults, feature-flag runtime overrides
 //!
 //! The caps come from env/Helm (`max_in_flight_per_client`,
 //! `max_in_flight_unspecified`) and can be retuned at runtime — without a
@@ -69,8 +69,8 @@
 //! disable it without a redeploy. A deployment that installs no flag provider
 //! runs the limiter its environment asked for; a provider that is installed and
 //! cannot answer leaves the flag at its declared fallback, which is on — so
-//! neither an OSS deployment nor an unreachable Eppo silently drops the
-//! guardrail.
+//! neither an OSS deployment nor an unreachable flag provider silently drops
+//! the guardrail.
 //!
 //! It fails open by construction and must never be a create-path SPOF: when
 //! off, when a bucket's cap resolves to zero, when there is no usable Redis
@@ -184,7 +184,7 @@ impl std::str::FromStr for Mode {
 pub struct ClientConcurrencyConfig {
     pub mode: Mode,
     /// Maximum concurrent create+reconnect operations for one *allowlisted*
-    /// client (see `known_clients`) that has no explicit Eppo `overrides` entry.
+    /// client (see `known_clients`) that has no explicit flag `overrides` entry.
     /// A zero cap disables the limit for allowlisted clients (fail-open).
     pub max_in_flight_per_client: usize,
     /// Maximum concurrent operations for the single shared bucket of everything
@@ -193,7 +193,7 @@ pub struct ClientConcurrencyConfig {
     /// disables the limit for that bucket (fail-open).
     pub max_in_flight_unspecified: usize,
     /// Recognized `X-Client-ID` values that get their own per-client bucket. Any
-    /// id **not** in this set (and not added via the Eppo `overrides` map) shares
+    /// id **not** in this set (and not added via the flag `overrides` map) shares
     /// the `unspecified` bucket, so a per-request-random id can't carve out its
     /// own allowance. So does an entry that's reserved or isn't a valid
     /// Kubernetes label value; startup warns about each.
@@ -243,7 +243,7 @@ impl ClientConcurrencyConfig {
         }
     }
 
-    /// The per-bucket cap for `key`, preferring an Eppo runtime `override` and
+    /// The per-bucket cap for `key`, preferring a runtime flag `override` and
     /// falling back to the env-configured cap. Zero means "no limit for this
     /// bucket".
     fn cap_for(&self, key: &ClientKey, overrides: Option<&QuotaOverrides>) -> usize {
@@ -258,7 +258,7 @@ impl ClientConcurrencyConfig {
     }
 }
 
-/// Runtime cap overrides carried by the Eppo JSON quota flag. Every field is
+/// Runtime cap overrides carried by the JSON quota flag. Every field is
 /// optional: an absent field falls back to the env-configured cap. Unknown JSON
 /// keys are ignored (lenient) so the flag shape can evolve without breaking the
 /// limiter.
@@ -603,7 +603,7 @@ impl ClientKey {
     /// `Unspecified` bucket — so a per-request-random id can't mint itself a
     /// fresh per-client allowance.
     ///
-    /// The key set is the static `known` set plus the Eppo `overrides` keys
+    /// The key set is the static `known` set plus the flag `overrides` keys
     /// (an override also implies "known"), less every entry
     /// [`check_client_id`] rejects. `known` was checked at construction; an
     /// override key is checked here, only once a header has matched it.
@@ -706,7 +706,7 @@ impl ClientConcurrencyLimiter {
         if config.mode == Mode::Enforce && known.0.is_empty() {
             tracing::warn!(
                 max_in_flight_unspecified = config.max_in_flight_unspecified,
-                "client concurrency enforcement has an empty allowlist; clients without Eppo overrides share the unspecified bucket; configure SPACE_API_CLIENT_CONCURRENCY_KNOWN_CLIENTS before enforcing per-client limits"
+                "client concurrency enforcement has an empty allowlist; clients without flag overrides share the unspecified bucket; configure SPACE_API_CLIENT_CONCURRENCY_KNOWN_CLIENTS before enforcing per-client limits"
             );
         }
         let store = build_store(config.redis_url.as_deref());
@@ -753,7 +753,7 @@ impl ClientConcurrencyLimiter {
         )
     }
 
-    /// The runtime cap overrides from the Eppo quota flag, or `None` when the
+    /// The runtime cap overrides from the JSON quota flag, or `None` when the
     /// env master is off, the flag is unset, no provider is installed, or the
     /// value doesn't parse (all fall back to the env-configured caps).
     ///
@@ -814,7 +814,7 @@ impl ClientConcurrencyLimiter {
 
     /// The bounded metric tag for an `X-Client-ID` header value, resolved
     /// against the static allowlist only. Route metrics call this on every
-    /// request, so it skips the Eppo override map: an override-only client is
+    /// request, so it skips the flag override map: an override-only client is
     /// named on the limiter's decision metric but reads `unknown` here.
     pub fn client_id_tag(&self, client_id: Option<&str>) -> ClientIdTag {
         ClientKey::classify(client_id, &self.inner.known, None).client_id_tag()
@@ -852,12 +852,12 @@ impl ClientConcurrencyLimiter {
             return admit_untracked(operation, Reason::Disabled, key.client_id_tag());
         }
 
-        // Fetch the Eppo overrides once: they both extend the allowlist and
+        // Fetch the flag overrides once: they both extend the allowlist and
         // supply per-client caps.
         let overrides = self.quota_overrides();
         let key = ClientKey::classify(client_id, &self.inner.known, overrides.as_ref());
         let client_tag = key.client_id_tag();
-        // Cap resolves from the Eppo override map, falling back to env. A zero
+        // Cap resolves from the flag override map, falling back to env. A zero
         // cap disables this bucket.
         let cap = config.cap_for(&key, overrides.as_ref());
         if cap == 0 {

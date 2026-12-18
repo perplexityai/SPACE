@@ -390,8 +390,8 @@ pub struct SandboxManagerService {
     /// tests can drive recovery without a btrfs node-manager.
     retained_source_inspector: Arc<dyn crate::retained_source::RetainedSourceInspector>,
     drain_state: Arc<DrainState>,
-    /// Eppo client for capability rollout. Disabled (every flag
-    /// resolves to its default) when `EPPO_SDK_KEY` is unset.
+    /// Feature-flag client for capability rollout. Disabled (every flag
+    /// resolves to its default) when no flag provider is configured.
     feature_flags: pplx_space_feature_flags::FeatureFlagClient,
     route_ed25519_verification_bundle:
         Arc<ArcSwapOption<pplx_space_api_route::ed25519::SpaceApiRouteEd25519VerificationBundle>>,

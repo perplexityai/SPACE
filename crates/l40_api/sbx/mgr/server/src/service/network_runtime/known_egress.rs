@@ -250,8 +250,8 @@ fn known_egress_domains_from_assignment(
             None if fields.is_empty() => serde_json::Value::Array(Vec::new()),
             None => serde_json::Value::Object(fields),
         },
-        // A top-level null is the fourth spelling of "cleared". Eppo's
-        // `get_json_assignment` can return null. Without this arm it fails the
+        // A top-level null is the fourth spelling of "cleared". A flag provider's
+        // JSON assignment can return null. Without this arm it fails the
         // array parse and reinstates the local list, which is the opposite of
         // what clearing the flag asks for.
         serde_json::Value::Null => serde_json::Value::Array(Vec::new()),
