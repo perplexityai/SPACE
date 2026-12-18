@@ -368,6 +368,19 @@ pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status>
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
+/// Refuse a pending trial in `sandbox`'s namespace level other than `own`,
+/// so a retry of the same capture passes and a second trial doesn't start.
+pub(super) fn refuse_other_trial_in(
+    root: &AttemptRoot,
+    sandbox: &SandboxId,
+    own: &str,
+) -> Result<(), Status> {
+    match root.open_if_made(sandbox)? {
+        Some(attempts) => refuse_trial_clones_except(&attempts, Some(own)),
+        None => Ok(()),
+    }
+}
+
 /// Only a confirmed absence of `snapshots/` passes: a lookup that fails for
 /// another reason, such as EIO, refuses instead of reading as "no trial".
 pub(super) fn refuse_pending_trial_at(snapshots: &std::path::Path) -> Result<(), Status> {

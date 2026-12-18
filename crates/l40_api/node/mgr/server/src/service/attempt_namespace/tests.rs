@@ -174,8 +174,13 @@ fn ordinary_work_still_sees_a_trial_after_the_shared_directory_moves() {
     root.create(&id).unwrap();
     let sandboxes = top.join("firecracker/sandboxes");
     std::fs::rename(sandboxes.join(SANDBOX), sandboxes.join("moved")).unwrap();
+    // An empty level is the cleanup case: nothing is left to settle.
     assert_eq!(root.open(&id).unwrap_err().code(), tonic::Code::NotFound);
     root.open_if_made(&id).unwrap().unwrap();
+    // A disk left in the level isn't absent, so settling it refuses.
+    std::fs::create_dir(namespace(&top).join(SANDBOX).join("left")).unwrap();
+    refused(root.open(&id));
+    root.create(&id).unwrap_err();
 }
 
 #[test]

@@ -1132,6 +1132,13 @@ impl NodeManagerService {
                 // node-manager blocks new ones, as it does preparation.
                 // Checked before the source's permissions are prepared.
                 super::launch_source::refuse_pending_trial_at(Path::new(&snapshots_dir))?;
+                // So does another trial in the namespace; a retry of this one
+                // passes.
+                super::launch_source::refuse_other_trial_in(
+                    &super::attempt_namespace::AttemptRoot::node(),
+                    &create_sandbox,
+                    &name.to_string_lossy(),
+                )?;
             }
             capture_instance_snapshot(
                 Path::new(&instance_dir),

@@ -223,7 +223,22 @@ impl AttemptRoot {
     }
 
     fn resolve(&self, sandbox_id: &SandboxId, create: bool) -> Result<AttemptDirs, Status> {
-        let sandbox = trusted_paths::open_directory(&self.sandbox_dir(sandbox_id))?;
+        let sandbox = match trusted_paths::open_directory(&self.sandbox_dir(sandbox_id)) {
+            Ok(sandbox) => sandbox,
+            // A peer can move the shared directory away without touching the
+            // namespace. Attempt disks left there aren't an absence.
+            Err(error) if !create && error.code() == tonic::Code::NotFound => {
+                if let Some(attempts) = self.open_if_made(sandbox_id)?
+                    && !artifact_fs::entries(&attempts)?.is_empty()
+                {
+                    return Err(unsupported(
+                        "the sandbox cache directory is missing but its attempt disks remain",
+                    ));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if !create && !self.root_made()? {
             return Ok(AttemptDirs {
                 sandbox,

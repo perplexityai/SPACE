@@ -160,9 +160,21 @@ fn an_attempt_capture_lands_only_in_the_private_namespace() {
     let state = launch_source::inspect(&dirs, &disk);
     let clone = super::super::trusted_paths::open_directory(&placed).unwrap();
     let writable = !crate::btrfs::is_readonly(&clone).unwrap();
+    // While it's pending, a capture of another trial refuses and a retry of
+    // this one doesn't.
+    let other = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000002",
+    )
+    .unwrap()
+    .snapshot_name();
+    let second = launch_source::refuse_other_trial_in(&attempts, disk.sandbox_id(), &other);
+    let retry = launch_source::refuse_other_trial_in(&attempts, disk.sandbox_id(), &name);
     let ns = dirs.attempts.unwrap();
     super::super::artifact_fs::remove_at(&ns, name.as_ref()).unwrap();
     super::super::artifact_fs::remove_at(&sandbox, "instance".as_ref()).unwrap();
     assert!(writable);
     assert_eq!(state.unwrap(), AttemptDiskState::Pending);
+    assert_eq!(second.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    retry.unwrap();
 }

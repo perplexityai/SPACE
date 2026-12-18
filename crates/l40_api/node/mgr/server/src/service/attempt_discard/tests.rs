@@ -348,3 +348,22 @@ fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
     assert!(!discard_at(&AttemptRoot::at(&root), &bad_jail, &disk, || unreachable!()).unwrap());
     assert!(!discard_at(&AttemptRoot::at(&gone), &bad_jail, &disk, || unreachable!()).unwrap());
 }
+
+#[test]
+fn a_disk_left_after_its_sandbox_directory_moves_isnt_discarded_as_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let sandboxes = top.join("firecracker/sandboxes");
+    std::fs::create_dir_all(sandboxes.join(SANDBOX)).unwrap();
+    let root = AttemptRoot::at(&top);
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    root.create(disk.sandbox_id()).unwrap();
+    std::fs::create_dir(root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())).unwrap();
+    std::fs::rename(sandboxes.join(SANDBOX), sandboxes.join("moved")).unwrap();
+    let error = discard_at(&root, &top.join("jail"), &disk, || Ok(false)).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())
+            .exists()
+    );
+}
