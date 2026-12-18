@@ -779,12 +779,20 @@ mod privileged_btrfs {
             return;
         }
         // Overmounting `/space` with a private tmpfs would hide a `TMPDIR` under
-        // `/space` from nested `tempfile` callers such as `service_for_unit_tests`.
+        // `/space` (even a symlink targeting `/tmp`) from nested `tempfile`
+        // callers such as `service_for_unit_tests`.
         let temp_root = std::env::temp_dir();
-        let canonical_temp = fs::canonicalize(&temp_root).unwrap_or(temp_root);
+        assert!(
+            !temp_root.starts_with("/space"),
+            "TMPDIR must be outside /space for privileged continuity tests (got {})",
+            temp_root.display()
+        );
+        let canonical_temp = fs::canonicalize(&temp_root)
+            .expect("failed to canonicalize TMPDIR for privileged continuity tests");
         assert!(
             !canonical_temp.starts_with("/space"),
-            "TMPDIR must be outside /space for privileged continuity tests (got {})",
+            "canonical TMPDIR must be outside /space for privileged continuity tests (got {} -> {})",
+            temp_root.display(),
             canonical_temp.display()
         );
         let cache_temp = tempfile::tempdir_in(btrfs_root).unwrap();
