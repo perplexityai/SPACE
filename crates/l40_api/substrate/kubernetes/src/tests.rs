@@ -10267,6 +10267,37 @@ mod kubernetes_tests {
             "multi-uploader artifact without recorded host_cpu withholds live-node fallback"
         );
 
+        // A fork backup without recorded `host_cpu` may carry another host's
+        // captured memory bytes, so withhold the live uploader fallback too.
+        let fork_snap = SnapshotId::new();
+        let fork_uri = "s3://space-test/suspend-snapshots/fork-unrecorded?region=us-east-1";
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 artifact_kind, artifact_origin, source_node_id)
+             VALUES ($1, $2, 'full', 'ready', NOW(),
+                 '00000000-0000-0000-0000-000000000001', 'full', 'fork', $3)"
+        ))
+        .bind(fork_snap)
+        .bind(sandbox_id)
+        .bind(capturing_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(fork_snap)
+        .bind(fork_uri)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(fork_uri), None, None)
+                .await?,
+            None,
+            "fork snapshot without recorded host_cpu withholds live-node fallback"
+        );
+
         // Equal-timestamp rows sharing one storage URI break ties deterministically by id DESC.
         let tie_uri = "s3://space-test/suspend-snapshots/equal-ts-tie?region=us-east-1";
         let low_id = Uuid::from_u128(1);
