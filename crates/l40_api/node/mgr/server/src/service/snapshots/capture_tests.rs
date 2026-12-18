@@ -167,7 +167,7 @@ fn an_attempt_capture_lands_only_in_the_private_namespace() {
         true,
         false,
         || Ok(()),
-        || Ok(attempts.create(disk.sandbox_id())?.attempts.unwrap()),
+        || attempts.create(disk.sandbox_id()),
     )
     .unwrap();
     assert!(!snapshots.join(&name).exists(), "never in snapshots/");
@@ -193,4 +193,39 @@ fn an_attempt_capture_lands_only_in_the_private_namespace() {
     assert_eq!(state.unwrap(), AttemptDiskState::Pending);
     assert_eq!(second.unwrap_err().code(), tonic::Code::FailedPrecondition);
     retry.unwrap();
+}
+
+/// The instance that's checked and prepared is the one under the verified
+/// sandbox directory, never another directory reached by the request's path.
+#[test]
+fn an_attempt_capture_refuses_a_source_that_isnt_the_verified_instance() {
+    use super::super::attempt_namespace::AttemptRoot;
+    use super::super::launch_source::AttemptDisk;
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let disk = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap();
+    let sandbox_dir = top
+        .join("firecracker/sandboxes")
+        .join(disk.sandbox_id().to_string());
+    std::fs::create_dir_all(sandbox_dir.join("instance")).unwrap();
+    let elsewhere = top.join("elsewhere/instance");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let root = AttemptRoot::at(&top);
+    let name = disk.snapshot_name();
+    let refused = capture_instance_snapshot(
+        &elsewhere,
+        &sandbox_dir.join("snapshots"),
+        name.as_ref(),
+        true,
+        false,
+        || Ok(()),
+        || root.create(disk.sandbox_id()),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(!root.attempt_path(disk.sandbox_id(), &name).exists());
 }

@@ -58,7 +58,7 @@ fn capture_instance_snapshot(
     writable: bool,
     encrypted: bool,
     resident_trial: impl FnOnce() -> Result<(), Status>,
-    attempt_parent: impl FnOnce() -> Result<std::fs::File, Status>,
+    attempt_parent: impl FnOnce() -> Result<super::attempt_namespace::AttemptDirs, Status>,
 ) -> Result<(), Status> {
     // A pending trial's VM writes its clone, so instance/ would miss them.
     resident_trial()?;
@@ -71,20 +71,13 @@ fn capture_instance_snapshot(
         ));
     }
     super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
-    // The caller's probe reads only cow.luks; a pool disk's cow.plain is
-    // refused here too, matching the launch-side check.
-    let markers = if attempt {
-        super::launch_source::ENCRYPTED_DISK_FILES.as_slice()
-    } else {
-        &[]
-    };
-    for file in markers {
-        let marked = match std::fs::symlink_metadata(instance_dir.join(file)) {
-            Ok(_) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(super::artifact_fs::error(error)),
-        };
-        super::attempt_disk_gate::refuse_encrypted_clone(attempt, marked)?;
+    if attempt {
+        // Refused before the namespace is touched, then checked again on the
+        // pinned source.
+        refuse_encrypted_markers(|file| {
+            nix::sys::stat::lstat(&instance_dir.join(file)).map(|_| ())
+        })?;
+        return capture_attempt(instance_dir, name, attempt_parent()?);
     }
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
@@ -95,20 +88,76 @@ fn capture_instance_snapshot(
     if !encrypted {
         prepare_btrfs_snapshot_source(instance_dir)?;
     }
-    // An attempt clone goes only to node-manager's private namespace, never
-    // to the cache peers' snapshots/. It's plaintext: encryption was refused.
-    let snapshots = if attempt {
-        attempt_parent()?
-    } else {
-        let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
-        super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
-        snapshots
-    };
+    let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
+    super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
     let source = super::trusted_paths::open_directory(instance_dir)?;
     if encrypted {
         return capture_encrypted_instance(&source, &snapshots, name, writable);
     }
     super::artifact_fs::btrfs::snapshot(&source, &snapshots, name, !writable)
+        .map_err(super::artifact_fs::error)
+}
+
+/// The caller's probe reads only cow.luks; a pool disk's cow.plain is refused
+/// here too, matching the launch-side check.
+fn refuse_encrypted_markers(stat: impl Fn(&str) -> nix::Result<()>) -> Result<(), Status> {
+    for file in super::launch_source::ENCRYPTED_DISK_FILES {
+        let marked = match stat(file) {
+            Ok(()) => true,
+            Err(nix::errno::Errno::ENOENT) => false,
+            Err(error) => return Err(super::artifact_fs::error(std::io::Error::from(error))),
+        };
+        super::attempt_disk_gate::refuse_encrypted_clone(true, marked)?;
+    }
+    Ok(())
+}
+
+/// An attempt clone goes only to node-manager's private namespace, never to
+/// the cache peers' snapshots/. Its source is pinned under the verified
+/// sandbox directory once, so the instance that's checked, prepared and
+/// cloned is one directory. It's plaintext: encryption was refused.
+fn capture_attempt(
+    instance_dir: &Path,
+    name: &std::ffi::OsStr,
+    dirs: super::attempt_namespace::AttemptDirs,
+) -> Result<(), Status> {
+    let attempts = dirs
+        .attempts
+        .ok_or_else(|| Status::internal("attempt namespace wasn't created"))?;
+    let source = match super::artifact_fs::directory(&dirs.sandbox, "instance".as_ref()) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Status::not_found(format!(
+                "instance dir not found: {}",
+                instance_dir.display()
+            )));
+        }
+        Err(error) => return Err(super::artifact_fs::error(error)),
+    };
+    refuse_encrypted_markers(|file| {
+        nix::sys::stat::fstatat(&source, file, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW).map(|_| ())
+    })?;
+    let same = |path: &Path| -> Result<bool, Status> {
+        let pinned = source.metadata().map_err(super::artifact_fs::error)?;
+        let named = super::trusted_paths::open_directory(path)?
+            .metadata()
+            .map_err(super::artifact_fs::error)?;
+        Ok(pinned.dev() == named.dev() && pinned.ino() == named.ino())
+    };
+    // Export permissions are prepared by path, so the path must name the
+    // pinned source before and after.
+    if !same(instance_dir)? {
+        return Err(Status::failed_precondition(
+            "instance/ isn't the verified sandbox's instance",
+        ));
+    }
+    prepare_btrfs_snapshot_source(instance_dir)?;
+    if !same(instance_dir)? {
+        return Err(Status::failed_precondition(
+            "instance/ changed while its capture was prepared",
+        ));
+    }
+    super::artifact_fs::btrfs::snapshot(&source, &attempts, name, false)
         .map_err(super::artifact_fs::error)
 }
 
@@ -1161,12 +1210,7 @@ impl NodeManagerService {
                         &create_id,
                     )
                 },
-                || {
-                    super::attempt_namespace::AttemptRoot::node()
-                        .create(&create_sandbox)?
-                        .attempts
-                        .ok_or_else(|| Status::internal("attempt namespace wasn't created"))
-                },
+                || super::attempt_namespace::AttemptRoot::node().create(&create_sandbox),
             )?;
             Ok(Response::new(CreateBtrfsSnapshotResponse {}))
         });

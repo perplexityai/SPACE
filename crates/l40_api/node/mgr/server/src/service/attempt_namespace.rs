@@ -29,11 +29,14 @@
 //! never adopted. Settling that attempt refuses rather than reports it absent,
 //! and the entry blocks new trials and ordinary preparation until it's removed.
 //!
-//! A namespace root on `firecracker/`'s own mount that isn't a directory
-//! owned by node-manager's user, for example one a peer made before
-//! node-manager did, reads as never made: ordinary work and read-only attempt
-//! lookups see no attempts, creating an attempt disk refuses it, and it's
-//! logged. Anything mounted at the root is verified, and so refused, instead.
+//! A namespace root on `firecracker/`'s own mount that isn't a private
+//! directory owned by node-manager's user, for example one a peer made or
+//! moved in before node-manager made its own, reads as never made: ordinary
+//! work and read-only attempt lookups see no attempts, creating an attempt
+//! disk refuses it, and it's logged. If a loose owner-owned root holds a level
+//! for the sandbox at hand, that sandbox's work refuses instead, since its
+//! disks aren't proven absent. Anything mounted at the root is verified, and so
+//! refused, instead.
 //!
 //! Cleanup verifies the sandbox level and that no entry in it is a separate
 //! mount before removing it. Deeper mounts can only be made by root inside a
@@ -62,7 +65,8 @@
 //!
 //! The node boot script's recursive `chmod` of the cache runs only right after
 //! a fresh `mkfs`, before this namespace can exist; a reapplied recursive
-//! `chmod` would loosen it, and the private checks would then refuse it.
+//! `chmod` would loosen it, and each sandbox with a level there would then
+//! refuse its attempt work.
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -164,7 +168,7 @@ impl AttemptRoot {
     /// the sandbox's shared cache directory, which a peer can rename away
     /// without touching a trial here.
     pub(super) fn open_if_made(&self, sandbox: &SandboxId) -> Result<Option<File>, Status> {
-        if !self.root_made()? {
+        if !self.root_made(sandbox)? {
             return Ok(None);
         }
         let Some((namespace, level)) = self.open_root()? else {
@@ -176,7 +180,8 @@ impl AttemptRoot {
             .map(|(attempts, _)| attempts))
     }
 
-    fn root_made(&self) -> Result<bool, Status> {
+    /// Whether the root exists as node-manager made it, for `sandbox`'s work.
+    fn root_made(&self, sandbox: &SandboxId) -> Result<bool, Status> {
         let firecracker = self.top.join(FIRECRACKER);
         let root = firecracker.join(NODE_MANAGER_ATTEMPT_DIR_NAME);
         let metadata = match std::fs::symlink_metadata(&root) {
@@ -184,11 +189,22 @@ impl AttemptRoot {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(artifact_fs::error(error)),
         };
-        if metadata.is_dir()
-            && metadata.uid() == self.owner
-            && metadata.mode() & 0o777 == PRIVATE_MODE
-        {
-            return Ok(true);
+        if metadata.is_dir() && metadata.uid() == self.owner {
+            if metadata.mode() & 0o777 == PRIVATE_MODE {
+                return Ok(true);
+            }
+            // Only root can loosen a root it made, so this is far more
+            // likely a directory a peer moved in. Either way, a level for
+            // this sandbox in it isn't proven absent, so its work refuses.
+            match std::fs::symlink_metadata(root.join(sandbox.to_string())) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(artifact_fs::error(error)),
+                Ok(_) => {
+                    return Err(unsupported(
+                        "the attempt namespace root is loose but holds this sandbox's level",
+                    ));
+                }
+            }
         }
         // node-manager makes the root private and nothing but root can loosen
         // it, so a loose one on firecracker/'s own mount is a directory a peer
@@ -246,7 +262,7 @@ impl AttemptRoot {
             }
             Err(error) => return Err(error),
         };
-        if !create && !self.root_made()? {
+        if !create && !self.root_made(sandbox_id)? {
             return Ok(AttemptDirs {
                 sandbox,
                 attempts: None,
@@ -423,7 +439,7 @@ fn entry_mount(_parent: &File, _name: &OsStr) -> Result<u64, Status> {
 /// is verified like any other open first, so an unexpected mount, subvolume
 /// or loosened directory there is refused rather than emptied.
 pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<bool, Status> {
-    if !root.root_made()? {
+    if !root.root_made(sandbox)? {
         return Ok(false);
     }
     let Some((namespace, level)) = root.open_root()? else {

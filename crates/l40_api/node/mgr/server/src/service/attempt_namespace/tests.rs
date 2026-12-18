@@ -220,10 +220,16 @@ fn an_ancestor_another_user_can_rename_entries_in_is_refused_unless_sticky() {
 fn a_level_that_isnt_a_private_directory_is_refused_and_left_alone() {
     let id = sandbox_id();
     type Plant = fn(&Path);
-    // The bool says whether the root still reads as made: one that isn't a
-    // private directory reads as never made for ordinary work.
-    let cases: [(&str, bool, Plant); 6] = [
-        ("loose root", false, |ns| chmod(ns, 0o750)),
+    // The bool says whether this sandbox's work still refuses. A root that
+    // isn't a private directory reads as never made unless it holds a level
+    // for the sandbox.
+    let cases: [(&str, bool, Plant); 7] = [
+        // A loose root holding this sandbox's level isn't proven empty.
+        ("loose root", true, |ns| chmod(ns, 0o750)),
+        ("loose root without this sandbox", false, |ns| {
+            std::fs::remove_dir(ns.join(SANDBOX)).unwrap();
+            chmod(ns, 0o750);
+        }),
         ("loose sandbox level", true, |ns| {
             chmod(&ns.join(SANDBOX), 0o705)
         }),
