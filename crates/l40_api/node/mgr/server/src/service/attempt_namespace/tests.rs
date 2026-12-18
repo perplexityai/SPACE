@@ -79,6 +79,52 @@ fn creates_under(parents: u32) {
     assert!(root.open(&id).unwrap().attempts.is_none());
 }
 
+#[test]
+fn a_newer_node_managers_records_are_refused_and_kept() {
+    for record in [
+        ".owner-d",
+        ".displaced-d",
+        ".staging-d",
+        ".discarding-d",
+        ".tmp.owner-d",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let root = layout(&top, 0o755, 0o755);
+        let id = sandbox_id();
+        root.create(&id).unwrap();
+        let level = namespace(&top).join(SANDBOX);
+        std::fs::create_dir(level.join("d")).unwrap();
+        std::fs::write(level.join(record), b"").unwrap();
+        for result in [
+            root.open(&id).map(|_| ()),
+            root.create(&id).map(|_| ()),
+            root.open_if_made(&id).map(|_| ()),
+            remove_sandbox(&root, &id).map(|_| ()),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+            assert!(error.message().contains("rollback-floor gate"), "{error}");
+        }
+        // Cleanup kept the disk and the record.
+        assert!(level.join("d").is_dir());
+        assert!(level.join(record).exists());
+    }
+    // This node-manager's own unrecorded disks are handled as before.
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let root = layout(&top, 0o755, 0o755);
+    let id = sandbox_id();
+    root.create(&id).unwrap();
+    let level = namespace(&top).join(SANDBOX);
+    std::fs::create_dir(level.join("d")).unwrap();
+    std::fs::write(level.join("left"), b"").unwrap();
+    root.open(&id).unwrap().attempts.unwrap();
+    root.open_if_made(&id).unwrap().unwrap();
+    assert!(remove_sandbox(&root, &id).unwrap());
+    assert!(!level.exists());
+}
+
 /// A step that changes the namespace root's entry.
 type Step = fn(&Path);
 

@@ -87,6 +87,24 @@ fn unsupported(why: impl std::fmt::Display) -> Status {
     Status::failed_precondition(format!("attempt-disk namespace is unsupported: {why}"))
 }
 
+/// This node-manager never names an entry in a sandbox's level with a
+/// leading dot; a newer one keeps its ownership records that way. Their
+/// disks can't be read correctly here, so every use of the level, cleanup
+/// included, refuses and keeps them.
+fn refuse_newer_records(attempts: &File) -> Result<(), Status> {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(entry) = artifact_fs::entries(attempts)?
+        .into_iter()
+        .find(|name| name.as_bytes().starts_with(b"."))
+    {
+        return Err(Status::failed_precondition(format!(
+            "attempt-disk namespace holds {} from a newer node-manager, so its disks are kept; this refusal is only a backstop, and downgrading still requires the drain and rollback-floor gate",
+            entry.to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
 /// Where the namespace lives and who must own it. Production is
 /// [`AttemptRoot::node`]; tests root it in a disposable directory.
 #[derive(Clone, Debug)]
@@ -176,9 +194,13 @@ impl AttemptRoot {
             return Ok(None);
         };
         let id = sandbox.to_string();
-        Ok(self
+        let attempts = self
             .private(&namespace, level, id.as_ref(), false)?
-            .map(|(attempts, _)| attempts))
+            .map(|(attempts, _)| attempts);
+        if let Some(attempts) = attempts.as_ref() {
+            refuse_newer_records(attempts)?;
+        }
+        Ok(attempts)
     }
 
     /// Whether the root exists as node-manager made it, for `sandbox`'s work.
@@ -301,8 +323,9 @@ impl AttemptRoot {
         let attempts = self
             .private(&root, root_level, id.as_ref(), create)?
             .map(|(attempts, _)| attempts);
-        if attempts.is_some() {
+        if let Some(attempts) = attempts.as_ref() {
             in_place()?;
+            refuse_newer_records(attempts)?;
         }
         Ok(AttemptDirs { sandbox, attempts })
     }
@@ -451,6 +474,7 @@ pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<
     else {
         return Ok(false);
     };
+    refuse_newer_records(&attempts)?;
     // Recursive removal empties a mounted directory before its unlink fails,
     // so no attempt disk may be a mount.
     for name in artifact_fs::entries(&attempts)? {
