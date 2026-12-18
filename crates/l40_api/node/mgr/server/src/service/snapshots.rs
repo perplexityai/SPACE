@@ -144,19 +144,14 @@ fn capture_attempt(
             .map_err(super::artifact_fs::error)?;
         Ok(pinned.dev() == named.dev() && pinned.ino() == named.ino())
     };
-    // Export permissions are prepared by path, so the path must name the
-    // pinned source before and after.
+    // The request's path must name the pinned source; everything after works
+    // on the pinned descriptor.
     if !same(instance_dir)? {
         return Err(Status::failed_precondition(
             "instance/ isn't the verified sandbox's instance",
         ));
     }
-    prepare_btrfs_snapshot_source(instance_dir)?;
-    if !same(instance_dir)? {
-        return Err(Status::failed_precondition(
-            "instance/ changed while its capture was prepared",
-        ));
-    }
+    super::trusted_paths::export_directory_permissions(&source, Some(gids::SPACE_CACHE_RW))?;
     super::artifact_fs::btrfs::snapshot(&source, &attempts, name, false)
         .map_err(super::artifact_fs::error)
 }
