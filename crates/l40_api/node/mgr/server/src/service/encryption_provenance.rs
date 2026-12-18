@@ -4,9 +4,10 @@
 //! live Linux device-mapper state bound over loops/partitions backed by that
 //! directory's subvolumes or inodes, rather than trusting filenames like
 //! `cow.luks`. Fails closed on any unreadable entry, symlink, special file,
-//! hard link, mount crossing, subdirectory, unknown header, missing/malformed
-//! ext4 superblock (`OpaqueRawDisk` is refused on creation/launch/commit), or
-//! device-mapper lookup error.
+//! hard link, mount crossing, subdirectory, unknown header, missing or
+//! malformed ext4 superblock, or device-mapper lookup error. Callers must hold
+//! per-sandbox mutation exclusion across verification and subsequent use so no
+//! concurrent writer mutates bytes inside pinned inodes.
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
@@ -112,10 +113,12 @@ pub(super) enum NonPlaintextReason {
 impl NonPlaintextReason {
     fn priority(&self) -> u8 {
         match self {
-            Self::LuksHeader | Self::SnapshotStoreHeader => 3,
+            Self::LuksHeader | Self::SnapshotStoreHeader => 5,
             #[cfg(any(target_os = "linux", test))]
-            Self::BoundDeviceMapper => 3,
-            Self::NestedSubvolume | Self::ProbeUnavailable(_) | Self::Unproven(_) => 2,
+            Self::BoundDeviceMapper => 5,
+            Self::NestedSubvolume => 4,
+            Self::ProbeUnavailable(_) => 3,
+            Self::Unproven(_) => 2,
             Self::MissingRootfs => 1,
         }
     }
@@ -202,20 +205,32 @@ fn verify_directory_with(
     require_ext4: bool,
     check_dm: impl FnOnce(&BTreeSet<u64>, &BTreeSet<(u64, u64)>) -> Result<(), NonPlaintextReason>,
 ) -> Result<CheckedPlaintextRootfs, NonPlaintextReason> {
-    let mut scan = WalkState::default();
+    let mut scan = WalkState::new();
     scan_directory(directory, require_ext4, &mut scan);
     if let Err(reason) = check_dm(&scan.subvol_devs, &scan.observed_inodes) {
         scan.refuse(reason);
     }
     let checked = finish_scan(&mut scan)?;
 
-    let mut rescan = WalkState::default();
+    let mut rescan = WalkState::new();
     scan_directory(directory, require_ext4, &mut rescan);
     let rescan_checked = finish_scan(&mut rescan)?;
     if rescan.observed_inodes != scan.observed_inodes
         || rescan.subvol_devs != scan.subvol_devs
         || rescan.root_mnt_id != scan.root_mnt_id
+        || rescan.entry_names != scan.entry_names
         || rescan_checked.identity() != checked.identity()
+    {
+        return Err(unproven("disk directory changed during verification"));
+    }
+    // Re-check directory names and rootfs identity after inline sibling hashing finishes.
+    let final_names: BTreeSet<_> = bounded_entries(directory)?.into_iter().collect();
+    let rootfs_stat = fstatat(directory, ROOTFS_FILE, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|e| classify_errno("final rootfs stat failed", e))?;
+    if final_names != rescan.entry_names
+        || !rescan_checked
+            .matches_file_identity((rootfs_stat.st_dev, rootfs_stat.st_ino))
+            .map_err(|e| probe_unavailable(e.message()))?
     {
         return Err(unproven("disk directory changed during verification"));
     }
@@ -264,17 +279,24 @@ struct WalkState {
     root_mnt_id: Option<u64>,
     subvol_devs: BTreeSet<u64>,
     observed_inodes: BTreeSet<(u64, u64)>,
+    entry_names: BTreeSet<std::ffi::OsString>,
     saw_top_level_rootfs: bool,
     saw_snapshot_json: bool,
     saw_vmstate: bool,
     saw_memory: bool,
     manifest_siblings: BTreeMap<String, ManifestSibling>,
-    deferred_siblings: Vec<(String, File, u64)>,
+    remaining_hash_budget: u64,
     rootfs: Option<CheckedPlaintextRootfs>,
     refusal: Option<NonPlaintextReason>,
 }
 
 impl WalkState {
+    fn new() -> Self {
+        Self {
+            remaining_hash_budget: MAX_MANIFEST_SIBLING_BYTES,
+            ..Self::default()
+        }
+    }
     fn refuse(&mut self, reason: NonPlaintextReason) {
         record_refusal(&mut self.refusal, reason);
     }
@@ -344,17 +366,18 @@ fn scan_directory(directory: &File, require_ext4: bool, state: &mut WalkState) {
         Ok(false) => {}
         Err(e) => state.refuse(classify_io_error("subvolume probe failed", &e)),
     }
-    let entries = match bounded_entries(directory) {
+    let mut entries = match bounded_entries(directory) {
         Ok(entries) => entries,
         Err(reason) => return state.refuse(reason),
     };
+    state.entry_names = entries.iter().cloned().collect();
+    if let Some(pos) = entries.iter().position(|n| n == MANIFEST_JSON_FILE) {
+        entries.swap(0, pos);
+    }
     for name in entries {
         if let Err(r) = scan_entry(directory, name.as_os_str(), root_dev, require_ext4, state) {
             state.refuse(r);
         }
-    }
-    if let Err(r) = validate_deferred_siblings(&state.manifest_siblings, &state.deferred_siblings) {
-        state.refuse(r);
     }
     if (state.saw_vmstate || state.saw_memory)
         && !(state.saw_vmstate && state.saw_memory && state.saw_snapshot_json)
@@ -428,7 +451,13 @@ fn scan_entry(
                 match role {
                     FileRole::Manifest(siblings) => state.manifest_siblings = siblings,
                     FileRole::DeferredSibling(name, len) => {
-                        state.deferred_siblings.push((name, file, len));
+                        validate_manifest_sibling(
+                            &state.manifest_siblings,
+                            &mut state.remaining_hash_budget,
+                            &name,
+                            &file,
+                            len,
+                        )?;
                     }
                     FileRole::Known => match name.to_str() {
                         Some(SNAPSHOT_JSON_FILE) => state.saw_snapshot_json = true,
@@ -459,6 +488,7 @@ fn is_safe_manifest_sibling_name(name: &str) -> bool {
         && !name.contains('\0')
         && !matches!(name, ROOTFS_FILE | crate::rootfs_dmcrypt::POOL_COW_FILE)
         && !name.ends_with(".luks")
+        && !name.ends_with(".zst.zst")
 }
 
 fn classify_regular_file(
@@ -537,89 +567,81 @@ fn parse_manifest_json(
     file: &File,
     len: u64,
 ) -> Result<BTreeMap<String, ManifestSibling>, NonPlaintextReason> {
-    let buf = read_bounded_bytes(file, len, 2, MAX_METADATA_JSON_BYTES, MANIFEST_JSON_FILE)?;
-    let serde_json::Value::Object(root) = serde_json::from_slice::<serde_json::Value>(&buf)
-        .map_err(|_| unproven("manifest.json is not a valid JSON object"))?
-    else {
-        return Err(unproven("manifest.json is not a valid JSON object"));
-    };
+    let root = parse_strict_json_object(file, len, MANIFEST_JSON_FILE)?;
     let mut siblings = BTreeMap::new();
     let Some(files) = root.get("files") else {
         return Ok(siblings);
     };
-    let serde_json::Value::Object(entries) = files else {
+    let StrictJson::Obj(entries) = files else {
         return Err(unproven("manifest.json files field is not an object"));
     };
     for (name, spec) in entries {
         if !is_safe_manifest_sibling_name(name) {
             continue;
         }
-        let Some(obj) = spec.as_object() else {
+        let StrictJson::Obj(obj) = spec else {
             continue;
         };
-        let Some(hex_digest) = obj
-            .get("digest")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.strip_prefix("sha256:"))
-        else {
+        let Some(StrictJson::Str(digest)) = obj.get("digest") else {
             continue;
         };
         let mut sha256 = [0u8; 32];
+        let Some(hex_digest) = digest.strip_prefix("sha256:") else {
+            continue;
+        };
         if hex_digest.len() != 64 || hex::decode_to_slice(hex_digest, &mut sha256).is_err() {
             continue;
         }
         let size = match obj.get("size") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(v) => match v.as_u64() {
-                Some(n) => Some(n),
-                None => continue,
-            },
+            None | Some(StrictJson::Null) => None,
+            Some(StrictJson::U64(n)) => Some(*n),
+            Some(_) => continue,
         };
         siblings.insert(name.clone(), ManifestSibling { sha256, size });
     }
     Ok(siblings)
 }
 
-fn validate_deferred_siblings(
+fn validate_manifest_sibling(
     manifest_siblings: &BTreeMap<String, ManifestSibling>,
-    deferred: &[(String, File, u64)],
+    remaining_budget: &mut u64,
+    name: &str,
+    file: &File,
+    len: u64,
 ) -> Result<(), NonPlaintextReason> {
-    let mut remaining_budget = MAX_MANIFEST_SIBLING_BYTES;
+    let Some(spec) = manifest_siblings.get(name) else {
+        return Err(unproven(format!(
+            "unexpected regular file {name} in disk directory"
+        )));
+    };
+    if spec.size.is_some_and(|expected| len != expected) {
+        return Err(unproven(format!(
+            "manifest sibling {name} size mismatches manifest.json"
+        )));
+    }
+    *remaining_budget = remaining_budget
+        .checked_sub(len)
+        .ok_or_else(|| unproven(format!("manifest sibling {name} exceeds hash budget")))?;
     let mut buf = [0u8; 64 * 1024];
-    for (name, file, len) in deferred {
-        let Some(spec) = manifest_siblings.get(name) else {
-            return Err(unproven(format!(
-                "unexpected regular file {name} in disk directory"
-            )));
-        };
-        if spec.size.is_some_and(|expected| *len != expected) {
-            return Err(unproven(format!(
-                "manifest sibling {name} size mismatches manifest.json"
-            )));
-        }
-        remaining_budget = remaining_budget
-            .checked_sub(*len)
-            .ok_or_else(|| unproven(format!("manifest sibling {name} exceeds hash budget")))?;
-        let mut hasher = Sha256::new();
-        let mut offset = 0u64;
-        while offset < *len {
-            let chunk = usize::try_from((*len - offset).min(buf.len() as u64)).unwrap_or(buf.len());
-            let slice = buf
-                .get_mut(..chunk)
-                .ok_or_else(|| unproven("bad chunk slice"))?;
-            read_exact_at(file, offset, slice)?;
-            hasher.update(slice);
-            offset += chunk as u64;
-        }
-        let mut extra = [0u8; 1];
-        let trailing = file
-            .read_at(&mut extra, *len)
-            .map_err(|e| classify_io_error("manifest sibling EOF check failed", &e))?;
-        if trailing != 0 || hasher.finalize().as_slice() != spec.sha256 {
-            return Err(unproven(format!(
-                "manifest sibling {name} digest mismatches manifest.json"
-            )));
-        }
+    let mut hasher = Sha256::new();
+    let mut offset = 0u64;
+    while offset < len {
+        let chunk = usize::try_from((len - offset).min(buf.len() as u64)).unwrap_or(buf.len());
+        let slice = buf
+            .get_mut(..chunk)
+            .ok_or_else(|| unproven("bad chunk slice"))?;
+        read_exact_at(file, offset, slice)?;
+        hasher.update(slice);
+        offset += chunk as u64;
+    }
+    let mut extra = [0u8; 1];
+    let trailing = file
+        .read_at(&mut extra, len)
+        .map_err(|e| classify_io_error("manifest sibling EOF check failed", &e))?;
+    if trailing != 0 || hasher.finalize().as_slice() != spec.sha256 {
+        return Err(unproven(format!(
+            "manifest sibling {name} digest mismatches manifest.json"
+        )));
     }
     Ok(())
 }
@@ -635,13 +657,14 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
     if u16_at(0x38)? != EXT4_SUPERBLOCK_MAGIC {
         return Err(unproven("rootfs.ext4 missing ext4 superblock magic"));
     }
-    let (inodes, blocks_lo, first_data, log_bs, bpg, ipg, incompat) = (
+    let (inodes, blocks_lo, first_data, log_bs, bpg, ipg, rev_level, incompat) = (
         u32_at(0x00)?,
         u32_at(0x04)?,
         u32_at(0x14)?,
         u32_at(0x18)?,
         u32_at(0x20)?,
         u32_at(0x28)?,
+        u32_at(0x4c)?,
         u32_at(0x60)?,
     );
     let blocks_hi = if incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0 {
@@ -649,6 +672,7 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
     } else {
         0
     };
+    let inode_size = if rev_level == 0 { 128 } else { u16_at(0x58)? };
     if log_bs > EXT4_MAX_LOG_BLOCK_SIZE
         || inodes == 0
         || bpg == 0
@@ -657,12 +681,28 @@ fn validate_ext4_superblock(file: &File, file_len: u64) -> Result<(), NonPlainte
     {
         return Err(unproven("rootfs.ext4 invalid ext4 superblock geometry"));
     }
+    let block_size = 1024_u64 << log_bs;
     let blocks = u64::from(blocks_lo) | (u64::from(blocks_hi) << 32);
     let fs_bytes = blocks
-        .checked_mul(1024_u64 << log_bs)
+        .checked_mul(block_size)
         .ok_or_else(|| unproven("rootfs.ext4 ext4 size overflow"))?;
+    let Some(data_blocks) = blocks.checked_sub(u64::from(first_data)) else {
+        return Err(unproven("rootfs.ext4 size mismatches ext4 geometry"));
+    };
+    let groups = data_blocks.div_ceil(u64::from(bpg));
+    let inode_tbl_blocks = u64::from(ipg)
+        .saturating_mul(u64::from(inode_size))
+        .div_ceil(block_size);
+    let min_group_meta = 4_u64.saturating_add(inode_tbl_blocks);
     if blocks == 0
-        || u64::from(first_data) >= blocks
+        || data_blocks < min_group_meta
+        || u64::from(bpg) > 8 * block_size
+        || u64::from(ipg) > 8 * block_size
+        || inode_size < 128
+        || !inode_size.is_power_of_two()
+        || u64::from(inode_size) > block_size
+        || u64::from(ipg) > u64::from(inodes)
+        || u64::from(inodes) > groups.saturating_mul(u64::from(ipg))
         || fs_bytes < EXT4_SUPERBLOCK_OFFSET + EXT4_SUPERBLOCK_LEN as u64
         || fs_bytes > file_len
     {
@@ -693,60 +733,96 @@ fn read_bounded_bytes(
     Ok(buf)
 }
 
-fn validate_metadata_json(file: &File, len: u64, name: &str) -> Result<(), NonPlaintextReason> {
-    let buf = read_bounded_bytes(file, len, 2, MAX_METADATA_JSON_BYTES, name)?;
-    match serde_json::from_slice::<serde_json::Value>(&buf) {
-        Ok(serde_json::Value::Object(_)) => Ok(()),
-        _ => Err(unproven(format!("{name} is not a valid JSON object"))),
-    }
+enum StrictJson {
+    Null,
+    Bool(bool),
+    U64(u64),
+    Str(String),
+    Obj(BTreeMap<String, StrictJson>),
+    Other,
 }
 
-struct PlaintextSnapshotJson;
-
-impl<'de> serde::Deserialize<'de> for PlaintextSnapshotJson {
+impl<'de> serde::Deserialize<'de> for StrictJson {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
-            type Value = PlaintextSnapshotJson;
+            type Value = StrictJson;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a plaintext snapshot.json object")
+                f.write_str("a JSON value without duplicate object keys")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJson::Bool(v))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJson::U64(v))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictJson::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictJson::Other)
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJson::Str(v.to_owned()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJson::Null)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictJson>()?.is_some() {}
+                Ok(StrictJson::Other)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut m: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut seen = BTreeSet::new();
-                while let Some(k) = m.next_key::<String>()? {
-                    if !seen.insert(k.clone()) {
+                let mut map = BTreeMap::new();
+                while let Some((k, v)) = m.next_entry::<String, StrictJson>()? {
+                    if map.insert(k.clone(), v).is_some() {
                         return Err(serde::de::Error::custom(format!("duplicate key {k:?}")));
                     }
-                    match k.as_str() {
-                        "encrypted" if m.next_value::<bool>()? => {
-                            return Err(serde::de::Error::custom("encrypted"));
-                        }
-                        "rootfs_encryption_source"
-                            if m.next_value::<Option<serde::de::IgnoredAny>>()?.is_some() =>
-                        {
-                            return Err(serde::de::Error::custom("rootfs_encryption_source set"));
-                        }
-                        "encrypted" | "rootfs_encryption_source" => {}
-                        _ => {
-                            let _: serde::de::IgnoredAny = m.next_value()?;
-                        }
-                    }
                 }
-                Ok(PlaintextSnapshotJson)
+                Ok(StrictJson::Obj(map))
             }
         }
-        d.deserialize_map(V)
+        d.deserialize_any(V)
     }
 }
 
+fn parse_strict_json_object(
+    file: &File,
+    len: u64,
+    name: &str,
+) -> Result<BTreeMap<String, StrictJson>, NonPlaintextReason> {
+    let buf = read_bounded_bytes(file, len, 2, MAX_METADATA_JSON_BYTES, name)?;
+    let text =
+        std::str::from_utf8(&buf).map_err(|_| unproven(format!("{name} is not valid UTF-8")))?;
+    match serde_json::from_str::<StrictJson>(text) {
+        Ok(StrictJson::Obj(obj)) => Ok(obj),
+        Ok(_) => Err(unproven(format!("{name} is not a JSON object"))),
+        Err(e) => Err(unproven(format!("{name} rejected: {e}"))),
+    }
+}
+
+fn validate_metadata_json(file: &File, len: u64, name: &str) -> Result<(), NonPlaintextReason> {
+    parse_strict_json_object(file, len, name).map(|_| ())
+}
+
 fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReason> {
-    let buf = read_bounded_bytes(file, len, 2, MAX_METADATA_JSON_BYTES, SNAPSHOT_JSON_FILE)?;
-    serde_json::from_slice::<PlaintextSnapshotJson>(&buf)
-        .map(|_| ())
-        .map_err(|e| unproven(format!("snapshot.json rejected: {e}")))
+    let obj = parse_strict_json_object(file, len, SNAPSHOT_JSON_FILE)?;
+    if !matches!(obj.get("encrypted"), None | Some(StrictJson::Bool(false))) {
+        return Err(unproven("snapshot.json indicates encrypted snapshot"));
+    }
+    if !matches!(
+        obj.get("rootfs_encryption_source"),
+        None | Some(StrictJson::Null)
+    ) {
+        return Err(unproven("snapshot.json sets rootfs_encryption_source"));
+    }
+    Ok(())
 }
 
 fn validate_zstd_archive(file: &File, len: u64) -> Result<(), NonPlaintextReason> {

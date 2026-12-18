@@ -7,27 +7,32 @@ use std::path::Path;
 use super::NonPlaintextReason as R;
 use super::*;
 
-/// Synthetic ext4 image (>= 2048 bytes): `tag` at 0 and valid 1 KiB-block ext4 superblock at 1024.
+/// Synthetic ext4 image (>= 16 KiB): `tag` at 0 and realizable 1 KiB-block ext4 superblock at 1024.
 pub(crate) fn synthetic_ext4(len: usize, fill: u8, tag: &[u8]) -> Vec<u8> {
     let sb_start = EXT4_SUPERBLOCK_OFFSET as usize;
-    let min_len = sb_start + EXT4_SUPERBLOCK_LEN;
+    let min_len = 16 * 1024;
     assert!(len >= min_len && tag.len() <= sb_start);
     let mut bytes = vec![fill; len];
     bytes[..tag.len()].copy_from_slice(tag);
-    let sb = &mut bytes[sb_start..min_len];
+    let sb = &mut bytes[sb_start..sb_start + EXT4_SUPERBLOCK_LEN];
     sb.fill(0);
     let blocks = u32::try_from(len / 1024).unwrap();
+    let bpg = (blocks - 1).min(8192);
+    let groups = (blocks - 1).div_ceil(bpg);
+    let ipg = 16_u32;
     for (o, v) in [
-        (0x00, 16_u32),
+        (0x00, ipg * groups),
         (0x04, blocks),
         (0x14, 1),
         (0x18, 0),
-        (0x20, blocks.min(8192)),
-        (0x28, 16),
+        (0x20, bpg),
+        (0x28, ipg),
+        (0x4c, 1),
     ] {
         sb[o..o + 4].copy_from_slice(&v.to_le_bytes());
     }
     sb[0x38..0x3a].copy_from_slice(&EXT4_SUPERBLOCK_MAGIC.to_le_bytes());
+    sb[0x58..0x5a].copy_from_slice(&128_u16.to_le_bytes());
     bytes
 }
 
@@ -40,7 +45,7 @@ fn classify_content(path: &Path) -> DiskProvenance {
 }
 
 fn write_ext4(dir: &Path, name: &str) {
-    std::fs::write(dir.join(name), synthetic_ext4(2048, 0, b"ext4")).unwrap();
+    std::fs::write(dir.join(name), synthetic_ext4(16 * 1024, 0, b"ext4")).unwrap();
 }
 
 fn write_files(dir: &Path, files: &[(&str, &[u8])]) {
@@ -116,59 +121,83 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
     std::fs::write(temp.path().join(".space-prepared-rootfs-in-progress"), b"1").unwrap();
     assert_unproven(temp.path());
 
-    // Manifest-declared template siblings (e.g. `kernel`, `extra-config.json`) pass with exact
-    // SHA-256 + size, while digest/size mismatch, LUKS headers, or `.luks`/COW names fail closed.
-    let sib = tempfile::tempdir().unwrap();
-    write_ext4(sib.path(), ROOTFS_FILE);
+    // Manifest-declared template siblings pass with exact SHA-256 + size; isolated single-variable
+    // deltas (digest, size, reserved names, .zst.zst, duplicate keys, LUKS) fail closed.
     let (kern, cfg) = (
         b"vmlinux-elf-stub".as_slice(),
         br#"{"extra":true}"#.as_slice(),
     );
     let h = |b: &[u8]| format!("sha256:{}", hex::encode(Sha256::digest(b)));
-    let manifest = format!(
-        r#"{{"files":{{"kernel":{{"digest":"{}","size":{}}},"extra-config.json":{{"digest":"{}","size":{}}}}}}}"#,
-        h(kern),
-        kern.len(),
-        h(cfg),
-        cfg.len()
-    );
-    write_files(
-        sib.path(),
-        &[
-            ("kernel", kern),
-            ("extra-config.json", cfg),
-            (MANIFEST_JSON_FILE, manifest.as_bytes()),
-        ],
-    );
+    let mjson = |k: &[u8], klen: usize, extra: &str| {
+        format!(
+            r#"{{"files":{{"kernel":{{"digest":"{}","size":{klen}}},"extra-config.json":{{"digest":"{}","size":{}}}{extra}}}}}"#,
+            h(k),
+            h(cfg),
+            cfg.len()
+        )
+    };
+    let mk_sib = |extra: &str, extra_file: Option<(&str, &[u8])>, k: &[u8]| {
+        let dir = tempfile::tempdir().unwrap();
+        write_ext4(dir.path(), ROOTFS_FILE);
+        write_files(
+            dir.path(),
+            &[
+                ("kernel", k),
+                ("extra-config.json", cfg),
+                (MANIFEST_JSON_FILE, mjson(k, k.len(), extra).as_bytes()),
+            ],
+        );
+        if let Some((n, b)) = extra_file {
+            std::fs::write(dir.path().join(n), b).unwrap();
+        }
+        dir
+    };
+    let sib = mk_sib("", None, kern);
     assert_eq!(classify_content(sib.path()), DiskProvenance::Plaintext);
-    // Tampering with sibling bytes breaks SHA-256 validation.
     std::fs::write(sib.path().join("kernel"), b"vmlinux-tampered").unwrap();
     assert_unproven(sib.path());
     std::fs::write(sib.path().join("kernel"), kern).unwrap();
-    // LUKS header is still refused even if declared in manifest.json with matching SHA-256.
-    let luks = b"LUKS\xba\xbe\x00\x02";
-    let bad_manifest = format!(
-        r#"{{"files":{{"kernel":{{"digest":"{}","size":{}}},"cow.luks":{{"digest":"{}","size":8}}}}}}"#,
-        h(luks),
-        luks.len(),
-        h(b"00000000"),
-    );
-    write_files(
-        sib.path(),
-        &[
-            ("kernel", luks),
-            (MANIFEST_JSON_FILE, bad_manifest.as_bytes()),
-        ],
-    );
-    assert_refused(sib.path(), R::LuksHeader);
-    std::fs::write(sib.path().join("kernel"), kern).unwrap();
-    std::fs::write(sib.path().join("cow.luks"), b"00000000").unwrap();
+    std::fs::write(
+        sib.path().join(MANIFEST_JSON_FILE),
+        mjson(kern, kern.len() + 1, ""),
+    )
+    .unwrap();
     assert_unproven(sib.path());
+    for reserved in [
+        "cow.luks",
+        crate::rootfs_dmcrypt::POOL_COW_FILE,
+        "k.zst.zst",
+    ] {
+        let e = format!(
+            r#","{reserved}":{{"digest":"{}","size":8}}"#,
+            h(b"00000000")
+        );
+        assert_unproven(mk_sib(&e, Some((reserved, b"00000000")), kern).path());
+    }
+    let dup = format!(
+        r#","kernel":{{"digest":"{}","size":{}}}"#,
+        h(kern),
+        kern.len()
+    );
+    std::fs::write(
+        sib.path().join(MANIFEST_JSON_FILE),
+        mjson(kern, kern.len(), &dup),
+    )
+    .unwrap();
+    assert_unproven(sib.path());
+    assert_refused(
+        mk_sib("", None, b"LUKS\xba\xbe\x00\x02").path(),
+        R::LuksHeader,
+    );
 }
 
 #[test]
 fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
-    let (luks, snap) = (&b"LUKS\xba\xbe\x00\x02"[..], &b"SnAp\x00\x00\x00\x01"[..]);
+    let (luks, snap, sj) = (
+        &b"LUKS\xba\xbe\x00\x02"[..],
+        &b"SnAp\x00\x00\x00\x01"[..],
+        SNAPSHOT_JSON_FILE,
+    );
     let cases: &[(&str, &[u8], Option<R>)] = &[
         ("metadata.json", luks, Some(R::LuksHeader)),
         ("manifest.json", snap, Some(R::SnapshotStoreHeader)),
@@ -180,26 +209,15 @@ fn metadata_siblings_carrying_ciphertext_or_invalid_content_are_refused() {
         ("manifest.json", b"[1,2,3]", None),
         (READY_MARKER_FILE, b"not-a-size", None),
         (ROOTFS_ZST_FILE, b"not-zstd-payload", None),
+        (sj, br#"{"version":2,"encrypted":true}"#, None),
+        (sj, br#"{"rootfs_encryption_source":"s"}"#, None),
+        (sj, br#"{"encrypted":false,"encrypted":false}"#, None),
         (
-            SNAPSHOT_JSON_FILE,
-            br#"{"version":2,"encrypted":true}"#,
-            None,
-        ),
-        (
-            SNAPSHOT_JSON_FILE,
-            br#"{"rootfs_encryption_source":"s"}"#,
-            None,
-        ),
-        (
-            SNAPSHOT_JSON_FILE,
-            br#"{"encrypted":false,"encrypted":false}"#,
-            None,
-        ),
-        (
-            SNAPSHOT_JSON_FILE,
+            sj,
             br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#,
             None,
         ),
+        (sj, b"{\"note\":\"\xff\",\"encrypted\":false}", None),
         ("runtime.json", b"not-json", None),
         (".transfer.json", b"[1,2]", None),
     ];
@@ -225,7 +243,7 @@ fn renamed_or_removed_marker_with_ciphertext_is_refused() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
         temp.path().join(ROOTFS_FILE),
-        synthetic_ext4(2048, 0, &LUKS_PRIMARY_MAGIC),
+        synthetic_ext4(16 * 1024, 0, &LUKS_PRIMARY_MAGIC),
     )
     .unwrap();
     assert_refused(temp.path(), R::LuksHeader);
@@ -395,18 +413,42 @@ fn fail_closed_on_bad_superblock_subdirs_special_files_and_io_errors() {
     std::fs::write(temp.path().join(ROOTFS_FILE), vec![0u8; 1500]).unwrap();
     assert_unproven(temp.path());
 
-    // Accidental 0xEF53 magic with invalid ext4 superblock geometry.
+    // Accidental 0xEF53 magic with invalid or unrealizable ext4 superblock geometry.
     for mutate in [
         |sb: &mut [u8]| sb[0x00..0x04].copy_from_slice(&0_u32.to_le_bytes()),
         |sb: &mut [u8]| sb[0x04..0x08].copy_from_slice(&999_u32.to_le_bytes()),
+        |sb: &mut [u8]| sb[0x04..0x08].copy_from_slice(&2_u32.to_le_bytes()),
         |sb: &mut [u8]| sb[0x18..0x1c].copy_from_slice(&7_u32.to_le_bytes()),
         |sb: &mut [u8]| sb[0x14..0x18].copy_from_slice(&0_u32.to_le_bytes()),
+        |sb: &mut [u8]| sb[0x58..0x5a].copy_from_slice(&200_u16.to_le_bytes()),
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let mut img = synthetic_ext4(2048, 0, b"ext4");
+        let mut img = synthetic_ext4(16 * 1024, 0, b"ext4");
         mutate(&mut img[1024..2048]);
         std::fs::write(temp.path().join(ROOTFS_FILE), img).unwrap();
         assert_unproven(temp.path());
+    }
+
+    // Deterministic refusal precedence across retryable vs terminal outcomes in both orders.
+    for (a, b, win) in [
+        (
+            R::NestedSubvolume,
+            R::ProbeUnavailable("e".into()),
+            R::NestedSubvolume,
+        ),
+        (
+            R::ProbeUnavailable("e".into()),
+            R::Unproven("u".into()),
+            R::ProbeUnavailable("e".into()),
+        ),
+    ] {
+        let (mut s1, mut s2) = (None, None);
+        record_refusal(&mut s1, a.clone());
+        record_refusal(&mut s1, b.clone());
+        record_refusal(&mut s2, b);
+        record_refusal(&mut s2, a);
+        assert_eq!(s1, Some(win.clone()));
+        assert_eq!(s2, Some(win));
     }
 
     // Extra unknown regular file, empty subdir, symlink, FIFO.
@@ -592,6 +634,24 @@ fn bound_dm_seam_catches_crypt_snapshot_partitions_and_probe_errors() {
         &mut { no_loop },
         &mut { no_dm },
     ));
+
+    // Inode-only matching when subvol_devs is empty: exact (dev, ino) matches, same-dev other-ino does not.
+    let s = mk(&[
+        ("loop5", "7:5", &["dm-2"], None),
+        ("dm-2", "253:2", &[], Some("CRYPT-LUKS2-ino")),
+    ]);
+    let (empty_devs, only_ino) = (BTreeSet::new(), BTreeSet::from([(clone_dev, 42)]));
+    let run_ino = |ino| {
+        check_bound_dm_in(
+            s.path(),
+            &empty_devs,
+            &only_ino,
+            move |_, _, _| Ok(Some((clone_dev, ino))),
+            no_dm,
+        )
+    };
+    assert_eq!(run_ino(42), Err(R::BoundDeviceMapper));
+    assert_eq!(run_ino(99), Ok(()));
 }
 
 #[cfg(target_os = "linux")]
