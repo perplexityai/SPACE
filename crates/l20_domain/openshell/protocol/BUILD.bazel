@@ -1,4 +1,14 @@
+load("//bazel:protoc.bzl", "protoc_include_dir")
 load("//bazel:rust.bzl", "space_cargo_build_script", "space_rust_library")
+
+# OpenShell's options.proto extends MethodOptions and FieldOptions.
+protoc_include_dir(
+    name = "openshell_includes",
+    srcs = [
+        "@protobuf//:descriptor_proto_srcs",
+        "@protobuf//:well_known_type_protos",
+    ],
+)
 
 space_cargo_build_script(
     name = "build_script",
@@ -7,14 +17,13 @@ space_cargo_build_script(
         "CARGO_MANIFEST_DIR": "crates/l20_domain/openshell/protocol",
         "CARGO_WORKSPACE_DIR": "../../../../",
         "PROTOC": "$(execpath //bazel/core:protoc)",
-        "PROTOC_INCLUDE": "$(execpath //bazel/core:protoc_include_dir)",
+        "PROTOC_INCLUDE": "$(execpath :openshell_includes)",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_openshell_protocol_build_script",
     data = [
         "Cargo.toml",
-        "//bazel/core:protoc_include_dir",
-        "//bazel/core:protoc_includes",
+        ":openshell_includes",
         "//proto:srcs",
     ],
     edition = "2024",
