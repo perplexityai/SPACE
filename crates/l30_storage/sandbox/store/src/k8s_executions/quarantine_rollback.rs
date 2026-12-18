@@ -38,7 +38,7 @@ pub struct ActivationRollbackCandidateRow {
 }
 
 /// [`lock_activation_rollback_candidates`]'s statement.
-const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
+pub(crate) const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
     "SELECT s.id,
             input.transition_receipt_id,
             input.transition_receipt_execution_generation,
@@ -82,6 +82,12 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
         AND input.transition_receipt_target_state IN ('created', 'stopped', 'suspended')
         AND LOWER(TRIM(s.lifecycle)) NOT IN (
             'quarantined', 'deleted', 'deleting'
+        )
+        AND NOT EXISTS (
+            SELECT 1
+              FROM sandbox_runtime_upgrade_dispatches d
+             WHERE d.sandbox_id = s.id
+               AND d.settled_at IS NULL
         )
       FOR UPDATE OF s, execution"
 );

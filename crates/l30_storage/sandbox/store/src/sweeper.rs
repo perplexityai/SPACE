@@ -174,7 +174,9 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
 /// immediately reapable.
 ///
 /// With `episode_deadline`, an overdue episode ([`restoring_episode_overdue`])
-/// passes them anyway.
+/// passes the lease and activation-attempt guards, while an unsettled
+/// `sandbox_runtime_upgrade_dispatches` row still spares the sandbox so an
+/// in-flight restore-upgrade cannot be reverted or failed before settlement.
 ///
 /// It renders a conjunct that starts with a newline and `AND`, on the row
 /// named `sandboxes`, so the calling statement must not alias that table.
@@ -184,10 +186,14 @@ fn restoring_ownership_guards(
 ) -> String {
     let owned = restoring_unowned(age_param);
     match episode_deadline {
-        None => format!("\n                AND {owned}"),
+        None => format!(
+            "\n                AND {owned}\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
+        ),
         Some(binds) => {
             let overdue = restoring_episode_overdue(binds);
-            format!("\n                AND (({owned}) OR {overdue})")
+            format!(
+                "\n                AND (({owned}) OR {overdue})\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
+            )
         }
     }
 }
@@ -321,9 +327,13 @@ fn evacuation_guards(
     let ownership_guards = if lifecycle == SandboxLifecycle::Restoring {
         restoring_ownership_guards("$3", episode_deadline)
     } else if is_activation_owned(lifecycle) {
-        activation_owner_guard("$3")
+        let owner_guard = activation_owner_guard("$3");
+        format!(
+            "{owner_guard}\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
+        )
     } else {
-        String::new()
+        "\n                AND NOT EXISTS (\n                    SELECT 1\n                      FROM sandbox_runtime_upgrade_dispatches d\n                     WHERE d.sandbox_id = sandboxes.id\n                       AND d.settled_at IS NULL\n                )"
+            .to_string()
     };
     format!(
         "AND (sandboxes.evacuation_restore_target IS NULL OR sandboxes.lifecycle = 'suspending')
@@ -961,6 +971,12 @@ pub(crate) fn converge_restoring_query() -> String {
         AND (restore_lease_expires_at IS NULL
              OR restore_lease_expires_at < NOW() - make_interval(secs => $2::BIGINT))
         AND {routable_execution}{owner_guard}
+        AND NOT EXISTS (
+            SELECT 1
+              FROM sandbox_runtime_upgrade_dispatches d
+             WHERE d.sandbox_id = sandboxes.id
+               AND d.settled_at IS NULL
+        )
         AND id = $3
       RETURNING id"
     )
@@ -1054,7 +1070,7 @@ pub(crate) fn revert_to_suspended_query() -> String {
 /// the same guards, moving only the lifecycle. The execution, placement and
 /// placement clock stay, and the cleanup that follows retires the execution
 /// under the candidate's fence, refusing a pod that came up since.
-fn revert_to_suspended_lifecycle_only_query() -> String {
+pub(crate) fn revert_to_suspended_lifecycle_only_query() -> String {
     let ready_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", true);
@@ -1308,6 +1324,12 @@ fn unrestorable_restoring_guards() -> String {
             AND NOT {pinnable_pre_claim}
             AND NOT (sandboxes.managed_by = $4 AND {k8s_source})
             AND NOT {inflight_upload}
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            )
             AND sandboxes.placement_changed_at IS NOT NULL
             AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)"
     )

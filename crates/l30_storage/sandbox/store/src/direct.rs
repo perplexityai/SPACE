@@ -67,12 +67,39 @@ pub struct ClaimedRestoreLease {
     pub restore_retry: bool,
 }
 
+/// [`claim_restore_lease_checked`]'s SQL statement.
+pub(crate) const CLAIM_RESTORE_LEASE_QUERY: &str = sql!(
+    "WITH candidate AS (
+                 SELECT id,
+                        LOWER(TRIM(lifecycle)) = 'restoring' AS restore_retry
+                   FROM sandboxes
+                  WHERE id = $1
+                    AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
+                    AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
+                    AND NOT EXISTS (
+                      SELECT 1
+                        FROM sandbox_runtime_upgrade_dispatches d
+                       WHERE d.sandbox_id = sandboxes.id
+                         AND d.settled_at IS NULL
+                    )
+                  FOR UPDATE
+             )
+             UPDATE sandboxes s
+                SET lifecycle = 'restoring',
+                    restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
+                    restore_lease_token = $3
+               FROM candidate c
+              WHERE s.id = c.id
+          RETURNING $3::UUID, c.restore_retry"
+);
+
 /// Operation step: claims the Direct restore lease, moving the row to
 /// `restoring` with `token` and an expiry `lease_seconds` from the database
 /// clock. Returns `None` when no lease was claimed.
 ///
 /// Guarded in the statement: the row must be `suspended` or `restoring`
-/// (compared case- and whitespace-insensitively) and hold no unexpired lease.
+/// (compared case- and whitespace-insensitively), hold no unexpired lease, and
+/// have no unsettled `sandbox_runtime_upgrade_dispatches` row.
 /// The candidate row is locked by the statement's own `FOR UPDATE`, so the
 /// guard and the write see the same row version; on a fresh `suspended ->
 /// restoring` claim, [`crate::restore_lease::commit_fresh_restore_claim`]
@@ -86,30 +113,13 @@ pub async fn claim_restore_lease_checked(
     token: Uuid,
 ) -> Result<Option<ClaimedRestoreLease>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
-    let claimed = sqlx::query_as::<_, (Uuid, bool)>(sql!(
-        "WITH candidate AS (
-                 SELECT id,
-                        LOWER(TRIM(lifecycle)) = 'restoring' AS restore_retry
-                   FROM sandboxes
-                  WHERE id = $1
-                    AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
-                    AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-                  FOR UPDATE
-             )
-             UPDATE sandboxes s
-                SET lifecycle = 'restoring',
-                    restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
-                    restore_lease_token = $3
-               FROM candidate c
-              WHERE s.id = c.id
-          RETURNING $3::UUID, c.restore_retry"
-    ))
-    .bind(sandbox_id)
-    .bind(lease_seconds)
-    .bind(token)
-    .fetch_optional(tx.as_sqlx())
-    .await
-    .map_err(DbError::from)?;
+    let claimed = sqlx::query_as::<_, (Uuid, bool)>(CLAIM_RESTORE_LEASE_QUERY)
+        .bind(sandbox_id)
+        .bind(lease_seconds)
+        .bind(token)
+        .fetch_optional(tx.as_sqlx())
+        .await
+        .map_err(DbError::from)?;
     if let Some((_, false)) = claimed {
         crate::restore_lease::commit_fresh_restore_claim(tx, sandbox_id).await?;
     } else {
