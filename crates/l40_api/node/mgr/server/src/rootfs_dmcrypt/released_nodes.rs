@@ -27,18 +27,25 @@ pub(crate) struct ReleasedNodes {
 
 impl ReleasedNodes {
     /// Record the node `prepare` returned while its device is live. A later
-    /// `prepare` of the same sandbox replaces the record.
+    /// `prepare` of the same sandbox replaces the record. Where udev runs,
+    /// the node is its symlink to `/dev/dm-N`, which udev removes, so only a
+    /// block node `dmsetup mknodes` made is recorded.
     pub(crate) fn record(&mut self, sandbox_id: &SandboxId, mapper_path: &Path) {
         let name = composite_name(sandbox_id);
         assert_eq!(mapper_path, Path::new(MAPPER_DIR).join(&name));
         let metadata =
             stat(mapper_path).unwrap_or_else(|| panic!("{} is missing", mapper_path.display()));
+        let resolved = std::fs::metadata(mapper_path).unwrap();
         assert!(
-            metadata.file_type().is_block_device(),
+            resolved.file_type().is_block_device(),
             "{} isn't a block device",
             mapper_path.display()
         );
-        self.created.insert(name, identity(&metadata));
+        if metadata.file_type().is_symlink() {
+            self.created.remove(&name);
+        } else {
+            self.created.insert(name, identity(&metadata));
+        }
     }
 
     /// After every recorded stack is released, remove each node this test
