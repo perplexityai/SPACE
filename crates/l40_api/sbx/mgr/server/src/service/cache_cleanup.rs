@@ -13,6 +13,7 @@ use crate::metrics::sandbox::worker::{
 use pplx_space_node_mgr_client::execution_fence::ExecutionFence;
 use pplx_space_sandbox_model::SandboxQuarantineReasonCode;
 
+mod attempt_disk_sweep;
 mod periodic;
 #[cfg(test)]
 mod tests;
