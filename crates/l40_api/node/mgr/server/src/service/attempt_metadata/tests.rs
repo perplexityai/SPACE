@@ -529,13 +529,14 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     let clone = trusted_paths::open_directory(&clone_path).unwrap();
     let clone_uuid = subvolume_uuid(&clone).unwrap();
     assert_ne!(clone_uuid, instance_uuid);
+    let verify = |dir: &File, uuid| verify_for_launch_in(layout, dir, &disk, uuid, &e1.execution);
 
     // 1. Separate bind mount of the same btrfs filesystem (same st_dev, different
     // mount ID) is rejected BEFORE repairing modes, creating child dirs, or
     // admitting a launch that can't publish via renameat.
     {
-        let foreign_stage = cache.join("foreign-stage");
-        let stage_root_path = cache.join(STAGING_ROOT_NAME);
+        let (foreign_stage, stage_root_path) =
+            (cache.join("foreign-stage"), cache.join(STAGING_ROOT_NAME));
         std::fs::create_dir(&foreign_stage).unwrap();
         chmod(&foreign_stage, 0o2700);
         std::fs::create_dir(&stage_root_path).unwrap();
@@ -546,9 +547,8 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         let mode = std::fs::symlink_metadata(&foreign_stage)
             .unwrap()
             .permissions()
-            .mode()
-            & 0o7777;
-        assert_eq!(mode, 0o2700);
+            .mode();
+        assert_eq!(mode & 0o7777, 0o2700);
         assert!(!foreign_stage.join(SANDBOX).exists());
         drop(_unmount);
         std::fs::remove_dir(&stage_root_path).unwrap();
@@ -561,15 +561,8 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         let bind_sandbox = trusted_paths::open_directory(&bind_mount_dir).unwrap();
         assert_precond(stage_in(layout, &bind_sandbox, &disk, clone_uuid, &e1));
         assert!(!cache.join(STAGING_ROOT_NAME).exists());
-
         stage_in(layout, &sandbox, &disk, clone_uuid, &e1).unwrap();
-        assert_precond(verify_for_launch_in(
-            layout,
-            &bind_sandbox,
-            &disk,
-            clone_uuid,
-            &e1.execution,
-        ));
+        assert_precond(verify(&bind_sandbox, clone_uuid));
     }
 
     // 2. Canonical staging leaves metadata.json at E0; launch accepts exact clone UUID
@@ -578,26 +571,40 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         std::fs::read(sandbox_dir.join(TARGET_METADATA_NAME)).unwrap(),
         e0_bytes
     );
-    verify_for_launch_in(layout, &sandbox, &disk, clone_uuid, &e1.execution).unwrap();
-    assert_precond(verify_for_launch_in(
-        layout,
-        &sandbox,
-        &disk,
-        instance_uuid,
-        &e1.execution,
-    ));
+    verify(&sandbox, clone_uuid).unwrap();
+    assert_precond(verify(&sandbox, instance_uuid));
 
     let decoy_name = "decoy-clone";
     btrfs::snapshot(&instance, &snapshots, decoy_name.as_ref(), false).unwrap();
     let decoy_path = sandbox_dir.join("snapshots").join(decoy_name);
     let decoy_uuid = subvolume_uuid(&trusted_paths::open_directory(&decoy_path).unwrap()).unwrap();
-    assert_precond(verify_for_launch_in(
-        layout,
-        &sandbox,
-        &disk,
-        decoy_uuid,
-        &e1.execution,
-    ));
+    assert_precond(verify(&sandbox, decoy_uuid));
+
+    // 3. File-level bind mounts over the staged record or clone rootfs.ext4
+    // are rejected even when ownership, permissions, and subvolume UUID match.
+    {
+        let staged_file = cache
+            .join(STAGING_ROOT_NAME)
+            .join(SANDBOX)
+            .join(format!("{ATTEMPT}.json"));
+        let foreign_record = cache.join("foreign-record.json");
+        std::fs::copy(&staged_file, &foreign_record).unwrap();
+        chmod(&foreign_record, 0o600);
+        let _unmount = bind_mount(&foreign_record, &staged_file);
+        assert_precond(inspect_record_phase_in(layout, &disk));
+        assert_precond(verify(&sandbox, clone_uuid));
+        drop(_unmount);
+        std::fs::remove_file(&foreign_record).unwrap();
+    }
+    open_verified_clone_and_rootfs(&sandbox, &disk).unwrap();
+    {
+        let _unmount = bind_mount(
+            &sandbox_dir.join("instance").join(ROOTFS),
+            &clone_path.join(ROOTFS),
+        );
+        assert_precond(open_verified_clone_and_rootfs(&sandbox, &disk));
+    }
+    open_verified_clone_and_rootfs(&sandbox, &disk).unwrap();
 
     drop((clone, instance));
     assert!(crate::service::artifact_fs::remove(&decoy_path).unwrap());

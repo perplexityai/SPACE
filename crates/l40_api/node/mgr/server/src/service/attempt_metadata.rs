@@ -445,6 +445,9 @@ fn open_staged_file_if_exists(
     ) {
         Ok(fd) => {
             let file = File::from(fd);
+            // Reject a file-level bind mount over the staged record so launch
+            // verification never trusts an unpersisted mount over `sandbox_stage`.
+            verify_same_mount(sandbox_stage, &file)?;
             verify_private_regular_file(&file, owner, "staged attempt metadata")?;
             Ok(Some(file))
         }
@@ -569,24 +572,24 @@ fn fd_mount_id(fd: &File, label: &str) -> Result<u64, Status> {
 fn verify_same_mount(lhs: &File, rhs: &File) -> Result<(), Status> {
     let l_dev = lhs
         .metadata()
-        .map_err(|e| unavail("stat attempt staging dir", e))?
+        .map_err(|e| unavail("stat pinned handle", e))?
         .dev();
     let r_dev = rhs
         .metadata()
-        .map_err(|e| unavail("stat target dir", e))?
+        .map_err(|e| unavail("stat target handle", e))?
         .dev();
     if l_dev != r_dev {
         return Err(Status::failed_precondition(
-            "attempt staging directories aren't on the same filesystem",
+            "pinned handles aren't on the same filesystem",
         ));
     }
     #[cfg(target_os = "linux")]
     {
-        let l_mnt = fd_mount_id(lhs, "attempt staging dir")?;
-        let r_mnt = fd_mount_id(rhs, "target dir")?;
+        let l_mnt = fd_mount_id(lhs, "pinned handle")?;
+        let r_mnt = fd_mount_id(rhs, "target handle")?;
         if l_mnt != r_mnt {
             return Err(Status::failed_precondition(
-                "attempt staging directories aren't on the same mount",
+                "pinned handles aren't on the same mount",
             ));
         }
     }
@@ -685,6 +688,18 @@ pub(super) fn stage_in(
     sweep_attempt_temps(&stage.sandbox_stage, disk.attempt_id())
 }
 
+#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
+fn open_verified_clone_and_rootfs(
+    sandbox_dir: &File,
+    disk: &AttemptDisk,
+) -> Result<(File, File), Status> {
+    let (clone, rootfs) = launch_source::open_pinned_clone_and_rootfs_in(sandbox_dir, disk)?;
+    // Confirm `rootfs.ext4` belongs to `clone`'s btrfs subvolume and mount so
+    // a file-level bind of `instance/rootfs.ext4` can't divert launch writes.
+    verify_same_mount(&clone, &rootfs)?;
+    Ok((clone, rootfs))
+}
+
 /// Verify privately staged metadata against the pending clone, pinned sandbox
 /// mount, and launch execution before touching the jail, returning both the
 /// resolved guest profile and `rootfs.ext4` opened through that exact pinned
@@ -698,7 +713,7 @@ pub(super) fn verify_for_launch(
     expected_execution: &ExecutionMetadata,
 ) -> Result<(GuestProfile, File), Status> {
     let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-    let (clone, rootfs) = launch_source::open_pinned_clone_and_rootfs_in(&sandbox, disk)?;
+    let (clone, rootfs) = open_verified_clone_and_rootfs(&sandbox, disk)?;
     let profile = verify_for_launch_in(
         StagingLayout::host(),
         &sandbox,
