@@ -189,9 +189,15 @@ impl AttemptRoot {
         }
         // A peer can only create an entry on firecracker/'s own mount. A
         // mount at the root is root's doing, so it's verified instead.
+        // The peer can remove its entry between the lookups, which is the
+        // same absence.
         let parent = trusted_paths::open_directory(&firecracker)?;
-        if entry_mount(&parent, NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref())? != level_of(&parent)?.mount
-        {
+        let mount = match entry_mount(&parent, NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref()) {
+            Ok(mount) => mount,
+            Err(error) if error.code() == tonic::Code::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if mount != level_of(&parent)?.mount {
             return Ok(true);
         }
         tracing::warn!(
@@ -366,8 +372,15 @@ fn level_of(directory: &File) -> Result<Level, Status> {
 #[cfg(target_os = "linux")]
 fn entry_mount(parent: &File, name: &OsStr) -> Result<u64, Status> {
     use rustix::fs::{AtFlags, StatxFlags, statx};
-    let stat = statx(parent, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
-        .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
+    let stat = statx(parent, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID).map_err(
+        |error| match error {
+            rustix::io::Errno::NOENT => Status::not_found(format!(
+                "{} doesn't exist",
+                name.to_string_lossy()
+            )),
+            error => artifact_fs::error(std::io::Error::from(error)),
+        },
+    )?;
     if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
         return Err(unsupported("the kernel doesn't report mount ids"));
     }
