@@ -488,22 +488,7 @@ run "reject_concurrent_general_2_removal_when_general_retained" {
   }
   override_data {
     target = data.aws_eks_node_groups.retiring_general
-    values = { names = ["general", "general-2", "general-ext"] }
-  }
-  override_data {
-    target = data.aws_eks_node_group.retiring_general
-    values = {
-      resources      = [{ autoscaling_groups = [{ name = "asg-general-2" }] }]
-      scaling_config = [{ min_size = 0, desired_size = 0, max_size = 8 }]
-    }
-  }
-  override_data {
-    target = data.aws_autoscaling_group.retiring_general
-    values = { min_size = 0, desired_capacity = 0, tag = [] }
-  }
-  override_data {
-    target = data.aws_instances.retiring_general
-    values = { ids = [] }
+    values = { names = ["general", "general-ext"] }
   }
   expect_failures = [output.general_serving_node_group]
 }
