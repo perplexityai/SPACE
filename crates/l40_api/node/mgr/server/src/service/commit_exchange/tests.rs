@@ -697,13 +697,13 @@ fn an_attempt_or_ambiguous_name_refuses_when_backing_lookup_fails() {
     ));
 
     // A resolved encrypted composite refuses a snapshot holding either its origin
-    // or its COW backing file.
+    // or its COW backing file, even if renamed or tucked under a subdirectory.
     let cow_holder = snapshots.join("d-1m-20990101T000500Z");
-    std::fs::create_dir(&cow_holder).unwrap();
+    std::fs::create_dir_all(cow_holder.join("nested")).unwrap();
     std::fs::write(cow_holder.join(ROOTFS), "other-origin").unwrap();
-    std::fs::write(cow_holder.join("cow.luks"), "live-cow").unwrap();
-    let cow_dir = File::open(&cow_holder).unwrap();
-    let cow_id = file_identity(&cow_dir, "cow.luks").unwrap().unwrap();
+    std::fs::write(cow_holder.join("nested/moved-cow.bin"), "live-cow").unwrap();
+    let cow_dir = File::open(cow_holder.join("nested")).unwrap();
+    let cow_id = file_identity(&cow_dir, "moved-cow.bin").unwrap().unwrap();
     let composite = super::super::encrypted_attempt::Backings {
         origin: (0, 0),
         cow: cow_id,
@@ -715,13 +715,16 @@ fn an_attempt_or_ambiguous_name_refuses_when_backing_lookup_fails() {
         |_| unreachable!("a snapshot holding the live composite's COW isn't deleted"),
     );
     assert_eq!(code(refused_cow), tonic::Code::FailedPrecondition);
-    assert!(cow_holder.join("cow.luks").exists());
+    assert!(cow_holder.join("nested/moved-cow.bin").exists());
     std::fs::remove_dir_all(&cow_holder).unwrap();
 
     let attempt = snapshots.join(format!("d-operation-restore-upgrade-{ATTEMPT}"));
-    let uppercase_attempt = snapshots.join(format!("D-OPERATION-RESTORE-UPGRADE-{ATTEMPT}"));
+    let uppercase_attempt =
+        snapshots.join("D-OPERATION-RESTORE-UPGRADE-0193d1f4-8e2a-7c00-8000-000000000099");
     let malformed_attempt = snapshots.join("d-operation-restore-upgrade-not-a-uuid");
     let bare_prefix = snapshots.join("restore-upgrade-0193d1f4");
+    let att_prefix = snapshots.join("att-0193d1f4");
+    let upper_att_prefix = snapshots.join("ATT-0193d1f5");
     let instance_under_snapshots = snapshots.join("instance");
     let nested_snapshots = snapshots.join(SNAPSHOTS);
     let hidden = snapshots.join(".hidden");
@@ -733,6 +736,8 @@ fn an_attempt_or_ambiguous_name_refuses_when_backing_lookup_fails() {
         uppercase_attempt,
         malformed_attempt,
         bare_prefix,
+        att_prefix,
+        upper_att_prefix,
         instance_under_snapshots,
         nested_snapshots,
         hidden,
@@ -799,6 +804,299 @@ fn an_attempt_or_ambiguous_name_refuses_when_backing_lookup_fails() {
         assert!(dir.join(ROOTFS).exists(), "{}", dir.display());
     }
     assert!(ordinary.exists());
+}
+
+#[test]
+fn flat_directory_removal_refuses_swapped_or_added_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    if artifact_fs::btrfs::is_on_btrfs(&File::open(&root).unwrap()).unwrap() {
+        return;
+    }
+    let jail = root.join("jail");
+    let snapshots = root.join(SNAPSHOTS);
+    std::fs::create_dir(&jail).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    std::fs::write(jail.join(ROOTFS), "jail-disk").unwrap();
+    let sysfs_error =
+        |_: &nix::sys::stat::FileStat| Err(artifact_fs::error(std::io::Error::other("sysfs EIO")));
+
+    // Replacing a checked file with a new inode between check and delete aborts
+    // both leaf and whole-directory removal.
+    let swapped = snapshots.join("d-1m-20990101T000600Z");
+    std::fs::create_dir(&swapped).unwrap();
+    std::fs::write(swapped.join(ROOTFS), "v1").unwrap();
+    let checked = refuse_if_booted_at(&jail, &swapped, sysfs_error)
+        .unwrap()
+        .unwrap();
+    let replacement = root.join("replacement");
+    std::fs::write(&replacement, "v2").unwrap();
+    std::fs::rename(&replacement, swapped.join(ROOTFS)).unwrap();
+    assert_eq!(
+        code(remove_checked(&checked, &swapped.join(ROOTFS))),
+        tonic::Code::Aborted
+    );
+    assert_eq!(
+        code(remove_checked(&checked, &swapped)),
+        tonic::Code::Aborted
+    );
+    assert!(swapped.join(ROOTFS).exists());
+
+    // Adding a new file after the booted check also aborts without unlinking the
+    // checked entry.
+    let added = snapshots.join("d-1m-20990101T000700Z");
+    std::fs::create_dir(&added).unwrap();
+    std::fs::write(added.join(ROOTFS), "v1").unwrap();
+    let checked = refuse_if_booted_at(&jail, &added, sysfs_error)
+        .unwrap()
+        .unwrap();
+    std::fs::write(added.join("extra.bin"), "late").unwrap();
+    assert_eq!(
+        code(remove_checked(&checked, &added.join("extra.bin"))),
+        tonic::Code::Aborted
+    );
+    assert_eq!(code(remove_checked(&checked, &added)), tonic::Code::Aborted);
+    assert!(added.join(ROOTFS).exists());
+    assert!(added.join("extra.bin").exists());
+}
+
+#[test]
+fn loop_partition_inventory_fails_closed_when_incomplete() {
+    let temp = tempfile::tempdir().unwrap();
+    let dev = temp.path().join("dev");
+    let partitions = temp.path().join("partitions");
+    std::fs::create_dir(&dev).unwrap();
+
+    // Missing /proc/partitions fails closed.
+    assert!(!no_loop_backs_in(
+        &partitions,
+        &dev,
+        false,
+        |_, _| Ok(None),
+        |_| false,
+    ));
+
+    // Malformed header or row fails closed.
+    std::fs::write(&partitions, "garbage\n7 0 8 loop0\n").unwrap();
+    assert!(!no_loop_backs_in(
+        &partitions,
+        &dev,
+        false,
+        |_, _| Ok(None),
+        |_| false,
+    ));
+    std::fs::write(&partitions, "major minor  #blocks  name\n\n7 1 8 loop0p1\n").unwrap();
+    assert!(!no_loop_backs_in(
+        &partitions,
+        &dev,
+        false,
+        |_, _| Ok(None),
+        |_| false,
+    ));
+
+    // Empty loop list fails closed when the jail rootfs is a block device.
+    std::fs::write(&partitions, "major minor  #blocks  name\n\n8 0 100 sda\n").unwrap();
+    assert!(!no_loop_backs_in(
+        &partitions,
+        &dev,
+        true,
+        |_, _| Ok(None),
+        |_| false,
+    ));
+    assert!(no_loop_backs_in(
+        &partitions,
+        &dev,
+        false,
+        |_, _| Ok(None),
+        |_| false,
+    ));
+
+    // A missing /dev/loopN node (NotFound) MUST fail closed, never be ignored.
+    std::fs::write(
+        &partitions,
+        "major minor  #blocks  name\n\n7 0 8 loop0\n7 5 8 loop5\n",
+    )
+    .unwrap();
+    assert!(!no_loop_backs_in(
+        &partitions,
+        &dev,
+        true,
+        |path, _| {
+            if path.ends_with("loop5") {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            } else {
+                Ok(Some((1, 2)))
+            }
+        },
+        |_| false,
+    ));
+
+    // Matching backing refuses; all unrelated verified loops allow.
+    assert!(!no_loop_backs_in(
+        &partitions,
+        &dev,
+        true,
+        |_, minor| Ok(Some((10, minor))),
+        |id| id == (10, 5),
+    ));
+    assert!(no_loop_backs_in(
+        &partitions,
+        &dev,
+        true,
+        |_, minor| Ok(Some((10, minor))),
+        |id| id == (99, 99),
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incomplete_sysfs_metadata_fails_closed() {
+    use super::super::encrypted_attempt::{Backings, composite_backings_in};
+
+    let temp = tempfile::tempdir().unwrap();
+    let sysfs = temp.path();
+    let rdev = nix::sys::stat::makedev(253, 9);
+    let dev_dir = sysfs.join("dev/block/253:9");
+
+    // Missing /sys/dev/block/<major>:<minor> fails closed.
+    composite_backings_in(sysfs, rdev, |_| Ok(None)).unwrap_err();
+
+    // Existing block device with no dm/ directory is positively non-dm -> Ok(None).
+    std::fs::create_dir_all(&dev_dir).unwrap();
+    assert_eq!(
+        composite_backings_in(sysfs, rdev, |_| Ok(None)).unwrap(),
+        None
+    );
+
+    // Existing dm/ directory without dm/name fails closed.
+    std::fs::create_dir_all(dev_dir.join("dm")).unwrap();
+    composite_backings_in(sysfs, rdev, |_| Ok(None)).unwrap_err();
+
+    // Non-sbxroot dm device is positively non-encrypted -> Ok(None).
+    std::fs::write(dev_dir.join("dm/name"), "other-vg-lv\n").unwrap();
+    assert_eq!(
+        composite_backings_in(sysfs, rdev, |_| Ok(None)).unwrap(),
+        None
+    );
+
+    // sbxroot-* with empty slaves fails closed.
+    std::fs::write(dev_dir.join("dm/name"), "sbxroot-test\n").unwrap();
+    std::fs::create_dir_all(dev_dir.join("slaves")).unwrap();
+    composite_backings_in(sysfs, rdev, |_| Ok(None)).unwrap_err();
+
+    // Warm-pool sbxroot-* with two live bare loops -> Ok(None), but if either loop
+    // is detached/unreadable -> Err.
+    std::fs::create_dir_all(sysfs.join("class/block/loop1")).unwrap();
+    std::fs::create_dir_all(sysfs.join("class/block/loop2")).unwrap();
+    std::fs::write(dev_dir.join("slaves/loop1"), "").unwrap();
+    std::fs::write(dev_dir.join("slaves/loop2"), "").unwrap();
+    assert_eq!(
+        composite_backings_in(sysfs, rdev, |name| match name {
+            "loop1" => Ok(Some((1, 10))),
+            "loop2" => Ok(Some((1, 20))),
+            _ => Ok(None),
+        })
+        .unwrap(),
+        None
+    );
+    composite_backings_in(sysfs, rdev, |name| match name {
+        "loop1" => Ok(Some((1, 10))),
+        _ => Ok(None),
+    })
+    .unwrap_err();
+
+    // Encrypted sbxroot-* with origin loop + -cow crypt leg: detached crypt loop
+    // fails closed; live origin + live cow resolves both identities.
+    std::fs::remove_file(dev_dir.join("slaves/loop2")).unwrap();
+    std::fs::create_dir_all(sysfs.join("class/block/dm-10/dm")).unwrap();
+    std::fs::create_dir_all(sysfs.join("class/block/dm-10/slaves")).unwrap();
+    std::fs::write(
+        sysfs.join("class/block/dm-10/dm/name"),
+        "sbxroot-test-cow\n",
+    )
+    .unwrap();
+    std::fs::write(sysfs.join("class/block/dm-10/slaves/loop3"), "").unwrap();
+    std::fs::write(dev_dir.join("slaves/dm-10"), "").unwrap();
+    composite_backings_in(sysfs, rdev, |name| match name {
+        "loop1" => Ok(Some((1, 10))),
+        _ => Ok(None),
+    })
+    .unwrap_err();
+    assert_eq!(
+        composite_backings_in(sysfs, rdev, |name| match name {
+            "loop1" => Ok(Some((1, 10))),
+            "loop3" => Ok(Some((2, 30))),
+            _ => Ok(None),
+        })
+        .unwrap(),
+        Some(Backings {
+            origin: (1, 10),
+            cow: (2, 30),
+        })
+    );
+}
+
+#[test]
+fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption() {
+    use super::super::encrypted_attempt::Backings;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    let instance_path = root.join("instance");
+    let clone_path = root.join(SNAPSHOTS).join(disk.snapshot_name());
+    std::fs::create_dir_all(&instance_path).unwrap();
+    std::fs::create_dir_all(&clone_path).unwrap();
+    std::fs::write(instance_path.join(ROOTFS), "inst-origin").unwrap();
+    std::fs::write(clone_path.join(ROOTFS), "clone-origin").unwrap();
+    std::fs::write(clone_path.join(COW), "clone-cow").unwrap();
+
+    let sandbox = File::open(&root).unwrap();
+    let instance = File::open(&instance_path).unwrap();
+    let clone = File::open(&clone_path).unwrap();
+    let inst_origin = file_identity(&instance, ROOTFS).unwrap().unwrap();
+    let clone_origin = file_identity(&clone, ROOTFS).unwrap().unwrap();
+    let clone_cow = file_identity(&clone, COW).unwrap().unwrap();
+
+    // Plaintext adoption (`resident_boots_from_booted`) ALWAYS refuses an
+    // encrypted composite, even when both origin and cow live in the clone.
+    let clone_composite = BootedFiles::Composite(Backings {
+        origin: clone_origin,
+        cow: clone_cow,
+    });
+    assert_eq!(
+        code(resident_boots_from_booted(
+            &sandbox,
+            &disk,
+            Some(clone_composite)
+        )),
+        tonic::Code::FailedPrecondition
+    );
+
+    // `refuse_resident_trial_booted` doesn't shortcut on `instance/rootfs.ext4`
+    // when the composite's COW lives in a pending attempt clone.
+    let split_composite = BootedFiles::Composite(Backings {
+        origin: inst_origin,
+        cow: clone_cow,
+    });
+    assert_eq!(
+        code(refuse_resident_trial_booted(&sandbox, split_composite)),
+        tonic::Code::FailedPrecondition
+    );
+
+    // `matches_exact_disk` requires BOTH origin and cow for composites, so a
+    // replaced `cow.luks` fails commit verification while matching both passes.
+    assert!(clone_composite.matches_exact_disk(&clone).unwrap());
+    let wrong_cow = BootedFiles::Composite(Backings {
+        origin: clone_origin,
+        cow: (clone_cow.0, clone_cow.1.wrapping_add(1)),
+    });
+    assert!(!wrong_cow.matches_exact_disk(&clone).unwrap());
+    assert!(
+        !BootedFiles::File(clone_origin)
+            .matches_exact_disk(&clone)
+            .unwrap()
+    );
 }
 
 #[test]
@@ -869,7 +1167,7 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     btrfs::set_readonly(&moved_fd, false).unwrap();
 
     // A read-only subvolume holding a nested subvolume fails non-recursively
-    // with FailedPrecondition instead of removing the nested subvolume.
+    // with FailedPrecondition on BOTH degraded and resolved delete paths.
     let outer = fx.root.join("snapshots/d-1m-20990101T000300Z");
     btrfs::create(&fx.snapshots(), OsStr::new("d-1m-20990101T000300Z")).unwrap();
     let outer_fd = trusted_paths::open_directory(&outer).unwrap();
@@ -880,6 +1178,29 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     });
     assert_eq!(code(nested_err), tonic::Code::FailedPrecondition);
     assert!(outer.join("nested").exists());
+    let resolved_nested_err = delete_unless_booted_with(
+        &jail,
+        &outer,
+        |_| Ok(None),
+        |_| unreachable!("resolved checked delete handles removal"),
+    );
+    assert_eq!(code(resolved_nested_err), tonic::Code::FailedPrecondition);
+    assert!(outer.join("nested").exists());
+
+    // A plain directory on btrfs wrapping a nested subvolume also refuses
+    // resolved CheckedRemoval::Any deletion without destroying the subvolume.
+    let plain_outer = fx.root.join("snapshots/d-1m-20990101T000400Z");
+    std::fs::create_dir(&plain_outer).unwrap();
+    let plain_outer_fd = trusted_paths::open_directory(&plain_outer).unwrap();
+    btrfs::snapshot(&fx.instance(), &plain_outer_fd, OsStr::new("nested"), false).unwrap();
+    let plain_nested_err = delete_unless_booted_with(
+        &jail,
+        &plain_outer,
+        |_| Ok(None),
+        |_| unreachable!("resolved checked delete handles removal"),
+    );
+    assert_eq!(code(plain_nested_err), tonic::Code::FailedPrecondition);
+    assert!(plain_outer.join("nested").exists());
 
     // A single read-only non-attempt snapshot refuses nested subpath removal,
     // and deletes cleanly as a whole subvolume when backing lookup fails.
@@ -907,6 +1228,8 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     );
     assert!(!sealed.exists());
 
+    artifact_fs::remove_at(&plain_outer_fd, OsStr::new("nested")).unwrap();
+    std::fs::remove_dir(&plain_outer).unwrap();
     btrfs::set_readonly(&outer_fd, false).unwrap();
     artifact_fs::remove_at(&outer_fd, OsStr::new("nested")).unwrap();
     artifact_fs::remove_at(&fx.snapshots(), OsStr::new("d-1m-20990101T000300Z")).unwrap();
@@ -915,8 +1238,10 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
 }
 
 /// With an encrypted composite over a pending clone bound into `jail/rootfs.ext4`,
-/// booted-identity resolution sees through the block device to the clone's origin
-/// and refuses both snapshot deletion and capture of `instance/`.
+/// booted-identity resolution sees through the block device to both backings,
+/// refuses snapshot deletion, capture of `instance/`, and plaintext adoption,
+/// and still lets an unrelated read-only non-attempt snapshot delete if sysfs
+/// lookup fails while the composite's loops are live in `/proc/partitions`.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires root with loop/dm-crypt and an explicitly supplied disposable btrfs fixture"]
@@ -934,7 +1259,7 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
         .unwrap()
         .set_len(32 * MIB as u64)
         .unwrap();
-    let cow_path = clone_path.join(super::super::encrypted_volumes::ROOTFS_COW_FILE);
+    let cow_path = clone_path.join(COW);
     let dek = [0x42u8; 32];
     let prepared = crate::rootfs_dmcrypt::prepare(crate::rootfs_dmcrypt::PrepareParams {
         sandbox_id,
@@ -948,21 +1273,33 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
     .unwrap();
 
     let jail = fx.root.join("jail");
-    std::fs::create_dir(&jail).unwrap();
     let jail_rootfs = jail.join(ROOTFS);
-    std::fs::write(&jail_rootfs, b"").unwrap();
-    nix::mount::mount(
-        Some(&prepared.mapper_path),
-        &jail_rootfs,
-        None::<&str>,
-        nix::mount::MsFlags::MS_BIND,
-        None::<&str>,
-    )
-    .unwrap();
+    let mut mounted = false;
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::fs::create_dir(&jail).unwrap();
+        std::fs::write(&jail_rootfs, b"").unwrap();
+        nix::mount::mount(
+            Some(&prepared.mapper_path),
+            &jail_rootfs,
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap();
+        mounted = true;
+
         let clone_origin = file_identity(&clone, ROOTFS).unwrap();
+        let clone_cow = file_identity(&clone, COW).unwrap().unwrap();
         assert_eq!(jail_rootfs_at(&jail).unwrap(), clone_origin);
+        let booted = booted_files_at(&jail).unwrap().unwrap();
+        assert_eq!(
+            booted,
+            BootedFiles::Composite(super::super::encrypted_attempt::Backings {
+                origin: clone_origin.unwrap(),
+                cow: clone_cow,
+            })
+        );
 
         let delete_err = delete_unless_booted(&jail, &clone_path, |_| {
             unreachable!("live encrypted trial must never be deleted")
@@ -972,9 +1309,42 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
 
         let capture_err = refuse_resident_trial_at(&jail, &fx.root);
         assert_eq!(code(capture_err), tonic::Code::FailedPrecondition);
+
+        // Plaintext adoption refuses a live encrypted composite.
+        assert_eq!(
+            code(resident_boots_from_booted(
+                &fx.sandbox,
+                &fx.disk,
+                Some(booted)
+            )),
+            tonic::Code::FailedPrecondition
+        );
+
+        // An unrelated read-only non-attempt snapshot still deletes when sysfs
+        // fails, verified against the live loops in /proc/partitions.
+        let unrelated = fx.root.join("snapshots/d-1m-20990101T000900Z");
+        btrfs::snapshot(
+            &fx.instance(),
+            &fx.snapshots(),
+            OsStr::new("d-1m-20990101T000900Z"),
+            true,
+        )
+        .unwrap();
+        let sysfs_error = |_: &nix::sys::stat::FileStat| {
+            Err(artifact_fs::error(std::io::Error::other("sysfs EIO")))
+        };
+        assert!(
+            delete_unless_booted_with(&jail, &unrelated, sysfs_error, |_| {
+                unreachable!("checked delete handles removal")
+            })
+            .unwrap()
+        );
+        assert!(!unrelated.exists());
     }));
 
-    unmount(&jail_rootfs);
+    if mounted {
+        unmount(&jail_rootfs);
+    }
     crate::rootfs_dmcrypt::release(&sandbox_id, &origin_path)
         .await
         .unwrap();

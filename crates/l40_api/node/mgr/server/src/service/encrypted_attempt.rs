@@ -4,7 +4,7 @@
 //! origin loop's backing file and the COW crypt device's loop backing file,
 //! each as `(st_dev, st_ino)`. Every subvolume has its own `st_dev`, so a
 //! composite over `instance/` never passes for one over a clone. The same
-//! identity lets the jail's bound mapper node stand for the origin file it
+//! identity lets the jail's bound mapper node stand for the disk files it
 //! boots from, which is what commit, adopt, capture and delete compare against.
 use std::fs::File;
 #[cfg(target_os = "linux")]
@@ -25,60 +25,108 @@ pub(super) struct Backings {
 }
 
 impl Backings {
-    /// Whether either backing is one of `directory`'s disk files.
-    pub(super) fn matches_snapshot(&self, directory: &File) -> Result<bool, Status> {
+    /// Whether `directory` holds both backing files of this composite: its
+    /// `rootfs.ext4` matches `origin` and its `cow.luks` matches `cow`.
+    pub(super) fn matches_both(&self, directory: &File) -> Result<bool, Status> {
         Ok(
             commit_exchange::file_identity(directory, ROOTFS)? == Some(self.origin)
-                || commit_exchange::file_identity(directory, COW)? == Some(self.cow),
+                && commit_exchange::file_identity(directory, COW)? == Some(self.cow),
         )
+    }
+
+    /// Whether `file` is either backing file of this composite.
+    pub(super) fn matches_file(&self, file: FileIdentity) -> bool {
+        file == self.origin || file == self.cow
+    }
+
+    /// Whether either backing lives on btrfs subvolume `subvol_dev`.
+    pub(super) fn matches_subvolume(&self, subvol_dev: libc::dev_t) -> bool {
+        self.origin.0 == subvol_dev || self.cow.0 == subvol_dev
     }
 }
 
 /// The backings of the encrypted composite whose device number is `rdev`,
 /// read from sysfs: a `sbxroot-*` snapshot over one loop and its `-cow`
-/// crypt device, which is over one loop. `None` for any other device,
-/// including a warm-pool composite, whose COW is a bare loop.
+/// crypt device, which is over one loop.
+///
+/// Returns `Ok(None)` only for a positively identified non-encrypted block
+/// device: a sysfs block device with no `dm/` directory, a `dm` device whose
+/// name doesn't start with `sbxroot-`, or a warm-pool `sbxroot-*` composite
+/// whose two slaves are both live bare loops. Missing sysfs nodes, incomplete
+/// `dm/` metadata, unexpected `sbxroot-*` slave shapes, or missing/detached
+/// loop backings return `Err` so callers never mistake an unreadable device
+/// for a plain non-composite file.
+#[cfg(target_os = "linux")]
 pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>> {
-    #[cfg(target_os = "linux")]
-    {
-        let composite = sysfs_device(rdev);
-        let Some(name) = dm_name(&composite)? else {
-            return Ok(None);
-        };
-        if !name.starts_with("sbxroot-") {
-            return Ok(None);
-        }
-        let cow_name = format!("{name}-cow");
-        let (mut origin, mut crypt) = (Vec::new(), Vec::new());
-        for slave in slaves(&composite)? {
-            let device = Path::new("/sys/class/block").join(&slave);
-            match dm_name(&device)? {
-                Some(name) if name == cow_name => crypt.push(device),
-                Some(_) => return Ok(None),
-                None => origin.push(slave),
-            }
-        }
-        let ([origin], [crypt]) = (origin.as_slice(), crypt.as_slice()) else {
-            return Ok(None);
-        };
-        Ok(match (loop_backing(origin)?, crypt_backing(crypt)?) {
-            (Some(origin), Some(cow)) => Some(Backings { origin, cow }),
-            _ => None,
-        })
+    composite_backings_in(Path::new("/sys"), rdev, loop_backing)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn composite_backings_in(
+    sysfs: &Path,
+    rdev: u64,
+    mut read_loop: impl FnMut(&str) -> std::io::Result<Option<FileIdentity>>,
+) -> std::io::Result<Option<Backings>> {
+    let composite = sysfs_device(sysfs, rdev);
+    // Require the block device's sysfs directory itself to exist; if sysfs is
+    // unavailable or the device disappeared, fail closed instead of returning
+    // Ok(None).
+    std::fs::metadata(&composite)?;
+    let Some(name) = dm_name(&composite)? else {
+        return Ok(None);
+    };
+    if !name.starts_with("sbxroot-") {
+        return Ok(None);
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = rdev;
-        Ok(None)
+    let cow_name = format!("{name}-cow");
+    let (mut loops, mut crypt) = (Vec::new(), Vec::new());
+    for slave in slaves(&composite)? {
+        let device = sysfs.join("class/block").join(&slave);
+        std::fs::metadata(&device)?;
+        match dm_name(&device)? {
+            Some(slave_name) if slave_name == cow_name => crypt.push(device),
+            Some(other) => {
+                return Err(std::io::Error::other(format!(
+                    "unexpected dm slave {other} under composite {name}"
+                )));
+            }
+            None => loops.push(slave),
+        }
+    }
+    match (loops.as_slice(), crypt.as_slice()) {
+        ([origin], [crypt]) => {
+            let Some(origin) = read_loop(origin)? else {
+                return Err(std::io::Error::other(format!(
+                    "composite {name} origin loop has no backing"
+                )));
+            };
+            let Some(cow) = crypt_backing(crypt, &mut read_loop)? else {
+                return Err(std::io::Error::other(format!(
+                    "composite {name} crypt leg has no usable loop backing"
+                )));
+            };
+            Ok(Some(Backings { origin, cow }))
+        }
+        // Positively identified warm-pool composite: two live bare loops and
+        // no dm-crypt `-cow` leg.
+        ([first, second], []) if read_loop(first)?.is_some() && read_loop(second)?.is_some() => {
+            Ok(None)
+        }
+        _ => Err(std::io::Error::other(format!(
+            "incomplete or unrecognized slave set for composite {name}"
+        ))),
     }
 }
 
 /// The file a crypt device reads through its one loop, or `None` for any
 /// other shape.
 #[cfg(target_os = "linux")]
-fn crypt_backing(crypt: &Path) -> std::io::Result<Option<FileIdentity>> {
+fn crypt_backing(
+    crypt: &Path,
+    read_loop: &mut impl FnMut(&str) -> std::io::Result<Option<FileIdentity>>,
+) -> std::io::Result<Option<FileIdentity>> {
     match slaves(crypt)?.as_slice() {
-        [cow] => loop_backing(cow),
+        [cow] => read_loop(cow),
         _ => Ok(None),
     }
 }
@@ -92,16 +140,31 @@ fn loop_backing(name: &str) -> std::io::Result<Option<FileIdentity>> {
 }
 
 #[cfg(target_os = "linux")]
-fn sysfs_device(rdev: u64) -> PathBuf {
+fn sysfs_device(sysfs: &Path, rdev: u64) -> PathBuf {
     let (major, minor) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
-    PathBuf::from(format!("/sys/dev/block/{major}:{minor}"))
+    sysfs.join(format!("dev/block/{major}:{minor}"))
 }
 
+/// Read `<device>/dm/name`. Returns `Ok(None)` only when `<device>/dm` itself
+/// is absent (positively a non-dm block device). A missing `dm/name` inside an
+/// existing `dm/` directory or any other I/O error fails closed.
 #[cfg(target_os = "linux")]
 fn dm_name(device: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(device.join("dm/name")) {
-        Ok(name) => Ok(Some(name.trim().to_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(std::io::Error::other("empty dm/name in sysfs"));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::metadata(device.join("dm")) {
+                Err(dm_err) if dm_err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Ok(_) => Err(std::io::Error::other("sysfs dm directory is missing name")),
+                Err(dm_err) => Err(dm_err),
+            }
+        }
         Err(error) => Err(error),
     }
 }
@@ -114,7 +177,8 @@ fn slaves(device: &Path) -> std::io::Result<Vec<String>> {
 }
 
 /// The encrypted composite backing `stat`, when `stat` is a bound `sbxroot-*`
-/// block device, or `None` for regular files and other device shapes.
+/// block device, or `None` for regular files and positively identified
+/// non-encrypted block devices.
 pub(super) fn booted_composite(
     stat: &nix::sys::stat::FileStat,
 ) -> Result<Option<Backings>, Status> {
@@ -128,8 +192,8 @@ pub(super) fn booted_composite(
 }
 
 /// What a jail's bound rootfs boots from. A bound encrypted composite stands
-/// for its origin file, so it compares equal to the `rootfs.ext4` it reads;
-/// anything else is its own identity, as before.
+/// for its origin file, so legacy single-identity callers compare against the
+/// `rootfs.ext4` it reads; anything else is its own identity.
 pub(super) fn booted_identity(stat: &nix::sys::stat::FileStat) -> Result<FileIdentity, Status> {
     let own = (stat.st_dev, stat.st_ino);
     if let Some(backings) = booted_composite(stat)? {

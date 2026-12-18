@@ -371,7 +371,7 @@ struct Config {
 /// The `(st_dev, st_ino)` of the file an open loop device reads, or `None`
 /// when nothing's attached.
 #[cfg(target_os = "linux")]
-fn loop_backing_of(device: &File) -> io::Result<Option<(u64, u64)>> {
+pub(crate) fn loop_backing_of(device: &File) -> io::Result<Option<(u64, u64)>> {
     use std::os::fd::AsRawFd;
     let mut info = Info::default();
     // SAFETY: Info is the LOOP_GET_STATUS64 buffer, kept live with the fd.
