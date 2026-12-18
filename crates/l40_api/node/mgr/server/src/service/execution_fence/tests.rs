@@ -492,10 +492,10 @@ async fn instance_mutations_refuse_a_pending_trial_and_keep_it() {
     let root = AttemptRoot::node();
     let instance = root.sandbox_dir(&id).join("instance");
     std::fs::create_dir_all(&instance).unwrap();
-    root.create(&id).unwrap();
+    let attempts = root.create(&id).unwrap().attempts.unwrap();
     let name = super::launch_source::AttemptDisk::parse(&sandbox, &attempt.to_string()).unwrap();
     let clone = root.attempt_path(&id, &name.snapshot_name());
-    std::fs::create_dir(&clone).unwrap();
+    crate::btrfs::create(&attempts, clone.file_name().unwrap()).unwrap();
     fn request<T>(payload: T) -> Request<T> {
         let mut request = Request::new(payload);
         let peer = pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None);
@@ -549,7 +549,7 @@ async fn instance_mutations_refuse_a_pending_trial_and_keep_it() {
         assert!(clone.is_dir());
         assert_eq!(instance.is_dir(), with_directory);
     }
-    std::fs::remove_dir(&clone).unwrap();
+    super::artifact_fs::remove_at(&attempts, clone.file_name().unwrap()).unwrap();
     std::fs::create_dir_all(root.sandbox_dir(&id)).unwrap();
     super::attempt_namespace::remove_sandbox(&root, &id).unwrap();
     // No trial: the instance is made and deleted as before.
