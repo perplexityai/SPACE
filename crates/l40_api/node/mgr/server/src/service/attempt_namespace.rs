@@ -463,16 +463,32 @@ fn entry_mount(_parent: &File, _name: &OsStr) -> Result<u64, Status> {
 /// is verified like any other open first, so an unexpected mount, subvolume
 /// or loosened directory there is refused rather than emptied.
 pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<bool, Status> {
-    if !root.root_made(sandbox)? {
+    let Some(namespace) = removable(root, sandbox)? else {
         return Ok(false);
+    };
+    artifact_fs::remove_at(&namespace, sandbox.to_string().as_ref())
+}
+
+/// Fails unless [`remove_sandbox`] would find `sandbox`'s level, if any,
+/// removable. It changes nothing, so cleanup checks it before anything the
+/// level's disks depend on is gone.
+pub(super) fn check_removable(root: &AttemptRoot, sandbox: &SandboxId) -> Result<(), Status> {
+    removable(root, sandbox).map(drop)
+}
+
+/// The namespace root holding `sandbox`'s level, once every check removal
+/// needs has passed, or `None` when there's no level.
+fn removable(root: &AttemptRoot, sandbox: &SandboxId) -> Result<Option<File>, Status> {
+    if !root.root_made(sandbox)? {
+        return Ok(None);
     }
     let Some((namespace, level)) = root.open_root()? else {
-        return Ok(false);
+        return Ok(None);
     };
     let id = sandbox.to_string();
     let Some((attempts, attempts_level)) = root.private(&namespace, level, id.as_ref(), false)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     refuse_newer_records(&attempts)?;
     // Recursive removal empties a mounted directory before its unlink fails,
@@ -485,7 +501,7 @@ pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<
             )));
         }
     }
-    artifact_fs::remove_at(&namespace, id.as_ref())
+    Ok(Some(namespace))
 }
 
 #[cfg(test)]

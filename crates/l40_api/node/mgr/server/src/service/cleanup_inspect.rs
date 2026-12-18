@@ -970,15 +970,15 @@ fn read_cgroup_file(dir: &std::path::Path, file: &str) -> String {
         .to_string()
 }
 
-/// Fails unless `sandbox_id`'s attempt level, if made, is one this
-/// node-manager can read and remove.
+/// Fails unless `sandbox_id`'s attempt level, if any, passes every check
+/// its removal makes. A fresh I/O error once removal starts can still stop
+/// it partway.
 fn refuse_unremovable_attempts(
     root: &super::attempt_namespace::AttemptRoot,
     sandbox_id: &str,
 ) -> Result<(), Status> {
     super::trusted_paths::canonical_sandbox_id(sandbox_id)
-        .and_then(|id| root.open_if_made(&id))
-        .map(drop)
+        .and_then(|id| super::attempt_namespace::check_removable(root, &id))
 }
 
 /// Removes `sandbox_id`'s cache directory and then its attempt disks, or

@@ -220,6 +220,7 @@ or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::an_e
 or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::an_attempt_clone_left_in_snapshots_blocks_new_trials_but_is_never_adopted))
 or (package(pplx-space-node-mgr) and test(=service::attempt_namespace::tests::a_separate_subvolume_or_mount_at_any_level_is_refused))
 or (package(pplx-space-node-mgr) and test(=service::attempt_namespace::tests::a_non_root_cache_writer_can_neither_reach_nor_rename_the_namespace))
+or (package(pplx-space-node-mgr) and test(=service::cleanup_inspect::tests::cleanup_keeps_the_instance_when_the_attempt_level_is_refused))
 or (package(pplx-space-node-mgr) and test(=service::snapshots::capture_tests::an_attempt_capture_lands_only_in_the_private_namespace))
 or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::linux_containment_benchmark$/))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))

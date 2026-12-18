@@ -1033,16 +1033,26 @@ fn cgroup_only_inspect_reports_each_jailer_cgroup_file_in_its_own_field() {
 }
 
 /// Through the real cleanup, on the node's own cache root: a level holding
-/// a newer node-manager's record, or one that can't be trusted, keeps the
-/// sandbox's instance and the level and stops nothing; a plain level is
-/// removed with the instance, as before.
+/// a newer node-manager's record, one that can't be trusted, or one with a
+/// mounted disk keeps the sandbox's instance and the level and stops
+/// nothing; a plain level is removed with the instance, as before.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires root and a disposable /space/cache fixture"]
+#[ignore = "requires root and the disposable /space/cache fixture"]
 async fn cleanup_keeps_the_instance_when_the_attempt_level_is_refused() {
     use super::attempt_namespace::AttemptRoot;
+    use nix::mount::{MntFlags, MsFlags, mount, umount2};
     use std::os::unix::fs::PermissionsExt;
-    for case in ["record", "untrusted", "plain"] {
+    // Only the fixture's own cache root, never a node's.
+    let Some(fixture) = crate::device_backing::tests::btrfs_fixture_dir() else {
+        return;
+    };
+    assert!(
+        fixture.starts_with(pplx_space_host_layout::paths::SPACE_CACHE_DIR),
+        "needs ci/scripts/with-nocow-test-filesystem.sh's /space/cache"
+    );
+    let elsewhere = tempfile::tempdir_in(&fixture).unwrap();
+    for case in ["record", "untrusted", "mounted", "plain"] {
         let stops = Arc::new(AtomicUsize::new(0));
         let node =
             CleanupNode::leased_with(crate::runtime_supervisor_client::tests::SupervisorScript {
@@ -1067,9 +1077,20 @@ async fn cleanup_keeps_the_instance_when_the_attempt_level_is_refused() {
         match case {
             "record" => std::fs::write(level.join(".owner-d"), b"").unwrap(),
             "untrusted" => mode(0o755).unwrap(),
+            "mounted" => mount(
+                Some(elsewhere.path()),
+                &disk,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap(),
             _ => {}
         }
         let result = node.cleanup(node.request(), None).await;
+        if case == "mounted" {
+            umount2(&disk, MntFlags::MNT_DETACH).unwrap();
+        }
         if case == "plain" {
             result.unwrap();
             assert!(!instance.exists());
