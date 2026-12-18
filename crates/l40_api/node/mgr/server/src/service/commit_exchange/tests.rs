@@ -182,6 +182,9 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     artifact_fs::remove_at(&fx.snapshots(), "spare".as_ref()).unwrap();
     // A launch retry adopts the resident VM only when it runs on this clone.
     resident_boots_from(&fx.sandbox, disk, booted).unwrap();
+    let wp = Some(BootedFiles::PlaintextComposite([booted.unwrap(), (0, 0)]));
+    let fp = tonic::Code::FailedPrecondition;
+    assert_eq!(code(resident_boots_from_booted(&fx.sandbox, disk, wp)), fp);
     for wrong in [None, instance_rootfs] {
         assert_eq!(
             code(resident_boots_from(&fx.sandbox, disk, wrong)),
@@ -925,6 +928,43 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     btrfs::set_readonly(&zfd, true).unwrap();
     assert_eq!(code(del_ok(&outer)), fp);
     assert!(outer.join("a-sibling").exists() && btrfs::is_readonly(&zfd).unwrap());
+    // Plain-dir nested deletes: sealed/booted siblings don't block; absent stays idempotent;
+    // booted subvolume, same-device plain sibling, and unresolved backing all refuse.
+    let plain = sp("d-1m-20990101T000305Z");
+    std::fs::create_dir(&plain).unwrap();
+    let pfd = open(&plain);
+    mk_sub(&pfd, "live");
+    btrfs::snapshot(&fx.instance(), &pfd, os("ro"), true).unwrap();
+    let (drop_p, live_d, cow) = (
+        plain.join("drop.tmp"),
+        plain.join("live"),
+        plain.join("cow"),
+    );
+    let (live_p, sib_p, miss) = (
+        live_d.join("img"),
+        live_d.join("sib.tmp"),
+        live_d.join("no"),
+    );
+    for p in [&drop_p, &live_p, &sib_p, &cow] {
+        std::fs::write(p, b"x").unwrap();
+    }
+    let live = BootedFiles::File(file_identity(&open(&live_d), "img").unwrap().unwrap());
+    let same = BootedFiles::File(file_identity(&pfd, "cow").unwrap().unwrap());
+    let nest = |j, p: &Path| refuse_if_booted_for(j, &plain, p);
+    let chk = nest(JailRootfs::Resolved(live), &drop_p).unwrap().unwrap();
+    assert!(remove_checked(&chk, &drop_p).unwrap() && !drop_p.exists());
+    let chk_m = nest(JailRootfs::Resolved(live), &miss).unwrap().unwrap();
+    assert!(!remove_checked(&chk_m, &miss).unwrap());
+    std::fs::write(&drop_p, b"x").unwrap();
+    assert_eq!(code(nest(JailRootfs::Resolved(same), &drop_p)), fp);
+    for p in [&live_p, &sib_p, &live_d] {
+        assert_eq!(code(nest(JailRootfs::Resolved(live), p)), fp);
+    }
+    let unres = JailRootfs::UnresolvedBacking((0, 0), true, Status::failed_precondition("u"));
+    assert_eq!(code(nest(unres, &live_p)), fp);
+    rm(&live_d);
+    rm(&plain.join("ro"));
+    std::fs::remove_dir_all(&plain).unwrap();
     btrfs::set_readonly(&ofd, true).unwrap();
     assert_eq!(code(del_err(&outer)), fp);
     assert!(del_ok(&outer).is_err() && btrfs::is_readonly(&ofd).unwrap());

@@ -539,18 +539,33 @@ fn relative_components<'a>(root: &Path, path: &'a Path) -> Result<Vec<&'a OsStr>
 fn walk_to_leaf<'a>(
     snapshot: &File,
     names: &'a [&OsStr],
+    booted: Option<BootedFiles>,
 ) -> Result<Option<(File, &'a OsStr, FileStat)>, Status> {
     let Some((leaf, ancestors)) = names.split_last() else {
         return Ok(None);
     };
     let mut dir = snapshot.try_clone().map_err(artifact_fs::error)?;
+    let is_booted = |d: &File| -> Result<bool, Status> {
+        Ok(match booted {
+            Some(b) => b.matches_subvolume(dir_dev(d)?),
+            None => false,
+        })
+    };
+    let mut hit = is_btrfs_subvolume(&dir)? && is_booted(&dir)?;
     for ancestor in ancestors {
         let Some(child) = open_child(&dir, ancestor)? else {
             return Ok(None);
         };
+        hit |= is_btrfs_subvolume(&child)? && is_booted(&child)?;
         dir = child;
     }
-    Ok(stat_entry(&dir, leaf)?.map(|stat| (dir, *leaf, stat)))
+    let Some(stat) = stat_entry(&dir, leaf)? else {
+        return Ok(None);
+    };
+    if hit || is_booted(&dir)? {
+        return Err(booted_refusal());
+    }
+    Ok(Some((dir, *leaf, stat)))
 }
 
 fn refuse_if_booted_for(
@@ -573,9 +588,17 @@ fn refuse_if_booted_for(
         Err(e) if e.code() == tonic::Code::NotFound => return make(CheckedKind::Absent),
         Err(e) => return Err(e),
     };
-    if !names.is_empty() && walk_to_leaf(&snapshot, &names)?.is_none() {
-        return make(CheckedKind::Absent);
-    }
+    let resolved_booted = match &booted {
+        JailRootfs::Resolved(b) => Some(*b),
+        _ => None,
+    };
+    let leaf = match names.is_empty() {
+        true => None,
+        false => match walk_to_leaf(&snapshot, &names, resolved_booted)? {
+            Some(leaf) => Some(leaf),
+            None => return make(CheckedKind::Absent),
+        },
+    };
     let (booted, degraded) = match booted {
         JailRootfs::Absent => unreachable!(),
         JailRootfs::Resolved(b) => (b, false),
@@ -590,7 +613,18 @@ fn refuse_if_booted_for(
             (BootedFiles::File(own), true)
         }
     };
-    booted.refuse_if_matches_snapshot(&snapshot)?;
+    if let Some((dir, name, stat)) = leaf {
+        if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let Some(child) = open_child(&dir, name)? else {
+                return make(CheckedKind::Absent);
+            };
+            booted.refuse_if_matches_snapshot(&child)?;
+        } else if booted.matches_file((stat.st_dev, stat.st_ino)) {
+            return Err(booted_refusal());
+        }
+    } else {
+        booted.refuse_if_matches_snapshot(&snapshot)?;
+    }
     let checked = snapshot.metadata().map_err(artifact_fs::error)?;
     let id = (checked.dev(), checked.ino());
     make(if degraded {
@@ -689,7 +723,7 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
     if names.is_empty() {
         return remove_dir_resolved(&parent, name, &snapshot, identity, booted, changed);
     }
-    let Some((dir, leaf, stat)) = walk_to_leaf(&snapshot, &names)? else {
+    let Some((dir, leaf, stat)) = walk_to_leaf(&snapshot, &names, Some(booted))? else {
         return Ok(false);
     };
     if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {

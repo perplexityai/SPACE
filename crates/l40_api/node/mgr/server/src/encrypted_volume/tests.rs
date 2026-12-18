@@ -518,12 +518,7 @@ impl BusyCloseFixture {
         )
         .await
         .unwrap();
-        let names = run(
-            "dmsetup",
-            &["info", "--columns", "--noheadings", "-o", "name"],
-        )
-        .await
-        .unwrap();
+        let names = run("dmsetup", &["ls"]).await.unwrap();
         assert!(
             !String::from_utf8_lossy(&names).contains(&self.mapper),
             "no mapping of this volume, renamed or not, survives"
@@ -852,6 +847,13 @@ async fn busy_close_refuses_to_seal_a_writable_holder_and_tracks_the_leak() {
     .expect_err("a writer blocks the read-only seal");
     // The original name is gone now, but the writer still holds the leaked
     // mapping over this backing: a retry must not report it sealed.
+    let out = run("dmsetup", &["ls"]).await.unwrap();
+    let ls = String::from_utf8_lossy(&out);
+    assert!(
+        !ls.lines()
+            .any(|l| l.split_whitespace().next() == Some(fx.mapper.as_str()))
+    );
+    assert!(ls.contains(&leaked_mapper_prefix(&fx.mapper)));
     release_with(
         &fx.sandbox_id,
         "snapshot",

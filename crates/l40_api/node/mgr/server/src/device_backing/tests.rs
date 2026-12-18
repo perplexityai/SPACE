@@ -622,84 +622,50 @@ fn consume_isolated_owner<const N: usize>(
     expected_nonce: &std::ffi::OsStr,
 ) -> [pplx_space_sandbox_model::SandboxId; N] {
     use std::io::Read;
-    let expected_nonce = expected_nonce
-        .to_str()
-        .expect("isolated test ownership nonce must be valid UTF-8");
-    let dir = trusted_paths::open_directory(root)
-        .expect("isolated test fixture root must be a pinned directory");
+    let nonce = expected_nonce.to_str().expect("nonce must be UTF-8");
+    let dir = trusted_paths::open_directory(root).expect("pin fixture root");
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let mut file = File::from(
-        openat(
-            &dir,
-            ISOLATED_OWNER_FILE,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap_or_else(|error| {
+        openat(&dir, ISOLATED_OWNER_FILE, flags, Mode::empty()).unwrap_or_else(|e| {
             panic!(
-                "refusing {ISOLATED_NONCE_ENV} without parent-created {ISOLATED_OWNER_FILE} for {test_name}: {error}"
+                "refusing {ISOLATED_NONCE_ENV} without {ISOLATED_OWNER_FILE} for {test_name}: {e}"
             )
         }),
     );
-    let metadata = file.metadata().expect("stat isolated test owner file");
+    let meta = file.metadata().expect("stat owner file");
     assert!(
-        metadata.is_file() && metadata.nlink() == 1,
-        "isolated test owner file must be a single-link regular file"
+        meta.is_file() && meta.nlink() == 1,
+        "owner file must be single-link regular file"
     );
     let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .expect("read isolated test owner file");
+    file.read_to_string(&mut contents).expect("read owner file");
     let mut lines = contents.lines();
-    let recorded_test = lines.next().expect("owner file missing test name");
-    let recorded_nonce = lines.next().expect("owner file missing nonce");
-    assert_eq!(
-        recorded_test, test_name,
-        "isolated test owner file belongs to another test"
-    );
-    assert_eq!(
-        recorded_nonce, expected_nonce,
-        "isolated test owner nonce mismatch"
-    );
-    let ids: Vec<pplx_space_sandbox_model::SandboxId> = lines
-        .map(|line| {
-            line.parse()
-                .expect("owner file sandbox id must parse as SandboxId")
-        })
-        .collect();
+    assert_eq!(lines.next(), Some(test_name));
+    assert_eq!(lines.next(), Some(nonce));
+    let ids: Vec<pplx_space_sandbox_model::SandboxId> =
+        lines.map(|l| l.parse().expect("SandboxId")).collect();
     let ids: [pplx_space_sandbox_model::SandboxId; N] = ids
         .try_into()
-        .unwrap_or_else(|found: Vec<_>| panic!("expected {N} sandbox ids, found {}", found.len()));
+        .unwrap_or_else(|v: Vec<_>| panic!("expected {N} ids, got {}", v.len()));
     nix::unistd::unlinkat(
         &dir,
         ISOLATED_OWNER_FILE,
         nix::unistd::UnlinkatFlags::NoRemoveDir,
     )
-    .expect("consume isolated test owner file");
+    .unwrap();
     ids
 }
 
-/// Run a privileged btrfs test inside its own private mount namespace (with
-/// `MS_SLAVE` propagation from the parent) so concurrent tests that call
-/// `unshare(CLONE_NEWNS)` cannot inherit a copy of this test's mounts and keep
-/// its dm-crypt or tmpfs filesystems alive after the parent unmounts them.
-///
-/// The parent owns all `N` sandbox identities and the disposable workdir, pins
-/// the workdir's `(dev, ino)` identity before handing it to the child, and
-/// proves child ownership through a one-shot handshake file in that workdir.
-/// Even if the child aborts, panics, or exceeds its timeout, the parent kills
-/// and drains the child's entire process group, tears down its kernel-global
-/// dm mappings under a bounded deadline, removes only the pinned workdir
-/// identity, and reports any cleanup failures.
+/// Run a privileged btrfs test in a private `MS_SLAVE` mount namespace so sibling
+/// `unshare` tests cannot inherit its mounts. Parent owns the `N` sandbox IDs and
+/// pinned workdir, verifies child handoff via a one-shot owner file, kills the child
+/// pgroup and cleans dm mappings on exit/timeout, and retains the workdir on error.
 #[cfg(target_os = "linux")]
 pub(crate) fn enter_isolated_btrfs_test_ids<const N: usize>(
     test_name: &str,
 ) -> Option<(PathBuf, [pplx_space_sandbox_model::SandboxId; N])> {
     let root = btrfs_fixture_dir()?;
-    let root = root.canonicalize().unwrap_or_else(|e| {
-        panic!(
-            "canonicalize btrfs fixture directory {}: {e}",
-            root.display()
-        )
-    });
+    let root = root.canonicalize().expect("canonicalize btrfs fixture dir");
     if let Some(nonce) = std::env::var_os(ISOLATED_NONCE_ENV) {
         let ids = consume_isolated_owner::<N>(&root, test_name, &nonce);
         return Some((root, ids));
@@ -711,52 +677,37 @@ pub(crate) fn enter_isolated_btrfs_test_ids<const N: usize>(
 #[cfg(target_os = "linux")]
 fn run_isolated_btrfs_child<const N: usize>(root: &Path, test_name: &str) {
     use std::io::Write;
-    let parent = trusted_paths::open_directory(root)
-        .expect("isolated test fixture parent must be a pinned directory");
+    let parent = trusted_paths::open_directory(root).expect("pin isolated fixture parent");
     let nonce = uuid::Uuid::now_v7();
-    let ids: [pplx_space_sandbox_model::SandboxId; N] =
-        std::array::from_fn(|_| pplx_space_sandbox_model::SandboxId::new());
+    let ids: [_; N] = std::array::from_fn(|_| pplx_space_sandbox_model::SandboxId::new());
     let workdir = tempfile::tempdir_in(root).unwrap();
-    let workdir_name = workdir
-        .path()
-        .file_name()
-        .expect("isolated workdir missing name")
-        .to_owned();
-    let workdir_fd = File::from(
+    let workdir_name = workdir.path().file_name().expect("workdir name").to_owned();
+    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let wfd =
+        File::from(openat(&parent, workdir_name.as_os_str(), dir_flags, Mode::empty()).unwrap());
+    let meta = wfd.metadata().expect("stat pinned isolated workdir");
+    let expected_identity = (meta.dev(), meta.ino());
+    let mut doc = format!("{test_name}\n{nonce}\n");
+    ids.iter().for_each(|id| doc.push_str(&format!("{id}\n")));
+    let fflags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut owner = File::from(
         openat(
-            &parent,
-            workdir_name.as_os_str(),
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .expect("pin isolated workdir"),
-    );
-    let workdir_meta = workdir_fd.metadata().expect("stat pinned isolated workdir");
-    let expected_identity = (workdir_meta.dev(), workdir_meta.ino());
-    let mut owner_doc = format!("{test_name}\n{nonce}\n");
-    for id in &ids {
-        owner_doc.push_str(&id.to_string());
-        owner_doc.push('\n');
-    }
-    let mut owner_file = File::from(
-        openat(
-            &workdir_fd,
+            &wfd,
             ISOLATED_OWNER_FILE,
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            fflags,
             Mode::from_bits_truncate(0o600),
         )
-        .expect("create isolated test owner file"),
+        .unwrap(),
     );
-    owner_file
-        .write_all(owner_doc.as_bytes())
+    owner
+        .write_all(doc.as_bytes())
         .expect("write isolated test owner file");
-    drop(owner_file);
-    drop(workdir_fd);
-    let exe = std::env::current_exe().unwrap();
+    drop((owner, wfd));
     let mut command = std::process::Command::new("unshare");
     command
         .args(["--mount", "--propagation", "slave", "--"])
-        .arg(exe)
+        .arg(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--ignored", "--nocapture"])
         .env("SPACE_NODEMGR_TEST_BTRFS_DIR", workdir.path())
         .env_remove("SPACE_NOCOW_TEST_BTRFS_DIR")
@@ -764,30 +715,32 @@ fn run_isolated_btrfs_child<const N: usize>(root: &Path, test_name: &str) {
     let (run, mut cleanup_errors) =
         run_isolated_child(&mut command, std::time::Duration::from_secs(60), &ids);
     cleanup_errors.extend(cleanup_sandbox_dm_mappings(&ids));
-    let _workdir_path = workdir.keep();
-    if let Err(error) =
+    let workdir_path = workdir.keep();
+    if !cleanup_errors.is_empty() {
+        cleanup_errors.push(format!("retained workdir: {}", workdir_path.display()));
+    } else if let Err(error) =
         crate::clone_cleanup::remove_identified_at(&parent, &workdir_name, Some(expected_identity))
     {
         cleanup_errors.push(format!("remove isolated workdir: {error}"));
     }
-    let cleanup_note = if cleanup_errors.is_empty() {
+    let note = if cleanup_errors.is_empty() {
         String::new()
     } else {
         format!("\ncleanup errors:\n{}", cleanup_errors.join("\n"))
     };
-    let output = run.unwrap_or_else(|error| {
-        panic!("isolated mount-namespace run for {test_name} failed: {error}{cleanup_note}")
-    });
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let output = run.unwrap_or_else(|e| panic!("isolated run for {test_name} failed: {e}{note}"));
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     assert!(
         output.status.success() && stdout.contains("1 passed; 0 failed"),
-        "isolated mount-namespace run for {test_name} failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}{cleanup_note}",
+        "isolated run for {test_name} failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}{note}",
         output.status
     );
     assert!(
         cleanup_errors.is_empty(),
-        "isolated mount-namespace cleanup for {test_name} failed:{cleanup_note}"
+        "isolated cleanup for {test_name} failed:{note}"
     );
 }
 
