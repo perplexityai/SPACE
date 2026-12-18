@@ -16,9 +16,10 @@ const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY: usize = 32;
 const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one transition's attempts to clear a sandbox's override keep their
-/// first attempt's start, and the default fetched since, after the latest
-/// attempt. Two of node-controller's default one-minute ticks, so a fetch slower
-/// than the wait serves the retry after it at that cadence.
+/// first attempt's start after the latest attempt, so a retry can take a
+/// default fetched for an earlier one: two of node-controller's default
+/// one-minute ticks. Attempts whose clear is still finishing are kept until it
+/// ends.
 const TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW: Duration = Duration::from_secs(120);
 // GetTemplate can materialize artifacts under the server's request budget.
 // Reserve the normal connection allowance around it; lazy() does not invoke
@@ -218,11 +219,13 @@ struct TemplateNetworkPolicyCacheState {
 
 impl TemplateNetworkPolicyCacheState {
     /// Drop clear attempts whose latest attempt is older than the retry
-    /// window. Every access does this, so they go without another clear.
+    /// window, unless their clear is still finishing. Every access does this,
+    /// so they go without another clear.
     fn retire_stale_clears(&mut self, now: tokio::time::Instant) {
         self.refresh_floors.retain(|_, floor| {
-            now.saturating_duration_since(floor.last_attempt)
-                < TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW
+            floor.finishing
+                || now.saturating_duration_since(floor.last_attempt)
+                    < TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW
         });
     }
 }
@@ -235,10 +238,23 @@ struct RefreshFloor {
     transition: String,
     since: tokio::time::Instant,
     last_attempt: tokio::time::Instant,
-    /// The newest default fetched since `since`, until a notification or a
-    /// failed check invalidates the template.
-    fetched: Option<EffectiveNetworkPolicy>,
+    /// An attempt's wait ran out, and a background task is waiting for a
+    /// default fetched since `since` to run the update again.
+    finishing: bool,
 }
+
+/// One transition's attempts to clear a sandbox's override, as an update run
+/// again to finish them names them. It goes ahead only while they are the
+/// sandbox's current attempts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClearAttempts {
+    since: tokio::time::Instant,
+    transition: String,
+}
+
+/// Runs a clear's update again once a default fetched since its first attempt
+/// began is in.
+pub(crate) type FinishClear = Box<dyn FnOnce(ClearAttempts) -> BoxFuture<'static, ()> + Send>;
 
 const TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY: usize = 1024;
 type PolicyFetch = BoxFuture<'static, Result<EffectiveNetworkPolicy, Status>>;
@@ -325,60 +341,163 @@ impl TemplateNetworkPolicyCache {
     /// As `require_hint` for an inheriting caller, taking only a default
     /// fetched after the first of `caller`'s attempts at `transition` began.
     /// A cached default can predate an owner change whose invalidation hasn't
-    /// arrived. A default fetched for an earlier attempt, including one that
-    /// finished after that attempt gave up, serves the next, so a fetch slower
-    /// than the wait doesn't keep every attempt waiting. Attempts more than
-    /// [`TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW`] apart, or at another
-    /// transition, start again. A met hint ends the caller's attempts.
+    /// arrived. Attempts more than [`TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW`]
+    /// apart, or at another transition, start again, and a met hint ends them.
+    ///
+    /// When an attempt's wait runs out, `finish` waits in the background for a
+    /// default fetched since the first attempt began, however slow the lookup,
+    /// and then runs the update again, which checks the hint against that
+    /// default when it is in rather than at a retry minutes later. One such
+    /// task runs per sandbox. `resumed` names the attempts such an update
+    /// finishes: it is refused ABORTED unless they are still the sandbox's
+    /// attempts, and it doesn't start another.
     pub(crate) async fn require_hint_fetched_since_first_attempt(
         &self,
         template: &str,
         hint: &EffectiveNetworkPolicy,
         caller: &str,
         transition: &str,
+        resumed: Option<&ClearAttempts>,
+        finish: Option<FinishClear>,
     ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
-        let (since, fetched) = {
+        let attempts = {
             let now = tokio::time::Instant::now();
             let mut state = self.inner.lock().await;
             state.retire_stale_clears(now);
-            // As many sandboxes as the cache keeps templates; the one
-            // attempted longest ago makes room.
-            if !state.refresh_floors.contains_key(caller)
-                && state.refresh_floors.len() >= TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
-                && let Some(oldest) = state
+            if let Some(resumed) = resumed {
+                // The row it finds now must be the one the attempts found:
+                // another writer, such as pool adoption, doesn't end them.
+                let current = transition == resumed.transition
+                    && state.refresh_floors.get(caller).is_some_and(|floor| {
+                        floor.template == template
+                            && floor.transition == resumed.transition
+                            && floor.since == resumed.since
+                    });
+                if !current {
+                    return Err(Status::aborted(
+                        "the clear being finished has since changed or ended",
+                    ));
+                }
+                resumed.clone()
+            } else {
+                // As many sandboxes as the cache keeps templates; the one
+                // attempted longest ago makes room.
+                if !state.refresh_floors.contains_key(caller)
+                    && state.refresh_floors.len() >= TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
+                    && let Some(oldest) = state
+                        .refresh_floors
+                        .iter()
+                        .min_by_key(|(_, floor)| floor.last_attempt)
+                        .map(|(caller, _)| caller.clone())
+                {
+                    state.refresh_floors.remove(&oldest);
+                }
+                let first_attempt = || RefreshFloor {
+                    template: template.to_string(),
+                    transition: transition.to_string(),
+                    since: now,
+                    last_attempt: now,
+                    finishing: false,
+                };
+                let floor = state
                     .refresh_floors
-                    .iter()
-                    .min_by_key(|(_, floor)| floor.last_attempt)
-                    .map(|(caller, _)| caller.clone())
-            {
-                state.refresh_floors.remove(&oldest);
+                    .entry(caller.to_string())
+                    .or_insert_with(first_attempt);
+                if floor.template != template || floor.transition != transition {
+                    *floor = first_attempt();
+                }
+                floor.last_attempt = now;
+                ClearAttempts {
+                    since: floor.since,
+                    transition: floor.transition.clone(),
+                }
             }
-            let first_attempt = || RefreshFloor {
-                template: template.to_string(),
-                transition: transition.to_string(),
-                since: now,
-                last_attempt: now,
-                fetched: None,
-            };
-            let floor = state
-                .refresh_floors
-                .entry(caller.to_string())
-                .or_insert_with(first_attempt);
-            if floor.template != template || floor.transition != transition {
-                *floor = first_attempt();
-            }
-            floor.last_attempt = now;
-            (floor.since, floor.fetched.clone())
         };
-        let policy = match fetched {
-            Some(policy) => policy,
-            None => self.get_or_fetch_since(template, Some(since)).await?,
+        let policy = match self
+            .get_or_fetch_since(template, Some(attempts.since))
+            .await
+        {
+            Ok(policy) => policy,
+            Err(status) => {
+                if status.code() == tonic::Code::DeadlineExceeded
+                    && let Some(finish) = finish
+                {
+                    self.finish_clear_after_lookup(template, caller, attempts, finish)
+                        .await;
+                }
+                return Err(status);
+            }
         };
         let checked = self.check_hint(template, policy, hint).await;
         if checked.is_ok() {
             self.inner.lock().await.refresh_floors.remove(caller);
         }
         checked
+    }
+
+    /// Start `caller`'s background finish for `attempts`, unless they have
+    /// ended or one is already running.
+    async fn finish_clear_after_lookup(
+        &self,
+        template: &str,
+        caller: &str,
+        attempts: ClearAttempts,
+        finish: FinishClear,
+    ) {
+        {
+            let mut state = self.inner.lock().await;
+            let Some(floor) = state.refresh_floors.get_mut(caller) else {
+                return;
+            };
+            if floor.finishing
+                || floor.since != attempts.since
+                || floor.transition != attempts.transition
+            {
+                return;
+            }
+            floor.finishing = true;
+        }
+        let cache = self.clone();
+        let template = template.to_string();
+        let caller = caller.to_string();
+        self.task_tracker.spawn(async move {
+            let resolve = || {
+                let templates = Arc::clone(&cache.templates);
+                cache.resolve_with(
+                    &template,
+                    |template| async move {
+                        fetch_template_default_network_policy(templates.as_ref(), &template).await
+                    },
+                    Some(attempts.since),
+                    None,
+                )
+            };
+            // As in the foreground, a fetch a change notification ended gets
+            // one more.
+            let fetched = tokio::select! {
+                biased;
+                _ = cache.shutdown_token.cancelled() => return,
+                fetched = async {
+                    match resolve().await {
+                        Err(status) if status.code() == tonic::Code::Unavailable => resolve().await,
+                        fetched => fetched,
+                    }
+                } => fetched,
+            };
+            match fetched {
+                Ok(_) => finish(attempts.clone()).await,
+                Err(error) => {
+                    tracing::debug!(%error, template, "no template default to finish a clear with");
+                }
+            }
+            let mut state = cache.inner.lock().await;
+            if let Some(floor) = state.refresh_floors.get_mut(&caller)
+                && floor.since == attempts.since
+                && floor.transition == attempts.transition
+            {
+                floor.finishing = false;
+            }
+        });
     }
 
     /// End `caller`'s clear attempts: its row has changed since they began.
@@ -429,7 +548,7 @@ impl TemplateNetworkPolicyCache {
         let mut observation = crate::metrics::reconcile::network_policy_wait();
         let result = tokio::time::timeout(
             TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
-            self.resolve_with(template, fetch, since, &mut observation),
+            self.resolve_with(template, fetch, since, Some(&mut observation)),
         )
         .await;
         observation.finish(match &result {
@@ -458,7 +577,7 @@ impl TemplateNetworkPolicyCache {
         template: &str,
         fetch: F,
         since: Option<tokio::time::Instant>,
-        observation: &mut crate::metrics::reconcile::NetworkPolicyWait,
+        mut observation: Option<&mut crate::metrics::reconcile::NetworkPolicyWait>,
     ) -> Result<EffectiveNetworkPolicy, Status>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
@@ -483,10 +602,14 @@ impl TemplateNetworkPolicyCache {
                 && tokio::time::Instant::now() < cached.refresh_after
                 && fresh_enough(cached.fetch_started)
             {
-                observation.set_path(NetworkPolicyWaitPath::Cached);
+                if let Some(observation) = observation.as_deref_mut() {
+                    observation.set_path(NetworkPolicyWaitPath::Cached);
+                }
                 return Ok(cached.policy.clone());
             }
-            observation.set_path(NetworkPolicyWaitPath::Fetch);
+            if let Some(observation) = observation.as_deref_mut() {
+                observation.set_path(NetworkPolicyWaitPath::Fetch);
+            }
             if let Some(pending) = state.pending_fetches.get(template)
                 && let Some(fetch) = pending.fetch.upgrade()
             {
@@ -582,11 +705,6 @@ impl TemplateNetworkPolicyCache {
         let mut state = self.inner.lock().await;
         state.cached.remove(template);
         state.retire_stale_clears(tokio::time::Instant::now());
-        for floor in state.refresh_floors.values_mut() {
-            if floor.template == template {
-                floor.fetched = None;
-            }
-        }
         if let Some(pending) = state.pending_fetches.get(template) {
             // Keep identity until completion: eviction cannot mint a parallel
             // owner, and cancelled results cannot reach either cache or callers.
@@ -627,11 +745,6 @@ impl TemplateNetworkPolicyCache {
                 .map(|(name, _)| name.clone())
         {
             state.cached.remove(&oldest);
-        }
-        for floor in state.refresh_floors.values_mut() {
-            if floor.template == template && floor.since <= fetch_started {
-                floor.fetched = Some(policy.clone());
-            }
         }
         state.cached.insert(
             template,

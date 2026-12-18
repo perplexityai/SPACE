@@ -553,7 +553,14 @@ async fn clear_attempts_are_bounded_and_expire_without_another_clear() {
     );
     for i in 0..=TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY {
         cache
-            .require_hint_fetched_since_first_attempt("t", &hint, &format!("sandbox-{i}"), "clear")
+            .require_hint_fetched_since_first_attempt(
+                "t",
+                &hint,
+                &format!("sandbox-{i}"),
+                "clear",
+                None,
+                None,
+            )
             .await
             .expect_err("Template Manager refuses");
         tokio::time::sleep(Duration::from_millis(1)).await;

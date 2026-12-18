@@ -1822,82 +1822,188 @@ async fn an_inheritor_recorded_as_locally_owned_still_waits_for_the_expected_def
     drain_service_tasks(&service).await;
 }
 
+/// Polls until `id`'s override is gone or `within` has passed, letting
+/// Sandbox Manager's background work run.
+async fn override_gone_within(
+    service: &SandboxManagerService,
+    id: &str,
+    within: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        if service
+            .lookup_sandbox(id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// A Template Manager lookup slower than Sandbox Manager's five-second wait
-/// still lets the override go: later attempts take the default the first
-/// attempt's lookup fetched, whether they retry while that lookup runs, just
-/// after it finished, or at node-controller's next full pass a minute later,
-/// rather than dropping it and starting another.
+/// still lets the override go: when the lookup the timed-out attempt started
+/// completes, Sandbox Manager finishes the clear with it. The override doesn't
+/// wait for node-controller to come back, which can be minutes later.
 #[tokio::test(start_paused = true)]
-async fn a_slow_template_lookup_lets_the_override_go_on_a_later_attempt() {
+async fn a_slow_template_lookup_lets_the_override_go_when_it_completes() {
     use std::time::Duration;
-    for (name, lookup, gap) in [
-        (
-            "retried while the lookup runs",
-            Duration::from_secs(6),
-            Duration::ZERO,
-        ),
-        (
-            "retried after the lookup finished",
-            Duration::from_secs(6),
-            Duration::from_secs(2),
-        ),
-        (
-            "retried at the next full pass",
-            Duration::from_secs(6),
-            Duration::from_secs(55),
-        ),
-        (
-            "a lookup longer than the cache keeps it",
-            Duration::from_secs(40),
-            Duration::from_secs(1),
-        ),
+    // The last outlasts the window a clear's attempts are kept between
+    // retries.
+    for lookup in [
+        Duration::from_secs(6),
+        Duration::from_secs(40),
+        Duration::from_secs(150),
     ] {
         let template_manager =
             Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
         let (service, id) = override_with_cached_default(template_manager.clone()).await;
+        let started = tokio::time::Instant::now();
 
         service
             .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
             .await
-            .expect_err("the first attempt outlasts the wait");
-        let mut attempts = 1;
-        loop {
-            tokio::time::sleep(gap).await;
-            attempts += 1;
-            match service
-                .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
-                .await
-            {
-                Ok(_) => break,
-                Err(status) if attempts < 10 => {
-                    assert_eq!(
-                        status.code(),
-                        tonic::Code::DeadlineExceeded,
-                        "{name}: {status}"
-                    );
-                }
-                Err(status) => panic!("{name}: still refused after {attempts} attempts: {status}"),
-            }
-        }
+            .expect_err("the attempt outlasts the wait");
 
         assert!(
-            service
-                .lookup_sandbox(&id)
-                .unwrap()
-                .network_policy_override
-                .is_none(),
-            "{name}"
+            override_gone_within(&service, &id, lookup + Duration::from_secs(1)).await,
+            "{lookup:?}: the override is still there"
         );
-        assert_eq!(template_manager.lookups().len(), 1, "{name}");
+        assert!(started.elapsed() >= lookup, "{lookup:?}");
+        assert_eq!(template_manager.lookups().len(), 1, "{lookup:?}");
         drain_service_tasks(&service).await;
     }
 }
 
-/// A clear that timed out leaves the default its lookup fetched for its own
-/// retries only. After an override written since, through SetNetworkPolicy or
-/// by another writer such as pool adoption, the same clear takes a default
-/// fetched after it began: Template Manager's owner may have changed in
-/// between without a notification having arrived.
+/// A clear's attempt can run out of time still waiting behind a lookup that
+/// began before it, without starting one of its own. The override still
+/// goes, once a lookup begun since the attempt is in.
+#[tokio::test(start_paused = true)]
+async fn a_clear_waiting_behind_an_older_lookup_still_lets_the_override_go() {
+    use std::time::Duration;
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(8)));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let template = service.lookup_sandbox(&id).unwrap().template;
+    service
+        .template_network_policies
+        .invalidate(&template)
+        .await;
+    let older = {
+        let policies = service.template_network_policies.clone();
+        tokio::spawn(async move { policies.get_or_fetch(&template).await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the attempt runs out behind the older lookup");
+
+    assert!(override_gone_within(&service, &id, Duration::from_secs(20)).await);
+    assert_eq!(template_manager.lookups().len(), 2);
+    older.abort();
+    drain_service_tasks(&service).await;
+}
+
+/// A synchronous caller is told whether the gateway took the policy, and one
+/// whose attempt failed may roll back, so its clear isn't finished in the
+/// background.
+#[tokio::test(start_paused = true)]
+async fn a_synchronous_clear_whose_wait_ran_out_is_left_to_its_caller() {
+    use std::time::Duration;
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(6)));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let mut request = inherit_expecting(&id, Egress::Allow, 5);
+    request.get_mut().sync_to_gateway = true;
+
+    let status = service
+        .set_network_policy(request)
+        .await
+        .expect_err("the attempt outlasts the wait");
+
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+    assert!(!override_gone_within(&service, &id, Duration::from_secs(10)).await);
+    drain_service_tasks(&service).await;
+}
+
+/// The override goes with the default its lookup fetched when that lookup
+/// completes. A retry long after, once Template Manager's owner has changed
+/// and before the change's notification arrives, takes a lookup of its own
+/// and never answers with the replaced default.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_the_owner_changed_never_answers_with_the_replaced_default() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let owner_changed = Arc::new(AtomicBool::new(false));
+    let changed = Arc::clone(&owner_changed);
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            let (egress, generation, authority) = if changed.load(Ordering::SeqCst) {
+                (Egress::Deny, 8, policy_proto::PolicyAuthority::Local)
+            } else {
+                (Egress::Allow, 7, policy_proto::PolicyAuthority::Cluster)
+            };
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(wire_policy(egress)),
+                    network_policy_generation: generation,
+                    network_policy_authority: authority as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+        .delayed(Duration::from_secs(6)),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let started = tokio::time::Instant::now();
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
+        .await
+        .expect_err("the first attempt outlasts the wait");
+    tokio::time::sleep_until(started + Duration::from_secs(59)).await;
+    owner_changed.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let mut answered = None;
+    for _ in 0..10 {
+        match service
+            .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
+            .await
+        {
+            Ok(response) => {
+                answered = Some(response.into_inner());
+                break;
+            }
+            Err(status) => assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}"),
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let answered = answered.expect("a retry is answered");
+    assert_eq!(answered.effective_generation, 8);
+    assert_eq!(
+        answered.authority,
+        policy_proto::PolicyAuthority::Local as i32
+    );
+    assert_eq!(template_manager.lookups().len(), 2);
+    drain_service_tasks(&service).await;
+}
+
+/// A clear that timed out is finished only while the row is the one it found.
+/// After an override written since, through SetNetworkPolicy or by another
+/// writer such as pool adoption, its lookup completing leaves that override,
+/// and the same clear sent again takes a default fetched after it began:
+/// Template Manager's owner may have changed in between without a
+/// notification having arrived.
 #[tokio::test(start_paused = true)]
 async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1939,7 +2045,8 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
             .set_network_policy(clear())
             .await
             .expect_err("the first clear outlasts the wait");
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Written before the first clear's lookup completes.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         if through_set_network_policy {
             service
                 .set_network_policy(set_policy_request(
@@ -1962,6 +2069,17 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
             .unwrap();
         }
         owner_changed.store(true, Ordering::SeqCst);
+        let case = format!("through SetNetworkPolicy: {through_set_network_policy}");
+        // The first clear's lookup completes without taking the newer override.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(
+            service
+                .lookup_sandbox(&id)
+                .unwrap()
+                .network_policy_override
+                .is_some(),
+            "{case}"
+        );
 
         service
             .set_network_policy(clear())
@@ -1973,7 +2091,6 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
             .expect("its own lookup lets the override go")
             .into_inner();
 
-        let case = format!("through SetNetworkPolicy: {through_set_network_policy}");
         assert_eq!(response.effective_generation, 6, "{case}");
         assert_eq!(template_manager.lookups().len(), 2, "{case}");
         drain_service_tasks(&service).await;
@@ -1981,9 +2098,9 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
 }
 
 /// A locally owned override written away and back leaves a row that looks
-/// unchanged, since local writes carry no generation. A clear after those
-/// writes still takes a default fetched after it began, not the one fetched
-/// for the clear before them.
+/// unchanged, since local writes carry no generation. The clear before those
+/// writes isn't finished over them, and a clear after them takes a default
+/// fetched after it began, not the one fetched for the clear before them.
 #[tokio::test(start_paused = true)]
 async fn a_clear_after_a_local_override_written_away_and_back_takes_its_own_lookup() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2026,7 +2143,8 @@ async fn a_clear_after_a_local_override_written_away_and_back_takes_its_own_look
         .set_network_policy(clear())
         .await
         .expect_err("the first clear outlasts the wait");
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // Written before the first clear's lookup completes.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     for egress in [Egress::Allow, Egress::Deny] {
         service
             .set_network_policy(set_policy_request(&id, Some(egress), false, 0, local))
@@ -2034,6 +2152,16 @@ async fn a_clear_after_a_local_override_written_away_and_back_takes_its_own_look
             .expect("a local override write");
     }
     owner_changed.store(true, Ordering::SeqCst);
+    // The first clear's lookup completes without taking the override written
+    // back since.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_some()
+    );
 
     service
         .set_network_policy(clear())
