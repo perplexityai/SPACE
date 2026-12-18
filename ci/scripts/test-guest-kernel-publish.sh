@@ -56,8 +56,27 @@ verify_artifacts "$artifact_dir"
 write_manifest "$artifact_dir"
 
 digest="$(sha256sum "${artifact_dir}/vmlinux.bin" | awk '{print $1}')"
+[[ "$(jq -r .architecture "${artifact_dir}/manifest.json")" == "x86_64" ]]
 [[ "$(jq -r .digest "${artifact_dir}/manifest.json")" == "sha256:${digest}" ]]
 [[ "$(jq -r .version "${artifact_dir}/manifest.json")" == "$ARTIFACT_VERSION" ]]
+
+aarch64_artifact_dir="${tmp_dir}/artifact-aarch64"
+mkdir -p "$aarch64_artifact_dir"
+cp "${artifact_dir}/vmlinux.bin" "${artifact_dir}/vmlinux.bin.sha256" "${artifact_dir}/config" "$aarch64_artifact_dir/"
+# shellcheck disable=SC2016
+ARCH=aarch64 bash -c 'source "$1"; write_manifest "$2"; printf "%s\n" "$ARTIFACT_VERSION"' \
+  _ "$publish_script" "$aarch64_artifact_dir" >"${tmp_dir}/aarch64-version"
+[[ "$(cat "${tmp_dir}/aarch64-version")" == "vmlinux-6.1.155-aarch64" ]]
+[[ "$(jq -r .architecture "${aarch64_artifact_dir}/manifest.json")" == "aarch64" ]]
+[[ "$(jq -r .version "${aarch64_artifact_dir}/manifest.json")" == "vmlinux-6.1.155-aarch64" ]]
+[[ "$(jq -r .digest "${aarch64_artifact_dir}/manifest.json")" == "sha256:${digest}" ]]
+
+# shellcheck disable=SC2016
+if ARCH=riscv64 bash -c 'source "$1"' _ "$publish_script" 2>"${tmp_dir}/bad-arch"; then
+  echo "publisher accepted unsupported ARCH" >&2
+  exit 1
+fi
+grep -Fq "unsupported ARCH 'riscv64'" "${tmp_dir}/bad-arch"
 
 # Exercise the real CI-image tools used by the conditional PUT path. In
 # particular, this must stay compatible with the Debian Bookworm AWS CLI.
@@ -173,6 +192,9 @@ DOCKER_READY_STATE="$docker_ready_state" PATH="${docker_ready_bin}:${PATH}" \
 
 cat >"${tmp_dir}/docker" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${DOCKER_CALLS:-}" ]]; then
+  printf '%s\n' "$*" >>"$DOCKER_CALLS"
+fi
 if [[ "$1" == "create" ]]; then
   printf '%s\n' smoke-container-id
 elif [[ "$1" == "start" ]]; then
@@ -183,8 +205,24 @@ elif [[ "$1" == "start" ]]; then
 fi
 EOF
 chmod +x "${tmp_dir}/docker"
-PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
+smoke_x86_calls="${tmp_dir}/smoke-x86-calls"
+DOCKER_CALLS="$smoke_x86_calls" PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
   "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION" >/dev/null
+grep -Fq 'qemu-system-x86_64 -machine pc,accel=tcg' "$smoke_x86_calls"
+grep -Fq 'console=ttyS0' "$smoke_x86_calls"
+
+smoke_arm_calls="${tmp_dir}/smoke-arm-calls"
+DOCKER_CALLS="$smoke_arm_calls" ARCH=aarch64 PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
+  "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION" >/dev/null
+grep -Fq 'qemu-system-aarch64 -machine virt,accel=tcg' "$smoke_arm_calls"
+grep -Fq 'console=ttyAMA0' "$smoke_arm_calls"
+
+if ARCH=riscv64 PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
+  "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION" 2>"${tmp_dir}/smoke-bad-arch"; then
+  echo "smoke-boot.sh accepted unsupported ARCH" >&2
+  exit 1
+fi
+grep -Fq "unsupported ARCH 'riscv64'" "${tmp_dir}/smoke-bad-arch"
 
 fake_bin="${tmp_dir}/bin"
 calls="${tmp_dir}/publish-calls"
@@ -260,6 +298,18 @@ if grep -Eq '/(default|legacy-default)(/| )' "$calls"; then
   echo "publish path unexpectedly contains a fleet-default alias" >&2
   exit 1
 fi
+
+aarch64_calls="${tmp_dir}/publish-aarch64-calls"
+# shellcheck disable=SC2016
+ARCH=aarch64 AWS_CALLS="$aarch64_calls" PATH="${fake_bin}:${PATH}" \
+  bash -c 'source "$1"; publish_to_bucket test-bucket "$2" "$3"' \
+    _ "$publish_script" "$aarch64_artifact_dir" "$digest" >/dev/null
+aarch64_prefix="guest-kernels/vmlinux-6.1.155-aarch64/sha256:${digest}"
+aarch64_encoded_prefix="${aarch64_prefix/:/%3A}"
+for file in vmlinux.bin vmlinux.bin.sha256 config manifest.json; do
+  grep -Fq -- "/${aarch64_encoded_prefix}/${file}" "$aarch64_calls"
+done
+[[ "$(tail -n 1 "$aarch64_calls")" == *"/${aarch64_encoded_prefix}/manifest.json"* ]]
 
 retry_calls="${tmp_dir}/retry-calls"
 retry_state="${tmp_dir}/retry-state"

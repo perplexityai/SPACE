@@ -90,5 +90,6 @@ FROM base AS smoke
 
 RUN apt-get -o Acquire::Retries=5 update --error-on=any \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install --yes --no-install-recommends \
+        qemu-system-arm \
         qemu-system-x86 \
     && rm -rf /var/lib/apt/lists/*
