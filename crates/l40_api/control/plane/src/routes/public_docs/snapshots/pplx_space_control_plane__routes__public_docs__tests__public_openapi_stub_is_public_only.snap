@@ -180,6 +180,7 @@ expression: paths_by_method
     "post"
   ],
   "/volumes/{volume_id}": [
+    "delete",
     "get"
   ]
 }
