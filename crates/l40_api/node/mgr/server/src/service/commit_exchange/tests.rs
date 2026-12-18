@@ -1100,7 +1100,8 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
 fn nested_deletes_refuse_in_plain_snapshot_holding_booted_disk_root() {
     use crate::rootfs_dmcrypt::POOL_COW_FILE as PCOW;
     let temp = tempfile::tempdir().unwrap();
-    let snap = temp.path().join("d-1m-20990101T000500Z");
+    let root = temp.path().canonicalize().unwrap();
+    let snap = root.join("d-1m-20990101T000500Z");
     let nested = snap.join("nested");
     std::fs::create_dir_all(&nested).unwrap();
     let (rf, state, mem, cow, pcow) = (
@@ -1117,8 +1118,9 @@ fn nested_deletes_refuse_in_plain_snapshot_holding_booted_disk_root() {
     let rf_id = file_identity(&sfd, ROOTFS).unwrap().unwrap();
     let cow_id = file_identity(&sfd, COW).unwrap().unwrap();
     let pcow_id = file_identity(&sfd, PCOW).unwrap().unwrap();
-    let remote = (rf_id.0.wrapping_add(1), rf_id.1.wrapping_add(1));
+    let remote = (0, 0);
     let fp = tonic::Code::FailedPrecondition;
+    let absent = snap.join("absent");
     let cases = [
         BootedFiles::File(rf_id),
         BootedFiles::Composite(Backings {
@@ -1133,10 +1135,16 @@ fn nested_deletes_refuse_in_plain_snapshot_holding_booted_disk_root() {
         BootedFiles::PlaintextComposite([remote, pcow_id]),
     ];
     for booted in cases {
-        for target in [&state, &nested, &mem, &snap.join("absent")] {
-            let err = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap, target);
-            assert_eq!(code(err), fp, "{booted:?} {target:?}");
+        for target in [&state, &nested, &mem] {
+            let err =
+                refuse_if_booted_for(JailRootfs::Resolved(booted), &snap, target).unwrap_err();
+            assert_eq!(err.code(), fp, "{booted:?} {target:?}");
+            assert_eq!(err.message(), BOOTED_REFUSAL_MSG, "{booted:?} {target:?}");
         }
+        let chk = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap, &absent)
+            .unwrap()
+            .unwrap();
+        assert!(!remove_checked(&chk, &absent).unwrap(), "{booted:?}");
     }
     assert!(state.exists() && nested.exists() && mem.exists());
 }
@@ -1147,7 +1155,11 @@ fn nested_deletes_refuse_in_plain_snapshot_holding_booted_disk_root() {
 fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes() {
     use crate::rootfs_dmcrypt::POOL_COW_FILE as PCOW;
     let Some(fx) = Fixture::new() else { return };
-    let fp = tonic::Code::FailedPrecondition;
+    fn assert_booted<T: std::fmt::Debug>(res: Result<T, Status>, ctx: &str) {
+        let err = res.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{ctx}");
+        assert_eq!(err.message(), BOOTED_REFUSAL_MSG, "{ctx}");
+    }
     let open = |p: &Path| trusted_paths::open_directory(p).unwrap();
     let rm = |p: &Path| {
         let (par, nm) = artifact_fs::parent(p).unwrap();
@@ -1186,14 +1198,24 @@ fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes()
     let rf_id = file_identity(&afd, ROOTFS).unwrap().unwrap();
     let cow_id = file_identity(&afd, COW).unwrap().unwrap();
     let pcow_id = file_identity(&afd, PCOW).unwrap().unwrap();
-    let remote = (rf_id.0.wrapping_add(1), rf_id.1.wrapping_add(1));
+    let remote = (0, 0);
     let booted = BootedFiles::File(rf_id);
 
     for target in [&state, &nested, &mem, &sub, &sub_leaf] {
-        let err = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap_a, target);
-        assert_eq!(code(err), fp, "{target:?}");
+        assert_booted(
+            refuse_if_booted_for(JailRootfs::Resolved(booted), &snap_a, target),
+            &format!("{target:?}"),
+        );
     }
     assert!(state.exists() && nested.exists() && mem.exists() && sub_leaf.exists());
+
+    // Missing nested paths stay idempotent (Ok(false)) even when the snapshot root is booted.
+    for absent in [snap_a.join("absent"), sub.join("absent")] {
+        let chk = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap_a, &absent)
+            .unwrap()
+            .unwrap();
+        assert!(!remove_checked(&chk, &absent).unwrap(), "{absent:?}");
+    }
 
     // Composite and warm-pool plaintext composites refuse when either backing sits at snap_a root,
     // including for a leaf inside a nested subvolume with a different st_dev.
@@ -1209,8 +1231,10 @@ fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes()
         BootedFiles::PlaintextComposite([rf_id, remote]),
         BootedFiles::PlaintextComposite([remote, pcow_id]),
     ] {
-        let err = refuse_if_booted_for(JailRootfs::Resolved(comp), &snap_a, &sub_leaf);
-        assert_eq!(code(err), fp, "{comp:?}");
+        assert_booted(
+            refuse_if_booted_for(JailRootfs::Resolved(comp), &snap_a, &sub_leaf),
+            &format!("{comp:?}"),
+        );
     }
     assert!(sub_leaf.exists());
 
@@ -1232,7 +1256,7 @@ fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes()
         .unwrap()
         .unwrap();
     std::fs::rename(&rf, toctou.join(ROOTFS)).unwrap();
-    assert_eq!(code(remove_checked(&chk_t, &tleaf)), fp);
+    assert_booted(remove_checked(&chk_t, &tleaf), "toctou");
     assert!(tleaf.exists());
 
     rm(&tsub);

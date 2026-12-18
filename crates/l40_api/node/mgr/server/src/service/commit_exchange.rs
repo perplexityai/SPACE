@@ -578,7 +578,13 @@ fn walk_to_leaf<'a>(
     let Some(stat) = stat_entry(&dir, leaf)? else {
         return Ok(None);
     };
-    if hit || is_booted(&dir)? {
+    if hit
+        || is_booted(&dir)?
+        || match booted {
+            Some(b) => b.matches_snapshot_root(snapshot)?,
+            None => false,
+        }
+    {
         return Err(booted_refusal());
     }
     Ok(Some((dir, *leaf, stat)))
@@ -608,12 +614,6 @@ fn refuse_if_booted_for(
         JailRootfs::Resolved(b) => Some(*b),
         _ => None,
     };
-    if !names.is_empty()
-        && let Some(b) = resolved_booted
-        && b.matches_snapshot_root(&snapshot)?
-    {
-        return Err(booted_refusal());
-    }
     let leaf = match names.is_empty() {
         true => None,
         false => match walk_to_leaf(&snapshot, &names, resolved_booted)? {
@@ -744,9 +744,6 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
     };
     if names.is_empty() {
         return remove_dir_resolved(&parent, name, &snapshot, identity, booted, changed);
-    }
-    if booted.matches_snapshot_root(&snapshot)? {
-        return Err(booted_refusal());
     }
     let Some((dir, leaf, stat)) = walk_to_leaf(&snapshot, &names, Some(booted))? else {
         return Ok(false);
