@@ -1,18 +1,22 @@
 //! Standalone tests for C4 plaintext skip-gate parity, restore locality
 //! classification, disk eligibility, and live node-manager gate probing.
 
+use std::time::Duration;
+
 use pplx_space_artifact_model::SandboxArtifactMetadata;
 use pplx_space_cpu_arch::Arch;
 use pplx_space_execution_spec::{ExecutionMetadata, SnapshotExecutionMetadata};
 use pplx_space_node_mgr_client::proto::{CloneCapabilitiesRequest, CloneCapabilitiesResponse};
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use tonic::Status;
 
 use super::{
     DurableCopyEvidence, PlaintextUpgradeEligibility, RestoreLocality,
-    assess_plaintext_upgrade_eligibility, classify_restore_locality,
-    node_cold_boot_restore_gate_open, open_selected_plaintext_disk,
+    assess_plaintext_upgrade_eligibility, classify_restore_locality, default_dm_mapper_present,
+    dm_mapper_or_loop_present_in, node_cold_boot_restore_gate_open,
+    node_cold_boot_restore_gate_open_with_timeout, open_selected_plaintext_disk,
 };
 use crate::node_manager_transport::fake::FakeNodeManager;
 use crate::service::recovery_cross_node::{RestoreSourceSelection, SuspendRestorePlacement};
@@ -40,11 +44,19 @@ fn compiled_pair() -> (ExecutionMetadata, ExecutionMetadata) {
     )
 }
 
-fn snapshot_json_bytes(
+struct SnapshotPin<'a> {
+    local_artifact_id: Option<LocalArtifactId>,
+    artifact_kind: Option<ArtifactKind>,
+    artifact_origin: Option<ArtifactOrigin>,
+    source_runtime: &'a str,
+}
+
+fn snapshot_json_bytes_with_pin(
     sandbox_id: &str,
     execution: Option<&ExecutionMetadata>,
     encrypted: Option<bool>,
     sandbox_volume_encryption: Option<bool>,
+    pin: SnapshotPin<'_>,
 ) -> Vec<u8> {
     let meta = crate::snapshot_upload::SnapshotMeta {
         version: crate::snapshot_upload::SNAPSHOT_METADATA_VERSION,
@@ -56,7 +68,7 @@ fn snapshot_json_bytes(
         rootfs_size_bytes: Some(E0_DISK_BYTES.len() as u64),
         created_at: "2026-12-18T00:00:00Z".to_string(),
         source: crate::snapshot_upload::SnapshotSource {
-            runtime: "fc".to_string(),
+            runtime: pin.source_runtime.to_string(),
             runtime_version: None,
             state_format_version: None,
             template_id: "seed".to_string(),
@@ -78,9 +90,9 @@ fn snapshot_json_bytes(
         rootfs_send_source_id: None,
         encrypted: encrypted.unwrap_or(false),
         rootfs_encryption_source: None,
-        local_artifact_id: None,
-        artifact_kind: None,
-        artifact_origin: None,
+        local_artifact_id: pin.local_artifact_id,
+        artifact_kind: pin.artifact_kind,
+        artifact_origin: pin.artifact_origin,
         artifact_snapshot_name: None,
     };
     let mut root = serde_json::to_value(&meta)
@@ -106,6 +118,27 @@ fn snapshot_json_bytes(
     serde_json::to_vec(&serde_json::Value::Object(root)).unwrap()
 }
 
+fn snapshot_json_bytes(
+    sandbox_id: &str,
+    execution: Option<&ExecutionMetadata>,
+    encrypted: Option<bool>,
+    sandbox_volume_encryption: Option<bool>,
+    local_artifact_id: LocalArtifactId,
+) -> Vec<u8> {
+    snapshot_json_bytes_with_pin(
+        sandbox_id,
+        execution,
+        encrypted,
+        sandbox_volume_encryption,
+        SnapshotPin {
+            local_artifact_id: Some(local_artifact_id),
+            artifact_kind: Some(ArtifactKind::Full),
+            artifact_origin: Some(ArtifactOrigin::Suspend),
+            source_runtime: "fc",
+        },
+    )
+}
+
 fn make_plaintext_fixture(
     e0: &ExecutionMetadata,
 ) -> (
@@ -118,6 +151,7 @@ fn make_plaintext_fixture(
     let cache = tmp.path().join("cache");
     let id = SandboxId::new();
     let sbx_id = id.to_string();
+    let pinned_artifact_id = LocalArtifactId::new();
     let sbx_dir = cache.join(&sbx_id);
     std::fs::create_dir_all(sbx_dir.join("instance")).unwrap();
     std::fs::create_dir_all(sbx_dir.join("snapshot")).unwrap();
@@ -140,13 +174,23 @@ fn make_plaintext_fixture(
     .unwrap();
     std::fs::write(
         sbx_dir.join("snapshot/snapshot.json"),
-        snapshot_json_bytes(&sbx_id, Some(e0), Some(false), Some(false)),
+        snapshot_json_bytes(
+            &sbx_id,
+            Some(e0),
+            Some(false),
+            Some(false),
+            pinned_artifact_id,
+        ),
     )
     .unwrap();
     let conn = crate::db::test_conn();
     crate::db::fixture::insert_test_sandbox(&conn, &sbx_id, SandboxState::Suspended);
     crate::db::upsert_sandbox_execution_metadata(&conn, &sbx_id, e0).unwrap();
-    let row = crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap();
+    let mut row = crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap();
+    row.runtime = e0.runtime().kind.as_str().to_string();
+    row.current_local_artifact_id = Some(pinned_artifact_id);
+    row.current_local_artifact_kind = Some(ArtifactKind::Full);
+    row.current_local_artifact_origin = Some(ArtifactOrigin::Suspend);
     (tmp, cache, sbx_id, row)
 }
 
@@ -206,6 +250,11 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
             uri_durable,
             DurableCopyEvidence {
                 selected_uri: None,
+                backup_completed_at: Some("1766059200"),
+                c2_local_backup_armed: false,
+            },
+            DurableCopyEvidence {
+                selected_uri: None,
                 backup_completed_at: Some("2026-12-18T12:00:00Z"),
                 c2_local_backup_armed: false,
             },
@@ -232,6 +281,11 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
             },
             DurableCopyEvidence {
                 selected_uri: Some("s3://bucket/missing-region"),
+                backup_completed_at: None,
+                c2_local_backup_armed: false,
+            },
+            DurableCopyEvidence {
+                selected_uri: Some("s3://bucket/empty-region?region="),
                 backup_completed_at: None,
                 c2_local_backup_armed: false,
             },
@@ -275,7 +329,13 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
-            snapshot_json_bytes(&id, Some(&e1), Some(false), Some(false)),
+            snapshot_json_bytes(
+                &id,
+                Some(&e1),
+                Some(false),
+                Some(false),
+                row.current_local_artifact_id.unwrap(),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -309,7 +369,13 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
-            snapshot_json_bytes(&id, Some(&e0), None, None),
+            snapshot_json_bytes(
+                &id,
+                Some(&e0),
+                None,
+                None,
+                row.current_local_artifact_id.unwrap(),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -321,7 +387,13 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
-            snapshot_json_bytes(&id, Some(&e0), None, Some(true)),
+            snapshot_json_bytes(
+                &id,
+                Some(&e0),
+                None,
+                Some(true),
+                row.current_local_artifact_id.unwrap(),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -333,7 +405,13 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
-            snapshot_json_bytes(&id, Some(&e0), None, None),
+            snapshot_json_bytes(
+                &id,
+                Some(&e0),
+                None,
+                None,
+                row.current_local_artifact_id.unwrap(),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -377,7 +455,13 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
-            snapshot_json_bytes(&id, Some(&e0), Some(true), Some(false)),
+            snapshot_json_bytes(
+                &id,
+                Some(&e0),
+                Some(true),
+                Some(false),
+                row.current_local_artifact_id.unwrap(),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -386,8 +470,8 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         ));
     }
 
-    // Conflicting instance/snapshot.luks, rootfs_encryption_source, and malformed
-    // sandbox.volume_encryption all skip.
+    // Conflicting instance/snapshot.luks, valid SandboxId rootfs_encryption_source,
+    // and malformed sandbox.volume_encryption all skip.
     {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(cache.join(&id).join("instance/snapshot.luks"), b"luks").unwrap();
@@ -403,21 +487,29 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
             Some(&e0),
             Some(false),
             Some(false),
+            row.current_local_artifact_id.unwrap(),
         ))
         .unwrap();
         root.as_object_mut().unwrap().insert(
             "rootfs_encryption_source".to_string(),
-            serde_json::json!("instance/rootfs.luks"),
+            serde_json::json!(SandboxId::new().to_string()),
         );
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
             serde_json::to_vec(&root).unwrap(),
         )
         .unwrap();
-        assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
-            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
-        ));
+        match assess_plaintext_upgrade_eligibility(&cache, &row, false, durable) {
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason } => {
+                assert!(
+                    reason.contains("rootfs_encryption_source"),
+                    "expected explicit rootfs_encryption_source guard, got: {reason}"
+                );
+            }
+            PlaintextUpgradeEligibility::Eligible { .. } => {
+                panic!("rootfs_encryption_source must skip before mutation");
+            }
+        }
     }
     {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
@@ -426,6 +518,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
             Some(&e0),
             Some(false),
             Some(false),
+            row.current_local_artifact_id.unwrap(),
         ))
         .unwrap();
         root["sandbox"]["volume_encryption"] = serde_json::json!("false");
@@ -440,13 +533,20 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         ));
     }
 
-    // Snapshot sandbox_id and pinned local_artifact_id mismatches skip.
+    // Snapshot sandbox_id, pinned local_artifact_id, artifact kind/origin, and
+    // runtime mismatches all skip.
     {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         let other_id = SandboxId::new().to_string();
         std::fs::write(
             cache.join(&id).join("snapshot/snapshot.json"),
-            snapshot_json_bytes(&other_id, Some(&e0), Some(false), Some(false)),
+            snapshot_json_bytes(
+                &other_id,
+                Some(&e0),
+                Some(false),
+                Some(false),
+                row.current_local_artifact_id.unwrap(),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -456,7 +556,77 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
     }
     {
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
-        row.current_local_artifact_id = Some(pplx_space_snapshot_model::LocalArtifactId::new());
+        row.current_local_artifact_id = None;
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
+        row.current_local_artifact_id = Some(LocalArtifactId::new());
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
+        row.current_local_artifact_origin = Some(ArtifactOrigin::Fork);
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            snapshot_json_bytes_with_pin(
+                &id,
+                Some(&e0),
+                Some(false),
+                Some(false),
+                SnapshotPin {
+                    local_artifact_id: row.current_local_artifact_id,
+                    artifact_kind: None,
+                    artifact_origin: Some(ArtifactOrigin::Suspend),
+                    source_runtime: "fc",
+                },
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
+        row.runtime = "cloud-hypervisor".to_string();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            snapshot_json_bytes_with_pin(
+                &id,
+                Some(&e0),
+                Some(false),
+                Some(false),
+                SnapshotPin {
+                    local_artifact_id: row.current_local_artifact_id,
+                    artifact_kind: Some(ArtifactKind::Full),
+                    artifact_origin: Some(ArtifactOrigin::Suspend),
+                    source_runtime: "ch",
+                },
+            ),
+        )
+        .unwrap();
         assert!(matches!(
             assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
@@ -477,15 +647,25 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
                 panic!("LUKS-header rootfs must skip before mutation");
             }
         }
-        assert!(!super::default_dm_mapper_present(&id));
+        assert!(!default_dm_mapper_present(&cache, &id));
     }
 
-    // Missing, short (<6 bytes), hard-linked, symlinked leaf, or symlinked
-    // `instance/` directory all fail closed.
+    // Missing, short (<6 bytes), oversized, hard-linked, symlinked leaf, or
+    // symlinked `instance/` / `snapshot/` / sidecar files all fail closed.
     {
-        let (_tmp, cache, id, _row) = make_plaintext_fixture(&e0);
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         let rootfs = cache.join(&id).join("instance/rootfs.ext4");
         std::fs::write(&rootfs, b"tiny").unwrap();
+        open_selected_plaintext_disk(&cache, &id).unwrap_err();
+
+        let oversized = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&rootfs)
+            .unwrap();
+        oversized
+            .set_len(pplx_space_sandbox_model::sandbox_storage::MAX_SANDBOX_ROOTFS_BYTES + 1)
+            .unwrap();
+        drop(oversized);
         open_selected_plaintext_disk(&cache, &id).unwrap_err();
 
         std::fs::write(&rootfs, E0_DISK_BYTES).unwrap();
@@ -501,6 +681,50 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         std::fs::write(&decoy, E0_DISK_BYTES).unwrap();
         std::os::unix::fs::symlink(&decoy, &rootfs).unwrap();
         open_selected_plaintext_disk(&cache, &id).unwrap_err();
+
+        // Symlinked sidecars (`runtime.json`, `metadata.json`) and symlinked
+        // `snapshot/` fail closed through pinned openat.
+        std::fs::remove_file(&rootfs).unwrap();
+        std::fs::write(&rootfs, E0_DISK_BYTES).unwrap();
+        let runtime_target = cache.join(&id).join("runtime-target.json");
+        std::fs::rename(
+            cache.join(&id).join("snapshot/runtime.json"),
+            &runtime_target,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &runtime_target,
+            cache.join(&id).join("snapshot/runtime.json"),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+        std::fs::remove_file(cache.join(&id).join("snapshot/runtime.json")).unwrap();
+        std::fs::rename(
+            &runtime_target,
+            cache.join(&id).join("snapshot/runtime.json"),
+        )
+        .unwrap();
+
+        let meta_target = cache.join(&id).join("meta-target.json");
+        std::fs::rename(cache.join(&id).join("metadata.json"), &meta_target).unwrap();
+        std::os::unix::fs::symlink(&meta_target, cache.join(&id).join("metadata.json")).unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+        std::fs::remove_file(cache.join(&id).join("metadata.json")).unwrap();
+        std::fs::rename(&meta_target, cache.join(&id).join("metadata.json")).unwrap();
+
+        let alt_snapshot = cache.join(&id).join("alt_snapshot");
+        std::fs::rename(cache.join(&id).join("snapshot"), &alt_snapshot).unwrap();
+        std::os::unix::fs::symlink(&alt_snapshot, cache.join(&id).join("snapshot")).unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
 
         let alt_instance = cache.join(&id).join("alt_instance");
         std::fs::create_dir_all(&alt_instance).unwrap();
@@ -519,6 +743,114 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn c4_search_only_instance_dir_traverses_with_o_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (e0, _e1) = compiled_pair();
+    let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+    let instance_dir = cache.join(&id).join("instance");
+    // Match node-manager's search-only `instance/` mode (`02710` for the
+    // `SPACE_CACHE_RW` group): execute-only (no read bit) on the directory.
+    std::fs::set_permissions(&instance_dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let outcome = assess_plaintext_upgrade_eligibility(
+        &cache,
+        &row,
+        false,
+        DurableCopyEvidence {
+            selected_uri: Some(VALID_REMOTE_URI),
+            backup_completed_at: None,
+            c2_local_backup_armed: false,
+        },
+    );
+    // Restore writable/readable permissions before TempDir cleanup.
+    std::fs::set_permissions(&instance_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(outcome, PlaintextUpgradeEligibility::Eligible { .. }),
+        "search-only instance/ directory must traverse via O_PATH on Linux: {outcome:?}"
+    );
+}
+
+#[test]
+fn c4_dm_mapper_and_loop_probe_uses_sys_block_without_dev_mapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_block = tmp.path().join("sys_block");
+    let missing_mapper = tmp.path().join("no_dev_mapper");
+    let cache = tmp.path().join("cache");
+    let id = SandboxId::new().to_string();
+    std::fs::create_dir_all(&sys_block).unwrap();
+    std::fs::create_dir_all(cache.join(&id).join("instance")).unwrap();
+
+    // Missing /dev/mapper (container boundary) with clean /sys/block -> false.
+    assert!(!dm_mapper_or_loop_present_in(
+        &sys_block,
+        &missing_mapper,
+        &cache,
+        &id,
+        true
+    ));
+
+    // Missing /sys/block when required (Linux) fails closed -> true.
+    assert!(dm_mapper_or_loop_present_in(
+        &tmp.path().join("missing_sys_block"),
+        &missing_mapper,
+        &cache,
+        &id,
+        true
+    ));
+
+    // Active dm-mapper exposed via /sys/block/dm-0/dm/name (no /dev/mapper node).
+    let dm0 = sys_block.join("dm-0/dm");
+    std::fs::create_dir_all(&dm0).unwrap();
+    std::fs::write(dm0.join("name"), format!("sbxroot-{id}-cow\n")).unwrap();
+    assert!(dm_mapper_or_loop_present_in(
+        &sys_block,
+        &missing_mapper,
+        &cache,
+        &id,
+        true
+    ));
+    std::fs::write(dm0.join("name"), format!("sbxvol-{id}-snapshot\n")).unwrap();
+    assert!(dm_mapper_or_loop_present_in(
+        &sys_block,
+        &missing_mapper,
+        &cache,
+        &id,
+        true
+    ));
+    std::fs::remove_dir_all(sys_block.join("dm-0")).unwrap();
+
+    // Active loop device backed by a file under `<cache>/<id>/`.
+    let loop0 = sys_block.join("loop0/loop");
+    std::fs::create_dir_all(&loop0).unwrap();
+    std::fs::write(
+        loop0.join("backing_file"),
+        format!("{}/{id}/instance/cow.plain (deleted)\n", cache.display()),
+    )
+    .unwrap();
+    assert!(dm_mapper_or_loop_present_in(
+        &sys_block,
+        &missing_mapper,
+        &cache,
+        &id,
+        true
+    ));
+    std::fs::remove_dir_all(sys_block.join("loop0")).unwrap();
+
+    // Dangling or active /dev/mapper entry when /dev/mapper is present -> true.
+    let mapper_dir = tmp.path().join("dev_mapper");
+    std::fs::create_dir_all(&mapper_dir).unwrap();
+    std::os::unix::fs::symlink("../dm-9", mapper_dir.join(format!("sbxroot-{id}"))).unwrap();
+    assert!(dm_mapper_or_loop_present_in(
+        &sys_block,
+        &mapper_dir,
+        &cache,
+        &id,
+        true
+    ));
 }
 
 #[test]
@@ -671,6 +1003,22 @@ async fn c4_live_gate_query_fails_closed_when_capability_absent_or_off() {
         })
         .serve();
     assert!(!node_cold_boot_restore_gate_open(&unimpl_node.connector()).await);
+
+    let stalled_node = FakeNodeManager::default()
+        .unary_async(
+            "GetCloneCapabilities",
+            |_: CloneCapabilitiesRequest| async {
+                std::future::pending::<Result<CloneCapabilitiesResponse, Status>>().await
+            },
+        )
+        .serve();
+    assert!(
+        !node_cold_boot_restore_gate_open_with_timeout(
+            &stalled_node.connector(),
+            Duration::from_millis(50),
+        )
+        .await
+    );
 
     let on_node = FakeNodeManager::default()
         .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {

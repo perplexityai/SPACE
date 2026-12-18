@@ -313,34 +313,13 @@ pub(crate) fn rehomed_encrypted_cow_exists(sandbox_id: &str) -> bool {
     instance_file_exists(sandbox_id, ROOTFS_COW_FILE)
 }
 
-/// Committed COW state under `cache_root` that plaintext handling would
-/// silently abandon (`cow.plain` or `cow.luks`). Uses `path_present` so
-/// symlinked markers and non-`NotFound` stat errors propagate rather than
-/// looking absent.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
-pub(crate) fn committed_cow_state_present_in(
-    cache_root: &std::path::Path,
-    sandbox_id: &str,
-) -> std::io::Result<bool> {
-    let instance_dir = cache_root.join(sandbox_id).join("instance");
-    Ok(path_present(&instance_dir.join(POOL_COW_FILE))?
-        || path_present(&instance_dir.join(ROOTFS_COW_FILE))?)
-}
-
 /// Committed COW state that plaintext handling would silently abandon:
 /// booting the bare rootfs file, or capturing a plaintext-format snapshot,
 /// reads only the origin — the guest's writes live in whichever COW exists
 /// (`cow.plain` pre-claim, `cow.luks` after an unstamped re-home) and would
 /// be rolled back.
 pub(crate) fn committed_cow_state_exists(sandbox_id: &str) -> bool {
-    instance_file_exists(sandbox_id, POOL_COW_FILE)
-        || instance_file_exists(sandbox_id, ROOTFS_COW_FILE)
+    pool_plain_cow_exists(sandbox_id) || rehomed_encrypted_cow_exists(sandbox_id)
 }
 
 /// A pool-rootfs prepare failure, split by what it implies about node-side
