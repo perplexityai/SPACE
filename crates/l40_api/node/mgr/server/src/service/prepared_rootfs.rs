@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::Barrier;
+use std::sync::Condvar;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -134,8 +134,11 @@ pub(super) struct PreparedRootfsReservations {
 #[cfg(test)]
 struct ReservePause {
     armed: AtomicBool,
-    entered: Barrier,
-    release: Barrier,
+    entered: Condvar,
+    entered_flag: Mutex<bool>,
+    entered_notify: tokio::sync::Notify,
+    release: Condvar,
+    released_flag: Mutex<bool>,
 }
 
 #[cfg(test)]
@@ -143,16 +146,50 @@ impl ReservePause {
     fn new() -> Self {
         Self {
             armed: AtomicBool::new(true),
-            entered: Barrier::new(2),
-            release: Barrier::new(2),
+            entered: Condvar::new(),
+            entered_flag: Mutex::new(false),
+            entered_notify: tokio::sync::Notify::new(),
+            release: Condvar::new(),
+            released_flag: Mutex::new(false),
         }
     }
 
     fn pause_once(&self) {
         if self.armed.swap(false, Ordering::AcqRel) {
-            self.entered.wait();
-            self.release.wait();
+            {
+                let mut flag = self.entered_flag.lock().unwrap();
+                *flag = true;
+                self.entered.notify_all();
+            }
+            self.entered_notify.notify_waiters();
+            let mut released = self.released_flag.lock().unwrap();
+            while !*released {
+                released = self.release.wait(released).unwrap();
+            }
         }
+    }
+
+    fn wait_entered(&self) {
+        let mut flag = self.entered_flag.lock().unwrap();
+        while !*flag {
+            flag = self.entered.wait(flag).unwrap();
+        }
+    }
+
+    async fn wait_entered_async(&self) {
+        let notified = self.entered_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if *self.entered_flag.lock().unwrap() {
+            return;
+        }
+        notified.await;
+    }
+
+    fn release(&self) {
+        let mut released = self.released_flag.lock().unwrap();
+        *released = true;
+        self.release.notify_all();
     }
 }
 
@@ -168,13 +205,18 @@ impl PreparedRootfsReservations {
         self
     }
 
-    /// Refuse an attempt-clone preparation while an external-builder handoff
+    /// Refuse an attempt-clone operation while an external-builder handoff
     /// reservation is still active or unrecovered for `sandbox_id`.
     pub(super) fn ensure_no_active_reservation(
         &self,
         sandbox_id: &SandboxId,
     ) -> Result<(), Status> {
-        let _transition = self.lock_transition()?;
+        let transition = self.lock_transition()?;
+        if transition.is_some() {
+            return Err(Status::unavailable(
+                "prepared rootfs reservations have not finished recovering",
+            ));
+        }
         if self.active.contains_key(sandbox_id) {
             return Err(PreparedRootfsError::StillPreparing.into_status());
         }

@@ -107,3 +107,77 @@ fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
     assert_eq!(refused.unwrap_err().message(), "trial");
     assert!(!snapshots.exists(), "nothing was created or published");
 }
+
+/// An active external-builder handoff marker in instance/ must refuse an
+/// attempt clone before snapshots/ is created, so retrying ReservePreparedRootfs
+/// still recovers the builder's reservation cleanly.
+#[test]
+fn an_in_progress_prepared_rootfs_refuses_attempt_clone_before_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
+    std::fs::create_dir(&instance).unwrap();
+    std::fs::write(instance.join(".space-prepared-rootfs-in-progress"), "64\n").unwrap();
+    let attempt = super::super::launch_source::AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap()
+    .snapshot_name();
+    let refused = capture_idle(&instance, &snapshots, attempt.as_ref(), true, false).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(!snapshots.exists(), "nothing was created or published");
+}
+
+#[tokio::test]
+async fn create_btrfs_snapshot_refuses_attempt_clone_while_prepared_rootfs_reservation_is_active() {
+    use crate::service::tests::service_tests::{root_request, service_for_unit_tests};
+
+    let service = service_for_unit_tests().await;
+    service.attempt_disk_gate.set_open(true);
+    let sandbox_id = SandboxId::new();
+    let temp = tempfile::tempdir().unwrap();
+    let rootfs = temp
+        .path()
+        .join(sandbox_id.to_string())
+        .join("instance/rootfs.ext4");
+    service
+        .prepared_rootfs_reservations
+        .reserve_on_blocking_pool(
+            std::sync::Arc::clone(&service.disk_admission),
+            sandbox_id,
+            rootfs.clone(),
+            1,
+        )
+        .await
+        .unwrap();
+
+    let attempt_name = super::super::launch_source::AttemptDisk::parse(
+        &sandbox_id.to_string(),
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap()
+    .snapshot_name();
+    let refused = service
+        .create_btrfs_snapshot(root_request(CreateBtrfsSnapshotRequest {
+            sandbox_id: sandbox_id.to_string(),
+            snapshot_name: attempt_name,
+            writable: true,
+            execution_fence: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+
+    // The external builder's identical ReservePreparedRootfs retry still recovers its path.
+    let recovered = service
+        .prepared_rootfs_reservations
+        .reserve_on_blocking_pool(
+            std::sync::Arc::clone(&service.disk_admission),
+            sandbox_id,
+            rootfs,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(recovered.ends_with("instance/rootfs.ext4"));
+}

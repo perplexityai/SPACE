@@ -1770,13 +1770,27 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
         .code(),
         tonic::Code::FailedPrecondition
     );
+    service.pool.mark_lease_unadopted_for_test(&lease);
+    let oversized_run = tempfile::tempdir().unwrap();
     assert_eq!(
         service
-            .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+            .prepare_sandbox_in(
+                root_request(base_request.clone()),
+                &cache_root,
+                oversized_run.path(),
+            )
             .await
             .unwrap_err()
             .code(),
         tonic::Code::FailedPrecondition
+    );
+    assert!(
+        service.pool.is_lease_unadopted_for_test(&lease),
+        "oversized attempt clone refusal must happen before lease adoption"
+    );
+    assert!(
+        !oversized_run.path().join(&sandbox_id).exists(),
+        "oversized attempt clone refusal must not create the run directory"
     );
     assert_eq!(
         super::super::launch_source::prepare_pinned_clone_in(&sandbox_fd, &disk, other_uid)
@@ -1806,11 +1820,15 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
         .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
         .await
         .expect("markerless clone matching instance/ byte length should be allowed");
+    assert!(
+        !service.pool.is_lease_unadopted_for_test(&lease),
+        "a valid prepare should adopt the lease"
+    );
     super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
         .expect("markerless clone matching instance/ byte length should open for launch");
 
     // A competing second writable trial clone must be refused during preflight
-    // before prepare adopts the lease or mutates the run directory.
+    // before PrepareSandbox adopts the lease or creates the run directory.
     let competing_attempt = SandboxId::new().to_string();
     let competing_name = format!("d-operation-restore-upgrade-{competing_attempt}");
     let snapshots_fd =
@@ -1824,16 +1842,27 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
         false,
     )
     .unwrap();
+    service.pool.mark_lease_unadopted_for_test(&lease);
+    let competing_run = tempfile::tempdir().unwrap();
     assert_eq!(
-        super::super::launch_source::resolve_clone_dir_in(
-            &cache_root,
-            &sandbox_id,
-            base_request.launch_disk_source.as_ref(),
-        )
-        .await
-        .unwrap_err()
-        .code(),
+        service
+            .prepare_sandbox_in(
+                root_request(base_request.clone()),
+                &cache_root,
+                competing_run.path(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
         tonic::Code::FailedPrecondition
+    );
+    assert!(
+        service.pool.is_lease_unadopted_for_test(&lease),
+        "competing trial clone refusal must happen before lease adoption"
+    );
+    assert!(
+        !competing_run.path().join(&sandbox_id).exists(),
+        "competing trial clone refusal must not create the run directory"
     );
     super::super::artifact_fs::remove_at(&snapshots_fd, std::ffi::OsStr::new(&competing_name))
         .unwrap();

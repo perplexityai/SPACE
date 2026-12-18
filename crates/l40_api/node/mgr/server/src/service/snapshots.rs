@@ -84,12 +84,15 @@ fn capture_instance_snapshot(
             instance_dir.display()
         )));
     }
+    let source = super::trusted_paths::open_directory(instance_dir)?;
+    if attempt {
+        super::prepared_rootfs::reject_active_or_invalid_handoff_in(&source, instance_dir)?;
+    }
     if !encrypted {
         prepare_btrfs_snapshot_source(instance_dir)?;
     }
     let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
     super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
-    let source = super::trusted_paths::open_directory(instance_dir)?;
     if encrypted {
         return capture_encrypted_instance(&source, &snapshots, name, writable);
     }
@@ -1108,7 +1111,11 @@ impl NodeManagerService {
         // refuses the capture.
         self.attempt_disk_gate.require_open(attempt)?;
         let create_id = req.sandbox_id.clone();
+        let reservations = self.prepared_rootfs_reservations.clone();
         let capture = self.off_runtime("create btrfs snapshot", move || {
+            if attempt {
+                reservations.ensure_no_active_reservation(&sandbox_id)?;
+            }
             let name = Path::new(&snapshot_path)
                 .file_name()
                 .ok_or_else(|| super::artifact_fs::error("missing snapshot name"))?;

@@ -1582,6 +1582,24 @@ impl NetworkPool {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_lease_unadopted_for_test(&self, lease: &SlotInfo) {
+        self.startup_leases.lock().unwrap().insert(LeaseKey {
+            slot_id: lease.slot,
+            generation: lease.generation,
+            sandbox_id: lease.sandbox_id.clone(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_lease_unadopted_for_test(&self, lease: &SlotInfo) -> bool {
+        self.startup_leases.lock().unwrap().contains(&LeaseKey {
+            slot_id: lease.slot,
+            generation: lease.generation,
+            sandbox_id: lease.sandbox_id.clone(),
+        })
+    }
+
     pub fn set_pid(&self, sandbox_id: &str, pid: u32) -> Result<(), String> {
         crate::launch::validate_process_pid(pid)
             .map_err(|error| format!("refusing to persist invalid sandbox pid {pid}: {error}"))?;

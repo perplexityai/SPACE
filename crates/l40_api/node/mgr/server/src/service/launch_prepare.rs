@@ -295,7 +295,9 @@ fn validate_attempt_disk_mode(
 /// An attempt disk clone lives under `snapshots/d-operation-restore-upgrade-<uuid>`,
 /// is validated by `launch_source` (which checks both `instance/` and the clone
 /// for active or invalid handoff markers), and never consumes local-builder
-/// admission.
+/// admission. Returning `Ok(false)` intentionally routes attempt-clone
+/// preparation through `PrepareRetainedSandbox` admission (reserving no new
+/// template bytes while still honoring hard-floor/availability checks).
 fn prepared_rootfs_for_prepare(
     attempt_disk: Option<&super::launch_source::AttemptDisk>,
     cache_dir: &Path,

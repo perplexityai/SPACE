@@ -127,9 +127,9 @@ fn observe_runtime_progress(
     progressed: mpsc::Receiver<()>,
 ) -> std::thread::JoinHandle<bool> {
     std::thread::spawn(move || {
-        pause.entered.wait();
+        pause.wait_entered();
         let progressed = progressed.recv_timeout(Duration::from_secs(1)).is_ok();
-        pause.release.wait();
+        pause.release();
         progressed
     })
 }
@@ -154,7 +154,7 @@ async fn concurrent_reserve_waits_for_the_first_handoff_claim(
                 .send(reservations.reserve(disk_admission, sandbox_id, rootfs_path, 1))
                 .unwrap();
         });
-        pause.entered.wait();
+        pause.wait_entered();
 
         let (second_tx, second_rx) = mpsc::channel();
         scope.spawn(move || {
@@ -164,7 +164,7 @@ async fn concurrent_reserve_waits_for_the_first_handoff_claim(
         });
         let second_returned_early = second_rx.recv_timeout(Duration::from_millis(100)).ok();
         let returned_early = second_returned_early.is_some();
-        pause.release.wait();
+        pause.release();
 
         first_rx.recv().unwrap().unwrap();
         match second_returned_early {
@@ -230,11 +230,19 @@ async fn cancelling_reserve_retains_artifact_lock_until_blocking_work_finishes(
     let artifact_lock = Arc::new(tokio::sync::Mutex::new(()));
     let artifact_guard = Arc::clone(&artifact_lock).lock_owned().await;
 
+    struct ReleaseOnDrop(Arc<ReservePause>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let release_guard = ReleaseOnDrop(Arc::clone(&pause));
+
     let reservations = fixture.reservations.clone();
     let disk_admission = Arc::clone(&fixture.disk_admission);
     let sandbox_id = fixture.sandbox_id;
     let rootfs_path = fixture.rootfs_path.clone();
-    let rpc = tokio::spawn(async move {
+    let mut rpc = tokio::spawn(async move {
         reservations
             .reserve_on_blocking_pool_with_guard(
                 disk_admission,
@@ -246,23 +254,23 @@ async fn cancelling_reserve_retains_artifact_lock_until_blocking_work_finishes(
             .await
     });
 
-    // Wait until the blocking worker is mid-reserve, then cancel the RPC waiter.
-    let entered = Arc::clone(&pause);
-    tokio::task::spawn_blocking(move || entered.entered.wait())
-        .await
-        .unwrap();
+    // Wait until the blocking worker is mid-reserve, failing immediately if
+    // reserve exits early with an error before reaching the pause.
+    tokio::select! {
+        () = pause.wait_entered_async() => {}
+        result = &mut rpc => {
+            panic!("reserve exited before reaching reserve_pause: {result:?}");
+        }
+    }
     rpc.abort();
     let _ = rpc.await;
 
     // The artifact lock must remain held while the tracked blocking task runs.
-    // Record the observation before releasing the barrier so a regression fails
+    // Record the observation before releasing the pause so a regression fails
     // the assertion instead of deadlocking Tokio's blocking-pool shutdown.
     let held_while_blocked = artifact_lock.try_lock().is_err();
 
-    let release = Arc::clone(&pause);
-    tokio::task::spawn_blocking(move || release.release.wait())
-        .await
-        .unwrap();
+    drop(release_guard);
     tracker.close();
     tracker.wait().await;
 
@@ -358,7 +366,7 @@ async fn commit_rejects_a_handoff_removed_after_rootfs_validation(
                 )))
                 .unwrap();
         });
-        pause.entered.wait();
+        pause.wait_entered();
         fs::remove_file(
             fixture
                 .rootfs_path
@@ -367,7 +375,7 @@ async fn commit_rejects_a_handoff_removed_after_rootfs_validation(
                 .join(IN_PROGRESS_MARKER),
         )
         .unwrap();
-        pause.release.wait();
+        pause.release();
         complete_rx.recv().unwrap().unwrap_err()
     });
 
