@@ -58,6 +58,7 @@ fn capture_instance_snapshot(
     writable: bool,
     encrypted: bool,
     resident_trial: impl FnOnce() -> Result<(), Status>,
+    attempt_parent: impl FnOnce() -> Result<std::fs::File, Status>,
 ) -> Result<(), Status> {
     // A pending trial's VM writes its clone, so instance/ would miss them.
     resident_trial()?;
@@ -87,8 +88,15 @@ fn capture_instance_snapshot(
     if !encrypted {
         prepare_btrfs_snapshot_source(instance_dir)?;
     }
-    let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
-    super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
+    // An attempt clone goes only to node-manager's private namespace, never
+    // to the cache peers' snapshots/. It's plaintext: encryption was refused.
+    let snapshots = if attempt {
+        attempt_parent()?
+    } else {
+        let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
+        super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
+        snapshots
+    };
     let source = super::trusted_paths::open_directory(instance_dir)?;
     if encrypted {
         return capture_encrypted_instance(&source, &snapshots, name, writable);
@@ -1108,6 +1116,7 @@ impl NodeManagerService {
         // refuses the capture.
         self.attempt_disk_gate.require_open(attempt)?;
         let create_id = req.sandbox_id.clone();
+        let create_sandbox = sandbox_id;
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)
                 .file_name()
@@ -1124,8 +1133,15 @@ impl NodeManagerService {
                 || {
                     super::commit_exchange::refuse_resident_trial_at(
                         &pplx_space_host_layout::paths::jail_root(&create_id),
-                        Path::new(&format!("{CACHE_DIR}/{create_id}")),
+                        &super::attempt_namespace::AttemptRoot::node(),
+                        &create_sandbox,
                     )
+                },
+                || {
+                    super::attempt_namespace::AttemptRoot::node()
+                        .create(&create_sandbox)?
+                        .attempts
+                        .ok_or_else(|| Status::internal("attempt namespace wasn't created"))
                 },
             )?;
             Ok(Response::new(CreateBtrfsSnapshotResponse {}))

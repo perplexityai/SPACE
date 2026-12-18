@@ -34,8 +34,7 @@ fn the_clone_is_an_internal_operation_snapshot_of_its_own_sandbox() {
     assert_eq!(
         disk.clone_dir(),
         format!(
-            "{}/{SANDBOX}/snapshots/d-operation-restore-upgrade-{ATTEMPT}",
-            super::super::CACHE_DIR
+            "/space/cache/firecracker/.node-mgr-attempts/{SANDBOX}/d-operation-restore-upgrade-{ATTEMPT}"
         )
     );
     super::super::validation::validate_snapshot_name(&disk.snapshot_name()).unwrap();
@@ -75,24 +74,38 @@ fn a_missing_clone_is_absent_and_a_plain_directory_is_not_a_clone() {
     let root = temp.path().canonicalize().unwrap();
     let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
     std::fs::create_dir(root.join("instance")).unwrap();
-    let sandbox = trusted_paths::open_directory(&root).unwrap();
-    assert_eq!(inspect(&sandbox, &disk).unwrap(), AttemptDiskState::Absent);
+    std::fs::create_dir(root.join("attempts")).unwrap();
+    let dirs = |attempts: bool| AttemptDirs {
+        sandbox: trusted_paths::open_directory(&root).unwrap(),
+        attempts: attempts.then(|| trusted_paths::open_directory(&root.join("attempts")).unwrap()),
+    };
+    for attempts in [false, true] {
+        assert_eq!(
+            inspect(&dirs(attempts), &disk).unwrap(),
+            AttemptDiskState::Absent
+        );
+        assert_eq!(
+            open_pending_clone(&dirs(attempts), &disk)
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+    }
+    // An attempt-named entry left in snapshots/ is never an attempt disk.
+    let legacy = root.join("snapshots").join(disk.snapshot_name());
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("rootfs.ext4"), b"legacy").unwrap();
     assert_eq!(
-        open_pending_clone(&sandbox, &disk).unwrap_err().code(),
-        tonic::Code::NotFound
+        inspect(&dirs(true), &disk).unwrap(),
+        AttemptDiskState::Absent
     );
     // A planted directory under the clone's name has no btrfs lineage.
-    std::fs::create_dir_all(root.join("snapshots").join(disk.snapshot_name())).unwrap();
-    std::fs::write(
-        root.join("snapshots")
-            .join(disk.snapshot_name())
-            .join("rootfs.ext4"),
-        b"planted",
-    )
-    .unwrap();
+    let planted = root.join("attempts").join(disk.snapshot_name());
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("rootfs.ext4"), b"planted").unwrap();
     for error in [
-        inspect(&sandbox, &disk).unwrap_err(),
-        open_pending_clone(&sandbox, &disk).unwrap_err(),
+        inspect(&dirs(true), &disk).unwrap_err(),
+        open_pending_clone(&dirs(true), &disk).unwrap_err(),
     ] {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
     }

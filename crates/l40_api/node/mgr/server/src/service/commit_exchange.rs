@@ -10,6 +10,7 @@ use std::path::Path;
 
 use tonic::{Request, Response, Status};
 
+use super::attempt_namespace::{AttemptDirs, AttemptRoot};
 use super::encrypted_attempt::{Backings, ResolvedComposite};
 use super::launch_source::{self, AttemptDisk, AttemptDiskState};
 use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
@@ -18,6 +19,7 @@ use crate::proto::{
     InspectAttemptDiskResponse,
 };
 use nix::sys::stat::FileStat;
+use pplx_space_sandbox_model::SandboxId;
 
 const ROOTFS: &str = "rootfs.ext4";
 const COW: &str = super::encrypted_volumes::ROOTFS_COW_FILE;
@@ -69,23 +71,23 @@ pub(super) fn booted_files_at(root: &Path) -> Result<Option<BootedFiles>, Status
 
 #[cfg(test)]
 pub(super) fn commit_in(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     booted: Option<FileIdentity>,
 ) -> Result<bool, Status> {
-    commit_in_booted(sandbox, disk, booted.map(BootedFiles::File))
+    commit_in_booted(dirs, disk, booted.map(BootedFiles::File))
 }
 
 /// Exchange a pending clone into `instance/`, or confirm an earlier exchange.
 /// `booted` is the identity of the running VM's rootfs. Returns whether the
 /// exchange had already happened.
 fn commit_in_booted(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     booted: Option<BootedFiles>,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
-    let Some((snapshots, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
+    let Some((attempts, instance, clone)) = launch_source::open_parts(dirs, &name)? else {
         return Err(Status::not_found(format!("attempt disk {name} is absent")));
     };
     // The displaced copy is sealed through a descriptor that lineage already
@@ -113,7 +115,7 @@ fn commit_in_booted(
                     "the running VM doesn't boot from attempt disk {name}"
                 )));
             }
-            exchange_published(sandbox, &snapshots, &name, &instance, &clone)?;
+            exchange_published(&dirs.sandbox, &attempts, &name, &instance, &clone)?;
             // The pre-exchange `instance/` is now the displaced copy.
             (false, instance)
         }
@@ -125,9 +127,11 @@ fn commit_in_booted(
     Ok(already_committed)
 }
 
-fn exchange(sandbox: &File, snapshots: &File, name: &str) -> Result<(), Status> {
+/// `attempts` and `sandbox` are plain directories in one subvolume, so this
+/// is one atomic rename across the two parents.
+fn exchange(sandbox: &File, attempts: &File, name: &str) -> Result<(), Status> {
     rustix::fs::renameat_with(
-        snapshots,
+        attempts,
         OsStr::new(name),
         sandbox,
         "instance",
@@ -135,7 +139,7 @@ fn exchange(sandbox: &File, snapshots: &File, name: &str) -> Result<(), Status> 
     )
     .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
     sandbox.sync_all().map_err(artifact_fs::error)?;
-    snapshots.sync_all().map_err(artifact_fs::error)
+    attempts.sync_all().map_err(artifact_fs::error)
 }
 
 /// Exchange `name` into `instance/`, then prove both names hold what's
@@ -144,7 +148,7 @@ fn exchange(sandbox: &File, snapshots: &File, name: &str) -> Result<(), Status> 
 /// same way. Anything unproven is left as found and reported as such.
 fn exchange_published(
     sandbox: &File,
-    snapshots: &File,
+    attempts: &File,
     name: &str,
     instance: &File,
     clone: &File,
@@ -160,16 +164,16 @@ fn exchange_published(
             "instance/ and attempt disk {name} are unproven after the exchange; left as found"
         ))
     };
-    exchange(sandbox, snapshots, name)?;
-    let (published, displaced) = (opened(sandbox, "instance"), opened(snapshots, name));
+    exchange(sandbox, attempts, name)?;
+    let (published, displaced) = (opened(sandbox, "instance"), opened(attempts, name));
     if is(&published, clone) && is(&displaced, instance) {
         return Ok(());
     }
     let (Some(published), true) = (published, is(&displaced, instance)) else {
         return Err(unproven());
     };
-    exchange(sandbox, snapshots, name)?;
-    if !is(&opened(sandbox, "instance"), instance) || !is(&opened(snapshots, name), &published) {
+    exchange(sandbox, attempts, name)?;
+    if !is(&opened(sandbox, "instance"), instance) || !is(&opened(attempts, name), &published) {
         return Err(unproven());
     }
     Err(Status::aborted(format!(
@@ -182,7 +186,7 @@ fn exchange_published(
 pub(super) async fn require_resident_boots(disk: AttemptDisk) -> Result<(), Status> {
     tokio::task::spawn_blocking(move || {
         let booted = booted_files(&disk.sandbox_id().to_string())?;
-        resident_boots_from_booted(&sandbox_dir(&disk)?, &disk, booted)
+        resident_boots_from_booted(&disk.open_dirs()?, &disk, booted)
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
@@ -190,23 +194,23 @@ pub(super) async fn require_resident_boots(disk: AttemptDisk) -> Result<(), Stat
 
 #[cfg(test)]
 fn resident_boots_from(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     booted: Option<FileIdentity>,
 ) -> Result<(), Status> {
-    resident_boots_from_booted(sandbox, disk, booted.map(BootedFiles::File))
+    resident_boots_from_booted(dirs, disk, booted.map(BootedFiles::File))
 }
 
 /// Plaintext launch-retry adoption: only a resident VM booting directly from
 /// the attempt's plaintext `rootfs.ext4` (never an encrypted composite) may be
 /// adopted by a plaintext launch on this binary.
 fn resident_boots_from_booted(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     booted: Option<BootedFiles>,
 ) -> Result<(), Status> {
     let name = disk.snapshot_name();
-    let expected = match launch_source::open_pair(sandbox, &name)? {
+    let expected = match launch_source::open_pair(dirs, &name)? {
         Some((instance, clone)) => match launch_source::state_of(&instance, &clone)? {
             AttemptDiskState::Pending => Some(clone),
             AttemptDiskState::Committed => Some(instance),
@@ -934,8 +938,8 @@ pub(super) async fn refuse_resident_trial(sandbox_id: &str) -> Result<(), Status
     let sandbox_id = sandbox_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
-        let root = format!("{}/{sandbox_id}", super::CACHE_DIR);
-        refuse_resident_trial_at(&jail, root.as_ref())
+        let sandbox = trusted_paths::canonical_sandbox_id(&sandbox_id)?;
+        refuse_resident_trial_at(&jail, &AttemptRoot::node(), &sandbox)
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
@@ -950,27 +954,49 @@ fn allow_unmatched_booted(booted: BootedFiles) -> Result<(), Status> {
     ))
 }
 
-pub(super) fn refuse_resident_trial_at(jail: &Path, root: &Path) -> Result<(), Status> {
+pub(super) fn refuse_resident_trial_at(
+    jail: &Path,
+    root: &AttemptRoot,
+    sandbox: &SandboxId,
+) -> Result<(), Status> {
     let Some(booted) = booted_files_at(jail)? else {
         return Ok(());
     };
-    refuse_resident_trial_in_root(root, booted)
+    refuse_resident_trial_in_root(root, sandbox, booted)
 }
 
-fn refuse_resident_trial_in_root(root: &Path, booted: BootedFiles) -> Result<(), Status> {
-    match trusted_paths::open_directory(root) {
-        Ok(sandbox) => refuse_resident_trial_booted(&sandbox, booted),
-        Err(error) if error.code() == tonic::Code::NotFound => allow_unmatched_booted(booted),
-        Err(error) => Err(error),
-    }
+fn refuse_resident_trial_in_root(
+    root: &AttemptRoot,
+    id: &SandboxId,
+    booted: BootedFiles,
+) -> Result<(), Status> {
+    let sandbox = match trusted_paths::open_directory(&root.sandbox_dir(id)) {
+        Ok(sandbox) => sandbox,
+        Err(error) if error.code() == tonic::Code::NotFound => {
+            return allow_unmatched_booted(booted);
+        }
+        Err(error) => return Err(error),
+    };
+    let attempts = root.open_if_made(id)?.and_then(|dirs| dirs.attempts);
+    refuse_resident_trial_booted(&sandbox, attempts.as_ref(), booted)
 }
 
 #[cfg(test)]
-fn refuse_resident_trial_in(sandbox: &File, booted: FileIdentity) -> Result<(), Status> {
-    refuse_resident_trial_booted(sandbox, BootedFiles::File(booted))
+fn refuse_resident_trial_in(
+    sandbox: &File,
+    attempts: Option<&File>,
+    booted: FileIdentity,
+) -> Result<(), Status> {
+    refuse_resident_trial_booted(sandbox, attempts, BootedFiles::File(booted))
 }
 
-fn refuse_resident_trial_booted(sandbox: &File, booted: BootedFiles) -> Result<(), Status> {
+/// Refuse when the VM boots from a pending attempt clone, in the namespace or
+/// left under `snapshots/` by an older node-manager.
+fn refuse_resident_trial_booted(
+    sandbox: &File,
+    attempts: Option<&File>,
+    booted: BootedFiles,
+) -> Result<(), Status> {
     // A VM booted completely from instance/ isn't running a pending trial, so an
     // ordinary capture doesn't depend on snapshots/ being readable.
     match artifact_fs::directory(sandbox, "instance".as_ref()) {
@@ -980,17 +1006,22 @@ fn refuse_resident_trial_booted(sandbox: &File, booted: BootedFiles) -> Result<(
         Err(error) => return Err(artifact_fs::error(error)),
     }
     let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
-        Ok(snapshots) => snapshots,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return allow_unmatched_booted(booted);
-        }
+        Ok(snapshots) => Some(snapshots),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(artifact_fs::error(error)),
     };
-    for name in artifact_fs::entries(&snapshots)? {
+    for parent in snapshots.iter().chain(attempts) {
+        refuse_booted_trial_in(parent, &booted)?;
+    }
+    allow_unmatched_booted(booted)
+}
+
+fn refuse_booted_trial_in(snapshots: &File, booted: &BootedFiles) -> Result<(), Status> {
+    for name in artifact_fs::entries(snapshots)? {
         if !launch_source::is_attempt_name(&name) {
             continue;
         }
-        let clone = match artifact_fs::directory(&snapshots, &name) {
+        let clone = match artifact_fs::directory(snapshots, &name) {
             Ok(clone) => clone,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(artifact_fs::error(error)),
@@ -1005,7 +1036,7 @@ fn refuse_resident_trial_booted(sandbox: &File, booted: BootedFiles) -> Result<(
             return Err(e);
         }
     }
-    allow_unmatched_booted(booted)
+    Ok(())
 }
 
 /// No attempt-named subvolume is restored over `instance/`. A writable clone
@@ -1019,10 +1050,6 @@ pub(super) fn refuse_restore_of_trial_clone(name: &str) -> Result<(), Status> {
         )));
     }
     Ok(())
-}
-
-fn sandbox_dir(disk: &AttemptDisk) -> Result<File, Status> {
-    trusted_paths::open_directory(disk.sandbox_dir().as_ref())
 }
 
 impl NodeManagerService {
@@ -1047,7 +1074,7 @@ impl NodeManagerService {
                         Some(_) => booted_files(&sandbox_id)?,
                         None => None,
                     };
-                    let already_committed = commit_in_booted(&sandbox_dir(&disk)?, &disk, booted)?;
+                    let already_committed = commit_in_booted(&disk.open_dirs()?, &disk, booted)?;
                     Ok(Response::new(CommitAttemptDiskResponse {
                         already_committed,
                     }))
@@ -1068,8 +1095,8 @@ impl NodeManagerService {
         let req = request.into_inner();
         let disk = AttemptDisk::parse(&req.sandbox_id, &req.attempt_id)?;
         self.off_runtime("inspect attempt disk", move || {
-            let observed = match sandbox_dir(&disk) {
-                Ok(sandbox) => launch_source::inspect(&sandbox, &disk)?,
+            let observed = match disk.open_dirs() {
+                Ok(dirs) => launch_source::inspect(&dirs, &disk)?,
                 Err(error) if error.code() == tonic::Code::NotFound => AttemptDiskState::Absent,
                 Err(error) => return Err(error),
             };

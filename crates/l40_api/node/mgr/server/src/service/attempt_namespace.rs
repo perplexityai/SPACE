@@ -1,0 +1,316 @@
+//! node-manager's private namespace for attempt disks:
+//! `/space/cache/firecracker/.node-mgr-attempts/<sandbox>/<attempt disk>`.
+//!
+//! Sandbox-manager and template-manager run as non-root users that share the
+//! cache group, so they can rename or replace entries under a sandbox's
+//! group-writable cache directory. Nothing under this namespace is reachable
+//! by them: both private levels are plain root-owned `0700` directories, and
+//! every ancestor from `/space/cache` down must be root-owned and either not
+//! writable by group or others or sticky, so a non-root peer can't rename an
+//! ancestor out from under a pinned descriptor either. Every level is opened
+//! with `O_NOFOLLOW` relative to the descriptor of the level above it, and
+//! must sit on the same filesystem and mount as that level.
+//!
+//! Exclusion is by DAC, so it doesn't depend on a peer's version. It doesn't
+//! cover build-manager, which runs as privileged root on builder nodes: it
+//! never names `sandboxes/` or this namespace, so it's excluded by code audit
+//! only.
+//!
+//! The namespace and the sandbox's cache directory must be plain directories
+//! in one subvolume on one mount, so a commit's `RENAME_EXCHANGE` of the clone
+//! with `instance/` stays one atomic rename. Any other topology, such as a
+//! separate subvolume or a bind mount, is refused rather than worked around.
+//!
+//! There's no fallback to `snapshots/`: attempt operations resolve only here.
+//! An attempt-named entry left under `snapshots/` by an older node-manager is
+//! never inspected, committed or discarded, and it blocks new trials and
+//! ordinary preparation until it's removed.
+//!
+//! Mixed versions and rollback: an older node-manager never looks here, so it
+//! reports these disks absent and refuses to launch, commit or discard them,
+//! and its sandbox cleanup leaves `<sandbox>/` here behind. Sandbox-manager
+//! can't list this namespace, so it never counts these bytes toward a
+//! sandbox's eviction size. Orphans are recovered only by node-manager's
+//! cleanup of the same sandbox; there's no sweep of this namespace yet.
+//!
+//! This doesn't serialize a commit against sandbox-manager exchanging the
+//! whole sandbox cache directory during a restore: that needs node-manager to
+//! refuse commits while such a restore can run, before attempt disks are
+//! routed to production.
+use std::ffi::OsStr;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+
+use nix::sys::stat::{Mode, mkdirat};
+use pplx_space_host_layout::paths::{NODE_MANAGER_ATTEMPT_DIR_NAME, SANDBOX_CACHE_DIR};
+use pplx_space_sandbox_model::SandboxId;
+use tonic::Status;
+
+use super::{artifact_fs, trusted_paths};
+
+const PRIVATE_MODE: u32 = 0o700;
+const FIRECRACKER: &str = "firecracker";
+
+fn unsupported(why: impl std::fmt::Display) -> Status {
+    Status::failed_precondition(format!("attempt-disk namespace is unsupported: {why}"))
+}
+
+/// Where the namespace lives and who must own it. Production is
+/// [`AttemptRoot::node`]; tests root it in a disposable directory.
+#[derive(Clone, Debug)]
+pub(super) struct AttemptRoot {
+    /// The trusted top, `/space/cache` on a node. `firecracker/` is below it.
+    top: PathBuf,
+    /// The sandbox cache directories' parent, `firecracker/sandboxes` on a node.
+    sandboxes: PathBuf,
+    owner: u32,
+}
+
+/// One sandbox's pinned cache directory and, when it exists, its verified
+/// directory in the namespace.
+#[derive(Debug)]
+pub(super) struct AttemptDirs {
+    pub(super) sandbox: File,
+    pub(super) attempts: Option<File>,
+}
+
+#[derive(Clone, Copy)]
+struct Level {
+    dev: u64,
+    mount: u64,
+}
+
+impl AttemptRoot {
+    pub(super) fn node() -> Self {
+        Self {
+            top: PathBuf::from(pplx_space_host_layout::paths::SPACE_CACHE_DIR),
+            sandboxes: PathBuf::from(SANDBOX_CACHE_DIR),
+            owner: 0,
+        }
+    }
+
+    /// A namespace under `top/firecracker`, owned by this process's user.
+    #[cfg(test)]
+    pub(super) fn at(top: &std::path::Path) -> Self {
+        Self {
+            top: top.to_path_buf(),
+            sandboxes: top.join(FIRECRACKER).join("sandboxes"),
+            owner: nix::unistd::geteuid().as_raw(),
+        }
+    }
+
+    pub(super) fn sandbox_dir(&self, sandbox: &SandboxId) -> PathBuf {
+        self.sandboxes.join(sandbox.to_string())
+    }
+
+    /// The path of `name` in `sandbox`'s namespace directory, for consumers
+    /// that take a path. Only trusted ancestors lead to it.
+    pub(super) fn attempt_path(&self, sandbox: &SandboxId, name: &str) -> PathBuf {
+        self.top
+            .join(FIRECRACKER)
+            .join(NODE_MANAGER_ATTEMPT_DIR_NAME)
+            .join(sandbox.to_string())
+            .join(name)
+    }
+
+    /// Open `sandbox`'s directories without creating anything. A missing
+    /// namespace level reads as no attempts; a missing sandbox is `NotFound`.
+    pub(super) fn open(&self, sandbox: &SandboxId) -> Result<AttemptDirs, Status> {
+        self.resolve(sandbox, false)
+    }
+
+    /// Open `sandbox`'s directories, creating its private levels.
+    pub(super) fn create(&self, sandbox: &SandboxId) -> Result<AttemptDirs, Status> {
+        self.resolve(sandbox, true)
+    }
+
+    /// For ordinary work that only has to rule out a pending trial: `None`
+    /// when the namespace root was never made, so a node that never cloned
+    /// an attempt disk doesn't depend on its topology. A non-root peer can't
+    /// remove the root once it exists, and anything present is verified.
+    pub(super) fn open_if_made(&self, sandbox: &SandboxId) -> Result<Option<AttemptDirs>, Status> {
+        if !self.root_made()? {
+            return Ok(None);
+        }
+        match self.open(sandbox) {
+            Ok(dirs) => Ok(Some(dirs)),
+            Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn root_made(&self) -> Result<bool, Status> {
+        let root = self
+            .top
+            .join(FIRECRACKER)
+            .join(NODE_MANAGER_ATTEMPT_DIR_NAME);
+        match std::fs::symlink_metadata(root) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(artifact_fs::error(error)),
+        }
+    }
+
+    /// The verified namespace root, without any sandbox level, or `None`
+    /// when it doesn't exist.
+    pub(super) fn open_root(&self) -> Result<Option<File>, Status> {
+        let (firecracker, level) = self.ancestors()?;
+        self.private(
+            &firecracker,
+            level,
+            NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref(),
+            false,
+        )
+        .map(|found| found.map(|(root, _)| root))
+    }
+
+    fn resolve(&self, sandbox_id: &SandboxId, create: bool) -> Result<AttemptDirs, Status> {
+        let sandbox = trusted_paths::open_directory(&self.sandbox_dir(sandbox_id))?;
+        let (firecracker, level) = self.ancestors()?;
+        let Some((root, root_level)) = self.private(
+            &firecracker,
+            level,
+            NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref(),
+            create,
+        )?
+        else {
+            return Ok(AttemptDirs {
+                sandbox,
+                attempts: None,
+            });
+        };
+        let id = sandbox_id.to_string();
+        let attempts = match self.private(&root, root_level, id.as_ref(), create)? {
+            Some((attempts, attempts_level)) => {
+                // The exchange is atomic only within one subvolume and mount.
+                let own = level_of(&sandbox)?;
+                if own.dev != attempts_level.dev || own.mount != attempts_level.mount {
+                    return Err(unsupported(
+                        "the sandbox cache isn't in the namespace's subvolume and mount",
+                    ));
+                }
+                Some(attempts)
+            }
+            None => None,
+        };
+        Ok(AttemptDirs { sandbox, attempts })
+    }
+
+    /// `top` and `top/firecracker`, each owned by `owner` and not renamable
+    /// by anyone else, with the second on the first's filesystem and mount.
+    fn ancestors(&self) -> Result<(File, Level), Status> {
+        let top = trusted_paths::open_directory(&self.top)?;
+        self.require_ancestor(&top)?;
+        let top_level = level_of(&top)?;
+        let firecracker = open_child(&top, FIRECRACKER.as_ref())?
+            .ok_or_else(|| unsupported("firecracker cache directory is absent"))?;
+        self.require_ancestor(&firecracker)?;
+        let level = same_place(top_level, &firecracker)?;
+        Ok((firecracker, level))
+    }
+
+    fn require_ancestor(&self, directory: &File) -> Result<(), Status> {
+        let metadata = directory.metadata().map_err(artifact_fs::error)?;
+        let shared = metadata.mode() & 0o022 != 0;
+        let sticky = metadata.mode() & 0o1000 != 0;
+        if metadata.uid() != self.owner || (shared && !sticky) {
+            return Err(unsupported("an ancestor can be renamed by a non-root user"));
+        }
+        Ok(())
+    }
+
+    /// A private level: a plain directory owned by `owner`, mode exactly
+    /// `0700`, on its parent's filesystem and mount. With `create`, it's made
+    /// when absent. Anything else at the name is refused, never replaced.
+    fn private(
+        &self,
+        parent: &File,
+        parent_level: Level,
+        name: &OsStr,
+        create: bool,
+    ) -> Result<Option<(File, Level)>, Status> {
+        if create {
+            match mkdirat(parent, name, Mode::S_IRWXU) {
+                Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                Err(error) => return Err(artifact_fs::error(error)),
+            }
+        }
+        let Some(directory) = open_child(parent, name)? else {
+            return Ok(None);
+        };
+        let metadata = directory.metadata().map_err(artifact_fs::error)?;
+        if metadata.uid() != self.owner || metadata.mode() & 0o7777 != PRIVATE_MODE {
+            return Err(unsupported(format!(
+                "{} isn't a private node-manager directory",
+                name.to_string_lossy()
+            )));
+        }
+        let level = same_place(parent_level, &directory)?;
+        if create {
+            parent.sync_all().map_err(artifact_fs::error)?;
+        }
+        Ok(Some((directory, level)))
+    }
+}
+
+/// `name` under `parent`, without following a symlink, or `None` if absent.
+fn open_child(parent: &File, name: &OsStr) -> Result<Option<File>, Status> {
+    match artifact_fs::directory(parent, name) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unsupported(format!("{}: {error}", name.to_string_lossy()))),
+    }
+}
+
+/// A child must be a plain directory on its parent's filesystem and mount:
+/// a subvolume root reports its own device, and a bind mount its own mount.
+fn same_place(parent: Level, child: &File) -> Result<Level, Status> {
+    let level = level_of(child)?;
+    if level.dev != parent.dev || level.mount != parent.mount {
+        return Err(unsupported(
+            "a level is a separate subvolume, filesystem or mount",
+        ));
+    }
+    Ok(level)
+}
+
+#[cfg(target_os = "linux")]
+fn level_of(directory: &File) -> Result<Level, Status> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let stat = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
+    if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(unsupported("the kernel doesn't report mount ids"));
+    }
+    Ok(Level {
+        dev: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
+        mount: stat.stx_mnt_id,
+    })
+}
+
+/// Mount identity is Linux-only. Elsewhere, only the device is compared.
+#[cfg(not(target_os = "linux"))]
+fn level_of(directory: &File) -> Result<Level, Status> {
+    let metadata = directory.metadata().map_err(artifact_fs::error)?;
+    Ok(Level {
+        dev: metadata.dev(),
+        mount: 0,
+    })
+}
+
+/// Remove `sandbox`'s namespace directory and every attempt disk in it, as
+/// sandbox cleanup removes its cache directory. A namespace that was never
+/// made, or has no level for `sandbox`, is an idempotent absence.
+pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<bool, Status> {
+    if !root.root_made()? {
+        return Ok(false);
+    }
+    let Some(namespace) = root.open_root()? else {
+        return Ok(false);
+    };
+    artifact_fs::remove_at(&namespace, sandbox.to_string().as_ref())
+}
+
+#[cfg(test)]
+mod tests;

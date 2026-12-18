@@ -2,7 +2,7 @@ use super::*;
 
 /// [`capture_instance_snapshot`] with no trial VM resident.
 fn capture_idle(i: &Path, s: &Path, n: &std::ffi::OsStr, w: bool, e: bool) -> Result<(), Status> {
-    capture_instance_snapshot(i, s, n, w, e, || Ok(()))
+    capture_instance_snapshot(i, s, n, w, e, || Ok(()), || unreachable!())
 }
 
 #[test]
@@ -102,8 +102,15 @@ fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
     let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
     std::fs::create_dir(&instance).unwrap();
     let trial = || Err(Status::failed_precondition("trial"));
-    let refused =
-        capture_instance_snapshot(&instance, &snapshots, "d".as_ref(), false, false, trial);
+    let refused = capture_instance_snapshot(
+        &instance,
+        &snapshots,
+        "d".as_ref(),
+        false,
+        false,
+        trial,
+        || unreachable!(),
+    );
     assert_eq!(refused.unwrap_err().message(), "trial");
     assert!(!snapshots.exists(), "nothing was created or published");
 }

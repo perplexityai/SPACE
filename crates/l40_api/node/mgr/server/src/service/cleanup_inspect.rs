@@ -551,6 +551,21 @@ impl NodeManagerService {
                         &mut errors,
                         &mut actions,
                     );
+                    // A trial's disks live outside the cache directory, in
+                    // node-manager's private namespace.
+                    cleanup_action(
+                        super::trusted_paths::canonical_sandbox_id(&sandbox_id_owned)
+                            .and_then(|id| {
+                                super::attempt_namespace::remove_sandbox(
+                                    &super::attempt_namespace::AttemptRoot::node(),
+                                    &id,
+                                )
+                            })
+                            .map_err(|e| e.to_string()),
+                        || format!("Removed attempt disks of {sandbox_id_owned}"),
+                        &mut errors,
+                        &mut actions,
+                    );
                     (errors, actions)
                 },
             )

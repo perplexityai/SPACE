@@ -778,6 +778,7 @@ impl NodeManagerService {
 mod adapter;
 pub(crate) mod artifact_fs;
 mod attempt_disk_gate;
+mod attempt_namespace;
 pub mod btrfs_balance;
 mod btrfs_delegation;
 mod btrfs_send_source;

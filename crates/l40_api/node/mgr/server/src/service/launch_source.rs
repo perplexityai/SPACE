@@ -1,5 +1,6 @@
 //! Attempt-keyed disk clones. A clone is a writable btrfs snapshot of a
-//! sandbox's own `instance/` under `snapshots/`, named for one attempt. A
+//! sandbox's own `instance/` in node-manager's private attempt namespace
+//! ([`super::attempt_namespace`]), named for one attempt. A
 //! launch boots from the clone so `instance/` keeps its bytes until
 //! [`super::commit_exchange`] publishes the clone. The clone's identity is its
 //! btrfs lineage: before the commit its parent UUID is `instance/`'s UUID, and
@@ -12,6 +13,7 @@ use pplx_space_sandbox_model::SandboxId;
 use tonic::Status;
 use uuid::Uuid;
 
+use super::attempt_namespace::{AttemptDirs, AttemptRoot};
 use super::{artifact_fs, trusted_paths};
 
 /// The clone's name is this prefix and the attempt id. It's a `d-operation-`
@@ -80,19 +82,18 @@ impl AttemptDisk {
         )
     }
 
-    /// `CACHE_DIR/<sandbox>/snapshots/<name>`, which stands in for
+    /// The clone's path in the attempt namespace, which stands in for
     /// `instance/` in a preparation or launch.
     pub(super) fn clone_dir(&self) -> String {
-        format!(
-            "{}/{}/{SNAPSHOTS}/{}",
-            super::CACHE_DIR,
-            self.sandbox_id,
-            self.snapshot_name()
-        )
+        AttemptRoot::node()
+            .attempt_path(&self.sandbox_id, &self.snapshot_name())
+            .to_string_lossy()
+            .into_owned()
     }
 
-    pub(super) fn sandbox_dir(&self) -> String {
-        format!("{}/{}", super::CACHE_DIR, self.sandbox_id)
+    /// The sandbox's cache directory and its verified attempt directory.
+    pub(super) fn open_dirs(&self) -> Result<AttemptDirs, Status> {
+        AttemptRoot::node().open(&self.sandbox_id)
     }
 }
 
@@ -111,11 +112,11 @@ pub(super) fn is_attempt_name(name: &OsStr) -> bool {
     })
 }
 
-/// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
-/// directory. The returned directory is the pinned clone.
-pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+/// Open the clone for booting, or refuse. The returned directory is the
+/// pinned clone.
+pub(super) fn open_pending_clone(dirs: &AttemptDirs, disk: &AttemptDisk) -> Result<File, Status> {
     let name = disk.snapshot_name();
-    let (instance, clone) = match open_pair(sandbox, &name)? {
+    let (instance, clone) = match open_pair(dirs, &name)? {
         Some(pair) => pair,
         None => return Err(Status::not_found(format!("attempt disk {name} is absent"))),
     };
@@ -136,9 +137,9 @@ pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<F
 /// Report the clone's state without changing anything.
 /// A commit can land between opening the two names, so both name the same
 /// subvolume. That torn read is retried rather than reported as unrelated.
-pub(super) fn inspect(sandbox: &File, disk: &AttemptDisk) -> Result<AttemptDiskState, Status> {
+pub(super) fn inspect(dirs: &AttemptDirs, disk: &AttemptDisk) -> Result<AttemptDiskState, Status> {
     for _ in 0..3 {
-        let Some((instance, clone)) = open_pair(sandbox, &disk.snapshot_name())? else {
+        let Some((instance, clone)) = open_pair(dirs, &disk.snapshot_name())? else {
             return Ok(AttemptDiskState::Absent);
         };
         if !same_subvolume(&instance, &clone)? {
@@ -163,18 +164,22 @@ pub(super) fn same_subvolume(left: &File, right: &File) -> Result<bool, Status> 
 
 /// `instance/` and the subvolume under the clone's name, or `None` when the
 /// name is absent. Both must be btrfs subvolume roots.
-pub(super) fn open_pair(sandbox: &File, name: &str) -> Result<Option<(File, File)>, Status> {
-    Ok(open_parts(sandbox, name)?.map(|(_, instance, clone)| (instance, clone)))
+pub(super) fn open_pair(dirs: &AttemptDirs, name: &str) -> Result<Option<(File, File)>, Status> {
+    Ok(open_parts(dirs, name)?.map(|(_, instance, clone)| (instance, clone)))
 }
 
-/// `open_pair` plus the pinned `snapshots/` directory that holds the clone.
-pub(super) fn open_parts(sandbox: &File, name: &str) -> Result<Option<(File, File, File)>, Status> {
-    let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
-        Ok(snapshots) => snapshots,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(artifact_fs::error(error)),
+/// `open_pair` plus the pinned attempt directory that holds the clone. Only
+/// the attempt namespace is searched, never `snapshots/`.
+pub(super) fn open_parts(
+    dirs: &AttemptDirs,
+    name: &str,
+) -> Result<Option<(File, File, File)>, Status> {
+    let Some(attempts) = dirs.attempts.as_ref() else {
+        return Ok(None);
     };
-    let clone = match artifact_fs::directory(&snapshots, OsStr::new(name)) {
+    let attempts = attempts.try_clone().map_err(artifact_fs::error)?;
+    let sandbox = &dirs.sandbox;
+    let clone = match artifact_fs::directory(&attempts, OsStr::new(name)) {
         Ok(clone) => clone,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(artifact_fs::error(error)),
@@ -182,7 +187,7 @@ pub(super) fn open_parts(sandbox: &File, name: &str) -> Result<Option<(File, Fil
     let instance = artifact_fs::directory(sandbox, INSTANCE.as_ref()).map_err(|error| {
         Status::failed_precondition(format!("attempt disk has no instance: {error}"))
     })?;
-    Ok(Some((snapshots, instance, clone)))
+    Ok(Some((attempts, instance, clone)))
 }
 
 /// Classify by lineage. Anything else, such as a clone of an older instance
@@ -254,14 +259,13 @@ pub(super) fn launch_disk(
 /// Validate the clone and open its rootfs through the pinned clone directory,
 /// so the file bound into the jail is the one validated here.
 pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
-    let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-    open_clone_rootfs_in(&sandbox, disk)
+    open_clone_rootfs_in(&disk.open_dirs()?, disk)
 }
 
-pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
-    let clone = open_pending_clone(sandbox, disk)?;
+pub(super) fn open_clone_rootfs_in(dirs: &AttemptDirs, disk: &AttemptDisk) -> Result<File, Status> {
+    let clone = open_pending_clone(dirs, disk)?;
     // The shared VM config was prepared for the one writable trial.
-    refuse_other_trial_clones(sandbox, disk)?;
+    refuse_other_trial_clones(dirs, disk)?;
     trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
 }
 
@@ -288,8 +292,7 @@ pub(super) async fn resolve_clone_dir(
     };
     let disk = AttemptDisk::from_source(sandbox_id, source)?;
     tokio::task::spawn_blocking(move || {
-        let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-        open_pending_clone(&sandbox, &disk)?;
+        open_pending_clone(&disk.open_dirs()?, &disk)?;
         Ok(Some(disk))
     })
     .await
@@ -302,17 +305,16 @@ pub(super) async fn resolve_clone_dir(
 /// origin's size. One trial disk per sandbox keeps the shared VM config bound
 /// to the disk it was prepared for.
 pub(super) fn prepare_pinned_clone(disk: &AttemptDisk, uid: u32) -> Result<(), Status> {
-    let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-    prepare_pinned_clone_in(&sandbox, disk, uid)
+    prepare_pinned_clone_in(&disk.open_dirs()?, disk, uid)
 }
 
 pub(super) fn prepare_pinned_clone_in(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     uid: u32,
 ) -> Result<(), Status> {
-    let clone = open_pending_clone(sandbox, disk)?;
-    refuse_other_trial_clones(sandbox, disk)?;
+    let clone = open_pending_clone(dirs, disk)?;
+    refuse_other_trial_clones(dirs, disk)?;
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
         .map_err(artifact_fs::error)?;
@@ -322,21 +324,47 @@ pub(super) fn prepare_pinned_clone_in(
     trusted_paths::set_permissions(&clone, Some(super::gids::SPACE_CACHE_RW), 0o2710)
 }
 
-/// Refuse while another attempt's writable clone exists for this sandbox.
+/// Refuse while another attempt's writable clone exists for this sandbox,
+/// in the namespace or left under `snapshots/` by an older node-manager.
 /// A sealed displaced copy doesn't count: it's never booted.
-pub(super) fn refuse_other_trial_clones(sandbox: &File, disk: &AttemptDisk) -> Result<(), Status> {
-    let snapshots =
-        artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()).map_err(artifact_fs::error)?;
-    refuse_trial_clones_except(&snapshots, Some(&disk.snapshot_name()))
+pub(super) fn refuse_other_trial_clones(
+    dirs: &AttemptDirs,
+    disk: &AttemptDisk,
+) -> Result<(), Status> {
+    refuse_legacy_trial_clones(&dirs.sandbox)?;
+    match dirs.attempts.as_ref() {
+        Some(attempts) => refuse_trial_clones_except(attempts, Some(&disk.snapshot_name())),
+        None => Ok(()),
+    }
+}
+
+/// A writable attempt clone under `snapshots/` predates the namespace. It's
+/// never adopted, so it blocks new trials and ordinary preparation.
+fn refuse_legacy_trial_clones(sandbox: &File) -> Result<(), Status> {
+    match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
+        Ok(snapshots) => refuse_trial_clones_except(&snapshots, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(artifact_fs::error(error)),
+    }
 }
 
 /// An ordinary preparation rewrites the sandbox's shared VM config, so it's
 /// refused while a trial clone is pending: the trial's launch would read it.
 pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status> {
     let snapshots = format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR);
-    tokio::task::spawn_blocking(move || refuse_pending_trial_at(snapshots.as_ref()))
-        .await
-        .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+    let sandbox = trusted_paths::canonical_sandbox_id(sandbox_id)?;
+    tokio::task::spawn_blocking(move || {
+        refuse_pending_trial_at(snapshots.as_ref())?;
+        match AttemptRoot::node().open_if_made(&sandbox)? {
+            Some(AttemptDirs {
+                attempts: Some(attempts),
+                ..
+            }) => refuse_trial_clones_except(&attempts, None),
+            _ => Ok(()),
+        }
+    })
+    .await
+    .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
 /// Only a confirmed absence of `snapshots/` passes: a lookup that fails for
