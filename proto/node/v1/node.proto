@@ -1019,11 +1019,12 @@ message LaunchSandboxRequest {
 // must be true) and kept in node-manager's private attempt namespace, never
 // under snapshots/. node-manager derives the path from the id and refuses a
 // clone that's missing, read-only, not a snapshot of the current instance/, or
-// holds an encrypted disk. instance/ isn't opened or changed until
-// CommitAttemptDisk, and the clone keeps its origin's size (rootfs_size_mb is
-// refused). CreateBtrfsSnapshot makes this name only while the runtime is
-// stopped. While a writable clone exists, ordinary PrepareSandbox and
-// LaunchSandbox (cold or adopting) are refused until it's committed or deleted.
+// holds an encrypted disk. The trial VM writes the clone, not instance/, and
+// instance/ isn't changed until CommitAttemptDisk. The clone keeps its origin's
+// size (rootfs_size_mb is refused). CreateBtrfsSnapshot makes this name only
+// while the runtime is stopped. While a writable clone exists, ordinary
+// PrepareSandbox and LaunchSandbox (cold or adopting) are refused until it's
+// committed or deleted.
 message LaunchDiskSource {
   // Canonical lowercase hyphenated UUID.
   string attempt_id = 1;

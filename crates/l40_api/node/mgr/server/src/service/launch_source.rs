@@ -168,8 +168,9 @@ pub(super) fn open_pair(dirs: &AttemptDirs, name: &str) -> Result<Option<(File, 
     Ok(open_parts(dirs, name)?.map(|(_, instance, clone)| (instance, clone)))
 }
 
-/// `open_pair` plus the pinned attempt directory that holds the clone. Only
-/// the attempt namespace is searched, never `snapshots/`.
+/// `open_pair` plus the pinned attempt directory that holds the clone. The
+/// clone is found only in the attempt namespace; the same name under
+/// `snapshots/` is never adopted and refuses instead of reading as absent.
 pub(super) fn open_parts(
     dirs: &AttemptDirs,
     name: &str,

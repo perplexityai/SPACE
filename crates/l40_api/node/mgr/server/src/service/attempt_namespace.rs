@@ -24,10 +24,10 @@
 //! with `instance/` stays one atomic rename. Any other topology, such as a
 //! separate subvolume or a bind mount, is refused rather than worked around.
 //!
-//! There's no fallback to `snapshots/`: attempt operations resolve only here.
+//! There's no fallback to `snapshots/`: attempt disks are found only here.
 //! An attempt-named entry left under `snapshots/` by an older node-manager is
-//! never inspected, committed or discarded, and it blocks new trials and
-//! ordinary preparation until it's removed.
+//! never adopted. Settling that attempt refuses rather than reports it absent,
+//! and the entry blocks new trials and ordinary preparation until it's removed.
 //!
 //! A namespace root on `firecracker/`'s own mount that isn't a directory
 //! owned by node-manager's user, for example one a peer made before
