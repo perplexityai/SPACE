@@ -4926,3 +4926,15 @@ fn an_ordinary_suspended_restore_renders_no_cold_boot_intent() {
     );
     assert!(!annotations.contains_key(SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION));
 }
+
+#[test]
+fn host_cpu_compatibility_is_ignored_when_placement_gate_is_off() {
+    assert_eq!(
+        parse_host_cpu_compatibility_for_gate(false, "not-valid-compat-entry").unwrap(),
+        pplx_space_host_cpu::HostCpuCompatibility::default(),
+    );
+    assert!(matches!(
+        parse_host_cpu_compatibility_for_gate(true, "not-valid-compat-entry"),
+        Err(SandboxPodConfigError::HostCpuCompatibility(_))
+    ));
+}

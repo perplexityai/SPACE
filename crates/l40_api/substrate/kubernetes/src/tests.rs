@@ -9660,8 +9660,30 @@ mod kubernetes_tests {
         ));
         let crowded =
             substrate_with_node_cache_and_config(&crowded_nodes, true, tainted_ready_config);
-        let crowded_shortlist =
-            crowded.restore_node_shortlist(SandboxId::new(), "skylake-b", None, None, &excluded);
+        let crowded_sandbox_id = (1u128..=10_000)
+            .map(|seed| SandboxId::from_uuid(Uuid::from_u128(seed)))
+            .find(|&sid| {
+                !crowded
+                    .restore_node_shortlist(sid, "skylake-b", None, None, &[])
+                    .iter()
+                    .any(|node| node == "cascade-lake-usable")
+            })
+            .expect("deterministic SandboxId places cascade-lake-usable past the 63-slot cap");
+        let unfiltered_shortlist =
+            crowded.restore_node_shortlist(crowded_sandbox_id, "skylake-b", None, None, &[]);
+        assert!(
+            !unfiltered_shortlist
+                .iter()
+                .any(|node| node == "cascade-lake-usable"),
+            "precondition: unfiltered 63-slot truncation drops cascade-lake-usable"
+        );
+        let crowded_shortlist = crowded.restore_node_shortlist(
+            crowded_sandbox_id,
+            "skylake-b",
+            None,
+            None,
+            &excluded,
+        );
         assert!(
             crowded_shortlist
                 .iter()
@@ -10314,42 +10336,65 @@ mod kubernetes_tests {
 
         // Even after retention deletes the original uploader's row, the
         // surviving reupload carries the capturing execution's generation; when
-        // `sandbox_k8s_executions` shows that generation ran on another node,
-        // withhold the reuploader's live label.
+        // `sandbox_k8s_executions` shows that generation ran on another node
+        // (or the execution row itself was pruned), withhold the reuploader's
+        // live label. An unrelated execution in a different generation on
+        // another node must not veto a matching same-generation uploader.
         let pruned_orig_artifact = Uuid::now_v7();
         let pruned_reupload_snap = SnapshotId::new();
         let pruned_reupload_uri =
             "s3://space-test/suspend-snapshots/pruned-orig-reupload?region=us-east-1";
         let same_gen_snap = SnapshotId::new();
         let same_gen_uri = "s3://space-test/suspend-snapshots/same-gen-original?region=us-east-1";
+        let pruned_exec_snap = SnapshotId::new();
+        let pruned_exec_uri =
+            "s3://space-test/suspend-snapshots/pruned-exec-reupload?region=us-east-1";
         sqlx::query(sql!(
             "INSERT INTO sandbox_k8s_executions
                  (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-             VALUES ($1, 1, $2, 'default', 'cascade-lake-a', 'terminated', false)"
+             VALUES
+                 ($1, 1, $2, 'default', 'cascade-lake-a', 'terminated', false),
+                 ($1, 2, $3, 'default', 'skylake-a', 'terminated', false)"
         ))
         .bind(sandbox_id)
         .bind(format!("sbx-{sandbox_id}-gen1"))
+        .bind(format!("sbx-{sandbox_id}-gen2"))
         .execute(&db.pool)
         .await?;
-        for (snap_id, artifact_id, node_id, uri_str) in [
+        for (snap_id, artifact_id, node_id, generation, uri_str) in [
             (
                 pruned_reupload_snap,
                 pruned_orig_artifact,
                 reuploader_node,
+                1i64,
                 pruned_reupload_uri,
             ),
-            (same_gen_snap, Uuid::now_v7(), capturing_node, same_gen_uri),
+            (
+                same_gen_snap,
+                Uuid::now_v7(),
+                capturing_node,
+                1i64,
+                same_gen_uri,
+            ),
+            (
+                pruned_exec_snap,
+                Uuid::now_v7(),
+                reuploader_node,
+                99i64,
+                pruned_exec_uri,
+            ),
         ] {
             sqlx::query(sql!(
                 "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
                      local_artifact_id, artifact_kind, artifact_origin, source_node_id, generation)
                  VALUES ($1, $2, 'full', 'ready', NOW(),
-                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4, 1)"
+                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4, $5)"
             ))
             .bind(snap_id)
             .bind(sandbox_id)
             .bind(artifact_id)
             .bind(node_id)
+            .bind(generation)
             .execute(&db.pool)
             .await?;
             sqlx::query(sql!(
@@ -10380,7 +10425,19 @@ mod kubernetes_tests {
                 .as_ref()
                 .map(HostCpu::as_str),
             Some(CASCADE_LAKE),
-            "sole uploader matching its capturing execution node keeps live-node fallback"
+            "sole uploader matching its capturing execution node keeps live-node fallback despite another generation on another node"
+        );
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(
+                    &sandbox,
+                    &portable_restore(pruned_exec_uri),
+                    None,
+                    None
+                )
+                .await?,
+            None,
+            "snapshot with a non-null generation whose execution row was pruned withholds live-node fallback"
         );
 
         // A fork backup without recorded `host_cpu` may carry another host's

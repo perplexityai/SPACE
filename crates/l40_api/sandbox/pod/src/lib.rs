@@ -539,8 +539,27 @@ pub fn parse_node_selector_labels(
     Ok(labels)
 }
 
+fn parse_host_cpu_compatibility_for_gate(
+    enabled: bool,
+    raw: &str,
+) -> Result<pplx_space_host_cpu::HostCpuCompatibility, SandboxPodConfigError> {
+    if enabled {
+        Ok(pplx_space_host_cpu::HostCpuCompatibility::parse(raw)?)
+    } else {
+        Ok(pplx_space_host_cpu::HostCpuCompatibility::default())
+    }
+}
+
 impl SandboxPodConfigValues {
     pub fn from_env() -> Result<Self, SandboxPodConfigError> {
+        let restore_host_cpu_placement_enabled = pplx_space_env_vars::env_flag_var(
+            SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV,
+            DEFAULT_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED,
+        );
+        let host_cpu_compatibility = parse_host_cpu_compatibility_for_gate(
+            restore_host_cpu_placement_enabled,
+            &env_or(SANDBOX_RESTORE_HOST_CPU_COMPATIBILITY_ENV, ""),
+        )?;
         Ok(Self {
             node_group_placement: pplx_space_env_vars::env_flag_var(
                 SANDBOX_NODE_GROUP_PLACEMENT_ENV,
@@ -585,14 +604,8 @@ impl SandboxPodConfigValues {
                     .ok()
                     .as_deref(),
             )?,
-            restore_host_cpu_placement_enabled: pplx_space_env_vars::env_flag_var(
-                SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV,
-                DEFAULT_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED,
-            ),
-            host_cpu_compatibility: pplx_space_host_cpu::HostCpuCompatibility::parse(&env_or(
-                SANDBOX_RESTORE_HOST_CPU_COMPATIBILITY_ENV,
-                "",
-            ))?,
+            restore_host_cpu_placement_enabled,
+            host_cpu_compatibility,
         })
     }
 
