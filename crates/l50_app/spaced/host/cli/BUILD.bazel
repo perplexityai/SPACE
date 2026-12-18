@@ -71,6 +71,9 @@ space_rust_test(
     rustc_env = {
         "CARGO_BIN_EXE_spaced-host": "$(rootpath :spaced-host)",
     },
+    # Starts a real guest process through the guest service, as the guest
+    # server and execution tests do; those run on the privileged executor.
+    tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/guest/process:lib",
