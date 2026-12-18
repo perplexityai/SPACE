@@ -76,15 +76,12 @@ fn write_e0_published(sandbox_dir: &Path, metadata: &SandboxArtifactMetadata) ->
     std::fs::write(sandbox_dir.join(TARGET_METADATA_NAME), &bytes).unwrap();
     bytes
 }
-
 fn assert_code<T: std::fmt::Debug>(res: Result<T, Status>, expected: Code) {
     assert_eq!(res.unwrap_err().code(), expected);
 }
-
 fn assert_precond<T: std::fmt::Debug>(res: Result<T, Status>) {
     assert_code(res, Code::FailedPrecondition);
 }
-
 fn seed_record_phase(
     layout: StagingLayout<'_>,
     disk: &AttemptDisk,
@@ -93,17 +90,15 @@ fn seed_record_phase(
     metadata: &SandboxArtifactMetadata,
 ) {
     let parent = trusted_paths::open_directory(layout.stage_parent).unwrap();
-    let stage = StageDir::open_or_create_in_parent(&parent, layout, disk.sandbox_id()).unwrap();
-    write_staged_record(
-        &stage.sandbox_stage,
-        &StagedAttemptRecord {
-            attempt_id: disk.attempt_id(),
-            clone_subvolume_uuid: clone_uuid,
-            phase,
-            metadata: metadata.clone(),
-        },
-    )
-    .unwrap();
+    let stage =
+        open_or_create_sandbox_stage(&parent, layout.expected_owner, disk.sandbox_id()).unwrap();
+    let record = StagedAttemptRecord {
+        attempt_id: disk.attempt_id(),
+        clone_subvolume_uuid: clone_uuid,
+        phase,
+        metadata: metadata.clone(),
+    };
+    write_staged_record(&stage, &record).unwrap();
 }
 
 #[test]
@@ -146,20 +141,17 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     let mut comps: Vec<_> = (0..7_000)
         .map(|i| kernel_component(format!("role-{i:05}")))
         .collect();
-    let mut cur =
-        serde_json::to_vec_pretty(&rec_for(AttemptStagePhase::Staged, edge_for(comps.clone())))
+    let staged_len = |c: &[ArtifactComponentMetadata]| {
+        serde_json::to_vec_pretty(&rec_for(AttemptStagePhase::Staged, edge_for(c.to_vec())))
             .unwrap()
-            .len() as u64;
-    while cur + 180 < MAX_METADATA_BYTES {
+            .len() as u64
+    };
+    while staged_len(&comps) + 180 < MAX_METADATA_BYTES {
         let base = comps.len();
-        let step = ((MAX_METADATA_BYTES - 180 - cur) / 140).max(1) as usize;
+        let step = ((MAX_METADATA_BYTES - 180 - staged_len(&comps)) / 140).max(1) as usize;
         comps.extend((base..base + step).map(|i| kernel_component(format!("role-{i:05}"))));
-        cur =
-            serde_json::to_vec_pretty(&rec_for(AttemptStagePhase::Staged, edge_for(comps.clone())))
-                .unwrap()
-                .len() as u64;
     }
-    let mut rem = (MAX_METADATA_BYTES - 4).saturating_sub(cur) as usize;
+    let mut rem = (MAX_METADATA_BYTES - 4).saturating_sub(staged_len(&comps)) as usize;
     for (idx, comp) in comps.iter_mut().enumerate() {
         let add = rem.min(20);
         if add == 0 {
@@ -296,19 +288,20 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
     }
 
     // Missing parent reports None/Ok; symlinked or dangling parents fail closed.
-    let missing_parent = cache.join("missing-parent");
+    let missing = cache.join("missing-parent");
+    let missing_layout = StagingLayout::for_test_root(&missing);
     assert_eq!(
-        inspect_record_phase_in(StagingLayout::for_test_root(&missing_parent), &disk).unwrap(),
+        inspect_record_phase_in(missing_layout, &disk).unwrap(),
         None
     );
-    ensure_staging_root_if_parent_exists(StagingLayout::for_test_root(&missing_parent)).unwrap();
-    assert!(!missing_parent.exists());
+    ensure_staging_root_if_parent_exists(missing_layout).unwrap();
+    assert!(!missing.exists());
 
     let empty_target = cache.join("empty-target");
     std::fs::create_dir(&empty_target).unwrap();
     for (link_name, target) in [
         ("symlink-empty-parent", empty_target.as_path()),
-        ("symlink-dangling-parent", missing_parent.as_path()),
+        ("symlink-dangling-parent", missing.as_path()),
     ] {
         let link = cache.join(link_name);
         std::os::unix::fs::symlink(target, &link).unwrap();
@@ -325,14 +318,20 @@ fn staging_crash_replay_launch_guards_and_startup_init_checks() {
 
 #[cfg(target_os = "linux")]
 struct UnmountOnDrop(PathBuf);
-
 #[cfg(target_os = "linux")]
 impl Drop for UnmountOnDrop {
     fn drop(&mut self) {
         let _ = crate::service::cleanup_helpers::unmount_if_present(&self.0);
     }
 }
-
+#[cfg(target_os = "linux")]
+struct ClearFlags(File);
+#[cfg(target_os = "linux")]
+impl Drop for ClearFlags {
+    fn drop(&mut self) {
+        let _ = rustix::fs::ioctl_setflags(&self.0, rustix::fs::IFlags::empty());
+    }
+}
 #[cfg(target_os = "linux")]
 fn bind_mount(src: &Path, dst: &Path) -> UnmountOnDrop {
     nix::mount::mount(
@@ -345,12 +344,10 @@ fn bind_mount(src: &Path, dst: &Path) -> UnmountOnDrop {
     .unwrap();
     UnmountOnDrop(dst.to_path_buf())
 }
-
 #[cfg(target_os = "linux")]
 fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
-
 #[cfg(target_os = "linux")]
 fn mode_of(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
@@ -532,29 +529,29 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     let verify = |dir: &File, uuid| verify_for_launch_in(layout, dir, &disk, uuid, &e1.execution);
 
     // 1. Separate bind mount of the same btrfs filesystem (same st_dev, different
-    // mount ID) is rejected BEFORE repairing modes, creating child dirs, or
-    // admitting a launch that can't publish via renameat.
+    // mount ID) is rejected before repairing modes, creating dirs, or admitting launch.
     {
-        let (foreign_stage, stage_root_path) =
+        let (foreign_stage, stage_root) =
             (cache.join("foreign-stage"), cache.join(STAGING_ROOT_NAME));
         std::fs::create_dir(&foreign_stage).unwrap();
         chmod(&foreign_stage, 0o2700);
-        std::fs::create_dir(&stage_root_path).unwrap();
-        let _unmount = bind_mount(&foreign_stage, &stage_root_path);
+        std::fs::create_dir(&stage_root).unwrap();
+        let _unmount = bind_mount(&foreign_stage, &stage_root);
         assert_precond(ensure_staging_root_if_parent_exists(layout));
         assert_precond(stage_in(layout, &sandbox, &disk, clone_uuid, &e1));
         assert_precond(inspect_record_phase_in(layout, &disk));
         assert_eq!(mode_of(&foreign_stage), 0o2700);
         assert!(!foreign_stage.join(SANDBOX).exists());
         drop(_unmount);
-        std::fs::remove_dir(&stage_root_path).unwrap();
-        std::fs::remove_dir(&foreign_stage).unwrap();
+        for d in [&stage_root, &foreign_stage] {
+            std::fs::remove_dir(d).unwrap();
+        }
     }
     {
-        let bind_mount_dir = cache.join("separate-bind-mount");
-        std::fs::create_dir(&bind_mount_dir).unwrap();
-        let _unmount = bind_mount(&sandbox_dir, &bind_mount_dir);
-        let bind_sandbox = trusted_paths::open_directory(&bind_mount_dir).unwrap();
+        let bind_dir = cache.join("separate-bind-mount");
+        std::fs::create_dir(&bind_dir).unwrap();
+        let _unmount = bind_mount(&sandbox_dir, &bind_dir);
+        let bind_sandbox = trusted_paths::open_directory(&bind_dir).unwrap();
         assert_precond(stage_in(layout, &bind_sandbox, &disk, clone_uuid, &e1));
         assert!(!cache.join(STAGING_ROOT_NAME).exists());
         stage_in(layout, &sandbox, &disk, clone_uuid, &e1).unwrap();
@@ -576,9 +573,9 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     let decoy_uuid = subvolume_uuid(&trusted_paths::open_directory(&decoy_path).unwrap()).unwrap();
     assert_precond(verify(&sandbox, decoy_uuid));
 
-    // 3. File- and directory-level bind mounts across staged records, exchange
-    // participants, clone rootfs.ext4, and metadata.json are all rejected before
-    // launch; after unmounting, verify_for_launch_with_clone returns the E1 fd.
+    // 3. File- and directory-level bind mounts (including a same-inode self-bind
+    // over canonical sandbox_dir after pinning) plus immutable/append-only flags
+    // on metadata.json or sandbox_dir are rejected before launch.
     let launch = || verify_for_launch_with_clone(layout, &sandbox, &disk, &e1.execution);
     let assert_launch_reads_e1 = || {
         let (_profile, mut rootfs) = launch().unwrap();
@@ -588,10 +585,8 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     };
     assert_launch_reads_e1();
 
-    let staged_file = cache
-        .join(STAGING_ROOT_NAME)
-        .join(SANDBOX)
-        .join(format!("{ATTEMPT}.json"));
+    let stage_sbx = cache.join(STAGING_ROOT_NAME).join(SANDBOX);
+    let staged_file = stage_sbx.join(staged_file_name(disk.attempt_id()));
     let foreign_record = cache.join("foreign-record.json");
     std::fs::copy(&staged_file, &foreign_record).unwrap();
     chmod(&foreign_record, 0o600);
@@ -600,14 +595,30 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         assert_precond(inspect_record_phase_in(layout, &disk));
         assert_precond(launch());
     }
+    {
+        let _unmount = bind_mount(&sandbox_dir, &sandbox_dir);
+        assert_precond(stage_in(layout, &sandbox, &disk, clone_uuid, &e1));
+        assert_precond(launch());
+    }
+    let meta_path = sandbox_dir.join(TARGET_METADATA_NAME);
     for (src, dst) in [
         (snapshots_path.as_path(), snapshots_path.as_path()),
         (instance_path.as_path(), instance_path.as_path()),
         (clone_path.as_path(), clone_path.as_path()),
         (&instance_path.join(ROOTFS), &clone_path.join(ROOTFS)),
-        (&foreign_record, &sandbox_dir.join(TARGET_METADATA_NAME)),
+        (&foreign_record, &meta_path),
     ] {
         let _unmount = bind_mount(src, dst);
+        assert_precond(launch());
+    }
+    use rustix::fs::IFlags;
+    for (target, flag) in [
+        (File::open(&meta_path).unwrap(), IFlags::IMMUTABLE),
+        (File::open(&meta_path).unwrap(), IFlags::APPEND),
+        (sandbox.try_clone().unwrap(), IFlags::IMMUTABLE),
+    ] {
+        rustix::fs::ioctl_setflags(&target, flag).unwrap();
+        let _clear = ClearFlags(target);
         assert_precond(launch());
     }
     std::fs::remove_file(&foreign_record).unwrap();
