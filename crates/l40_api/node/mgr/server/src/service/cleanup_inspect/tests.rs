@@ -1042,14 +1042,21 @@ fn cgroup_only_inspect_reports_each_jailer_cgroup_file_in_its_own_field() {
 async fn cleanup_keeps_the_instance_when_the_attempt_level_is_refused() {
     use super::attempt_namespace::AttemptRoot;
     use nix::mount::{MntFlags, MsFlags, mount, umount2};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
-    // Only the fixture's own cache root, never a node's.
+    // Only the cache root ci/scripts/with-nocow-test-filesystem.sh mounts
+    // from its fresh filesystem, never a node's.
     let Some(fixture) = crate::device_backing::tests::btrfs_fixture_dir() else {
         return;
     };
+    let same =
+        |a: &std::fs::Metadata, b: &std::fs::Metadata| a.dev() == b.dev() && a.ino() == b.ino();
+    let fresh = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR")
+        .and_then(|fresh| std::fs::metadata(fresh).ok());
+    let cache = std::fs::metadata(pplx_space_host_layout::paths::SPACE_CACHE_DIR).ok();
     assert!(
-        fixture.starts_with(pplx_space_host_layout::paths::SPACE_CACHE_DIR),
-        "needs ci/scripts/with-nocow-test-filesystem.sh's /space/cache"
+        matches!((&fresh, &cache), (Some(fresh), Some(cache)) if same(fresh, cache)),
+        "needs the /space/cache that ci/scripts/with-nocow-test-filesystem.sh mounts"
     );
     let elsewhere = tempfile::tempdir_in(&fixture).unwrap();
     for case in ["record", "untrusted", "mounted", "plain"] {
