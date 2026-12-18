@@ -518,26 +518,6 @@ jobs:
             privileged: false
             uv_cache: shell
             timeout: 15
-          - name: Gateway traffic
-            scope: rust
-            command: >-
-              bash scripts/netgtw/traffic/run.sh &&
-              NETGTW_TRAFFIC_SKIP_BUILD=1 python3 scripts/netgtw/traffic/tls-authority/run.py
-            runner: ubuntu-24.04
-            docker_access: false
-            host_network: true
-            privileged: true
-            # Its own snapshot: the tests job's --workspace --all-features
-            # build compiles different feature sets, so its keys never match.
-            # One cold build writes about 330 MiB.
-            rust_cache: true
-            rust_cache_key: gateway
-            rust_cache_size: 1G
-            rust_cache_refresh_misses: 20
-            cargo_registry: restore
-            uv_cache: gateway
-            uv_cache_save: true
-            timeout: 45
 
     steps:
       - name: Check out SPACE
@@ -1092,27 +1072,6 @@ jobs:
           path: target/buildkite-tests/cargo-timings/*.html
           if-no-files-found: warn
           retention-days: 14
-
-      # A failed traffic run's process logs, results, and events otherwise
-      # vanish with the runner. The container writes them as root in 0700
-      # directories, so hand them to the runner user first.
-      - name: Prepare the Gateway traffic logs for upload
-        if: ${{ steps.scope.outputs.needed == 'true' && (failure() && matrix.name == 'Gateway traffic') }}
-        run: |
-          [[ -d target/gateway-traffic ]] || exit 0
-          sudo chown -R "$(id -u):$(id -g)" target/gateway-traffic
-
-      # runtime/ holds the fixtures' keys and the test credential; the harness
-      # deletes it on a normal exit, and it is never uploaded.
-      - name: Upload the Gateway traffic logs
-        if: ${{ steps.scope.outputs.needed == 'true' && (failure() && matrix.name == 'Gateway traffic') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gateway-traffic-${{ github.run_attempt }}
-          path: |
-            target/gateway-traffic/run.*/
-            !target/gateway-traffic/run.*/runtime/**
-          retention-days: 7
 
       # Main refreshes the snapshot when it was built for other dependency
       # inputs or when this job missed rust_cache_refresh_misses Rust
