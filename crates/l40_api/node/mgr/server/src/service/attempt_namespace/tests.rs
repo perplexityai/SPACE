@@ -276,10 +276,11 @@ fn a_separate_subvolume_or_mount_at_any_level_is_refused() {
     std::fs::remove_dir(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
     btrfs::create(&sandboxes, SANDBOX.as_ref()).unwrap();
     refused(root.create(&id));
-    // Refused after creating the levels it could verify, never using them.
-    assert!(namespace(&top).join(SANDBOX).is_dir());
+    // Refused before anything is made.
+    assert!(!namespace(&top).exists());
     artifact_fs::remove_at(&sandboxes, SANDBOX.as_ref()).unwrap();
     std::fs::create_dir(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
+    root.create(&id).unwrap();
     root.open(&id).unwrap().attempts.unwrap();
 
     // The sandbox level as its own subvolume.
