@@ -1105,7 +1105,7 @@ pub(super) fn controller_error(err: ControllerError) -> E2bApiError {
             .with_classification(ResponseOrigin::Node, ResponseKind::Timeout);
     }
     let raw_message = err.to_string();
-    if is_quarantined_terminal_restore_conflict(status, &raw_message) {
+    if is_quarantined_terminal_conflict(status, &raw_message) {
         return E2bApiError::sandbox_quarantined();
     }
     if is_sandbox_not_running_error(status, &raw_message) {
@@ -1168,9 +1168,22 @@ fn is_failed_terminal_restore_conflict(status: StatusCode, message: &str) -> boo
         && message.eq_ignore_ascii_case("sandbox cannot be restored while lifecycle is failed")
 }
 
-fn is_quarantined_terminal_restore_conflict(status: StatusCode, message: &str) -> bool {
-    status == StatusCode::CONFLICT
-        && message.eq_ignore_ascii_case("sandbox cannot be restored while lifecycle is quarantined")
+fn is_quarantined_terminal_conflict(status: StatusCode, message: &str) -> bool {
+    if status != StatusCode::CONFLICT {
+        return false;
+    }
+    let normalized = message.trim().to_ascii_lowercase();
+    [
+        "sandbox cannot be restored while lifecycle is ",
+        "sandbox cannot be woken while lifecycle is ",
+        "sandbox cannot be recovered while lifecycle is ",
+    ]
+    .into_iter()
+    .any(|prefix| {
+        normalized
+            .strip_prefix(prefix)
+            .is_some_and(|lifecycle| lifecycle.trim() == "quarantined")
+    })
 }
 
 fn is_sandbox_not_running_error(status: StatusCode, message: &str) -> bool {

@@ -6812,6 +6812,11 @@ async fn quarantined_terminal_state_control_plane_routes_return_sandbox_quaranti
             .await?;
         insert_connect_route_observed_state(&db.pool, id, worker_node, "started").await?;
     }
+    set_sandbox_lifecycle(&db.pool, resume_policy_sandbox_id, " Quarantined ").await?;
+    let resume_policy_before =
+        pplx_space_sandbox_store::auto_lifecycle_policy(&db.pool, resume_policy_sandbox_id)
+            .await?
+            .ok_or("seeded sandbox has an auto_lifecycle policy")?;
     let org = seed_organization(&db.pool).await?;
     let state = AppState::from_pool(db.pool.clone()).await?;
     let app = e2b_api_routes()
@@ -6903,6 +6908,14 @@ async fn quarantined_terminal_state_control_plane_routes_return_sandbox_quaranti
         )
         .await;
     }
+    let resume_policy_after =
+        pplx_space_sandbox_store::auto_lifecycle_policy(&db.pool, resume_policy_sandbox_id)
+            .await?
+            .ok_or("seeded sandbox still has an auto_lifecycle policy")?;
+    assert_eq!(
+        resume_policy_after, resume_policy_before,
+        "rejected resume on a quarantined sandbox must not persist a timeout policy update"
+    );
     Ok(())
 }
 
