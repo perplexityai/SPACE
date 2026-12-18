@@ -289,26 +289,16 @@ fn a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged() {
 fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
     use super::super::encrypted_attempt::Backings;
     let Some(fx) = Fixture::new() else { return };
-    let on_clone = fx.make_clone().unwrap();
-    let (inst, clone) = (
-        file_identity(&fx.dir("instance"), ROOTFS).unwrap().unwrap(),
-        on_clone,
-    );
+    let clone = fx.make_clone().unwrap();
+    let inst = file_identity(&fx.dir("instance"), ROOTFS).unwrap().unwrap();
     let call = |b| discard_in_booted(&fx.sandbox, &fx.disk, || Ok(Some(b)), || Ok(true));
-    let cow_on_clone = BootedFiles::Composite(Backings {
-        origin: inst,
-        cow: clone,
-    });
-    refused(call(cow_on_clone), "PENDING_BOOTED");
+    let comp = |origin, cow| BootedFiles::Composite(Backings { origin, cow });
+    refused(call(comp(inst, clone)), "PENDING_BOOTED");
     let other_dev = [1, 2, 3]
         .into_iter()
         .find(|&d| d != inst.0 && d != clone.0)
         .unwrap();
-    let cow_elsewhere = BootedFiles::Composite(Backings {
-        origin: inst,
-        cow: (other_dev, 1),
-    });
-    refused(call(cow_elsewhere), "RUNNING");
+    refused(call(comp(inst, (other_dev, 1))), "RUNNING");
     assert!(discard_in(&fx.sandbox, &fx.disk, Some(inst), true).unwrap());
     assert!(!fx.clone_path().exists());
     assert_eq!(bytes(&fx.root.join("instance")), b"E0");
@@ -318,13 +308,14 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
 #[test]
 fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
     let temp = tempfile::tempdir().unwrap();
-    let sandbox = File::open(temp.path()).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let sandbox = File::open(&root).unwrap();
     let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
     assert!(!discard_in(&sandbox, &disk, None, true).unwrap());
-    std::fs::create_dir(temp.path().join("snapshots")).unwrap();
+    std::fs::create_dir(root.join("snapshots")).unwrap();
     assert!(!discard_in(&sandbox, &disk, None, false).unwrap());
-    let (bad_jail, gone) = (temp.path().join("bad-jail"), temp.path().join("gone"));
+    let (bad_jail, gone) = (root.join("bad-jail"), root.join("gone"));
     std::fs::write(&bad_jail, "").unwrap();
-    assert!(!discard_at(temp.path(), &bad_jail, &disk, || unreachable!()).unwrap());
+    assert!(!discard_at(&root, &bad_jail, &disk, || unreachable!()).unwrap());
     assert!(!discard_at(&gone, &bad_jail, &disk, || unreachable!()).unwrap());
 }

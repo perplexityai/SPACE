@@ -394,17 +394,16 @@ pub(crate) fn loop_backing_with_rdev(
     expected_rdev: u64,
 ) -> io::Result<Option<(u64, u64)>> {
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let file = File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(flags)
         .open(device)?;
     let stat = nix::sys::stat::fstat(&file).map_err(io::Error::from)?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFBLK || stat.st_rdev != expected_rdev {
         return Err(io::Error::other(format!(
-            "loop node {} doesn't match expected device {}:{}",
-            device.display(),
-            nix::sys::stat::major(expected_rdev),
-            nix::sys::stat::minor(expected_rdev),
+            "loop node {} doesn't match expected rdev {expected_rdev:#x}",
+            device.display()
         )));
     }
     loop_backing_of(&file)
