@@ -722,6 +722,7 @@ async fn closed_attempt_disk_gate_refuses_launch_disk_source_without_fallback() 
 #[cfg(target_os = "linux")]
 mod privileged_btrfs {
     use std::fs;
+    use std::io::Write as _;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -777,21 +778,20 @@ mod privileged_btrfs {
             );
             return;
         }
+        // Overmounting `/space` with a private tmpfs would hide a `TMPDIR` under
+        // `/space` from nested `tempfile` callers such as `service_for_unit_tests`.
+        let temp_root = std::env::temp_dir();
+        let canonical_temp = fs::canonicalize(&temp_root).unwrap_or(temp_root);
+        assert!(
+            !canonical_temp.starts_with("/space"),
+            "TMPDIR must be outside /space for privileged continuity tests (got {})",
+            canonical_temp.display()
+        );
         let cache_temp = tempfile::tempdir_in(btrfs_root).unwrap();
         let cache_backing = cache_temp.path().canonicalize().unwrap();
-        // Stage outside `/space` (even when `TMPDIR` points under `/space`) and keep
-        // ownership in the joining parent so the directory is always cleaned up after
-        // the namespace thread exits, even on panic.
-        let stage_parent = {
-            let candidate = std::env::temp_dir();
-            let canonical = fs::canonicalize(&candidate).unwrap_or(candidate);
-            if canonical.starts_with("/space") {
-                PathBuf::from("/tmp")
-            } else {
-                canonical
-            }
-        };
-        let stage_temp = tempfile::tempdir_in(&stage_parent).unwrap();
+        // Keep staging-dir ownership in the joining parent so the directory is
+        // always cleaned up after the namespace thread exits, even on panic.
+        let stage_temp = tempfile::tempdir_in(&canonical_temp).unwrap();
         let stage_path = stage_temp.path().canonicalize().unwrap();
         assert!(
             !stage_path.starts_with("/space"),
@@ -814,10 +814,16 @@ mod privileged_btrfs {
         let cache_cleanup = cache_temp.close();
         if let Err(payload) = result {
             if let Err(err) = stage_cleanup {
-                eprintln!("cleanup staging tempdir after panic failed: {err}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "cleanup staging tempdir after panic failed: {err}"
+                );
             }
             if let Err(err) = cache_cleanup {
-                eprintln!("cleanup cache tempdir after panic failed: {err}");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "cleanup cache tempdir after panic failed: {err}"
+                );
             }
             std::panic::resume_unwind(payload);
         }
