@@ -1282,7 +1282,7 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         intent: RestoreIntent,
-    ) -> Result<ActivationCompletion, SubstrateError> {
+    ) -> Result<pplx_space_substrate::RestoreExecutionOutcome, SubstrateError> {
         let mut unstarted_live = UnstartedLiveHandoffGuard::new(&intent.charge);
         let target_state = intent.target.state();
         if !options.blocking {
@@ -1351,7 +1351,11 @@ impl KubernetesSubstrate {
                     {
                         UserRestoreJoin::Completed(_) => {
                             unstarted_live.disarm();
-                            return Ok(ActivationCompletion::Joined);
+                            return Ok(
+                                pplx_space_substrate::RestoreExecutionOutcome::from_completion(
+                                    ActivationCompletion::Joined,
+                                ),
+                            );
                         }
                         UserRestoreJoin::Claimable => {
                             crate::metrics::sandbox::api::restore_claim_lap(
@@ -1370,7 +1374,11 @@ impl KubernetesSubstrate {
                         .is_some()
                     {
                         unstarted_live.disarm();
-                        return Ok(ActivationCompletion::Joined);
+                        return Ok(
+                            pplx_space_substrate::RestoreExecutionOutcome::from_completion(
+                                ActivationCompletion::Joined,
+                            ),
+                        );
                     }
                     return Err(err);
                 }
@@ -1424,7 +1432,10 @@ impl KubernetesSubstrate {
                 RestoreClaimHandling::preclaimed_with_cleanup(restore_claim),
             )
             .await?;
-        Ok(activation.completion)
+        Ok(pplx_space_substrate::RestoreExecutionOutcome {
+            completion: activation.completion,
+            effective_shape: activation.effective_shape,
+        })
     }
 
     pub(super) async fn wake_execution_with_metric_identity(
@@ -2043,6 +2054,7 @@ impl KubernetesSubstrate {
         // restore. The caller then joins that re-drive below rather than
         // failing.
         let restore_taken_over = AtomicBool::new(false);
+        let mut applied = None;
         let wait = async {
             let restore_plan = if target_state == SandboxLifecycle::Stopped {
                 Some(self.stopped_evacuation_restore_plan(&sandbox).await?)
@@ -2557,16 +2569,17 @@ impl KubernetesSubstrate {
                 .emit_with(sandbox_template_event_details(
                     &sandbox,
                     restore_storage_uri,
-                    wake_outcome.effective_shape.record(details),
+                    wake_outcome.record(details),
                 ));
             };
             if wake_outcome.dispatch.was_dispatched() && wake_outcome.landed {
                 emit_wake_completed(false);
             }
 
+            applied = wake_outcome.effective_shape;
             let binding = match target_state {
-                SandboxLifecycle::Started => {
-                    self.poll_until_command_ready(
+                SandboxLifecycle::Started => self
+                    .poll_ready_with_shape(
                         sandbox_id,
                         metric_identity,
                         timeout.min(remaining_ready_window(phase_deadline)),
@@ -2580,7 +2593,10 @@ impl KubernetesSubstrate {
                         None,
                     )
                     .await
-                }
+                    .map(|(binding, ready)| {
+                        applied = ready.or(applied);
+                        binding
+                    }),
                 SandboxLifecycle::Paused => {
                     // Wake RPC's blocking=true already gates on
                     // snapshot-load completion; build the binding from
@@ -2891,6 +2907,10 @@ impl KubernetesSubstrate {
                 )
                 .emit_with(
                     SandboxEventDetails::default()
+                        .effective_shape(
+                            applied.and_then(|s| s.vcpu),
+                            applied.and_then(|s| s.memory_mib),
+                        )
                         .reason("restore_owner_completed")
                         .with_from_state("restoring")
                         .with_to_state("started"),
@@ -2903,7 +2923,7 @@ impl KubernetesSubstrate {
                 ),
             }
         }
-        result.map(|(binding, _)| ExecutionActivation::owned(binding))
+        result.map(|(binding, _)| ExecutionActivation::owned(binding).with_effective_shape(applied))
     }
 }
 

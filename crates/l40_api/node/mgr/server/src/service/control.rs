@@ -115,6 +115,11 @@ impl NodeManagerService {
         }
         self.runtime_supervisor
             .update_cgroup(pplx_space_node_runtime_core::proto::UpdateCgroupRequest {
+                memory_headroom_guest_mib_per_mib: Some(
+                    self.sandbox_cgroup_config
+                        .memory_headroom_guest_mib_per_mib
+                        .map_or(0, std::num::NonZeroU64::get),
+                ),
                 execution_id: req
                     .execution_fence
                     .as_ref()

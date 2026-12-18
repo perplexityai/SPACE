@@ -1153,7 +1153,7 @@ impl SubstrateAdapter for Substrate {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         charge: RecoveryCharge,
-    ) -> Result<ActivationCompletion, SubstrateError> {
+    ) -> Result<pplx_space_substrate::RestoreExecutionOutcome, SubstrateError> {
         match &self.inner {
             Inner::Direct(substrate) => {
                 Box::pin(substrate.restore_execution(metric_identity, sandbox_id, options, charge))
@@ -1514,7 +1514,7 @@ impl SubstrateAdapter for Substrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
         match &self.inner {
             Inner::Direct(substrate) => {
                 Box::pin(substrate.prepare_pooled_execution(

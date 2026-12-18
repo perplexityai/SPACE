@@ -2994,6 +2994,9 @@ impl SandboxManagerService {
                 },
             )?;
         }
+        let applied = super::tail_support::live_shape(id, None);
+        let effective_shape =
+            super::tail_support::effective_shape(applied.and_then(|s| s.vcpu), Some(mem_mib));
         drop(activation_fence);
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
@@ -3010,7 +3013,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: Some(vcpu),
             memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
-            guest_vcpu: Some(vcpu),
+            guest_vcpu: effective_shape.and_then(|s| s.vcpu),
             guest_memory_mib: Some(mem_mib),
             has_netns_path: has_netns,
             execution: &resolved_execution_metadata,
@@ -3090,7 +3093,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
-            effective_shape: super::tail_support::effective_shape(Some(vcpu), Some(mem_mib)),
+            effective_shape,
         }))
     }
 }

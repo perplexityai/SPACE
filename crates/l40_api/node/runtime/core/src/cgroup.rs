@@ -273,17 +273,23 @@ impl CgroupLimits {
     /// Recover the integer CPU budget from the exact limits passed to jailer.
     /// This is a scheduling ceiling, not a statement about guest topology.
     pub fn cpu_budget(&self) -> Result<VcpuCount, CgroupUpdateError> {
-        let invalid = || CgroupUpdateError::Invalid("invalid resolved launch CPU budget".into());
-        let (quota, period) = self.cpu_max.split_once(' ').ok_or_else(invalid)?;
-        let quota: u64 = quota.parse().map_err(|_| invalid())?;
-        let period: u64 = period.parse().map_err(|_| invalid())?;
-        if period == 0 || !quota.is_multiple_of(period) {
-            return Err(invalid());
-        }
-        let count = u32::try_from(quota / period).map_err(|_| invalid())?;
-        VcpuCount::try_from_u32(count).map_err(|_| invalid())
+        parse_cpu_budget(&self.cpu_max)
     }
+}
 
+fn parse_cpu_budget(cpu_max: &str) -> Result<VcpuCount, CgroupUpdateError> {
+    let invalid = || CgroupUpdateError::Invalid("invalid resolved launch CPU budget".into());
+    let (quota, period) = cpu_max.split_once(' ').ok_or_else(invalid)?;
+    let quota: u64 = quota.parse().map_err(|_| invalid())?;
+    let period: u64 = period.parse().map_err(|_| invalid())?;
+    if period == 0 || !quota.is_multiple_of(period) {
+        return Err(invalid());
+    }
+    let count = u32::try_from(quota / period).map_err(|_| invalid())?;
+    VcpuCount::try_from_u32(count).map_err(|_| invalid())
+}
+
+impl CgroupLimits {
     /// Build limits from LaunchJailer request fields.
     pub fn from_request(
         vcpu_count: Option<u32>,
@@ -642,17 +648,63 @@ fn cpu_quota_is_nonincreasing_at(
     Ok(u128::from(vcpu_count) * u128::from(period) <= u128::from(quota))
 }
 
+/// Independent observations: an unreadable or unlimited controller tells us
+/// nothing about the other controller. Never fall back to the launch budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedResources {
+    pub vcpu: Option<u32>,
+    pub memory_mib: Option<u32>,
+}
+
+fn guest_mib(limit_mib: u64, scale: Option<u64>) -> Option<u32> {
+    u32::try_from(sandbox_guest_memory_max_scaled_mib(
+        limit_mib,
+        DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        NonZeroU64::new(scale?),
+    )?)
+    .ok()
+    .filter(|n| *n > 0)
+}
+
+pub fn applied_resources(path: &Path, recorded_guest_mib: Option<u64>) -> AppliedResources {
+    let vcpu = fs::read_to_string(path.join("cpu.max"))
+        .ok()
+        .and_then(|v| parse_cpu_budget(v.trim()).ok())
+        .map(|n| n.get().get());
+    let memory_mib = fs::read_to_string(path.join("memory.max"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|bytes| bytes.is_multiple_of(MIB_BYTES))
+        // A larger limit could be scaled overhead or a live resize. Without
+        // the write-time policy we cannot distinguish them from memory.max.
+        .and_then(|bytes| (bytes / MIB_BYTES).checked_sub(DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB))
+        .filter(|guest| Some(*guest) == recorded_guest_mib)
+        .and_then(|guest| u32::try_from(guest).ok());
+    AppliedResources { vcpu, memory_mib }
+}
+
+/// Deltas, not replacements: a later write can fail even if this one landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedLimit {
+    Vcpu(u32),
+    GuestMemoryMib(Option<u32>),
+}
+
 pub fn update_firecracker_cgroup(
     sandbox_id: &str,
     vcpu_count: Option<u32>,
     memory_mib: Option<u64>,
     pids_max: Option<u32>,
+    headroom_scale: Option<u64>,
+    record: impl FnMut(std::time::Instant, AppliedLimit),
 ) -> Result<(), CgroupUpdateError> {
-    update_cgroup_at(
+    apply_limits(
         &jailer_cgroup_path(sandbox_id),
         vcpu_count,
         memory_mib,
         pids_max,
+        headroom_scale,
+        record,
     )
 }
 
@@ -683,11 +735,30 @@ fn update_cgroup_cpu_weight_at(
     write_cgroup_file_typed(cgroup_path, "cpu.weight", &weight.to_string())
 }
 
+#[cfg(test)]
 fn update_cgroup_at(
     cgroup_path: &Path,
     vcpu_count: Option<u32>,
     memory_mib: Option<u64>,
     pids_max: Option<u32>,
+) -> Result<(), CgroupUpdateError> {
+    apply_limits(
+        cgroup_path,
+        vcpu_count,
+        memory_mib,
+        pids_max,
+        None,
+        |_, _| {},
+    )
+}
+
+fn apply_limits(
+    cgroup_path: &Path,
+    vcpu_count: Option<u32>,
+    memory_mib: Option<u64>,
+    pids_max: Option<u32>,
+    headroom_scale: Option<u64>,
+    mut record: impl FnMut(std::time::Instant, AppliedLimit),
 ) -> Result<(), CgroupUpdateError> {
     validate_cgroup_update(vcpu_count, memory_mib, pids_max)?;
     if !cgroup_path.exists() {
@@ -701,11 +772,16 @@ fn update_cgroup_at(
     if let Some(vcpu_count) = vcpu_count {
         let cpu_max = format!("{} 100000", vcpu_count as u64 * 100_000);
         write_cgroup_file_typed(cgroup_path, "cpu.max", &cpu_max)?;
+        record(std::time::Instant::now(), AppliedLimit::Vcpu(vcpu_count));
     }
 
     if let Some(memory_mib) = memory_mib {
         let memory_bytes = memory_mib * MIB_BYTES;
         write_cgroup_file_typed(cgroup_path, "memory.max", &memory_bytes.to_string())?;
+        record(
+            std::time::Instant::now(),
+            AppliedLimit::GuestMemoryMib(guest_mib(memory_mib, headroom_scale)),
+        );
     }
 
     if let Some(pids_max) = pids_max {

@@ -1180,6 +1180,7 @@ pub(crate) mod service_tests {
             "resume_response_route_identity_wire_encoding",
             hex::encode(
                 ResumeResponse {
+                    effective_shape: None,
                     route_identity: Some(route_identity.clone()),
                 }
                 .encode_to_vec()

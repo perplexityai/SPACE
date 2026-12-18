@@ -10,25 +10,13 @@ pub(crate) struct SelectedWakeOutcome {
     pub(crate) landed: bool,
     pub(crate) pod_ip: Option<PodIp>,
     /// The guest shape the node reported for a landed Wake.
-    pub(crate) effective_shape: EffectiveShape,
+    pub(crate) effective_shape: Option<pplx_space_substrate::EffectiveSandboxShape>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct EffectiveShape {
-    pub(crate) vcpu: Option<u32>,
-    pub(crate) memory_mib: Option<u32>,
-}
-
-impl EffectiveShape {
-    fn from_wire(shape: Option<&pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>) -> Self {
-        shape.map_or_else(Self::default, |shape| Self {
-            vcpu: shape.vcpu,
-            memory_mib: shape.memory_mib,
-        })
-    }
-
+impl SelectedWakeOutcome {
     pub(crate) fn record(self, details: SandboxEventDetails) -> SandboxEventDetails {
-        details.effective_shape(self.vcpu, self.memory_mib)
+        let shape = self.effective_shape.unwrap_or_default();
+        details.effective_shape(shape.vcpu, shape.memory_mib)
     }
 }
 
@@ -344,7 +332,7 @@ impl KubernetesSubstrate {
                     dispatch: WakeDispatchStatus::NotDispatched,
                     landed: false,
                     pod_ip: None,
-                    effective_shape: EffectiveShape::default(),
+                    effective_shape: None,
                 },
                 route_identity,
             )),
@@ -523,7 +511,7 @@ impl KubernetesSubstrate {
                                     dispatch: WakeDispatchStatus::NotDispatched,
                                     landed: false,
                                     pod_ip: Some(pod_ip),
-                                    effective_shape: EffectiveShape::default(),
+                                    effective_shape: None,
                                 });
                             }
                             Err(error) => {
@@ -604,9 +592,10 @@ impl KubernetesSubstrate {
                                     dispatch: WakeDispatchStatus::MayHaveLanded,
                                     landed: true,
                                     pod_ip: Some(pod_ip),
-                                    effective_shape: EffectiveShape::from_wire(
-                                        response.get_ref().effective_shape.as_ref(),
-                                    ),
+                                    effective_shape:
+                                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                                            response.get_ref().effective_shape,
+                                        ),
                                 });
                             }
                             Err(error) => match classify_wake_rpc_error(&error) {
@@ -615,7 +604,7 @@ impl KubernetesSubstrate {
                                         dispatch: WakeDispatchStatus::MayHaveLanded,
                                         landed: false,
                                         pod_ip: Some(pod_ip),
-                                        effective_shape: EffectiveShape::default(),
+                                        effective_shape: None,
                                     });
                                 }
                                 WakeRpcErrorDisposition::ReadinessPoll(_) => {}
@@ -664,7 +653,7 @@ impl KubernetesSubstrate {
                         dispatch: WakeDispatchStatus::NotDispatched,
                         landed: false,
                         pod_ip: None,
-                        effective_shape: EffectiveShape::default(),
+                        effective_shape: None,
                     });
                 }
                 // An authoritative GET is intentionally required before
@@ -685,7 +674,7 @@ impl KubernetesSubstrate {
             Err(_) if probe => Ok(SelectedWakeOutcome {
                 dispatch,
                 landed: false,
-                pod_ip: last_pod_ip, effective_shape: EffectiveShape::default(),
+                pod_ip: last_pod_ip, effective_shape: None,
             }),
             Err(_) if dispatch.was_dispatched() => Err(SubstrateError::Timeout {
                 message: "required Wake did not complete within the readiness budget; sandbox-manager may still be completing the same activation".to_string(),

@@ -53,6 +53,25 @@ impl KubernetesSubstrate {
         // operations.
         template: Option<&str>,
     ) -> Result<ExecutionBinding, SubstrateError> {
+        self.poll_ready_with_shape(sandbox_id, metric_identity, ready_timeout, pod, template)
+            .await
+            .map(|(binding, _)| binding)
+    }
+
+    pub(crate) async fn poll_ready_with_shape(
+        &self,
+        sandbox_id: SandboxId,
+        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        ready_timeout: Duration,
+        pod: CommandReadyPod<'_>,
+        template: Option<&str>,
+    ) -> Result<
+        (
+            ExecutionBinding,
+            Option<pplx_space_substrate::EffectiveSandboxShape>,
+        ),
+        SubstrateError,
+    > {
         let started_at = Instant::now();
         let deadline = started_at + ready_timeout;
         let mut poll_backoff = CommandReadyPollBackoff::new(started_at, deadline);
@@ -208,7 +227,10 @@ impl KubernetesSubstrate {
                         },
                     ));
                     match timeout(probe_timeout, probe).await {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(response)) => {
+                            let shape = pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                                response.into_inner().effective_shape,
+                            );
                             record_api_wait_ready_latency(
                                 sandbox_id,
                                 metric_identity,
@@ -244,7 +266,8 @@ impl KubernetesSubstrate {
                                         route_identity,
                                         selected_pod_ip,
                                     )
-                                    .await;
+                                    .await
+                                    .map(|binding| (binding, shape));
                             }
                             let execution = self
                                 .store
@@ -253,16 +276,19 @@ impl KubernetesSubstrate {
                                 .ok_or_else(|| SubstrateError::Unavailable {
                                 message: "sandbox has no active Kubernetes execution".to_string(),
                             })?;
-                            return Ok(ExecutionBinding {
-                                execution_object_id: execution.pod_name,
-                                runtime_endpoint: Self::endpoint_for_pod_ip(
-                                    pod_ip,
-                                    self.k8s.sandbox_proxy_port,
-                                )?,
-                                execution_generation: execution_generation_to_u64(
-                                    execution.generation,
-                                )?,
-                            });
+                            return Ok((
+                                ExecutionBinding {
+                                    execution_object_id: execution.pod_name,
+                                    runtime_endpoint: Self::endpoint_for_pod_ip(
+                                        pod_ip,
+                                        self.k8s.sandbox_proxy_port,
+                                    )?,
+                                    execution_generation: execution_generation_to_u64(
+                                        execution.generation,
+                                    )?,
+                                },
+                                shape,
+                            ));
                         }
                         Ok(Err(err))
                             if err.code() == Code::FailedPrecondition
