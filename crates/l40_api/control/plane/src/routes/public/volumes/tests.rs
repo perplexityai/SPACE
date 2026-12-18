@@ -71,6 +71,7 @@ impl VolumeStore for InMemoryVolumeStore {
             let record = VolumeRecord {
                 id: PublicVolumeId::new(),
                 org_id: input.org_id,
+                owner: input.owner,
                 tenant_id: input.tenant.stored(),
                 created_by: input.created_by,
                 limit_mib: input.limit_mib,
@@ -406,13 +407,23 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
             .await?
             .expect("federated subject was materialized");
     assert_ne!(effective.org.id, org_a);
+    let (s2r, _, v2r) = post(&app, Some("ka"), "fed-k", &fed_u2).await;
+    assert_eq!(s2r, StatusCode::CREATED);
+    assert_eq!(v2r, v2);
+
+    let named = |subject: &str| {
+        VolumeOwner::FederatedIdentity(FederatedOwner {
+            issuer: "test-issuer".parse().unwrap(),
+            org_id: upstream_org.parse().unwrap(),
+            subject_id: subject.parse().unwrap(),
+        })
+    };
     let entries = store.entries.lock().expect("lock");
-    for (body, expected_org) in [
-        (&ba, org_a),
-        (&bb, org_b),
-        (&v1, effective.org.id),
-        (&v1r, effective.org.id),
-        (&v2, effective.org.id),
+    for (body, expected_org, owner) in [
+        (&ba, org_a, VolumeOwner::Local),
+        (&bb, org_b, VolumeOwner::Local),
+        (&v1, effective.org.id, named("123")),
+        (&v2, effective.org.id, named("456")),
     ] {
         assert!(body.get("tenant_id").is_none());
         let (key, (_, record)) = entries
@@ -421,12 +432,40 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
             .expect("stored volume");
         assert_eq!(key.0, expected_org);
         assert_eq!(record.org_id, expected_org);
+        assert_eq!(record.owner, owner);
         assert_eq!(record.tenant_id, None);
     }
     assert_eq!(v1["created_by"], json!("123"));
     assert_eq!(v1r, v1);
     assert_eq!(v2["created_by"], json!("456"));
     assert_ne!(v1["id"], v2["id"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_volume_requires_an_asserted_owner_in_a_federated_org() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let owner = crate::federated_identity::FederatedOwner {
+        issuer: "test-issuer".parse()?,
+        org_id: "test-org".parse()?,
+        subject_id: "123".parse()?,
+    };
+    let effective = crate::federated_identity::materialize_owner(
+        &pplx_space_postgres_pool::Db::from(db.pool.clone()),
+        &owner,
+    )
+    .await?;
+    seed_key(&db, effective.org_id, "local-only", false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+    let (status, _, error) = post(&app, Some("local-only"), "no-owner", &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error["code"], "forbidden");
+    assert_eq!(
+        error["message"],
+        "federated volume creation requires an asserted owner"
+    );
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

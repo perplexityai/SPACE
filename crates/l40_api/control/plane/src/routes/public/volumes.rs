@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::error::PublicApiError;
 use crate::{
+    federated_identity::FederatedOwner,
     middleware::auth::{AuthFederatedOwner, AuthOrg},
     public_operations::HttpOperationMethod,
     routes::{AppState, mirror},
@@ -57,10 +58,17 @@ impl<'de> Deserialize<'de> for CreateVolumeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeOwner {
+    Local,
+    FederatedIdentity(FederatedOwner),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeRecord {
     pub id: PublicVolumeId,
     pub org_id: OrgId,
-    // Caller-supplied attribution only; ownership and replay use the effective org.
+    pub owner: VolumeOwner,
+    // Neither tenant nor creator attribution grants access.
     pub tenant_id: Option<Uuid>,
     pub created_by: Option<String>,
     pub limit_mib: u64,
@@ -103,6 +111,7 @@ impl VolumeResponse {
 #[derive(Debug, Clone)]
 pub struct CreateVolumeStoreInput {
     pub org_id: OrgId,
+    pub owner: VolumeOwner,
     pub tenant: Tenant,
     pub method: &'static str,
     pub path: &'static str,
@@ -147,11 +156,17 @@ pub(super) async fn create_volume(
         return Err(PublicApiError::not_found("route not found"));
     };
 
-    let created_by =
-        federated_owner.map(|Extension(AuthFederatedOwner(owner))| owner.subject_id.to_string());
+    let (owner, created_by) = match federated_owner {
+        Some(Extension(AuthFederatedOwner(owner))) => {
+            let subject = owner.subject_id.to_string();
+            (VolumeOwner::FederatedIdentity(owner), Some(subject))
+        }
+        None => (VolumeOwner::Local, None),
+    };
 
     let input = CreateVolumeStoreInput {
         org_id: org.id,
+        owner,
         tenant,
         method: HttpOperationMethod::Post.as_str(),
         path: native::CREATE_VOLUME.path(),
