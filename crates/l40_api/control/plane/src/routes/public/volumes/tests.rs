@@ -118,7 +118,7 @@ async fn seed_key(
     org_id: OrgId,
     raw_key: &str,
     trusted_fed: bool,
-) -> TestDbResult<()> {
+) -> TestDbResult<UserId> {
     let creator = UserId::new();
     users::create_user(
         &db.pool,
@@ -153,7 +153,7 @@ async fn seed_key(
         .execute(&db.pool)
         .await?;
     }
-    Ok(())
+    Ok(creator)
 }
 
 async fn build_app(
@@ -535,6 +535,62 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
     assert_eq!(v1r, v1);
     assert_eq!(v2["created_by"], json!("456"));
     assert_ne!(v1["id"], v2["id"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn volume_routes_reject_a_native_service_key_without_an_actor() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(Uuid::from_u128(2));
+    let key = "volume-service";
+    let creator = seed_key(&db, org, key, false).await?;
+    // Deleting the creator leaves the key valid but no user to act for.
+    assert!(users::delete_user(&db.pool, creator).await?);
+    assert!(
+        users::list_organization_users(&db.pool, org)
+            .await?
+            .is_empty()
+    );
+
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::All);
+    state.volume_store = Some(store.clone());
+    let app = crate::routes::public_api_router(state.clone()).with_state(state);
+    let id = PublicVolumeId::new();
+    for prefix in ["/v1", "/api/v1"] {
+        let collection = format!("{prefix}/volumes");
+        let resource = format!("{collection}/{id}");
+        for (method, path, idem, body) in [
+            (
+                Method::POST,
+                &collection,
+                Some("create"),
+                Some(r#"{"limit_mib":1}"#),
+            ),
+            (Method::GET, &resource, None, None),
+            (Method::HEAD, &resource, None, None),
+        ] {
+            let (status, _, bytes) =
+                send_raw(&app, method.clone(), path, Some(key), idem, &[], body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {bytes:?}");
+            if method != Method::HEAD {
+                let error: Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(error["code"], "forbidden", "{method} {path}");
+                assert_eq!(
+                    error["message"],
+                    "this operation requires an effective owner; a service credential cannot call it",
+                    "{method} {path}"
+                );
+            }
+            assert_eq!(
+                store.create_calls.load(Ordering::SeqCst),
+                0,
+                "{method} {path}"
+            );
+            assert_eq!(store.get_calls.load(Ordering::SeqCst), 0, "{method} {path}");
+        }
+    }
     Ok(())
 }
 
