@@ -2329,9 +2329,7 @@ impl SandboxManagerService {
                         }
                         _ => continue,
                     };
-                    let interrupted_reason = if episode.completion == CleanupCompletion::Quarantine
-                        && episode.activation_state == SandboxState::Starting
-                    {
+                    let interrupted_reason = if episode.is_restore_upgrade_armed() {
                         format!(
                             "{}: cleanup recovery resumed an interrupted restore-upgrade activation cleanup",
                             pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP

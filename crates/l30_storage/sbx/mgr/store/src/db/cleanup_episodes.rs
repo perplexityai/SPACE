@@ -9,8 +9,8 @@ pub struct QuarantineRecoveryFence {
 }
 
 pub use pplx_space_sbx_mgr_protocol::{
-    SUSPEND_CAPTURE_UNRESOLVED, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-    suspend_evidence_requires_retention,
+    RESTORE_UPGRADE_RETAINED_BACKUP, SUSPEND_CAPTURE_UNRESOLVED,
+    SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE, suspend_evidence_requires_retention,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -1141,11 +1141,22 @@ fn complete_state_cleanup(
         .target_state()
         .ok_or(CompleteCleanupEpisodeError::DeleteHasNoTargetState)?;
     let receipt = transition_receipt_for_completion(cleanup_id, episode, recovery)?;
-    let retained_failure_reason = if recovery.is_some() {
+    let retained_failure_reason_owned = if recovery.is_some() {
         None
+    } else if quarantine_completion && episode.is_restore_upgrade_armed() {
+        let raw = episode
+            .failure_message
+            .as_deref()
+            .unwrap_or("restore-upgrade activation quarantined");
+        if suspend_evidence_requires_retention(Some(raw)) {
+            Some(raw.to_owned())
+        } else {
+            Some(format!("{RESTORE_UPGRADE_RETAINED_BACKUP}: {raw}"))
+        }
     } else {
-        episode.failure_message.as_deref()
+        episode.failure_message.clone()
     };
+    let retained_failure_reason = retained_failure_reason_owned.as_deref();
     let previous_state = current_status_or_text(tx, sandbox_id)?
         .as_ref()
         .map(episode_status_label);
@@ -1696,10 +1707,22 @@ fn quarantine_cleanup_episode_in(
     if !row.state.is_cleanup_owned() {
         return Ok(None);
     }
-    let reason = format!(
-        "activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",
-        episode.completion,
-    );
+    let reason = if suspend_evidence_requires_retention(Some(unsafe_evidence)) {
+        format!(
+            "{unsafe_evidence}; activation compensation cannot safely reach {}",
+            episode.completion,
+        )
+    } else if episode.is_restore_upgrade_armed() {
+        format!(
+            "{RESTORE_UPGRADE_RETAINED_BACKUP}: activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",
+            episode.completion,
+        )
+    } else {
+        format!(
+            "activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",
+            episode.completion,
+        )
+    };
     row.state.transition(SandboxState::Quarantined)?;
     let timestamp = now()?;
     let changed = tx.execute(

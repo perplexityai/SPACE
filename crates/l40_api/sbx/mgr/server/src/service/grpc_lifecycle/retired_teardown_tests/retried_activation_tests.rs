@@ -1232,6 +1232,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
                 open_activation_claim_eligible: true,
                 restored_snapshot: Default::default(),
                 expected_node_execution: None,
+                allow_execution_rollback: false,
             });
         let finish_cleanup = async {
             // The retry takes its own handle on the lock just before it waits

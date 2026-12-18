@@ -73,6 +73,13 @@ impl ActivationCleanupGuard {
     /// Mark this activation as holding an unretired restore-upgrade backup so
     /// any failure or drop records [`RESTORE_UPGRADE_RETAINED_BACKUP`] on the
     /// quarantined row and classifies it as `RetainedFilesystemOnlyCopy`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "cold-boot restore activation arms backup retention in a later change"
+        )
+    )]
     pub(super) fn arm_retained_backup_reason(&mut self) {
         self.retain_backup_reason = true;
     }

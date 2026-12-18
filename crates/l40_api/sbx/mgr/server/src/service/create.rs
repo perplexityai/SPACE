@@ -42,6 +42,10 @@ pub(super) struct StartFromCheckpointLaunch<'a> {
     /// See [`super::start::StartAdmission::expected_node_execution`].
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// Explicit full-snapshot rollback intentionally restores an older
+    /// checkpoint that may predate a runtime upgrade; ordinary restore and warm
+    /// start refuse superseded checkpoints.
+    pub(super) allow_execution_rollback: bool,
 }
 
 /// BYOK restore: rebuild the encrypted rootfs from the suspended `cow.luks` and
@@ -703,6 +707,7 @@ impl SandboxManagerService {
             open_activation_claim_eligible,
             restored_snapshot,
             expected_node_execution,
+            allow_execution_rollback,
         } = launch;
         // A stopped target is a data placement that must end before
         // Firecracker. The `Start` boundaries answer it before reaching here;
@@ -782,12 +787,12 @@ impl SandboxManagerService {
         let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
         let captured_memory = snapshot_execution.guest_memory();
         let producer_execution = snapshot_execution.into_execution();
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.runtime().kind != producer_execution.runtime().kind
-                || saved.guest() != producer_execution.guest()
-                || saved.state_format() != producer_execution.state_format()
-                || saved.components() != producer_execution.components()
-        }) {
+        if !allow_execution_rollback
+            && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+                saved.runtime().kind != producer_execution.runtime().kind
+                    || saved.guest() != producer_execution.guest()
+            })
+        {
             return Err(Status::failed_precondition(
                 "checkpoint runtime, guest, or environment differs from the sandbox binding",
             ));
@@ -803,10 +808,14 @@ impl SandboxManagerService {
             ),
         )
         .await?;
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.environment() != producer_execution.environment()
-                && saved.environment() != requested_execution.environment()
-        }) {
+        if !allow_execution_rollback
+            && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+                saved.environment() != producer_execution.environment()
+                    && saved.environment() != requested_execution.environment()
+                    && (super::validation::is_non_default_execution(saved)
+                        || super::validation::is_non_default_execution(&producer_execution))
+            })
+        {
             return Err(Status::failed_precondition(
                 "checkpoint runtime, guest, or environment differs from the sandbox binding",
             ));

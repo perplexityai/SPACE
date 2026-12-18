@@ -140,6 +140,7 @@ impl RetentionHarness {
         std::fs::write(sandbox_dir.join("metadata.json"), &e0_metadata_bytes).unwrap();
         std::fs::write(snapshot_dir.join("vmstate"), b"e0-vmstate").unwrap();
         std::fs::write(snapshot_dir.join("memory"), b"e0-memory").unwrap();
+        std::fs::write(snapshot_dir.join("rootfs.ext4"), E0_DISK_BYTES).unwrap();
         std::fs::write(
             snapshot_dir.join("runtime.json"),
             serde_json::to_vec(&SnapshotExecutionMetadata::new(e0.clone()).unwrap()).unwrap(),
@@ -189,7 +190,7 @@ impl RetentionHarness {
                 node_manager: node.connector(),
                 create_cache_dir: Some(cache.clone()),
                 sandbox_runtime_live: Arc::new(move |_| runtime_live.load(Ordering::SeqCst)),
-                ..Default::default()
+                ..SandboxManagerServiceOptions::for_test_in(tmp.path())
             },
         );
 
@@ -215,7 +216,7 @@ impl RetentionHarness {
 /// `discard_retained_filesystem_reason` still works.
 #[tokio::test]
 async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_until_operator_discard()
-{
+ {
     let harness = RetentionHarness::new();
     let attempt_id = SandboxActivationAttemptId::new();
     let backup = backup_snapshot_name(attempt_id);
@@ -453,9 +454,9 @@ async fn c2_crash_recovery_of_interrupted_restore_upgrade_retains_backup_and_blo
     let row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
     assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
     assert!(
-        row.failure_reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP)),
+        row.failure_reason.as_deref().is_some_and(
+            |r| r.starts_with(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP)
+        ),
         "crash-recovered restore-upgrade quarantine must carry RESTORE_UPGRADE_RETAINED_BACKUP, got: {:?}",
         row.failure_reason
     );
@@ -472,7 +473,11 @@ async fn c2_crash_recovery_of_interrupted_restore_upgrade_retains_backup_and_blo
         )
         .await
         .expect_err("crash-recovered backup must survive eviction");
-    assert_eq!(evict_err.code(), tonic::Code::FailedPrecondition, "{evict_err}");
+    assert_eq!(
+        evict_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{evict_err}"
+    );
     assert_eq!(
         std::fs::read(backup_dir.join("rootfs.ext4")).unwrap(),
         E0_DISK_BYTES
@@ -519,12 +524,35 @@ async fn c3_readiness_commits_e1_and_started_atomically_or_leaves_e0_on_failure(
     .expect_err("readiness failure must return error");
     assert_eq!(fail_err.code(), tonic::Code::Unavailable);
     let after_fail = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
-    assert_eq!(after_fail.state, SandboxStatus::from(SandboxState::Starting));
+    assert_eq!(
+        after_fail.state,
+        SandboxStatus::from(SandboxState::Starting)
+    );
     assert_eq!(
         after_fail.execution_metadata,
         Some(harness.e0.clone()),
         "C3: failed readiness must leave execution_metadata at E0"
     );
+
+    // Stale cleanup_id must not commit Started or mutate execution_metadata.
+    {
+        let db = harness.service.db_conn().unwrap();
+        let stale_id = pplx_space_sandbox_model::SandboxCleanupEpisodeId::new();
+        let changed = crate::db::mark_start_succeeded_with_execution(
+            &db,
+            &harness.sandbox_id,
+            Some(stale_id),
+            &harness.e1,
+        )
+        .unwrap();
+        assert!(!changed, "stale cleanup_id must be rejected");
+    }
+    let after_stale = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    assert_eq!(
+        after_stale.state,
+        SandboxStatus::from(SandboxState::Starting)
+    );
+    assert_eq!(after_stale.execution_metadata, Some(harness.e0.clone()));
 
     wait_ready_and_mark_started_with_probe(
         harness.service.db.clone(),
@@ -547,43 +575,185 @@ async fn c3_readiness_commits_e1_and_started_atomically_or_leaves_e0_on_failure(
     );
 }
 
-/// C5 proof: `refuse_superseded_checkpoint` rejects an E0 checkpoint once the
-/// sandbox row is bound to E1, rejects corrupt/missing sidecars when execution
-/// metadata is saved, and allows matching E0 checkpoints. Also proves the
-/// reupload adoption fence refuses an unretired E0 checkpoint on an E1 row.
+/// C2 storage-level proof: both unsafe quarantine (`request_and_quarantine_cleanup_episode_for_job`)
+/// and direct quarantine completion (`complete_cleanup_episode`) on a restore-upgrade-armed
+/// episode stamp `RESTORE_UPGRADE_RETAINED_BACKUP` so erase safety stays
+/// `RetainedFilesystemOnlyCopy` even if the caller did not pre-format the prefix.
 #[tokio::test]
-async fn c5_superseded_checkpoint_fence_blocks_reuse_and_reupload_adoption() {
+async fn c2_restore_upgrade_unsafe_quarantine_and_restoring_completion_preserve_retention() {
     let harness = RetentionHarness::new();
-    let snapshot_dir = harness.cache.join(&harness.sandbox_id).join("snapshot");
-
-    // Matching E0 row + E0 checkpoint passes.
-    let e0_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
-    refuse_superseded_checkpoint(&e0_row, &snapshot_dir)
-        .expect("matching E0 checkpoint must pass");
-
-    // Once the sandbox row commits E1, the stale E0 checkpoint is refused.
+    let attempt_id = SandboxActivationAttemptId::new();
     {
         let db = harness.service.db_conn().unwrap();
-        crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
-            .unwrap();
+        let episode = crate::db::begin_activation_with_route_evidence(
+            &db,
+            &harness.sandbox_id,
+            SandboxState::Suspended,
+            crate::db::ActivationKind::ColdStart,
+            Some(ExecutionGeneration::new(1).unwrap()),
+            Some(attempt_id),
+            crate::db::ActivationRouteAdmission {
+                restore_upgrade: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("enter Starting");
+        let quarantined = crate::db::request_and_quarantine_cleanup_episode_for_job(
+            &db,
+            &harness.sandbox_id,
+            episode.id,
+            SandboxQuarantineReasonCode::ColdActivationInterrupted,
+            "new runtime not confirmed gone",
+            None,
+        )
+        .unwrap();
+        assert!(quarantined);
     }
-    let e1_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
-    let err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
-        .expect_err("stale E0 checkpoint on E1 row must be refused");
-    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+    let row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
+    let reason = row.failure_reason.as_deref().unwrap();
+    assert!(
+        pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(Some(reason)),
+        "unsafe quarantine must retain backup marker: {reason}"
+    );
+    assert!(
+        reason.contains("new runtime not confirmed gone"),
+        "{reason}"
+    );
+    assert_eq!(
+        row.erase_safety(),
+        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+    );
+}
 
-    // Backup/reupload adoption path also refuses the superseded E0 checkpoint
-    // on an E1-bound suspended sandbox.
-    let adopt_err = harness
-        .service
-        .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
-        .await
-        .expect_err("reupload adoption must refuse superseded E0 checkpoint on E1 row");
-    assert_eq!(adopt_err.code(), tonic::Code::FailedPrecondition, "{adopt_err}");
+/// C5 proof: `refuse_superseded_checkpoint` rejects an E0 checkpoint once the
+/// sandbox row is bound to E1, rejects corrupt sidecars when execution metadata
+/// is saved, allows matching and sidecarless legacy E0 checkpoints, and blocks
+/// reupload + pinned/by-id artifact backup without masking missing-file markers.
+#[test]
+fn c5_superseded_checkpoint_fence_blocks_reuse_and_reupload_adoption() {
+    let vars = [
+        (
+            "SPACE_INTERNAL_API_ENDPOINT",
+            Some(std::ffi::OsStr::new("http://127.0.0.1:9")),
+        ),
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("restore-retention-test")),
+        ),
+    ];
+    if !pplx_space_test_env::enter_test_process(&vars) {
+        return;
+    }
 
-    // Corrupt sidecar metadata is also refused when execution metadata is saved.
-    std::fs::write(snapshot_dir.join("runtime.json"), b"not-valid-json").unwrap();
-    let corrupt_err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
-        .expect_err("corrupt checkpoint sidecar must be refused");
-    assert_eq!(corrupt_err.code(), tonic::Code::FailedPrecondition, "{corrupt_err}");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let harness = RetentionHarness::new();
+            let snapshot_dir = harness.cache.join(&harness.sandbox_id).join("snapshot");
+
+            // Matching E0 row + E0 checkpoint passes.
+            let e0_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+            refuse_superseded_checkpoint(&e0_row, &snapshot_dir)
+                .expect("matching E0 checkpoint must pass");
+
+            // Legacy sidecarless E0 checkpoint on an E0-bound row stays interoperable.
+            let saved_runtime_json = std::fs::read(snapshot_dir.join("runtime.json")).unwrap();
+            std::fs::remove_file(snapshot_dir.join("runtime.json")).unwrap();
+            refuse_superseded_checkpoint(&e0_row, &snapshot_dir)
+                .expect("sidecarless legacy E0 checkpoint on E0 row must remain interoperable");
+            std::fs::write(snapshot_dir.join("runtime.json"), &saved_runtime_json).unwrap();
+
+            // Once the sandbox row commits E1, the stale E0 checkpoint is refused.
+            {
+                let db = harness.service.db_conn().unwrap();
+                crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
+                    .unwrap();
+            }
+            let e1_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+            let err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
+                .expect_err("stale E0 checkpoint on E1 row must be refused");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("superseded"), "{err}");
+
+            // Reupload path refuses the superseded E0 checkpoint on an E1-bound row
+            // with the supersession message specifically.
+            let adopt_err = harness
+                .service
+                .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
+                .await
+                .expect_err("reupload adoption must refuse superseded E0 checkpoint on E1 row");
+            assert_eq!(
+                adopt_err.code(),
+                tonic::Code::FailedPrecondition,
+                "{adopt_err}"
+            );
+            assert!(adopt_err.message().contains("superseded"), "{adopt_err}");
+
+            // Pinned CurrentInstance and Source::LocalArtifactId backup requests both
+            // refuse the superseded E0 checkpoint on an E1-bound row.
+            for source in [
+                crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
+                    crate::proto::CurrentInstanceSource {},
+                ),
+                crate::proto::enqueue_artifact_backup_request::Source::LocalArtifactId(
+                    harness.local_artifact_id.to_string(),
+                ),
+            ] {
+                let backup_err = harness
+                    .service
+                    .enqueue_artifact_backup_authorized(
+                        crate::proto::EnqueueArtifactBackupRequest {
+                            sandbox_id: harness.sandbox_id.clone(),
+                            expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                            source: Some(source),
+                        },
+                        crate::service::grpc_lifecycle::BackupCaller::Rpc,
+                    )
+                    .await
+                    .expect_err(
+                        "enqueue_artifact_backup must refuse superseded E0 checkpoint on E1 row",
+                    );
+                assert_eq!(
+                    backup_err.code(),
+                    tonic::Code::FailedPrecondition,
+                    "{backup_err}"
+                );
+                assert!(backup_err.message().contains("superseded"), "{backup_err}");
+            }
+
+            // Corrupt sidecar metadata is also refused when execution metadata is saved.
+            std::fs::write(snapshot_dir.join("runtime.json"), b"not-valid-json").unwrap();
+            let corrupt_err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
+                .expect_err("corrupt checkpoint sidecar must be refused");
+            assert_eq!(
+                corrupt_err.code(),
+                tonic::Code::FailedPrecondition,
+                "{corrupt_err}"
+            );
+
+            // Missing checkpoint files still report REUPLOAD_ARTIFACT_MISSING_MARKER
+            // so node-drain permanent-failure classification stays intact.
+            std::fs::write(snapshot_dir.join("runtime.json"), &saved_runtime_json).unwrap();
+            std::fs::remove_file(snapshot_dir.join("vmstate")).unwrap();
+            let missing_err = harness
+                .service
+                .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
+                .await
+                .expect_err("missing vmstate must still fail");
+            assert_eq!(
+                missing_err.code(),
+                tonic::Code::FailedPrecondition,
+                "{missing_err}"
+            );
+            assert!(
+                missing_err.message().contains(
+                    pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER
+                ),
+                "{missing_err}"
+            );
+        });
 }

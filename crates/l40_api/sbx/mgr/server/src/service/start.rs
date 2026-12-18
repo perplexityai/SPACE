@@ -1531,6 +1531,10 @@ impl SandboxManagerService {
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
         if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
+            super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                &sandbox,
+                &local_snapshot_dir,
+            )?;
             let local_artifact_id = LocalArtifactId::new();
             let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
             self.local_artifacts
@@ -1665,6 +1669,7 @@ impl SandboxManagerService {
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot,
                 expected_node_execution: ctx.expected_node_execution,
+                allow_execution_rollback: false,
             })
             .instrument(resume_span.clone())
             .await;
@@ -1838,6 +1843,11 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
+        } else {
+            super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                sandbox,
+                &snapshot_dir,
+            )?;
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
@@ -1868,6 +1878,7 @@ impl SandboxManagerService {
                     local_artifact_id: None,
                 },
                 expected_node_execution: ctx.expected_node_execution,
+                allow_execution_rollback: false,
             })
             .await?;
         Ok(Some(response))
