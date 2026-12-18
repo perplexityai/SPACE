@@ -486,28 +486,28 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, id, _row) = make_plaintext_fixture(&e0);
         let rootfs = cache.join(&id).join("instance/rootfs.ext4");
         std::fs::write(&rootfs, b"tiny").unwrap();
-        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+        open_selected_plaintext_disk(&cache, &id).unwrap_err();
 
         std::fs::write(&rootfs, E0_DISK_BYTES).unwrap();
         let hardlink = cache.join(&id).join("instance/rootfs.hardlink");
         std::fs::hard_link(&rootfs, &hardlink).unwrap();
-        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+        open_selected_plaintext_disk(&cache, &id).unwrap_err();
         std::fs::remove_file(&hardlink).unwrap();
 
         std::fs::remove_file(&rootfs).unwrap();
-        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+        open_selected_plaintext_disk(&cache, &id).unwrap_err();
 
         let decoy = cache.join(&id).join("decoy.ext4");
         std::fs::write(&decoy, E0_DISK_BYTES).unwrap();
         std::os::unix::fs::symlink(&decoy, &rootfs).unwrap();
-        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+        open_selected_plaintext_disk(&cache, &id).unwrap_err();
 
         let alt_instance = cache.join(&id).join("alt_instance");
         std::fs::create_dir_all(&alt_instance).unwrap();
         std::fs::write(alt_instance.join("rootfs.ext4"), E0_DISK_BYTES).unwrap();
         std::fs::remove_dir_all(cache.join(&id).join("instance")).unwrap();
         std::os::unix::fs::symlink(&alt_instance, cache.join(&id).join("instance")).unwrap();
-        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+        open_selected_plaintext_disk(&cache, &id).unwrap_err();
     }
 
     // Corrupt metadata.json
