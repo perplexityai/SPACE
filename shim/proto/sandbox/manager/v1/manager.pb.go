@@ -10884,8 +10884,12 @@ type SetNetworkPolicyRequest struct {
 	// The policy reference of the policy the caller asks for, as
 	// `EffectiveNetworkPolicyRef` text. Sandbox Manager refuses the update
 	// unless it matches the policy the request decodes to: the override with
-	// the request's generation and authority, or for an inheriting sandbox the
-	// expected template default above. A match admits the update; it doesn't
+	// the request's authority and the generation it would be stored at, or for
+	// an inheriting sandbox the expected template default above. A cluster
+	// override is stored at policy_generation. With 0, Sandbox Manager picks
+	// the generation, the stored one when the override is unchanged and the
+	// next one otherwise, so a guarded cluster override sets policy_generation.
+	// A match admits the update; it doesn't
 	// mean that policy is kept. Sandbox Manager still keeps a newer cluster
 	// generation or a locally owned override, answering SKIP with that policy
 	// as effective_policy, and an inheriting sandbox takes the default Sandbox
