@@ -19,6 +19,7 @@ use crate::service::recovery_cross_node::{RestoreSourceSelection, SuspendRestore
 use crate::state::SandboxState;
 
 const E0_DISK_BYTES: &[u8] = b"e0-plaintext-rootfs-contents-v0";
+const VALID_REMOTE_URI: &str = "s3://bucket/snap?region=us-east-1";
 
 fn compiled_pair() -> (ExecutionMetadata, ExecutionMetadata) {
     let compiled = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
@@ -96,7 +97,9 @@ fn snapshot_json_bytes(
         }
     }
     if let Some(vol_enc) = sandbox_volume_encryption
-        && let Some(sandbox_obj) = root.get_mut("sandbox").and_then(serde_json::Value::as_object_mut)
+        && let Some(sandbox_obj) = root
+            .get_mut("sandbox")
+            .and_then(serde_json::Value::as_object_mut)
     {
         sandbox_obj.insert("volume_encryption".to_string(), serde_json::json!(vol_enc));
     }
@@ -151,14 +154,16 @@ fn make_plaintext_fixture(
 fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_durability() {
     let (e0, e1) = compiled_pair();
     let uri_durable = DurableCopyEvidence {
-        selected_uri: Some("s3://bucket/snap"),
+        selected_uri: Some(VALID_REMOTE_URI),
         backup_completed_at: None,
         c2_local_backup_armed: false,
     };
 
-    // 1. Local vs remote durable evidence reach the exact same disk decision.
+    // 1. Local vs remote durable evidence reach the exact same disk decision,
+    //    including a clean remote/suspend layout without `snapshot/runtime.json`.
     {
-        let (_tmp, cache, _id, row) = make_plaintext_fixture(&e0);
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        std::fs::remove_file(cache.join(&id).join("snapshot/runtime.json")).unwrap();
         let local_res = assess_plaintext_upgrade_eligibility(
             &cache,
             &row,
@@ -182,13 +187,19 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
                 },
             ) => {
                 assert_eq!(le, re);
-                assert_eq!(ld, rd, "local and remote routes must select the exact same disk");
+                assert_eq!(
+                    ld, rd,
+                    "local and remote routes must select the exact same disk"
+                );
             }
-            other => panic!("both local and remote plaintext fixtures must be Eligible: {other:?}"),
+            other => {
+                panic!("both local and remote plaintext fixtures must be Eligible: {other:?}")
+            }
         }
     }
 
-    // 2. Durable copy evidence matrix: any of the 3 passes; all 3 absent skips.
+    // 2. Durable copy evidence matrix: any of the 3 valid signals passes;
+    //    missing or malformed URI/timestamp values skip.
     {
         let (_tmp, cache, _id, row) = make_plaintext_fixture(&e0);
         for durable in [
@@ -212,22 +223,32 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
                 "durable evidence {durable:?} must pass"
             );
         }
-        assert!(
-            matches!(
-                assess_plaintext_upgrade_eligibility(
-                    &cache,
-                    &row,
-                    false,
-                    DurableCopyEvidence {
-                        selected_uri: None,
-                        backup_completed_at: None,
-                        c2_local_backup_armed: false,
-                    }
+        for invalid in [
+            DurableCopyEvidence::default(),
+            DurableCopyEvidence {
+                selected_uri: Some("not-a-uri"),
+                backup_completed_at: None,
+                c2_local_backup_armed: false,
+            },
+            DurableCopyEvidence {
+                selected_uri: Some("s3://bucket/missing-region"),
+                backup_completed_at: None,
+                c2_local_backup_armed: false,
+            },
+            DurableCopyEvidence {
+                selected_uri: None,
+                backup_completed_at: Some("not-a-timestamp"),
+                c2_local_backup_armed: false,
+            },
+        ] {
+            assert!(
+                matches!(
+                    assess_plaintext_upgrade_eligibility(&cache, &row, false, invalid),
+                    PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
                 ),
-                PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
-            ),
-            "missing all durable copy evidence must skip to E0"
-        );
+                "missing or malformed durable copy evidence {invalid:?} must skip to E0"
+            );
+        }
     }
 
     // 3. Composite COW files (`cow.plain`, `cow.luks`, plus snapshot-side COW) all skip.
@@ -336,7 +357,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
 fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
     let (e0, _e1) = compiled_pair();
     let durable = DurableCopyEvidence {
-        selected_uri: Some("s3://bucket/snap"),
+        selected_uri: Some(VALID_REMOTE_URI),
         backup_completed_at: None,
         c2_local_backup_armed: false,
     };
@@ -365,6 +386,83 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         ));
     }
 
+    // Conflicting instance/snapshot.luks, rootfs_encryption_source, and malformed
+    // sandbox.volume_encryption all skip.
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        std::fs::write(cache.join(&id).join("instance/snapshot.luks"), b"luks").unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        let mut root: serde_json::Value = serde_json::from_slice(&snapshot_json_bytes(
+            &id,
+            Some(&e0),
+            Some(false),
+            Some(false),
+        ))
+        .unwrap();
+        root.as_object_mut().unwrap().insert(
+            "rootfs_encryption_source".to_string(),
+            serde_json::json!("instance/rootfs.luks"),
+        );
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        let mut root: serde_json::Value = serde_json::from_slice(&snapshot_json_bytes(
+            &id,
+            Some(&e0),
+            Some(false),
+            Some(false),
+        ))
+        .unwrap();
+        root["sandbox"]["volume_encryption"] = serde_json::json!("false");
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+
+    // Snapshot sandbox_id and pinned local_artifact_id mismatches skip.
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        let other_id = SandboxId::new().to_string();
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            snapshot_json_bytes(&other_id, Some(&e0), Some(false), Some(false)),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+    {
+        let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
+        row.current_local_artifact_id = Some(pplx_space_snapshot_model::LocalArtifactId::new());
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+
     // LUKS magic header inside rootfs.ext4
     {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
@@ -382,16 +480,33 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         assert!(!super::default_dm_mapper_present(&id));
     }
 
-    // Missing or symlinked instance/rootfs.ext4
+    // Missing, short (<6 bytes), hard-linked, symlinked leaf, or symlinked
+    // `instance/` directory all fail closed.
     {
         let (_tmp, cache, id, _row) = make_plaintext_fixture(&e0);
         let rootfs = cache.join(&id).join("instance/rootfs.ext4");
+        std::fs::write(&rootfs, b"tiny").unwrap();
+        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+
+        std::fs::write(&rootfs, E0_DISK_BYTES).unwrap();
+        let hardlink = cache.join(&id).join("instance/rootfs.hardlink");
+        std::fs::hard_link(&rootfs, &hardlink).unwrap();
+        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+        std::fs::remove_file(&hardlink).unwrap();
+
         std::fs::remove_file(&rootfs).unwrap();
         assert!(open_selected_plaintext_disk(&cache, &id).is_err());
 
         let decoy = cache.join(&id).join("decoy.ext4");
         std::fs::write(&decoy, E0_DISK_BYTES).unwrap();
         std::os::unix::fs::symlink(&decoy, &rootfs).unwrap();
+        assert!(open_selected_plaintext_disk(&cache, &id).is_err());
+
+        let alt_instance = cache.join(&id).join("alt_instance");
+        std::fs::create_dir_all(&alt_instance).unwrap();
+        std::fs::write(alt_instance.join("rootfs.ext4"), E0_DISK_BYTES).unwrap();
+        std::fs::remove_dir_all(cache.join(&id).join("instance")).unwrap();
+        std::os::unix::fs::symlink(&alt_instance, cache.join(&id).join("instance")).unwrap();
         assert!(open_selected_plaintext_disk(&cache, &id).is_err());
     }
 
@@ -423,7 +538,7 @@ fn c4_local_and_remote_restore_locality_classification() {
             &cache,
             &sbx_id,
             SuspendRestorePlacement::SourceNode,
-            Some("s3://bucket/snap"),
+            Some(VALID_REMOTE_URI),
             None,
             false,
         ),
@@ -436,12 +551,12 @@ fn c4_local_and_remote_restore_locality_classification() {
             &cache,
             &sbx_id,
             SuspendRestorePlacement::RemoteOnly,
-            Some("s3://bucket/snap"),
+            Some(VALID_REMOTE_URI),
             None,
             false,
         ),
         RestoreLocality::Remote {
-            storage_uri: Some("s3://bucket/snap".to_string()),
+            storage_uri: Some(VALID_REMOTE_URI.to_string()),
             reason: RestoreSourceSelection::RemoteUriSelected,
         }
     );
@@ -452,12 +567,12 @@ fn c4_local_and_remote_restore_locality_classification() {
             &cache,
             &sbx_id,
             SuspendRestorePlacement::OtherNode,
-            Some("s3://bucket/other"),
+            Some("s3://bucket/other?region=us-east-1"),
             None,
             false,
         ),
         RestoreLocality::Remote {
-            storage_uri: Some("s3://bucket/other".to_string()),
+            storage_uri: Some("s3://bucket/other?region=us-east-1".to_string()),
             reason: RestoreSourceSelection::RemoteUriSelected,
         }
     );
@@ -479,18 +594,48 @@ fn c4_local_and_remote_restore_locality_classification() {
         }
     );
 
-    // Already-staged remote provenance -> Remote.
+    // Already-staged remote provenance with matching/absent selected URI -> Remote.
     assert_eq!(
         classify_restore_locality(
             &cache,
             &sbx_id,
             SuspendRestorePlacement::SourceNode,
             None,
-            Some("s3://bucket/already-staged"),
+            Some("s3://bucket/already-staged?region=us-east-1"),
             false,
         ),
         RestoreLocality::Remote {
-            storage_uri: Some("s3://bucket/already-staged".to_string()),
+            storage_uri: Some("s3://bucket/already-staged?region=us-east-1".to_string()),
+            reason: RestoreSourceSelection::RemoteUriSelected,
+        }
+    );
+
+    // Stale already-staged URI must NOT override a newer selected URI or pending replacement.
+    assert_eq!(
+        classify_restore_locality(
+            &cache,
+            &sbx_id,
+            SuspendRestorePlacement::RemoteOnly,
+            Some("s3://bucket/newer?region=us-east-1"),
+            Some("s3://bucket/stale?region=us-east-1"),
+            false,
+        ),
+        RestoreLocality::Remote {
+            storage_uri: Some("s3://bucket/newer?region=us-east-1".to_string()),
+            reason: RestoreSourceSelection::RemoteUriSelected,
+        }
+    );
+    assert_eq!(
+        classify_restore_locality(
+            &cache,
+            &sbx_id,
+            SuspendRestorePlacement::SourceNode,
+            Some("s3://bucket/newer?region=us-east-1"),
+            Some("s3://bucket/stale?region=us-east-1"),
+            true,
+        ),
+        RestoreLocality::Remote {
+            storage_uri: Some("s3://bucket/newer?region=us-east-1".to_string()),
             reason: RestoreSourceSelection::RemoteUriSelected,
         }
     );
@@ -501,12 +646,24 @@ async fn c4_live_gate_query_fails_closed_when_capability_absent_or_off() {
     let off_node = FakeNodeManager::default()
         .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
             Ok(CloneCapabilitiesResponse {
+                attempt_disk_launch: true,
                 attempt_disk_launch_enabled: false,
                 ..Default::default()
             })
         })
         .serve();
     assert!(!node_cold_boot_restore_gate_open(&off_node.connector()).await);
+
+    let unsupported_node = FakeNodeManager::default()
+        .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+            Ok(CloneCapabilitiesResponse {
+                attempt_disk_launch: false,
+                attempt_disk_launch_enabled: true,
+                ..Default::default()
+            })
+        })
+        .serve();
+    assert!(!node_cold_boot_restore_gate_open(&unsupported_node.connector()).await);
 
     let unimpl_node = FakeNodeManager::default()
         .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
@@ -518,6 +675,7 @@ async fn c4_live_gate_query_fails_closed_when_capability_absent_or_off() {
     let on_node = FakeNodeManager::default()
         .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
             Ok(CloneCapabilitiesResponse {
+                attempt_disk_launch: true,
                 attempt_disk_launch_enabled: true,
                 ..Default::default()
             })

@@ -286,16 +286,12 @@ pub(crate) fn disk_file(
 /// its presence means guest writes live in the COW and ONLY in the COW.
 const POOL_COW_FILE: &str = "cow.plain";
 
-fn instance_file_exists_in(cache_root: &std::path::Path, sandbox_id: &str, name: &str) -> bool {
-    cache_root
+fn instance_file_exists(sandbox_id: &str, name: &str) -> bool {
+    std::path::Path::new(crate::byok::CACHE_DIR)
         .join(sandbox_id)
         .join("instance")
         .join(name)
         .exists()
-}
-
-fn instance_file_exists(sandbox_id: &str, name: &str) -> bool {
-    instance_file_exists_in(std::path::Path::new(crate::byok::CACHE_DIR), sandbox_id, name)
 }
 
 /// Whether the sandbox has a committed plaintext pool COW on disk. Per the
@@ -318,13 +314,23 @@ pub(crate) fn rehomed_encrypted_cow_exists(sandbox_id: &str) -> bool {
 }
 
 /// Committed COW state under `cache_root` that plaintext handling would
-/// silently abandon (`cow.plain` or `cow.luks`).
-pub(crate) fn committed_cow_state_exists_in(
+/// silently abandon (`cow.plain` or `cow.luks`). Uses `path_present` so
+/// symlinked markers and non-`NotFound` stat errors propagate rather than
+/// looking absent.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "cold-boot restore activation adopts it in a later change"
+    )
+)]
+pub(crate) fn committed_cow_state_present_in(
     cache_root: &std::path::Path,
     sandbox_id: &str,
-) -> bool {
-    instance_file_exists_in(cache_root, sandbox_id, POOL_COW_FILE)
-        || instance_file_exists_in(cache_root, sandbox_id, ROOTFS_COW_FILE)
+) -> std::io::Result<bool> {
+    let instance_dir = cache_root.join(sandbox_id).join("instance");
+    Ok(path_present(&instance_dir.join(POOL_COW_FILE))?
+        || path_present(&instance_dir.join(ROOTFS_COW_FILE))?)
 }
 
 /// Committed COW state that plaintext handling would silently abandon:
@@ -333,7 +339,8 @@ pub(crate) fn committed_cow_state_exists_in(
 /// (`cow.plain` pre-claim, `cow.luks` after an unstamped re-home) and would
 /// be rolled back.
 pub(crate) fn committed_cow_state_exists(sandbox_id: &str) -> bool {
-    committed_cow_state_exists_in(std::path::Path::new(crate::byok::CACHE_DIR), sandbox_id)
+    instance_file_exists(sandbox_id, POOL_COW_FILE)
+        || instance_file_exists(sandbox_id, ROOTFS_COW_FILE)
 }
 
 /// A pool-rootfs prepare failure, split by what it implies about node-side
