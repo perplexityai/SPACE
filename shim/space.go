@@ -2680,6 +2680,7 @@ func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) er
 		)
 	}
 	request.ColdBootTargetEnvironment = targetEnv
+	request.Blocking = true
 	return nil
 }
 
