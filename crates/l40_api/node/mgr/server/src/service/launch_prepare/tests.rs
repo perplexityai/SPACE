@@ -1699,7 +1699,10 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
     std::fs::remove_file(&instance_ready).unwrap();
 
     // Even when neither instance/ nor the clone has a ready marker, an expanded
-    // or truncated clone rootfs must be refused at preflight, prepare, and launch.
+    // or truncated clone rootfs must be refused at preflight, prepare, pinned
+    // clone prepare (without reowning), and launch.
+    let clone_uid_before = std::fs::metadata(&clone_rootfs).unwrap().uid();
+    let other_uid = clone_uid_before.saturating_add(1);
     for drifted_bytes in [2 * 1024 * 1024u64, 512 * 1024u64] {
         std::fs::OpenOptions::new()
             .write(true)
@@ -1727,18 +1730,78 @@ async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
             tonic::Code::FailedPrecondition
         );
         assert_eq!(
+            super::super::launch_source::prepare_pinned_clone_in(&sandbox_fd, &disk, other_uid)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            std::fs::metadata(&clone_rootfs).unwrap().uid(),
+            clone_uid_before
+        );
+        assert_eq!(
             super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
                 .unwrap_err()
                 .code(),
             tonic::Code::FailedPrecondition
         );
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&clone_rootfs)
-        .unwrap()
-        .set_len(1024 * 1024)
-        .unwrap();
+    // Same-length markerless rootfs files above MAX_SANDBOX_ROOTFS_BYTES (128 GiB)
+    // must also be rejected at preflight, prepare, pinned prepare, and launch
+    // before lease adoption or reowning.
+    let oversized_bytes = pplx_space_sandbox_model::sandbox_storage::MAX_SANDBOX_ROOTFS_BYTES + 1;
+    let instance_rootfs = sandbox_dir.join("instance").join("rootfs.ext4");
+    for path in [&instance_rootfs, &clone_rootfs] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(oversized_bytes)
+            .unwrap();
+    }
+    assert_eq!(
+        super::super::launch_source::resolve_clone_dir_in(
+            &cache_root,
+            &sandbox_id,
+            base_request.launch_disk_source.as_ref(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        service
+            .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        super::super::launch_source::prepare_pinned_clone_in(&sandbox_fd, &disk, other_uid)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        std::fs::metadata(&clone_rootfs).unwrap().uid(),
+        clone_uid_before
+    );
+    assert_eq!(
+        super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    for path in [&instance_rootfs, &clone_rootfs] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+    }
     service
         .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
         .await

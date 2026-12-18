@@ -1391,13 +1391,6 @@ fn resize_guest_disk(
     run_rootfs_resize_command("resize2fs", &mut resize, |_| false)
 }
 
-pub(super) fn validate_rootfs_file(rootfs: &std::fs::File) -> Result<(), Status> {
-    let metadata = rootfs.metadata().map_err(super::artifact_fs::error)?;
-    validate_rootfs_bytes(metadata.len())
-        .map(drop)
-        .map_err(|error| Status::failed_precondition(error.to_string()))
-}
-
 pub(super) fn validate_materialized_rootfs(rootfs_path: &std::path::Path) -> Result<(), Status> {
     let metadata = std::fs::symlink_metadata(rootfs_path).map_err(|error| {
         Status::internal(format!(

@@ -184,6 +184,8 @@ fn validate_clone_rootfs_fd(
         )));
     }
     let actual_bytes = u64::try_from(stat.st_size).unwrap_or(0);
+    pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(actual_bytes)
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
     if actual_bytes != origin_bytes {
         return Err(Status::failed_precondition(format!(
             "attempt disk {name} rootfs size {actual_bytes} bytes disagrees with instance size {origin_bytes} bytes"
@@ -386,7 +388,6 @@ pub(super) fn prepare_pinned_clone_in(
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
         .map_err(artifact_fs::error)?;
-    super::launch_prepare::validate_rootfs_file(&rootfs.file)?;
     validate_clone_rootfs_fd(&rootfs.file, &disk.snapshot_name(), origin_bytes, ready_mib)?;
     trusted_paths::reown(&rootfs.file, uid)?;
     trusted_paths::reown(&clone, uid)?;
