@@ -5,7 +5,7 @@ space_ts_library(
     srcs = ["page.tsx"],
     visibility = ["//visibility:public"],
     deps = [
-        "//:node_modules/@ant-design/icons",
+        "//:node_modules/@tabler/icons-react",
         "//:node_modules/@types/react",
         "//:node_modules/antd",
         "//:node_modules/react",

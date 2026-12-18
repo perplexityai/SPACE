@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { App, Button, Popconfirm, Space, Tooltip, Typography } from 'antd';
-import { RollbackOutlined } from '@ant-design/icons';
+import { IconArrowBackUp } from '@tabler/icons-react';
 
 import { followRollback } from '@/lib/accepted-create';
 import { rollbackGateRefusal, rollbackRefusals } from '@/lib/hidden-operations';
@@ -116,7 +116,7 @@ export function RollbackButton({
   if (reason) {
     return (
       <Tooltip title={reason}>
-        <Button type="link" size="small" icon={<RollbackOutlined />} disabled>Rollback</Button>
+        <Button type="link" size="small" icon={<IconArrowBackUp size={14} stroke={1.75} />} disabled>Rollback</Button>
       </Tooltip>
     );
   }
@@ -130,7 +130,7 @@ export function RollbackButton({
         <Button
           type="link"
           size="small"
-          icon={<RollbackOutlined />}
+          icon={<IconArrowBackUp size={14} stroke={1.75} />}
           loading={state.rollingBack === snapshotName}
           disabled={state.rollingBack !== null && state.rollingBack !== snapshotName}
         >

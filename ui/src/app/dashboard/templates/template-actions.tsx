@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import {
   Alert, App, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Tag, Tooltip, Typography,
 } from 'antd';
-import { DeleteOutlined, TagOutlined } from '@ant-design/icons';
+import { IconTag, IconTrash } from '@tabler/icons-react';
 import { adminApi } from '@/lib/api';
 import { idempotencyKey, waitForPublicOperation } from '@/lib/public-api';
 import {
@@ -671,7 +671,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
                     type="text"
                     size="small"
                     danger
-                    icon={<DeleteOutlined />}
+                    icon={<IconTrash size={13} stroke={1.75} />}
                     loading={deleteTagRunning}
                     disabled={deleteTagRunning}
                     aria-label={`Delete tag ${tag}`}
@@ -687,7 +687,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
             <Button
               type="text"
               size="small"
-              icon={<TagOutlined />}
+              icon={<IconTag size={14} stroke={1.75} />}
               aria-label="Assign or move release tag"
               style={{ flexShrink: 0 }}
               onClick={() => openRetagModal(release)}

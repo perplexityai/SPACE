@@ -17,17 +17,17 @@ import {
   Typography,
 } from 'antd';
 import {
-  ApiOutlined,
-  BranchesOutlined,
-  CodeOutlined,
-  DeleteOutlined,
-  ExperimentOutlined,
-  LockOutlined,
-  PlusOutlined,
-  QuestionCircleOutlined,
-  SafetyCertificateOutlined,
-  UnlockOutlined,
-} from '@ant-design/icons';
+  IconCode,
+  IconFlask,
+  IconGitBranch,
+  IconHelpCircle,
+  IconLock,
+  IconLockOpen,
+  IconPlug,
+  IconPlus,
+  IconShieldCheck,
+  IconTrash,
+} from '@tabler/icons-react';
 import type {
   NetworkPolicyAction,
   NetworkPolicyDestinationV1,
@@ -148,13 +148,13 @@ function decisionColor(decision: DraftDecision): string {
 function modeIcon(mode: DesignerMode) {
   switch (mode) {
     case 'inherit':
-      return <BranchesOutlined />;
+      return <IconGitBranch size={14} stroke={1.75} />;
     case 'open':
-      return <UnlockOutlined />;
+      return <IconLockOpen size={14} stroke={1.75} />;
     case 'closed':
-      return <LockOutlined />;
+      return <IconLock size={14} stroke={1.75} />;
     case 'detailed':
-      return <SafetyCertificateOutlined />;
+      return <IconShieldCheck size={14} stroke={1.75} />;
   }
 }
 
@@ -611,7 +611,7 @@ export default function NetworkPolicyDesigner({
     >
       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Tag icon={<BranchesOutlined />}>source: {source}</Tag>
+          <Tag icon={<IconGitBranch size={13} stroke={1.75} />}>source: {source}</Tag>
           <Tag color={networkPolicyColor(effectivePolicy)}>
             effective: {summarizeNetworkPolicy(effectivePolicy)}
           </Tag>
@@ -628,7 +628,7 @@ export default function NetworkPolicyDesigner({
         >
           <Space orientation="vertical" size={6} style={{ width: '100%' }}>
             <Text strong>
-              <SafetyCertificateOutlined /> Platform guardrails
+              <IconShieldCheck size={14} stroke={1.75} /> Platform guardrails
             </Text>
             <Text type="secondary">Always blocked by SPACE before this policy is evaluated.</Text>
             <Space wrap>
@@ -651,7 +651,7 @@ export default function NetworkPolicyDesigner({
         {mode !== 'detailed' ? (
           <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 16 }}>
             <Space align="start">
-              {mode === 'open' ? <UnlockOutlined style={{ fontSize: 22 }} /> : mode === 'closed' ? <LockOutlined style={{ fontSize: 22 }} /> : <BranchesOutlined style={{ fontSize: 22 }} />}
+              {mode === 'open' ? <IconLockOpen size={22} stroke={1.75} /> : mode === 'closed' ? <IconLock size={22} stroke={1.75} /> : <IconGitBranch size={22} stroke={1.75} />}
               <Space orientation="vertical" size={4}>
                 <Text strong>
                   {mode === 'inherit'
@@ -694,7 +694,7 @@ export default function NetworkPolicyDesigner({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
-                  <Text strong><SafetyCertificateOutlined /> Default decision</Text>
+                  <Text strong><IconShieldCheck size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Default decision</Text>
                   <Select
                     value={defaultAction}
                     onChange={(value) => setDefaultAction(value)}
@@ -712,7 +712,7 @@ export default function NetworkPolicyDesigner({
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                   <Space style={{ justifyContent: 'space-between', width: '100%' }}>
-                    <Text strong><ApiOutlined /> DNS resolver</Text>
+                    <Text strong><IconPlug size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> DNS resolver</Text>
                     <Switch
                       checked={dnsAllowed}
                       onChange={setDnsAllowed}
@@ -727,7 +727,7 @@ export default function NetworkPolicyDesigner({
 
             <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
               <Space orientation="vertical" size={8} style={{ width: '100%' }}>
-                <Text strong><ExperimentOutlined /> Policy test</Text>
+                <Text strong><IconFlask size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Policy test</Text>
                 <Input
                   value={probe}
                   onChange={(event) => setProbe(event.target.value)}
@@ -752,7 +752,7 @@ export default function NetworkPolicyDesigner({
               <div style={{ minWidth: 0 }}>
                 <Space style={{ justifyContent: 'space-between', width: '100%', marginBottom: 8 }}>
                   <Text strong>Ordered rules</Text>
-                  <Button size="small" icon={<PlusOutlined />} onClick={addRule}>Add rule</Button>
+                  <Button size="small" icon={<IconPlus size={14} stroke={1.75} />} onClick={addRule}>Add rule</Button>
                 </Space>
                 <Table
                   columns={columns}
@@ -769,7 +769,7 @@ export default function NetworkPolicyDesigner({
                     emptyText: (
                       <Space orientation="vertical" size={8}>
                         <Text type="secondary">No custom rules</Text>
-                        <Button size="small" icon={<PlusOutlined />} onClick={addRule}>
+                        <Button size="small" icon={<IconPlus size={14} stroke={1.75} />} onClick={addRule}>
                           Add rule
                         </Button>
                       </Space>
@@ -784,7 +784,7 @@ export default function NetworkPolicyDesigner({
                     <Space style={{ justifyContent: 'space-between', width: '100%' }}>
                       <Text strong>Rule editor</Text>
                       <Tooltip title="Delete rule">
-                        <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={deleteRule} />
+                        <Button type="text" size="small" danger icon={<IconTrash size={14} stroke={1.75} />} onClick={deleteRule} />
                       </Tooltip>
                     </Space>
                     <Select
@@ -821,7 +821,7 @@ export default function NetworkPolicyDesigner({
                       value={selectedRule.script}
                       onChange={(event) => updateRule({ script: event.target.value })}
                       placeholder="script name"
-                      prefix={<CodeOutlined />}
+                      prefix={<IconCode size={14} stroke={1.75} />}
                       disabled
                       aria-label="Rule script name"
                     />
@@ -835,7 +835,7 @@ export default function NetworkPolicyDesigner({
                 ) : (
                   <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                     <Text type="secondary">Add a rule to edit match criteria.</Text>
-                    <Button icon={<PlusOutlined />} onClick={addRule}>Add rule</Button>
+                    <Button icon={<IconPlus size={14} stroke={1.75} />} onClick={addRule}>Add rule</Button>
                   </Space>
                 )}
               </div>
@@ -846,7 +846,7 @@ export default function NetworkPolicyDesigner({
             <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 12 }}>
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
-                  <Text strong><CodeOutlined /> WASM decision script</Text>
+                  <Text strong><IconCode size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> WASM decision script</Text>
                   <TextArea
                     value={DEFAULT_PREVIEW_CODE}
                     readOnly
@@ -859,7 +859,7 @@ export default function NetworkPolicyDesigner({
 
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={10} style={{ width: '100%' }}>
-                  <Text strong><QuestionCircleOutlined /> Ask-user prompt</Text>
+                  <Text strong><IconHelpCircle size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Ask-user prompt</Text>
                   <Text>75588b18 wants to connect to wallet.bitcoin.com:443</Text>
                   <Tag>rule: *.bitcoin.com</Tag>
                   <Tag>process: python /app/scraper.py</Tag>

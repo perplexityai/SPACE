@@ -1,5 +1,5 @@
 import { Button, Descriptions, Space, Switch, Tag, Tooltip, Typography, theme } from 'antd';
-import { CheckCircleFilled, ClockCircleOutlined } from '@ant-design/icons';
+import { IconCircleCheckFilled, IconClock } from '@tabler/icons-react';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import { disabledAutoLifecycle, summarizeAutoLifecycle } from '@/components/auto-lifecycle';
@@ -151,9 +151,9 @@ export default function TemplateOverview({ template, current, newest, releaseCou
           </Tooltip>
           <Text type="secondary">Ensure a base snapshot</Text>
           {template.has_base_snapshot ? (
-            <Space size={4}><CheckCircleFilled style={{ color: token.colorSuccess }} /> observed</Space>
+            <Space size={4}><IconCircleCheckFilled size={14} style={{ color: token.colorSuccess }} /> observed</Space>
           ) : (
-            <Space size={4}><ClockCircleOutlined style={{ color: token.colorTextTertiary }} /> not observed</Space>
+            <Space size={4}><IconClock size={14} stroke={1.75} style={{ color: token.colorTextTertiary }} /> not observed</Space>
           )}
         </Space>
       </Descriptions.Item>
