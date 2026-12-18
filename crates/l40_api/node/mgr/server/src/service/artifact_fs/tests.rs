@@ -133,6 +133,18 @@ fn an_encrypted_instance_without_its_origin_rolls_back_from_its_cow() {
     assert!(!root.join("instance/rootfs.ext4").exists());
 }
 
+/// Detaches a bind when the test unwinds, so a failed assertion cannot leave
+/// the shared CI btrfs fixture busy.
+#[cfg(target_os = "linux")]
+struct DetachOnDrop(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for DetachOnDrop {
+    fn drop(&mut self) {
+        let _ = crate::service::cleanup_helpers::unmount_existing_path(&self.0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
@@ -193,9 +205,14 @@ fn btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup() {
     let source = trusted_paths::open_regular_file(&parent, "restore-memory".as_ref()).unwrap();
     let target = trusted_paths::open_bind_target(&parent, "memory".as_ref()).unwrap();
     trusted_paths::bind_pinned_files(&source, &target).unwrap();
+    // Declared after `temp`, so the bind is gone before the directory is removed.
+    let _bind = DetachOnDrop(root.join("memory"));
     std::fs::remove_file(root.join("restore-memory")).unwrap();
     let copied = copy(&root.join("memory"), &parent, "exported".as_ref());
-    nix::mount::umount(root.join("memory").as_path()).unwrap();
+    // Detach lazily, as node teardown does. A plain unmount fails with EBUSY
+    // while anything else still references the bind, and this binary's other
+    // tests fork children that can briefly inherit the copy's descriptor.
+    assert!(crate::service::cleanup_helpers::unmount_existing_path(root.join("memory")).unwrap());
     copied.unwrap();
     assert_eq!(
         std::fs::read(root.join("exported")).unwrap(),
