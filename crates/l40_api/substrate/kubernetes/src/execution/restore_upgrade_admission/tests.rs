@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_postgres_pool::Db;
 use pplx_space_runtime_environment_policy_store::{
     PolicyChange, PolicyChangeReason, RuntimeEnvironmentPolicy, RuntimeEnvironmentPolicyRecord,
     RuntimeEnvironmentState, set_upgrade_on_restore_enabled,
@@ -12,17 +12,14 @@ use pplx_space_runtime_environment_policy_store::{
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 use pplx_space_substrate::restore_upgrade_auto_disable::{
-    AUTO_DISABLE_EVENT, AUTO_DISABLE_TARGET, DisableOutcome, RestoreFailure, RestoreKind,
-    SwitchWrite, UpgradeSwitch, UpgradeSwitchState, disable_restore_upgrades_on_failure,
+    DisableOutcome, RestoreFailure, RestoreKind, SwitchWrite, UpgradeSwitch, UpgradeSwitchState,
+    disable_restore_upgrades_on_failure,
 };
 use pplx_space_substrate::runtime_upgrade::{
     CatalogEnvironment, RuntimePlan, UpgradeActivation, decide,
 };
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::Level;
-use tracing::field::{Field, Visit};
-use tracing::instrument::WithSubscriber;
-use tracing_subscriber::layer::{Context, SubscriberExt};
+use tokio::time::Instant;
 
 use super::*;
 
@@ -62,9 +59,7 @@ struct E0ToE1Fixture {
 
 impl E0ToE1Fixture {
     fn new(generation: u64) -> Self {
-        let e0 = env_ref('0');
-        let e1 = env_ref('1');
-        let e2 = env_ref('2');
+        let (e0, e1, e2) = (env_ref('0'), env_ref('1'), env_ref('2'));
         let policy_record = RuntimeEnvironmentPolicyRecord {
             policy: RuntimeEnvironmentPolicy {
                 generation,
@@ -90,10 +85,15 @@ impl E0ToE1Fixture {
         }
     }
 
-    fn snapshot(&self) -> RestoreUpgradePolicySnapshot<'_> {
-        RestoreUpgradePolicySnapshot {
-            policy_record: &self.policy_record,
-            catalog: &self.catalog,
+    fn enabled(&self) -> RestoreUpgradeFlagState {
+        RestoreUpgradeFlagState::Enabled {
+            generation: self.policy_record.policy.generation,
+        }
+    }
+
+    fn disabled(&self) -> RestoreUpgradeFlagState {
+        RestoreUpgradeFlagState::Disabled {
+            generation: self.policy_record.policy.generation,
         }
     }
 
@@ -104,13 +104,15 @@ impl E0ToE1Fixture {
             volume_encryption: false,
             flag,
             node_gate: NodeRestoreUpgradeGate::Confirmed,
-            snapshot: PolicySnapshotState::Available(self.snapshot()),
+            snapshot: PolicySnapshotState::Available(RestoreUpgradePolicySnapshot {
+                policy_record: &self.policy_record,
+                catalog: &self.catalog,
+            }),
             sandbox_source: Some(self.e0),
             requested_target: None,
         }
     }
 
-    /// Ordinary restore decision on `origin/main` for a suspended E0 sandbox.
     fn ordinary_e0_restore_plan(&self) -> RuntimePlan {
         let e0_catalog = self.catalog.iter().find(|row| row.reference == self.e0);
         decide(
@@ -123,6 +125,16 @@ impl E0ToE1Fixture {
     }
 }
 
+fn deny(
+    reason: RestoreUpgradeDenial,
+    ordinary_restore: OrdinaryRestoreDisposition,
+) -> RestoreUpgradeAdmission {
+    RestoreUpgradeAdmission::Deny {
+        reason,
+        ordinary_restore,
+    }
+}
+
 fn assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
     fixture: &E0ToE1Fixture,
     input: &RestoreUpgradeAdmissionInput<'_>,
@@ -131,10 +143,10 @@ fn assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
     let decision = decide_restore_upgrade_admission(input);
     assert_eq!(
         decision,
-        RestoreUpgradeAdmission::Deny {
-            reason: expected,
-            ordinary_restore: OrdinaryRestoreDisposition::FallbackToOrdinaryRestore,
-        }
+        deny(
+            expected,
+            OrdinaryRestoreDisposition::FallbackToOrdinaryRestore
+        )
     );
     assert!(decision.falls_back_to_ordinary_restore());
     assert_eq!(decision.restore_kind(), RestoreKind::Ordinary);
@@ -144,15 +156,14 @@ fn assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
 #[test]
 fn explicit_enabled_flag_and_exact_authoritative_pair_admits_with_snapshot_generation() {
     let fixture = E0ToE1Fixture::new(42);
-    let decision =
-        decide_restore_upgrade_admission(&fixture.base_input(RestoreUpgradeFlagState::Enabled));
+    let decision = decide_restore_upgrade_admission(&fixture.base_input(fixture.enabled()));
 
     assert_eq!(
         decision,
         RestoreUpgradeAdmission::Admit(AdmittedRestoreUpgrade {
             pair: RestoreUpgradePair {
                 source: fixture.e0,
-                target: fixture.e1,
+                target: fixture.e1
             },
             admitted_generation: 42,
         })
@@ -165,7 +176,7 @@ fn explicit_enabled_flag_and_exact_authoritative_pair_admits_with_snapshot_gener
     );
     assert!(!decision.falls_back_to_ordinary_restore());
 
-    let mut matching_target = fixture.base_input(RestoreUpgradeFlagState::Enabled);
+    let mut matching_target = fixture.base_input(fixture.enabled());
     matching_target.requested_target = Some(fixture.e1);
     assert_eq!(decide_restore_upgrade_admission(&matching_target), decision);
 }
@@ -175,7 +186,7 @@ fn flag_off_denies_only_upgrade_and_keeps_ordinary_e0_restore_allowed() {
     let fixture = E0ToE1Fixture::new(7);
     assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
         &fixture,
-        &fixture.base_input(RestoreUpgradeFlagState::Disabled),
+        &fixture.base_input(fixture.disabled()),
         RestoreUpgradeDenial::FlagDisabled,
     );
 }
@@ -201,6 +212,20 @@ fn flag_unreadable_denies_only_upgrade_and_keeps_ordinary_e0_restore_allowed() {
 }
 
 #[test]
+fn stale_or_mismatched_flag_generation_fails_closed_to_ordinary_restore() {
+    let fixture = E0ToE1Fixture::new(10);
+    for mismatched_generation in [9, 11] {
+        assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
+            &fixture,
+            &fixture.base_input(RestoreUpgradeFlagState::Enabled {
+                generation: mismatched_generation,
+            }),
+            RestoreUpgradeDenial::FlagGenerationMismatch,
+        );
+    }
+}
+
+#[test]
 fn target_node_gate_unconfirmed_fails_closed_to_ordinary_restore() {
     let fixture = E0ToE1Fixture::new(9);
     for gate in [
@@ -216,7 +241,7 @@ fn target_node_gate_unconfirmed_fails_closed_to_ordinary_restore() {
             }),
             Err(RestoreUpgradeDenial::TargetNodeGateUnconfirmed),
         );
-        let mut input = fixture.base_input(RestoreUpgradeFlagState::Enabled);
+        let mut input = fixture.base_input(fixture.enabled());
         input.node_gate = gate;
         assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
             &fixture,
@@ -229,30 +254,32 @@ fn target_node_gate_unconfirmed_fails_closed_to_ordinary_restore() {
 #[test]
 fn non_suspended_lifecycle_and_evacuation_intent_are_denied_before_db() {
     let fixture = E0ToE1Fixture::new(9);
-
     for lifecycle in [
         SandboxLifecycle::Stopped,
         SandboxLifecycle::Started,
         SandboxLifecycle::Paused,
     ] {
-        assert_eq!(
-            precheck_restore_upgrade_eligibility(RestoreUpgradePrecheckInput {
-                lifecycle,
-                allows_runtime_upgrade: true,
-                volume_encryption: false,
-                node_gate: NodeRestoreUpgradeGate::Confirmed,
-            }),
-            Err(RestoreUpgradeDenial::NotSuspendedRestore)
-        );
-        let mut input = fixture.base_input(RestoreUpgradeFlagState::Enabled);
-        input.lifecycle = lifecycle;
-        assert_eq!(
-            decide_restore_upgrade_admission(&input),
-            RestoreUpgradeAdmission::Deny {
-                reason: RestoreUpgradeDenial::NotSuspendedRestore,
-                ordinary_restore: OrdinaryRestoreDisposition::NotOrdinarySuspendedRestore,
-            }
-        );
+        for volume_encryption in [false, true] {
+            assert_eq!(
+                precheck_restore_upgrade_eligibility(RestoreUpgradePrecheckInput {
+                    lifecycle,
+                    allows_runtime_upgrade: true,
+                    volume_encryption,
+                    node_gate: NodeRestoreUpgradeGate::Confirmed,
+                }),
+                Err(RestoreUpgradeDenial::NotSuspendedRestore)
+            );
+            let mut input = fixture.base_input(fixture.enabled());
+            input.lifecycle = lifecycle;
+            input.volume_encryption = volume_encryption;
+            assert_eq!(
+                decide_restore_upgrade_admission(&input),
+                deny(
+                    RestoreUpgradeDenial::NotSuspendedRestore,
+                    OrdinaryRestoreDisposition::NotOrdinarySuspendedRestore,
+                )
+            );
+        }
     }
 
     assert_eq!(
@@ -264,30 +291,26 @@ fn non_suspended_lifecycle_and_evacuation_intent_are_denied_before_db() {
         }),
         Err(RestoreUpgradeDenial::UpgradeDisallowedByIntent)
     );
-    let mut evacuation = fixture.base_input(RestoreUpgradeFlagState::Enabled);
+    let mut evacuation = fixture.base_input(fixture.enabled());
     evacuation.allows_runtime_upgrade = false;
     assert_eq!(
         decide_restore_upgrade_admission(&evacuation),
-        RestoreUpgradeAdmission::Deny {
-            reason: RestoreUpgradeDenial::UpgradeDisallowedByIntent,
-            ordinary_restore: OrdinaryRestoreDisposition::FallbackToOrdinaryRestore,
-        }
+        deny(
+            RestoreUpgradeDenial::UpgradeDisallowedByIntent,
+            OrdinaryRestoreDisposition::FallbackToOrdinaryRestore,
+        )
     );
 }
 
 #[test]
 fn arbitrary_and_non_authoritative_pairs_are_denied() {
-    let deny = |reason, ordinary_restore| RestoreUpgradeAdmission::Deny {
-        reason,
-        ordinary_restore,
-    };
     let fallback = OrdinaryRestoreDisposition::FallbackToOrdinaryRestore;
     let non_ordinary = OrdinaryRestoreDisposition::NotOrdinarySuspendedRestore;
 
     let check_input = |mutate: fn(&E0ToE1Fixture, &mut RestoreUpgradeAdmissionInput<'_>),
                        expected: RestoreUpgradeAdmission| {
         let fixture = E0ToE1Fixture::new(11);
-        let mut input = fixture.base_input(RestoreUpgradeFlagState::Enabled);
+        let mut input = fixture.base_input(fixture.enabled());
         mutate(&fixture, &mut input);
         assert_eq!(decide_restore_upgrade_admission(&input), expected);
     };
@@ -320,7 +343,7 @@ fn arbitrary_and_non_authoritative_pairs_are_denied() {
         let mut fixture = E0ToE1Fixture::new(11);
         mutate(&mut fixture);
         assert_eq!(
-            decide_restore_upgrade_admission(&fixture.base_input(RestoreUpgradeFlagState::Enabled)),
+            decide_restore_upgrade_admission(&fixture.base_input(fixture.enabled())),
             expected
         );
     };
@@ -352,6 +375,15 @@ fn arbitrary_and_non_authoritative_pairs_are_denied() {
         |f| f.policy_record.policy.default_environment = None,
         deny(RestoreUpgradeDenial::NoAllowedDefault, fallback),
     );
+    // Empty bootstrap policy (no default, no environment rows) preserves ordinary restore.
+    check_fixture(
+        |f| {
+            f.policy_record.policy.default_environment = None;
+            f.policy_record.policy.environments.clear();
+            assert_eq!(f.ordinary_e0_restore_plan(), RuntimePlan::AsRecorded);
+        },
+        deny(RestoreUpgradeDenial::NoAllowedDefault, fallback),
+    );
     check_fixture(
         |f| f.catalog = vec![catalog_entry(f.e0, [], []), catalog_entry(f.e1, [], [])],
         deny(RestoreUpgradeDenial::EdgeNotCertified, fallback),
@@ -361,12 +393,11 @@ fn arbitrary_and_non_authoritative_pairs_are_denied() {
             f.catalog = vec![
                 catalog_entry(f.e0, [f.e1], [f.e1]),
                 catalog_entry(f.e1, [], []),
-            ];
+            ]
         },
         deny(RestoreUpgradeDenial::MemoryEdgePreferred, fallback),
     );
 
-    // Two Deprecated sources both with certified cold-boot edges to E1: fail closed.
     let mut ambiguous = E0ToE1Fixture::new(11);
     ambiguous
         .policy_record
@@ -381,113 +412,126 @@ fn arbitrary_and_non_authoritative_pairs_are_denied() {
         Err(RestoreUpgradeDenial::AmbiguousAuthoritativePair)
     );
     assert_eq!(
-        decide_restore_upgrade_admission(&ambiguous.base_input(RestoreUpgradeFlagState::Enabled)),
+        decide_restore_upgrade_admission(&ambiguous.base_input(ambiguous.enabled())),
         deny(RestoreUpgradeDenial::AmbiguousAuthoritativePair, fallback)
     );
 }
 
+#[test]
+fn mandatory_restore_handling_stays_independent_of_optional_upgrade_gates() {
+    let expected = deny(
+        RestoreUpgradeDenial::FlagDisabled,
+        OrdinaryRestoreDisposition::NotOrdinarySuspendedRestore,
+    );
+
+    let mut blocked = E0ToE1Fixture::new(12);
+    blocked
+        .policy_record
+        .policy
+        .environments
+        .insert(blocked.e0, RuntimeEnvironmentState::Blocked);
+    assert_eq!(
+        decide_restore_upgrade_admission(&blocked.base_input(blocked.disabled())),
+        expected
+    );
+
+    let mut memory_retired = E0ToE1Fixture::new(12);
+    memory_retired
+        .policy_record
+        .memory_retired_environments
+        .insert(memory_retired.e0);
+    assert_eq!(
+        decide_restore_upgrade_admission(&memory_retired.base_input(memory_retired.disabled())),
+        expected
+    );
+    let mut unattributed_while_retired = memory_retired.base_input(memory_retired.disabled());
+    unattributed_while_retired.sandbox_source = None;
+    assert_eq!(
+        decide_restore_upgrade_admission(&unattributed_while_retired),
+        expected
+    );
+}
+
 #[tokio::test(start_paused = true)]
-async fn flag_cache_hits_same_generation_busts_on_bump_and_never_caches_errors() {
+async fn flag_cache_hits_same_generation_enforces_monotonic_observation_ttl_and_never_caches_errors()
+ {
     let cache = RestoreUpgradeFlagCache::with_ttl(Duration::from_secs(5));
     let epoch = cache.invalidation_epoch();
+    let t0 = Instant::now();
+    let unreachable_db = Db::unreachable_for_tests();
 
-    // Errors are never cached.
-    cache.record_for_generation(epoch, 3, RestoreUpgradeFlagState::Unavailable);
-    cache.record_for_generation(epoch, 3, RestoreUpgradeFlagState::Unreadable);
+    cache.record_committed_snapshot(epoch, t0, RestoreUpgradeFlagState::Unavailable);
+    cache.record_committed_snapshot(epoch, t0, RestoreUpgradeFlagState::Unreadable);
     assert_eq!(cache.get_for_generation(3), None);
 
-    // Valid Disabled caches for gen 3, hits at gen 3, misses at gen 4.
-    cache.record_for_generation(epoch, 3, RestoreUpgradeFlagState::Disabled);
+    cache.record_committed_snapshot(
+        epoch,
+        t0,
+        RestoreUpgradeFlagState::Disabled { generation: 3 },
+    );
     assert_eq!(
         cache.get_for_generation(3),
-        Some(RestoreUpgradeFlagState::Disabled)
+        Some(RestoreUpgradeFlagState::Disabled { generation: 3 })
     );
     assert_eq!(cache.get_for_generation(4), None);
+    // Steady-state hit uses zero DB queries (unreachable DB proves no query ran).
+    assert_eq!(
+        resolve_restore_upgrade_flag_for_committed_policy(&unreachable_db, &cache, 3).await,
+        RestoreUpgradeFlagState::Disabled { generation: 3 }
+    );
 
-    // Generation bump immediately replaces older entry.
-    cache.record_for_generation(epoch, 4, RestoreUpgradeFlagState::Enabled);
+    // Observation-start TTL: read observed at t2 and published 2s later expires at
+    // t2 + 5s; delayed earlier observation (t1 < t2) can't overwrite or restart TTL.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let t1 = Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let t2 = Instant::now();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    cache.record_committed_snapshot(
+        epoch,
+        t2,
+        RestoreUpgradeFlagState::Enabled { generation: 4 },
+    );
+    cache.record_committed_snapshot(
+        epoch,
+        t1,
+        RestoreUpgradeFlagState::Disabled { generation: 4 },
+    );
     assert_eq!(
         cache.get_for_generation(4),
-        Some(RestoreUpgradeFlagState::Enabled)
+        Some(RestoreUpgradeFlagState::Enabled { generation: 4 })
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(cache.get_for_generation(4), None);
+
+    // Even after gen 4 expires, an older delayed generation can't replace it.
+    cache.record_committed_snapshot(
+        epoch,
+        Instant::now(),
+        RestoreUpgradeFlagState::Disabled { generation: 3 },
     );
     assert_eq!(cache.get_for_generation(3), None);
 
-    // Explicit invalidation clears immediately.
     cache.invalidate();
+    cache.record_committed_snapshot(
+        epoch,
+        Instant::now(),
+        RestoreUpgradeFlagState::Enabled { generation: 4 },
+    );
     assert_eq!(cache.get_for_generation(4), None);
 
-    // Stale read from before invalidation can't repopulate the cache.
-    cache.record_for_generation(epoch, 4, RestoreUpgradeFlagState::Enabled);
-    assert_eq!(cache.get_for_generation(4), None);
-
-    // Fresh entry expires after TTL.
     let epoch_after = cache.invalidation_epoch();
-    cache.record_for_generation(epoch_after, 5, RestoreUpgradeFlagState::Enabled);
+    cache.record_committed_snapshot(
+        epoch_after,
+        Instant::now(),
+        RestoreUpgradeFlagState::Enabled { generation: 5 },
+    );
     assert_eq!(
-        cache.get_for_generation(5),
-        Some(RestoreUpgradeFlagState::Enabled)
+        resolve_restore_upgrade_flag_for_committed_policy(&unreachable_db, &cache, 5).await,
+        RestoreUpgradeFlagState::Enabled { generation: 5 }
     );
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(cache.get_for_generation(5), None);
-}
-
-#[derive(Clone, Debug)]
-struct CapturedEvent {
-    level: Level,
-    fields: BTreeMap<String, String>,
-}
-
-struct AlertCapture {
-    events: Arc<Mutex<Vec<CapturedEvent>>>,
-}
-
-impl AlertCapture {
-    fn new() -> (Self, Arc<Mutex<Vec<CapturedEvent>>>) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                events: Arc::clone(&events),
-            },
-            events,
-        )
-    }
-}
-
-struct FieldCollector(BTreeMap<String, String>);
-
-impl Visit for FieldCollector {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.0.insert(field.name().to_owned(), format!("{value:?}"));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_owned(), value.to_owned());
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.0.insert(field.name().to_owned(), value.to_string());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.0.insert(field.name().to_owned(), value.to_string());
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AlertCapture {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        if event.metadata().target() != AUTO_DISABLE_TARGET {
-            return;
-        }
-        let mut collector = FieldCollector(BTreeMap::new());
-        event.record(&mut collector);
-        self.events
-            .lock()
-            .expect("capture lock")
-            .push(CapturedEvent {
-                level: *event.metadata().level(),
-                fields: collector.0,
-            });
-    }
 }
 
 struct MockSwitch {
@@ -539,10 +583,11 @@ impl UpgradeSwitch for MockSwitch {
     }
 }
 
+// Alert event fields and correlation are tested by the owning module in
+// `pplx_space_substrate::restore_upgrade_auto_disable::tests`.
 #[tokio::test]
 async fn encrypted_sandbox_skips_before_admission_keeps_ordinary_restore_and_never_auto_disables() {
     let fixture = E0ToE1Fixture::new(15);
-
     assert_eq!(
         precheck_restore_upgrade_eligibility(RestoreUpgradePrecheckInput {
             lifecycle: SandboxLifecycle::Suspended,
@@ -553,7 +598,7 @@ async fn encrypted_sandbox_skips_before_admission_keeps_ordinary_restore_and_nev
         Err(RestoreUpgradeDenial::EncryptedSandbox),
     );
 
-    let mut input = fixture.base_input(RestoreUpgradeFlagState::Enabled);
+    let mut input = fixture.base_input(fixture.enabled());
     input.volume_encryption = true;
     assert_denies_only_upgrade_and_keeps_ordinary_e0_restore(
         &fixture,
@@ -561,51 +606,40 @@ async fn encrypted_sandbox_skips_before_admission_keeps_ordinary_restore_and_nev
         RestoreUpgradeDenial::EncryptedSandbox,
     );
 
-    // Even if the subsequent ordinary restore fails, the encrypted skip never
-    // counts as an upgrade failure or triggers auto-disable.
     let decision = decide_restore_upgrade_admission(&input);
     let switch = MockSwitch::enabled_at(15);
-    let (layer, captured) = AlertCapture::new();
     let failure = RestoreFailure {
         sandbox_id: SandboxId::new(),
         activation_attempt_id: Some(SandboxActivationAttemptId::new()),
         kind: decision.restore_kind(),
         detail: "simulated ordinary restore error on encrypted sandbox",
     };
-    let outcome = disable_restore_upgrades_on_failure(&switch, &failure)
-        .with_subscriber(tracing_subscriber::registry().with(layer))
-        .await
-        .expect("not an upgrade");
-
-    assert_eq!(outcome, DisableOutcome::NotAnUpgrade);
+    assert_eq!(
+        disable_restore_upgrades_on_failure(&switch, &failure)
+            .await
+            .expect("not an upgrade"),
+        DisableOutcome::NotAnUpgrade
+    );
     assert_eq!(switch.calls.load(Ordering::SeqCst), 0);
-    assert!(captured.lock().expect("capture lock").is_empty());
 }
 
 #[tokio::test]
-async fn admitted_upgrade_failure_disables_with_correlated_alerts_and_ordinary_emits_none() {
+async fn admitted_upgrade_failure_disables_switch_and_ordinary_failure_leaves_it_untouched() {
     let fixture = E0ToE1Fixture::new(20);
-    let admitted =
-        decide_restore_upgrade_admission(&fixture.base_input(RestoreUpgradeFlagState::Enabled));
+    let admitted = decide_restore_upgrade_admission(&fixture.base_input(fixture.enabled()));
     let switch = MockSwitch::enabled_at(20);
-    let sandbox_id = SandboxId::new();
-    let attempt_id = SandboxActivationAttemptId::new();
+    let (sandbox_id, attempt_id) = (SandboxId::new(), SandboxActivationAttemptId::new());
 
-    let (layer, captured) = AlertCapture::new();
-    let subscriber = tracing_subscriber::registry().with(layer);
     let failure = RestoreFailure {
         sandbox_id,
         activation_attempt_id: Some(attempt_id),
         kind: admitted.restore_kind(),
         detail: "attempt disk boot failed on target runtime",
     };
-    let outcome = disable_restore_upgrades_on_failure(&switch, &failure)
-        .with_subscriber(subscriber)
-        .await
-        .expect("disable should succeed");
-
     assert_eq!(
-        outcome,
+        disable_restore_upgrades_on_failure(&switch, &failure)
+            .await
+            .expect("disable"),
         DisableOutcome::Disabled {
             admitted_generation: 20,
             generation: 21,
@@ -614,105 +648,124 @@ async fn admitted_upgrade_failure_disables_with_correlated_alerts_and_ordinary_e
     );
     assert_eq!(switch.calls.load(Ordering::SeqCst), 1);
 
-    let events = captured.lock().expect("capture lock").clone();
-    assert_eq!(events.len(), 2, "expected disabling + one outcome event");
-    assert_eq!(events[0].level, Level::WARN);
-    assert_eq!(events[1].level, Level::WARN);
     assert_eq!(
-        events[0].fields.get("event").map(String::as_str),
-        Some(AUTO_DISABLE_EVENT)
-    );
-    assert_eq!(
-        events[0].fields.get("outcome").map(String::as_str),
-        Some("disabling")
-    );
-    assert_eq!(
-        events[1].fields.get("outcome").map(String::as_str),
-        Some("disabled")
-    );
-    assert_eq!(
-        events[0].fields.get("report_id"),
-        events[1].fields.get("report_id"),
-        "disabling and outcome events must share one report_id"
-    );
-    assert_eq!(
-        events[1]
-            .fields
-            .get("admitted_generation")
-            .map(String::as_str),
-        Some("20")
-    );
-    assert_eq!(
-        events[1].fields.get("generation").map(String::as_str),
-        Some("21")
+        disable_restore_upgrades_on_failure(&switch, &failure)
+            .await
+            .expect("already disabled"),
+        DisableOutcome::AlreadyDisabled { generation: 21 }
     );
 
-    // A second failure after the switch is already off sees AlreadyDisabled
-    // and doesn't write a second disable.
-    let second = disable_restore_upgrades_on_failure(&switch, &failure)
-        .await
-        .expect("already disabled");
-    assert_eq!(second, DisableOutcome::AlreadyDisabled { generation: 21 });
-
-    // Ordinary failure (from flag-off denial) never calls the switch or emits events.
-    let ordinary =
-        decide_restore_upgrade_admission(&fixture.base_input(RestoreUpgradeFlagState::Disabled));
-    let (ordinary_layer, ordinary_captured) = AlertCapture::new();
-    let ordinary_subscriber = tracing_subscriber::registry().with(ordinary_layer);
+    let ordinary = decide_restore_upgrade_admission(&fixture.base_input(fixture.disabled()));
+    let calls_before = switch.calls.load(Ordering::SeqCst);
     let ordinary_failure = RestoreFailure {
         sandbox_id,
         activation_attempt_id: Some(attempt_id),
         kind: ordinary.restore_kind(),
         detail: "ordinary E0 restore error",
     };
-    let ordinary_outcome = disable_restore_upgrades_on_failure(&switch, &ordinary_failure)
-        .with_subscriber(ordinary_subscriber)
-        .await
-        .expect("ordinary");
-    assert_eq!(ordinary_outcome, DisableOutcome::NotAnUpgrade);
-    assert!(ordinary_captured.lock().expect("capture lock").is_empty());
+    assert_eq!(
+        disable_restore_upgrades_on_failure(&switch, &ordinary_failure)
+            .await
+            .expect("ordinary"),
+        DisableOutcome::NotAnUpgrade
+    );
+    assert_eq!(switch.calls.load(Ordering::SeqCst), calls_before);
 }
 
-#[tokio::test]
-async fn postgres_snapshot_reads_off_enabled_corrupt_and_missing_row_consistently()
--> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let db_handle = pplx_space_postgres_pool::Db::from(db.pool.clone());
-    let cache = RestoreUpgradeFlagCache::default();
-
-    // 1. Default off: flag reads Disabled, ordinary restore stays allowed.
-    let initial = read_restore_upgrade_flag_snapshot(&db_handle, &cache).await;
-    assert_eq!(initial.flag, RestoreUpgradeFlagState::Disabled);
-    let initial_gen = initial
-        .policy_record
-        .as_ref()
-        .expect("seed policy row exists")
-        .policy
-        .generation;
-    assert_eq!(
-        cache.get_for_generation(initial_gen),
-        Some(RestoreUpgradeFlagState::Disabled),
-        "steady-state flag-off restores at the same generation hit the cache"
-    );
-
-    // 2. Enable via the policy store's typed setter (bumps generation).
-    let mut tx = db_handle.begin().await?;
-    let enabled_gen = set_upgrade_on_restore_enabled(
+async fn commit_flag(
+    db: &Db,
+    enabled: bool,
+    expected_gen: Option<u64>,
+    reason: &str,
+) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+    let mut tx = db.begin().await?;
+    let generation = set_upgrade_on_restore_enabled(
         &mut tx,
-        true,
-        Some(initial_gen),
+        enabled,
+        expected_gen,
         &PolicyChange {
             actor: None,
-            reason: PolicyChangeReason::new("enable restore upgrade test")?,
+            reason: PolicyChangeReason::new(reason)?,
         },
     )
     .await?;
     tx.commit().await?;
-    assert_ne!(enabled_gen, initial_gen);
+    Ok(generation)
+}
 
-    // Bumped generation misses the cached gen-0 Disabled entry and reads Enabled.
+#[tokio::test]
+async fn postgres_snapshot_reads_off_enabled_rolled_back_corrupt_and_missing_row_consistently()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let db_handle = Db::from(db.pool.clone());
+    let unreachable_db = Db::unreachable_for_tests();
+    let cache = RestoreUpgradeFlagCache::default();
+
+    // 1. Default off + zero-DB-query steady-state hit.
+    let initial = read_restore_upgrade_flag_snapshot(&db_handle, &cache).await;
+    let initial_gen = initial
+        .policy_record
+        .as_ref()
+        .expect("seed row")
+        .policy
+        .generation;
+    assert_eq!(
+        initial.flag,
+        RestoreUpgradeFlagState::Disabled {
+            generation: initial_gen
+        }
+    );
+    assert_eq!(
+        resolve_restore_upgrade_flag_for_committed_policy(&unreachable_db, &cache, initial_gen)
+            .await,
+        RestoreUpgradeFlagState::Disabled {
+            generation: initial_gen
+        }
+    );
+
+    // 2. Rolled-back enable at initial_gen + 1 never leaks into cache; a later
+    // committed pause at that same generation reads Disabled.
+    let mut rolled_back_tx = db_handle.begin().await?;
+    let speculative_gen = set_upgrade_on_restore_enabled(
+        &mut rolled_back_tx,
+        true,
+        Some(initial_gen),
+        &PolicyChange {
+            actor: None,
+            reason: PolicyChangeReason::new("rolled-back enable test")?,
+        },
+    )
+    .await?;
+    assert_eq!(speculative_gen, initial_gen + 1);
+    assert_eq!(
+        read_restore_upgrade_flag_snapshot(&db_handle, &cache)
+            .await
+            .flag,
+        RestoreUpgradeFlagState::Disabled {
+            generation: initial_gen
+        }
+    );
+    rolled_back_tx.rollback().await?;
+
+    let paused_gen = commit_flag(&db_handle, false, Some(initial_gen), "commit pause").await?;
+    assert_eq!(paused_gen, speculative_gen);
+    assert_eq!(
+        resolve_restore_upgrade_flag_for_committed_policy(&db_handle, &cache, paused_gen).await,
+        RestoreUpgradeFlagState::Disabled {
+            generation: paused_gen
+        }
+    );
+
+    // 3. Enable via typed setter bumps generation and hits cache with zero DB queries.
+    let enabled_gen = commit_flag(&db_handle, true, Some(paused_gen), "enable test").await?;
+    assert_ne!(enabled_gen, paused_gen);
     let enabled_read = read_restore_upgrade_flag_snapshot(&db_handle, &cache).await;
-    assert_eq!(enabled_read.flag, RestoreUpgradeFlagState::Enabled);
+    assert_eq!(
+        enabled_read.flag,
+        RestoreUpgradeFlagState::Enabled {
+            generation: enabled_gen
+        }
+    );
     assert_eq!(
         enabled_read
             .policy_record
@@ -722,22 +775,15 @@ async fn postgres_snapshot_reads_off_enabled_corrupt_and_missing_row_consistentl
             .generation,
         enabled_gen
     );
-
-    // Reading inside an existing transaction hits the cache for enabled_gen
-    // and reads directly on cache miss after invalidation.
-    let mut tx = db_handle.begin().await?;
     assert_eq!(
-        read_restore_upgrade_flag_in_tx(&cache, &mut tx, enabled_gen).await,
-        RestoreUpgradeFlagState::Enabled
+        resolve_restore_upgrade_flag_for_committed_policy(&unreachable_db, &cache, enabled_gen)
+            .await,
+        RestoreUpgradeFlagState::Enabled {
+            generation: enabled_gen
+        }
     );
-    cache.invalidate();
-    assert_eq!(
-        read_restore_upgrade_flag_in_tx(&cache, &mut tx, enabled_gen).await,
-        RestoreUpgradeFlagState::Enabled
-    );
-    tx.rollback().await?;
 
-    // 3. Corrupt config JSON reads Unreadable and isn't cached.
+    // 4. Corrupt config JSON reads Unreadable and isn't cached.
     cache.invalidate();
     sqlx::query(sql!(
         "UPDATE runtime_environment_policy
@@ -750,7 +796,7 @@ async fn postgres_snapshot_reads_off_enabled_corrupt_and_missing_row_consistentl
     assert_eq!(corrupt_read.flag, RestoreUpgradeFlagState::Unreadable);
     assert_eq!(cache.get_for_generation(enabled_gen), None);
 
-    // 4. Missing policy row reads Unavailable and doesn't error.
+    // 5. Missing policy row reads Unavailable without returning an error.
     sqlx::query(sql!("DELETE FROM runtime_environment_policy"))
         .execute(&db.pool)
         .await?;
