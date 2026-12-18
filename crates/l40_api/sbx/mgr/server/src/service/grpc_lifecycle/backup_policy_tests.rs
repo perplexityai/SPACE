@@ -2121,6 +2121,45 @@ async fn a_clear_whose_row_came_to_need_a_template_check_while_it_waited_is_refu
     drain_service_tasks(&service).await;
 }
 
+/// The same change of row under a clear without an expected default: there
+/// was nothing to check, so the clear goes through against the row it finds.
+#[tokio::test(start_paused = true)]
+async fn a_clear_without_a_hint_whose_row_came_to_inherit_while_it_waited_goes_through() {
+    use std::time::Duration;
+    let template_manager = Arc::new(fake_template_manager_serving(Egress::Allow, 5));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let request = set_policy_request(&id, None, true, 2, cluster);
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(request);
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        Some(&NetworkPolicyV1::deny_all()),
+        1,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+    drop(wake);
+
+    clear
+        .await
+        .expect("a clear without a hint has nothing to check");
+
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        None
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// A cluster clear at the generation of the cluster override it would clear
 /// conflicts with it however the template default turns out, so it is
 /// answered without waiting on Template Manager.

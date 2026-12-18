@@ -194,6 +194,8 @@ impl SandboxManagerService {
             if update_checks_template_default(&sandbox, req, requested_authority) {
                 match template_default_check {
                     Some((template, checked)) if template == sandbox.template => checked,
+                    // Without an expected default there is nothing to check.
+                    _ if req.template_network_policy.is_none() => None,
                     // The row changed while the update waited for the lock,
                     // and now needs a check the update didn't make. The next
                     // send makes it.
