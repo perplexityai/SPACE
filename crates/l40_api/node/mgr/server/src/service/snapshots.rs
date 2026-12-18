@@ -1124,6 +1124,15 @@ impl NodeManagerService {
             super::attempt_disk_gate::refuse_live_clone(name, || {
                 Ok(super::runtime::firecracker_before_jail_rebuild(&create_id)?.is_some())
             })?;
+            if attempt {
+                // The namespace is keyed by the canonical id, so an attempt
+                // capture requires it.
+                super::trusted_paths::canonical_sandbox_id(&create_id)?;
+                // A writable trial left in snapshots/ by an older
+                // node-manager blocks new ones, as it does preparation.
+                // Checked before the source's permissions are prepared.
+                super::launch_source::refuse_pending_trial_at(Path::new(&snapshots_dir))?;
+            }
             capture_instance_snapshot(
                 Path::new(&instance_dir),
                 Path::new(&snapshots_dir),
@@ -1138,9 +1147,6 @@ impl NodeManagerService {
                     )
                 },
                 || {
-                    // A writable trial left in snapshots/ by an older
-                    // node-manager blocks new ones, as it does preparation.
-                    super::launch_source::refuse_pending_trial_at(Path::new(&snapshots_dir))?;
                     super::attempt_namespace::AttemptRoot::node()
                         .create(&create_sandbox)?
                         .attempts

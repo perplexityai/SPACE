@@ -133,7 +133,7 @@ fn first_byte(path: &Path) -> u8 {
     byte[0]
 }
 
-fn sandbox_id() -> SandboxId {
+fn sandbox_id() -> pplx_space_sandbox_model::SandboxId {
     trusted_paths::canonical_sandbox_id(SANDBOX).unwrap()
 }
 

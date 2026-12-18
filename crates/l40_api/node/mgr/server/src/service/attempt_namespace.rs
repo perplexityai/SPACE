@@ -29,9 +29,15 @@
 //! never inspected, committed or discarded, and it blocks new trials and
 //! ordinary preparation until it's removed.
 //!
-//! A namespace root that isn't a directory owned by node-manager's user, for
-//! example one a peer made before node-manager did, reads as never made for
-//! ordinary work, and attempt operations refuse it.
+//! A namespace root on `firecracker/`'s own mount that isn't a directory
+//! owned by node-manager's user, for example one a peer made before
+//! node-manager did, reads as never made: ordinary work and read-only attempt
+//! lookups see no attempts, creating an attempt disk refuses it, and it's
+//! logged. Anything mounted at the root is verified, and so refused, instead.
+//!
+//! Cleanup verifies the sandbox level and that no entry in it is a separate
+//! mount before removing it. Deeper mounts can only be made by root inside a
+//! directory no peer can reach, and aren't checked.
 //!
 //! Mixed versions and rollback: an older node-manager never looks here, so it
 //! reports these disks absent and refuses to launch, commit or discard them,
@@ -171,15 +177,28 @@ impl AttemptRoot {
     }
 
     fn root_made(&self) -> Result<bool, Status> {
-        let root = self
-            .top
-            .join(FIRECRACKER)
-            .join(NODE_MANAGER_ATTEMPT_DIR_NAME);
-        match std::fs::symlink_metadata(root) {
-            Ok(metadata) => Ok(metadata.is_dir() && metadata.uid() == self.owner),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(artifact_fs::error(error)),
+        let firecracker = self.top.join(FIRECRACKER);
+        let root = firecracker.join(NODE_MANAGER_ATTEMPT_DIR_NAME);
+        let metadata = match std::fs::symlink_metadata(&root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(artifact_fs::error(error)),
+        };
+        if metadata.is_dir() && metadata.uid() == self.owner {
+            return Ok(true);
         }
+        // A peer can only create an entry on firecracker/'s own mount. A
+        // mount at the root is root's doing, so it's verified instead.
+        let parent = trusted_paths::open_directory(&firecracker)?;
+        if entry_mount(&parent, NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref())? != level_of(&parent)?.mount
+        {
+            return Ok(true);
+        }
+        tracing::warn!(
+            path = %root.display(),
+            "attempt namespace root isn't node-manager's; attempt disks are refused until it's removed"
+        );
+        Ok(false)
     }
 
     /// The verified namespace root, without any sandbox level, or `None`
@@ -203,13 +222,19 @@ impl AttemptRoot {
             });
         }
         let (firecracker, level) = self.ancestors()?;
-        // The exchange is atomic only within one subvolume and mount; check
-        // before making anything.
-        let own = level_of(&sandbox)?;
-        if own.dev != level.dev || own.mount != level.mount {
-            return Err(unsupported(
-                "the sandbox cache isn't in the namespace's subvolume and mount",
-            ));
+        // The exchange is atomic only within one subvolume and mount. Check
+        // before making anything, or once a level is found when opening.
+        let in_place = || {
+            let own = level_of(&sandbox)?;
+            if own.dev != level.dev || own.mount != level.mount {
+                return Err(unsupported(
+                    "the sandbox cache isn't in the namespace's subvolume and mount",
+                ));
+            }
+            Ok(())
+        };
+        if create {
+            in_place()?;
         }
         let Some((root, root_level)) = self.private(
             &firecracker,
@@ -228,6 +253,9 @@ impl AttemptRoot {
         let attempts = self
             .private(&root, root_level, id.as_ref(), create)?
             .map(|(attempts, _)| attempts);
+        if attempts.is_some() {
+            in_place()?;
+        }
         Ok(AttemptDirs { sandbox, attempts })
     }
 
@@ -254,8 +282,8 @@ impl AttemptRoot {
         Ok(())
     }
 
-    /// A private level: a plain directory owned by `owner`, mode exactly
-    /// `0700`, on its parent's filesystem and mount. With `create`, it's made
+    /// A private level: a plain directory owned by `owner`, permission bits
+    /// exactly `0700`, on its parent's filesystem and mount. With `create`, it's made
     /// when absent. Anything else at the name is refused, never replaced.
     fn private(
         &self,
@@ -333,6 +361,24 @@ fn level_of(directory: &File) -> Result<Level, Status> {
     })
 }
 
+/// The mount id of `name` in `parent`, without following a symlink. A mount
+/// point reports the mount on it.
+#[cfg(target_os = "linux")]
+fn entry_mount(parent: &File, name: &OsStr) -> Result<u64, Status> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let stat = statx(parent, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
+        .map_err(|error| artifact_fs::error(std::io::Error::from(error)))?;
+    if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(unsupported("the kernel doesn't report mount ids"));
+    }
+    Ok(stat.stx_mnt_id)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn entry_mount(_parent: &File, _name: &OsStr) -> Result<u64, Status> {
+    Ok(0)
+}
+
 /// Remove `sandbox`'s namespace directory and every attempt disk in it, as
 /// sandbox cleanup removes its cache directory. A namespace that was never
 /// made, or has no level for `sandbox`, is an idempotent absence. The level
@@ -346,11 +392,19 @@ pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<
         return Ok(false);
     };
     let id = sandbox.to_string();
-    if root
-        .private(&namespace, level, id.as_ref(), false)?
-        .is_none()
-    {
+    let Some((attempts, attempts_level)) = root.private(&namespace, level, id.as_ref(), false)?
+    else {
         return Ok(false);
+    };
+    // Recursive removal empties a mounted directory before its unlink fails,
+    // so no attempt disk may be a mount.
+    for name in artifact_fs::entries(&attempts)? {
+        if entry_mount(&attempts, &name)? != attempts_level.mount {
+            return Err(unsupported(format!(
+                "{} is a separate mount",
+                name.to_string_lossy()
+            )));
+        }
     }
     artifact_fs::remove_at(&namespace, id.as_ref())
 }

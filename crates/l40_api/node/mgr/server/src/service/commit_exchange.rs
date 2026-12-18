@@ -19,7 +19,6 @@ use crate::proto::{
     InspectAttemptDiskResponse,
 };
 use nix::sys::stat::FileStat;
-use pplx_space_sandbox_model::SandboxId;
 
 const ROOTFS: &str = "rootfs.ext4";
 const COW: &str = super::encrypted_volumes::ROOTFS_COW_FILE;

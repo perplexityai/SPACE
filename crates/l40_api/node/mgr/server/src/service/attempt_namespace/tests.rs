@@ -271,7 +271,8 @@ fn a_separate_subvolume_or_mount_at_any_level_is_refused() {
     let top = temp.path().canonicalize().unwrap();
 
     // The sandbox's cache directory as its own subvolume: no atomic exchange.
-    let root = layout(&top, 0o1775, 0o1775);
+    // Parents use a node's runtime mode.
+    let root = layout(&top, 0o3775, 0o3775);
     let sandboxes = trusted_paths::open_directory(&top.join("firecracker/sandboxes")).unwrap();
     std::fs::remove_dir(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
     btrfs::create(&sandboxes, SANDBOX.as_ref()).unwrap();
@@ -282,6 +283,15 @@ fn a_separate_subvolume_or_mount_at_any_level_is_refused() {
     std::fs::create_dir(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
     root.create(&id).unwrap();
     root.open(&id).unwrap().attempts.unwrap();
+    // With the root made, a sandbox elsewhere that never had a level still
+    // reads as having no attempts; only creating one is refused.
+    let other_id =
+        trusted_paths::canonical_sandbox_id("0193d1f4-6a2b-7c3d-8e4f-000000000009").unwrap();
+    btrfs::create(&sandboxes, other_id.to_string().as_ref()).unwrap();
+    assert!(root.open(&other_id).unwrap().attempts.is_none());
+    assert!(root.open_if_made(&other_id).unwrap().is_none());
+    refused(root.create(&other_id));
+    artifact_fs::remove_at(&sandboxes, other_id.to_string().as_ref()).unwrap();
 
     // The sandbox level as its own subvolume.
     let ns = trusted_paths::open_directory(&namespace(&top)).unwrap();
@@ -316,6 +326,46 @@ fn a_separate_subvolume_or_mount_at_any_level_is_refused() {
         "cleanup never crossed the mount"
     );
     root.open(&id).unwrap().attempts.unwrap();
+
+    // A bind mount over an attempt disk inside the level: cleanup refuses
+    // rather than emptying it.
+    let clone = namespace(&top).join(SANDBOX).join("clone");
+    std::fs::create_dir(&clone).unwrap();
+    mount(
+        Some(&elsewhere),
+        &clone,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let removed = remove_sandbox(&root, &id);
+    umount2(&clone, MntFlags::MNT_DETACH).unwrap();
+    refused(removed);
+    assert!(elsewhere.join("sentinel").exists(), "never crossed into it");
+
+    // A foreign directory mounted over the namespace root is verified, not
+    // read as a never-made root.
+    let foreign = top.join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    std::os::unix::fs::chown(&foreign, Some(4242), Some(4242)).unwrap();
+    let ns_root = namespace(&top);
+    mount(
+        Some(&foreign),
+        &ns_root,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let pending = root.open_if_made(&id).map(|_| ());
+    let opened = root.open(&id).map(|_| ());
+    let removed = remove_sandbox(&root, &id);
+    umount2(&ns_root, MntFlags::MNT_DETACH).unwrap();
+    refused(pending);
+    refused(opened);
+    refused(removed);
+
     assert!(remove_sandbox(&root, &id).unwrap());
 }
 
@@ -330,7 +380,15 @@ fn a_non_root_cache_writer_can_neither_reach_nor_rename_the_namespace() {
     let id = sandbox_id();
     let Some(temp) = btrfs_top() else { return };
     let top = temp.path().canonicalize().unwrap();
-    let root = layout(&top, 0o1777, 0o1777);
+    // A node's runtime mode, with the peer in the cache group.
+    let root = layout(&top, 0o3775, 0o3775);
+    for shared in [
+        top.clone(),
+        top.join("firecracker"),
+        top.join("firecracker/sandboxes"),
+    ] {
+        std::os::unix::fs::chown(&shared, None, Some(PEER)).unwrap();
+    }
     let sandbox_dir = top.join("firecracker/sandboxes").join(SANDBOX);
     std::os::unix::fs::chown(&sandbox_dir, Some(PEER), Some(PEER)).unwrap();
     root.create(&id).unwrap();
