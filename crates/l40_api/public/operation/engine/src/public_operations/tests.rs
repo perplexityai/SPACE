@@ -2024,10 +2024,7 @@ async fn gc_expired_removes_terminal_operations_and_idempotency_records() -> Tes
     aged::every_idempotency_record_expired(&db.pool).await?;
 
     let report = store
-        .gc_expired(PublicOperationGcRequest {
-            max_records: 100,
-            payload_scrub_rules: &[],
-        })
+        .gc_expired(PublicOperationGcRequest { max_records: 100 })
         .await?;
 
     assert_eq!(
@@ -2112,10 +2109,7 @@ async fn gc_expired_removes_live_idempotency_references_before_operations() -> T
     aged::operation_retention_ended(&db.pool, operation_id).await?;
 
     let report = store
-        .gc_expired(PublicOperationGcRequest {
-            max_records: 100,
-            payload_scrub_rules: &[],
-        })
+        .gc_expired(PublicOperationGcRequest { max_records: 100 })
         .await?;
 
     assert_eq!(
@@ -2628,12 +2622,23 @@ async fn gc_scrubs_failed_fork_credentials_before_row_retention_expires() -> Tes
     )
     .await?;
 
-    PublicOperationStore::new(db.pool.clone())
-        .gc_expired(PublicOperationGcRequest {
+    let scrubs = PublicOperationStore::new(db.pool.clone())
+        .scrub_finished_payloads(PublicOperationPayloadScrubRequest {
+            rules: crate::fork_operations::FORK_OPERATION_PAYLOAD_SCRUB_RULES,
             max_records: 100,
-            payload_scrub_rules: crate::fork_operations::FORK_OPERATION_PAYLOAD_SCRUB_RULES,
+            statement_timeout: Duration::from_secs(10),
         })
-        .await?;
+        .await;
+    assert!(
+        matches!(
+            scrubs.as_slice(),
+            [PublicOperationPayloadScrubReport {
+                outcome: PublicOperationPayloadScrubOutcome::Scrubbed(1),
+                ..
+            }]
+        ),
+        "{scrubs:?}"
+    );
 
     let payload = fork_payload(&db.pool, OrgId::from_uuid(org_id), operation_id).await?;
     assert_eq!(
@@ -2646,6 +2651,169 @@ async fn gc_scrubs_failed_fork_credentials_before_row_retention_expires() -> Tes
         Some(&serde_json::json!({"issuer": "example-issuer"}))
     );
     Ok(())
+}
+
+/// Retention scrubs each rule in a transaction of its own under the request's
+/// `statement_timeout`. A rule whose scrub fails, or outlasts that timeout,
+/// is reported as such and changes nothing, the rules after it still scrub,
+/// and its rows still carry the path for the next scrub to remove.
+#[tokio::test]
+async fn a_payload_scrub_that_fails_or_times_out_skips_only_its_rule() -> TestResult {
+    const SECRET_RULES: &[PublicOperationPayloadScrubRule] = &[
+        PublicOperationPayloadScrubRule::new(OperationKind::WakeSandbox, &["secret"]),
+        PublicOperationPayloadScrubRule::new(OperationKind::PauseSandbox, &["secret"]),
+    ];
+    #[derive(Debug, Clone, Copy)]
+    enum Obstruction {
+        Fails,
+        Stalls,
+    }
+
+    for obstruction in [Obstruction::Fails, Obstruction::Stalls] {
+        let Some(db) = try_pg_test_db().await? else {
+            return Ok(());
+        };
+        let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+        let store = PublicOperationStore::new(db.pool.clone());
+        let mut operations = Vec::new();
+        for (kind, target_id) in [
+            (OperationKind::WakeSandbox, "sbx_scrub_wake"),
+            (OperationKind::PauseSandbox, "sbx_scrub_pause"),
+        ] {
+            let operation_id = store
+                .create_operation(CreatePublicOperation {
+                    org_id,
+                    actor_user_id: None,
+                    api_product: ApiProduct::Native,
+                    kind,
+                    target_type: Some(OperationTargetType::Sandbox),
+                    target_id: Some(target_id),
+                    payload_json: serde_json::json!({"secret": "sensitive", "kept": true}),
+                    idempotency: None,
+                    traceparent: None,
+                })
+                .await?
+                .expect_created();
+            crate::test_support::claim_and_finish(
+                &db.pool,
+                operation_id,
+                crate::test_support::Finish::Succeeded(serde_json::json!({})),
+            )
+            .await?;
+            operations.push(operation_id);
+        }
+        let [wake, pause] = operations[..] else {
+            unreachable!("two operations were created");
+        };
+
+        sqlx::query(sql!(
+            "CREATE FUNCTION obstruct_wake_scrub_for_test()
+             RETURNS trigger
+             LANGUAGE plpgsql
+             AS $$
+             BEGIN
+                 IF TG_ARGV[0] = 'stall' THEN
+                     PERFORM pg_sleep(30);
+                     RETURN NEW;
+                 END IF;
+                 RAISE EXCEPTION 'wake scrub refused for test';
+             END;
+             $$"
+        ))
+        .execute(&db.pool)
+        .await?;
+        let create_trigger = match obstruction {
+            Obstruction::Fails => sql!(
+                "CREATE TRIGGER obstruct_wake_scrub_for_test
+                 BEFORE UPDATE ON public_operations
+                 FOR EACH ROW
+                 WHEN (NEW.kind = 'wake_sandbox')
+                 EXECUTE FUNCTION obstruct_wake_scrub_for_test('fail')"
+            ),
+            Obstruction::Stalls => sql!(
+                "CREATE TRIGGER obstruct_wake_scrub_for_test
+                 BEFORE UPDATE ON public_operations
+                 FOR EACH ROW
+                 WHEN (NEW.kind = 'wake_sandbox')
+                 EXECUTE FUNCTION obstruct_wake_scrub_for_test('stall')"
+            ),
+        };
+        sqlx::query(create_trigger).execute(&db.pool).await?;
+
+        let request = PublicOperationPayloadScrubRequest {
+            rules: SECRET_RULES,
+            max_records: 100,
+            statement_timeout: Duration::from_millis(250),
+        };
+        let scrubs = store.scrub_finished_payloads(request).await;
+
+        let wake_outcome = &scrubs[0].outcome;
+        match obstruction {
+            Obstruction::Fails => assert!(
+                matches!(wake_outcome, PublicOperationPayloadScrubOutcome::Failed(_)),
+                "{obstruction:?}: {wake_outcome:?}"
+            ),
+            Obstruction::Stalls => assert!(
+                matches!(wake_outcome, PublicOperationPayloadScrubOutcome::TimedOut),
+                "{obstruction:?}: {wake_outcome:?}"
+            ),
+        }
+        assert!(
+            matches!(
+                scrubs[1].outcome,
+                PublicOperationPayloadScrubOutcome::Scrubbed(1)
+            ),
+            "{obstruction:?}: the rule after the obstructed one still scrubs: {scrubs:?}"
+        );
+        assert_eq!(
+            stored_payload(&db.pool, wake).await?,
+            serde_json::json!({"secret": "sensitive", "kept": true}),
+            "{obstruction:?}: the obstructed scrub changed nothing"
+        );
+        assert_eq!(
+            stored_payload(&db.pool, pause).await?,
+            serde_json::json!({"kept": true}),
+            "{obstruction:?}"
+        );
+
+        sqlx::query(sql!(
+            "DROP TRIGGER obstruct_wake_scrub_for_test ON public_operations"
+        ))
+        .execute(&db.pool)
+        .await?;
+        let retried = store.scrub_finished_payloads(request).await;
+        assert!(
+            matches!(
+                retried.as_slice(),
+                [
+                    PublicOperationPayloadScrubReport {
+                        outcome: PublicOperationPayloadScrubOutcome::Scrubbed(1),
+                        ..
+                    },
+                    PublicOperationPayloadScrubReport {
+                        outcome: PublicOperationPayloadScrubOutcome::Scrubbed(0),
+                        ..
+                    },
+                ]
+            ),
+            "{obstruction:?}: the next scrub removes the skipped path: {retried:?}"
+        );
+        assert_eq!(
+            stored_payload(&db.pool, wake).await?,
+            serde_json::json!({"kept": true}),
+            "{obstruction:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn stored_payload(pool: &PgPool, operation_id: OperationId) -> TestResult<serde_json::Value> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT payload_json FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation_id.as_uuid())
+    .fetch_one(pool)
+    .await?)
 }
 
 /// `lock_target_lifecycle` gates fork admission on the target sandbox: it
@@ -2962,10 +3130,7 @@ async fn the_retention_sweep_keeps_a_record_renewed_while_it_waits() -> TestResu
     let store = PublicOperationStore::new(db.pool.clone());
     let sweep = async move {
         store
-            .gc_expired(PublicOperationGcRequest {
-                max_records: 100,
-                payload_scrub_rules: &[],
-            })
+            .gc_expired(PublicOperationGcRequest { max_records: 100 })
             .await
             .map(drop)
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))

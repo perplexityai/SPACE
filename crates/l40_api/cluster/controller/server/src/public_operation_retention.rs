@@ -3,24 +3,36 @@ use std::time::{Duration, Instant};
 use pplx_space_postgres_pool::Db;
 use pplx_space_public_operation_engine::public_operations::{
     FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES, PublicOperationGcReport, PublicOperationGcRequest,
-    PublicOperationStore, PublicOperationStoreError,
+    PublicOperationPayloadScrubOutcome, PublicOperationPayloadScrubReport,
+    PublicOperationPayloadScrubRequest, PublicOperationPayloadScrubRule, PublicOperationStore,
+    PublicOperationStoreError,
 };
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+
+use crate::metrics::operations::{self as metrics, PayloadScrubOutcome, RetentionRunOutcome};
 
 const DEFAULT_TICK: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_RECORDS_PER_BATCH: u32 = 5_000;
 /// Native file mutations take an idempotency record per request, so expired
 /// records can arrive faster than one batch per tick removes them. A tick
 /// keeps deleting while its batches come back full, up to this many, which
-/// bounds a tick's work at 100,000 records of each kind.
+/// bounds a tick's work at 100,000 records of each kind. Payload scrubs have
+/// the same budget of batches per rule.
 const DEFAULT_MAX_BATCHES_PER_TICK: u32 = 20;
+const DEFAULT_PAYLOAD_SCRUB_MAX_RECORDS: u32 = 1_000;
+/// Under the control-plane role's default `statement_timeout` (10 s): a
+/// scrub that cannot finish is canceled by its own budget, and a tick spends
+/// at most this long per rule on one that times out.
+const DEFAULT_PAYLOAD_SCRUB_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilerConfig {
     pub tick: Duration,
     pub max_records_per_batch: u32,
     pub max_batches_per_tick: u32,
+    pub payload_scrub_max_records: u32,
+    pub payload_scrub_statement_timeout: Duration,
 }
 
 impl Default for ReconcilerConfig {
@@ -29,6 +41,8 @@ impl Default for ReconcilerConfig {
             tick: DEFAULT_TICK,
             max_records_per_batch: DEFAULT_MAX_RECORDS_PER_BATCH,
             max_batches_per_tick: DEFAULT_MAX_BATCHES_PER_TICK,
+            payload_scrub_max_records: DEFAULT_PAYLOAD_SCRUB_MAX_RECORDS,
+            payload_scrub_statement_timeout: DEFAULT_PAYLOAD_SCRUB_STATEMENT_TIMEOUT,
         }
     }
 }
@@ -46,6 +60,11 @@ pub trait RetentionSink: Send + Sync + 'static {
     ) -> impl std::future::Future<
         Output = Result<PublicOperationGcReport, PublicOperationStoreError>,
     > + Send;
+
+    fn scrub_finished_payloads(
+        &self,
+        request: PublicOperationPayloadScrubRequest<'_>,
+    ) -> impl std::future::Future<Output = Vec<PublicOperationPayloadScrubReport>> + Send;
 }
 
 impl RetentionSink for PublicOperationStore {
@@ -54,6 +73,13 @@ impl RetentionSink for PublicOperationStore {
         request: PublicOperationGcRequest,
     ) -> Result<PublicOperationGcReport, PublicOperationStoreError> {
         PublicOperationStore::gc_expired(self, request).await
+    }
+
+    async fn scrub_finished_payloads(
+        &self,
+        request: PublicOperationPayloadScrubRequest<'_>,
+    ) -> Vec<PublicOperationPayloadScrubReport> {
+        PublicOperationStore::scrub_finished_payloads(self, request).await
     }
 }
 
@@ -101,19 +127,52 @@ where
         Self { config, sink }
     }
 
+    /// Delete expired records, then scrub sensitive payload paths from
+    /// finished operations, and record the run's metrics. The two are
+    /// independent: the scrubs run whether or not the deletes failed, and
+    /// only the deletes fail the tick, so a scrub that cannot finish never
+    /// holds retention back.
+    pub async fn tick(&self) -> Result<TickReport, PublicOperationStoreError> {
+        let started_at = Instant::now();
+        let mut report = TickReport::default();
+        let deleted = self.delete_expired(&mut report).await;
+        self.scrub_payloads().await;
+
+        let outcome = match deleted {
+            Ok(()) => RetentionRunOutcome::Ok,
+            Err(_) => RetentionRunOutcome::Failed,
+        };
+        metrics::retention_run(
+            outcome,
+            report.operations_deleted,
+            report.idempotency_records_deleted,
+            started_at,
+        );
+        if report.total() > 0 {
+            tracing::info!(
+                operations_deleted = report.operations_deleted,
+                idempotency_records_deleted = report.idempotency_records_deleted,
+                "public operation retention pruned expired records"
+            );
+        }
+        deleted.map(|()| report)
+    }
+
     /// Delete expired records one batch at a time, each in its own
     /// transaction, until a batch comes back short of
     /// `max_records_per_batch` or the tick has run `max_batches_per_tick`.
-    /// Whatever is left waits for the next tick.
-    pub async fn tick(&self) -> Result<TickReport, PublicOperationStoreError> {
+    /// Whatever is left waits for the next tick. `report` counts the batches
+    /// that committed before any failure.
+    async fn delete_expired(
+        &self,
+        report: &mut TickReport,
+    ) -> Result<(), PublicOperationStoreError> {
         let batch_size = u64::from(self.config.max_records_per_batch);
-        let mut report = TickReport::default();
         for _ in 0..self.config.max_batches_per_tick {
             let batch = TickReport::from(
                 self.sink
                     .gc_expired(PublicOperationGcRequest {
                         max_records: self.config.max_records_per_batch,
-                        payload_scrub_rules: FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES,
                     })
                     .await?,
             );
@@ -124,15 +183,71 @@ where
                 break;
             }
         }
-        if report.total() > 0 {
-            tracing::info!(
-                operations_deleted = report.operations_deleted,
-                idempotency_records_deleted = report.idempotency_records_deleted,
-                "public operation retention pruned expired records"
-            );
-        }
-        Ok(report)
+        Ok(())
     }
+
+    /// Scrub each rule's payload path, one batch per rule at a time, while
+    /// the rule's batches come back full, up to `max_batches_per_tick`. A
+    /// rule whose scrub times out or fails is counted, logged and left for
+    /// the next tick; the other rules carry on.
+    async fn scrub_payloads(&self) {
+        let batch_size = u64::from(self.config.payload_scrub_max_records);
+        let mut rules: Vec<PublicOperationPayloadScrubRule> =
+            FEDERATED_OPERATION_PAYLOAD_SCRUB_RULES.to_vec();
+        for _ in 0..self.config.max_batches_per_tick {
+            if rules.is_empty() {
+                break;
+            }
+            let scrubs = self
+                .sink
+                .scrub_finished_payloads(PublicOperationPayloadScrubRequest {
+                    rules: &rules,
+                    max_records: self.config.payload_scrub_max_records,
+                    statement_timeout: self.config.payload_scrub_statement_timeout,
+                })
+                .await;
+            rules.clear();
+            for scrub in scrubs {
+                if record_payload_scrub(&scrub, self.config.payload_scrub_statement_timeout)
+                    >= batch_size
+                {
+                    rules.push(scrub.rule);
+                }
+            }
+        }
+    }
+}
+
+/// Count and log one rule's scrub. Returns the operations it scrubbed, zero
+/// when it timed out or failed.
+fn record_payload_scrub(
+    scrub: &PublicOperationPayloadScrubReport,
+    statement_timeout: Duration,
+) -> u64 {
+    let kind = scrub.rule.kind.as_str();
+    let (outcome, scrubbed) = match &scrub.outcome {
+        PublicOperationPayloadScrubOutcome::Scrubbed(scrubbed) => {
+            (PayloadScrubOutcome::Ok, *scrubbed)
+        }
+        PublicOperationPayloadScrubOutcome::TimedOut => {
+            tracing::warn!(
+                kind,
+                statement_timeout_ms = statement_timeout.as_millis(),
+                "public operation payload scrub timed out; retrying next tick"
+            );
+            (PayloadScrubOutcome::Timeout, 0)
+        }
+        PublicOperationPayloadScrubOutcome::Failed(error) => {
+            tracing::warn!(
+                kind,
+                error = %error,
+                "public operation payload scrub failed; retrying next tick"
+            );
+            (PayloadScrubOutcome::Error, 0)
+        }
+    };
+    metrics::retention_payload_scrub(kind, outcome, scrubbed);
+    scrubbed
 }
 
 pub async fn run<S>(config: ReconcilerConfig, sink: S, shutdown_token: CancellationToken)
@@ -143,6 +258,8 @@ where
         tick_secs = config.tick.as_secs(),
         max_records_per_batch = config.max_records_per_batch,
         max_batches_per_tick = config.max_batches_per_tick,
+        payload_scrub_max_records = config.payload_scrub_max_records,
+        payload_scrub_statement_timeout_ms = config.payload_scrub_statement_timeout.as_millis(),
         "starting public-operation-retention reconciler"
     );
 
