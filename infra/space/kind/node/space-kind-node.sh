@@ -379,6 +379,11 @@ cache_skeleton() {
     "$CACHE_DIR/firecracker/builds" \
     "$CACHE_DIR/firecracker/.volmgr-staging"
   install -d -m 0755 -o 0 -g 0 "$CACHE_DIR/firecracker/jails"
+  if [ ! -e "$CACHE_DIR/firecracker/.attempt-metadata" ] && [ ! -L "$CACHE_DIR/firecracker/.attempt-metadata" ]; then
+    mkdir -m 0700 "$CACHE_DIR/firecracker/.attempt-metadata"
+    chown 0:0 "$CACHE_DIR/firecracker/.attempt-metadata"
+    chmod 00700 "$CACHE_DIR/firecracker/.attempt-metadata"
+  fi
 }
 
 # The first run in a boot formats the image; a later run in the same boot (the

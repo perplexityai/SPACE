@@ -100,6 +100,11 @@ mount_space_cache_nvme_if_available() {
   chmod +t /space/cache /space/cache/firecracker
   chown root:root /space/cache/firecracker/jails
   chmod 0755 /space/cache/firecracker/jails
+  if [ ! -e /space/cache/firecracker/.attempt-metadata ] && [ ! -L /space/cache/firecracker/.attempt-metadata ]; then
+    mkdir -m 0700 /space/cache/firecracker/.attempt-metadata
+    chown 0:0 /space/cache/firecracker/.attempt-metadata
+    chmod 00700 /space/cache/firecracker/.attempt-metadata
+  fi
   df -Th /space/cache
 }
 

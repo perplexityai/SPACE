@@ -736,6 +736,29 @@ pub async fn run(
 
     #[cfg(target_os = "linux")]
     {
+        // Pre-create the root-only attempt metadata staging directory under
+        // /space/cache/firecracker before accepting RPCs so space-cache-rw
+        // peers can't pre-claim the name on an upgraded host. Non-fatal if the
+        // host cache isn't ready; staging store lookups still fail closed when
+        // the directory is missing or improperly owned.
+        match tokio::task::spawn_blocking(crate::service::ensure_attempt_metadata_staging_root)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to ensure private attempt metadata staging root at startup"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "attempt metadata staging root startup task panicked"
+                );
+            }
+        }
+
         // Loop-device capacity, before any sandbox can ask for a device. A node
         // whose loop module loaded without the image's max_loop drop-in in
         // effect is stuck at the kernel default of 8, which a handful of

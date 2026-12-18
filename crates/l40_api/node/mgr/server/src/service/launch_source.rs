@@ -73,6 +73,10 @@ impl AttemptDisk {
         &self.sandbox_id
     }
 
+    pub(super) fn attempt_id(&self) -> Uuid {
+        self.attempt_id
+    }
+
     pub(super) fn snapshot_name(&self) -> String {
         format!(
             "{INTERNAL_OPERATION_SNAPSHOT_PREFIX}{ATTEMPT_DISK_PREFIX}{}",
@@ -259,10 +263,19 @@ pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
 }
 
 pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+    let (_clone, rootfs) = open_pinned_clone_and_rootfs_in(sandbox, disk)?;
+    Ok(rootfs)
+}
+
+pub(super) fn open_pinned_clone_and_rootfs_in(
+    sandbox: &File,
+    disk: &AttemptDisk,
+) -> Result<(File, File), Status> {
     let clone = open_pending_clone(sandbox, disk)?;
     // The shared VM config was prepared for the one writable trial.
     refuse_other_trial_clones(sandbox, disk)?;
-    trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
+    let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
+    Ok((clone, rootfs))
 }
 
 /// Launch's rootfs bind. The source opens before the jail is touched, so a
