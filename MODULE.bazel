@@ -479,6 +479,7 @@ use_repo(pip, "pip")
 crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
 crate.from_cargo(
     name = "space_crates",
+    cargo_config = "//:.cargo/config.toml",
     cargo_lock = "//:Cargo.lock",
     cargo_toml = "//:Cargo.toml",
     generate_lint_config = True,

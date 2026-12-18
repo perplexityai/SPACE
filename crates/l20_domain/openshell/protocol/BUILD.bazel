@@ -1,40 +1,4 @@
-load("//bazel:protoc.bzl", "protoc_include_dir")
-load("//bazel:rust.bzl", "space_cargo_build_script", "space_rust_library")
-
-# OpenShell's options.proto extends MethodOptions and FieldOptions.
-protoc_include_dir(
-    name = "openshell_includes",
-    srcs = [
-        "@protobuf//:descriptor_proto_srcs",
-        "@protobuf//:well_known_type_protos",
-    ],
-)
-
-space_cargo_build_script(
-    name = "build_script",
-    srcs = ["build.rs"],
-    build_script_env = {
-        "CARGO_MANIFEST_DIR": "crates/l20_domain/openshell/protocol",
-        "CARGO_WORKSPACE_DIR": "../../../../",
-        "PROTOC": "$(execpath //bazel/core:protoc)",
-        "PROTOC_INCLUDE": "$(execpath :openshell_includes)",
-    },
-    crate_features = ["default"],
-    crate_name = "pplx_space_openshell_protocol_build_script",
-    data = [
-        "Cargo.toml",
-        ":openshell_includes",
-        "//proto:srcs",
-    ],
-    edition = "2024",
-    tools = ["//bazel/core:protoc"],
-    deps = [
-        "//crates/l10_foundation/common/proto/build:lib",
-        "//crates/l10_foundation/spaced/build:lib",
-        "@crates//:anyhow-1.0.104",
-        "@crates//:tonic-prost-build-0.14.6",
-    ],
-)
+load("//bazel:rust.bzl", "space_rust_library")
 
 space_rust_library(
     name = "lib",
@@ -45,10 +9,7 @@ space_rust_library(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [
-        ":build_script",  # keep
-        "@crates//:prost-0.14.4",  # keep
-        "@crates//:prost-types-0.14.4",  # keep
-        "@crates//:tonic-0.14.6",
-        "@crates//:tonic-prost-0.14.6",  # keep
+        "@crates//:openshell_core_community_neoeinstein-prost-0.5.0-00000000000000-9fced1abd2e6.2",
+        "@crates//:openshell_core_community_neoeinstein-tonic-0.5.0-00000000000000-9fced1abd2e6.4",
     ],
 )

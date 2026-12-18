@@ -43,6 +43,7 @@ mkdir -p "${ws}" "${TEST_TMPDIR}/cargo-home"
 # Bazel materializes runfiles as symlinks. Dereference the declared workspace
 # entries into TEST_TMPDIR so archcheck sees a regular directory tree.
 entries=(
+  .cargo
   ARCHITECTURE.toml
   Cargo.lock
   Cargo.toml
@@ -61,7 +62,7 @@ elif [[ -n "${RUNFILES_MANIFEST_FILE:-}" && -f "${RUNFILES_MANIFEST_FILE}" ]]; t
     [[ "${key}" == "${repo_prefix}/"* ]] || continue
     rel="${key#"${repo_prefix}"/}"
     case "${rel}" in
-      ARCHITECTURE.toml | Cargo.lock | Cargo.toml | architecture-baseline.toml | crates/* | db/*)
+      .cargo/config.toml | ARCHITECTURE.toml | Cargo.lock | Cargo.toml | architecture-baseline.toml | crates/* | db/*)
         dir="${rel%/*}"
         if [[ "${dir}" != "${rel}" && -z "${seen_dirs[${dir}]+x}" ]]; then
           mkdir -p "${ws}/${dir}"

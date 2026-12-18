@@ -496,6 +496,7 @@ cargo_deny_test(
     name = "cargo_deny_test",
     size = "medium",
     data = [
+        "//:.cargo/config.toml",
         "//:Cargo.lock",
         "//:deny.toml",
         "//:workspace_crate_sources",
@@ -519,6 +520,7 @@ cargo_vet_test(
     name = "cargo_vet_test",
     size = "medium",
     data = [
+        "//:.cargo/config.toml",
         "//:Cargo.lock",
         "//:workspace_crate_sources",
     ],
@@ -600,6 +602,7 @@ sh_test(
     size = "small",
     srcs = ["archcheck_test.sh"],
     data = [
+        "//:.cargo/config.toml",
         "//:ARCHITECTURE.toml",
         "//:Cargo.lock",
         "//:Cargo.toml",
