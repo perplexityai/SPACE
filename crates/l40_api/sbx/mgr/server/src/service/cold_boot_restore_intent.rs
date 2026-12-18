@@ -21,7 +21,7 @@ use pplx_space_artifact_model::{SandboxArtifactMetadata, StorageUri};
 use pplx_space_execution_spec::{EnvironmentReference, ExecutionMetadata, RuntimeKind};
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
-use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
+use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use tonic::Status;
 
 use crate::db::SandboxRow;
@@ -271,13 +271,22 @@ const CONFLICTING_SNAPSHOT_FILES: &[&str] = &[
     "snapshot.luks",
 ];
 
-/// Durable-copy evidence required before an upgrading cold-boot restore may
-/// touch the sandbox's disk. At least one durable copy must exist:
-/// - a valid remote `selected_uri` with non-empty bucket and region,
-/// - a valid `backup_completed_at` timestamp (whole Unix seconds, SQLite UTC,
-///   or whole-second RFC 3339 via `EpochSeconds::parse`),
-/// - or a C2-protected local backup (`snapshots/d-operation-restore-upgrade-*`
-///   with `RESTORE_UPGRADE_RETAINED_BACKUP` quarantine retention armed).
+/// Durable-copy evidence bound to a specific pinned suspend checkpoint artifact
+/// before an upgrading cold-boot restore may touch the sandbox's disk.
+/// `artifact_id` must match the sandbox's pinned `current_local_artifact_id`
+/// (and `snapshot.json`'s `local_artifact_id`), and at least one durable copy
+/// for that exact artifact must exist:
+/// - `staged_remote_uri`: a valid remote `StorageUri` (non-empty bucket and
+///   region) whose bytes were actually staged as `artifact_id` (never an unused
+///   request URI on a source-local restore, where `decide_suspend_restore` can
+///   pick local bytes for a different capture than a retry's older URI),
+/// - `backup_completed_at`: `local_artifacts.backup_completed_at` for
+///   `artifact_id` (whole Unix seconds, SQLite UTC, or whole-second RFC 3339
+///   via `EpochSeconds::parse`),
+/// - or `c2_local_backup_armed`: a C2-protected local backup
+///   (`snapshots/d-operation-restore-upgrade-*` with
+///   `RESTORE_UPGRADE_RETAINED_BACKUP` quarantine retention armed) for that
+///   checkpoint.
 #[cfg_attr(
     not(test),
     expect(
@@ -287,7 +296,8 @@ const CONFLICTING_SNAPSHOT_FILES: &[&str] = &[
 )]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct DurableCopyEvidence<'a> {
-    pub selected_uri: Option<&'a str>,
+    pub artifact_id: Option<LocalArtifactId>,
+    pub staged_remote_uri: Option<&'a str>,
     pub backup_completed_at: Option<&'a str>,
     pub c2_local_backup_armed: bool,
 }
@@ -300,8 +310,11 @@ impl DurableCopyEvidence<'_> {
             reason = "cold-boot restore activation adopts it in a later change"
         )
     )]
-    pub(super) fn is_satisfied(&self) -> bool {
-        self.selected_uri.is_some_and(|uri| {
+    pub(super) fn is_satisfied_for(&self, pinned_artifact_id: LocalArtifactId) -> bool {
+        if self.artifact_id != Some(pinned_artifact_id) {
+            return false;
+        }
+        self.staged_remote_uri.is_some_and(|uri| {
             StorageUri::parse(uri.trim()).is_ok_and(|parsed| {
                 !parsed.bucket.trim().is_empty() && !parsed.region.trim().is_empty()
             })
@@ -486,12 +499,9 @@ fn dm_mapper_or_loop_present_in(
 /// Default host probe for active dm-mapper or loop devices corresponding to a
 /// sandbox. Uses `/sys/block` (authoritative inside Kubernetes containers where
 /// host `/dev/mapper` isn't mounted) plus `/dev/mapper` when present.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
+#[expect(
+    dead_code,
+    reason = "cold-boot restore activation adopts it in a later change"
 )]
 pub(super) fn default_dm_mapper_present(cache_root: &Path, sandbox_id: &str) -> bool {
     dm_mapper_or_loop_present_in(
@@ -537,15 +547,20 @@ fn dir_open_flags() -> nix::fcntl::OFlag {
     )
 )]
 fn validate_single_path_segment(sandbox_id: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
     use std::path::Component;
 
+    // Require exact equality between the raw string and the sole Normal
+    // component so Path::components() normalization cannot accept `id/`, `id/.`,
+    // or `./id` where `id` would become an intermediate component and bypass
+    // `O_NOFOLLOW` on `openat`.
     let mut components = Path::new(sandbox_id).components();
     if !matches!(
         (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
+        (Some(Component::Normal(segment)), None) if segment == OsStr::new(sandbox_id)
     ) {
         return Err(format!(
-            "sandbox {sandbox_id:?} is not a single path segment"
+            "sandbox {sandbox_id:?} is not a canonical single path segment"
         ));
     }
     Ok(())
@@ -1016,6 +1031,18 @@ pub(super) fn assess_plaintext_upgrade_eligibility(
             ),
         };
     }
+    let is_btrfs_send = match snapshot_meta.rootfs_diff_format.as_deref() {
+        None => false,
+        Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1) => true,
+        Some(other) => {
+            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
+                reason: format!(
+                    "sandbox {} snapshot.json has unsupported rootfs_diff_format {other:?}",
+                    sandbox.id
+                ),
+            };
+        }
+    };
     if snapshot_meta.sandbox_id != sandbox.id {
         return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
             reason: format!(
@@ -1194,12 +1221,13 @@ pub(super) fn assess_plaintext_upgrade_eligibility(
         };
     }
 
-    // 5. Require durable copy evidence before any upgrade mutation.
-    if !durable_copy.is_satisfied() {
+    // 5. Require durable copy evidence bound to the pinned checkpoint before
+    //    any upgrade mutation.
+    if !durable_copy.is_satisfied_for(pinned_artifact_id) {
         return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
             reason: format!(
-                "sandbox {} lacks durable copy evidence (no valid selected_uri, backup_completed_at, or C2 local backup)",
-                sandbox.id
+                "sandbox {} lacks durable copy evidence for pinned artifact {} (no matching staged_remote_uri, backup_completed_at, or C2 local backup)",
+                sandbox.id, pinned_artifact_id
             ),
         };
     }
@@ -1213,6 +1241,17 @@ pub(super) fn assess_plaintext_upgrade_eligibility(
             return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason };
         }
     };
+    if !is_btrfs_send
+        && let Some(expected_len) = snapshot_meta.rootfs_size_bytes
+        && selected_disk.len != expected_len
+    {
+        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
+            reason: format!(
+                "sandbox {} instance/rootfs.ext4 length ({}) disagrees with full snapshot.json rootfs_size_bytes ({expected_len})",
+                sandbox.id, selected_disk.len
+            ),
+        };
+    }
 
     PlaintextUpgradeEligibility::Eligible {
         source_execution: row_execution.clone(),

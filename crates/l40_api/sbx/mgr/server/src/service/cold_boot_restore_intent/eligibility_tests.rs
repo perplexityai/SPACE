@@ -14,9 +14,9 @@ use tonic::Status;
 
 use super::{
     DurableCopyEvidence, PlaintextUpgradeEligibility, RestoreLocality,
-    assess_plaintext_upgrade_eligibility, classify_restore_locality, default_dm_mapper_present,
-    dm_mapper_or_loop_present_in, node_cold_boot_restore_gate_open,
-    node_cold_boot_restore_gate_open_with_timeout, open_selected_plaintext_disk,
+    assess_plaintext_upgrade_eligibility, classify_restore_locality, dm_mapper_or_loop_present_in,
+    node_cold_boot_restore_gate_open, node_cold_boot_restore_gate_open_with_timeout,
+    open_selected_plaintext_disk,
 };
 use crate::node_manager_transport::fake::FakeNodeManager;
 use crate::service::recovery_cross_node::{RestoreSourceSelection, SuspendRestorePlacement};
@@ -194,14 +194,18 @@ fn make_plaintext_fixture(
     (tmp, cache, sbx_id, row)
 }
 
+fn staged_uri_evidence(row: &crate::db::SandboxRow) -> DurableCopyEvidence<'static> {
+    DurableCopyEvidence {
+        artifact_id: row.current_local_artifact_id,
+        staged_remote_uri: Some(VALID_REMOTE_URI),
+        backup_completed_at: None,
+        c2_local_backup_armed: false,
+    }
+}
+
 #[test]
 fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_durability() {
     let (e0, e1) = compiled_pair();
-    let uri_durable = DurableCopyEvidence {
-        selected_uri: Some(VALID_REMOTE_URI),
-        backup_completed_at: None,
-        c2_local_backup_armed: false,
-    };
 
     // 1. Local vs remote durable evidence reach the exact same disk decision,
     //    including a clean remote/suspend layout without `snapshot/runtime.json`.
@@ -213,12 +217,14 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
             &row,
             false,
             DurableCopyEvidence {
-                selected_uri: None,
+                artifact_id: row.current_local_artifact_id,
+                staged_remote_uri: None,
                 backup_completed_at: Some("2026-12-18T12:00:00Z"),
                 c2_local_backup_armed: false,
             },
         );
-        let remote_res = assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable);
+        let remote_res =
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row));
         match (local_res, remote_res) {
             (
                 PlaintextUpgradeEligibility::Eligible {
@@ -242,24 +248,30 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         }
     }
 
-    // 2. Durable copy evidence matrix: any of the 3 valid signals passes;
-    //    missing or malformed URI/timestamp values skip.
+    // 2. Durable copy evidence matrix: any of the 3 valid signals bound to the
+    //    pinned artifact passes; missing, malformed, or mismatched-artifact
+    //    evidence (such as an older retry URI for a different capture) skips.
     {
         let (_tmp, cache, _id, row) = make_plaintext_fixture(&e0);
+        let pinned = row.current_local_artifact_id;
+        let other_artifact = Some(LocalArtifactId::new());
         for durable in [
-            uri_durable,
+            staged_uri_evidence(&row),
             DurableCopyEvidence {
-                selected_uri: None,
+                artifact_id: pinned,
+                staged_remote_uri: None,
                 backup_completed_at: Some("1766059200"),
                 c2_local_backup_armed: false,
             },
             DurableCopyEvidence {
-                selected_uri: None,
+                artifact_id: pinned,
+                staged_remote_uri: None,
                 backup_completed_at: Some("2026-12-18T12:00:00Z"),
                 c2_local_backup_armed: false,
             },
             DurableCopyEvidence {
-                selected_uri: None,
+                artifact_id: pinned,
+                staged_remote_uri: None,
                 backup_completed_at: None,
                 c2_local_backup_armed: true,
             },
@@ -275,22 +287,50 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         for invalid in [
             DurableCopyEvidence::default(),
             DurableCopyEvidence {
-                selected_uri: Some("not-a-uri"),
+                artifact_id: None,
+                staged_remote_uri: Some(VALID_REMOTE_URI),
+                backup_completed_at: Some("1766059200"),
+                c2_local_backup_armed: true,
+            },
+            DurableCopyEvidence {
+                artifact_id: other_artifact,
+                staged_remote_uri: Some(VALID_REMOTE_URI),
                 backup_completed_at: None,
                 c2_local_backup_armed: false,
             },
             DurableCopyEvidence {
-                selected_uri: Some("s3://bucket/missing-region"),
+                artifact_id: other_artifact,
+                staged_remote_uri: None,
+                backup_completed_at: Some("1766059200"),
+                c2_local_backup_armed: false,
+            },
+            DurableCopyEvidence {
+                artifact_id: other_artifact,
+                staged_remote_uri: None,
+                backup_completed_at: None,
+                c2_local_backup_armed: true,
+            },
+            DurableCopyEvidence {
+                artifact_id: pinned,
+                staged_remote_uri: Some("not-a-uri"),
                 backup_completed_at: None,
                 c2_local_backup_armed: false,
             },
             DurableCopyEvidence {
-                selected_uri: Some("s3://bucket/empty-region?region="),
+                artifact_id: pinned,
+                staged_remote_uri: Some("s3://bucket/missing-region"),
                 backup_completed_at: None,
                 c2_local_backup_armed: false,
             },
             DurableCopyEvidence {
-                selected_uri: None,
+                artifact_id: pinned,
+                staged_remote_uri: Some("s3://bucket/empty-region?region="),
+                backup_completed_at: None,
+                c2_local_backup_armed: false,
+            },
+            DurableCopyEvidence {
+                artifact_id: pinned,
+                staged_remote_uri: None,
                 backup_completed_at: Some("not-a-timestamp"),
                 c2_local_backup_armed: false,
             },
@@ -300,7 +340,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
                     assess_plaintext_upgrade_eligibility(&cache, &row, false, invalid),
                     PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
                 ),
-                "missing or malformed durable copy evidence {invalid:?} must skip to E0"
+                "missing, malformed, or mismatched durable copy evidence {invalid:?} must skip to E0"
             );
         }
     }
@@ -317,7 +357,12 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         std::fs::write(cache.join(&id).join(rel), b"cow-bytes").unwrap();
         assert!(
             matches!(
-                assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+                assess_plaintext_upgrade_eligibility(
+                    &cache,
+                    &row,
+                    false,
+                    staged_uri_evidence(&row),
+                ),
                 PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
             ),
             "composite COW artifact {rel} must skip to E0"
@@ -339,7 +384,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -351,7 +396,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -359,7 +404,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.execution_metadata = Some(e1.clone());
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -379,7 +424,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::Eligible { .. }
         ));
     }
@@ -397,7 +442,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -415,7 +460,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, true, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, true, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -425,7 +470,7 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.execution_metadata = None;
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, uri_durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -434,18 +479,13 @@ fn c4_skip_gate_parity_composite_cow_unanimous_identity_legacy_flag_rowless_and_
 #[test]
 fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
     let (e0, _e1) = compiled_pair();
-    let durable = DurableCopyEvidence {
-        selected_uri: Some(VALID_REMOTE_URI),
-        backup_completed_at: None,
-        c2_local_backup_armed: false,
-    };
 
     // volume_encryption = true on row
     {
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.volume_encryption = true;
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -465,7 +505,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -476,7 +516,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(cache.join(&id).join("instance/snapshot.luks"), b"luks").unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -499,7 +539,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
             serde_json::to_vec(&root).unwrap(),
         )
         .unwrap();
-        match assess_plaintext_upgrade_eligibility(&cache, &row, false, durable) {
+        match assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)) {
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason } => {
                 assert!(
                     reason.contains("rootfs_encryption_source"),
@@ -528,8 +568,86 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+    }
+
+    // Unknown rootfs_diff_format skips; full codec rejects mismatched
+    // rootfs_size_bytes and accepts exact match; btrfs-send-v1 ignores stream
+    // rootfs_size_bytes when comparing against instance/rootfs.ext4.
+    {
+        let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
+        let mut root: serde_json::Value = serde_json::from_slice(&snapshot_json_bytes(
+            &id,
+            Some(&e0),
+            Some(false),
+            Some(false),
+            row.current_local_artifact_id.unwrap(),
+        ))
+        .unwrap();
+        root.as_object_mut().unwrap().insert(
+            "rootfs_diff_format".to_string(),
+            serde_json::json!("zstd-delta-v2"),
+        );
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+
+        // Full codec with mismatched rootfs_size_bytes -> Skip.
+        root.as_object_mut().unwrap().remove("rootfs_diff_format");
+        root.as_object_mut().unwrap().insert(
+            "rootfs_size_bytes".to_string(),
+            serde_json::json!(E0_DISK_BYTES.len() as u64 + 4096),
+        );
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
+            PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
+        ));
+
+        // Full codec with exact rootfs_size_bytes -> Eligible.
+        root.as_object_mut().unwrap().insert(
+            "rootfs_size_bytes".to_string(),
+            serde_json::json!(E0_DISK_BYTES.len() as u64),
+        );
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
+            PlaintextUpgradeEligibility::Eligible { .. }
+        ));
+
+        // btrfs-send-v1 stream size differs from ext4 file size -> Eligible.
+        root.as_object_mut().unwrap().insert(
+            "rootfs_diff_format".to_string(),
+            serde_json::json!(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1),
+        );
+        root.as_object_mut().unwrap().insert(
+            "rootfs_size_bytes".to_string(),
+            serde_json::json!(E0_DISK_BYTES.len() as u64 + 4096),
+        );
+        std::fs::write(
+            cache.join(&id).join("snapshot/snapshot.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
+            PlaintextUpgradeEligibility::Eligible { .. }
         ));
     }
 
@@ -550,7 +668,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -558,7 +676,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.current_local_artifact_id = None;
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -566,7 +684,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.current_local_artifact_id = Some(LocalArtifactId::new());
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -574,7 +692,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.current_local_artifact_origin = Some(ArtifactOrigin::Fork);
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -597,7 +715,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -605,7 +723,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, _id, mut row) = make_plaintext_fixture(&e0);
         row.runtime = "cloud-hypervisor".to_string();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -628,7 +746,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -639,7 +757,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let mut luks = b"LUKS\xba\xbe".to_vec();
         luks.resize(64, 0u8);
         std::fs::write(cache.join(&id).join("instance/rootfs.ext4"), &luks).unwrap();
-        match assess_plaintext_upgrade_eligibility(&cache, &row, false, durable) {
+        match assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)) {
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason } => {
                 assert!(reason.contains("LUKS"), "{reason}");
             }
@@ -647,7 +765,23 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
                 panic!("LUKS-header rootfs must skip before mutation");
             }
         }
-        assert!(!default_dm_mapper_present(&cache, &id));
+    }
+
+    // Non-canonical sandbox path spellings (`id/`, `id/.`, `./id`) fail closed
+    // before `openat`, including when the sandbox directory is a symlink.
+    {
+        let (_tmp, cache, id, _row) = make_plaintext_fixture(&e0);
+        let real_dir = cache.join("real-sandbox-target");
+        std::fs::rename(cache.join(&id), &real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, cache.join(&id)).unwrap();
+        for spelling in [
+            id.clone(),
+            format!("{id}/"),
+            format!("{id}/."),
+            format!("./{id}"),
+        ] {
+            open_selected_plaintext_disk(&cache, &spelling).unwrap_err();
+        }
     }
 
     // Missing, short (<6 bytes), oversized, hard-linked, symlinked leaf, or
@@ -698,7 +832,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         )
         .unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
         std::fs::remove_file(cache.join(&id).join("snapshot/runtime.json")).unwrap();
@@ -712,7 +846,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         std::fs::rename(cache.join(&id).join("metadata.json"), &meta_target).unwrap();
         std::os::unix::fs::symlink(&meta_target, cache.join(&id).join("metadata.json")).unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
         std::fs::remove_file(cache.join(&id).join("metadata.json")).unwrap();
@@ -722,7 +856,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         std::fs::rename(cache.join(&id).join("snapshot"), &alt_snapshot).unwrap();
         std::os::unix::fs::symlink(&alt_snapshot, cache.join(&id).join("snapshot")).unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
 
@@ -739,7 +873,7 @@ fn c4_encrypted_conflicting_and_unknown_disks_skip_before_mutation() {
         let (_tmp, cache, id, row) = make_plaintext_fixture(&e0);
         std::fs::write(cache.join(&id).join("metadata.json"), b"{not-json").unwrap();
         assert!(matches!(
-            assess_plaintext_upgrade_eligibility(&cache, &row, false, durable),
+            assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row)),
             PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { .. }
         ));
     }
@@ -756,16 +890,8 @@ fn c4_search_only_instance_dir_traverses_with_o_path() {
     // Match node-manager's search-only `instance/` mode (`02710` for the
     // `SPACE_CACHE_RW` group): execute-only (no read bit) on the directory.
     std::fs::set_permissions(&instance_dir, std::fs::Permissions::from_mode(0o111)).unwrap();
-    let outcome = assess_plaintext_upgrade_eligibility(
-        &cache,
-        &row,
-        false,
-        DurableCopyEvidence {
-            selected_uri: Some(VALID_REMOTE_URI),
-            backup_completed_at: None,
-            c2_local_backup_armed: false,
-        },
-    );
+    let outcome =
+        assess_plaintext_upgrade_eligibility(&cache, &row, false, staged_uri_evidence(&row));
     // Restore writable/readable permissions before TempDir cleanup.
     std::fs::set_permissions(&instance_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
