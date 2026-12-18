@@ -14,9 +14,10 @@
 
 use pplx_space_node_mgr_client::execution_fence::{ExecutionFence, InstanceTarget};
 use pplx_space_node_mgr_client::proto::{
-    BtrfsCreateSandboxInstanceRequest, BtrfsDeleteSandboxInstanceRequest,
-    BtrfsEncodeRootfsSendRequest, BtrfsEncodeSnapshotRootfsSendRequest,
-    BtrfsInspectSendSourceRequest, BtrfsReceiveInstanceRequest,
+    AttemptDiskState as WireAttemptDiskState, BtrfsCreateSandboxInstanceRequest,
+    BtrfsDeleteSandboxInstanceRequest, BtrfsEncodeRootfsSendRequest,
+    BtrfsEncodeSnapshotRootfsSendRequest, BtrfsInspectSendSourceRequest,
+    BtrfsReceiveInstanceRequest, DiscardAttemptDiskRequest, InspectAttemptDiskRequest,
 };
 use thiserror::Error;
 use tonic::Status;
@@ -488,6 +489,83 @@ async fn probe_volume_manager_streams_btrfs_send() -> bool {
 /// [`CapturedRootfs::from_response`] fails the capture.
 async fn defer_send() -> bool {
     retain_send_sources() && volume_manager_streams_btrfs_send().await
+}
+
+/// State reported by node-manager's `InspectAttemptDisk` RPC.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptDiskState {
+    Absent,
+    Pending,
+    Committed,
+    /// `Unspecified` or an enum value this binary does not recognize.
+    Unknown(i32),
+}
+
+impl AttemptDiskState {
+    #[allow(dead_code)]
+    fn from_wire(raw: i32) -> Self {
+        match WireAttemptDiskState::try_from(raw) {
+            Ok(WireAttemptDiskState::Absent) => Self::Absent,
+            Ok(WireAttemptDiskState::Pending) => Self::Pending,
+            Ok(WireAttemptDiskState::Committed) => Self::Committed,
+            Ok(WireAttemptDiskState::Unspecified) | Err(_) => Self::Unknown(raw),
+        }
+    }
+}
+
+/// Ask node-manager whether an attempt disk snapshot is absent, pending, or
+/// already committed into `instance/`.
+#[allow(dead_code)]
+pub(crate) async fn inspect_attempt_disk(
+    sandbox_id: &str,
+    attempt_id: &str,
+    node_manager: &NodeManagerConnector,
+) -> Result<AttemptDiskState, BtrfsViaNodemgrError> {
+    let mut client = node_manager
+        .connect()
+        .await
+        .map_err(|e| BtrfsViaNodemgrError::Connect(e.to_string()))?;
+    let response = client
+        .inspect_attempt_disk(InspectAttemptDiskRequest {
+            sandbox_id: sandbox_id.to_string(),
+            attempt_id: attempt_id.to_string(),
+        })
+        .await
+        .map_err(|status| BtrfsViaNodemgrError::Rpc {
+            rpc: "InspectAttemptDisk",
+            status,
+        })?
+        .into_inner();
+    Ok(AttemptDiskState::from_wire(response.state))
+}
+
+/// Atomically discard a `Pending` attempt disk via node-manager's fenced
+/// `DiscardAttemptDisk` RPC. Returns `was_present`.
+#[allow(dead_code)]
+pub(crate) async fn discard_attempt_disk(
+    sandbox_id: &str,
+    attempt_id: &str,
+    execution_fence: ExecutionFence,
+    node_manager: &NodeManagerConnector,
+) -> Result<bool, BtrfsViaNodemgrError> {
+    let mut client = node_manager
+        .connect()
+        .await
+        .map_err(|e| BtrfsViaNodemgrError::Connect(e.to_string()))?;
+    let response = client
+        .discard_attempt_disk(DiscardAttemptDiskRequest {
+            sandbox_id: sandbox_id.to_string(),
+            attempt_id: attempt_id.to_string(),
+            execution_fence: Some(execution_fence.into()),
+        })
+        .await
+        .map_err(|status| BtrfsViaNodemgrError::Rpc {
+            rpc: "DiscardAttemptDisk",
+            status,
+        })?
+        .into_inner();
+    Ok(response.was_present)
 }
 
 #[cfg(test)]

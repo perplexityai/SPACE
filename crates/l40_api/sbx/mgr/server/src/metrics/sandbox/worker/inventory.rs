@@ -222,3 +222,96 @@ pub fn inventory_reconcile(
         ],
     );
 }
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptDiskSweepOutcome {
+    Settled,
+    Deferred,
+    AlertOnly,
+    Failed,
+}
+
+impl AttemptDiskSweepOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Settled => "settled",
+            Self::Deferred => "deferred",
+            Self::AlertOnly => "alert_only",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for AttemptDiskSweepOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttemptDiskSweepReason {
+    Discarded,
+    AlreadyAbsent,
+    WriteGateBusy,
+    CleanupFenceBusy,
+    StagingGuardBusy,
+    ScopePresent,
+    EpisodePresent,
+    Committed,
+    UnknownState,
+    Encrypted,
+    RowState,
+    NodeRefused,
+    AbsentMismatch,
+    DatabaseError,
+    FilesystemError,
+}
+
+impl AttemptDiskSweepReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Discarded => "discarded",
+            Self::AlreadyAbsent => "already_absent",
+            Self::WriteGateBusy => "write_gate_busy",
+            Self::CleanupFenceBusy => "cleanup_fence_busy",
+            Self::StagingGuardBusy => "staging_guard_busy",
+            Self::ScopePresent => "scope_present",
+            Self::EpisodePresent => "episode_present",
+            Self::Committed => "committed",
+            Self::UnknownState => "unknown_state",
+            Self::Encrypted => "encrypted",
+            Self::RowState => "row_state",
+            Self::NodeRefused => "node_refused",
+            Self::AbsentMismatch => "absent_mismatch",
+            Self::DatabaseError => "database_error",
+            Self::FilesystemError => "filesystem_error",
+        }
+    }
+}
+
+impl fmt::Display for AttemptDiskSweepReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[allow(dead_code)]
+pub fn attempt_disk_sweep(outcome: AttemptDiskSweepOutcome, reason: AttemptDiskSweepReason) {
+    counter(
+        "sandbox.worker.attempt_disk_sweep",
+        1,
+        &[tag("outcome", outcome), tag("reason", reason)],
+    );
+}
+
+#[allow(dead_code)]
+pub fn attempt_disk_sweep_queue_overflow() {
+    counter("sandbox.worker.attempt_disk_sweep.queue_overflow", 1, &[]);
+}
+
+#[allow(dead_code)]
+pub fn attempt_disk_sweep_stuck() {
+    counter("sandbox.worker.attempt_disk_sweep.stuck", 1, &[]);
+}

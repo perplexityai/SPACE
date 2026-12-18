@@ -1034,3 +1034,841 @@ async fn an_older_releases_snapshot_import_staging_is_reaped_unless_locked_or_un
     );
     assert!(unrelated.exists());
 }
+
+/// Exact item allowlist for production `attempt_disk_sweep` sources (never
+/// parent modules) so unlisted imports and rooted paths fail closed.
+const ALLOWED_SWEEP_PATHS: &[&str] = &[
+    "std::collections::HashMap",
+    "std::collections::VecDeque",
+    "std::collections::hash_map::Entry",
+    "std::future::Future",
+    "std::sync::Arc",
+    "std::sync::Mutex",
+    "std::sync::PoisonError",
+    "std::time::Duration",
+    "std::time::Instant",
+    "pplx_space_node_mgr_client::execution_fence::ExecutionFence",
+    "pplx_space_sandbox_model::SandboxId",
+    "crate::btrfs_via_nodemgr::AttemptDiskState",
+    "crate::btrfs_via_nodemgr::BtrfsViaNodemgrError",
+    "crate::metrics::sandbox::worker::attempt_disk_sweep_queue_overflow",
+    "crate::metrics::sandbox::worker::attempt_disk_sweep_stuck",
+];
+
+const KNOWN_EXTERNAL_CRATES: &[&str] = &[
+    "alloc",
+    "anyhow",
+    "arc_swap",
+    "async_trait",
+    "aws_lc_rs",
+    "base64",
+    "bytes",
+    "core",
+    "dashmap",
+    "futures_util",
+    "h2",
+    "hex",
+    "http",
+    "http_body",
+    "insta",
+    "jiff",
+    "libc",
+    "nix",
+    "opentelemetry_proto",
+    "proc_macro",
+    "proc_macro2",
+    "prost",
+    "prost_types",
+    "rcgen",
+    "rstest",
+    "rustix",
+    "rustls",
+    "semver",
+    "serde",
+    "serde_json",
+    "sha2",
+    "std",
+    "syn",
+    "tempfile",
+    "test",
+    "thiserror",
+    "tokio",
+    "tokio_stream",
+    "tokio_util",
+    "toml",
+    "tonic",
+    "tonic_health",
+    "tonic_prost",
+    "tower",
+    "tracing",
+    "tracing_subscriber",
+    "uuid",
+];
+
+const LEADING_COLON_KEYWORDS: &[&str] = &[
+    "as", "break", "const", "dyn", "else", "for", "if", "impl", "in", "let", "loop", "match",
+    "move", "mut", "ref", "return", "static", "type", "unsafe", "where", "while", "yield",
+];
+
+fn norm_ident(tt: Option<&proc_macro2::TokenTree>) -> Option<String> {
+    let proc_macro2::TokenTree::Ident(id) = tt? else {
+        return None;
+    };
+    let s = id.to_string();
+    Some(s.strip_prefix("r#").unwrap_or(&s).to_owned())
+}
+
+fn is_keyword(tt: Option<&proc_macro2::TokenTree>, kw: &str) -> bool {
+    matches!(tt, Some(proc_macro2::TokenTree::Ident(id)) if id == kw)
+}
+
+fn is_punct(tt: Option<&proc_macro2::TokenTree>, ch: char) -> bool {
+    matches!(tt, Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ch)
+}
+
+fn is_joint_punct(tt: Option<&proc_macro2::TokenTree>, ch: char) -> bool {
+    matches!(
+        tt,
+        Some(proc_macro2::TokenTree::Punct(p))
+            if p.as_char() == ch && p.spacing() == proc_macro2::Spacing::Joint
+    )
+}
+
+fn is_colon_colon(tts: &[proc_macro2::TokenTree], i: usize) -> bool {
+    is_joint_punct(tts.get(i), ':') && is_punct(tts.get(i + 1), ':')
+}
+
+fn is_group_delim(tt: Option<&proc_macro2::TokenTree>, delim: proc_macro2::Delimiter) -> bool {
+    matches!(tt, Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == delim)
+}
+
+fn is_forbidden_ident(id: &str) -> bool {
+    matches!(
+        id,
+        "delete_btrfs_snapshot" | "lazy" | "connector" | "node_manager" | "NodeManagerConnector"
+    ) || {
+        let lower = id.to_ascii_lowercase();
+        lower.contains("delete_btrfs_snapshot") || lower.contains("deletebtrfssnapshot")
+    }
+}
+
+fn is_known_path_root(head: &str) -> bool {
+    matches!(head, "crate" | "super" | "self")
+        || head.starts_with("pplx_space_")
+        || KNOWN_EXTERNAL_CRATES.contains(&head)
+}
+
+fn is_leading_colon_colon(tts: &[proc_macro2::TokenTree], i: usize) -> bool {
+    if !is_colon_colon(tts, i) || norm_ident(tts.get(i + 2)).is_none() {
+        return false;
+    }
+    match i.checked_sub(1).and_then(|prev| tts.get(prev)) {
+        None => true,
+        Some(proc_macro2::TokenTree::Ident(id)) => {
+            LEADING_COLON_KEYWORDS.contains(&id.to_string().as_str())
+        }
+        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '>' => {
+            i >= 2 && is_joint_punct(tts.get(i - 2), '-')
+        }
+        Some(_) => true,
+    }
+}
+
+fn lex_and_parse(
+    file: &str,
+    source: &str,
+    strict_sweep: bool,
+) -> Result<(Vec<proc_macro2::TokenTree>, syn::File), String> {
+    // Rust normalizes CRLF in source files but `include_str!` keeps it, so
+    // normalize CRLF pairs first. A lone CR is still a forbidden control byte.
+    let normalized = source.replace("\r\n", "\n");
+    let source = normalized.as_str();
+    if strict_sweep
+        && let Some(&b) = source
+            .as_bytes()
+            .iter()
+            .find(|&&b| b != b'\n' && b != b'\t' && !(0x20..=0x7e).contains(&b))
+    {
+        return Err(format!(
+            "{file} contains forbidden non-ASCII or control byte 0x{b:02x}"
+        ));
+    }
+    let stream = <proc_macro2::TokenStream as std::str::FromStr>::from_str(source)
+        .map_err(|err| format!("{file} failed to lex with proc-macro2: {err}"))?;
+    let ast =
+        syn::parse_file(source).map_err(|err| format!("{file} failed to parse with syn: {err}"))?;
+    Ok((stream.into_iter().collect(), ast))
+}
+
+fn mod_decl_start(tts: &[proc_macro2::TokenTree], i: usize) -> usize {
+    if i >= 2
+        && is_keyword(tts.get(i - 2), "pub")
+        && is_group_delim(tts.get(i - 1), proc_macro2::Delimiter::Parenthesis)
+    {
+        i - 2
+    } else if i >= 1 && is_keyword(tts.get(i - 1), "pub") {
+        i - 1
+    } else {
+        i
+    }
+}
+
+fn is_outer_attr_before(tts: &[proc_macro2::TokenTree], idx: usize) -> bool {
+    idx >= 2
+        && is_punct(tts.get(idx - 2), '#')
+        && is_group_delim(tts.get(idx - 1), proc_macro2::Delimiter::Bracket)
+}
+
+fn is_cfg_test_attr(tt: Option<&proc_macro2::TokenTree>) -> bool {
+    let Some(proc_macro2::TokenTree::Group(g)) = tt else {
+        return false;
+    };
+    if g.delimiter() != proc_macro2::Delimiter::Bracket {
+        return false;
+    }
+    let inner: Vec<_> = g.stream().into_iter().collect();
+    let [cfg_tok, proc_macro2::TokenTree::Group(args)] = inner.as_slice() else {
+        return false;
+    };
+    if !is_keyword(Some(cfg_tok), "cfg") || args.delimiter() != proc_macro2::Delimiter::Parenthesis
+    {
+        return false;
+    }
+    let arg_tts: Vec<_> = args.stream().into_iter().collect();
+    matches!(arg_tts.as_slice(), [tok] if is_keyword(Some(tok), "test"))
+}
+
+fn check_attribute(file: &str, attr: &[proc_macro2::TokenTree]) -> Result<(), String> {
+    if norm_ident(attr.first()).as_deref() == Some("path") && is_punct(attr.get(1), '=') {
+        return Err(format!("{file} uses forbidden #[path = ...] attribute"));
+    }
+    for i in 0..attr.len() {
+        if norm_ident(attr.get(i)).as_deref() == Some("cfg_attr")
+            && let Some(proc_macro2::TokenTree::Group(g)) = attr.get(i + 1)
+            && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+        {
+            let inner: Vec<_> = g.stream().into_iter().collect();
+            for part in inner.split(|t| is_punct(Some(t), ',')).skip(1) {
+                if check_attribute(file, part).is_err() {
+                    return Err(format!(
+                        "{file} uses forbidden cfg_attr(..., path = ...) attribute"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_allowed_path(path: &str, allow_item_prefix: bool) -> bool {
+    let norm = path.strip_prefix("::").unwrap_or(path);
+    ALLOWED_SWEEP_PATHS.iter().any(|allowed| {
+        norm == *allowed
+            || (allow_item_prefix
+                && norm
+                    .strip_prefix(allowed)
+                    .is_some_and(|rest| rest.starts_with("::")))
+    })
+}
+
+fn parse_use_tree(
+    file: &str,
+    tts: &[proc_macro2::TokenTree],
+    mut i: usize,
+    prefix: &mut Vec<String>,
+) -> Result<usize, String> {
+    let base = prefix.len();
+    if is_colon_colon(tts, i) {
+        i += 2;
+    }
+    loop {
+        match tts.get(i) {
+            Some(tok) if norm_ident(Some(tok)).as_deref() == Some("as") => {
+                return Err(format!("{file} uses forbidden `use ... as`"));
+            }
+            Some(tok) if is_punct(Some(tok), '*') => {
+                return Err(format!("{file} uses forbidden glob `use`"));
+            }
+            Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Brace =>
+            {
+                let inner: Vec<_> = g.stream().into_iter().collect();
+                let mut j = 0;
+                while j < inner.len() {
+                    j = parse_use_tree(file, &inner, j, prefix)?;
+                    if is_punct(inner.get(j), ',') {
+                        j += 1;
+                    } else if j < inner.len() {
+                        return Err(format!("{file} has unsupported `use` group syntax"));
+                    }
+                }
+                i += 1;
+                break;
+            }
+            Some(tok) if norm_ident(Some(tok)).is_some() => {
+                let seg = norm_ident(Some(tok)).unwrap();
+                if !(seg == "self" && !prefix.is_empty()) {
+                    prefix.push(seg);
+                }
+                i += 1;
+                if is_colon_colon(tts, i) {
+                    i += 2;
+                    continue;
+                }
+                if norm_ident(tts.get(i)).as_deref() == Some("as") {
+                    return Err(format!("{file} uses forbidden `use ... as`"));
+                }
+                let full = prefix.join("::");
+                if !is_allowed_path(&full, false) {
+                    return Err(format!("{file} imports unlisted path `{full}`"));
+                }
+                if let Some(bad) = prefix.iter().find(|s| is_forbidden_ident(s)) {
+                    return Err(format!("{file} uses forbidden identifier `{bad}`"));
+                }
+                break;
+            }
+            _ => return Err(format!("{file} has unsupported `use` syntax")),
+        }
+    }
+    prefix.truncate(base);
+    Ok(i)
+}
+
+fn norm_syn_ident(ident: &syn::Ident) -> String {
+    let s = ident.to_string();
+    s.strip_prefix("r#").unwrap_or(&s).to_owned()
+}
+
+fn use_tree_renames_to(tree: &syn::UseTree, target: &str) -> bool {
+    match tree {
+        syn::UseTree::Path(p) => use_tree_renames_to(&p.tree, target),
+        syn::UseTree::Group(g) => g.items.iter().any(|t| use_tree_renames_to(t, target)),
+        syn::UseTree::Rename(r) => norm_syn_ident(&r.rename) == target,
+        syn::UseTree::Name(_) | syn::UseTree::Glob(_) => false,
+    }
+}
+
+fn tokens_contain_mod_decl(stream: proc_macro2::TokenStream, child_mod: &str) -> bool {
+    let tts: Vec<_> = stream.into_iter().collect();
+    for i in 0..tts.len() {
+        if let proc_macro2::TokenTree::Group(g) = &tts[i] {
+            if tokens_contain_mod_decl(g.stream(), child_mod) {
+                return true;
+            }
+            continue;
+        }
+        if is_keyword(tts.get(i), "mod") && norm_ident(tts.get(i + 1)).as_deref() == Some(child_mod)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_parent_mod_decl(file: &str, source: &str, child_mod: &str) -> Result<(), String> {
+    let (_, ast) = lex_and_parse(file, source, false)?;
+    let mut found = 0usize;
+    for item in &ast.items {
+        match item {
+            syn::Item::Mod(m) if norm_syn_ident(&m.ident) == child_mod => {
+                if !m.attrs.is_empty() {
+                    return Err(format!(
+                        "{file} must not attach attributes to `mod {child_mod};`"
+                    ));
+                }
+                if m.content.is_some() || m.semi.is_none() {
+                    return Err(format!("{file} has non-standalone `mod {child_mod}`"));
+                }
+                found += 1;
+            }
+            syn::Item::Use(u) if use_tree_renames_to(&u.tree, child_mod) => {
+                return Err(format!("{file} must not alias `use ... as {child_mod}`"));
+            }
+            syn::Item::Macro(m) if tokens_contain_mod_decl(m.mac.tokens.clone(), child_mod) => {
+                return Err(format!(
+                    "{file} must not declare `mod {child_mod}` via top-level macro"
+                ));
+            }
+            _ => {}
+        }
+    }
+    if found != 1 {
+        return Err(format!(
+            "{file} must declare `mod {child_mod};` once at top level (found {found})"
+        ));
+    }
+    Ok(())
+}
+
+fn tokens_contain_extern_crate(tts: &[proc_macro2::TokenTree]) -> bool {
+    tts.iter().enumerate().any(|(i, tt)| match tt {
+        proc_macro2::TokenTree::Group(g) => {
+            let inner: Vec<_> = g.stream().into_iter().collect();
+            tokens_contain_extern_crate(&inner)
+        }
+        _ => {
+            norm_ident(Some(tt)).as_deref() == Some("extern")
+                && norm_ident(tts.get(i + 1)).as_deref() == Some("crate")
+        }
+    })
+}
+
+fn check_crate_root_extern_aliases(file: &str, source: &str) -> Result<(), String> {
+    let (tts, ast) = lex_and_parse(file, source, false)?;
+    if ast
+        .items
+        .iter()
+        .any(|item| matches!(item, syn::Item::ExternCrate(_)))
+        || tokens_contain_extern_crate(&tts)
+    {
+        return Err(format!("{file} must not declare `extern crate`"));
+    }
+    Ok(())
+}
+
+fn check_no_inner_cfg(
+    file: &str,
+    tts: &[proc_macro2::TokenTree],
+    ast: &syn::File,
+) -> Result<(), String> {
+    if ast.attrs.iter().any(|a| {
+        a.path()
+            .segments
+            .last()
+            .is_some_and(|s| matches!(norm_syn_ident(&s.ident).as_str(), "cfg" | "cfg_attr"))
+    }) {
+        return Err(format!("{file} uses forbidden inner #![cfg/cfg_attr]"));
+    }
+    fn walk(file: &str, tts: &[proc_macro2::TokenTree]) -> Result<(), String> {
+        for (i, tt) in tts.iter().enumerate() {
+            if is_punct(Some(tt), '#')
+                && is_punct(tts.get(i + 1), '!')
+                && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2)
+                && g.delimiter() == proc_macro2::Delimiter::Bracket
+            {
+                let inner: Vec<_> = g.stream().into_iter().collect();
+                let mut j = usize::from(is_colon_colon(&inner, 0)) * 2;
+                let mut last = None;
+                while let Some(seg) = norm_ident(inner.get(j)) {
+                    last = Some(seg);
+                    j += 1;
+                    if is_colon_colon(&inner, j) {
+                        j += 2;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(last.as_deref(), Some("cfg" | "cfg_attr")) {
+                    return Err(format!("{file} uses forbidden inner #![cfg/cfg_attr]"));
+                }
+            }
+            if let proc_macro2::TokenTree::Group(g) = tt {
+                let inner: Vec<_> = g.stream().into_iter().collect();
+                walk(file, &inner)?;
+            }
+        }
+        Ok(())
+    }
+    walk(file, tts)
+}
+
+fn is_vis_in_path(inner: &[proc_macro2::TokenTree]) -> bool {
+    if !is_keyword(inner.first(), "in") {
+        return false;
+    }
+    let mut segs = Vec::new();
+    let mut j = 1;
+    while let Some(seg) = norm_ident(inner.get(j)) {
+        segs.push(seg);
+        j += 1;
+        if is_colon_colon(inner, j) && norm_ident(inner.get(j + 2)).is_some() {
+            j += 2;
+        } else {
+            break;
+        }
+    }
+    j == inner.len()
+        && matches!(
+            segs.join("::").as_str(),
+            "crate" | "crate::service" | "crate::service::cache_cleanup" | "super" | "self"
+        )
+}
+
+fn audit_tokens(
+    file: &str,
+    prefix: &str,
+    names: &BTreeSet<&str>,
+    tts: &[proc_macro2::TokenTree],
+    allow_vis: bool,
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < tts.len() {
+        if allow_vis
+            && is_keyword(tts.get(i), "pub")
+            && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 1)
+            && g.delimiter() == proc_macro2::Delimiter::Parenthesis
+        {
+            let inner: Vec<_> = g.stream().into_iter().collect();
+            if is_vis_in_path(&inner) {
+                i += 2;
+                continue;
+            }
+        }
+        if is_punct(tts.get(i), '#') {
+            let bracket_idx = if is_punct(tts.get(i + 1), '!') {
+                i + 2
+            } else {
+                i + 1
+            };
+            if let Some(proc_macro2::TokenTree::Group(g)) = tts.get(bracket_idx)
+                && g.delimiter() == proc_macro2::Delimiter::Bracket
+            {
+                let attr: Vec<_> = g.stream().into_iter().collect();
+                check_attribute(file, &attr)?;
+                audit_tokens(file, prefix, names, &attr, false)?;
+                i = bracket_idx + 1;
+                continue;
+            }
+        }
+        if let Some(name) = norm_ident(tts.get(i))
+            && matches!(name.as_str(), "macro_rules" | "include")
+            && is_punct(tts.get(i + 1), '!')
+        {
+            return Err(format!("{file} uses forbidden `{name}!` macro"));
+        }
+        if norm_ident(tts.get(i)).as_deref() == Some("extern")
+            && norm_ident(tts.get(i + 1)).as_deref() == Some("crate")
+        {
+            return Err(format!("{file} uses forbidden `extern crate`"));
+        }
+        if is_keyword(tts.get(i), "use") && !is_punct(tts.get(i + 1), '<') {
+            let next = parse_use_tree(file, tts, i + 1, &mut Vec::new())?;
+            if !is_punct(tts.get(next), ';') {
+                return Err(format!("{file} has unsupported trailing tokens in `use`"));
+            }
+            i = next + 1;
+            continue;
+        }
+        if is_keyword(tts.get(i), "mod") {
+            let Some(submod) = norm_ident(tts.get(i + 1)) else {
+                return Err(format!("{file} has unsupported `mod` declaration"));
+            };
+            if !is_punct(tts.get(i + 2), ';') {
+                return Err(format!("{file} has unsupported inline `mod {submod}`"));
+            }
+            let start = mod_decl_start(tts, i);
+            let attributed = is_outer_attr_before(tts, start);
+            let cfg_test_tests = attributed
+                && submod == "tests"
+                && is_cfg_test_attr(tts.get(start - 1))
+                && !is_outer_attr_before(tts, start - 2);
+            if attributed && !cfg_test_tests {
+                return Err(format!("{file} has unsupported attributed `mod {submod};`"));
+            }
+            if !cfg_test_tests {
+                let (direct, nested) = (
+                    format!("{prefix}/{submod}.rs"),
+                    format!("{prefix}/{submod}/mod.rs"),
+                );
+                if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
+                    return Err(format!(
+                        "submodule {direct} (or {nested}) declared in {file} must be audited"
+                    ));
+                }
+            }
+            i += 3;
+            continue;
+        }
+        let leading = is_leading_colon_colon(tts, i);
+        let rooted = !leading
+            && norm_ident(tts.get(i))
+                .as_deref()
+                .is_some_and(is_known_path_root)
+            && is_colon_colon(tts, i + 1)
+            && (norm_ident(tts.get(i + 3)).is_some() || is_punct(tts.get(i + 3), '<'));
+        if leading || rooted {
+            if leading {
+                i += 2;
+            }
+            let mut segs = Vec::new();
+            if let Some(first) = norm_ident(tts.get(i)) {
+                segs.push(first);
+                i += 1;
+            }
+            while is_colon_colon(tts, i) {
+                if let Some(seg) = norm_ident(tts.get(i + 2)) {
+                    segs.push(seg);
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+            let full = segs.join("::");
+            if !is_allowed_path(&full, true) {
+                return Err(format!("{file} references unlisted path `{full}`"));
+            }
+            if let Some(bad) = segs.iter().find(|seg| is_forbidden_ident(seg)) {
+                return Err(format!("{file} uses forbidden identifier `{bad}`"));
+            }
+            continue;
+        }
+        match &tts[i] {
+            proc_macro2::TokenTree::Group(g) => {
+                let inner: Vec<_> = g.stream().into_iter().collect();
+                let child_vis =
+                    allow_vis && !i.checked_sub(1).is_some_and(|p| is_punct(tts.get(p), '!'));
+                audit_tokens(file, prefix, names, &inner, child_vis)?;
+            }
+            proc_macro2::TokenTree::Literal(lit) => {
+                let text = lit.to_string();
+                if text.starts_with('r') || text.starts_with("br") || text.starts_with("cr") {
+                    return Err(format!("{file} uses forbidden raw string literal"));
+                }
+            }
+            proc_macro2::TokenTree::Ident(_) => {
+                if let Some(id) = norm_ident(tts.get(i))
+                    && is_forbidden_ident(&id)
+                {
+                    return Err(format!("{file} uses forbidden identifier `{id}`"));
+                }
+            }
+            proc_macro2::TokenTree::Punct(_) => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn audit_sweep_sources(
+    crate_roots: &[(&str, &str)],
+    parent: Option<(&str, &str)>,
+    siblings: &[(&str, &str)],
+    sources: &[(&str, &str)],
+) -> Result<(), String> {
+    for &(root_file, root_src) in crate_roots {
+        check_crate_root_extern_aliases(root_file, root_src)?;
+    }
+    if let Some((parent_file, parent_src)) = parent {
+        check_parent_mod_decl(parent_file, parent_src, "attempt_disk_sweep")?;
+    }
+    for &(sib_file, sib_src) in siblings {
+        let (tts, ast) = lex_and_parse(sib_file, sib_src, false)?;
+        check_no_inner_cfg(sib_file, &tts, &ast)?;
+    }
+    let names: BTreeSet<&str> = sources.iter().map(|(name, _)| *name).collect();
+    for &(file, source) in sources {
+        let (tts, ast) = lex_and_parse(file, source, true)?;
+        check_no_inner_cfg(file, &tts, &ast)?;
+        let prefix = file
+            .strip_suffix("/mod.rs")
+            .or_else(|| file.strip_suffix(".rs"))
+            .unwrap_or(file);
+        audit_tokens(file, prefix, &names, &tts, true)?;
+    }
+    Ok(())
+}
+
+/// Surface-limiting capability boundary + lint-style token-audit backstop.
+///
+/// The narrow `AttemptDiskNodeClient` trait and sibling-private adapter in
+/// `attempt_disk_client.rs` (plus `service::runtime_upgrade`-private
+/// `NodeRuntimeUpgradeEffects`) limit the surface and keep service handles
+/// out of sweep signatures. Because this crate still depends on the raw
+/// client crate, this lint-style audit (tokenized with proc-macro2 and living
+/// in `cache_cleanup::tests` so a redirected child cannot drop it) guards
+/// against accidental use, not adversarial code. Deliberate misuse—such as
+/// crate-root alias tricks, cfg tricks, or macro expansion—is a known limit,
+/// and true compile-time exclusion would need a separate crate, which is out
+/// of scope.
+#[test]
+fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
+    let embedded = [
+        (
+            "attempt_disk_sweep.rs",
+            include_str!("attempt_disk_sweep.rs"),
+        ),
+        (
+            "attempt_disk_sweep/queue.rs",
+            include_str!("attempt_disk_sweep/queue.rs"),
+        ),
+    ];
+    audit_sweep_sources(
+        &[("src/lib.rs", include_str!("../../lib.rs"))],
+        Some(("cache_cleanup.rs", include_str!("../cache_cleanup.rs"))),
+        &[(
+            "attempt_disk_client.rs",
+            include_str!("attempt_disk_client.rs"),
+        )],
+        &embedded,
+    )
+    .expect("embedded sweep sources, sibling, parent, and crate root must pass backstop audit");
+
+    audit_sweep_sources(
+        &[],
+        Some((
+            "cache_cleanup.rs",
+            "const _: &str = stringify!(mod attempt_disk_sweep;);\nmod attempt_disk_sweep;\n",
+        )),
+        &[],
+        &[(
+            "attempt_disk_sweep.rs",
+            "#[cfg(test)]\r\nmod tests;\r\n#[allow(dead_code)]\n#[instrument(fields(path = \"x\"))]\npub(in crate::service) fn vis_ok() {}\npub(in crate::service::cache_cleanup) struct VisOk(pub(in crate::service) u32);\nfn f() { let cache_path = 1; let r#mod = stringify!(ok); let _ = (cache_path, r#mod); }\nfn g() -> impl Future<Output = ()> + use<> { async {} }\nfn h<T: Default>() -> (T, u32, Vec<u32>, Result<SandboxId, ()>) { (T::default(), u32::MAX, [1u32].into_iter().collect::<Vec<_>>(), \"x\".parse::<SandboxId>().map_err(|_| ())) }\n",
+        )],
+    )
+    .expect("benign forms, CRLF line endings, ancestor visibility paths, use<> bounds, and parent stringify! example must not false-positive");
+
+    let check_reject = |roots: &[(&str, &str)],
+                        parent,
+                        siblings: &[(&str, &str)],
+                        sources: &[(&str, &str)],
+                        expected: &str| {
+        let err = audit_sweep_sources(roots, parent, siblings, sources)
+            .expect_err(&format!("backstop audit must reject {expected:?}"));
+        assert!(err.contains(expected), "expected {expected:?}, got {err}");
+    };
+    for (src, expected) in [
+        (
+            "use crate::service::runtime_upgrade::{NodeRuntimeUpgradeEffects, RuntimeUpgradeEffects};\nfn f(s: SandboxManagerService) { let _ = NodeRuntimeUpgradeEffects::for_recovery(s).discard_disk(\"a\", \"b\"); }\n",
+            "unlisted path",
+        ),
+        (
+            "fn f(s: SandboxManagerService) { let _ = crate::service::runtime_upgrade::NodeRuntimeUpgradeEffects::for_recovery(s); }\n",
+            "unlisted path",
+        ),
+        (
+            "fn f() { let _ = pplx_space_node_mgr_client::r#lazy(); }\n",
+            "unlisted path",
+        ),
+        (
+            "fn f() -> pplx_space_node_mgr_client::r#proto::DeleteBtrfsSnapshotRequest { todo!() }\n",
+            "unlisted path",
+        ),
+        ("r#include!(\"x.rs\");\n", "include!"),
+        (
+            "extern crate pplx_space_node_mgr_client as Node;\nfn f() { let _ = Node::lazy(); }\n",
+            "extern crate",
+        ),
+        ("fn f() { let _ = tonic::Code::Ok; }\n", "unlisted path"),
+        (
+            "fn f() -> i32 { return ::std::fs::File::open(\"x\").is_ok() as i32; }\n",
+            "unlisted path",
+        ),
+        (
+            "fn f() { stringify!('\\x41' '\"'); let _ = pplx_space_node_mgr_client::lazy(); // \")\n}\n",
+            "unlisted path",
+        ),
+        ("fn f() { let _ = stringify!(r#\"x\"#); }\n", "raw string"),
+        (
+            "fn f() { let _ = stringify!(pub(in crate::service)); }\n",
+            "unlisted path",
+        ),
+        (
+            "pub(in crate::btrfs_via_nodemgr) fn f() {}\n",
+            "unlisted path",
+        ),
+        ("#![cfg(test)]\nfn f() {}\n", "inner #![cfg/cfg_attr]"),
+        (
+            "#![cfg_attr(all(), cfg(test))]\nfn f() {}\n",
+            "inner #![cfg/cfg_attr]",
+        ),
+        (
+            "fn f(c: C) { let _ = c.delete_btrfs_snapshot(); }\n",
+            "forbidden identifier `delete_btrfs_snapshot`",
+        ),
+        (
+            "fn f(client: C) { let _ = client.connector.lazy(); }\n",
+            "forbidden identifier `connector`",
+        ),
+        (
+            "use std::include as load;\nload!(\"x.rs\");\n",
+            "use ... as",
+        ),
+        ("macro_rules! m { () => {} }\n", "macro_rules!"),
+        ("include!(\"x.rs\");\n", "include!"),
+        ("const S: &CStr = cr#\"hi\"#;\n", "raw string"),
+        ("const S: &str = r#\"hi\"#;\n", "raw string"),
+        ("const S: &[u8] = br\"hi\";\n", "raw string"),
+        ("let _ = 1;\x0b\n", "non-ASCII or control byte"),
+        ("let _ = 1;\rlet _ = 2;\n", "non-ASCII or control byte"),
+        (
+            "#\u{00a0}[path = \"x.rs\"]\nmod x;\n",
+            "non-ASCII or control byte",
+        ),
+        ("#[path = \"../x.rs\"]\nmod x;\n", "#[path"),
+        (
+            "# [cfg_attr(unix, path = \"../x.rs\")]\nmod x;\n",
+            "cfg_attr",
+        ),
+        ("#[crate::evil::attr]\nfn f() {}\n", "unlisted path"),
+        ("fn f() -> ::std::fs::File { todo!() }\n", "unlisted path"),
+        ("mod x { mod y; }\n", "inline `mod x`"),
+        ("fn f( { \n", "failed to lex"),
+        ("fn f() { let = ; }\n", "failed to parse"),
+    ] {
+        check_reject(&[], None, &[], &[("attempt_disk_sweep.rs", src)], expected);
+    }
+    check_reject(
+        &[],
+        None,
+        &[],
+        &[
+            ("attempt_disk_sweep.rs", "mod queue;\n"),
+            ("attempt_disk_sweep/queue.rs", "pub(super) mod retry;\n"),
+        ],
+        "attempt_disk_sweep/queue/retry.rs",
+    );
+    for (parent_src, expected) in [
+        (
+            "#[path = \"other.rs\"]\nmod attempt_disk_sweep;\n",
+            "must not attach attributes",
+        ),
+        (
+            "#[cfg_attr(all(), path = \"other.rs\")]\nmod attempt_disk_sweep;\n",
+            "must not attach attributes",
+        ),
+        (
+            "#[allow(dead_code)]\nmod attempt_disk_sweep;\n",
+            "must not attach attributes",
+        ),
+        (
+            "const _: &str = r#\"\"/*\"#; #[path=\"other.rs\"] // */\nmod attempt_disk_sweep;\n",
+            "must not attach attributes",
+        ),
+        (
+            "macro_rules! declare { () => { #[path = \"other.rs\"] mod attempt_disk_sweep; }; }\ndeclare!();\n",
+            "via top-level macro",
+        ),
+        (
+            "const _: &str = stringify!(mod attempt_disk_sweep;);\n#[path = \"other.rs\"]\nmod evil;\nuse evil as attempt_disk_sweep;\n",
+            "must not alias `use ... as attempt_disk_sweep`",
+        ),
+    ] {
+        check_reject(
+            &[],
+            Some(("cache_cleanup.rs", parent_src)),
+            &[],
+            &[("attempt_disk_sweep.rs", "")],
+            expected,
+        );
+    }
+    for root_src in [
+        "extern crate pplx_space_node_mgr_client as nm;\n",
+        "extern crate self as nm;\n",
+        "macro_rules! m { () => { extern crate self as nm; }; }\n",
+    ] {
+        check_reject(
+            &[("src/lib.rs", root_src)],
+            None,
+            &[],
+            &[("attempt_disk_sweep.rs", "")],
+            "extern crate",
+        );
+    }
+    check_reject(
+        &[],
+        None,
+        &[("attempt_disk_client.rs", "#![cfg(test)]\n")],
+        &[("attempt_disk_sweep.rs", "")],
+        "inner #![cfg/cfg_attr]",
+    );
+}

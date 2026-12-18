@@ -35,7 +35,7 @@ use crate::state::SandboxState;
 /// sandbox's artifacts, so one busy sandbox can't stall the recovery loop.
 const ARTIFACT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub(in crate::service) struct NodeRuntimeUpgradeEffects {
+pub(super) struct NodeRuntimeUpgradeEffects {
     service: SandboxManagerService,
     /// The `UpgradeRuntime` caller's metadata and peer extensions. The
     /// upgrade's Start runs as that caller, through Start's authorization; its
@@ -46,7 +46,7 @@ pub(in crate::service) struct NodeRuntimeUpgradeEffects {
 }
 
 impl NodeRuntimeUpgradeEffects {
-    pub(in crate::service) fn for_caller(
+    pub(super) fn for_caller(
         service: SandboxManagerService,
         metadata: MetadataMap,
         extensions: Extensions,
@@ -57,7 +57,7 @@ impl NodeRuntimeUpgradeEffects {
         }
     }
 
-    pub(in crate::service) fn for_recovery(service: SandboxManagerService) -> Self {
+    pub(super) fn for_recovery(service: SandboxManagerService) -> Self {
         Self {
             service,
             caller: None,

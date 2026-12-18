@@ -109,7 +109,7 @@ fn abandoned_refusal(
 #[cfg(test)]
 mod tests;
 
-pub(super) use node_effects::NodeRuntimeUpgradeEffects;
+use node_effects::NodeRuntimeUpgradeEffects;
 
 /// Turns attempt finality on (off by default): an attempt's rollback, final
 /// refusal or refused activation is recorded as final for it. The switch
@@ -216,7 +216,7 @@ pub(super) struct LocalDisk {
 
 /// The node and lifecycle work an upgrade performs between its phases.
 #[tonic::async_trait]
-pub(super) trait RuntimeUpgradeEffects: Send + Sync {
+trait RuntimeUpgradeEffects: Send + Sync {
     /// Finish a suspended checkpoint staged on this node into the disk a copy
     /// suspended here has ([`staged_disk`]). The caller excludes disk
     /// mutations. It refuses an absent unencrypted rootfs as
@@ -540,7 +540,7 @@ fn saved_environment(sandbox: &SandboxRow) -> Option<EnvironmentReference> {
         .and_then(ExecutionMetadata::environment)
 }
 
-pub(super) struct RuntimeUpgrader<E> {
+struct RuntimeUpgrader<E> {
     db: crate::db::SharedConnection,
     effects: E,
     settle_timeout: Duration,

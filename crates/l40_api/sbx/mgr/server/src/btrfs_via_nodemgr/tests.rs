@@ -179,3 +179,113 @@ fn codec_requests_name_the_partition_of_a_bound_sandbox_s_parent() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn inspect_attempt_disk_maps_wire_states_and_propagates_rpc_errors() {
+    use pplx_space_node_mgr_client::proto::{
+        AttemptDiskState as WireState, InspectAttemptDiskRequest, InspectAttemptDiskResponse,
+    };
+
+    let attempt = uuid::Uuid::now_v7().to_string();
+    let cases = [
+        (WireState::Absent as i32, AttemptDiskState::Absent),
+        (WireState::Pending as i32, AttemptDiskState::Pending),
+        (WireState::Committed as i32, AttemptDiskState::Committed),
+        (WireState::Unspecified as i32, AttemptDiskState::Unknown(0)),
+        (99, AttemptDiskState::Unknown(99)),
+    ];
+
+    for (raw_state, expected) in cases {
+        let expected_attempt = attempt.clone();
+        let server = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "InspectAttemptDisk",
+                move |request: InspectAttemptDiskRequest| {
+                    assert_eq!(request.sandbox_id, "sbx-1");
+                    assert_eq!(request.attempt_id, expected_attempt);
+                    Ok(InspectAttemptDiskResponse { state: raw_state })
+                },
+            )
+            .serve();
+        let state = inspect_attempt_disk("sbx-1", &attempt, &server.connector())
+            .await
+            .unwrap();
+        assert_eq!(state, expected, "raw_state={raw_state}");
+        assert_eq!(server.calls(), vec!["InspectAttemptDisk".to_owned()]);
+    }
+
+    let failing = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary(
+            "InspectAttemptDisk",
+            |_: InspectAttemptDiskRequest| -> Result<InspectAttemptDiskResponse, Status> {
+                Err(Status::unavailable("node-manager restarting"))
+            },
+        )
+        .serve();
+    let err = inspect_attempt_disk("sbx-1", &attempt, &failing.connector())
+        .await
+        .unwrap_err();
+    match err {
+        BtrfsViaNodemgrError::Rpc { rpc, status } => {
+            assert_eq!(rpc, "InspectAttemptDisk");
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+        }
+        other => panic!("expected Rpc error, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn discard_attempt_disk_forwards_execution_fence_and_preserves_refusals() {
+    use pplx_space_node_mgr_client::proto::{
+        DiscardAttemptDiskRequest, DiscardAttemptDiskResponse,
+    };
+    use pplx_space_sandbox_model::SandboxActivationAttemptId;
+
+    let attempt = uuid::Uuid::now_v7().to_string();
+    let current = SandboxActivationAttemptId::new();
+    let previous = SandboxActivationAttemptId::new();
+    let fence = ExecutionFence::new(current, Some(previous));
+    let expected_fence: pplx_space_node_mgr_client::proto::ExecutionFence = fence.into();
+
+    for was_present in [true, false] {
+        let expected_attempt = attempt.clone();
+        let expected_fence = expected_fence.clone();
+        let server = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "DiscardAttemptDisk",
+                move |request: DiscardAttemptDiskRequest| {
+                    assert_eq!(request.sandbox_id, "sbx-1");
+                    assert_eq!(request.attempt_id, expected_attempt);
+                    assert_eq!(request.execution_fence, Some(expected_fence.clone()));
+                    Ok(DiscardAttemptDiskResponse { was_present })
+                },
+            )
+            .serve();
+        let got = discard_attempt_disk("sbx-1", &attempt, fence, &server.connector())
+            .await
+            .unwrap();
+        assert_eq!(got, was_present);
+        assert_eq!(server.calls(), vec!["DiscardAttemptDisk".to_owned()]);
+    }
+
+    let refusing = crate::node_manager_transport::fake::FakeNodeManager::default()
+        .unary(
+            "DiscardAttemptDisk",
+            |_: DiscardAttemptDiskRequest| -> Result<DiscardAttemptDiskResponse, Status> {
+                Err(Status::failed_precondition(
+                    "attempt disk already committed",
+                ))
+            },
+        )
+        .serve();
+    let err = discard_attempt_disk("sbx-1", &attempt, fence, &refusing.connector())
+        .await
+        .unwrap_err();
+    match err {
+        BtrfsViaNodemgrError::Rpc { rpc, status } => {
+            assert_eq!(rpc, "DiscardAttemptDisk");
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        }
+        other => panic!("expected Rpc error, got {other:?}"),
+    }
+}
