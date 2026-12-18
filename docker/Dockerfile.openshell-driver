@@ -1,0 +1,34 @@
+ARG SPACE_RUST_BUILD_IMAGE=space-rust-build-openshell-driver:local
+FROM ${SPACE_RUST_BUILD_IMAGE} AS rust-build
+
+FROM public.ecr.aws/docker/library/debian:bookworm-slim AS runtime-deps
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# The upstream OpenShell Gateway image runs as 1000:1000 and connects to the
+# driver's Unix socket, which the driver leaves writable by its owner only. The
+# driver therefore runs as the same account (infra/space/openshell/README.md).
+RUN groupadd --system --gid 1000 space-openshell-driver \
+    && useradd --system --uid 1000 --gid 1000 --create-home --home-dir /space space-openshell-driver
+
+WORKDIR /space
+
+FROM runtime-deps
+
+LABEL org.opencontainers.image.title="space-openshell-driver"
+LABEL org.opencontainers.image.description="SPACE external compute driver for the upstream OpenShell Gateway."
+
+COPY --from=rust-build /artifacts/bin/space-openshell-driver-svc /space/bin/space-openshell-driver-svc
+
+RUN chown -R space-openshell-driver:space-openshell-driver /space
+
+ARG SPACE_GIT_SHA=unknown
+LABEL org.opencontainers.image.revision="${SPACE_GIT_SHA}"
+RUN mkdir -p /etc/space && printf '%s\n' "${SPACE_GIT_SHA}" > /etc/space/build-git-sha
+
+USER space-openshell-driver
+
+ENTRYPOINT ["/space/bin/space-openshell-driver-svc"]

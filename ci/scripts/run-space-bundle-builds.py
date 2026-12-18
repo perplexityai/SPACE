@@ -151,6 +151,7 @@ RUST_ARTIFACT_BINARIES = {
     "api": ("space-api-svc", "space-db-migrator", "space-template-publish"),
     "data-plane": ("space-data-plane-svc",),
     "cluster-controller": ("space-cluster-controller",),
+    "openshell-driver": ("space-openshell-driver-svc",),
 }
 
 RUST_DEPENDENCY_INPUTS = (
@@ -206,6 +207,7 @@ RUST_ARTIFACT_EXTRA_INPUTS = {
         Path("templates/firecracker/seed/rootfs-builder.sh"),
         *RUST_ARTIFACT_TEMPLATE_RECIPES,
     ),
+    "openshell-driver": (),
 }
 
 
@@ -1117,6 +1119,7 @@ class BundleBuilder:
             "data-plane": self.source_root / "docker/Dockerfile.data-plane",
             "cluster-controller": self.source_root
             / "docker/Dockerfile.cluster-controller",
+            "openshell-driver": self.source_root / "docker/Dockerfile.openshell-driver",
             "ui": self.source_root / "docker/Dockerfile.ui",
             "rollout-mng": self.source_root / "docker/Dockerfile.space-rollout-mng",
         }
@@ -1133,6 +1136,7 @@ class BundleBuilder:
             "api": "build-artifacts-api",
             "data-plane": "build-artifacts-data-plane",
             "cluster-controller": "build-artifacts-cluster-controller",
+            "openshell-driver": "build-artifacts-openshell-driver",
         }
         try:
             return targets[feature]
@@ -1141,7 +1145,14 @@ class BundleBuilder:
 
     @staticmethod
     def is_rust_feature(feature: str) -> bool:
-        return feature in {"worker", "builder", "api", "data-plane", "cluster-controller"}
+        return feature in {
+            "worker",
+            "builder",
+            "api",
+            "data-plane",
+            "cluster-controller",
+            "openshell-driver",
+        }
 
     @staticmethod
     def docker_build_args_for_feature(feature: str) -> list[str]:
@@ -2065,6 +2076,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "api",
         "data-plane",
         "cluster-controller",
+        "openshell-driver",
         "ui",
         "rollout-mng",
     }
@@ -2078,6 +2090,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "api",
             "data-plane",
             "cluster-controller",
+            "openshell-driver",
             "ui",
             "rollout-mng",
         ]

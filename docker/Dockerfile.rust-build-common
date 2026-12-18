@@ -165,6 +165,10 @@ RUN --mount=type=secret,id=aws_web_identity_token \
             --features "pplx-space-cluster-controller-svc/otel,pplx-space-cluster-controller-svc/datadog" \
             --bin space-cluster-controller \
           ;; \
+        openshell-driver) \
+          run-cargo-with-sccache cargo chef cook --locked --release --recipe-path recipe.json \
+            --bin space-openshell-driver-svc \
+          ;; \
         workspace) \
           run-cargo-with-sccache cargo chef cook --locked --release --recipe-path recipe.json \
           ;; \
@@ -284,6 +288,12 @@ RUN --mount=type=secret,id=aws_web_identity_token \
       -F pplx-space-cluster-controller-svc/otel,pplx-space-cluster-controller-svc/datadog \
       --bin space-cluster-controller
 
+FROM build-context AS build-openshell-driver
+
+RUN --mount=type=secret,id=aws_web_identity_token \
+    run-cargo-with-sccache cargo build --locked --release \
+      --bin space-openshell-driver-svc
+
 FROM public.ecr.aws/docker/library/debian:bookworm-slim AS binary-downloader-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -371,3 +381,10 @@ LABEL org.opencontainers.image.title="space-rust-build-cluster-controller"
 LABEL org.opencontainers.image.description="SPACE cluster-controller Rust build artifacts for bundle image packaging."
 
 COPY --from=build-cluster-controller /workspace/target/release/space-cluster-controller /artifacts/bin/space-cluster-controller
+
+FROM scratch AS build-artifacts-openshell-driver
+
+LABEL org.opencontainers.image.title="space-rust-build-openshell-driver"
+LABEL org.opencontainers.image.description="SPACE OpenShell compute driver Rust build artifacts for bundle image packaging."
+
+COPY --from=build-openshell-driver /workspace/target/release/space-openshell-driver-svc /artifacts/bin/space-openshell-driver-svc

@@ -1,0 +1,14 @@
+apiVersion: v2
+name: space-openshell-gateway
+description: >-
+  Runs the upstream OpenShell Gateway and the SPACE external compute driver in
+  one pod that shares the driver's Unix socket.
+type: application
+version: 0.1.0
+# The upstream OpenShell release the gateway image is pinned to. It matches
+# gateway.image.tag and the release the driver's protocol bindings are
+# generated from (proto/openshell/README.md).
+appVersion: "0.1.13"
+# The driver runs as a sidecar container (an init container with
+# restartPolicy: Always), which is on by default from Kubernetes 1.29.
+kubeVersion: ">=1.29.0-0"
