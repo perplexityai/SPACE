@@ -165,15 +165,41 @@ fn an_attempt_capture_refuses_its_name_under_snapshots_sealed_or_not() {
 fn instance_replacement_waits_for_a_trial_in_the_namespace() {
     let temp = tempfile::tempdir().unwrap();
     let top = temp.path().canonicalize().unwrap();
-    std::fs::create_dir_all(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
+    let level = top.join("firecracker/sandboxes").join(SANDBOX);
+    std::fs::create_dir_all(&level).unwrap();
+    let sandbox_dir = tempfile::tempdir().unwrap();
+    let sandbox = File::open(sandbox_dir.path()).unwrap();
     let root = AttemptRoot::at(&top);
     let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
     // Never made, a non-canonical id, and an empty level all pass.
-    refuse_instance_replacement_during_trial(&root, SANDBOX).unwrap();
+    refuse_instance_replacement_during_trial(&root, &sandbox, SANDBOX).unwrap();
     root.create(disk.sandbox_id()).unwrap();
-    refuse_instance_replacement_during_trial(&root, SANDBOX).unwrap();
-    refuse_instance_replacement_during_trial(&root, "not-a-sandbox").unwrap();
+    refuse_instance_replacement_during_trial(&root, &sandbox, SANDBOX).unwrap();
+    refuse_instance_replacement_during_trial(&root, &sandbox, "not-a-sandbox").unwrap();
     // A trial there, which a plain directory can't even prove sealed, refuses.
     std::fs::create_dir(root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())).unwrap();
-    refuse_instance_replacement_during_trial(&root, SANDBOX).unwrap_err();
+    refuse_instance_replacement_during_trial(&root, &sandbox, SANDBOX).unwrap_err();
+}
+
+#[test]
+fn instance_replacement_waits_for_a_legacy_trial() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = AttemptRoot::at(&temp.path().canonicalize().unwrap());
+    let sandbox_dir = tempfile::tempdir().unwrap();
+    let sandbox = File::open(sandbox_dir.path()).unwrap();
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    // An empty `snapshots/` passes.
+    std::fs::create_dir(sandbox_dir.path().join("snapshots")).unwrap();
+    refuse_instance_replacement_during_trial(&root, &sandbox, SANDBOX).unwrap();
+    // A legacy trial an older node-manager left there, which a plain
+    // directory can't prove sealed, refuses.
+    std::fs::create_dir(
+        sandbox_dir
+            .path()
+            .join("snapshots")
+            .join(disk.snapshot_name()),
+    )
+    .unwrap();
+    let error = refuse_instance_replacement_during_trial(&root, &sandbox, SANDBOX).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
 }

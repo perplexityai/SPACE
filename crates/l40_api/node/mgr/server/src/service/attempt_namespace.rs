@@ -43,8 +43,9 @@
 //! directory no peer can reach, and aren't checked.
 //!
 //! Mixed versions and rollback: an older node-manager never looks here, so it
-//! reports these disks absent and refuses to launch, commit or discard them,
-//! and its sandbox cleanup leaves `<sandbox>/` here behind. Its pending and
+//! reports these disks absent, refuses to launch or commit them, answers a
+//! discard with `was_present=false` while leaving them in place, and its
+//! sandbox cleanup leaves `<sandbox>/` here behind. Its pending and
 //! resident trial checks only see `snapshots/`, so before rolling node-manager
 //! back the attempt gate must be closed and every trial here committed or
 //! discarded; otherwise the old binary could capture or prepare over a live

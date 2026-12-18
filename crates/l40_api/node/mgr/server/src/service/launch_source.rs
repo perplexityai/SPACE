@@ -420,11 +420,18 @@ pub(super) fn refuse_legacy_name_at(
 
 /// Replacing `instance/` under a pending trial would break the clone's
 /// lineage, so commit and discard could never settle it. Rollback and
-/// instance restore refuse instead.
+/// instance restore refuse instead, whether the trial is in the namespace or
+/// is a legacy one an older node-manager left under `snapshots/`.
 pub(super) fn refuse_instance_replacement_during_trial(
     root: &AttemptRoot,
+    sandbox: &File,
     sandbox_id: &str,
 ) -> Result<(), Status> {
+    match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
+        Ok(snapshots) => refuse_trial_clones_except(&snapshots, None)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(artifact_fs::error(error)),
+    }
     let Ok(id) = trusted_paths::canonical_sandbox_id(sandbox_id) else {
         return Ok(());
     };

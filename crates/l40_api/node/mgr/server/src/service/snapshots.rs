@@ -1420,6 +1420,7 @@ impl NodeManagerService {
             super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
             super::launch_source::refuse_instance_replacement_during_trial(
                 &super::attempt_namespace::AttemptRoot::node(),
+                &sandbox,
                 &sandbox_id,
             )?;
             restore_instance_snapshot_in(
@@ -1520,6 +1521,7 @@ impl NodeManagerService {
             super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
             super::launch_source::refuse_instance_replacement_during_trial(
                 &super::attempt_namespace::AttemptRoot::node(),
+                &sandbox,
                 &sandbox_id,
             )?;
             // An upgrade's preserved copy of a staged encrypted checkpoint holds
