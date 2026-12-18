@@ -563,28 +563,53 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
         let _unmount = bind_mount(src, dst);
         assert_precond(launch());
     }
-    for (target, flag) in [
-        (File::open(&meta_path).unwrap(), IFlags::IMMUTABLE),
-        (File::open(&meta_path).unwrap(), IFlags::APPEND),
-        (sandbox.try_clone().unwrap(), IFlags::IMMUTABLE),
-        (snapshots.try_clone().unwrap(), IFlags::IMMUTABLE),
-        (snapshots.try_clone().unwrap(), IFlags::APPEND),
-        (instance.try_clone().unwrap(), IFlags::IMMUTABLE),
-        (clone.try_clone().unwrap(), IFlags::IMMUTABLE),
+    let clone_rootfs = clone_path.join(ROOTFS);
+    for (target, flag, keep_inspect) in [
+        (File::open(&meta_path).unwrap(), IFlags::IMMUTABLE, false),
+        (File::open(&meta_path).unwrap(), IFlags::APPEND, false),
+        (sandbox.try_clone().unwrap(), IFlags::IMMUTABLE, false),
+        (snapshots.try_clone().unwrap(), IFlags::IMMUTABLE, false),
+        (snapshots.try_clone().unwrap(), IFlags::APPEND, false),
+        (instance.try_clone().unwrap(), IFlags::IMMUTABLE, false),
+        (clone.try_clone().unwrap(), IFlags::IMMUTABLE, false),
+        (File::open(&clone_rootfs).unwrap(), IFlags::IMMUTABLE, false),
+        (File::open(&clone_rootfs).unwrap(), IFlags::APPEND, false),
+        (open_dir(&sbx_stage), IFlags::IMMUTABLE, true),
+        (open_dir(&sbx_stage), IFlags::APPEND, true),
+        (File::open(&staged).unwrap(), IFlags::IMMUTABLE, true),
+        (File::open(&staged).unwrap(), IFlags::APPEND, true),
     ] {
         ioctl_setflags(&target, flag).unwrap();
         let _clear = ClearFlags(target);
         assert_precond(launch());
+        if keep_inspect {
+            assert_eq!(
+                inspect_record_phase_in(layout, &disk).unwrap(),
+                Some((AttemptStagePhase::Staged, clone_uuid))
+            );
+        }
     }
 
-    // 4. Mid-validation rootfs swap/truncation to zero length and displaced
-    // snapshots/ containing another writable trial clone are both rejected.
-    let (clone_rootfs, empty_swap) = (clone_path.join(ROOTFS), clone_path.join(".empty-rootfs"));
+    // 4. Mid-validation races: same-nlink rootfs swap, zero-length swap/truncation,
+    // replacement snapshots/ keeping the original clone, same-inode self-bind mounts,
+    // mid-scan encrypted-disk markers, and read-only toggle are each rejected.
+    let (empty_swap, kept_old) = (
+        clone_path.join(".empty-rootfs"),
+        clone_path.join(".kept-old-rootfs"),
+    );
     let race = |f: &mut dyn FnMut()| {
         assert_precond(launch_source::open_pinned_clone_and_rootfs_with(
             &sandbox, &disk, f,
         ));
     };
+    // Keep the old rootfs linked at another name (nlink == 1, len > 0) and replace
+    // with another non-empty file to isolate rootfs inode identity.
+    race(&mut || {
+        fs::rename(&clone_rootfs, &kept_old).unwrap();
+        fs::write(&clone_rootfs, b"E2").unwrap();
+    });
+    fs::rename(&kept_old, &clone_rootfs).unwrap();
+
     race(&mut || {
         fs::write(&empty_swap, b"").unwrap();
         fs::rename(&empty_swap, &clone_rootfs).unwrap();
@@ -594,18 +619,46 @@ fn btrfs_staging_subvolume_binding_and_mount_guard_checks() {
     race(&mut || fs::write(&clone_rootfs, b"").unwrap());
     fs::write(&clone_rootfs, b"E1").unwrap();
 
+    // Move the original target clone into a replacement snapshots/ so open_parts
+    // succeeds with the same clone/instance/rootfs, isolating snapshots/ dir identity.
     let displaced_snaps = sandbox_dir.join("snapshots-displaced");
-    let rival = AttemptDisk::parse(SANDBOX, "0193d1f4-6a2b-7c3d-8e4f-888888888888")
-        .unwrap()
-        .snapshot_name();
     race(&mut || {
         fs::rename(&snaps_path, &displaced_snaps).unwrap();
         fs::create_dir(&snaps_path).unwrap();
-        btrfs::snapshot(&instance, &open_dir(&snaps_path), rival.as_ref(), false).unwrap();
+        fs::rename(
+            displaced_snaps.join(&snap_name),
+            snaps_path.join(&snap_name),
+        )
+        .unwrap();
     });
-    assert!(artifact_fs::remove(&snaps_path.join(&rival)).unwrap());
+    fs::rename(
+        snaps_path.join(&snap_name),
+        displaced_snaps.join(&snap_name),
+    )
+    .unwrap();
     fs::remove_dir(&snaps_path).unwrap();
     fs::rename(&displaced_snaps, &snaps_path).unwrap();
+
+    // Mid-scan same-inode self-bind mounts preserve (st_dev, st_ino) on reopen.
+    for target in [
+        snaps_path.as_path(),
+        inst_path.as_path(),
+        clone_path.as_path(),
+        clone_rootfs.as_path(),
+    ] {
+        let mut hold = None;
+        race(&mut || hold = Some(bind_mount(target, target)));
+        drop(hold);
+    }
+
+    // Mid-scan encrypted-disk markers or read-only toggle on the pinned clone.
+    for cow in launch_source::ENCRYPTED_DISK_FILES {
+        let marker = clone_path.join(cow);
+        race(&mut || fs::write(&marker, b"cow").unwrap());
+        fs::remove_file(&marker).unwrap();
+    }
+    race(&mut || btrfs::set_readonly(&clone, true).unwrap());
+    btrfs::set_readonly(&clone, false).unwrap();
 
     fs::remove_file(&foreign_record).unwrap();
     assert_launch_reads_e1();

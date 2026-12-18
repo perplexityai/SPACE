@@ -500,7 +500,7 @@ fn write_staged_record(sandbox_stage: &File, record: &StagedAttemptRecord) -> Re
     res
 }
 
-fn verify_same_mount_id(lhs: &File, rhs: &File) -> Result<(), Status> {
+pub(super) fn verify_same_mount_id(lhs: &File, rhs: &File) -> Result<(), Status> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -519,7 +519,7 @@ fn verify_same_mount_id(lhs: &File, rhs: &File) -> Result<(), Status> {
     Ok(())
 }
 
-fn verify_same_mount(lhs: &File, rhs: &File) -> Result<(), Status> {
+pub(super) fn verify_same_mount(lhs: &File, rhs: &File) -> Result<(), Status> {
     if stat_meta(lhs, "pinned handle")?.dev() != stat_meta(rhs, "target handle")?.dev() {
         return Err(precond_msg("pinned handles aren't on the same filesystem"));
     }
@@ -648,17 +648,16 @@ fn open_verified_clone_and_rootfs(
 ) -> Result<(File, File), Status> {
     let (snapshots, instance, clone, rootfs) =
         launch_source::open_pinned_clone_and_rootfs_in(sandbox_dir, disk)?;
-    // Confirm exchange participants share `sandbox_dir`'s mount ID and are mutable
-    // (no immutable/append-only flags), and `rootfs.ext4` shares `clone`'s subvolume + mount.
+    // Confirm exchange participants and the returned rootfs are mutable (no immutable
+    // or append-only flags); mount identity was checked on the pinned and reopened FDs.
     for (fd, label) in [
         (&snapshots, "sandbox snapshots dir"),
         (&instance, "sandbox instance dir"),
         (&clone, "attempt clone dir"),
+        (&rootfs, "attempt disk rootfs"),
     ] {
-        verify_same_mount_id(sandbox_dir, fd)?;
         verify_mutable_inode(fd, label)?;
     }
-    verify_same_mount(&clone, &rootfs)?;
     Ok((clone, rootfs))
 }
 
@@ -699,12 +698,14 @@ pub(super) fn verify_for_launch_in(
     let missing = || precond("staged attempt metadata is absent", disk.attempt_id());
     verify_canonical_sandbox_dir(layout.cache_root, disk.sandbox_id(), sandbox_dir)?;
     let stage = open_sandbox_stage_if_exists(layout, disk.sandbox_id())?.ok_or_else(missing)?;
-    // Re-check mount compatibility and metadata.json replaceability before launch.
+    // Re-check mount compatibility and mutability of staging dir, record, and metadata.json.
     verify_same_mount(&stage, sandbox_dir)?;
+    verify_mutable_inode(&stage, "attempt metadata sandbox staging dir")?;
     verify_publish_target_replaceable(sandbox_dir)?;
     let name = staged_file_name(disk.attempt_id());
     let file =
         open_staged_file_if_exists(&stage, &name, layout.expected_owner)?.ok_or_else(missing)?;
+    verify_mutable_inode(&file, "staged attempt metadata record")?;
     // Confirm the directory entry's rename is durable before trusting it for launch.
     fail_point!(DirFsync);
     stage

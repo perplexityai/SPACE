@@ -300,23 +300,37 @@ pub(super) fn open_pinned_clone_and_rootfs_with(
 ) -> Result<(File, File, File, File), Status> {
     let name = disk.snapshot_name();
     let (snapshots, instance, clone, rootfs) = open_pending_clone_parts(sandbox, disk)?;
+    for fd in [&snapshots, &instance, &clone] {
+        super::attempt_metadata::verify_same_mount_id(sandbox, fd)?;
+    }
+    super::attempt_metadata::verify_same_mount(&clone, &rootfs)?;
     before_exclusivity_scan();
     // The shared VM config was prepared for the one writable trial.
     refuse_trial_clones_except(&snapshots, Some(&name))?;
-    // Revalidate canonical directory and rootfs identities after the scan.
+    // Revalidate canonical directory, mount-ID, plaintext-disk, and rootfs identities.
     let moved = || {
         Status::failed_precondition(format!(
             "attempt disk {name} moved during launch validation"
         ))
     };
     let (cur_snaps, cur_inst, cur_clone) = open_parts(sandbox, &name)?.ok_or_else(moved)?;
-    if !same_inode(&snapshots, &cur_snaps)?
-        || !same_inode(&instance, &cur_inst)?
-        || !same_inode(&clone, &cur_clone)?
-    {
-        return Err(moved());
+    for (pinned, cur) in [
+        (&snapshots, &cur_snaps),
+        (&instance, &cur_inst),
+        (&clone, &cur_clone),
+    ] {
+        if !same_inode(pinned, cur)? {
+            return Err(moved());
+        }
+        super::attempt_metadata::verify_same_mount_id(pinned, cur)?;
     }
-    let cur_rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
+    if artifact_fs::btrfs::is_readonly(&cur_clone).map_err(artifact_fs::error)? {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} is read-only"
+        )));
+    }
+    let cur_rootfs = require_plaintext_rootfs(&cur_clone, &name)?;
+    super::attempt_metadata::verify_same_mount(&rootfs, &cur_rootfs)?;
     let meta = rootfs.metadata().map_err(artifact_fs::error)?;
     use std::os::unix::fs::MetadataExt as _;
     if !same_inode(&rootfs, &cur_rootfs)? || !meta.is_file() || meta.nlink() != 1 || meta.len() == 0
