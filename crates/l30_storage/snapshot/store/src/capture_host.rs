@@ -33,7 +33,9 @@ pub struct SnapshotCaptureHostRow {
 /// immutable `(sandbox_id, local_artifact_id, artifact_kind)` supplies it if
 /// one recorded it. The live uploading node fallback (`source_node_name`) is
 /// withheld when another row for the same immutable artifact names a different
-/// uploader (a reupload of pulled bytes) or for fork snapshots.
+/// uploader, when the snapshot's recorded `sandbox_k8s_executions` generation
+/// ran on a different node (covering reuploads whose original row retention
+/// already pruned), or for fork snapshots.
 pub async fn for_storage_uri(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -42,7 +44,7 @@ pub async fn for_storage_uri(
     let row: Option<(Option<String>, Option<String>, f64)> = sqlx::query_as(sql!(
         "WITH target AS (
              SELECT sn.id, sn.sandbox_id, sn.local_artifact_id, sn.artifact_kind,
-                    sn.artifact_origin, sn.source_node_id, sn.timestamp,
+                    sn.artifact_origin, sn.source_node_id, sn.generation, sn.timestamp,
                     CASE
                         WHEN jsonb_typeof(sn.execution_metadata->'host_cpu') = 'string'
                         THEN sn.execution_metadata->>'host_cpu'
@@ -75,6 +77,11 @@ pub async fn for_storage_uri(
                     WHEN t.source_node_id IS NOT NULL
                      AND (t.artifact_origin IS NULL OR t.artifact_origin <> 'fork')
                      AND (
+                         t.generation IS NULL
+                         OR ske.k8s_node_name IS NULL
+                         OR ske.k8s_node_name = nk.k8s_node_name
+                     )
+                     AND (
                          t.local_artifact_id IS NULL
                          OR NOT EXISTS (
                              SELECT 1
@@ -89,7 +96,10 @@ pub async fn for_storage_uri(
                 END,
                 EXTRACT(EPOCH FROM t.timestamp)::float8
            FROM target t
-           LEFT JOIN node_k8s nk ON nk.node_id = t.source_node_id"
+           LEFT JOIN node_k8s nk ON nk.node_id = t.source_node_id
+           LEFT JOIN sandbox_k8s_executions ske
+             ON ske.sandbox_id = t.sandbox_id
+            AND ske.generation = t.generation"
     ))
     .bind(sandbox_id)
     .bind(storage_uri)

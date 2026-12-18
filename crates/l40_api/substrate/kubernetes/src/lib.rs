@@ -1522,18 +1522,32 @@ impl KubernetesSubstrate {
             .and_then(NodeGroupPlacement::dedicated_toleration)
             .into_iter()
             .collect();
-        let has_viable_ready_fallback = services_ready
-            .iter()
-            .any(|node| node_taints_tolerated(node, &tolerations));
-        let candidates = if source_excluded && !has_viable_ready_fallback {
-            cpu_compatible
+        // When the source node itself is CPU-excluded, drop untolerated tainted
+        // candidates before the 63-slot shortlist truncation so tainted workers
+        // cannot crowd out a usable fallback. Keep the default-off /
+        // compatible-source path untouched.
+        let candidates: Vec<String> = if source_excluded {
+            let ready_viable: Vec<_> = services_ready
+                .into_iter()
+                .filter(|node| node_taints_tolerated(node, &tolerations))
+                .collect();
+            let pool = if ready_viable.is_empty() {
+                cpu_compatible
+                    .into_iter()
+                    .filter(|node| node_taints_tolerated(node, &tolerations))
+                    .collect()
+            } else {
+                ready_viable
+            };
+            pool.into_iter()
+                .filter_map(|node| node.metadata.name.clone())
+                .collect()
         } else {
             services_ready
+                .into_iter()
+                .filter_map(|node| node.metadata.name.clone())
+                .collect()
         };
-        let candidates: Vec<String> = candidates
-            .into_iter()
-            .filter_map(|node| node.metadata.name.clone())
-            .collect();
         shortlist_from_candidates(sandbox_id, source_node, candidates)
     }
 

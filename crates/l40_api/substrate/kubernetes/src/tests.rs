@@ -9614,7 +9614,7 @@ mod kubernetes_tests {
                 ),
             ],
             true,
-            tainted_ready_config,
+            tainted_ready_config.clone(),
         );
         let tainted_shortlist = with_tainted_ready.restore_node_shortlist(
             SandboxId::new(),
@@ -9628,6 +9628,51 @@ mod kubernetes_tests {
                 .iter()
                 .any(|node| node == "cascade-lake-not-ready"),
             "an untolerated tainted ready node must not hide an untainted compatible not-ready fallback: {tainted_shortlist:?}"
+        );
+
+        // Even when >=63 tainted compatible ready workers exist, dropping
+        // untolerated candidates before shortlist truncation keeps the sole
+        // untainted fallback in the shortlist.
+        let mut crowded_nodes: Vec<Arc<Node>> = (0..64)
+            .map(|idx| {
+                tainted(
+                    with_cpu(
+                        node_with_services_ready(
+                            &format!("cascade-lake-tainted-{idx:02}"),
+                            &tainted_ready_config,
+                            Some(true),
+                        ),
+                        CASCADE_LAKE,
+                    ),
+                    "dedicated",
+                    "other-org",
+                    "NoSchedule",
+                )
+            })
+            .collect();
+        crowded_nodes.push(with_cpu(
+            node_with_services_ready("cascade-lake-usable", &tainted_ready_config, Some(true)),
+            CASCADE_LAKE,
+        ));
+        crowded_nodes.push(with_cpu(
+            node_with_services_ready("skylake-b", &tainted_ready_config, Some(true)),
+            SKYLAKE,
+        ));
+        let crowded =
+            substrate_with_node_cache_and_config(&crowded_nodes, true, tainted_ready_config);
+        let crowded_shortlist =
+            crowded.restore_node_shortlist(SandboxId::new(), "skylake-b", None, None, &excluded);
+        assert!(
+            crowded_shortlist
+                .iter()
+                .any(|node| node == "cascade-lake-usable"),
+            "untolerated tainted nodes must not crowd out a usable fallback before 63-slot truncation: {crowded_shortlist:?}"
+        );
+        assert!(
+            !crowded_shortlist
+                .iter()
+                .any(|node| node.starts_with("cascade-lake-tainted-")),
+            "untolerated tainted nodes should be excluded when the source is CPU-excluded: {crowded_shortlist:?}"
         );
     }
 
@@ -10267,6 +10312,77 @@ mod kubernetes_tests {
             "multi-uploader artifact without recorded host_cpu withholds live-node fallback"
         );
 
+        // Even after retention deletes the original uploader's row, the
+        // surviving reupload carries the capturing execution's generation; when
+        // `sandbox_k8s_executions` shows that generation ran on another node,
+        // withhold the reuploader's live label.
+        let pruned_orig_artifact = Uuid::now_v7();
+        let pruned_reupload_snap = SnapshotId::new();
+        let pruned_reupload_uri =
+            "s3://space-test/suspend-snapshots/pruned-orig-reupload?region=us-east-1";
+        let same_gen_snap = SnapshotId::new();
+        let same_gen_uri = "s3://space-test/suspend-snapshots/same-gen-original?region=us-east-1";
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                 (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             VALUES ($1, 1, $2, 'default', 'cascade-lake-a', 'terminated', false)"
+        ))
+        .bind(sandbox_id)
+        .bind(format!("sbx-{sandbox_id}-gen1"))
+        .execute(&db.pool)
+        .await?;
+        for (snap_id, artifact_id, node_id, uri_str) in [
+            (
+                pruned_reupload_snap,
+                pruned_orig_artifact,
+                reuploader_node,
+                pruned_reupload_uri,
+            ),
+            (same_gen_snap, Uuid::now_v7(), capturing_node, same_gen_uri),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                     local_artifact_id, artifact_kind, artifact_origin, source_node_id, generation)
+                 VALUES ($1, $2, 'full', 'ready', NOW(),
+                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4, 1)"
+            ))
+            .bind(snap_id)
+            .bind(sandbox_id)
+            .bind(artifact_id)
+            .bind(node_id)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(sql!(
+                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+                 VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+            ))
+            .bind(snap_id)
+            .bind(uri_str)
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(
+                    &sandbox,
+                    &portable_restore(pruned_reupload_uri),
+                    None,
+                    None
+                )
+                .await?,
+            None,
+            "reupload whose capturing execution ran on another node withholds live-node fallback even when sole remaining row"
+        );
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(same_gen_uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "sole uploader matching its capturing execution node keeps live-node fallback"
+        );
+
         // A fork backup without recorded `host_cpu` may carry another host's
         // captured memory bytes, so withhold the live uploader fallback too.
         let fork_snap = SnapshotId::new();
@@ -10397,6 +10513,41 @@ mod kubernetes_tests {
             &[toleration(None, "Exists", None)]
         ));
         // Only NoSchedule and NoExecute keep a pod off a node.
+        let no_execute = tainted(
+            node_with_host_cpu("worker-exec", &config, Some(SKYLAKE), false),
+            "node.kubernetes.io/unreachable",
+            "true",
+            "NoExecute",
+        );
+        assert!(!node_taints_tolerated(&no_execute, &[]));
+        assert!(!node_taints_tolerated(
+            &no_execute,
+            &[toleration(
+                Some("node.kubernetes.io/unreachable"),
+                "Equal",
+                Some("true")
+            )]
+        ));
+        assert!(node_taints_tolerated(
+            &no_execute,
+            &[PodToleration {
+                key: Some("node.kubernetes.io/unreachable".to_string()),
+                operator: Some("Equal".to_string()),
+                value: Some("true".to_string()),
+                effect: Some("NoExecute".to_string()),
+                toleration_seconds: None,
+            }]
+        ));
+        assert!(node_taints_tolerated(
+            &no_execute,
+            &[PodToleration {
+                key: Some("node.kubernetes.io/unreachable".to_string()),
+                operator: Some("Exists".to_string()),
+                value: None,
+                effect: None,
+                toleration_seconds: None,
+            }]
+        ));
         let soft = tainted(
             node_with_host_cpu("worker-b", &config, Some(SKYLAKE), false),
             "example.com/soft",
