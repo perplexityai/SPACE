@@ -949,9 +949,9 @@ async fn replica_b_committed_disable_immediately_denies_replica_a_next_admission
     let snap_a3 = read_serialized_policy_catalog_and_flag(&db_handle, &replica_a_cache).await?;
     assert!(decide_from_serialized(&snap_a3, e0).admitted().is_some());
 
-    let mut tx_b = db_handle.begin().await?;
+    let mut tx_b = db.pool.begin().await?;
     let in_flight_gen = set_upgrade_on_restore_enabled(
-        &mut tx_b,
+        &mut *tx_b,
         false,
         Some(reenabled_gen),
         &PolicyChange {
@@ -962,13 +962,27 @@ async fn replica_b_committed_disable_immediately_denies_replica_a_next_admission
     .await?;
     let db_a = db_handle.clone();
     let cache_a = Arc::clone(&replica_a_cache);
-    let mut handle_a =
+    let handle_a =
         tokio::spawn(async move { read_serialized_policy_catalog_and_flag(&db_a, &cache_a).await });
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        ))
+        .fetch_one(&mut *tx_b)
+        .await?;
+        if blocked {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for PostgreSQL to report Replica A blocked on Replica B's FOR UPDATE lock"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut handle_a)
-            .await
-            .is_err(),
-        "FOR KEY SHARE must wait behind Replica B's uncommitted FOR UPDATE pause"
+        !handle_a.is_finished(),
+        "Replica A must remain blocked behind Replica B's uncommitted FOR UPDATE pause"
     );
     tx_b.commit().await?;
     let snap_a4 = handle_a.await??;

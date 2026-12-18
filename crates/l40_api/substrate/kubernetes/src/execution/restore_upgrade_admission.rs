@@ -39,8 +39,7 @@ use std::time::Duration;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_runtime_environment_policy_store::{
-    GetPolicyError, GetRuntimeEnvironmentConfigError, RuntimeEnvironmentPolicyRecord,
-    RuntimeEnvironmentState,
+    GetRuntimeEnvironmentConfigError, RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
 };
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_substrate::SubstrateError;
@@ -554,7 +553,7 @@ async fn rollback_snapshot(snapshot: Tx<'_>) {
 }
 
 /// Consistent `policy_record`, unretired `catalog`, and flag state read inside
-/// one `FOR KEY SHARE` transaction matching
+/// one `FOR KEY SHARE` transaction sharing the transaction body of
 /// `K8sStore::runtime_environment_policy_and_catalog_serialized`.
 #[derive(Clone, Debug)]
 pub(crate) struct SerializedRestoreUpgradeSnapshot {
@@ -566,41 +565,9 @@ pub(crate) struct SerializedRestoreUpgradeSnapshot {
     pub(crate) flag_from_cache: bool,
 }
 
-async fn read_policy_and_catalog(
-    tx: &mut Tx<'_>,
-) -> Result<(RuntimeEnvironmentPolicyRecord, Vec<CatalogEnvironment>), SubstrateError> {
-    let policy_record = pplx_space_runtime_environment_policy_store::get_key_share_locked(tx)
-        .await
-        .map_err(map_policy_err)?;
-    pplx_space_runtime_environment_catalog_store::hold_certified_edges_shared(tx)
-        .await
-        .map_err(|err| {
-            pplx_space_substrate::substrate_db_error(
-                "failed to lock certified runtime environment edges",
-                &err,
-            )
-        })?;
-    let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(tx)
-        .await
-        .map_err(|err| {
-            pplx_space_substrate::substrate_db_error(
-                "failed to read the runtime environment catalog",
-                &err,
-            )
-        })?;
-    let catalog = rows
-        .into_iter()
-        .map(|row| {
-            CatalogEnvironment::from_row(row).map_err(|err| SubstrateError::Failed {
-                message: err.to_string(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((policy_record, catalog))
-}
-
 /// Piggyback `upgrade_on_restore_enabled` onto `plan_runtime_upgrade`'s
-/// existing `FOR KEY SHARE` policy+catalog transaction.
+/// shared `FOR KEY SHARE` policy+catalog transaction body
+/// (`store::runtime_upgrade::read_policy_and_catalog_serialized_in_tx`).
 ///
 /// Every committed flag change (`set_upgrade_on_restore_enabled`) locks
 /// `runtime_environment_policy FOR UPDATE` and increments `generation` in the
@@ -620,20 +587,22 @@ pub(crate) async fn read_serialized_policy_catalog_and_flag(
             &err,
         )
     })?;
-    let (policy_record, catalog) = match read_policy_and_catalog(&mut tx).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            rollback_snapshot(tx).await;
-            return Err(err);
-        }
-    };
+    let (policy_record, catalog) =
+        match crate::store::runtime_upgrade::read_policy_and_catalog_serialized_in_tx(&mut tx).await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                rollback_snapshot(tx).await;
+                return Err(err);
+            }
+        };
     let generation = policy_record.policy.generation;
     let (mut flag, mut flag_from_cache, should_cache, config_db_err) = if let Some(cached) =
         cache.get_for_generation(generation)
     {
         (cached, true, false, false)
     } else {
-        match pplx_space_runtime_environment_policy_store::get_config(&mut tx).await {
+        match crate::store::runtime_upgrade::get_policy_config_in_tx(&mut tx).await {
             Ok(config) => (
                 RestoreUpgradeFlagState::from_bool(generation, config.upgrade_on_restore_enabled()),
                 false,
@@ -675,18 +644,6 @@ pub(crate) async fn read_serialized_policy_catalog_and_flag(
         flag,
         flag_from_cache,
     })
-}
-
-fn map_policy_err(error: GetPolicyError) -> SubstrateError {
-    match error {
-        GetPolicyError::Database(error) => pplx_space_substrate::substrate_db_error(
-            "failed to read the runtime environment policy",
-            &error,
-        ),
-        error => SubstrateError::Failed {
-            message: format!("failed to read the runtime environment policy: {error}"),
-        },
-    }
 }
 
 #[cfg(test)]
