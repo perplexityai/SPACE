@@ -106,7 +106,8 @@ fn plaintext_ext4_with_valid_instance_metadata_is_allowed() {
     // Missing snapshot.json emits its stable code; incomplete/empty siblings fail closed.
     let (sj, ok) = (SNAPSHOT_JSON_FILE, &br#"{"encrypted":false}"#[..]);
     for s in [
-        &[("vmstate", &b"v"[..])][..],
+        &[("vmstate", &b""[..])][..],
+        &[("vmstate", &b"v"[..])],
         &[("memory", b"m")],
         &[("vmstate", b"v"), ("memory", b"m")],
     ] {
@@ -384,32 +385,32 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
 #[test]
 fn missing_snapshot_sidecar_fails_closed_across_scanner_and_settlement() {
     let legacy = temp_rootfs(&[("vmstate", b"fc-vmstate"), ("memory", b"fc-memory")]);
-    let plain = temp_rootfs(&[]);
-    let (lfd, pfd) = (open_dir(legacy.path()), open_dir(plain.path()));
-    let pfx = format!("{MISSING_SNAPSHOT_SIDECAR_CODE}:");
+    let (lp, plain) = (legacy.path(), temp_rootfs(&[]));
+    let (lfd, pfd) = (open_dir(lp), open_dir(plain.path()));
+    let (strict, settle) = (verify_plaintext_directory, verify_non_composite_directory);
     without_host_dm_probe(|| {
         for err in [
-            verify_plaintext_directory(&lfd).unwrap_err(),
-            verify_non_composite_directory(&lfd).unwrap_err(),
+            strict(&lfd).unwrap_err(),
+            settle(&lfd).unwrap_err(),
             verify_discardable_plaintext_clone(&pfd, &lfd).unwrap_err(),
             verify_discardable_plaintext_clone(&lfd, &pfd).unwrap_err(),
         ] {
+            let msg = err.to_string();
             assert_eq!(err, R::MissingSnapshotSidecar);
-            assert!(err.to_string().starts_with(&pfx), "{err}");
+            assert!(msg.starts_with("MISSING_SNAPSHOT_SIDECAR:"), "{msg}");
         }
-        let dm = verify_directory_with(&lfd, false, |_, _| Err(R::BoundDeviceMapper)).unwrap_err();
-        assert_eq!(dm, R::BoundDeviceMapper);
-        put(legacy.path(), "memory", b"LUKS\xba\xbe\x00\x02");
-        assert_eq!(
-            verify_non_composite_directory(&lfd).unwrap_err(),
-            R::LuksHeader
-        );
-        put(legacy.path(), "memory", b"fc-memory");
-        put(legacy.path(), SNAPSHOT_JSON_FILE, br#"{"encrypted":false}"#);
-        assert!(
-            verify_plaintext_directory(&lfd).is_ok()
-                && verify_non_composite_directory(&lfd).is_ok()
-        );
+        put(lp, ROOTFS_FILE, b"corrupt-ext4");
+        assert_eq!(strict(&lfd).unwrap_err(), R::MissingSnapshotSidecar);
+        write_ext4(lp, ROOTFS_FILE);
+        let dm = verify_directory_with(&lfd, false, |_, _| Err(R::BoundDeviceMapper));
+        assert_eq!(dm.unwrap_err(), R::BoundDeviceMapper);
+        put(lp, "memory", b"LUKS\xba\xbe\x00\x02");
+        assert_eq!(settle(&lfd).unwrap_err(), R::LuksHeader);
+        put(lp, "memory", b"fc-memory");
+        put(lp, SNAPSHOT_JSON_FILE, br#"{"encrypted":true}"#);
+        assert!(matches!(strict(&lfd), Err(R::Unproven(_))));
+        put(lp, SNAPSHOT_JSON_FILE, br#"{"encrypted":false}"#);
+        assert!(strict(&lfd).is_ok() && settle(&lfd).is_ok());
         verify_discardable_plaintext_clone(&pfd, &lfd).unwrap();
         verify_discardable_plaintext_clone(&lfd, &pfd).unwrap();
     });

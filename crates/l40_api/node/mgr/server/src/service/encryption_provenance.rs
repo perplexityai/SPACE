@@ -123,12 +123,13 @@ pub(super) enum NonPlaintextReason {
 impl NonPlaintextReason {
     fn priority(&self) -> u8 {
         match self {
-            Self::LuksHeader | Self::SnapshotStoreHeader => 5,
+            Self::LuksHeader | Self::SnapshotStoreHeader => 6,
             #[cfg(any(target_os = "linux", test))]
-            Self::BoundDeviceMapper => 5,
-            Self::NestedSubvolume => 4,
-            Self::ProbeUnavailable(_) => 3,
-            Self::MissingSnapshotSidecar | Self::Unproven(_) => 2,
+            Self::BoundDeviceMapper => 6,
+            Self::NestedSubvolume => 5,
+            Self::ProbeUnavailable(_) => 4,
+            Self::MissingSnapshotSidecar => 3,
+            Self::Unproven(_) => 2,
             Self::MissingRootfs => 1,
         }
     }
@@ -419,6 +420,12 @@ fn scan_entry(
 ) -> Result<(), NonPlaintextReason> {
     let stat = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)
         .map_err(|e| classify_errno("entry stat failed", e))?;
+    match name.to_str() {
+        Some(SNAPSHOT_JSON_FILE) => state.saw_snapshot_json = true,
+        Some(VMSTATE_FILE) => state.saw_vmstate = true,
+        Some(MEMORY_FILE) => state.saw_memory = true,
+        _ => {}
+    }
     let crosses_mount = matches!(
         (state.root_mnt_id, mount_id(directory, Some(name))?),
         (Some(root_mnt), Some(child_mnt)) if child_mnt != root_mnt
@@ -496,12 +503,7 @@ fn scan_entry(
                     FileRole::DeferredSibling(n, len) => {
                         validate_manifest_sibling(state, &n, &file, len)?;
                     }
-                    FileRole::Known => match name.to_str() {
-                        Some(SNAPSHOT_JSON_FILE) => state.saw_snapshot_json = true,
-                        Some(VMSTATE_FILE) => state.saw_vmstate = true,
-                        Some(MEMORY_FILE) => state.saw_memory = true,
-                        _ => {}
-                    },
+                    FileRole::Known => {}
                 }
             }
             Ok(())
