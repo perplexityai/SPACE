@@ -177,7 +177,7 @@ use pplx_space_sbx_mgr_client::auto_lifecycle::policy::{policy_from_proto, polic
 use pplx_space_substrate::ControllerError;
 use pplx_space_substrate::controller_error::db_contention_error;
 use pplx_space_substrate::{
-    ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
+    ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
     CreateExecutionRequest, DbContext, EffectiveSandboxShape, ExecutionActivation,
     ExecutionActivityKind, ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget,
     PooledExecutionClaim, PooledExecutionClaimAttempt, PooledExecutionClaimRequest,
