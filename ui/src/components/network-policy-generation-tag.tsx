@@ -1,4 +1,4 @@
-import { WarningOutlined } from '@ant-design/icons';
+import { IconAlertTriangle } from '@tabler/icons-react';
 import { Tag, Tooltip } from 'antd';
 import { networkPolicyTagText } from '@/lib/network-policy';
 
@@ -89,7 +89,7 @@ export default function NetworkPolicyGenerationTag({
     const urgent = lag > 2;
     return (
       <Tooltip title={tooltipTitle()}>
-        <Tag color={urgent ? 'red' : 'orange'} icon={urgent ? <WarningOutlined /> : undefined} style={{ marginRight: 0 }}>
+        <Tag color={urgent ? 'red' : 'orange'} icon={urgent ? <IconAlertTriangle size={13} stroke={1.75} /> : undefined} style={{ marginRight: 0 }}>
           {label}
         </Tag>
       </Tooltip>
@@ -99,7 +99,7 @@ export default function NetworkPolicyGenerationTag({
   if (applied > desired) {
     return (
       <Tooltip title={tooltipTitle()}>
-        <Tag color="gold" icon={<WarningOutlined />} style={{ marginRight: 0 }}>
+        <Tag color="gold" icon={<IconAlertTriangle size={13} stroke={1.75} />} style={{ marginRight: 0 }}>
           {label}
         </Tag>
       </Tooltip>

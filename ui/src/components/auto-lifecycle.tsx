@@ -1,5 +1,5 @@
 import type { AutoLifecycleActivitySource, AutoLifecycleConditionSet, AutoLifecycleConditionSetId, AutoLifecycleIdleAction, AutoLifecyclePolicy, AutoLifecycleStage, AutoLifecycleStatus, AutoLifecycleWakeSource } from '@/lib/types';
-import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
+import { IconCircleMinus, IconPlus } from '@tabler/icons-react';
 import { Button, Card, Form, Input, Select, Space, Typography } from 'antd';
 import type { NamePath } from 'antd/es/form/interface';
 
@@ -342,7 +342,7 @@ function StageList({ conditionName, disabled, prefix }: {
                 <Button
                   type="text"
                   danger
-                  icon={<MinusCircleOutlined />}
+                  icon={<IconCircleMinus size={14} stroke={1.75} />}
                   onClick={() => remove(field.name)}
                   disabled={disabled}
                 />
@@ -351,7 +351,7 @@ function StageList({ conditionName, disabled, prefix }: {
             <Button
               type="dashed"
               block
-              icon={<PlusOutlined />}
+              icon={<IconPlus size={14} stroke={1.75} />}
               onClick={() => add({ at: '5m', action: 'pause' })}
               disabled={disabled}
             >

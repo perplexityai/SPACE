@@ -1,5 +1,5 @@
 import { Space, Tag, Tooltip, Typography } from 'antd';
-import { InfoCircleOutlined } from '@ant-design/icons';
+import { IconInfoCircle } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
 import { LAST_USED_CAVEAT, keyActorText } from '@/lib/api-keys';
@@ -60,7 +60,7 @@ export function apiKeyColumns(): ColumnsType<ApiKeyMetadata> {
     {
       title: (
         <Tooltip title={LAST_USED_CAVEAT}>
-          <Space size={4}>Last used <InfoCircleOutlined /></Space>
+          <Space size={4}>Last used <IconInfoCircle size={14} stroke={1.75} /></Space>
         </Tooltip>
       ),
       dataIndex: 'last_used_at',

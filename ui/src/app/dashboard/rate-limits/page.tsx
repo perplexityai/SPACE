@@ -3,9 +3,8 @@ import {
   Alert, App, Button, Flex, Input, Modal, Segmented, Space, Table, Typography, theme,
 } from 'antd';
 import {
-  ArrowRightOutlined, CodeOutlined, MinusOutlined, PlusOutlined, ReloadOutlined,
-  SearchOutlined, UndoOutlined,
-} from '@ant-design/icons';
+  IconArrowBackUp, IconArrowRight, IconCode, IconMinus, IconPlus, IconRefresh, IconSearch,
+} from '@tabler/icons-react';
 
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -37,13 +36,13 @@ function RateField({ route, value, onEdit, disabled }: {
   return (
     <Flex vertical gap={4}>
       <Space.Compact style={{ width: 158 }}>
-        <Button aria-label={`Decrease ${route}`} icon={<MinusOutlined />}
+        <Button aria-label={`Decrease ${route}`} icon={<IconMinus size={14} stroke={1.75} />}
           disabled={disabled || !valid || Number(value) <= MIN_RPS} onClick={() => step(-1)} />
         <Input aria-label={`RPS for ${route}`} inputMode="decimal" value={value}
           disabled={disabled} status={valid ? undefined : 'error'} aria-invalid={!valid}
           style={{ textAlign: 'center', fontVariantNumeric: 'tabular-nums' }}
           onFocus={event => event.target.select()} onChange={event => onEdit(event.target.value)} />
-        <Button aria-label={`Increase ${route}`} icon={<PlusOutlined />}
+        <Button aria-label={`Increase ${route}`} icon={<IconPlus size={14} stroke={1.75} />}
           disabled={disabled || !valid} onClick={() => step(1)} />
       </Space.Compact>
       {!valid && <Text type="danger">Enter at least {MIN_RPS} RPS</Text>}
@@ -191,7 +190,7 @@ export default function RateLimitsPage() {
     render: (key: string) => changed.has(key) && <Change route={key} saved={saved} draft={draft} />,
   };
   const undo = (key: string) => (
-    <Button type="text" icon={<UndoOutlined aria-hidden />} disabled={busy} onClick={() => edit(key, saved.get(key))}>Undo</Button>
+    <Button type="text" icon={<IconArrowBackUp size={14} stroke={1.75} aria-hidden />} disabled={busy} onClick={() => edit(key, saved.get(key))}>Undo</Button>
   );
   const panel = {
     padding: 16, background: token.colorBgContainer, borderRadius: token.borderRadiusLG,
@@ -205,9 +204,9 @@ export default function RateLimitsPage() {
           <Text type="secondary">Requests per second (RPS) per public route, shared across the cluster.</Text>
         </div>
         <Space>
-          {!repairing && <Button type="text" icon={<CodeOutlined aria-hidden />} disabled={!stored || !valid || busy}
+          {!repairing && <Button type="text" icon={<IconCode size={14} stroke={1.75} aria-hidden />} disabled={!stored || !valid || busy}
             onClick={() => setDialog('json')}>View JSON</Button>}
-          <Button icon={<ReloadOutlined aria-hidden />} onClick={reload} loading={loading} disabled={saving}>Reload</Button>
+          <Button icon={<IconRefresh size={14} stroke={1.75} aria-hidden />} onClick={reload} loading={loading} disabled={saving}>Reload</Button>
         </Space>
       </Flex>
       {error && <Alert type="error" showIcon title={error} />}
@@ -244,13 +243,13 @@ export default function RateLimitsPage() {
         {catalog?.length === 0 && <Alert type="warning" showIcon
           title="Route list unavailable. Saved limits are still editable. Add other routes by method and path." />}
         <Flex justify="space-between" align="center" gap={12} wrap>
-          <Input prefix={<SearchOutlined />} allowClear placeholder="Search by method or path"
+          <Input prefix={<IconSearch size={14} stroke={1.75} />} allowClear placeholder="Search by method or path"
             aria-label="Search routes" value={query} onChange={e => showRoutes(filter, e.target.value)}
             style={{ width: 340, maxWidth: '100%' }} />
           <Flex gap={12} wrap>
             <Segmented options={['All routes', 'Overrides', 'Using default', 'Pending']}
               value={filter} onChange={view => showRoutes(view, query)} />
-            <Button icon={<PlusOutlined aria-hidden />} disabled={busy || !validRate(defaultRate)}
+            <Button icon={<IconPlus size={14} stroke={1.75} aria-hidden />} disabled={busy || !validRate(defaultRate)}
               onClick={() => { setCustom(''); setDialog('custom'); }}>Custom route</Button>
           </Flex>
         </Flex>
@@ -269,7 +268,7 @@ export default function RateLimitsPage() {
               ? undo(key)
               : draft.has(key)
                 ? <Button disabled={busy} onClick={() => edit(key)}>Remove override</Button>
-                : <Button icon={<PlusOutlined aria-hidden />} disabled={busy || !validRate(defaultRate)}
+                : <Button icon={<IconPlus size={14} stroke={1.75} aria-hidden />} disabled={busy || !validRate(defaultRate)}
                     onClick={() => { edit(key, defaultRate); if (filter === 'Using default') showRoutes('Overrides', key); }}>
                     Set limit
                   </Button> },
@@ -304,7 +303,7 @@ export default function RateLimitsPage() {
           {!repairing && dirty && <Table<string> size="middle" dataSource={changes} rowKey={key => key}
             pagination={false} scroll={{ x: 720, y: 360 }}
             columns={[routeColumn, changeColumn, savedColumn,
-              { key: 'arrow', width: 42, render: () => <ArrowRightOutlined /> },
+              { key: 'arrow', width: 42, render: () => <IconArrowRight size={14} stroke={1.75} /> },
               { title: 'After save', key: 'after', width: 144, render: key => rate(draft, key) }]} />}
           {changes.includes('default') && <Text>Every route without an override will use {defaultRate} RPS.</Text>}
           <Alert showIcon type="warning" title="Saving rotates the API pods."
