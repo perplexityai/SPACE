@@ -115,6 +115,23 @@ fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
     assert!(!snapshots.exists(), "nothing was created or published");
 }
 
+#[test]
+fn a_read_only_attempt_capture_is_refused_before_anything_is_made() {
+    use super::super::launch_source::AttemptDisk;
+    let temp = tempfile::tempdir().unwrap();
+    let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
+    std::fs::create_dir(&instance).unwrap();
+    let name = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap()
+    .snapshot_name();
+    let refused = capture_idle(&instance, &snapshots, name.as_ref(), false, false).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(!snapshots.exists(), "nothing was created or published");
+}
+
 /// A plaintext attempt capture goes only to the private namespace, so the
 /// cache peers' `snapshots/` never holds or publishes its name.
 #[cfg(target_os = "linux")]
@@ -160,8 +177,8 @@ fn an_attempt_capture_lands_only_in_the_private_namespace() {
     let state = launch_source::inspect(&dirs, &disk);
     let clone = super::super::trusted_paths::open_directory(&placed).unwrap();
     let writable = !crate::btrfs::is_readonly(&clone).unwrap();
-    // While it's pending, a capture of another trial refuses and a retry of
-    // this one doesn't.
+    // While it's pending, a capture of another trial refuses, and a retry of
+    // this one passes the guard.
     let other = AttemptDisk::parse(
         "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
         "0193d1f4-6a2b-7c3d-8e4f-000000000002",

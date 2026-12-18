@@ -63,6 +63,13 @@ fn capture_instance_snapshot(
     // A pending trial's VM writes its clone, so instance/ would miss them.
     resident_trial()?;
     let attempt = super::launch_source::is_attempt_name(name);
+    // A read-only attempt clone could never launch or be discarded, and its
+    // name couldn't be captured again, so it's refused before anything is made.
+    if attempt && !writable {
+        return Err(Status::failed_precondition(
+            "an attempt disk is captured writable",
+        ));
+    }
     super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
     // The caller's probe reads only cow.luks; a pool disk's cow.plain is
     // refused here too, matching the launch-side check.
