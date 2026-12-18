@@ -376,4 +376,6 @@ pub(super) fn refuse_trial_clones_except(
 }
 
 #[cfg(test)]
+mod discard_continuity_tests;
+#[cfg(test)]
 mod tests;
