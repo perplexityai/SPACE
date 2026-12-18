@@ -90,14 +90,23 @@ jobs:
           GHCR_TOKEN: ${{ github.token }}
         run: bash ci/scripts/mirror-images.sh publish
 
+  bazel_rust_static:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-rust-static-ci.yml
+    permissions:
+      contents: read
+
   rust_static:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/rust-static-ci.yml
-    # Callers must grant the pull-requests: read the called job asks for.
     permissions:
       contents: read
-      packages: read
-      pull-requests: read
+
+  bazel_dependency_vetting:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-dependency-vetting-ci.yml
+    permissions:
+      contents: read
 
   common:
     if: github.repository == 'perplexityai/SPACE'
@@ -194,6 +203,18 @@ jobs:
           # Take the Ubuntu base from the third-party image mirror.
           SPACE_CI_IMAGE_MIRROR: ghcr
         run: bash templates/firecracker/kernel/ci.sh publish
+
+  # Runs after guest_kernel publishes any new GHCR pass marker so a kernel
+  # change does not trigger two parallel ~30-minute cold builds while still
+  # verifying Bazel input-hash parity, unit tests, and warming BuildBuddy cache.
+  bazel_guest_kernel:
+    needs: guest_kernel
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-guest-kernel-ci.yml
+    permissions:
+      contents: read
+      packages: read
+    secrets: inherit
 
   kind_smoke:
     if: github.repository == 'perplexityai/SPACE'
@@ -379,7 +400,6 @@ jobs:
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
     name: Delete superseded Rust and package caches
     needs:
-      - rust_static
       - common
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -413,26 +433,35 @@ jobs:
     name: space-ci
     runs-on: ubuntu-24.04
     needs:
+      - bazel_rust_static
       - rust_static
+      - bazel_dependency_vetting
       - common
       - artifacts
       - guest_kernel
+      - bazel_guest_kernel
       - kind_smoke
     steps:
       - name: Require every applicable main check
         env:
+          BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
+          BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           COMMON_RESULT: ${{ needs.common.result }}
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           GUEST_KERNEL_RESULT: ${{ needs.guest_kernel.result }}
+          BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
           KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
         run: |
           set -euo pipefail
           for result in \
+            "${BAZEL_RUST_STATIC_RESULT}" \
             "${RUST_STATIC_RESULT}" \
+            "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
             "${COMMON_RESULT}" \
             "${ARTIFACTS_RESULT}" \
             "${GUEST_KERNEL_RESULT}" \
+            "${BAZEL_GUEST_KERNEL_RESULT}" \
             "${KIND_SMOKE_RESULT}"; do
             [[ "${result}" == success ]]
           done

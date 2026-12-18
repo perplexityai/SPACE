@@ -418,75 +418,8 @@ jobs:
           if-no-files-found: error
 
   # The existing Rust test lane below also runs the canonical OpenAPI contract
-  # tests. Both this job and that lane feed the unchanged space-pull-ci gate for
-  # pull requests and merge groups. No docs deployment or write token is used.
-  dependency_vetting:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Rust dependency checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Pull CI and the merge queue skip a check the change cannot affect,
-      # and Main CI, which passes no base, runs it (ci/check-scopes/README.md).
-      - name: Decide whether this change needs the check
-        id: scope
-        shell: bash
-        env:
-          SCOPE: rust
-          SCOPE_BASE: ${{ inputs.scope_base }}
-          # Set only for pull requests, whose change is the synthetic merge
-          # against its first parent.
-          PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
-        # Only an explicit answer reaches the gates: anything else fails.
-        run: |
-          set -euo pipefail
-          decision="$(bash ci/scripts/check-needed.sh "${SCOPE}" "${SCOPE_BASE}" "${PULL_REQUEST_HEAD}")"
-          if [[ ! "${decision}" =~ ^needed=(true|false)($'\n'base=[0-9a-f]{40})?$ ]]; then
-            echo "check-needed.sh answered '${decision}'" >&2
-            exit 1
-          fi
-          printf '%s\n' "${decision}" >>"${GITHUB_OUTPUT}"
-
-      - *copy-package-cache-helper
-
-      # Both tools read every package's manifest through `cargo metadata`,
-      # which downloads every crate in Cargo.lock.
-      - *name-cargo-registry
-
-      - *restore-cargo-registry
-
-      - *prepare-cargo-registry
-
-      # cargo-vet and cargo-deny are pinned in ci/Dockerfile.ci and ship in the
-      # CI image, so this job no longer compiles them on every run.
-      - name: Get the CI image
-        if: steps.scope.outputs.needed == 'true'
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: bash ci/scripts/ci-image.sh ensure "space-ci:${GITHUB_SHA}"
-
-      - name: Verify third-party Rust dependencies
-        if: steps.scope.outputs.needed == 'true'
-        run: >-
-          docker run --rm --volume "${GITHUB_WORKSPACE}:/workspace" --workdir /workspace
-          --volume "${RUNNER_TEMP}/cargo-home/registry:/usr/local/cargo/registry"
-          "space-ci:${GITHUB_SHA}" cargo vet --locked
-
-      - name: Check Rust advisories, licenses, and sources
-        if: steps.scope.outputs.needed == 'true'
-        run: >-
-          docker run --rm --volume "${GITHUB_WORKSPACE}:/workspace" --workdir /workspace
-          --volume "${RUNNER_TEMP}/cargo-home/registry:/usr/local/cargo/registry"
-          "space-ci:${GITHUB_SHA}"
-          cargo deny --locked --all-features check advisories licenses sources
-
-      - *report-cargo-registry
-
+  # tests. Rust dependency vetting (cargo-vet and cargo-deny) now runs in
+  # bazel-dependency-vetting-ci.yml.
   validation:
     if: github.repository == 'perplexityai/SPACE'
     name: ${{ matrix.name }}
