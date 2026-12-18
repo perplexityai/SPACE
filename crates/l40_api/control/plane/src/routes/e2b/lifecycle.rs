@@ -823,6 +823,9 @@ async fn update_resuming_sandbox_policy(
     request: SandboxResumeRequestE2b,
 ) -> Result<(), E2bApiError> {
     let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+    if sandbox.lifecycle.eq_ignore_ascii_case("quarantined") {
+        return Err(E2bApiError::sandbox_quarantined());
+    }
     if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
         return Err(E2bApiError::failed_to_place_sandbox());
     }
@@ -860,8 +863,13 @@ pub(super) async fn action_sandbox_e2b(
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
-    if action == SandboxAction::Restore && sandbox.lifecycle.eq_ignore_ascii_case("failed") {
-        return Err(E2bApiError::failed_to_place_sandbox());
+    if action == SandboxAction::Restore {
+        if sandbox.lifecycle.eq_ignore_ascii_case("quarantined") {
+            return Err(E2bApiError::sandbox_quarantined());
+        }
+        if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
+            return Err(E2bApiError::failed_to_place_sandbox());
+        }
     }
 
     if matches!(

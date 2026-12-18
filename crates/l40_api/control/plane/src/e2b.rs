@@ -679,6 +679,15 @@ pub mod errors {
                 .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
         }
 
+        /// The sandbox is held in quarantine and cannot be reconnected until
+        /// cleared. Returns 409 Conflict (not 404, which triggers SDK
+        /// replacement, and not 500 "Failed to place sandbox", which misdirects
+        /// triage toward placement capacity) with no `Retry-After` hint.
+        pub fn sandbox_quarantined() -> Self {
+            Self::new(StatusCode::CONFLICT, "Sandbox is quarantined")
+                .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteUnavailable)
+        }
+
         pub fn upstream(message: impl Into<String>) -> Self {
             Self::new(StatusCode::BAD_GATEWAY, message)
                 .with_classification(ResponseOrigin::Node, ResponseKind::BackendTransport)

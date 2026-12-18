@@ -111,6 +111,23 @@ fn failed_terminal_restore_conflict_becomes_failed_to_place() {
     assert_eq!(mapped.message, "Failed to place sandbox");
     assert_eq!(mapped.origin, ResponseOrigin::Cluster);
     assert_eq!(mapped.kind, ResponseKind::Admission);
+    assert_eq!(mapped.retry_after(), None);
+}
+
+#[test]
+fn quarantined_terminal_restore_conflict_becomes_sandbox_quarantined() {
+    for translate in [controller_error, restore_controller_error] {
+        let err =
+            ControllerError::conflict("sandbox cannot be restored while lifecycle is quarantined");
+
+        let mapped = translate(err);
+
+        assert_eq!(mapped.status, StatusCode::CONFLICT);
+        assert_eq!(mapped.message, "Sandbox is quarantined");
+        assert_eq!(mapped.origin, ResponseOrigin::Cluster);
+        assert_eq!(mapped.kind, ResponseKind::RouteUnavailable);
+        assert_eq!(mapped.retry_after(), None);
+    }
 }
 
 #[test]

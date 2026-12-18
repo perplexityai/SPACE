@@ -176,6 +176,10 @@ async fn error_messages_land_on_the_http_server_span() {
             axum::routing::post(|| async { E2bApiError::failed_to_place_sandbox() }),
         )
         .route(
+            "/quarantined",
+            axum::routing::post(|| async { E2bApiError::sandbox_quarantined() }),
+        )
+        .route(
             "/native",
             axum::routing::post(|| async {
                 crate::controllers::ControllerError::internal("db exploded")
@@ -195,6 +199,13 @@ async fn error_messages_land_on_the_http_server_span() {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
     let response = app
+        .clone()
+        .oneshot(Request::post("/quarantined").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.headers().get(header::RETRY_AFTER).is_none());
+    let response = app
         .oneshot(Request::post("/client").body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -202,7 +213,12 @@ async fn error_messages_land_on_the_http_server_span() {
 
     assert_eq!(
         *descriptions.0.lock().unwrap(),
-        ["Failed to place sandbox", "db exploded", "validation"],
+        [
+            "Failed to place sandbox",
+            "db exploded",
+            "Sandbox is quarantined",
+            "validation",
+        ],
     );
 }
 
