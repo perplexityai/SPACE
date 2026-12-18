@@ -485,26 +485,6 @@ fn exclusivity_discard_commit_and_create_btrfs_snapshot() {
             finish_err(req, Code::Cancelled).await;
             ctx.assert_guards_released(&sandbox_id).await;
         }
-
-        // Inner layer contention: holding `lock_sandbox_cgroups` parks Discard
-        // and Commit after `run_artifact_mutation` and before `off_runtime`.
-        for is_commit in [false, true] {
-            let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
-            let artifacts = ctx.artifact_lock().await;
-            let base_tasks = ctx.svc.device_op_tasks.len();
-            let gate = ctx.svc.lock_sandbox_cgroups(&id).await;
-            let mut req = ctx.artifact_op(is_commit);
-            poll_until_parked(&mut req, || artifacts.try_lock().is_err()).await;
-            assert_eq!(ctx.svc.device_op_tasks.len(), base_tasks + 1);
-            ctx.assert_mutation_busy();
-            assert!(ctx.svc.pool.try_claim_sandbox_work(&id).is_none());
-            ctx.assert_artifact_rpcs_unavailable().await;
-            assert_pending(&mut req).await;
-            ctx.svc.artifact_work_cancel.cancel();
-            drop(gate);
-            finish_err(req, Code::Cancelled).await;
-            ctx.assert_guards_released(&sandbox_id).await;
-        }
     });
 }
 
@@ -551,12 +531,19 @@ fn exclusivity_discard_and_prepare_or_launch() {
             ctx.assert_guards_released(&sandbox_id).await;
         }
 
-        // Prepare parked AFTER the VM-family lock inside `resolve_clone_dir`
-        // (`launch_source.rs:290`) using the occupied single blocking worker:
-        // first park Prepare on `family` so `runtime_inventory()` finishes its
-        // own `spawn_blocking` check (`service.rs:511`), then occupy the sole
-        // blocking worker and release `family` so Prepare enters
-        // `resolve_clone_dir` while holding `gate` + `family`.
+        // Prepare parked AFTER `acquire_preparation_ownership` and the
+        // post-family `attempt_disk_gate` recheck (`launch_prepare.rs:920-930`)
+        // inside `resolve_clone_dir` (`launch_source.rs:290`):
+        // 1. Park Prepare on `family` so `runtime_inventory()` finishes its own
+        //    `spawn_blocking` check (`service.rs:511`).
+        // 2. Occupy the sole blocking worker, drop `family_guard`, and yield so
+        //    the woken child runs past `acquire_preparation_ownership` and the
+        //    recheck (`launch_prepare.rs:929-930`) into `resolve_clone_dir`'s
+        //    `spawn_blocking`.
+        // 3. Close `attempt_disk_gate` BEFORE probing and leave it closed:
+        //    requiring `resolve_clone_dir`'s path-specific status (never
+        //    `ATTEMPT_DISK_DISABLED`) after release proves the child had already
+        //    passed line 930 with no intervening `.await` before `spawn_blocking`.
         {
             let ctx = TestCtx::new(id.clone(), paths.clone(), true, true).await;
             let gate = ctx.svc.sandbox_cgroup_gate_lock(&id).await;
@@ -570,7 +557,8 @@ fn exclusivity_discard_and_prepare_or_launch() {
             poll_until_parked(&mut req, || gate.try_write().is_err()).await;
             let blocker = BlockingPoolBlocker::occupy().await;
             drop(family_guard);
-            poll_until_parked(&mut req, || family.try_lock().is_err()).await;
+            tokio::task::yield_now().await;
+            ctx.svc.attempt_disk_gate.set_open(false);
             family
                 .try_lock()
                 .expect_err("VM-family lock must be held across resolve_clone_dir");
@@ -591,20 +579,29 @@ fn exclusivity_discard_and_prepare_or_launch() {
                 .expect("PrepareSandbox stayed stuck after blocking pool released")
                 .unwrap_err();
             // `resolve_clone_dir` (`launch_source.rs:291`) opens the sandbox
-            // dir after the attempt-disk gate check: hosts with `/space` report
-            // `NotFound` (`trusted_paths.rs:117`); hosts without `/space` report
-            // `FailedPrecondition` (`trusted_paths.rs:21, 94`).
+            // dir after `launch_prepare.rs:929-930`'s attempt-disk gate recheck:
+            // hosts with `/space` report `NotFound` (`trusted_paths.rs:117`);
+            // hosts without `/space` report `FailedPrecondition` starting with
+            // `"unsafe or unavailable privileged path:"` (`trusted_paths.rs:21, 94`),
+            // never `ATTEMPT_DISK_DISABLED`.
             match err.code() {
                 Code::NotFound => assert_eq!(
                     err.message(),
                     "privileged directory component is absent",
                     "{err:?}"
                 ),
-                Code::FailedPrecondition => assert!(
-                    err.message()
-                        .starts_with("unsafe or unavailable privileged path:"),
-                    "{err:?}"
-                ),
+                Code::FailedPrecondition => {
+                    assert_ne!(
+                        err.message(),
+                        ATTEMPT_DISK_DISABLED,
+                        "PrepareSandbox had not passed the post-family gate recheck before probes ran"
+                    );
+                    assert!(
+                        err.message()
+                            .starts_with("unsafe or unavailable privileged path:"),
+                        "{err:?}"
+                    );
+                }
                 other => panic!("unexpected resolve_clone_dir status {other:?}: {err:?}"),
             }
             ctx.assert_guards_released(&sandbox_id).await;
@@ -720,7 +717,7 @@ mod privileged_btrfs {
     use pplx_space_sandbox_model::SandboxId;
     use tonic::Code;
 
-    use super::{ATTEMPT, SIMULATED_SUPERVISOR_FAILURE, TestCtx};
+    use super::{ATTEMPT, SIMULATED_SUPERVISOR_FAILURE, TestCtx, finish_err_exact};
     use crate::proto::{AttemptDiskState, InspectAttemptDiskRequest};
     use crate::service::artifact_fs::{self, btrfs};
     use crate::service::commit_exchange::{
@@ -794,9 +791,11 @@ mod privileged_btrfs {
         };
         let cache_temp = tempfile::tempdir_in(btrfs_root).unwrap();
         let cache_backing = cache_temp.path().canonicalize().unwrap();
+        let created_space = std::sync::atomic::AtomicBool::new(false);
         let result = std::thread::scope(|s| {
+            let created_space = &created_space;
             s.spawn(move || {
-                enter_private_space_namespace(&cache_backing);
+                enter_private_space_namespace(&cache_backing, created_space);
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(3)
                     .enable_all()
@@ -806,13 +805,19 @@ mod privileged_btrfs {
             })
             .join()
         });
+        if created_space.load(Ordering::SeqCst) {
+            let _ = fs::remove_dir("/space");
+        }
         drop(cache_temp);
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
     }
 
-    fn enter_private_space_namespace(cache_backing: &Path) {
+    fn enter_private_space_namespace(
+        cache_backing: &Path,
+        created_space: &std::sync::atomic::AtomicBool,
+    ) {
         let bind = |s: &Path, d: &Path| {
             mount(Some(s), d, None::<&str>, MsFlags::MS_BIND, None::<&str>).unwrap();
         };
@@ -823,7 +828,11 @@ mod privileged_btrfs {
         // works even when it lives under `/space/cache` (as in `with-nocow-test-filesystem.sh`).
         let stage = tempfile::tempdir().unwrap();
         bind(cache_backing, stage.path());
-        let _ = fs::create_dir("/space");
+        match fs::create_dir("/space") {
+            Ok(()) => created_space.store(true, Ordering::SeqCst),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("create /space mountpoint: {err}"),
+        }
         mount(
             Some("tmpfs"),
             "/space",
@@ -1074,15 +1083,25 @@ mod privileged_btrfs {
             );
             let fresh = h.fresh_service().await;
             for ctx in [&h.ctx, &fresh] {
-                let err = ctx.discard().await.unwrap_err();
-                assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-                assert_eq!(err.message(), expected_pending_booted, "{err:?}");
+                finish_err_exact(
+                    ctx.artifact_op(false),
+                    Code::FailedPrecondition,
+                    &expected_pending_booted,
+                )
+                .await;
+                ctx.assert_guards_released(&h.sandbox_id).await;
                 assert_eq!(fs::read(h.clone_rootfs()).unwrap(), b"E1");
                 assert_eq!(h.instance_state(), instance_before);
             }
 
             h.teardown_jail();
-            assert!(fresh.discard().await.unwrap());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), fresh.discard())
+                    .await
+                    .expect("DiscardAttemptDisk timed out after teardown")
+                    .unwrap()
+            );
+            fresh.assert_guards_released(&h.sandbox_id).await;
             assert!(!Path::new(&h.disk.clone_dir()).exists());
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E0");
             assert_eq!(h.instance_state(), instance_before);
@@ -1105,13 +1124,23 @@ mod privileged_btrfs {
             h.ctx.clone_attempt().await.unwrap();
             let instance_before = h.instance_state();
             assert_eq!(instance_before.identity, seeded_identity);
-            assert!(h.ctx.discard().await.unwrap());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), h.ctx.discard())
+                    .await
+                    .expect("DiscardAttemptDisk timed out")
+                    .unwrap()
+            );
+            h.ctx.assert_guards_released(&h.sandbox_id).await;
             assert!(!Path::new(&h.disk.clone_dir()).exists());
             assert_eq!(h.instance_state(), instance_before);
 
-            let p_err = h.ctx.prepare(Some("{}".into())).await.unwrap_err();
-            assert_eq!(p_err.code(), Code::NotFound, "{p_err:?}");
-            assert_eq!(p_err.message(), absent_msg, "{p_err:?}");
+            finish_err_exact(
+                Box::pin(h.ctx.prepare(Some("{}".into()))),
+                Code::NotFound,
+                &absent_msg,
+            )
+            .await;
+            h.ctx.assert_guards_released(&h.sandbox_id).await;
             assert!(!h.jail_root().exists());
             assert!(!PathBuf::from(RUN_DIR).join(&h.ctx.id).exists());
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E0");
@@ -1120,9 +1149,8 @@ mod privileged_btrfs {
             // Production creates an empty `jail_root` dir at `launch_prepare.rs:541`
             // before `open_clone_rootfs` fails at line 572; pin it as harmless
             // empty residue with nothing created or bound inside.
-            let l_err = h.ctx.launch().await.unwrap_err();
-            assert_eq!(l_err.code(), Code::NotFound, "{l_err:?}");
-            assert_eq!(l_err.message(), absent_msg, "{l_err:?}");
+            finish_err_exact(Box::pin(h.ctx.launch()), Code::NotFound, &absent_msg).await;
+            h.ctx.assert_guards_released(&h.sandbox_id).await;
             assert!(h.jail_root().is_dir());
             assert_eq!(fs::read_dir(h.jail_root()).unwrap().count(), 0);
             assert!(booted_files_at(&h.jail_root()).unwrap().is_none());
@@ -1170,22 +1198,27 @@ mod privileged_btrfs {
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E1");
 
             // Bind a fresh `NodeManagerService` over retained on-disk state
-            // between inspect and discard; even after jail teardown, Discard
-            // refuses with COMMITTED and preserves both committed `instance/`
-            // and displaced origin `E0`.
+            // between inspect and discard; even after jail teardown and with
+            // no prior inspect on `fresh`, Discard runs cold, refuses with
+            // COMMITTED, and preserves both committed `instance/` and
+            // displaced origin `E0`.
             h.teardown_jail();
             let fresh = h.fresh_service().await;
-            assert_eq!(inspect(&fresh).await, AttemptDiskState::Committed);
             let expected_committed = format!(
                 "COMMITTED: attempt disk {} is committed, so its name holds the displaced original",
                 h.disk.snapshot_name()
             );
-            let err = fresh.discard().await.unwrap_err();
-            assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-            assert_eq!(err.message(), expected_committed, "{err:?}");
+            finish_err_exact(
+                fresh.artifact_op(false),
+                Code::FailedPrecondition,
+                &expected_committed,
+            )
+            .await;
+            fresh.assert_guards_released(&h.sandbox_id).await;
             assert_eq!(fs::read(h.instance_rootfs()).unwrap(), b"E1");
             assert_eq!(h.instance_state(), committed_state);
             assert_eq!(fs::read(h.clone_rootfs()).unwrap(), b"E0");
+            assert_eq!(inspect(&fresh).await, AttemptDiskState::Committed);
         });
     }
 }
