@@ -198,19 +198,29 @@ fn parse_standalone_mod_decl(line: &str) -> Option<&str> {
     valid_ident.then_some(name)
 }
 
+fn parse_attr_start(bytes: &[u8], hash_idx: usize) -> Option<usize> {
+    if bytes.get(hash_idx) != Some(&b'#') {
+        return None;
+    }
+    let mut k = hash_idx + 1;
+    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if bytes.get(k) == Some(&b'!') {
+        k += 1;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+    }
+    (bytes.get(k) == Some(&b'[')).then_some(k + 1)
+}
+
 fn check_no_path_attributes(file: &str, cleaned: &str) -> Result<(), String> {
     let bytes = cleaned.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     while i < len {
-        let attr_start = if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'[' {
-            Some(i + 2)
-        } else if i + 2 < len && bytes[i] == b'#' && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
-            Some(i + 3)
-        } else {
-            None
-        };
-        if let Some(start) = attr_start {
+        if let Some(start) = parse_attr_start(bytes, i) {
             let mut depth = 1usize;
             let mut j = start;
             while j < len && depth > 0 {
@@ -231,6 +241,37 @@ fn check_no_path_attributes(file: &str, cleaned: &str) -> Result<(), String> {
                 ));
             }
             i = j;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_no_include_macro(file: &str, cleaned: &str) -> Result<(), String> {
+    let bytes = cleaned.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i + 7 <= bytes.len() {
+        if &bytes[i..i + 7] == b"include" {
+            let left_ok = i == 0 || !is_ident(bytes[i - 1]);
+            let mut k = i + 7;
+            let right_ok = k == bytes.len() || !is_ident(bytes[k]);
+            if left_ok && right_ok {
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'!') {
+                    k += 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if matches!(bytes.get(k), Some(b'(' | b'[' | b'{')) {
+                        return Err(format!("{file} uses unsupported include! macro"));
+                    }
+                }
+            }
+            i += 7;
             continue;
         }
         i += 1;
@@ -259,6 +300,7 @@ fn audit_sweep_sources(sources: &[(&str, &str)]) -> Result<(), String> {
 
         let cleaned = strip_comments_and_string_bodies(source);
         check_no_path_attributes(file, &cleaned)?;
+        check_no_include_macro(file, &cleaned)?;
 
         let prefix = submodule_prefix(file);
         let mut prev_attr_is_cfg_test = false;
@@ -268,7 +310,7 @@ fn audit_sweep_sources(sources: &[(&str, &str)]) -> Result<(), String> {
                 continue;
             }
             if contains_mod_keyword(trimmed) {
-                if trimmed.contains("#[") || trimmed.contains(']') {
+                if (trimmed.contains('#') && trimmed.contains('[')) || trimmed.contains(']') {
                     return Err(format!(
                         "{file} contains unsupported single-line attributed mod: {trimmed}"
                     ));
@@ -323,11 +365,34 @@ fn sweep_module_never_references_delete_btrfs_snapshot() {
 
     // Negative self-checks: every bypass form must fail closed.
     type SourceEntry = (&'static str, &'static str);
-    let negative_cases: [(&str, Vec<SourceEntry>, &str); 10] = [
+    let negative_cases: [(&str, Vec<SourceEntry>, &str); 14] = [
         (
             "un-embedded direct child module",
             vec![("attempt_disk_sweep.rs", "mod extra;\n")],
             "attempt_disk_sweep/extra.rs",
+        ),
+        (
+            "spaced hash cfg_attr path=",
+            vec![(
+                "attempt_disk_sweep.rs",
+                "# [cfg_attr(not(test), path = \"x.rs\")]\nmod queue;\n",
+            )],
+            "path=",
+        ),
+        (
+            "comment between hash and bracket path=",
+            vec![("attempt_disk_sweep.rs", "#/**/[path = \"x.rs\"]\nmod x;\n")],
+            "path=",
+        ),
+        (
+            "item-level include! macro",
+            vec![("attempt_disk_sweep.rs", "include!(\"escape.rs\");\n")],
+            "include!",
+        ),
+        (
+            "spaced item-level include ! ( macro",
+            vec![("attempt_disk_sweep.rs", "include ! (\"escape.rs\");\n")],
+            "include!",
         ),
         (
             "omitted nested submodule",
@@ -734,6 +799,68 @@ fn queue_lease_outcomes_reject_stale_failures_across_reenqueue_and_lease_drop() 
 
     clock.advance(Duration::from_secs(60));
     assert!(queue.drain_eligible(clock.now()).is_empty());
+
+    // Valid lease failure applies backoff and rejects a duplicate outcome under
+    // the same lease.
+    assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
+    let lease_c = queue.drain_eligible(clock.now());
+    let lease_c_id = lease_c.id();
+    assert_eq!(lease_c.ids(), &[id]);
+    assert_eq!(
+        queue.record_lease_failure(lease_c_id, id, clock.now()),
+        FailureOutcome::Recorded {
+            consecutive_failures: 1,
+            entered_stuck: false,
+        }
+    );
+    assert_eq!(
+        queue.next_eligible_at(id),
+        Some(clock.now() + Duration::from_secs(60))
+    );
+    assert_eq!(
+        queue.record_lease_failure(lease_c_id, id, clock.now()),
+        FailureOutcome::StaleLease
+    );
+    assert_eq!(queue.failure_count(id), 1);
+    drop(lease_c);
+
+    // Cross-generation routing: drop lease_d without an outcome, acquire
+    // lease_e owning the same id, then deliver a stale outcome under lease_d's
+    // id before lease_e's own failure. Removing the generation check would
+    // allow lease_d to match lease_e's live_ids and fail this assertion.
+    clock.advance(Duration::from_secs(60));
+    let lease_d = queue.drain_eligible(clock.now());
+    let lease_d_id = lease_d.id();
+    assert_eq!(lease_d.ids(), &[id]);
+    drop(lease_d);
+
+    let lease_e = queue.drain_eligible(clock.now());
+    let lease_e_id = lease_e.id();
+    assert_ne!(lease_e_id, lease_d_id);
+    assert_eq!(lease_e.ids(), &[id]);
+    assert_eq!(
+        queue.record_lease_failure(lease_d_id, id, clock.now()),
+        FailureOutcome::StaleLease
+    );
+    assert_eq!(queue.failure_count(id), 1);
+    assert_eq!(
+        queue.record_lease_failure(lease_e_id, id, clock.now()),
+        FailureOutcome::Recorded {
+            consecutive_failures: 2,
+            entered_stuck: false,
+        }
+    );
+    assert_eq!(
+        queue.next_eligible_at(id),
+        Some(clock.now() + Duration::from_secs(120))
+    );
+    drop(lease_e);
+}
+
+#[test]
+#[should_panic(expected = "drain_cap (9) must not exceed DRAIN_CAP_PER_TICK (8)")]
+fn queue_with_limits_rejects_drain_cap_above_eight() {
+    let _ = AttemptDiskSweepQueue::with_limits(256, 9);
 }
 
 #[test]
@@ -858,7 +985,7 @@ fn queue_backoff_doubles_to_ceiling_fires_stuck_once_at_ten_and_rearms_on_clean(
         let attempt = u32::try_from(idx + 1).unwrap();
         let drained = queue.drain_eligible(clock.now());
         assert_eq!(drained.ids(), &[id], "attempt {attempt}");
-        let outcome = queue.record_failure(id, clock.now());
+        let outcome = queue.record_lease_failure(drained.id(), id, clock.now());
         drop(drained);
         let expected_stuck = attempt == 10;
         assert_eq!(

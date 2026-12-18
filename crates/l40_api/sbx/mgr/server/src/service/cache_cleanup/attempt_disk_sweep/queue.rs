@@ -92,6 +92,9 @@ pub(super) enum FailureOutcome {
 }
 
 /// Monotonic generation token identifying a single [`DrainLease`].
+///
+/// Generation ids are queue-local and valid only for the
+/// [`AttemptDiskSweepQueue`] instance that issued them.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct DrainLeaseId(u64);
@@ -210,7 +213,17 @@ impl AttemptDiskSweepQueue {
         Self::with_limits(QUEUE_CAPACITY, DRAIN_CAP_PER_TICK)
     }
 
+    /// Creates a queue with custom limits.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `drain_cap` exceeds [`DRAIN_CAP_PER_TICK`] (8), keeping
+    /// active-batch tracking strictly bounded.
     pub(super) fn with_limits(capacity: usize, drain_cap: usize) -> Self {
+        assert!(
+            drain_cap <= DRAIN_CAP_PER_TICK,
+            "drain_cap ({drain_cap}) must not exceed DRAIN_CAP_PER_TICK ({DRAIN_CAP_PER_TICK})"
+        );
         Self {
             capacity,
             drain_cap,
