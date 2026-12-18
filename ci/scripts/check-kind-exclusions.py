@@ -12,11 +12,14 @@ it would reach a release build without running Kind.
 
 Usage:
   check-kind-exclusions.py CARGO_JSON PATH_LIST...
+  check-kind-exclusions.py --workspace PATH_LIST...
 
 CARGO_JSON holds the `--message-format=json` messages of that clippy pass, run
 from the workspace root: rustc writes dep-info paths relative to it, and this
-resolves them against the root of the current Git checkout. Exits 1 when a
-non-test target compiles an excluded file, 2 on input it cannot check.
+resolves them against the root of the current Git checkout. With `--workspace`,
+this discovers every non-test workspace Rust target from `Cargo.toml` manifests
+and walks its non-`#[cfg(test)]` module and `include*!` tree directly. Exits 1
+when a non-test target compiles an excluded file, 2 on input it cannot check.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 # Cargo target kinds that release builds compile. Examples, tests and benches
@@ -147,12 +151,351 @@ def violations(messages: str, root: Path, excluded: dict[str, str]) -> tuple[lis
     ], units
 
 
+def _tokenize_rust(src: str):
+    """Yield `(kind, value)` tokens (`ident`, `str`, `punct`), skipping comments."""
+
+    i = 0
+    n = len(src)
+    while i < n:
+        c = src[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if c == "r" or (c in ("b", "c") and i + 1 < n and src[i + 1] == "r"):
+            j = i + (2 if c in ("b", "c") else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                end_marker = '"' + "#" * hashes
+                end = src.find(end_marker, j + 1)
+                if end == -1:
+                    yield ("str", src[j + 1 :])
+                    return
+                yield ("str", src[j + 1 : end])
+                i = end + len(end_marker)
+                continue
+        if c in ("b", "c") and i + 1 < n and src[i + 1] == '"':
+            i += 1
+            c = '"'
+        if c == '"':
+            j = i + 1
+            buf = []
+            while j < n and src[j] != '"':
+                if src[j] == "\\" and j + 1 < n:
+                    buf.append(src[j + 1])
+                    j += 2
+                else:
+                    buf.append(src[j])
+                    j += 1
+            yield ("str", "".join(buf))
+            i = j + 1
+            continue
+        if c == "'":
+            if i + 1 < n and src[i + 1] == "\\":
+                j = i + 2
+                while j < n and src[j] != "'":
+                    j += 1
+                i = j + 1
+                continue
+            if i + 2 < n and src[i + 2] == "'":
+                i += 3
+                continue
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            i = j
+            continue
+        if c.isalpha() or c == "_":
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            yield ("ident", src[i:j])
+            i = j
+            continue
+        yield ("punct", c)
+        i += 1
+
+
+def _split_top_level(toks: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
+    parts: list[list[tuple[str, str]]] = []
+    cur: list[tuple[str, str]] = []
+    depth = 0
+    for tok in toks:
+        if tok == ("punct", "("):
+            depth += 1
+        elif tok == ("punct", ")"):
+            depth -= 1
+        if tok == ("punct", ",") and depth == 0:
+            if cur:
+                parts.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def _cfg_requires_test(attr_tokens: list[tuple[str, str]]) -> bool:
+    """True when a `#[cfg(...)]` predicate can only hold under `cfg(test)`."""
+
+    if len(attr_tokens) < 4 or attr_tokens[0] != ("ident", "cfg") or attr_tokens[1] != ("punct", "("):
+        return False
+
+    def eval_pred(toks: list[tuple[str, str]]) -> bool:
+        if not toks:
+            return False
+        if len(toks) == 1 and toks[0] == ("ident", "test"):
+            return True
+        if toks[0] == ("ident", "all") and len(toks) >= 3 and toks[1] == ("punct", "(") and toks[-1] == ("punct", ")"):
+            return any(eval_pred(arg) for arg in _split_top_level(toks[2:-1]))
+        if toks[0] == ("ident", "any") and len(toks) >= 3 and toks[1] == ("punct", "(") and toks[-1] == ("punct", ")"):
+            args = _split_top_level(toks[2:-1])
+            return bool(args) and all(eval_pred(arg) for arg in args)
+        return False
+
+    return eval_pred(attr_tokens[2:-1])
+
+
+def _extract_path_attr(attr_tokens: list[tuple[str, str]]) -> str | None:
+    if (
+        len(attr_tokens) == 3
+        and attr_tokens[0] == ("ident", "path")
+        and attr_tokens[1] == ("punct", "=")
+        and attr_tokens[2][0] == "str"
+    ):
+        return attr_tokens[2][1]
+    return None
+
+
+def _walk_rust_file(file_path: Path, is_crate_root: bool, mod_dir: Path, visited: set[Path]) -> None:
+    resolved = file_path.resolve()
+    if resolved in visited or not resolved.is_file():
+        return
+    visited.add(resolved)
+    tokens = list(_tokenize_rust(resolved.read_text(errors="replace")))
+    n = len(tokens)
+
+    def skip_balanced(idx: int, open_ch: str, close_ch: str) -> int:
+        depth = 1
+        idx += 1
+        while idx < n and depth > 0:
+            if tokens[idx] == ("punct", open_ch):
+                depth += 1
+            elif tokens[idx] == ("punct", close_ch):
+                depth -= 1
+            idx += 1
+        return idx
+
+    def walk_block(start: int, end: int, cur_dir: Path) -> None:
+        i = start
+        pending_attrs: list[list[tuple[str, str]]] = []
+        while i < end:
+            tok = tokens[i]
+            if tok == ("punct", "#") and i + 1 < end:
+                if tokens[i + 1] == ("punct", "["):
+                    j = skip_balanced(i + 1, "[", "]")
+                    pending_attrs.append(tokens[i + 2 : j - 1])
+                    i = j
+                    continue
+                if tokens[i + 1] == ("punct", "!") and i + 2 < end and tokens[i + 2] == ("punct", "["):
+                    j = skip_balanced(i + 2, "[", "]")
+                    if _cfg_requires_test(tokens[i + 3 : j - 1]):
+                        return
+                    i = j
+                    continue
+
+            is_test_only = any(_cfg_requires_test(a) for a in pending_attrs)
+            path_override = None
+            for attr in pending_attrs:
+                p = _extract_path_attr(attr)
+                if p is not None:
+                    path_override = p
+
+            if tok == ("ident", "pub"):
+                i += 1
+                if i < end and tokens[i] == ("punct", "("):
+                    i = skip_balanced(i, "(", ")")
+                continue
+
+            if tok == ("ident", "mod") and i + 1 < end and tokens[i + 1][0] == "ident":
+                mod_name = tokens[i + 1][1]
+                k = i + 2
+                pending_attrs = []
+                if k < end and tokens[k] == ("punct", ";"):
+                    if not is_test_only:
+                        if path_override is not None:
+                            child = cur_dir / path_override
+                            _walk_rust_file(child, False, child.parent, visited)
+                        else:
+                            cand1 = cur_dir / f"{mod_name}.rs"
+                            cand2 = cur_dir / mod_name / "mod.rs"
+                            if cand1.is_file():
+                                _walk_rust_file(cand1, False, cur_dir / mod_name, visited)
+                            elif cand2.is_file():
+                                _walk_rust_file(cand2, False, cur_dir / mod_name, visited)
+                    i = k + 1
+                    continue
+                if k < end and tokens[k] == ("punct", "{"):
+                    body_end = skip_balanced(k, "{", "}")
+                    if not is_test_only:
+                        next_dir = (cur_dir / path_override) if path_override else (cur_dir / mod_name)
+                        walk_block(k + 1, body_end - 1, next_dir)
+                    i = body_end
+                    continue
+
+            if (
+                tok[0] == "ident"
+                and tok[1] in ("include", "include_str", "include_bytes")
+                and i + 2 < end
+                and tokens[i + 1] == ("punct", "!")
+                and tokens[i + 2] == ("punct", "(")
+            ):
+                call_end = skip_balanced(i + 2, "(", ")")
+                if not is_test_only and call_end - (i + 3) == 2 and tokens[i + 3][0] == "str":
+                    inc_path = (resolved.parent / tokens[i + 3][1]).resolve()
+                    if tok[1] == "include":
+                        _walk_rust_file(inc_path, False, inc_path.parent, visited)
+                    elif inc_path.is_file():
+                        visited.add(inc_path)
+                pending_attrs = []
+                i = call_end
+                continue
+
+            if is_test_only and tok[0] == "ident" and tok[1] in (
+                "fn",
+                "struct",
+                "enum",
+                "trait",
+                "impl",
+                "const",
+                "static",
+                "type",
+                "use",
+                "extern",
+                "macro_rules",
+            ):
+                pending_attrs = []
+                while i < end:
+                    if tokens[i] == ("punct", ";"):
+                        i += 1
+                        break
+                    if tokens[i] == ("punct", "{"):
+                        i = skip_balanced(i, "{", "}")
+                        break
+                    i += 1
+                continue
+
+            if tok == ("punct", "{"):
+                pending_attrs = []
+                body_end = skip_balanced(i, "{", "}")
+                walk_block(i + 1, body_end - 1, cur_dir)
+                i = body_end
+                continue
+
+            if tok == ("punct", ";"):
+                pending_attrs = []
+            elif tok[0] == "ident" and tok[1] not in ("unsafe", "async", "const", "extern", "default"):
+                pending_attrs = []
+            i += 1
+
+    base_dir = resolved.parent if (is_crate_root or resolved.name == "mod.rs") else mod_dir
+    walk_block(0, n, base_dir)
+
+
+def workspace_violations(root: Path, excluded: dict[str, str]) -> tuple[list[str], int]:
+    """Walk every non-test workspace Rust target's non-`#[cfg(test)]` module tree."""
+
+    root_toml = tomllib.loads((root / "Cargo.toml").read_text())
+    members = root_toml.get("workspace", {}).get("members", [])
+    member_dirs: list[Path] = []
+    for member in members:
+        if any(ch in member for ch in "*?["):
+            member_dirs.extend(sorted(root.glob(member)))
+        else:
+            member_dirs.append(root / member)
+
+    targets: list[tuple[str, Path]] = []
+    for mdir in member_dirs:
+        manifest = mdir / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        data = tomllib.loads(manifest.read_text())
+        pkg = data.get("package", {})
+        pkg_name = pkg.get("name", mdir.name)
+        if "lib" in data:
+            entry = mdir / data["lib"].get("path", "src/lib.rs")
+            if entry.is_file():
+                targets.append((f"{pkg_name} (lib)", entry))
+        elif (mdir / "src/lib.rs").is_file():
+            targets.append((f"{pkg_name} (lib)", mdir / "src/lib.rs"))
+        if "bin" in data:
+            for bin_entry in data["bin"]:
+                bname = bin_entry.get("name", pkg_name)
+                entry = mdir / bin_entry.get("path", f"src/bin/{bname}.rs")
+                if entry.is_file():
+                    targets.append((f"{bname} (bin)", entry))
+        else:
+            if (mdir / "src/main.rs").is_file():
+                targets.append((f"{pkg_name} (bin)", mdir / "src/main.rs"))
+            if (mdir / "src/bin").is_dir():
+                for entry in sorted((mdir / "src/bin").glob("*.rs")):
+                    targets.append((f"{entry.stem} (bin)", entry))
+                for entry in sorted((mdir / "src/bin").glob("*/main.rs")):
+                    targets.append((f"{entry.parent.name} (bin)", entry))
+        build = pkg.get("build", True)
+        if isinstance(build, str):
+            entry = mdir / build
+            if entry.is_file():
+                targets.append((f"{pkg_name} (custom-build)", entry))
+        elif build is True and (mdir / "build.rs").is_file():
+            targets.append((f"{pkg_name} (custom-build)", mdir / "build.rs"))
+
+    found: dict[str, set[str]] = {}
+    root_resolved = root.resolve()
+    for unit, entry in targets:
+        visited: set[Path] = set()
+        _walk_rust_file(entry, True, entry.parent, visited)
+        for compiled in visited:
+            if not compiled.is_relative_to(root_resolved):
+                continue
+            rel = compiled.relative_to(root_resolved).as_posix()
+            if rel in excluded:
+                found.setdefault(rel, set()).add(unit)
+
+    return [
+        f"{path}: compiled by {', '.join(sorted(units_))}, but {excluded[path]} keeps "
+        "a change to it from running the Kind smoke"
+        for path, units_ in sorted(found.items())
+    ], len(targets)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) < 2:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
-    messages, path_lists = args[0], args[1:]
+    workspace_mode = args[0] == "--workspace"
+    messages, path_lists = (None, args[1:]) if workspace_mode else (args[0], args[1:])
     root = Path(
         subprocess.run(
             ["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True
@@ -164,12 +507,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     excluded = excluded_files(root, globs)
     try:
-        found, units = violations(Path(messages).read_text(), root, excluded)
+        if workspace_mode:
+            found, units = workspace_violations(root, excluded)
+        else:
+            assert messages is not None
+            found, units = violations(Path(messages).read_text(), root, excluded)
     except (InputError, OSError, KeyError, ValueError) as error:
         print(f"check-kind-exclusions: {error}", file=sys.stderr)
         return 2
     if units == 0:
-        print(f"check-kind-exclusions: {messages} reports no non-test workspace target",
+        source = str(root / "Cargo.toml") if workspace_mode else str(messages)
+        print(f"check-kind-exclusions: {source} reports no non-test workspace target",
               file=sys.stderr)
         return 2
     if found:

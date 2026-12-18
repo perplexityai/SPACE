@@ -214,6 +214,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   kind_smoke:
     if: github.repository == 'perplexityai/SPACE'

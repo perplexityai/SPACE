@@ -352,6 +352,7 @@ def _with_kind_test_hooks(name, kwargs):
 # without duplicating targets or `# keep` comments in Gazelle-managed BUILD
 # files.
 _TEST_HOOKS_LIBRARY_PACKAGES = (
+    "crates/l30_storage/sbx/mgr/store",
     "crates/l40_api/api",
     "crates/l40_api/build/mgr/engine",
     "crates/l40_api/control/plane",
@@ -364,6 +365,7 @@ _TEST_HOOKS_LIBRARY_PACKAGES = (
 
 _TEST_HOOKS_DEP_REWRITES = {
     "//crates/l10_foundation/test/hooks:lib": "//crates/l10_foundation/test/hooks:lib_test_hooks",
+    "//crates/l30_storage/sbx/mgr/store:lib": "//crates/l30_storage/sbx/mgr/store:lib_test_hooks",
     "//crates/l40_api/api:lib": "//crates/l40_api/api:lib_test_hooks",
     "//crates/l40_api/build/mgr/engine:lib": "//crates/l40_api/build/mgr/engine:lib_test_hooks",
     "//crates/l40_api/control/plane:lib": "//crates/l40_api/control/plane:lib_test_hooks",
@@ -415,6 +417,7 @@ def _without_test_support_feature(kwargs):
     return updated
 
 _TEST_SUPPORT_STRIPPED_PACKAGES = (
+    "crates/l30_storage/sbx/mgr/store",
     "crates/l40_api/api",
     "crates/l40_api/control/plane",
 )

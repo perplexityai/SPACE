@@ -87,6 +87,22 @@ jobs:
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
             --test_tag_filters= --test_output=errors \
             //bazel:repo_structure_test //bazel:observability_otel_datadog_free_test
+      - name: Run sbx-mgr graph guards, release feature check, and Kind exclusion check
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/sbxmgr-graph-check.profile.gz --config=ci --remote_download_outputs=toplevel \
+            //bazel:cargo_env_runner -- bash ci/scripts/check-sbxmgr-dependency-graph.sh
+          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/release-features-check.profile.gz --config=ci --remote_download_outputs=toplevel \
+            //bazel:cargo_env_runner -- bash ci/scripts/check-release-build-features.sh
+          python3 -I ci/scripts/check-kind-exclusions.py --workspace ci/kind-*-paths.txt
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash

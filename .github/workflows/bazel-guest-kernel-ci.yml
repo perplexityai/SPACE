@@ -2,10 +2,13 @@ name: Bazel Guest Kernel CI
 
 on:
   workflow_call:
+    secrets:
+      BB_RW_KEY:
+        required: false
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-guest-kernel-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
