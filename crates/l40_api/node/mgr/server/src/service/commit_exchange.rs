@@ -274,6 +274,22 @@ impl BootedFiles {
         a == file || b == file
     }
 
+    /// True if the snapshot root directly holds a booted disk backing file
+    /// (`rootfs.ext4`, or either backing of a composite disk).
+    fn matches_snapshot_root(&self, snapshot: &File) -> Result<bool, Status> {
+        let names: &[&str] = match self {
+            Self::File(_) => &[ROOTFS],
+            Self::Composite(_) => &[ROOTFS, COW],
+            Self::PlaintextComposite(_) => &[ROOTFS, crate::rootfs_dmcrypt::POOL_COW_FILE],
+        };
+        for name in names {
+            if file_identity(snapshot, name)?.is_some_and(|id| self.matches_file(id)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn matches_subvolume(&self, dev: libc::dev_t) -> bool {
         let (a, b) = self.ids();
         a.0 == dev || b.0 == dev
@@ -592,6 +608,12 @@ fn refuse_if_booted_for(
         JailRootfs::Resolved(b) => Some(*b),
         _ => None,
     };
+    if !names.is_empty()
+        && let Some(b) = resolved_booted
+        && b.matches_snapshot_root(&snapshot)?
+    {
+        return Err(booted_refusal());
+    }
     let leaf = match names.is_empty() {
         true => None,
         false => match walk_to_leaf(&snapshot, &names, resolved_booted)? {
@@ -722,6 +744,9 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
     };
     if names.is_empty() {
         return remove_dir_resolved(&parent, name, &snapshot, identity, booted, changed);
+    }
+    if booted.matches_snapshot_root(&snapshot)? {
+        return Err(booted_refusal());
     }
     let Some((dir, leaf, stat)) = walk_to_leaf(&snapshot, &names, Some(booted))? else {
         return Ok(false);

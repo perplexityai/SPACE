@@ -1095,3 +1095,148 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
         std::panic::resume_unwind(payload);
     }
 }
+
+#[test]
+fn nested_deletes_refuse_in_plain_snapshot_holding_booted_disk_root() {
+    use crate::rootfs_dmcrypt::POOL_COW_FILE as PCOW;
+    let temp = tempfile::tempdir().unwrap();
+    let snap = temp.path().join("d-1m-20990101T000500Z");
+    let nested = snap.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let (rf, state, mem, cow, pcow) = (
+        snap.join(ROOTFS),
+        snap.join("vmstate"),
+        nested.join("mem"),
+        snap.join(COW),
+        snap.join(PCOW),
+    );
+    for p in [&rf, &state, &mem, &cow, &pcow] {
+        std::fs::write(p, b"keep").unwrap();
+    }
+    let sfd = File::open(&snap).unwrap();
+    let rf_id = file_identity(&sfd, ROOTFS).unwrap().unwrap();
+    let cow_id = file_identity(&sfd, COW).unwrap().unwrap();
+    let pcow_id = file_identity(&sfd, PCOW).unwrap().unwrap();
+    let remote = (rf_id.0.wrapping_add(1), rf_id.1.wrapping_add(1));
+    let fp = tonic::Code::FailedPrecondition;
+    let cases = [
+        BootedFiles::File(rf_id),
+        BootedFiles::Composite(Backings {
+            origin: rf_id,
+            cow: remote,
+        }),
+        BootedFiles::Composite(Backings {
+            origin: remote,
+            cow: cow_id,
+        }),
+        BootedFiles::PlaintextComposite([rf_id, remote]),
+        BootedFiles::PlaintextComposite([remote, pcow_id]),
+    ];
+    for booted in cases {
+        for target in [&state, &nested, &mem, &snap.join("absent")] {
+            let err = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap, target);
+            assert_eq!(code(err), fp, "{booted:?} {target:?}");
+        }
+    }
+    assert!(state.exists() && nested.exists() && mem.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes() {
+    use crate::rootfs_dmcrypt::POOL_COW_FILE as PCOW;
+    let Some(fx) = Fixture::new() else { return };
+    let fp = tonic::Code::FailedPrecondition;
+    let open = |p: &Path| trusted_paths::open_directory(p).unwrap();
+    let rm = |p: &Path| {
+        let (par, nm) = artifact_fs::parent(p).unwrap();
+        artifact_fs::remove_at(&par, nm).unwrap();
+    };
+    let snap_a = fx.root.join(SNAPSHOTS).join("d-1m-20990101T000500Z");
+    std::fs::create_dir_all(snap_a.join("nested")).unwrap();
+    let afd = open(&snap_a);
+    let (rf, state, nested, mem, cow, pcow) = (
+        snap_a.join(ROOTFS),
+        snap_a.join("vmstate"),
+        snap_a.join("nested"),
+        snap_a.join("nested/mem"),
+        snap_a.join(COW),
+        snap_a.join(PCOW),
+    );
+    for p in [&rf, &state, &mem, &cow, &pcow] {
+        std::fs::write(p, b"keep").unwrap();
+    }
+    btrfs::create(&afd, OsStr::new("sub")).unwrap();
+    let sub = snap_a.join("sub");
+    let sub_leaf = sub.join("leaf");
+    std::fs::write(&sub_leaf, b"keep").unwrap();
+
+    let snap_b = fx.root.join(SNAPSHOTS).join("d-1m-20990101T000600Z");
+    btrfs::snapshot(
+        &fx.instance(),
+        &fx.snapshots(),
+        OsStr::new("d-1m-20990101T000600Z"),
+        false,
+    )
+    .unwrap();
+    let other_sib = snap_b.join("state.tmp");
+    std::fs::write(&other_sib, b"drop").unwrap();
+
+    let rf_id = file_identity(&afd, ROOTFS).unwrap().unwrap();
+    let cow_id = file_identity(&afd, COW).unwrap().unwrap();
+    let pcow_id = file_identity(&afd, PCOW).unwrap().unwrap();
+    let remote = (rf_id.0.wrapping_add(1), rf_id.1.wrapping_add(1));
+    let booted = BootedFiles::File(rf_id);
+
+    for target in [&state, &nested, &mem, &sub, &sub_leaf] {
+        let err = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap_a, target);
+        assert_eq!(code(err), fp, "{target:?}");
+    }
+    assert!(state.exists() && nested.exists() && mem.exists() && sub_leaf.exists());
+
+    // Composite and warm-pool plaintext composites refuse when either backing sits at snap_a root,
+    // including for a leaf inside a nested subvolume with a different st_dev.
+    for comp in [
+        BootedFiles::Composite(Backings {
+            origin: rf_id,
+            cow: remote,
+        }),
+        BootedFiles::Composite(Backings {
+            origin: remote,
+            cow: cow_id,
+        }),
+        BootedFiles::PlaintextComposite([rf_id, remote]),
+        BootedFiles::PlaintextComposite([remote, pcow_id]),
+    ] {
+        let err = refuse_if_booted_for(JailRootfs::Resolved(comp), &snap_a, &sub_leaf);
+        assert_eq!(code(err), fp, "{comp:?}");
+    }
+    assert!(sub_leaf.exists());
+
+    // An unrelated sibling inside a DIFFERENT snapshot is still deletable.
+    let chk_b = refuse_if_booted_for(JailRootfs::Resolved(booted), &snap_b, &other_sib)
+        .unwrap()
+        .unwrap();
+    assert!(remove_checked(&chk_b, &other_sib).unwrap() && !other_sib.exists());
+
+    // TOCTOU parity: if the booted rootfs is moved into a previously clean plain snapshot's root
+    // between preflight and remove_checked, remove_checked refuses deleting its nested subvol leaf.
+    let toctou = fx.root.join(SNAPSHOTS).join("d-1m-20990101T000700Z");
+    std::fs::create_dir(&toctou).unwrap();
+    btrfs::create(&open(&toctou), OsStr::new("sub")).unwrap();
+    let tsub = toctou.join("sub");
+    let tleaf = tsub.join("leaf");
+    std::fs::write(&tleaf, b"keep").unwrap();
+    let chk_t = refuse_if_booted_for(JailRootfs::Resolved(booted), &toctou, &tleaf)
+        .unwrap()
+        .unwrap();
+    std::fs::rename(&rf, toctou.join(ROOTFS)).unwrap();
+    assert_eq!(code(remove_checked(&chk_t, &tleaf)), fp);
+    assert!(tleaf.exists());
+
+    rm(&tsub);
+    rm(&sub);
+    rm(&snap_b);
+    fx.remove_subvolumes();
+}
