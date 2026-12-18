@@ -335,6 +335,9 @@ impl TemplateNetworkPolicyCache {
         Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
     {
         use crate::metrics::reconcile::NetworkPolicyWaitPath;
+        // The caller's wait, which a fetch it starts may outlast, includes
+        // waiting for a fetch slot.
+        let caller_began = tokio::time::Instant::now();
         let mut permit = None;
         loop {
             let mut state = self.inner.lock().await;
@@ -381,7 +384,6 @@ impl TemplateNetworkPolicyCache {
             let pending = async move {
                 use crate::metrics::reconcile::NetworkPolicyFetchOutcome;
                 let started = std::time::Instant::now();
-                let fetch_began = tokio::time::Instant::now();
                 let (result, outcome) = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => (
@@ -410,7 +412,7 @@ impl TemplateNetworkPolicyCache {
                     }
                 };
                 crate::metrics::reconcile::network_policy_fetch(outcome, started);
-                let outlasted_wait = fetch_began.elapsed() > TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
+                let outlasted_wait = caller_began.elapsed() > TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
                 cache.complete_fetch(fetch_template, &owner_claim, outlasted_wait, result).await
             }.boxed().shared();
             let Some(weak) = pending.downgrade() else {
