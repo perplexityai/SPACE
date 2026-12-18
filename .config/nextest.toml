@@ -159,9 +159,9 @@ test-group = "state-render"
 #
 # Other opt-in tests assert root, need kernel capabilities, or escalate once
 # opted in, and return early in either half while unset: the loop-device test
-# (it adds devices to the running kernel), the node-mgr btrfs fixtures, the
-# containment benchmark, and build-mgr's real containerd and OCI assembly
-# tests.
+# (it adds devices to the running kernel), the containment benchmark, and
+# build-mgr's real containerd and OCI assembly tests. Node-mgr btrfs fixtures
+# receive SPACE_NODEMGR_TEST_BTRFS_DIR from the privileged CI wrapper.
 filter = '''
 (package(pplx-space-node-runtime-supervisor) and test(/^contained_launcher::linux::tests::/))
 or (package(pplx-space-node-runtime-core) and test(/^control::cloud_hypervisor::tests::/))
@@ -188,6 +188,10 @@ or (package(pplx-space-node-mgr) and test(=device_backing::tests::pinned_devices
 or (package(pplx-space-node-mgr) and test(=rootfs_dmcrypt::fork::tests::encrypted_disk_copy_is_independent_sparse_and_replay_safe))
 or (package(pplx-space-node-mgr) and test(=service::snapshots::capture_tests::encrypted_capture_publishes_only_the_copy_permissions))
 or (package(pplx-space-node-mgr) and test(=encrypted_volume::tests::busy_close_reports_its_holders_and_recovers))
+or (package(pplx-space-node-mgr) and test(=encrypted_volume::tests::busy_close_seals_a_raw_dm_holder_and_keeps_the_loop_writable))
+or (package(pplx-space-node-mgr) and test(=encrypted_volume::tests::busy_close_seals_a_read_only_private_mount_holder))
+or (package(pplx-space-node-mgr) and test(=encrypted_volume::tests::busy_close_refuses_to_seal_a_writable_holder_and_tracks_the_leak))
+or (package(pplx-space-node-mgr) and test(=encrypted_volume::tests::snapshot_volume_uses_direct_io))
 or (package(pplx-space-node-mgr) and test(=service::artifact_fs::tests::btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup))
 or (package(pplx-space-node-mgr) and test(=service::artifact_fs::receive::tests::receive_keeps_destination_identity_through_scrub_and_publication))
 or (package(pplx-space-node-mgr) and test(=service::artifact_fs::receive::tests::validation_pins_bytes_and_rejects_before_scrubbing))
@@ -205,6 +209,15 @@ or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::a_bo
 or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged))
 or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::a_live_vm_proven_on_instance_doesnt_block_the_discard))
 or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::the_handler_path_refuses_a_clone_bound_into_the_jail))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanly))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::a_commit_interrupted_after_the_exchange_seals_on_retry))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::an_exchange_that_publishes_a_replaced_name_is_reverted_only_when_instance_is_known))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::clones_that_cant_boot_safely_are_refused_and_leave_instance_alone))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::a_refused_clone_leaves_the_jail_without_a_target_mount_or_descriptor))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::a_renamed_writable_trial_refuses_when_backing_lookup_fails))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes))
 or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::linux_containment_benchmark$/))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes_every_owned_table_including_firewall_rules))

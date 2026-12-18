@@ -9,7 +9,9 @@ use std::path::Path;
 use pplx_space_sandbox_model::sandbox_storage::DiskFile;
 use tonic::{Request, Response, Status};
 
-use super::commit_exchange::{FileIdentity, jail_rootfs_at};
+#[cfg(test)]
+use super::commit_exchange::FileIdentity;
+use super::commit_exchange::{BootedFiles, booted_files_at};
 use super::launch_source::{self, AttemptDisk, AttemptDiskState};
 use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
 use crate::clone_cleanup::{CloneDisposalError, commit_transaction, destroy_pinned_subvolume};
@@ -28,17 +30,28 @@ fn refuse(state: &str, name: &str, why: &str) -> Status {
     Status::failed_precondition(format!("{state}: attempt disk {name} {why}"))
 }
 
+#[cfg(test)]
+pub(super) fn discard_in(
+    sandbox: &File,
+    disk: &AttemptDisk,
+    booted: Option<FileIdentity>,
+    live: bool,
+) -> Result<bool, Status> {
+    let f = || Ok(booted.map(BootedFiles::File));
+    discard_in_booted(sandbox, disk, f, || Ok(live))
+}
+
 /// Delete `disk`'s clone if it's a writable snapshot of the current
 /// `instance/` that `booted`, the jail's rootfs, doesn't live on. With a
 /// `live` VM, `booted` must be proven to live on `instance/`. Returns whether a clone was
 /// deleted. Every other target is refused and left as it was. The delete goes
 /// by ID through the descriptor lineage was proved on, so a name swapped in
 /// meanwhile is never the one deleted.
-pub(super) fn discard_in(
+fn discard_in_booted(
     sandbox: &File,
     disk: &AttemptDisk,
-    booted: Option<FileIdentity>,
-    live: bool,
+    booted: impl FnOnce() -> Result<Option<BootedFiles>, Status>,
+    live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
     let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
@@ -60,20 +73,23 @@ pub(super) fn discard_in(
         Ok(AttemptDiskState::Absent) => return Ok(false),
         Err(error) => return Err(refuse("UNPROVEN", &name, error.message())),
     }
+    let booted = booted().map_err(|e| refuse("UNPROVEN", &name, e.message()))?;
+    let live = live()?;
     // Each btrfs subvolume has its own st_dev, so this holds even after the
-    // bound rootfs is renamed or replaced inside the clone.
+    // bound rootfs or COW is renamed or replaced inside the clone.
     let dev = |directory: &File| {
         nix::sys::stat::fstat(directory)
             .map(|stat| stat.st_dev)
             .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))
     };
-    let booted_dev = booted.map(|(booted_dev, _)| booted_dev);
-    if booted_dev == Some(dev(&clone)?) {
+    let clone_dev = dev(&clone)?;
+    if booted.is_some_and(|booted| booted.matches_subvolume(clone_dev)) {
         return Err(refuse("PENDING_BOOTED", &name, "holds the jail's rootfs"));
     }
     // A running VM keeps its disk open even if its bind went away, so only
-    // a bind proven to be on instance/ clears it.
-    if live && booted_dev != Some(dev(&instance)?) {
+    // a bind whose every backing lives on instance/ clears it.
+    let instance_dev = dev(&instance)?;
+    if live && !booted.is_some_and(|booted| booted.all_on_subvolume(instance_dev)) {
         return Err(refuse(
             "RUNNING",
             &name,
@@ -112,21 +128,17 @@ pub(super) fn discard_in(
     }
 }
 
-/// The handler's work under its locks: find what the jail at `jail_root`
-/// boots, then whether a VM is `live`, then discard from the sandbox at
-/// `sandbox_dir`. A missing sandbox has nothing to discard.
+/// The handler's work under its locks: confirm the sandbox and attempt clone
+/// exist, then inspect `jail_root` and whether a VM is `live` before discarding.
+/// A missing sandbox or already-removed clone is an idempotent no-op.
 fn discard_at(
     sandbox_dir: &Path,
     jail_root: &Path,
     disk: &AttemptDisk,
     live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
-    // Any rootfs still bound into the jail counts as booted, even without a
-    // running VM: fail closed.
-    let booted = jail_rootfs_at(jail_root)?;
-    let live = live()?;
     match trusted_paths::open_directory(sandbox_dir) {
-        Ok(sandbox) => discard_in(&sandbox, disk, booted, live),
+        Ok(sandbox) => discard_in_booted(&sandbox, disk, || booted_files_at(jail_root), live),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
         Err(error) => Err(error),
     }

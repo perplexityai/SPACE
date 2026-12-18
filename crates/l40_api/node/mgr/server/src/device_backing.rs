@@ -218,21 +218,13 @@ impl LoopDevice {
     pub(crate) fn matching(device: &Path, backing: &File) -> io::Result<Option<Self>> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
             let file = File::open(device)?;
-            let mut info = Info::default();
-            // SAFETY: Info is the LOOP_GET_STATUS64 buffer, kept live with the fd.
-            if unsafe { libc::ioctl(file.as_raw_fd(), 0x4c05, &mut info) } != 0 {
-                let error = io::Error::last_os_error();
-                return if error.raw_os_error() == Some(libc::ENXIO) {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
+            let Some(identity) = loop_backing_of(&file)? else {
+                return Ok(None);
+            };
             let metadata = backing.metadata()?;
             Ok(
-                (info.device == metadata.dev() && info.inode == metadata.ino()).then(|| Self {
+                (identity == (metadata.dev(), metadata.ino())).then(|| Self {
                     _device: file,
                     path: device.to_owned(),
                 }),
@@ -376,6 +368,40 @@ struct Config {
     reserved: [u64; 8],
 }
 
+/// The `(st_dev, st_ino)` of the file an open loop device reads, or `None`
+/// when nothing's attached.
+#[cfg(target_os = "linux")]
+pub(crate) fn loop_backing_of(device: &File) -> io::Result<Option<(u64, u64)>> {
+    use std::os::fd::AsRawFd;
+    let mut info = Info::default();
+    // SAFETY: Info is the LOOP_GET_STATUS64 buffer, kept live with the fd.
+    if unsafe { libc::ioctl(device.as_raw_fd(), 0x4c05, &mut info) } != 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENXIO) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(Some((info.device, info.inode)))
+}
+
+/// [`loop_backing_of`] on a loop path without following symlinks, verifying block `rdev`.
+#[cfg(target_os = "linux")]
+pub(crate) fn loop_backing_with_rdev(device: &Path, rdev: u64) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let file = File::options()
+        .read(true)
+        .custom_flags(flags)
+        .open(device)?;
+    let st = nix::sys::stat::fstat(&file).map_err(io::Error::from)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFBLK || st.st_rdev != rdev {
+        return Err(io::Error::other("loop device rdev mismatch"));
+    }
+    loop_backing_of(&file)
+}
+
 pub(crate) fn matches_loop(device: &Path, backing: &File) -> io::Result<bool> {
     Ok(LoopDevice::matching(device, backing)?.is_some())
 }
@@ -409,4 +435,4 @@ const _: () = {
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
