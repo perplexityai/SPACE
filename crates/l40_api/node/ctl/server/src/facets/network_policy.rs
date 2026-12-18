@@ -1,6 +1,7 @@
 //! The network-policy facet: inbound refresh and apply, and outbound publish.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Default)]
@@ -38,32 +39,140 @@ pub(super) struct PassRecord {
     /// Every item the pass saw.
     pub(super) seen: BTreeSet<String>,
     /// The default each template took this pass.
-    pub(super) template_defaults: BTreeMap<String, ProtoNetworkPolicyV1>,
+    pub(super) template_defaults: BTreeMap<String, AppliedTemplateDefault>,
     /// Template Manager didn't answer within [`TEMPLATE_APPLY_TIMEOUT`], so
     /// the rest of the pass doesn't wait on it again.
     pub(super) template_manager_unanswered: bool,
     /// Time the pass has spent waiting on Template Manager, against
     /// [`TEMPLATE_PASS_BUDGET`].
     pub(super) template_manager_spent: Duration,
+    /// Time the pass has spent sending inheriting sandboxes, against
+    /// [`INHERITANCE_PASS_BUDGET`].
+    pub(super) inheritance_spent: Duration,
     /// Templates a pass didn't get an answer for because Template Manager
     /// had already used the budget or stopped answering, oldest first. The
     /// next pass sends them first in this order, and a template deferred
     /// again keeps its place, so every template in the backlog is reached.
     pub(super) deferred_templates: Vec<String>,
-    /// Inheriting sandboxes that waited because their template was deferred.
-    /// The next pass asks for them in its first batch.
-    pub(super) deferred_inheritors: BTreeSet<SandboxId>,
+    /// Inheriting sandboxes that waited because their template was deferred
+    /// or the pass's inheritance budget was spent, each with its place in the
+    /// backlog. The next pass asks for them in its first batch and sends them
+    /// oldest first, and one deferred again keeps its place, so every
+    /// inheritor in the backlog is reached.
+    pub(super) deferred_inheritors: BTreeMap<SandboxId, u64>,
+    /// Inheritors whose send was cut off having had the whole
+    /// [`INHERITANCE_PASS_BUDGET`]. [`PassRecord::end`] moves them behind
+    /// every inheritor deferred during the pass, so one that never answers in
+    /// time doesn't take every pass's budget.
+    pub(super) cut_off_with_whole_budget: Vec<SandboxId>,
+    /// Items the pass didn't get to. The cluster gets their claimed refs back
+    /// without an attempt counted against them.
+    pub(super) unattempted: BTreeSet<String>,
+    /// Templates whose default Sandbox Manager refused to serve this pass.
+    /// Their later inheritors aren't sent again, so one refusal costs the pass
+    /// once per template, not once per inheritor. A wait that ran out isn't a
+    /// refusal: the lookup is still running, and the template's other
+    /// inheritors may not need it. Nor is an abort, which is about one
+    /// sandbox's row.
+    pub(super) templates_not_served: BTreeSet<String>,
     /// The facet run's progress marker, touched after each slow step of a
     /// batch so the watchdog times the gaps between them.
     pub(super) progress: Option<crate::FacetProgress>,
 }
 
 impl PassRecord {
+    /// Defer `sandbox_id` to the next pass at `place`, the place it held when
+    /// this pass took it up, or at the back of the backlog.
+    fn defer_inheritor(&mut self, sandbox_id: SandboxId, place: Option<u64>) {
+        let place = place.unwrap_or_else(|| NEXT_DEFERRAL.fetch_add(1, Ordering::Relaxed));
+        self.deferred_inheritors.insert(sandbox_id, place);
+    }
+
+    /// End the pass: an inheritor cut off having had the whole budget takes
+    /// the back of the backlog, behind the inheritors that waited for it. One
+    /// cut off with less keeps its place.
+    pub(super) fn end(&mut self) {
+        for sandbox_id in std::mem::take(&mut self.cut_off_with_whole_budget) {
+            if self.deferred_inheritors.contains_key(&sandbox_id) {
+                self.defer_inheritor(sandbox_id, None);
+            }
+        }
+    }
+
     fn touch(&self) {
         if let Some(progress) = &self.progress {
             progress.touch();
         }
     }
+
+    /// Hand `item` back unattempted, also through the progress marker, so it
+    /// goes back even if the watchdog or shutdown ends the pass.
+    fn hand_back(&mut self, item: String) {
+        if let Some(progress) = &self.progress {
+            progress.hand_back(&item);
+        }
+        self.unattempted.insert(item);
+    }
+}
+
+/// A pass's record that, when dropped, ends the pass and leaves its backlogs
+/// for the next pass. The watchdog or shutdown can drop a pass at any await,
+/// and the order it put the backlogs in must still carry over.
+pub(super) struct PassRecordGuard(PassRecord);
+
+impl PassRecordGuard {
+    /// Start a pass with the backlogs the last pass left.
+    pub(super) fn start(progress: Option<crate::FacetProgress>) -> Self {
+        let deferred_templates = DEFERRED_TEMPLATES
+            .lock()
+            .map(|deferred| deferred.clone())
+            .unwrap_or_default();
+        let deferred_inheritors = DEFERRED_INHERITORS
+            .lock()
+            .map(|deferred| deferred.clone())
+            .unwrap_or_default();
+        Self(PassRecord {
+            deferred_templates,
+            deferred_inheritors,
+            progress,
+            ..PassRecord::default()
+        })
+    }
+}
+
+impl std::ops::Deref for PassRecordGuard {
+    type Target = PassRecord;
+
+    fn deref(&self) -> &PassRecord {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PassRecordGuard {
+    fn deref_mut(&mut self) -> &mut PassRecord {
+        &mut self.0
+    }
+}
+
+impl Drop for PassRecordGuard {
+    fn drop(&mut self) {
+        self.0.end();
+        if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
+            *deferred = std::mem::take(&mut self.0.deferred_templates);
+        }
+        if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
+            *deferred = std::mem::take(&mut self.0.deferred_inheritors);
+        }
+    }
+}
+
+/// A template default Template Manager took this pass. An inheriting sandbox
+/// is sent with it, and Sandbox Manager keeps the sandbox's override until the
+/// default it serves meets this one.
+#[derive(Debug)]
+pub(super) struct AppliedTemplateDefault {
+    pub(super) policy: ProtoNetworkPolicyV1,
+    pub(super) generation: u64,
 }
 
 /// How long Template Manager may take to store one template's default. The
@@ -76,10 +185,19 @@ const TEMPLATE_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// most of the facet watchdog's time for sandboxes that don't depend on them.
 const TEMPLATE_PASS_BUDGET: Duration = Duration::from_secs(30);
 
-/// [`PassRecord::deferred_templates`] from the last pass that finished.
+/// How long a pass may spend sending inheriting sandboxes, including a send
+/// still waiting when it runs out. Sandbox Manager checks each against
+/// Template Manager's stored default, which can be as slow as a template
+/// write. Templates keep their own budget, so a template backlog can't starve
+/// inheritors, and the two together stay well inside the facet watchdog.
+const INHERITANCE_PASS_BUDGET: Duration = Duration::from_secs(20);
+
+/// [`PassRecord::deferred_templates`] from the last pass that ended.
 static DEFERRED_TEMPLATES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// [`PassRecord::deferred_inheritors`] from the last pass that finished.
-static DEFERRED_INHERITORS: Mutex<BTreeSet<SandboxId>> = Mutex::new(BTreeSet::new());
+/// [`PassRecord::deferred_inheritors`] from the last pass that ended.
+static DEFERRED_INHERITORS: Mutex<BTreeMap<SandboxId, u64>> = Mutex::new(BTreeMap::new());
+/// The place the next newly deferred inheritor takes in the backlog.
+static NEXT_DEFERRAL: AtomicU64 = AtomicU64::new(0);
 
 /// Add `template` to the back of `deferred` unless it is already waiting.
 fn defer(deferred: &mut Vec<String>, template: &str) {
@@ -153,16 +271,23 @@ pub(super) fn network_policy_state_requests(
         .collect()
 }
 
-/// Put the inheriting sandboxes in `deferred_inheritors` first, so the
-/// first batch fetches their templates. A template only inheritors name
-/// comes with its inheritor's batch, and in a later batch it would wait
-/// behind the first batch's templates every pass.
-pub(super) fn deferred_inheritors_first(
-    sandbox_ids: &mut [String],
-    deferred_inheritors: &BTreeSet<SandboxId>,
+/// Put the inheriting sandboxes in `deferred_inheritors` first, oldest
+/// first. In the
+/// request, the first batch then fetches their templates: a template only
+/// inheritors name comes with its inheritor's batch, and in a later batch it
+/// would wait behind the first batch's templates every pass. In a batch's
+/// answer, which the cluster returns in no particular order, they then go
+/// before the inheritors that could use the pass's budget ahead of them.
+pub(super) fn deferred_inheritors_first<T>(
+    items: &mut [T],
+    deferred_inheritors: &BTreeMap<SandboxId, u64>,
+    sandbox_id: impl Fn(&T) -> &str,
 ) {
-    sandbox_ids.sort_by_key(|sandbox_id| {
-        !parse_sandbox_id(sandbox_id).is_ok_and(|id| deferred_inheritors.contains(&id))
+    items.sort_by_key(|item| {
+        parse_sandbox_id(sandbox_id(item))
+            .ok()
+            .and_then(|id| deferred_inheritors.get(&id).copied())
+            .unwrap_or(u64::MAX)
     });
 }
 
@@ -172,35 +297,22 @@ pub(super) async fn refresh_network_policy(
     scope: FacetScope,
     progress: crate::FacetProgress,
     sandbox_listing: &InboundSandboxListing,
-) -> Result<InboundFacetResult, String> {
+) -> Result<InboundFacetResult, InboundFacetFailure> {
     let full_pass = matches!(scope, FacetScope::Full);
     let (templates, mut sandbox_ids) =
         match resolve_network_policy_scope(scope, sandbox_listing).await {
             Ok(resolved) => resolved,
             Err(error) => {
                 finish_forward_rules_pass(None);
-                return Err(error);
+                return Err(error.into());
             }
         };
-    let deferred_templates = DEFERRED_TEMPLATES
-        .lock()
-        .map(|deferred| deferred.clone())
-        .unwrap_or_default();
-    let deferred_inheritors = DEFERRED_INHERITORS
-        .lock()
-        .map(|deferred| deferred.clone())
-        .unwrap_or_default();
-    deferred_inheritors_first(&mut sandbox_ids, &deferred_inheritors);
+    let mut pass = PassRecordGuard::start(Some(progress.clone()));
+    deferred_inheritors_first(&mut sandbox_ids, &pass.deferred_inheritors, String::as_str);
     let mut stats = ReconcileStats {
         templates_seen: templates.len() as u64,
         sandboxes_seen: sandbox_ids.len() as u64,
         ..ReconcileStats::default()
-    };
-    let mut pass = PassRecord {
-        deferred_templates,
-        deferred_inheritors,
-        progress: Some(progress.clone()),
-        ..PassRecord::default()
     };
     if templates.is_empty() && sandbox_ids.is_empty() {
         finish_forward_rules_pass(full_pass.then_some(&pass.seen));
@@ -276,23 +388,30 @@ pub(super) async fn refresh_network_policy(
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
     if full_pass && passed.is_ok() {
         // A complete full pass saw every item the node still has.
-        pass.deferred_templates
-            .retain(|template| pass.seen.contains(&format!("template:{template}")));
-        pass.deferred_inheritors.retain(|sandbox_id| {
-            pass.seen
+        let record: &mut PassRecord = &mut pass;
+        record
+            .deferred_templates
+            .retain(|template| record.seen.contains(&format!("template:{template}")));
+        record.deferred_inheritors.retain(|sandbox_id, _| {
+            record
+                .seen
                 .contains(&NetworkPolicyTarget::sandbox(*sandbox_id).as_element_string())
         });
     }
-    if let Ok(mut deferred) = DEFERRED_TEMPLATES.lock() {
-        *deferred = pass.deferred_templates;
+    let unattempted = std::mem::take(&mut pass.unattempted);
+    drop(pass);
+    // Elements handed back before a failure still go back unattempted.
+    match passed {
+        Ok(()) => Ok(InboundFacetResult {
+            stats,
+            element_errors,
+            unattempted,
+        }),
+        Err(message) => Err(InboundFacetFailure {
+            message,
+            unattempted,
+        }),
     }
-    if let Ok(mut deferred) = DEFERRED_INHERITORS.lock() {
-        *deferred = pass.deferred_inheritors;
-    }
-    passed.map(|()| InboundFacetResult {
-        stats,
-        element_errors,
-    })
 }
 
 /// The calls a pass makes to this node's Managers, so tests can stand in
@@ -315,8 +434,9 @@ pub(super) trait PolicyManagers {
         sandbox_id: &str,
         policy: Option<ProtoNetworkPolicyV1>,
         inherit_template: bool,
+        expected_template_default: Option<&AppliedTemplateDefault>,
         generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String>;
+    ) -> Result<NetworkPolicyApplyDecision, tonic::Status>;
 }
 
 /// A connection a pass opens on first use and keeps for the rest of it. A
@@ -380,9 +500,17 @@ impl PolicyManagers for LocalManagers {
         sandbox_id: &str,
         policy: Option<ProtoNetworkPolicyV1>,
         inherit_template: bool,
+        expected_template_default: Option<&AppliedTemplateDefault>,
         generation: u64,
-    ) -> Result<NetworkPolicyApplyDecision, String> {
-        apply_sandbox_policy(sandbox_id, policy, inherit_template, generation, false).await
+    ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
+        apply_sandbox_policy(
+            sandbox_id,
+            policy,
+            inherit_template,
+            expected_template_default,
+            generation,
+        )
+        .await
     }
 }
 
@@ -715,8 +843,13 @@ where
                 match template_decision_error(decision) {
                     Some(error) => record_element_error(element_errors, &item, error),
                     None => {
-                        pass.template_defaults
-                            .insert(template.template.clone(), policy);
+                        pass.template_defaults.insert(
+                            template.template.clone(),
+                            AppliedTemplateDefault {
+                                policy,
+                                generation: template.generation,
+                            },
+                        );
                     }
                 }
                 if apply_decision_counts_as_applied(decision) {
@@ -736,7 +869,10 @@ where
     // Template Manager's budget and the local read, which can wait on
     // Sandbox Manager's template fetches, each get their own quiet period.
     pass.touch();
-    let sandboxes = response.sandboxes;
+    let mut sandboxes = response.sandboxes;
+    deferred_inheritors_first(&mut sandboxes, &pass.deferred_inheritors, |sandbox| {
+        &sandbox.sandbox_id
+    });
     let local_sandbox_policies = managers.local_sandbox_policies(&sandboxes).await?;
     pass.touch();
     for sandbox in sandboxes {
@@ -744,7 +880,7 @@ where
             parse_sandbox_id(&sandbox.sandbox_id).map_err(|error| error.to_string())?;
         let item = NetworkPolicyTarget::sandbox(sandbox_id).as_element_string();
         pass.seen.insert(item.clone());
-        pass.deferred_inheritors.remove(&sandbox_id);
+        let deferred_place = pass.deferred_inheritors.remove(&sandbox_id);
         if let Some(error) = local_sandbox_policies.failed.get(&sandbox_id) {
             record_element_error(
                 element_errors,
@@ -762,17 +898,27 @@ where
         let source = NetworkPolicySource::try_from(sandbox.source)
             .unwrap_or(NetworkPolicySource::Unspecified);
         let inherit_template = source == NetworkPolicySource::Template;
+        // Without a template there is no default to check the clear against,
+        // so the sandbox keeps whatever it has.
+        if inherit_template && sandbox.template.is_empty() {
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            record_element_error(
+                element_errors,
+                &item,
+                "the sandbox has no template to inherit a network policy from",
+            );
+            continue;
+        }
         // Every pass applies or holds an inheriting sandbox's template before
         // the sandbox (`add_inherited_templates`), once. The sandbox takes
         // that default only if it is the one the cluster now gives it: the
         // template can change between this pass's batches.
         let template_item = format!("template:{}", sandbox.template);
         let template_failed = inherit_template
-            && !sandbox.template.is_empty()
             && pass
                 .template_defaults
                 .get(&sandbox.template)
-                .is_none_or(|applied| sandbox.policy.as_ref() != Some(applied));
+                .is_none_or(|applied| sandbox.policy.as_ref() != Some(&applied.policy));
         let policy = if inherit_template {
             None
         } else {
@@ -787,7 +933,7 @@ where
             }
             Some(SandboxWait::TemplateFailed) => {
                 if pass.deferred_templates.contains(&sandbox.template) {
-                    pass.deferred_inheritors.insert(sandbox_id);
+                    pass.defer_inheritor(sandbox_id, deferred_place);
                 }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");
                 record_element_error(
@@ -799,15 +945,60 @@ where
             }
             None => {}
         }
-        match managers
-            .apply_sandbox(
-                &sandbox.sandbox_id,
-                policy,
-                inherit_template,
-                sandbox.generation,
-            )
-            .await
-        {
+        if inherit_template && pass.templates_not_served.contains(&sandbox.template) {
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            record_element_error(
+                element_errors,
+                &item,
+                "sandbox-manager didn't serve the template's default earlier in this pass",
+            );
+            continue;
+        }
+        // A deferred inheritor goes in the next pass's first batch, and its
+        // own claimed ref, if any, goes back to the cluster unattempted.
+        if inherit_template && pass.inheritance_spent >= INHERITANCE_PASS_BUDGET {
+            pass.defer_inheritor(sandbox_id, deferred_place);
+            note_forward_rules(&item, false, node_id, sandbox.generation, "");
+            pass.hand_back(item);
+            continue;
+        }
+        let expected_template_default = inherit_template
+            .then(|| pass.template_defaults.get(&sandbox.template))
+            .flatten();
+        let started = tokio::time::Instant::now();
+        let apply = managers.apply_sandbox(
+            &sandbox.sandbox_id,
+            policy,
+            inherit_template,
+            expected_template_default,
+            sandbox.generation,
+        );
+        let applied = if inherit_template {
+            let remaining = INHERITANCE_PASS_BUDGET.saturating_sub(pass.inheritance_spent);
+            let applied = tokio::time::timeout(remaining, apply).await;
+            pass.inheritance_spent += started.elapsed();
+            // The write may have landed, so the sandbox counts as attempted
+            // and goes first next pass, which checks it again: ahead of the
+            // inheritors that waited if it had only part of the budget, behind
+            // them if it had all of it.
+            let Ok(applied) = applied else {
+                pass.defer_inheritor(sandbox_id, deferred_place);
+                if remaining == INHERITANCE_PASS_BUDGET {
+                    pass.cut_off_with_whole_budget.push(sandbox_id);
+                }
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    "sandbox-manager didn't answer within the pass's inheritance budget",
+                );
+                continue;
+            };
+            applied
+        } else {
+            apply.await
+        };
+        match applied {
             Ok(decision) => {
                 let unsupported = decision == NetworkPolicyApplyDecision::Unsupported;
                 let reason = "sandbox-manager answered unsupported: the node's net-gateway can't enforce them";
@@ -818,6 +1009,31 @@ where
                 if apply_decision_counts_as_applied(decision) {
                     stats.sandboxes_applied = stats.sandboxes_applied.saturating_add(1);
                 }
+            }
+            // Sandbox Manager couldn't serve the template's default: the
+            // sandbox keeps its override, or already inherits and only the
+            // reply failed. Either way the cluster retries the item. A wait
+            // that ran out holds back only this sandbox: the lookup it waited
+            // on keeps running in Sandbox Manager for a later send to use.
+            // So does an abort: the sandbox changed while its update waited.
+            Err(status) if pplx_space_sbx_mgr_client::is_template_policy_dependency(&status) => {
+                if inherit_template
+                    && !matches!(
+                        status.code(),
+                        tonic::Code::DeadlineExceeded | tonic::Code::Aborted
+                    )
+                {
+                    pass.templates_not_served.insert(sandbox.template.clone());
+                }
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!(
+                        "sandbox-manager doesn't serve the template's default yet: {}",
+                        status.message()
+                    ),
+                );
             }
             Err(error) => {
                 return Err(format!(
@@ -1087,18 +1303,20 @@ async fn apply_template_policy(
     }
 }
 
-pub async fn apply_sandbox_policy(
+async fn apply_sandbox_policy(
     sandbox_id: &str,
     policy: Option<ProtoNetworkPolicyV1>,
     inherit_template: bool,
+    expected_template_default: Option<&AppliedTemplateDefault>,
     generation: u64,
-    sync_cluster: bool,
-) -> Result<NetworkPolicyApplyDecision, String> {
+) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
     let mut client = match pplx_space_sbx_mgr_client::connect().await {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(sandbox_id, %error, "cannot connect to sbx-manager");
-            return Err(format!("connect sbx-manager: {error}"));
+            return Err(tonic::Status::unavailable(format!(
+                "connect sbx-manager: {error}"
+            )));
         }
     };
     match client
@@ -1110,8 +1328,13 @@ pub async fn apply_sandbox_policy(
                 policy_generation: generation,
                 authority: PolicyAuthority::Cluster.as_proto_i32(),
                 sync_to_gateway: false,
+                template_network_policy: expected_template_default
+                    .map(|default| default.policy.clone()),
+                template_network_policy_generation: expected_template_default
+                    .map_or(0, |default| default.generation),
+                template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
             },
-            sync_cluster,
+            false,
         ))
         .await
     {
@@ -1125,7 +1348,7 @@ pub async fn apply_sandbox_policy(
                 %error,
                 "failed to apply sandbox network policy"
             );
-            Err(error.to_string())
+            Err(error)
         }
     }
 }

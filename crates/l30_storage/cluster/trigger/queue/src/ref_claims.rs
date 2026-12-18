@@ -141,6 +141,45 @@ pub async fn release_claimed_ref(
     Ok(result.rows_affected())
 }
 
+/// Guarded transition: give up `claim_token`'s claim on each of `node_id`'s
+/// `(facet, element)` refs in `refs`, due at once, whatever their generation,
+/// in one statement, as [`release_claimed_ref`] does for one. Returns the
+/// rows released.
+pub async fn release_claimed_refs(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    refs: &[(&str, Option<&str>)],
+    claim_token: &str,
+) -> Result<u64, DbError> {
+    if refs.is_empty() {
+        return Ok(0);
+    }
+    let (facets, elements): (Vec<&str>, Vec<&str>) = refs
+        .iter()
+        .map(|(facet, element)| (*facet, element.unwrap_or_default()))
+        .unzip();
+    let result = sqlx::query(sql!(
+        "UPDATE node_reconcile_queue q
+         SET claim_token = '',
+             claim_generation = 0,
+             claimed_at = NULL,
+             next_attempt_at = NOW(),
+             updated_at = NOW()
+         FROM UNNEST($2::TEXT[], $3::TEXT[]) AS released(facet, element)
+         WHERE q.node_id = $1
+           AND q.facet = released.facet
+           AND q.element = released.element
+           AND q.claim_token = $4"
+    ))
+    .bind(node_id)
+    .bind(facets)
+    .bind(elements)
+    .bind(claim_token)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Guarded transition: count a failed attempt of `node_id`'s
 /// `(facet, element)` ref with `error` and dead-letter it, while
 /// `claim_token` holds it and no enqueue has refreshed it since the claim.

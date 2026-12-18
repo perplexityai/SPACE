@@ -1508,6 +1508,20 @@ impl ClusterApi for ClusterApiService {
             .map_err(|err| Status::internal(format!("release refreshed failed ref: {err}")))?;
         }
 
+        // The node didn't get to these: due again at once, no attempt counted.
+        let released = request
+            .released
+            .into_iter()
+            .map(proto_facet_ref_to_storage)
+            .collect::<Result<Vec<_>, _>>()?;
+        let released = released
+            .iter()
+            .map(|reference| (reference.facet.as_str(), reference.element.as_deref()))
+            .collect::<Vec<_>>();
+        ref_claims::release_claimed_refs(&mut tx, origin.id, &released, &claim_token)
+            .await
+            .map_err(|err| Status::internal(format!("release unattempted refs: {err}")))?;
+
         tx.commit()
             .await
             .map_err(|err| Status::internal(format!("commit reconcile completion: {err}")))?;

@@ -296,7 +296,9 @@ async fn policy_rpc_authentication_reaches_handlers() {
 
 /// node-api asks whether Sandbox Manager accepts egress forward rules before
 /// it forwards a create, adoption or policy update carrying them, in its
-/// sandbox or template policy, on the socket its backend names.
+/// sandbox or template policy, on the socket its backend names. An inheriting
+/// policy update carries its rules only in the expected template default; a
+/// non-inheriting one doesn't use that default, so it isn't checked.
 #[tokio::test]
 async fn requests_carrying_forward_rules_need_sandbox_manager_to_accept_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -365,20 +367,28 @@ async fn requests_carrying_forward_rules_need_sandbox_manager_to_accept_them() {
                     .map(drop),
             );
         }
-        results.push(
-            WorkerApiClient::new(service.clone())
-                .set_sandbox_network_policy(bearer(
-                    sbx::SetNetworkPolicyRequest {
-                        sandbox_id: SandboxId::new().to_string(),
-                        policy: rules(),
-                        authority,
-                        ..Default::default()
-                    },
-                    STATIC_TOKEN,
-                ))
-                .await
-                .map(drop),
-        );
+        let inheriting = sbx::SetNetworkPolicyRequest {
+            sandbox_id: SandboxId::new().to_string(),
+            inherit_template: true,
+            template_network_policy: rules(),
+            template_network_policy_authority: authority,
+            authority,
+            ..Default::default()
+        };
+        let own = sbx::SetNetworkPolicyRequest {
+            sandbox_id: SandboxId::new().to_string(),
+            policy: rules(),
+            authority,
+            ..Default::default()
+        };
+        for request in [own, inheriting] {
+            results.push(
+                WorkerApiClient::new(service.clone())
+                    .set_sandbox_network_policy(bearer(request, STATIC_TOKEN))
+                    .await
+                    .map(drop),
+            );
+        }
         let expected = if accepted {
             Ok(())
         } else {
@@ -391,9 +401,28 @@ async fn requests_carrying_forward_rules_need_sandbox_manager_to_accept_them() {
                 "request {index}, accepted={accepted}"
             );
         }
+        // A non-inheriting update doesn't use the expected default, so rules
+        // there aren't checked.
+        let unused_hint = sbx::SetNetworkPolicyRequest {
+            sandbox_id: SandboxId::new().to_string(),
+            policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::default()),
+            template_network_policy: rules(),
+            template_network_policy_authority: authority,
+            authority,
+            ..Default::default()
+        };
+        assert_eq!(
+            WorkerApiClient::new(service.clone())
+                .set_sandbox_network_policy(bearer(unused_hint, STATIC_TOKEN))
+                .await
+                .map(drop)
+                .map_err(|status| status.code()),
+            Ok(()),
+            "unused hint, accepted={accepted}"
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst) - before,
-            if accepted { 5 } else { 0 },
+            if accepted { 7 } else { 1 },
             "forwarded only once accepted"
         );
     }

@@ -47,7 +47,10 @@ use crate::dirty_state::{
     FACET_SANDBOX_DESIRED_STATE, FACET_SANDBOX_INVENTORY, FACET_TEMPLATE_BASE_SNAPSHOT_POLICY,
     FACET_TEMPLATE_DESIRED_STATE, FACET_TEMPLATE_INVENTORY, FacetRef,
 };
-use crate::{InboundFacetResult, ReconcileStats, connect_cluster_api, local_manager_request, util};
+use crate::{
+    InboundFacetFailure, InboundFacetResult, ReconcileStats, connect_cluster_api,
+    local_manager_request, util,
+};
 
 mod cluster_deleted_eviction;
 pub(crate) mod execution_inventory;
@@ -66,7 +69,7 @@ use cluster_deleted_eviction::*;
 pub(crate) use inbound_sandbox_listing::InboundSandboxListing;
 use inventory_publish::*;
 use local_state::*;
-pub use network_policy::*;
+use network_policy::*;
 use port_exposure::*;
 use sandbox_desired_state::*;
 use template_desired_state::*;
@@ -386,37 +389,38 @@ impl FacetKind {
         progress: crate::FacetProgress,
         sync_interval: std::time::Duration,
         pass: InboundPass<'_>,
-    ) -> Result<InboundFacetResult, String> {
+    ) -> Result<InboundFacetResult, InboundFacetFailure> {
         match self {
             Self::RuntimeProvisioning => {
                 runtime_provisioning::refresh(node_id, node_role, pass.provisioning)
                     .await
                     .map(|()| InboundFacetResult::default())
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string().into())
             }
             Self::NetworkPolicy => {
                 refresh_network_policy(node_id, node_role, scope, progress, pass.sandbox_listing)
                     .await
             }
-            Self::SandboxDesiredState => {
-                refresh_sandbox_desired_state(
-                    node_id,
-                    node_role,
-                    scope,
-                    sync_interval,
-                    pass.sandbox_listing,
-                )
-                .await
-            }
+            Self::SandboxDesiredState => refresh_sandbox_desired_state(
+                node_id,
+                node_role,
+                scope,
+                sync_interval,
+                pass.sandbox_listing,
+            )
+            .await
+            .map_err(InboundFacetFailure::from),
             Self::TemplateBaseSnapshotPolicy => {
                 refresh_template_base_snapshot_policy(node_id, node_role, scope)
                     .await
                     .map(InboundFacetResult::from_stats)
+                    .map_err(InboundFacetFailure::from)
             }
             Self::TemplateDesiredState => {
                 refresh_template_desired_state(node_id, node_role, scope, sync_interval)
                     .await
                     .map(InboundFacetResult::from_stats)
+                    .map_err(InboundFacetFailure::from)
             }
             Self::SandboxInventory | Self::TemplateInventory | Self::NodeStatus => {
                 Ok(InboundFacetResult::default())

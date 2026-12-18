@@ -5389,6 +5389,7 @@ pub(crate) mod service_tests {
                 policy_generation: 1,
                 authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
                 sync_to_gateway: true,
+                ..Default::default()
             }))
             .await
             .expect_err("sync network policy update must require gateway confirmation");
@@ -5443,6 +5444,7 @@ pub(crate) mod service_tests {
                 policy_generation: 1,
                 authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
                 sync_to_gateway: true,
+                ..Default::default()
             }))
             .await
             .expect_err("sync network policy update must be rejected for a pool member");
@@ -5487,6 +5489,7 @@ pub(crate) mod service_tests {
                 // the async path -- the serialization being exercised is the
                 // wake-lock acquisition, not the gateway round-trip.
                 sync_to_gateway: false,
+                ..Default::default()
             })
         };
 

@@ -104,6 +104,7 @@ async fn set_network_policy_rejects_local_authority_from_forwarded_service_peer(
             // Keep the update on the async path: this test exercises the peer
             // gate, not a gateway round-trip.
             sync_to_gateway: false,
+            ..Default::default()
         });
         request
             .extensions_mut()

@@ -768,3 +768,43 @@ async fn forward_rule_policy_capability_matches_what_the_decoder_accepts() {
         .status;
     assert_eq!(status, expected as i32);
 }
+
+/// A fetch that outlasted its caller's wait is cached for the same thirty
+/// seconds as any other, so a template change whose notification is late is
+/// served no longer than usual.
+#[tokio::test(start_paused = true)]
+async fn a_default_its_caller_gave_up_on_expires_like_any_other() {
+    use std::time::Duration;
+    let cache = refusing_cache().0;
+    let started = tokio::time::Instant::now();
+    let gave_up = cache
+        .get_or_fetch_with("seed", |_| async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            Ok(EffectiveNetworkPolicy::new(
+                NetworkPolicyV1::allow_all(),
+                4,
+                crate::db::PolicyAuthority::Cluster,
+                true,
+            ))
+        })
+        .await;
+    assert_eq!(gave_up.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+    tokio::time::sleep_until(started + Duration::from_secs(7) + TEMPLATE_NETWORK_POLICY_CACHE_TTL)
+        .await;
+
+    let refetched = cache
+        .get_or_fetch_with("seed", |_| async move {
+            Ok(EffectiveNetworkPolicy::new(
+                NetworkPolicyV1::deny_all(),
+                5,
+                crate::db::PolicyAuthority::Cluster,
+                true,
+            ))
+        })
+        .await
+        .expect("an expired default is fetched again");
+
+    assert_eq!(refetched.generation, 5);
+    cache.task_tracker.close();
+    cache.task_tracker.wait().await;
+}
