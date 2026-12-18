@@ -4,14 +4,13 @@
 //! live Linux device-mapper state bound over loops/partitions backed by that
 //! directory's subvolumes or inodes, rather than trusting filenames like
 //! `cow.luks`. Fails closed on any unreadable entry, symlink, special file,
-//! hard link, mount crossing, subdirectory, unknown header, missing or
-//! malformed ext4 superblock, or device-mapper lookup error. A missing, empty,
-//! malformed, or omitted-`encrypted` `snapshot.json` sidecar (or contradicting
-//! encryption metadata) counts as unknown (never proof of plaintext) and fails
-//! closed with distinct stable error prefixes. Callers must hold
-//! per-sandbox mutation exclusion across verification and subsequent use so no
-//! concurrent writer mutates directory entries, links, mounts, or bytes inside
-//! pinned inodes.
+//! hard link, mount crossing, subdirectory, unknown header, missing/malformed
+//! ext4 superblock (waived on settlement paths), or dm lookup error. A missing,
+//! malformed, or omitted-`encrypted` `snapshot.json` fails closed with its own
+//! stable prefix (`MISSING_SNAPSHOT_SIDECAR`, `MALFORMED_SNAPSHOT_SIDECAR`, or
+//! `OMITTED_ENCRYPTED_FIELD`); contradicting metadata fails closed as
+//! `Unproven`. Callers must hold per-sandbox mutation exclusion across
+//! verification and use so no concurrent writer mutates pinned entries or bytes.
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::VecDeque;
@@ -917,18 +916,18 @@ fn validate_snapshot_json(file: &File, len: u64) -> Result<(), NonPlaintextReaso
         Err(err @ NonPlaintextReason::ProbeUnavailable(_)) => return Err(err),
         Err(_) => return Err(NonPlaintextReason::MalformedSnapshotSidecar),
     };
-    if matches!(obj.get("encrypted"), Some(StrictJson::Bool(true)))
-        || !matches!(
-            obj.get("rootfs_encryption_source"),
-            None | Some(StrictJson::Null)
-        )
-    {
-        return Err(unproven("snapshot.json contradicts plaintext declaration"));
-    }
+    let has_enc_src = !matches!(
+        obj.get("rootfs_encryption_source"),
+        None | Some(StrictJson::Null)
+    );
+    let contra = || unproven("snapshot.json contradicts plaintext declaration");
     match obj.get("encrypted") {
-        Some(StrictJson::Bool(false)) => Ok(()),
+        Some(StrictJson::Bool(false)) if !has_enc_src => Ok(()),
+        Some(StrictJson::Bool(_)) => Err(contra()),
+        Some(_) => Err(NonPlaintextReason::MalformedSnapshotSidecar),
+        None if has_enc_src => Err(contra()),
         None if !obj.is_empty() => Err(NonPlaintextReason::OmittedEncryptedField),
-        _ => Err(NonPlaintextReason::MalformedSnapshotSidecar),
+        None => Err(NonPlaintextReason::MalformedSnapshotSidecar),
     }
 }
 

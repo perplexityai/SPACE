@@ -426,6 +426,7 @@ fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
     let omit = (R::OmittedEncryptedField, "OMITTED_ENCRYPTED_FIELD:");
     let bad = (R::MalformedSnapshotSidecar, "MALFORMED_SNAPSHOT_SIDECAR:");
     let dup = br#"{"rootfs_encryption_source":null,"rootfs_encryption_source":null}"#;
+    let null_src = br#"{"encrypted":null,"rootfs_encryption_source":"s"}"#;
     without_host_dm_probe(|| {
         for (payload, (want, pfx)) in [
             (&br#"{"version":2,"sandbox_id":"sbx"}"#[..], &omit),
@@ -433,6 +434,7 @@ fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
             (br#"{"label":"l"}"#, &omit),
             (b"{}", &bad),
             (br#"{"encrypted":null}"#, &bad),
+            (&null_src[..], &bad),
             (br#"{"encrypted":"false"}"#, &bad),
             (b"", &bad),
             (b"{bad", &bad),
@@ -464,13 +466,14 @@ fn omitted_malformed_and_contradictory_snapshot_sidecars_fail_closed() {
         put(cp, sj, br#"{"sandbox_id":"sbx"}"#);
         put(cp, "metadata.json", br#"{"encrypted":true}"#);
         assert!(unp(strict(&cfd)));
-        let contra = br#"{"encrypted":false,"rootfs_encryption_source":"s"}"#;
-        put(cp, sj, contra);
-        assert!(unp(strict(&cfd)) && unp(settle(&cfd)));
         let ok_sj = br#"{"version":2,"encrypted":false,"rootfs_encryption_source":null}"#;
         put(cp, sj, ok_sj);
         assert!(unp(strict(&cfd)));
         put(cp, "metadata.json", br#"{"sandbox_id":"sbx"}"#);
+        let contra = br#"{"encrypted":false,"rootfs_encryption_source":"s"}"#;
+        put(cp, sj, contra);
+        assert!(unp(strict(&cfd)) && unp(settle(&cfd)));
+        put(cp, sj, ok_sj);
         for marker in ["cow.luks", "snapshot.luks"] {
             put(cp, marker, b"marker");
             assert!(unp(strict(&cfd)) && unp(settle(&cfd)));
