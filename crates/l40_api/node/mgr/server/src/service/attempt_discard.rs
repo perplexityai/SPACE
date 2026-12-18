@@ -2,7 +2,8 @@
 //! lineage check and the delete run as one operation under the same exclusion
 //! as `CommitAttemptDisk`, so a discard delivered or retried after a commit is
 //! refused rather than deleting the displaced original that now holds the
-//! clone's name. Retiring that original stays with `DeleteBtrfsSnapshot`.
+//! clone's name. That original now sits in node-manager's attempt namespace,
+//! which only that sandbox's cleanup removes so far.
 use std::fs::File;
 use std::path::Path;
 

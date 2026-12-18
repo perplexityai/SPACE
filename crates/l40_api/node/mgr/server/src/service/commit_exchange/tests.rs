@@ -630,7 +630,7 @@ fn a_vm_booted_from_instance_is_captured_without_reading_snapshots() {
     refuse_resident_trial_at(
         &failing_lookup(&temp),
         &AttemptRoot::at(temp.path()),
-        &sandbox_id(),
+        &sandbox_id().to_string(),
     )
     .unwrap_err();
 }
@@ -883,17 +883,12 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
     assert_eq!(
         code(refuse_resident_trial_in_root(
             &AttemptRoot::at(&miss),
-            &sandbox_id(),
+            SANDBOX,
             wp
         )),
         fp
     );
-    refuse_resident_trial_in_root(
-        &AttemptRoot::at(&miss),
-        &sandbox_id(),
-        BootedFiles::File(io),
-    )
-    .unwrap();
+    refuse_resident_trial_in_root(&AttemptRoot::at(&miss), SANDBOX, BootedFiles::File(io)).unwrap();
     assert!(!exact(BootedFiles::File(co), &clone));
     assert!(exact(cb(co, cc), &clone) && !exact(cb(co, (cc.0, cc.1 + 1)), &clone));
     let split = cb(io, cc);
@@ -906,7 +901,7 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
     assert_eq!(
         code(refuse_resident_trial_in_root(
             &AttemptRoot::at(&miss),
-            &sandbox_id(),
+            SANDBOX,
             cb(io, ic)
         )),
         fp
@@ -1124,7 +1119,7 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
             code(refuse_resident_trial_at(
                 &jail,
                 &fx.attempt_root,
-                fx.disk.sandbox_id()
+                &fx.disk.sandbox_id().to_string()
             )),
             fp
         );
@@ -1133,7 +1128,7 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
             code(refuse_resident_trial_at(
                 &jail,
                 &AttemptRoot::at(&miss),
-                fx.disk.sandbox_id()
+                &fx.disk.sandbox_id().to_string()
             )),
             fp
         );

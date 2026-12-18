@@ -938,8 +938,7 @@ pub(super) async fn refuse_resident_trial(sandbox_id: &str) -> Result<(), Status
     let sandbox_id = sandbox_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let jail = pplx_space_host_layout::paths::jail_root(&sandbox_id);
-        let sandbox = trusted_paths::canonical_sandbox_id(&sandbox_id)?;
-        refuse_resident_trial_at(&jail, &AttemptRoot::node(), &sandbox)
+        refuse_resident_trial_at(&jail, &AttemptRoot::node(), &sandbox_id)
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
@@ -957,7 +956,7 @@ fn allow_unmatched_booted(booted: BootedFiles) -> Result<(), Status> {
 pub(super) fn refuse_resident_trial_at(
     jail: &Path,
     root: &AttemptRoot,
-    sandbox: &SandboxId,
+    sandbox: &str,
 ) -> Result<(), Status> {
     let Some(booted) = booted_files_at(jail)? else {
         return Ok(());
@@ -967,18 +966,43 @@ pub(super) fn refuse_resident_trial_at(
 
 fn refuse_resident_trial_in_root(
     root: &AttemptRoot,
-    id: &SandboxId,
+    sandbox_id: &str,
     booted: BootedFiles,
 ) -> Result<(), Status> {
-    let sandbox = match trusted_paths::open_directory(&root.sandbox_dir(id)) {
-        Ok(sandbox) => sandbox,
-        Err(error) if error.code() == tonic::Code::NotFound => {
-            return allow_unmatched_booted(booted);
-        }
+    let sandbox = match trusted_paths::open_directory(&root.sandbox_path(sandbox_id)) {
+        Ok(sandbox) => Some(sandbox),
+        Err(error) if error.code() == tonic::Code::NotFound => None,
         Err(error) => return Err(error),
     };
-    let attempts = root.open_if_made(id)?.and_then(|dirs| dirs.attempts);
-    refuse_resident_trial_booted(&sandbox, attempts.as_ref(), booted)
+    // A VM booted wholly from instance/ never depends on the namespace.
+    if let Some(sandbox) = &sandbox
+        && boots_from_instance(sandbox, &booted)?
+    {
+        return Ok(());
+    }
+    // Attempt disks exist only under canonical ids. The namespace is checked
+    // even when the shared directory is gone, since a peer can rename that.
+    let attempts = match trusted_paths::canonical_sandbox_id(sandbox_id) {
+        Ok(id) => root.open_if_made(&id)?,
+        Err(_) => None,
+    };
+    match &sandbox {
+        Some(sandbox) => refuse_resident_trial_booted(sandbox, attempts.as_ref(), booted),
+        None => {
+            if let Some(attempts) = &attempts {
+                refuse_booted_trial_in(attempts, &booted)?;
+            }
+            allow_unmatched_booted(booted)
+        }
+    }
+}
+
+fn boots_from_instance(sandbox: &File, booted: &BootedFiles) -> Result<bool, Status> {
+    match artifact_fs::directory(sandbox, "instance".as_ref()) {
+        Ok(instance) => booted.matches_instance_disk(&instance),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(artifact_fs::error(error)),
+    }
 }
 
 #[cfg(test)]
@@ -999,11 +1023,8 @@ fn refuse_resident_trial_booted(
 ) -> Result<(), Status> {
     // A VM booted completely from instance/ isn't running a pending trial, so an
     // ordinary capture doesn't depend on snapshots/ being readable.
-    match artifact_fs::directory(sandbox, "instance".as_ref()) {
-        Ok(instance) if booted.matches_instance_disk(&instance)? => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(artifact_fs::error(error)),
+    if boots_from_instance(sandbox, &booted)? {
+        return Ok(());
     }
     let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
         Ok(snapshots) => Some(snapshots),

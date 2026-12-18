@@ -4,10 +4,13 @@
 //! Sandbox-manager and template-manager run as non-root users that share the
 //! cache group, so they can rename or replace entries under a sandbox's
 //! group-writable cache directory. Nothing under this namespace is reachable
-//! by them: both private levels are plain root-owned `0700` directories, and
-//! every ancestor from `/space/cache` down must be root-owned and either not
-//! writable by group or others or sticky, so a non-root peer can't rename an
-//! ancestor out from under a pinned descriptor either. Every level is opened
+//! by them: both private levels are plain root-owned directories with
+//! permissions `0700` (a setgid bit inherited from a node's `3775` cache
+//! parents is harmless, since no group can enter them). Both ancestors,
+//! `/space/cache` and `/space/cache/firecracker`, must be root-owned and
+//! either not writable by group or others or sticky, so a non-root peer can't
+//! rename an ancestor out from under a pinned descriptor either; `/space` and
+//! `/` are trusted as part of the root filesystem. Every level is opened
 //! with `O_NOFOLLOW` relative to the descriptor of the level above it, and
 //! must sit on the same filesystem and mount as that level.
 //!
@@ -26,17 +29,34 @@
 //! never inspected, committed or discarded, and it blocks new trials and
 //! ordinary preparation until it's removed.
 //!
+//! A namespace root that isn't a directory owned by node-manager's user, for
+//! example one a peer made before node-manager did, reads as never made for
+//! ordinary work, and attempt operations refuse it.
+//!
 //! Mixed versions and rollback: an older node-manager never looks here, so it
 //! reports these disks absent and refuses to launch, commit or discard them,
-//! and its sandbox cleanup leaves `<sandbox>/` here behind. Sandbox-manager
-//! can't list this namespace, so it never counts these bytes toward a
-//! sandbox's eviction size. Orphans are recovered only by node-manager's
-//! cleanup of the same sandbox; there's no sweep of this namespace yet.
+//! and its sandbox cleanup leaves `<sandbox>/` here behind. Its pending and
+//! resident trial checks only see `snapshots/`, so before rolling node-manager
+//! back the attempt gate must be closed and every trial here committed or
+//! discarded; otherwise the old binary could capture or prepare over a live
+//! trial it can't see. Cleanup that keeps the sandbox's filesystem also keeps
+//! its directory here.
+//!
+//! Eviction: sandbox-manager can't list this namespace, so it never counts
+//! these bytes toward a sandbox's eviction size. A displaced copy left by a
+//! commit has no release path except node-manager's cleanup of the same
+//! sandbox; routing attempt disks to production needs a release step for it.
+//! Orphans are recovered only by that cleanup; there's no sweep yet.
 //!
 //! This doesn't serialize a commit against sandbox-manager exchanging the
-//! whole sandbox cache directory during a restore: that needs node-manager to
-//! refuse commits while such a restore can run, before attempt disks are
-//! routed to production.
+//! whole sandbox cache directory during a restore, or against a peer swapping
+//! two sandbox cache directories: that needs node-manager to refuse commits
+//! while such a restore can run, before attempt disks are routed to
+//! production.
+//!
+//! The node boot script's recursive `chmod` of the cache runs only right after
+//! a fresh `mkfs`, before this namespace can exist; a reapplied recursive
+//! `chmod` would loosen it, and the private checks would then refuse it.
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -104,6 +124,11 @@ impl AttemptRoot {
         self.sandboxes.join(sandbox.to_string())
     }
 
+    /// A sandbox's cache directory by its id as given, canonical or not.
+    pub(super) fn sandbox_path(&self, sandbox: &str) -> PathBuf {
+        self.sandboxes.join(sandbox)
+    }
+
     /// The path of `name` in `sandbox`'s namespace directory, for consumers
     /// that take a path. Only trusted ancestors lead to it.
     pub(super) fn attempt_path(&self, sandbox: &SandboxId, name: &str) -> PathBuf {
@@ -128,16 +153,21 @@ impl AttemptRoot {
     /// For ordinary work that only has to rule out a pending trial: `None`
     /// when the namespace root was never made, so a node that never cloned
     /// an attempt disk doesn't depend on its topology. A non-root peer can't
-    /// remove the root once it exists, and anything present is verified.
-    pub(super) fn open_if_made(&self, sandbox: &SandboxId) -> Result<Option<AttemptDirs>, Status> {
+    /// remove the root once it exists, and anything present is verified. A
+    /// root node-manager didn't make reads as never made. It doesn't need
+    /// the sandbox's shared cache directory, which a peer can rename away
+    /// without touching a trial here.
+    pub(super) fn open_if_made(&self, sandbox: &SandboxId) -> Result<Option<File>, Status> {
         if !self.root_made()? {
             return Ok(None);
         }
-        match self.open(sandbox) {
-            Ok(dirs) => Ok(Some(dirs)),
-            Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        let Some((namespace, level)) = self.open_root()? else {
+            return Ok(None);
+        };
+        let id = sandbox.to_string();
+        Ok(self
+            .private(&namespace, level, id.as_ref(), false)?
+            .map(|(attempts, _)| attempts))
     }
 
     fn root_made(&self) -> Result<bool, Status> {
@@ -146,7 +176,7 @@ impl AttemptRoot {
             .join(FIRECRACKER)
             .join(NODE_MANAGER_ATTEMPT_DIR_NAME);
         match std::fs::symlink_metadata(root) {
-            Ok(_) => Ok(true),
+            Ok(metadata) => Ok(metadata.is_dir() && metadata.uid() == self.owner),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(artifact_fs::error(error)),
         }
@@ -154,7 +184,7 @@ impl AttemptRoot {
 
     /// The verified namespace root, without any sandbox level, or `None`
     /// when it doesn't exist.
-    pub(super) fn open_root(&self) -> Result<Option<File>, Status> {
+    fn open_root(&self) -> Result<Option<(File, Level)>, Status> {
         let (firecracker, level) = self.ancestors()?;
         self.private(
             &firecracker,
@@ -162,12 +192,25 @@ impl AttemptRoot {
             NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref(),
             false,
         )
-        .map(|found| found.map(|(root, _)| root))
     }
 
     fn resolve(&self, sandbox_id: &SandboxId, create: bool) -> Result<AttemptDirs, Status> {
         let sandbox = trusted_paths::open_directory(&self.sandbox_dir(sandbox_id))?;
+        if !create && !self.root_made()? {
+            return Ok(AttemptDirs {
+                sandbox,
+                attempts: None,
+            });
+        }
         let (firecracker, level) = self.ancestors()?;
+        // The exchange is atomic only within one subvolume and mount; check
+        // before making anything.
+        let own = level_of(&sandbox)?;
+        if own.dev != level.dev || own.mount != level.mount {
+            return Err(unsupported(
+                "the sandbox cache isn't in the namespace's subvolume and mount",
+            ));
+        }
         let Some((root, root_level)) = self.private(
             &firecracker,
             level,
@@ -181,19 +224,10 @@ impl AttemptRoot {
             });
         };
         let id = sandbox_id.to_string();
-        let attempts = match self.private(&root, root_level, id.as_ref(), create)? {
-            Some((attempts, attempts_level)) => {
-                // The exchange is atomic only within one subvolume and mount.
-                let own = level_of(&sandbox)?;
-                if own.dev != attempts_level.dev || own.mount != attempts_level.mount {
-                    return Err(unsupported(
-                        "the sandbox cache isn't in the namespace's subvolume and mount",
-                    ));
-                }
-                Some(attempts)
-            }
-            None => None,
-        };
+        // Each private level is on its parent's filesystem and mount.
+        let attempts = self
+            .private(&root, root_level, id.as_ref(), create)?
+            .map(|(attempts, _)| attempts);
         Ok(AttemptDirs { sandbox, attempts })
     }
 
@@ -240,7 +274,7 @@ impl AttemptRoot {
             return Ok(None);
         };
         let metadata = directory.metadata().map_err(artifact_fs::error)?;
-        if metadata.uid() != self.owner || metadata.mode() & 0o7777 != PRIVATE_MODE {
+        if metadata.uid() != self.owner || metadata.mode() & 0o777 != PRIVATE_MODE {
             return Err(unsupported(format!(
                 "{} isn't a private node-manager directory",
                 name.to_string_lossy()
@@ -301,15 +335,24 @@ fn level_of(directory: &File) -> Result<Level, Status> {
 
 /// Remove `sandbox`'s namespace directory and every attempt disk in it, as
 /// sandbox cleanup removes its cache directory. A namespace that was never
-/// made, or has no level for `sandbox`, is an idempotent absence.
+/// made, or has no level for `sandbox`, is an idempotent absence. The level
+/// is verified like any other open first, so an unexpected mount, subvolume
+/// or loosened directory there is refused rather than emptied.
 pub(super) fn remove_sandbox(root: &AttemptRoot, sandbox: &SandboxId) -> Result<bool, Status> {
     if !root.root_made()? {
         return Ok(false);
     }
-    let Some(namespace) = root.open_root()? else {
+    let Some((namespace, level)) = root.open_root()? else {
         return Ok(false);
     };
-    artifact_fs::remove_at(&namespace, sandbox.to_string().as_ref())
+    let id = sandbox.to_string();
+    if root
+        .private(&namespace, level, id.as_ref(), false)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    artifact_fs::remove_at(&namespace, id.as_ref())
 }
 
 #[cfg(test)]

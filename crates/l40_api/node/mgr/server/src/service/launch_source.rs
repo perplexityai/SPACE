@@ -352,15 +352,16 @@ fn refuse_legacy_trial_clones(sandbox: &File) -> Result<(), Status> {
 /// refused while a trial clone is pending: the trial's launch would read it.
 pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status> {
     let snapshots = format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR);
-    let sandbox = trusted_paths::canonical_sandbox_id(sandbox_id)?;
+    // Attempt disks exist only under canonical ids.
+    let sandbox = trusted_paths::canonical_sandbox_id(sandbox_id).ok();
     tokio::task::spawn_blocking(move || {
         refuse_pending_trial_at(snapshots.as_ref())?;
+        let Some(sandbox) = sandbox else {
+            return Ok(());
+        };
         match AttemptRoot::node().open_if_made(&sandbox)? {
-            Some(AttemptDirs {
-                attempts: Some(attempts),
-                ..
-            }) => refuse_trial_clones_except(&attempts, None),
-            _ => Ok(()),
+            Some(attempts) => refuse_trial_clones_except(&attempts, None),
+            None => Ok(()),
         }
     })
     .await

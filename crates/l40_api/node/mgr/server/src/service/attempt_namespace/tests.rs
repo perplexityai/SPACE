@@ -22,12 +22,13 @@ fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// Permission bits: a setgid bit inherited from a `3775` parent is fine.
 fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)
         .unwrap()
         .permissions()
         .mode()
-        & 0o7777
+        & 0o777
 }
 
 fn namespace(top: &Path) -> PathBuf {
@@ -41,10 +42,16 @@ fn refused<T: std::fmt::Debug>(result: Result<T, Status>) {
 
 #[test]
 fn creating_makes_two_private_levels_that_open_finds_again() {
+    // The AMI's modes, and the boot-time and kind ones, which add setgid.
+    for parents in [0o1775, 0o3775] {
+        creates_under(parents);
+    }
+}
+
+fn creates_under(parents: u32) {
     let temp = tempfile::tempdir().unwrap();
     let top = temp.path().canonicalize().unwrap();
-    // The node's modes: root-owned, group-writable and sticky.
-    let root = layout(&top, 0o1775, 0o1775);
+    let root = layout(&top, parents, parents);
     let id = sandbox_id();
     assert!(root.open(&id).unwrap().attempts.is_none());
     assert!(root.open_if_made(&id).unwrap().is_none());
@@ -62,7 +69,7 @@ fn creating_makes_two_private_levels_that_open_finds_again() {
     // Creating again is idempotent; both opens now find it.
     root.create(&id).unwrap().attempts.unwrap();
     root.open(&id).unwrap().attempts.unwrap();
-    root.open_if_made(&id).unwrap().unwrap().attempts.unwrap();
+    root.open_if_made(&id).unwrap().unwrap();
 
     std::fs::write(namespace(&top).join(SANDBOX).join("left"), b"").unwrap();
     assert!(remove_sandbox(&root, &id).unwrap());
@@ -88,12 +95,26 @@ fn a_missing_sandbox_is_not_found_and_reads_as_no_trial_for_ordinary_work() {
 }
 
 #[test]
+fn ordinary_work_still_sees_a_trial_after_the_shared_directory_moves() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let root = layout(&top, 0o755, 0o755);
+    let id = sandbox_id();
+    root.create(&id).unwrap();
+    let sandboxes = top.join("firecracker/sandboxes");
+    std::fs::rename(sandboxes.join(SANDBOX), sandboxes.join("moved")).unwrap();
+    assert_eq!(root.open(&id).unwrap_err().code(), tonic::Code::NotFound);
+    root.open_if_made(&id).unwrap().unwrap();
+}
+
+#[test]
 fn an_ancestor_another_user_can_rename_entries_in_is_refused_unless_sticky() {
     let id = sandbox_id();
     for (top_mode, firecracker_mode, accepted) in [
         (0o755, 0o755, true),
         (0o1775, 0o1775, true),
         (0o1777, 0o1777, true),
+        (0o3775, 0o3775, true),
         (0o775, 0o1775, false),
         (0o1775, 0o775, false),
         (0o755, 0o757, false),
@@ -103,13 +124,13 @@ fn an_ancestor_another_user_can_rename_entries_in_is_refused_unless_sticky() {
         let top = temp.path().canonicalize().unwrap();
         let root = layout(&top, top_mode, firecracker_mode);
         let case = format!("{top_mode:o} {firecracker_mode:o}");
-        for result in [root.create(&id).map(|_| ()), root.open(&id).map(|_| ())] {
-            match accepted {
-                true => result.unwrap(),
-                false => refused(result),
-            }
+        match accepted {
+            true => root.create(&id).map(|_| ()).unwrap(),
+            false => refused(root.create(&id)),
         }
         assert_eq!(namespace(&top).exists(), accepted, "{case}");
+        // Opening reads the ancestors only once a namespace was made.
+        root.open(&id).unwrap();
         // Ordinary work fails closed too once a namespace exists.
         if !accepted {
             chmod(&top, 0o755);
@@ -127,68 +148,82 @@ fn an_ancestor_another_user_can_rename_entries_in_is_refused_unless_sticky() {
 fn a_level_that_isnt_a_private_directory_is_refused_and_left_alone() {
     let id = sandbox_id();
     type Plant = fn(&Path);
-    // Whether the bad level is the namespace root, which cleanup must
-    // refuse too, or a sandbox level under a verified root, which cleanup
-    // removes as the sandbox's own entry.
+    // The bool says whether the root still reads as made: one that isn't a
+    // directory reads as never made for ordinary work.
     let cases: [(&str, bool, Plant); 6] = [
         ("loose root", true, |ns| chmod(ns, 0o750)),
-        ("loose sandbox level", false, |ns| {
-            chmod(&ns.join(SANDBOX), 0o755)
+        ("loose sandbox level", true, |ns| {
+            chmod(&ns.join(SANDBOX), 0o705)
         }),
-        ("setgid sandbox level", false, |ns| {
-            chmod(&ns.join(SANDBOX), 0o2700)
+        ("group-readable sandbox level", true, |ns| {
+            chmod(&ns.join(SANDBOX), 0o2740)
         }),
-        ("symlinked root", true, |ns| {
+        ("symlinked root", false, |ns| {
             let elsewhere = ns.with_file_name("elsewhere");
             std::fs::rename(ns, &elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, ns).unwrap();
         }),
-        ("symlinked sandbox level", false, |ns| {
+        ("symlinked sandbox level", true, |ns| {
             let elsewhere = ns.join("elsewhere");
             std::fs::rename(ns.join(SANDBOX), &elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, ns.join(SANDBOX)).unwrap();
         }),
-        ("file at the root", true, |ns| {
+        ("file at the root", false, |ns| {
             std::fs::remove_dir_all(ns).unwrap();
             std::fs::write(ns, b"").unwrap();
         }),
     ];
-    for (case, at_root, plant) in cases {
+    let inodes = |top: &Path| {
+        [namespace(top), namespace(top).join(SANDBOX)]
+            .map(|p| std::fs::symlink_metadata(p).ok().map(|m| m.ino()))
+    };
+    for (case, made, plant) in cases {
         let temp = tempfile::tempdir().unwrap();
         let top = temp.path().canonicalize().unwrap();
         let root = layout(&top, 0o755, 0o755);
         root.create(&id).unwrap();
         plant(&namespace(&top));
-        let planted = if at_root {
-            namespace(&top)
-        } else {
-            namespace(&top).join(SANDBOX)
-        };
-        let before = std::fs::symlink_metadata(&planted).unwrap();
-        for result in [
-            root.create(&id).map(|_| ()),
-            root.open(&id).map(|_| ()),
-            root.open_if_made(&id).map(|_| ()),
-        ] {
-            let error = result.unwrap_err();
-            assert_eq!(
-                error.code(),
-                tonic::Code::FailedPrecondition,
-                "{case}: {error}"
-            );
-        }
-        let after = std::fs::symlink_metadata(&planted).unwrap();
-        assert_eq!(before.ino(), after.ino(), "{case}: never replaced");
-        if at_root {
-            refused(remove_sandbox(&root, &id));
-        } else {
-            assert!(remove_sandbox(&root, &id).unwrap(), "{case}");
-            assert!(std::fs::symlink_metadata(&planted).is_err(), "{case}");
-            if case.starts_with("symlinked") {
-                assert!(namespace(&top).join("elsewhere").is_dir(), "not followed");
+        let before = inodes(&top);
+        refused_precondition(case, root.create(&id).map(|_| ()));
+        match made {
+            true => {
+                refused_precondition(case, root.open(&id).map(|_| ()));
+                refused_precondition(case, root.open_if_made(&id).map(|_| ()));
+                // Cleanup verifies the level too, rather than emptying it.
+                refused_precondition(case, remove_sandbox(&root, &id).map(|_| ()));
+            }
+            false => {
+                assert!(root.open(&id).unwrap().attempts.is_none(), "{case}");
+                assert!(root.open_if_made(&id).unwrap().is_none(), "{case}");
+                assert!(!remove_sandbox(&root, &id).unwrap(), "{case}");
             }
         }
+        assert_eq!(before, inodes(&top), "{case}: never replaced or removed");
     }
+}
+
+fn refused_precondition(case: &str, result: Result<(), Status>) {
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.code(),
+        tonic::Code::FailedPrecondition,
+        "{case}: {error}"
+    );
+}
+
+/// What an older binary sees after a rollback: the namespace isn't under
+/// `sandboxes/`, which is all any sandbox scan lists, and its name can't
+/// parse as a sandbox, so nothing old enumerates, adopts or deletes it.
+#[test]
+fn the_namespace_is_outside_every_sandbox_scan() {
+    let path = AttemptRoot::node().attempt_path(&sandbox_id(), "d");
+    assert!(!path.starts_with(SANDBOX_CACHE_DIR), "{}", path.display());
+    let firecracker = Path::new(pplx_space_host_layout::paths::FIRECRACKER_CACHE_DIR);
+    assert_eq!(
+        path.parent().unwrap().parent().unwrap(),
+        firecracker.join(NODE_MANAGER_ATTEMPT_DIR_NAME)
+    );
+    trusted_paths::canonical_sandbox_id(NODE_MANAGER_ATTEMPT_DIR_NAME).unwrap_err();
 }
 
 #[test]
@@ -260,6 +295,7 @@ fn a_separate_subvolume_or_mount_at_any_level_is_refused() {
     let elsewhere = top.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     chmod(&elsewhere, 0o700);
+    std::fs::write(elsewhere.join("sentinel"), b"").unwrap();
     let target = namespace(&top).join(SANDBOX);
     mount(
         Some(&elsewhere),
@@ -269,9 +305,15 @@ fn a_separate_subvolume_or_mount_at_any_level_is_refused() {
         None::<&str>,
     )
     .unwrap();
-    let result = root.open(&id).map(|_| ());
+    let opened = root.open(&id).map(|_| ());
+    let removed = remove_sandbox(&root, &id);
     umount2(&target, MntFlags::MNT_DETACH).unwrap();
-    refused(result);
+    refused(opened);
+    refused(removed);
+    assert!(
+        elsewhere.join("sentinel").exists(),
+        "cleanup never crossed the mount"
+    );
     root.open(&id).unwrap().attempts.unwrap();
     assert!(remove_sandbox(&root, &id).unwrap());
 }
@@ -325,9 +367,20 @@ fn a_non_root_cache_writer_can_neither_reach_nor_rename_the_namespace() {
     }
     assert!(clone.is_dir());
     root.open(&id).unwrap().attempts.unwrap();
-    // A peer that squats the name first only fails closed.
-    std::fs::remove_dir_all(&ns).unwrap();
-    assert!(peer(&format!("mkdir -m 0700 {}", q(&ns))));
-    refused(root.create(&id));
-    refused(root.open_if_made(&id));
+    // A peer that squats the name first blocks attempt work, but ordinary
+    // work reads it as never made and cleanup leaves it alone.
+    for squat in [
+        format!("mkdir -m 0700 {}", q(&ns)),
+        format!("ln -s {} {}", q(&sandbox_dir), q(&ns)),
+    ] {
+        std::fs::remove_dir_all(&ns)
+            .or_else(|_| std::fs::remove_file(&ns))
+            .unwrap();
+        assert!(peer(&squat), "{squat}");
+        refused(root.create(&id));
+        assert!(root.open(&id).unwrap().attempts.is_none(), "{squat}");
+        assert!(root.open_if_made(&id).unwrap().is_none(), "{squat}");
+        assert!(!remove_sandbox(&root, &id).unwrap(), "{squat}");
+        assert!(std::fs::symlink_metadata(&ns).is_ok(), "{squat}");
+    }
 }

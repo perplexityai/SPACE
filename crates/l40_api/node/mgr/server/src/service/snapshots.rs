@@ -1134,10 +1134,13 @@ impl NodeManagerService {
                     super::commit_exchange::refuse_resident_trial_at(
                         &pplx_space_host_layout::paths::jail_root(&create_id),
                         &super::attempt_namespace::AttemptRoot::node(),
-                        &create_sandbox,
+                        &create_id,
                     )
                 },
                 || {
+                    // A writable trial left in snapshots/ by an older
+                    // node-manager blocks new ones, as it does preparation.
+                    super::launch_source::refuse_pending_trial_at(Path::new(&snapshots_dir))?;
                     super::attempt_namespace::AttemptRoot::node()
                         .create(&create_sandbox)?
                         .attempts

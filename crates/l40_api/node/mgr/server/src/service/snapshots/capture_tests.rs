@@ -114,3 +114,55 @@ fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
     assert_eq!(refused.unwrap_err().message(), "trial");
     assert!(!snapshots.exists(), "nothing was created or published");
 }
+
+/// A plaintext attempt capture goes only to the private namespace, so the
+/// cache peers' `snapshots/` never holds or publishes its name.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn an_attempt_capture_lands_only_in_the_private_namespace() {
+    use super::super::attempt_namespace::AttemptRoot;
+    use super::super::launch_source::{self, AttemptDisk, AttemptDiskState};
+    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+        return;
+    };
+    assert!(nix::unistd::geteuid().is_root());
+    let fixture = tempfile::tempdir_in(root).unwrap();
+    let top = fixture.path().canonicalize().unwrap();
+    let disk = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap();
+    let sandbox_dir = top
+        .join("firecracker/sandboxes")
+        .join(disk.sandbox_id().to_string());
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let sandbox = super::super::trusted_paths::open_directory(&sandbox_dir).unwrap();
+    crate::btrfs::create(&sandbox, "instance".as_ref()).unwrap();
+    std::fs::write(sandbox_dir.join("instance/rootfs.ext4"), b"E0").unwrap();
+    let attempts = AttemptRoot::at(&top);
+    let name = disk.snapshot_name();
+    let snapshots = sandbox_dir.join("snapshots");
+    capture_instance_snapshot(
+        &sandbox_dir.join("instance"),
+        &snapshots,
+        name.as_ref(),
+        true,
+        false,
+        || Ok(()),
+        || Ok(attempts.create(disk.sandbox_id())?.attempts.unwrap()),
+    )
+    .unwrap();
+    assert!(!snapshots.join(&name).exists(), "never in snapshots/");
+    let placed = attempts.attempt_path(disk.sandbox_id(), &name);
+    let dirs = attempts.open(disk.sandbox_id()).unwrap();
+    let state = launch_source::inspect(&dirs, &disk);
+    let clone = super::super::trusted_paths::open_directory(&placed).unwrap();
+    let writable = !crate::btrfs::is_readonly(&clone).unwrap();
+    let ns = dirs.attempts.unwrap();
+    super::super::artifact_fs::remove_at(&ns, name.as_ref()).unwrap();
+    super::super::artifact_fs::remove_at(&sandbox, "instance".as_ref()).unwrap();
+    assert!(writable);
+    assert_eq!(state.unwrap(), AttemptDiskState::Pending);
+}
