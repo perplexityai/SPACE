@@ -1,34 +1,61 @@
 use super::*;
 
+fn endpoint(raw: &str) -> SpaceApiEndpoint {
+    raw.parse().expect("test endpoint is valid")
+}
+
 #[test]
-fn valid_config_passes_validation() {
+fn valid_config_passes_validation_with_lifecycle_off() {
     let cfg = DriverConfig::new(
         PathBuf::from("/tmp/openshell-space.sock"),
-        "https://space.example.invalid".to_owned(),
+        endpoint("https://space.example.invalid"),
     );
     assert_eq!(cfg.validate(), Ok(()));
     assert_eq!(cfg.default_image, DEFAULT_SANDBOX_IMAGE);
-    assert!(cfg.gateway_manages_lifecycle);
+    assert!(!cfg.gateway_manages_lifecycle);
 }
 
 #[test]
 fn empty_socket_path_is_rejected() {
-    let cfg = DriverConfig::new(PathBuf::new(), "http://127.0.0.1:8080".to_owned());
+    let cfg = DriverConfig::new(PathBuf::new(), endpoint("http://127.0.0.1:8080"));
     assert_eq!(cfg.validate(), Err(ConfigError::EmptySocketPath));
 }
 
 #[test]
-fn invalid_space_api_endpoints_are_rejected() {
+fn http_and_https_endpoints_with_a_host_are_accepted() {
+    for good in [
+        "http://127.0.0.1:8080",
+        "https://space.example.invalid",
+        "https://space.example.invalid/base/path",
+        "http://[::1]:8080",
+        "  https://space.example.invalid  ",
+    ] {
+        assert!(
+            SpaceApiEndpoint::parse(good).is_ok(),
+            "expected {good:?} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn endpoints_without_an_http_scheme_or_host_are_rejected() {
     for bad in [
         "",
         "ftp://example.com",
+        "space.example.invalid",
         "https://",
         "https:///path",
+        "https:space.example.invalid",
+        "https://?query",
+        "https://#fragment",
+        "http://:8080",
+        "https://user:secret@",
         "http://a b",
+        "https://\t/path",
+        "https://space.example.invalid\n.internal",
     ] {
-        let cfg = DriverConfig::new(PathBuf::from("/tmp/d.sock"), bad.to_owned());
         assert_eq!(
-            cfg.validate(),
+            SpaceApiEndpoint::parse(bad),
             Err(ConfigError::InvalidSpaceApiEndpoint),
             "expected {bad:?} to be rejected"
         );
@@ -36,10 +63,24 @@ fn invalid_space_api_endpoints_are_rejected() {
 }
 
 #[test]
+fn log_and_debug_forms_omit_userinfo_path_and_query() {
+    let endpoint = endpoint("https://user:secret@space.example.invalid:8443/v1?token=secret");
+    assert_eq!(
+        endpoint.origin_for_log(),
+        "https://space.example.invalid:8443"
+    );
+
+    let cfg = DriverConfig::new(PathBuf::from("/tmp/d.sock"), endpoint);
+    let debug = format!("{cfg:?}");
+    assert!(debug.contains("https://space.example.invalid:8443"));
+    assert!(!debug.contains("secret"), "{debug}");
+}
+
+#[test]
 fn empty_default_image_is_rejected() {
     let mut cfg = DriverConfig::new(
         PathBuf::from("/tmp/d.sock"),
-        "http://127.0.0.1:8080".to_owned(),
+        endpoint("http://127.0.0.1:8080"),
     );
     cfg.default_image = "   ".to_owned();
     assert_eq!(cfg.validate(), Err(ConfigError::EmptyDefaultImage));

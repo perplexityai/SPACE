@@ -1,8 +1,10 @@
 //! gRPC `ComputeDriver` service skeleton for SPACE.
+//! Only capability negotiation, empty inventory and sandbox watches are supported.
 
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use pplx_space_openshell_protocol::openshell::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CreateSandboxRequest,
     CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteWorkspaceRequest,
@@ -14,7 +16,9 @@ use pplx_space_openshell_protocol::openshell::compute::v1::{
     WatchSandboxesRequest, compute_driver_server::ComputeDriver,
 };
 use tokio::sync::broadcast;
-use tokio_stream::Stream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::{Stream, wrappers::BroadcastStream};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::capabilities::{build_capabilities_response, validate_gateway_metadata};
@@ -24,22 +28,24 @@ use crate::config::DriverConfig;
 ///
 /// Implements the `GetCapabilities` handshake and startup inventory/watch RPCs
 /// required for an unmodified upstream OpenShell Gateway to register the
-/// driver. Lifecycle and policy validation RPCs fail closed with
+/// driver. Workspace, sandbox lifecycle and policy validation RPCs fail closed with
 /// `UNIMPLEMENTED` until subsequent driver milestones land.
 #[derive(Debug, Clone)]
 pub struct SpaceComputeDriver {
     config: Arc<DriverConfig>,
     events: broadcast::Sender<WatchSandboxesEvent>,
+    shutdown_token: CancellationToken,
 }
 
 impl SpaceComputeDriver {
     /// Creates a new [`SpaceComputeDriver`] from a validated [`DriverConfig`].
     #[must_use]
-    pub fn new(config: DriverConfig) -> Self {
+    pub fn new(config: DriverConfig, shutdown_token: CancellationToken) -> Self {
         let (events, _) = broadcast::channel(64);
         Self {
             config: Arc::new(config),
             events,
+            shutdown_token,
         }
     }
 
@@ -70,7 +76,7 @@ impl ComputeDriver for SpaceComputeDriver {
 
         tracing::info!(
             driver = %response.driver_name,
-            space_api_endpoint = %self.config.space_api_endpoint,
+            space_api_endpoint = %self.config.space_api_endpoint.origin_for_log(),
             default_image = %response.default_image,
             driver_reports_runtime_readiness = response.driver_reports_runtime_readiness,
             supports_sandbox_authentication = response.supports_sandbox_authentication,
@@ -166,39 +172,47 @@ impl ComputeDriver for SpaceComputeDriver {
         &self,
         _request: Request<WatchSandboxesRequest>,
     ) -> Result<Response<Self::WatchSandboxesStream>, Status> {
-        // Hold the watch stream open so upstream OpenShell Gateway startup
-        // registration succeeds cleanly without tight reconnect loops.
-        let mut rx = self.events.subscribe();
-        let (tx, stream_rx) = tokio::sync::mpsc::channel(16);
-        tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if tx.send(Ok(event)).await.is_err() {
-                            break;
-                        }
+        // The response owns the subscription, so disconnects release it even
+        // when no events arrive. End idle watches before tonic drains the server.
+        let stream = BroadcastStream::new(self.events.subscribe())
+            .take_until(self.shutdown_token.clone().cancelled_owned())
+            .filter_map(|event| async move {
+                match event {
+                    Ok(event) => Some(Ok(event)),
+                    // A lagging watcher resumes at the oldest retained
+                    // observation.
+                    Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "WatchSandboxes subscriber lagged and missed sandbox events"
+                        );
+                        None
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        });
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(stream_rx),
-        )))
+            });
+        Ok(Response::new(Box::pin(stream)))
     }
 
+    // OpenShell Gateway v0.1.13 treats UNIMPLEMENTED as success for both
+    // workspace RPCs (openshell-server/src/compute/mod.rs:1882-1922).
     async fn ensure_workspace(
         &self,
         _request: Request<EnsureWorkspaceRequest>,
     ) -> Result<Response<EnsureWorkspaceResponse>, Status> {
-        Ok(Response::new(EnsureWorkspaceResponse {}))
+        Err(Status::unimplemented(
+            "EnsureWorkspace is not yet implemented in the driver skeleton",
+        ))
     }
 
     async fn delete_workspace(
         &self,
         _request: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
-        Ok(Response::new(DeleteWorkspaceResponse {}))
+        Err(Status::unimplemented(
+            "DeleteWorkspace is not yet implemented in the driver skeleton",
+        ))
     }
 }
+
+#[cfg(test)]
+mod tests;

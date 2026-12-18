@@ -10,6 +10,6 @@ pub mod config;
 pub mod server;
 pub mod service;
 
-pub use config::{ConfigError, DriverConfig};
+pub use config::{ConfigError, DriverConfig, SpaceApiEndpoint};
 pub use server::serve;
 pub use service::SpaceComputeDriver;

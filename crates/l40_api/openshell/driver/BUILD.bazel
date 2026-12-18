@@ -19,12 +19,16 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/openshell/protocol:lib",
+        "@crates//:futures-util-0.3.34",
         "@crates//:serde_json-1.0.157",
+        "@crates//:socket2-0.6.5",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-stream-0.1.19",
+        "@crates//:tokio-util-0.7.19",
         "@crates//:tonic-0.14.6",
         "@crates//:tracing-0.1.44",
+        "@crates//:url-2.5.9",
     ],
 )
 
@@ -39,6 +43,7 @@ space_rust_test(
         "src/server.rs",
         "src/server/tests.rs",
         "src/service.rs",
+        "src/service/tests.rs",
     ],
     aliases = {
         "//crates/l20_domain/openshell/protocol:lib": "pplx_space_openshell_protocol",
@@ -50,14 +55,18 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/openshell/protocol:lib",
+        "@crates//:futures-util-0.3.34",
         "@crates//:hyper-util-0.1.20",
         "@crates//:serde_json-1.0.157",
+        "@crates//:socket2-0.6.5",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-stream-0.1.19",
+        "@crates//:tokio-util-0.7.19",
         "@crates//:tonic-0.14.6",
         "@crates//:tower-0.5.3",
         "@crates//:tracing-0.1.44",
+        "@crates//:url-2.5.9",
     ],
 )

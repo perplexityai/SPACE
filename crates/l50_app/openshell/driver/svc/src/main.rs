@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context;
 use clap::Parser;
 use pplx_space_openshell_driver::config::DEFAULT_SANDBOX_IMAGE;
-use pplx_space_openshell_driver::{DriverConfig, serve};
+use pplx_space_openshell_driver::{DriverConfig, SpaceApiEndpoint, serve};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,7 +19,10 @@ struct Cli {
     socket_path: PathBuf,
 
     /// SPACE native API base URL (e.g. http://127.0.0.1:8080).
-    #[arg(long, env = "SPACE_API_ENDPOINT")]
+    ///
+    /// Kept as text and parsed in `driver_config`, and hidden from `--help`,
+    /// so a URL that carries a credential is never echoed.
+    #[arg(long, env = "SPACE_API_ENDPOINT", hide_env_values = true)]
     space_api_endpoint: String,
 
     /// Default SPACE sandbox template advertised in GetCapabilities.
@@ -29,13 +33,32 @@ struct Cli {
     )]
     default_image: String,
 
-    /// Whether the OpenShell Gateway manages sandbox stop/start across restarts.
+    /// Whether the OpenShell Gateway manages sandbox stop/start across
+    /// restarts. Takes an explicit value: `--gateway-manages-lifecycle=true`.
+    ///
+    /// Leave this off until the driver implements StartSandbox and
+    /// StopSandbox: with it on, the Gateway calls both across its own restarts
+    /// and records a failed start against the sandbox.
     #[arg(
         long,
         env = "OPENSHELL_GATEWAY_MANAGES_LIFECYCLE",
-        default_value_t = true
+        action = clap::ArgAction::Set,
+        default_value_t = false
     )]
     gateway_manages_lifecycle: bool,
+}
+
+fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
+    let space_api_endpoint = cli
+        .space_api_endpoint
+        .parse::<SpaceApiEndpoint>()
+        .context("invalid --space-api-endpoint / SPACE_API_ENDPOINT")?;
+    Ok(DriverConfig {
+        socket_path: cli.socket_path,
+        space_api_endpoint,
+        default_image: cli.default_image,
+        gateway_manages_lifecycle: cli.gateway_manages_lifecycle,
+    })
 }
 
 #[tokio::main]
@@ -47,38 +70,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    let config = DriverConfig {
-        socket_path: cli.socket_path,
-        space_api_endpoint: cli.space_api_endpoint,
-        default_image: cli.default_image,
-        gateway_manages_lifecycle: cli.gateway_manages_lifecycle,
-    };
+    let config = driver_config(Cli::parse())?;
 
-    serve(config, shutdown_signal()).await?;
+    // Installs the SIGINT and SIGTERM handlers before the driver starts serving.
+    let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
+    serve(config, shutdown_token).await?;
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
-    tracing::info!("received shutdown signal; stopping SPACE OpenShell driver");
-}
+#[cfg(test)]
+mod tests;
