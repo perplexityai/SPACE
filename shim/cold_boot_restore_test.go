@@ -18,7 +18,7 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 
 	t.Run("sets target and blocking for suspend-cold-boot checkpoint", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: attempt}
-		if err := applyColdBootRestoreRequest(req, ptr(target)); err != nil {
+		if err := applyColdBootRestoreRequest(req, ptr(target), ""); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if req.ColdBootTargetEnvironment == nil || *req.ColdBootTargetEnvironment != target {
@@ -31,7 +31,21 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 
 	t.Run("rejects suspend-cold-boot without target", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: attempt}
-		err := applyColdBootRestoreRequest(req, nil)
+		err := applyColdBootRestoreRequest(req, nil, "")
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("got code %v (err=%v), want InvalidArgument", status.Code(err), err)
+		}
+		if req.Blocking {
+			t.Fatalf("a refused request must keep Blocking=false")
+		}
+		if req.ColdBootTargetEnvironment != nil {
+			t.Fatalf("a refused request must not carry the target")
+		}
+	})
+
+	t.Run("rejects suspend-cold-boot with conflicting stopped materialization artifact", func(t *testing.T) {
+		req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: attempt}
+		err := applyColdBootRestoreRequest(req, ptr(target), "019f8000-0000-7000-8000-000000000001")
 		if status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("got code %v (err=%v), want InvalidArgument", status.Code(err), err)
 		}
@@ -49,7 +63,7 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 			"no attempt in route": {RouteGeneration: ptr(uint64(3))},
 		} {
 			req := &pb.StartRequest{Checkpoint: ptr(suspendColdBootCheckpoint), RouteIdentity: route}
-			err := applyColdBootRestoreRequest(req, ptr(target))
+			err := applyColdBootRestoreRequest(req, ptr(target), "")
 			if status.Code(err) != codes.InvalidArgument {
 				t.Fatalf("%s: got code %v (err=%v), want InvalidArgument", name, status.Code(err), err)
 			}
@@ -64,7 +78,7 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 
 	t.Run("rejects stray target on ordinary suspend checkpoint", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr("suspend"), RouteIdentity: attempt}
-		err := applyColdBootRestoreRequest(req, ptr(target))
+		err := applyColdBootRestoreRequest(req, ptr(target), "")
 		if status.Code(err) != codes.InvalidArgument {
 			t.Fatalf("got code %v (err=%v), want InvalidArgument", status.Code(err), err)
 		}
@@ -78,7 +92,7 @@ func TestApplyColdBootRestoreRequest(t *testing.T) {
 
 	t.Run("leaves ordinary suspend untouched without target", func(t *testing.T) {
 		req := &pb.StartRequest{Checkpoint: ptr("suspend")}
-		if err := applyColdBootRestoreRequest(req, nil); err != nil {
+		if err := applyColdBootRestoreRequest(req, nil, ""); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if req.Blocking {
