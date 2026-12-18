@@ -795,6 +795,7 @@ mod commit_exchange;
 mod control;
 mod disk;
 pub(crate) mod disk_io_ceiling;
+mod encrypted_attempt;
 mod encrypted_volumes;
 mod endpoint_attestation;
 mod execution_fence;

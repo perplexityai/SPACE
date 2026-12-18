@@ -43,9 +43,19 @@ pub(super) fn jail_rootfs_at(root: &Path) -> Result<Option<FileIdentity>, Status
         return Ok(None);
     }
     match trusted_paths::open_directory(root) {
-        Ok(jail) => file_identity(&jail, ROOTFS),
+        Ok(jail) => booted_identity(&jail),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// The jail rootfs's identity. A bound encrypted composite stands for the
+/// origin file it reads ([`super::encrypted_attempt::booted_identity`]).
+fn booted_identity(jail: &File) -> Result<Option<FileIdentity>, Status> {
+    match nix::sys::stat::fstatat(jail, ROOTFS, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => super::encrypted_attempt::booted_identity(&stat).map(Some),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(artifact_fs::error(std::io::Error::from(errno))),
     }
 }
 
@@ -185,6 +195,45 @@ pub(super) struct CheckedSnapshot {
     identity: Option<(u64, u64)>,
 }
 
+enum BootedFiles {
+    /// A single bound rootfs file (plaintext bind mount or unresolved block node).
+    File(FileIdentity),
+    /// A resolved encrypted composite: both its origin and COW backing files.
+    Composite(super::encrypted_attempt::Backings),
+}
+
+impl BootedFiles {
+    fn matches_snapshot(&self, snapshot: &File) -> Result<bool, Status> {
+        match self {
+            Self::File(identity) => Ok(file_identity(snapshot, ROOTFS)? == Some(*identity)),
+            Self::Composite(backings) => backings.matches_snapshot(snapshot),
+        }
+    }
+}
+
+fn read_booted_files(root: &Path) -> Result<Option<BootedFiles>, Status> {
+    if !root.try_exists().map_err(artifact_fs::error)? {
+        return Ok(None);
+    }
+    let jail = match trusted_paths::open_directory(root) {
+        Ok(jail) => jail,
+        Err(error) if error.code() == tonic::Code::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let stat =
+        match nix::sys::stat::fstatat(&jail, ROOTFS, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(errno) => return Err(artifact_fs::error(std::io::Error::from(errno))),
+        };
+    Ok(Some(
+        match super::encrypted_attempt::booted_composite(&stat)? {
+            Some(backings) => BootedFiles::Composite(backings),
+            None => BootedFiles::File((stat.st_dev, stat.st_ino)),
+        },
+    ))
+}
+
 /// Refuse to delete a snapshot whose rootfs the sandbox's VM is running on.
 /// btrfs deletes a subvolume even while a file in it is bind-mounted, which
 /// would orphan the running disk. The checked directory is returned so the
@@ -193,16 +242,19 @@ pub(super) fn refuse_if_booted(
     sandbox_id: &str,
     snapshot_dir: &Path,
 ) -> Result<Option<CheckedSnapshot>, Status> {
-    refuse_if_booted_from(jail_rootfs(sandbox_id)?, snapshot_dir)
+    refuse_if_booted_from(
+        read_booted_files(&pplx_space_host_layout::paths::jail_root(sandbox_id))?,
+        snapshot_dir,
+    )
 }
 
 fn refuse_if_booted_from(
-    booted: Option<FileIdentity>,
+    booted: Option<BootedFiles>,
     snapshot_dir: &Path,
 ) -> Result<Option<CheckedSnapshot>, Status> {
-    if booted.is_none() {
+    let Some(booted) = booted else {
         return Ok(None);
-    }
+    };
     let snapshot = match trusted_paths::open_directory(snapshot_dir) {
         Ok(snapshot) => snapshot,
         Err(error) if error.code() == tonic::Code::NotFound => {
@@ -213,7 +265,7 @@ fn refuse_if_booted_from(
         }
         Err(error) => return Err(error),
     };
-    if file_identity(&snapshot, ROOTFS)? == booted {
+    if booted.matches_snapshot(&snapshot)? {
         return Err(Status::failed_precondition(
             "the running VM boots from this snapshot; commit or stop it first",
         ));
@@ -233,7 +285,7 @@ pub(super) fn delete_unless_booted(
     snapshot: &Path,
     delete: impl FnOnce(&Path) -> Result<bool, Status>,
 ) -> Result<bool, Status> {
-    let checked = refuse_if_booted_from(jail_rootfs_at(jail)?, snapshot)?;
+    let checked = refuse_if_booted_from(read_booted_files(jail)?, snapshot)?;
     if !snapshot.try_exists().map_err(artifact_fs::error)? {
         return Ok(false);
     }
