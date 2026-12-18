@@ -230,6 +230,6 @@ jobs:
           name: bazel-kind-direct-diagnostics-${{ matrix.shard }}-${{ github.run_attempt }}
           if-no-files-found: ignore
           path: |
-            bazel-profiles/
+            bazel-profiles/*.profile.gz
             bazel-testlogs/bazel/systemtest/kind_direct_smoke_test/
             bazel-kind-diagnostics/

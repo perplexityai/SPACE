@@ -141,7 +141,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-profiles-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
-          path: bazel-profiles/
+          path: bazel-profiles/*.profile.gz
           retention-days: 7
           if-no-files-found: ignore
 
@@ -220,6 +220,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bazel-profiles-privileged-btrfs-${{ github.run_id }}-${{ github.run_attempt }}
-          path: bazel-profiles/
+          path: bazel-profiles/*.profile.gz
           retention-days: 7
           if-no-files-found: ignore
