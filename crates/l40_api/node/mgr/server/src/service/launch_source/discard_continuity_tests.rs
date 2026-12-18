@@ -718,6 +718,7 @@ mod privileged_btrfs {
     use tonic::Code;
 
     use super::{ATTEMPT, SIMULATED_SUPERVISOR_FAILURE, TestCtx, finish_err_exact};
+    use crate::device_backing::tests::btrfs_fixture_dir;
     use crate::proto::{AttemptDiskState, InspectAttemptDiskRequest};
     use crate::service::artifact_fs::{self, btrfs};
     use crate::service::commit_exchange::{
@@ -734,48 +735,6 @@ mod privileged_btrfs {
         identity: FileIdentity,
         dir_owner_mode: (u32, u32, u32),
         rootfs_owner_mode: (u32, u32, u32),
-    }
-
-    /// Resolves the disposable btrfs fixture root for privileged tests:
-    /// checks root first, prefers `SPACE_NODEMGR_TEST_BTRFS_DIR` and falls
-    /// back to `SPACE_NOCOW_TEST_BTRFS_DIR`, verifies the resolved directory
-    /// is on btrfs (`BTRFS_SUPER_MAGIC`, failing closed whether `REQUIRE` is
-    /// set or not), and honors `SPACE_CI_REQUIRE_TEST_PRIVILEGE` when neither
-    /// env var is set.
-    fn btrfs_fixture_dir() -> Option<PathBuf> {
-        if !pplx_space_test_env::root_or_skip("run privileged attempt-disk continuity tests") {
-            return None;
-        }
-        let picked = ["SPACE_NODEMGR_TEST_BTRFS_DIR", "SPACE_NOCOW_TEST_BTRFS_DIR"]
-            .into_iter()
-            .find_map(|var| {
-                std::env::var_os(var)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| (var, PathBuf::from(value)))
-            });
-        let Some((var, root)) = picked else {
-            let required = std::env::var_os(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE)
-                .is_some_and(|value| !value.is_empty() && value != "0");
-            assert!(
-                !required,
-                "CI must provide SPACE_NODEMGR_TEST_BTRFS_DIR or SPACE_NOCOW_TEST_BTRFS_DIR when {} is set",
-                pplx_space_test_env::REQUIRE_TEST_PRIVILEGE,
-            );
-            eprintln!(
-                "SKIPPED: set SPACE_NODEMGR_TEST_BTRFS_DIR or SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs dir"
-            );
-            return None;
-        };
-        let fs_type = nix::sys::statfs::statfs(&root)
-            .unwrap_or_else(|err| panic!("statfs {var}={}: {err}", root.display()))
-            .filesystem_type();
-        assert_eq!(
-            fs_type,
-            nix::sys::statfs::BTRFS_SUPER_MAGIC,
-            "{var}={} is not on btrfs (f_type={fs_type:?}, expected BTRFS_SUPER_MAGIC)",
-            root.display(),
-        );
-        Some(root)
     }
 
     /// Runs `body` inside a private mount namespace where `/space/cache` is
