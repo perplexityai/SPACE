@@ -2160,6 +2160,42 @@ async fn a_clear_without_a_hint_whose_row_came_to_inherit_while_it_waited_goes_t
     drain_service_tasks(&service).await;
 }
 
+/// A request Sandbox Manager rejects by itself is rejected before the
+/// template lookup, so a Template Manager failure can't answer for it.
+#[tokio::test]
+async fn a_request_rejected_locally_is_rejected_before_the_template_lookup() {
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::refusing(tonic::Status::unavailable(
+            "template-manager is restarting",
+        )),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+
+    let mut both = inherit_expecting(&id, Egress::Allow, 5);
+    both.get_mut().policy = Some(wire_policy(Egress::Deny));
+    let error = service
+        .set_network_policy(both)
+        .await
+        .expect_err("an override and inheritance together are invalid");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+
+    crate::db::set_pool_template(&service.db_conn().unwrap(), &id, Some("seed")).unwrap();
+    let mut sync = inherit_expecting(&id, Egress::Allow, 5);
+    sync.get_mut().sync_to_gateway = true;
+    let error = service
+        .set_network_policy(sync)
+        .await
+        .expect_err("a pool member takes no synchronous update");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        !pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+
+    assert!(template_manager.lookups().is_empty());
+    drain_service_tasks(&service).await;
+}
+
 /// A cluster clear at the generation of the cluster override it would clear
 /// conflicts with it however the template default turns out, so it is
 /// answered without waiting on Template Manager.

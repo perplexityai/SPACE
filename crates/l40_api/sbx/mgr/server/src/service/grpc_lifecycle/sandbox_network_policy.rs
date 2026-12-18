@@ -61,6 +61,25 @@ fn update_checks_template_default(
         && !crate::service::auth_lookup::sandbox_is_orphaned(sandbox)
 }
 
+/// Reject a synchronous refresh for a pool member before any DB mutation or
+/// template lookup. Pool members (pre-adoption) intentionally run with no
+/// network identity — the reconciler installs no_identity and the async
+/// enqueue guard excludes pool_template-set sandboxes. A synchronous refresh
+/// would bypass that and push a real policy to the gateway before adoption.
+/// Validating before the policy-override write keeps a rejected request from
+/// leaving behind mutated desired-policy state.
+fn refuse_synchronous_update_of_pool_member(
+    sandbox: &crate::db::SandboxRow,
+    req: &SetNetworkPolicyRequest,
+) -> Result<(), Status> {
+    if req.sync_to_gateway && SandboxManagerService::sandbox_is_pool_member(sandbox) {
+        return Err(Status::failed_precondition(
+            "synchronous network policy update is not valid for a pool member; adopt the sandbox first",
+        ));
+    }
+    Ok(())
+}
+
 impl SandboxManagerService {
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
@@ -140,6 +159,9 @@ impl SandboxManagerService {
         let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
+        let policy_override =
+            network_policy_override_from_set_request(req.inherit_template, req.policy.as_ref())?;
+        refuse_synchronous_update_of_pool_member(&sandbox, req)?;
         // The template check can wait on Template Manager, so it runs before
         // the wake lock instead of holding back a wake. Only the checked
         // default crosses into the locked section, which decides the update
@@ -175,20 +197,9 @@ impl SandboxManagerService {
         // Re-read under the lock: an in-flight wake we queued behind may have
         // changed the sandbox state or policy while we waited to acquire it.
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
-        // Reject a synchronous refresh for a pool member up front, before any DB
-        // mutation. Pool members (pre-adoption) intentionally run with no network
-        // identity — the reconciler installs no_identity and the async enqueue
-        // guard excludes pool_template-set sandboxes. A synchronous refresh would
-        // bypass that and push a real policy to the gateway before adoption.
-        // Validating here (rather than after the policy-override write) keeps a
-        // rejected request from leaving behind mutated desired-policy state.
-        if req.sync_to_gateway && Self::sandbox_is_pool_member(&sandbox) {
-            return Err(Status::failed_precondition(
-                "synchronous network policy update is not valid for a pool member; adopt the sandbox first",
-            ));
-        }
-        let policy_override =
-            network_policy_override_from_set_request(req.inherit_template, req.policy.as_ref())?;
+        // A failed adoption can put a claimed donor back in the pool while the
+        // update waited.
+        refuse_synchronous_update_of_pool_member(&sandbox, req)?;
         let publish_node_state = !should_skip_node_publish(&request);
         let checked_template_default =
             if update_checks_template_default(&sandbox, req, requested_authority) {
