@@ -203,3 +203,27 @@ fn instance_replacement_waits_for_a_legacy_trial() {
     let error = refuse_instance_replacement_during_trial(&root, &sandbox, SANDBOX).unwrap_err();
     assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
 }
+
+#[test]
+fn instance_mutation_waits_for_a_trial_even_without_the_sandbox_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let root = AttemptRoot::at(&top);
+    let sandbox_dir = top.join("sandbox");
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    // No sandbox directory and no namespace pass, as does a non-canonical id.
+    refuse_pending_trial_for(&root, &sandbox_dir, SANDBOX).unwrap();
+    refuse_pending_trial_for(&root, &sandbox_dir, "not-a-sandbox").unwrap();
+    // A trial left in the namespace refuses though its sandbox directory is
+    // gone, so delete or receive can't strand it.
+    std::fs::create_dir_all(top.join("firecracker/sandboxes").join(SANDBOX)).unwrap();
+    root.create(disk.sandbox_id()).unwrap();
+    std::fs::create_dir(root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())).unwrap();
+    let error = refuse_pending_trial_for(&root, &sandbox_dir, SANDBOX).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    // A legacy trial under the sandbox's `snapshots/` refuses as well.
+    let legacy = AttemptRoot::at(&top.join("elsewhere"));
+    std::fs::create_dir_all(sandbox_dir.join("snapshots").join(disk.snapshot_name())).unwrap();
+    let error = refuse_pending_trial_for(&legacy, &sandbox_dir, SANDBOX).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+}

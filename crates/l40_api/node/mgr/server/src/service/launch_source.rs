@@ -372,21 +372,34 @@ fn refuse_legacy_trial_clones(sandbox: &File) -> Result<(), Status> {
 /// An ordinary preparation rewrites the sandbox's shared VM config, so it's
 /// refused while a trial clone is pending: the trial's launch would read it.
 pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status> {
-    let snapshots = format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR);
-    // Attempt disks exist only under canonical ids.
-    let sandbox = trusted_paths::canonical_sandbox_id(sandbox_id).ok();
+    let sandbox_id = sandbox_id.to_owned();
     tokio::task::spawn_blocking(move || {
-        refuse_pending_trial_at(snapshots.as_ref())?;
-        let Some(sandbox) = sandbox else {
-            return Ok(());
-        };
-        match AttemptRoot::node().open_if_made(&sandbox)? {
-            Some(attempts) => refuse_trial_clones_except(&attempts, None),
-            None => Ok(()),
-        }
+        let root = AttemptRoot::node();
+        refuse_pending_trial_for(&root, &root.sandbox_path(&sandbox_id), &sandbox_id)
     })
     .await
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
+}
+
+/// Refuse a pending trial under `sandbox_root`'s `snapshots/` or in the
+/// sandbox's namespace level, which holds it even when `sandbox_root` is gone.
+/// Canonical execution mutations of `instance/` refuse with it too, since
+/// creating, receiving or deleting `instance/` under a trial would leave the
+/// trial unsettleable, as rollback and restore would.
+pub(super) fn refuse_pending_trial_for(
+    root: &AttemptRoot,
+    sandbox_root: &std::path::Path,
+    sandbox_id: &str,
+) -> Result<(), Status> {
+    refuse_pending_trial_at(&sandbox_root.join(SNAPSHOTS))?;
+    // Attempt disks exist only under canonical ids.
+    let Ok(sandbox) = trusted_paths::canonical_sandbox_id(sandbox_id) else {
+        return Ok(());
+    };
+    match root.open_if_made(&sandbox)? {
+        Some(attempts) => refuse_trial_clones_except(&attempts, None),
+        None => Ok(()),
+    }
 }
 
 /// Refuse a pending trial in `sandbox`'s namespace level other than `own`,

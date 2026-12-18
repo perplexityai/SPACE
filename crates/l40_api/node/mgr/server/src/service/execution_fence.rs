@@ -118,7 +118,14 @@ impl NodeManagerService {
                 let sandbox_id = sandbox_id.to_owned();
                 self.off_runtime("verify stopped instance owner", move || {
                     require_stopped_instance(&sandbox_id)?;
-                    Ok(PathBuf::from(CACHE_DIR).join(sandbox_id))
+                    let root = super::attempt_namespace::AttemptRoot::node();
+                    let sandbox_root = root.sandbox_path(&sandbox_id);
+                    super::launch_source::refuse_pending_trial_for(
+                        &root,
+                        &sandbox_root,
+                        &sandbox_id,
+                    )?;
+                    Ok(sandbox_root)
                 })
                 .await
             }
