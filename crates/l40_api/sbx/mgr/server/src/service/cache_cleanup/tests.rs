@@ -401,6 +401,53 @@ async fn row_cleanup_retires_policy_only_after_identity_is_deleted() {
     }
 }
 
+/// Retiring a sandbox's registrations ends a clear pending for it, so the
+/// clear never finishes on a replacement with the same id.
+#[tokio::test(start_paused = true)]
+async fn registration_retirement_ends_a_pending_clear() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let template_manager = crate::template_resolver::fake::FakeTemplateResolver::refusing(
+        Status::unavailable("template-manager is slow"),
+    )
+    .delayed(Duration::from_secs(60));
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            template_resolver: std::sync::Arc::new(template_manager),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let hint = crate::service::network_policy::EffectiveNetworkPolicy::new(
+        pplx_space_net_common::NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .require_hint_fetched_since_attempt(
+            "seed",
+            &hint,
+            &id,
+            "clear",
+            None,
+            Some(Box::new(|_| Box::pin(async {}))),
+        )
+        .await
+        .expect_err("the attempt outlasts the wait");
+    let tasks = service.task_tracker.len();
+
+    let retire = service
+        .try_registration_retirement(&id)
+        .expect("no registry is busy");
+    retire();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(service.task_tracker.len(), tasks - 1);
+}
+
 #[tokio::test]
 async fn inventory_retires_registries_atomically_and_retries_busy_registrations() {
     let conn = crate::db::test_conn();

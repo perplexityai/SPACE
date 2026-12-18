@@ -684,7 +684,7 @@ pub(crate) mod service_tests {
         assert_eq!(adopt.route_identity, Some(route_identity));
     }
 
-    fn insert_pool_donor(conn: &crate::db::Connection, sandbox_id: SandboxId) {
+    pub(crate) fn insert_pool_donor(conn: &crate::db::Connection, sandbox_id: SandboxId) {
         let sandbox_id_string = sandbox_id.to_string();
         let uuid8 = SandboxRuntimeLabel::from_sandbox_id(sandbox_id);
         crate::db::insert_sandbox(
@@ -714,7 +714,7 @@ pub(crate) mod service_tests {
         .unwrap();
     }
 
-    fn pool_adoption_request(
+    pub(crate) fn pool_adoption_request(
         route_identity: Option<crate::proto::SpaceApiRouteIdentity>,
     ) -> AdoptPoolSandboxRequest {
         AdoptPoolSandboxRequest {

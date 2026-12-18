@@ -1701,19 +1701,27 @@ fn fake_template_manager_serving(
     egress: Egress,
     generation: u64,
 ) -> crate::template_resolver::fake::FakeTemplateResolver {
-    let policy = wire_policy(egress);
     crate::template_resolver::fake::FakeTemplateResolver::new(move || {
-        let mut response =
-            tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
-                network_policy: Some(policy.clone()),
-                network_policy_generation: generation,
-                network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
-                ..Default::default()
-            });
-        pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
-            .receipt(&mut response);
-        Ok(response)
+        Ok(template_manager_answer(egress, generation))
     })
+}
+
+/// Template Manager's answer serving `egress` as the cluster's default at
+/// `generation`.
+fn template_manager_answer(
+    egress: Egress,
+    generation: u64,
+) -> tonic::Response<pplx_space_template_mgr_client::proto::GetTemplateResponse> {
+    let mut response =
+        tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+            network_policy: Some(wire_policy(egress)),
+            network_policy_generation: generation,
+            network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+            ..Default::default()
+        });
+    pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+        .receipt(&mut response);
+    response
 }
 
 /// A sandbox with a cluster override, on a Sandbox Manager that cached the
@@ -1853,8 +1861,6 @@ async fn override_gone_within(
 #[tokio::test(start_paused = true)]
 async fn a_slow_template_lookup_lets_the_override_go_when_it_completes() {
     use std::time::Duration;
-    // The last outlasts the window a clear's attempts are kept between
-    // retries.
     for lookup in [
         Duration::from_secs(6),
         Duration::from_secs(40),
@@ -1933,12 +1939,76 @@ async fn a_synchronous_clear_whose_wait_ran_out_is_left_to_its_caller() {
     drain_service_tasks(&service).await;
 }
 
-/// The override goes with the default its lookup fetched when that lookup
-/// completes. A retry long after, once Template Manager's owner has changed
-/// and before the change's notification arrives, takes a lookup of its own
-/// and never answers with the replaced default.
+/// A retry takes only a default fetched after it began. A lookup an earlier
+/// attempt started can complete before an owner change whose notification
+/// hasn't arrived, so a retry after the change waits for a lookup of its own
+/// rather than clearing the override with the replaced default. A synchronous
+/// caller's clear has no background finish to go first.
 #[tokio::test(start_paused = true)]
-async fn a_retry_after_the_owner_changed_never_answers_with_the_replaced_default() {
+async fn a_retry_never_takes_a_default_fetched_before_it_began() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let owner_changed = Arc::new(AtomicBool::new(false));
+    let changed = Arc::clone(&owner_changed);
+    let template_manager = Arc::new(
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            let (egress, generation, authority) = if changed.load(Ordering::SeqCst) {
+                (Egress::Deny, 8, policy_proto::PolicyAuthority::Local)
+            } else {
+                (Egress::Allow, 5, policy_proto::PolicyAuthority::Cluster)
+            };
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(wire_policy(egress)),
+                    network_policy_generation: generation,
+                    network_policy_authority: authority as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+        .delayed(Duration::from_secs(6)),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let synchronous_clear = || {
+        let mut request = inherit_expecting(&id, Egress::Allow, 5);
+        request.get_mut().sync_to_gateway = true;
+        request
+    };
+
+    service
+        .set_network_policy(synchronous_clear())
+        .await
+        .expect_err("the first attempt outlasts the wait");
+    // Its lookup completes with the cluster allow, and then the owner
+    // replaces it with a locally owned deny.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    owner_changed.store(true, Ordering::SeqCst);
+    let status = service
+        .set_network_policy(synchronous_clear())
+        .await
+        .expect_err("the retry waits for a lookup of its own");
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "{status}");
+    // The retry's own lookup answers with the locally owned deny.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    assert_eq!(template_manager.lookups().len(), 2);
+    drain_service_tasks(&service).await;
+}
+
+/// The override goes with the default its lookup fetched when that lookup
+/// completes. The sandbox then inherits, and an update sent for it again
+/// checks the cached default, as for any inheriting sandbox. After an owner
+/// change whose notification hasn't arrived, it answers with the cached
+/// default until the 30-second TTL ends that entry, and then takes a lookup of
+/// its own.
+#[tokio::test(start_paused = true)]
+async fn an_inheriting_sandbox_answers_with_the_cached_default_until_it_expires() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     let owner_changed = Arc::new(AtomicBool::new(false));
@@ -1970,9 +2040,18 @@ async fn a_retry_after_the_owner_changed_never_answers_with_the_replaced_default
         .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
         .await
         .expect_err("the first attempt outlasts the wait");
-    tokio::time::sleep_until(started + Duration::from_secs(59)).await;
+    assert!(override_gone_within(&service, &id, Duration::from_secs(2)).await);
+    // The default cached at six seconds is still fresh.
+    tokio::time::sleep_until(started + Duration::from_secs(20)).await;
     owner_changed.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let cached = service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
+        .await
+        .expect("the cached default answers")
+        .into_inner();
+    assert_eq!(cached.effective_generation, 7);
+    assert_eq!(template_manager.lookups().len(), 1);
+    tokio::time::sleep_until(started + Duration::from_secs(60)).await;
 
     let mut answered = None;
     for _ in 0..10 {
@@ -1998,12 +2077,216 @@ async fn a_retry_after_the_owner_changed_never_answers_with_the_replaced_default
     drain_service_tasks(&service).await;
 }
 
+/// A finish whose lookup is in but which is waiting for the sandbox's wake
+/// lock still ends with its attempt, rather than keeping its place in the
+/// queue until the lock lets it be refused.
+#[tokio::test(start_paused = true)]
+async fn a_finish_waiting_for_the_wake_lock_ends_with_its_attempt() {
+    use std::time::Duration;
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(6)));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the attempt outlasts the wait");
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let held = wake_lock.lock().await;
+    // The lookup completes, and the finish waits for the wake lock.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let tasks = service.task_tracker.len();
+
+    service.template_network_policies.forget_clear(&id);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(
+        service.task_tracker.len(),
+        tasks - 1,
+        "the finish still waits for the wake lock"
+    );
+    drop(held);
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_some()
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// A finish whose default a change notification cleared, and whose lookup
+/// another one then ended, takes the one more lookup any update gets and
+/// finishes the clear.
+#[tokio::test(start_paused = true)]
+async fn a_finish_takes_one_more_lookup_after_a_change_ends_one() {
+    use std::time::Duration;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5)
+            .delayed_each(vec![Duration::from_secs(6), Duration::from_secs(2)]),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the attempt outlasts the wait");
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let held = wake_lock.lock().await;
+    // The lookup completes, and the finish waits for the wake lock.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let template = service.lookup_sandbox(&id).unwrap().template;
+    let policies = &service.template_network_policies;
+    policies.invalidate(&template).await;
+    drop(held);
+    // The update's lookup starts, and a change ends it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    policies.invalidate(&template).await;
+
+    assert!(override_gone_within(&service, &id, Duration::from_secs(2)).await);
+    drain_service_tasks(&service).await;
+}
+
+/// A clear pending for a pool donor ends when an adoption commits, even one
+/// that writes the values the donor already has: the adoption is newer
+/// intent.
+#[tokio::test(start_paused = true)]
+async fn a_pending_clear_never_finishes_after_a_pool_adoption() {
+    use crate::service::tests::service_tests::{insert_pool_donor, pool_adoption_request};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5).delayed_each(vec![Duration::from_secs(6)]),
+    );
+    let conn = crate::db::test_conn();
+    let donor = SandboxId::new();
+    insert_pool_donor(&conn, donor);
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            template_resolver: template_manager,
+            ..SandboxManagerServiceOptions::for_test()
+        },
+    );
+    let finished = Arc::new(AtomicBool::new(false));
+    let finish: crate::service::network_policy::FinishClear = {
+        let finished = finished.clone();
+        Box::new(move |_| {
+            Box::pin(async move {
+                finished.store(true, Ordering::SeqCst);
+            })
+        })
+    };
+    let hint = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Allow),
+        5,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .require_hint_fetched_since_attempt(
+            "seed",
+            &hint,
+            &donor.to_string(),
+            "clear",
+            None,
+            Some(finish),
+        )
+        .await
+        .expect_err("the attempt outlasts the wait");
+
+    service
+        .adopt_pool_sandbox(internal_request(pool_adoption_request(None)))
+        .await
+        .expect("the donor is adopted");
+    // The clear's lookup completes.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert!(!finished.load(Ordering::SeqCst));
+    drain_service_tasks(&service).await;
+}
+
+/// A clear pending for a sandbox ends when its row is retired, so it never
+/// finishes on a replacement with the same id, even one with the same
+/// template and an override at the same generation.
+#[tokio::test(start_paused = true)]
+async fn a_pending_clear_never_finishes_on_a_replacement_sandbox() {
+    use std::time::Duration;
+    let lookup = Duration::from_secs(6);
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the attempt outlasts the wait");
+
+    {
+        let db = service.db_conn().unwrap();
+        crate::db::delete_sandbox(&db, &id).unwrap();
+        service.retire_absent_sandbox_policy(&db, &id).unwrap();
+        insert_test_sandbox(&db, &id, SandboxState::Stopped);
+        crate::db::set_network_policy_fields(
+            &db,
+            &id,
+            Some(&NetworkPolicyV1::deny_all()),
+            2,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+    }
+
+    assert!(!override_gone_within(&service, &id, lookup).await);
+    assert_eq!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_generation,
+        2
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// Writing the local override a sandbox already has is newer intent than a
+/// local clear sent before it, so that clear doesn't finish over it, though
+/// the store leaves the row as it was.
+#[tokio::test(start_paused = true)]
+async fn a_local_override_written_again_ends_a_pending_local_clear() {
+    use std::time::Duration;
+    let lookup = Duration::from_secs(6);
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(lookup));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let local = policy_proto::PolicyAuthority::Local as i32;
+    let local_deny = || set_policy_request(&id, Some(Egress::Deny), false, 0, local);
+    service
+        .set_network_policy(local_deny())
+        .await
+        .expect("a locally owned override");
+    let mut clear = inherit_expecting(&id, Egress::Allow, 5);
+    clear.get_mut().authority = local;
+    clear.get_mut().policy_generation = 0;
+    service
+        .set_network_policy(clear)
+        .await
+        .expect_err("the clear outlasts the wait");
+
+    service
+        .set_network_policy(local_deny())
+        .await
+        .expect("the same local override again");
+
+    assert!(!override_gone_within(&service, &id, lookup).await);
+    drain_service_tasks(&service).await;
+}
+
 /// A clear that timed out is finished only while the row is the one it found.
 /// After an override written since, through SetNetworkPolicy or by another
 /// writer such as pool adoption, its lookup completing leaves that override,
 /// and the same clear sent again takes a default fetched after it began:
 /// Template Manager's owner may have changed in between without a
-/// notification having arrived.
+/// notification having arrived. It lets the override go when that lookup
+/// completes.
 #[tokio::test(start_paused = true)]
 async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2085,10 +2368,14 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
             .set_network_policy(clear())
             .await
             .expect_err("the later clear waits for a lookup of its own");
+        assert!(
+            override_gone_within(&service, &id, std::time::Duration::from_secs(2)).await,
+            "{case}: its own lookup lets the override go"
+        );
         let response = service
             .set_network_policy(clear())
             .await
-            .expect("its own lookup lets the override go")
+            .expect("the sandbox inherits the new default")
             .into_inner();
 
         assert_eq!(response.effective_generation, 6, "{case}");
@@ -2167,11 +2454,11 @@ async fn a_clear_after_a_local_override_written_away_and_back_takes_its_own_look
         .set_network_policy(clear())
         .await
         .expect_err("the later clear waits for a lookup of its own");
-    service
-        .set_network_policy(clear())
-        .await
-        .expect("its own lookup lets the override go");
 
+    assert!(
+        override_gone_within(&service, &id, std::time::Duration::from_secs(2)).await,
+        "its own lookup lets the override go"
+    );
     assert_eq!(template_manager.lookups().len(), 2);
     drain_service_tasks(&service).await;
 }

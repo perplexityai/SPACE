@@ -1588,6 +1588,7 @@ impl SandboxManagerService {
             scheduler();
             self.auto_lifecycle.remove_sandbox(&sandbox_id);
             self.network_policy_reconcile_queue.retire(&sandbox_id);
+            self.template_network_policies.forget_clear(&sandbox_id);
         })
     }
 
@@ -1606,6 +1607,8 @@ impl SandboxManagerService {
         // same-ID insertion and its new policy obligation.
         if !crate::db::read::sandbox_view(db, sandbox_id).exists()? {
             self.network_policy_reconcile_queue.retire(sandbox_id);
+            // A clear pending for this row mustn't finish on a replacement.
+            self.template_network_policies.forget_clear(sandbox_id);
         }
         Ok(())
     }

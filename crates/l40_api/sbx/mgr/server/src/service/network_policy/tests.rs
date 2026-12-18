@@ -539,11 +539,11 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
     cache.task_tracker.wait().await;
 }
 
-/// Clear attempts keep at most as many sandboxes as the cache keeps
-/// templates, dropping the one attempted longest ago, and an ordinary read
-/// drops those attempted more than the retry window ago.
+/// An attempt that ends without a finish leaves nothing behind: the next
+/// attempt takes only a default fetched after it began, so there is nothing
+/// for it to share.
 #[tokio::test(start_paused = true)]
-async fn clear_attempts_are_bounded_and_expire_without_another_clear() {
+async fn an_attempt_without_a_finish_leaves_no_attempt_behind() {
     let cache = refusing_cache().0;
     let hint = EffectiveNetworkPolicy::new(
         NetworkPolicyV1::deny_all(),
@@ -551,35 +551,56 @@ async fn clear_attempts_are_bounded_and_expire_without_another_clear() {
         crate::db::PolicyAuthority::Cluster,
         true,
     );
-    for i in 0..=TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY {
-        cache
-            .require_hint_fetched_since_first_attempt(
-                "t",
-                &hint,
-                &format!("sandbox-{i}"),
-                "clear",
-                None,
-                None,
-            )
-            .await
-            .expect_err("Template Manager refuses");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    {
-        let clears = cache.clears.lock().unwrap();
-        assert_eq!(clears.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY);
-        assert!(!clears.contains_key("sandbox-0"));
-    }
-
-    tokio::time::sleep(TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW).await;
     cache
-        .get_or_fetch("other")
+        .require_hint_fetched_since_attempt("t", &hint, "sandbox", "clear", None, None)
         .await
         .expect_err("Template Manager refuses");
 
     assert!(cache.clears.lock().unwrap().is_empty());
     cache.task_tracker.close();
     cache.task_tracker.wait().await;
+}
+
+/// Full clear attempts make room by dropping the one attempted longest ago
+/// whose clear isn't finishing, so another sandbox's clear doesn't cancel a
+/// finish while an attempt without one can go.
+#[tokio::test(start_paused = true)]
+async fn full_clear_attempts_spare_a_finishing_one() {
+    let cache = refusing_cache().0;
+    let hint = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        1,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let finishing = tokio_util::sync::CancellationToken::new();
+    {
+        let started = tokio::time::Instant::now();
+        let mut clears = cache.clears.lock().unwrap();
+        for i in 0..TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY {
+            let attempted = started + Duration::from_millis(i as u64);
+            clears.insert(
+                format!("sandbox-{i}"),
+                RefreshFloor {
+                    template: "t".to_string(),
+                    transition: "clear".to_string(),
+                    since: attempted,
+                    finishing: (i == 0).then(|| finishing.clone().drop_guard()),
+                },
+            );
+        }
+    }
+
+    cache
+        .require_hint_fetched_since_attempt("t", &hint, "another", "clear", None, None)
+        .await
+        .expect_err("Template Manager refuses");
+
+    let clears = cache.clears.lock().unwrap();
+    assert!(clears.contains_key("sandbox-0"));
+    assert!(!clears.contains_key("sandbox-1"));
+    assert_eq!(clears.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY - 1);
+    assert!(!finishing.is_cancelled());
 }
 
 /// A clear's background finish runs only for the sandbox's current attempts.
@@ -632,7 +653,7 @@ async fn a_finish_runs_only_for_the_sandbox_current_attempts() {
         ("written", "generation 3", "written"),
     ] {
         cache
-            .require_hint_fetched_since_first_attempt(
+            .require_hint_fetched_since_attempt(
                 "t",
                 &hint,
                 sandbox,
