@@ -487,6 +487,40 @@ run "reject_concurrent_rollback_group_replacement" {
   expect_failures = [output.general_serving_node_group]
 }
 
+run "reject_concurrent_rollback_instance_type_reorder" {
+  command = plan
+  variables {
+    general_blue_green_node_group = null
+    general_serving_node_group    = "general"
+    general_node_group_retired    = false
+    general_min_size              = 2
+    general_desired_size          = 2
+    general_instance_types        = ["m6i.large", "m7i.large"]
+    builders_desired_size         = 0
+    external_general_node_group   = { name = "general-ext", recorded_floor = 6 }
+  }
+  override_data {
+    target = data.aws_eks_node_groups.external_general
+    values = { names = ["general", "general-ext"] }
+  }
+  override_data {
+    target = data.aws_eks_node_group.external_general_rollback
+    values = {
+      arn            = "arn:aws:eks:us-east-1:111111111111:nodegroup/space-dev/general/base-id"
+      ami_type       = "AL2023_x86_64_STANDARD"
+      capacity_type  = "ON_DEMAND"
+      instance_types = ["m7i.large", "m6i.large"]
+      subnet_ids     = ["subnet-0123456789abcdef0"]
+      status         = "ACTIVE"
+      labels         = { "space.pplx.net/node-pool" = "general", "workload" = "general" }
+      taints         = []
+      resources      = [{ autoscaling_groups = [{ name = "asg-general" }] }]
+      scaling_config = [{ min_size = 2, desired_size = 2, max_size = 8 }]
+    }
+  }
+  expect_failures = [output.general_serving_node_group]
+}
+
 run "acyclic_caller_enable" {
   command = apply
   module { source = "./tests/acyclic_caller" }

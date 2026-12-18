@@ -171,7 +171,7 @@ output "general_serving_node_group" {
 }
 
 output "general_serving_min_size" {
-  description = "Configured minimum of the serving general group: the lower of the external group's live EKS and ASG minimums when external_general_node_group is set, otherwise the largest configured minimum among the declared internal general groups (the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero). A root-owned DaemonSet that must roll on the general pool gates on this; referencing it also orders the consumer after a floor update."
+  description = "Configured minimum of the serving general group: the lower of the external group's live EKS and ASG minimums when external_general_node_group is set, otherwise the largest configured minimum among the declared internal general groups (the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero). A root-owned DaemonSet that must roll on the general pool gates on this; for internal serving, referencing it also orders the consumer after a module-managed floor update, whereas with external_general_node_group set the output reads existing EKS/ASG state by static name and does not depend on a pending external resource update (order against the external node group explicitly or apply floor changes first)."
   value = local.external_general_enabled ? (
     try(min(local.external_general_node_group_target.scaling_config[0].min_size, data.aws_autoscaling_group.external_general[0].min_size), null)
   ) : max([for group in values(local.general_node_groups) : group.scaling_config[0].min_size]...)

@@ -14,11 +14,14 @@ variable "external_general_node_group" {
     put this module behind a module-level depends_on while enabled, because
     deferred plan-time AWS reads fail the plan. When enabled,
     cluster-autoscaler discovery and least-privilege IAM target solely this
-    external group and its single ASG. Before enabling: warm the group, remove
-    any staging/rollout-cohort NO_SCHEDULE/NO_EXECUTE taints in an earlier
-    apply, suspend AZRebalance on its ASG, and independently verify Kubernetes
-    Ready nodes and AZ coverage (running EC2 instances prove AWS capacity only,
-    not kubelet readiness or zone spread).
+    external group and its single ASG, so the external node group must ignore
+    scaling_config[0].desired_size drift in Terraform (matching the internal
+    general pools) to avoid reverting cluster-autoscaler scale-ups on later
+    applies. Before enabling: warm the group, remove any staging/rollout-cohort
+    NO_SCHEDULE/NO_EXECUTE taints in an earlier apply, suspend AZRebalance on
+    its ASG, and independently verify Kubernetes Ready nodes and AZ coverage
+    (running EC2 instances prove AWS capacity only, not kubelet readiness or
+    zone spread).
   EOT
   type = object({
     name           = string
@@ -101,7 +104,7 @@ locals {
     if can(regex(local.general_node_group_name_pattern, name)) && !contains(local.declared_general_node_group_names, name)
   ] : []
   external_general_rollback_replacing = length(data.aws_eks_node_group.external_general_rollback) == 1 ? (
-    toset(data.aws_eks_node_group.external_general_rollback[0].instance_types) != toset(var.general_serving_node_group == "general-2" ? var.general_blue_green_node_group.instance_types : local.node_pools.general.instance_types) ||
+    tolist(data.aws_eks_node_group.external_general_rollback[0].instance_types) != tolist(var.general_serving_node_group == "general-2" ? var.general_blue_green_node_group.instance_types : local.node_pools.general.instance_types) ||
     data.aws_eks_node_group.external_general_rollback[0].capacity_type != local.node_pools.general.capacity_type ||
     data.aws_eks_node_group.external_general_rollback[0].ami_type != "AL2023_x86_64_STANDARD" ||
     toset(data.aws_eks_node_group.external_general_rollback[0].subnet_ids) != toset(local.node_pools.general.subnet_ids)

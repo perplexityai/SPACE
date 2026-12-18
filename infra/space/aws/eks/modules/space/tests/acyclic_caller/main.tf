@@ -77,6 +77,10 @@ resource "aws_eks_node_group" "external_general" {
     desired_size = 7
     max_size     = 8
   }
+
+  lifecycle {
+    ignore_changes = [scaling_config[0].desired_size]
+  }
 }
 
 output "summary" {
