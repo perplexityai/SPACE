@@ -121,6 +121,12 @@ fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
             BETWEEN_ROOT_LOOKUPS.get().is_none(),
             "{case}: the second lookup didn't run"
         );
+        // A later open either sees no attempts or verifies what's there.
+        if case == "recreated loose" {
+            refused(root.open(&sandbox_id()));
+        } else {
+            assert!(root.open(&sandbox_id()).unwrap().attempts.is_none(), "{case}");
+        }
         if case == "removed" {
             assert!(!remove_sandbox(&root, &sandbox_id()).unwrap());
             root.create(&sandbox_id()).unwrap();
