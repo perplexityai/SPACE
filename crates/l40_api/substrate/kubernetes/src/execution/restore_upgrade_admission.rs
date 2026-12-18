@@ -22,8 +22,10 @@
 //!   arbitrary or ambiguous pairs are denied.
 //! - In-memory pre-checks short-circuit ineligible restores with zero DB reads;
 //!   steady-state eligible restores hit [`RestoreUpgradeFlagCache`] keyed by
-//!   committed `policy.generation` with zero extra queries, and cache misses
-//!   coalesce behind one committed read-only `REPEATABLE READ` snapshot.
+//!   the live `FOR KEY SHARE` `policy.generation` with zero extra queries, and
+//!   misses piggyback a single `get_config` read inside that same transaction
+//!   so a committed cross-replica pause is observed immediately with no 5s
+//!   stale-admit window.
 
 #![allow(
     dead_code,
@@ -37,10 +39,11 @@ use std::time::Duration;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_runtime_environment_policy_store::{
-    ClusterRuntimeEnvironmentConfig, GetPolicyError, GetRuntimeEnvironmentConfigError,
-    RuntimeEnvironmentPolicyRecord, RuntimeEnvironmentState,
+    GetPolicyError, GetRuntimeEnvironmentConfigError, RuntimeEnvironmentPolicyRecord,
+    RuntimeEnvironmentState,
 };
 use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_substrate::SubstrateError;
 use pplx_space_substrate::restore_upgrade_auto_disable::RestoreKind;
 use pplx_space_substrate::runtime_upgrade::{CatalogEnvironment, POLICY_CACHE_TTL};
 use tokio::time::Instant;
@@ -67,20 +70,6 @@ impl RestoreUpgradeFlagState {
             Self::Enabled { generation }
         } else {
             Self::Disabled { generation }
-        }
-    }
-
-    pub(crate) fn from_config_result(
-        generation: u64,
-        result: Result<ClusterRuntimeEnvironmentConfig, GetRuntimeEnvironmentConfigError>,
-    ) -> Self {
-        match result {
-            Ok(config) => Self::from_bool(generation, config.upgrade_on_restore_enabled()),
-            Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_)) => Self::Unreadable,
-            Err(
-                GetRuntimeEnvironmentConfigError::PolicyRowMissing
-                | GetRuntimeEnvironmentConfigError::Database(_),
-            ) => Self::Unavailable,
         }
     }
 }
@@ -447,15 +436,16 @@ struct CacheState {
 /// Process-local cache of committed `upgrade_on_restore_enabled` readings
 /// keyed by `runtime_environment_policy.generation`.
 ///
-/// Populated only after dedicated read-only `REPEATABLE READ` snapshots
-/// commit. TTL is anchored to snapshot observation start, older generations
-/// never replace newer ones even after expiry, and errors are never cached.
+/// Populated only after committed read-only `FOR KEY SHARE` policy reads.
+/// Every store flag write bumps `generation` under `FOR UPDATE`, so a live
+/// policy read immediately misses stale entries across replicas; TTL is a
+/// defense-in-depth ceiling anchored to observation start, older generations
+/// never replace newer ones, and errors are never cached.
 #[derive(Debug)]
 pub(crate) struct RestoreUpgradeFlagCache {
     ttl: Duration,
     invalidation_epoch: AtomicU64,
     cached: Mutex<CacheState>,
-    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for RestoreUpgradeFlagCache {
@@ -474,7 +464,6 @@ impl RestoreUpgradeFlagCache {
                 highest_generation: None,
                 entry: None,
             }),
-            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -555,28 +544,6 @@ impl RestoreUpgradeFlagCache {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct FlagSnapshotRead {
-    pub(crate) policy_record: Option<RuntimeEnvironmentPolicyRecord>,
-    pub(crate) flag: RestoreUpgradeFlagState,
-}
-
-impl FlagSnapshotRead {
-    fn unavailable() -> Self {
-        Self {
-            policy_record: None,
-            flag: RestoreUpgradeFlagState::Unavailable,
-        }
-    }
-
-    fn unreadable() -> Self {
-        Self {
-            policy_record: None,
-            flag: RestoreUpgradeFlagState::Unreadable,
-        }
-    }
-}
-
 async fn rollback_snapshot(snapshot: Tx<'_>) {
     if let Err(err) = snapshot.rollback().await {
         tracing::warn!(
@@ -586,89 +553,139 @@ async fn rollback_snapshot(snapshot: Tx<'_>) {
     }
 }
 
-/// Resolve `upgrade_on_restore_enabled` for an already-committed policy
-/// `generation` with zero DB queries on steady-state cache hits; concurrent
-/// misses coalesce onto one committed read-only `REPEATABLE READ` snapshot.
-pub(crate) async fn resolve_restore_upgrade_flag_for_committed_policy(
-    db: &Db,
-    cache: &RestoreUpgradeFlagCache,
-    committed_generation: u64,
-) -> RestoreUpgradeFlagState {
-    if let Some(cached) = cache.get_for_generation(committed_generation) {
-        return cached;
-    }
-    let _refresh_guard = cache.refresh_lock.lock().await;
-    if let Some(cached) = cache.get_for_generation(committed_generation) {
-        return cached;
-    }
-    read_restore_upgrade_flag_snapshot_locked(db, cache)
+/// Consistent `policy_record`, unretired `catalog`, and flag state read inside
+/// one `FOR KEY SHARE` transaction matching
+/// `K8sStore::runtime_environment_policy_and_catalog_serialized`.
+#[derive(Clone, Debug)]
+pub(crate) struct SerializedRestoreUpgradeSnapshot {
+    pub(crate) policy_record: RuntimeEnvironmentPolicyRecord,
+    pub(crate) catalog: Vec<CatalogEnvironment>,
+    pub(crate) flag: RestoreUpgradeFlagState,
+    /// `true` when `flag` was served from [`RestoreUpgradeFlagCache`] for the
+    /// live `policy_record.policy.generation` without executing `get_config`.
+    pub(crate) flag_from_cache: bool,
+}
+
+async fn read_policy_and_catalog(
+    tx: &mut Tx<'_>,
+) -> Result<(RuntimeEnvironmentPolicyRecord, Vec<CatalogEnvironment>), SubstrateError> {
+    let policy_record = pplx_space_runtime_environment_policy_store::get_key_share_locked(tx)
         .await
-        .flag
+        .map_err(map_policy_err)?;
+    pplx_space_runtime_environment_catalog_store::hold_certified_edges_shared(tx)
+        .await
+        .map_err(|err| {
+            pplx_space_substrate::substrate_db_error(
+                "failed to lock certified runtime environment edges",
+                &err,
+            )
+        })?;
+    let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(tx)
+        .await
+        .map_err(|err| {
+            pplx_space_substrate::substrate_db_error(
+                "failed to read the runtime environment catalog",
+                &err,
+            )
+        })?;
+    let catalog = rows
+        .into_iter()
+        .map(|row| {
+            CatalogEnvironment::from_row(row).map_err(|err| SubstrateError::Failed {
+                message: err.to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((policy_record, catalog))
 }
 
-/// Read `policy_record` and `upgrade_on_restore_enabled` together in one
-/// committed read-only `REPEATABLE READ` snapshot, failing closed on DB,
-/// commit, missing-row, or config-decode errors.
-pub(crate) async fn read_restore_upgrade_flag_snapshot(
+/// Piggyback `upgrade_on_restore_enabled` onto `plan_runtime_upgrade`'s
+/// existing `FOR KEY SHARE` policy+catalog transaction.
+///
+/// Every committed flag change (`set_upgrade_on_restore_enabled`) locks
+/// `runtime_environment_policy FOR UPDATE` and increments `generation` in the
+/// same transaction, so `get_key_share_locked` serializes behind any in-flight
+/// pause and immediately misses a warm cache entry from the prior generation.
+/// Steady-state hits at the same generation add zero extra queries; a miss adds
+/// one single-row `get_config` read inside this same transaction.
+pub(crate) async fn read_serialized_policy_catalog_and_flag(
     db: &Db,
     cache: &RestoreUpgradeFlagCache,
-) -> FlagSnapshotRead {
-    let _refresh_guard = cache.refresh_lock.lock().await;
-    read_restore_upgrade_flag_snapshot_locked(db, cache).await
-}
-
-async fn read_restore_upgrade_flag_snapshot_locked(
-    db: &Db,
-    cache: &RestoreUpgradeFlagCache,
-) -> FlagSnapshotRead {
+) -> Result<SerializedRestoreUpgradeSnapshot, SubstrateError> {
     let observed_at = Instant::now();
     let epoch_before = cache.invalidation_epoch();
-    let mut snapshot = match db.begin_snapshot().await {
-        Ok(snapshot) => snapshot,
+    let mut tx = db.begin().await.map_err(|err| {
+        pplx_space_substrate::substrate_db_error(
+            "failed to begin serialized restore-upgrade policy read",
+            &err,
+        )
+    })?;
+    let (policy_record, catalog) = match read_policy_and_catalog(&mut tx).await {
+        Ok(pair) => pair,
         Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "failed to begin read-only restore-upgrade policy snapshot; failing closed"
-            );
-            return FlagSnapshotRead::unavailable();
+            rollback_snapshot(tx).await;
+            return Err(err);
         }
     };
-    let policy_record =
-        match pplx_space_runtime_environment_policy_store::get_record(&mut snapshot).await {
-            Ok(record) => record,
-            Err(GetPolicyError::PolicyRowMissing | GetPolicyError::Database(_)) => {
-                rollback_snapshot(snapshot).await;
-                return FlagSnapshotRead::unavailable();
-            }
-            Err(_) => {
-                rollback_snapshot(snapshot).await;
-                return FlagSnapshotRead::unreadable();
-            }
-        };
     let generation = policy_record.policy.generation;
-    let (flag, should_cache) = if let Some(cached) = cache.get_for_generation(generation) {
-        (cached, false)
+    let (mut flag, mut flag_from_cache, should_cache, config_db_err) = if let Some(cached) =
+        cache.get_for_generation(generation)
+    {
+        (cached, true, false, false)
     } else {
-        let state = RestoreUpgradeFlagState::from_config_result(
-            generation,
-            pplx_space_runtime_environment_policy_store::get_config(&mut snapshot).await,
-        );
-        (state, true)
+        match pplx_space_runtime_environment_policy_store::get_config(&mut tx).await {
+            Ok(config) => (
+                RestoreUpgradeFlagState::from_bool(generation, config.upgrade_on_restore_enabled()),
+                false,
+                true,
+                false,
+            ),
+            Err(GetRuntimeEnvironmentConfigError::InvalidConfig(_)) => {
+                (RestoreUpgradeFlagState::Unreadable, false, false, false)
+            }
+            Err(GetRuntimeEnvironmentConfigError::PolicyRowMissing) => {
+                (RestoreUpgradeFlagState::Unavailable, false, false, false)
+            }
+            Err(GetRuntimeEnvironmentConfigError::Database(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    generation,
+                    "failed to read restore-upgrade config inside serialized policy tx; failing closed on upgrade"
+                );
+                (RestoreUpgradeFlagState::Unavailable, false, false, true)
+            }
+        }
     };
-    if let Err(err) = snapshot.commit().await {
+    if config_db_err {
+        rollback_snapshot(tx).await;
+    } else if let Err(err) = tx.commit().await {
         tracing::warn!(
             error = %err,
             generation,
-            "failed to commit read-only restore-upgrade policy snapshot; failing closed"
+            "failed to commit serialized restore-upgrade policy tx; failing closed on upgrade"
         );
-        return FlagSnapshotRead::unavailable();
-    }
-    if should_cache {
+        flag = RestoreUpgradeFlagState::Unavailable;
+        flag_from_cache = false;
+    } else if should_cache {
         cache.record_committed_snapshot(epoch_before, observed_at, flag);
     }
-    FlagSnapshotRead {
-        policy_record: Some(policy_record),
+    Ok(SerializedRestoreUpgradeSnapshot {
+        policy_record,
+        catalog,
         flag,
+        flag_from_cache,
+    })
+}
+
+fn map_policy_err(error: GetPolicyError) -> SubstrateError {
+    match error {
+        GetPolicyError::Database(error) => pplx_space_substrate::substrate_db_error(
+            "failed to read the runtime environment policy",
+            &error,
+        ),
+        error => SubstrateError::Failed {
+            message: format!("failed to read the runtime environment policy: {error}"),
+        },
     }
 }
 
