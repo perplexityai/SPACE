@@ -239,6 +239,66 @@ async fn release_frees_a_refreshed_ref_but_not_another_claim() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn release_all_frees_every_ref_its_claim_holds_without_an_attempt() -> TestResult {
+    let db = pg_test_db().await?;
+    let node_id = NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    let [refreshed, unrefreshed, another_claims] = [(); 3].map(|()| element());
+    let whole_facet = String::new();
+    for element in [&refreshed, &unrefreshed, &another_claims, &whole_facet] {
+        queue(&db.pool, node_id, element).await?;
+    }
+    let claim_token = format!("{node_id}-{}", Uuid::now_v7());
+    let claimed = claim_node_refs(&db.pool, node_id, 16, STALE_SECS, &claim_token).await?;
+    assert_eq!(claimed.len(), 4);
+    queue(&db.pool, node_id, &refreshed).await?;
+    sqlx::query(sql!(
+        "UPDATE node_reconcile_queue SET claim_token = 'another'
+         WHERE node_id = $1 AND element = $2"
+    ))
+    .bind(node_id)
+    .bind(&another_claims)
+    .execute(&db.pool)
+    .await?;
+    let before = queued_ref(&db.pool, node_id, &another_claims).await?;
+
+    let released = release_claimed_refs(
+        &db.pool,
+        node_id,
+        &[
+            (FACET, Some(&refreshed)),
+            (FACET, Some(&unrefreshed)),
+            (FACET, Some(&another_claims)),
+            (FACET, None),
+        ],
+        &claim_token,
+    )
+    .await?;
+
+    assert_eq!(released, 3);
+    for element in [&refreshed, &unrefreshed, &whole_facet] {
+        let row = queued_ref(&db.pool, node_id, element)
+            .await?
+            .ok_or("released ref is gone")?;
+        assert_eq!(
+            (
+                row.claim_token.as_str(),
+                row.claim_generation,
+                row.claimed_at
+            ),
+            ("", 0, None),
+            "{element:?}"
+        );
+        assert_eq!(row.attempts, 0, "{element:?}");
+    }
+    assert_eq!(
+        queued_ref(&db.pool, node_id, &another_claims).await?,
+        before
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn dead_letter_records_the_failure_and_kills_the_ref() -> TestResult {
     let db = pg_test_db().await?;
     let (node_id, element, claim_token) = claimed_ref(&db.pool).await?;

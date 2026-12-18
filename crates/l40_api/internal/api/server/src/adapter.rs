@@ -1509,18 +1509,18 @@ impl ClusterApi for ClusterApiService {
         }
 
         // The node didn't get to these: due again at once, no attempt counted.
-        for reference in request.released {
-            let reference = proto_facet_ref_to_storage(reference)?;
-            ref_claims::release_claimed_ref(
-                &mut tx,
-                origin.id,
-                &reference.facet,
-                reference.element.as_deref(),
-                &claim_token,
-            )
+        let released = request
+            .released
+            .into_iter()
+            .map(proto_facet_ref_to_storage)
+            .collect::<Result<Vec<_>, _>>()?;
+        let released = released
+            .iter()
+            .map(|reference| (reference.facet.as_str(), reference.element.as_deref()))
+            .collect::<Vec<_>>();
+        ref_claims::release_claimed_refs(&mut tx, origin.id, &released, &claim_token)
             .await
-            .map_err(|err| Status::internal(format!("release unattempted ref: {err}")))?;
-        }
+            .map_err(|err| Status::internal(format!("release unattempted refs: {err}")))?;
 
         tx.commit()
             .await
