@@ -20,6 +20,9 @@ Rejects values that would start an unusable or silently insecure pair.
 {{- if not .Values.driver.spaceApiEndpoint -}}
 {{- fail "driver.spaceApiEndpoint is required: the SPACE native API base URL" -}}
 {{- end -}}
+{{- if not (regexMatch "^[A-Za-z0-9_-]+$" (.Values.gateway.computeDriverName | default "" | toString)) -}}
+{{- fail (printf "gateway.computeDriverName %q must be non-empty and contain only letters, digits, '_' and '-'" (.Values.gateway.computeDriverName | default "" | toString)) -}}
+{{- end -}}
 {{- if has .Values.gateway.computeDriverName (list "vm" "docker" "podman" "kubernetes") -}}
 {{- fail (printf "gateway.computeDriverName %q is reserved by a built-in OpenShell driver" .Values.gateway.computeDriverName) -}}
 {{- end -}}

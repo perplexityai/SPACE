@@ -37,7 +37,7 @@ data:
     ttl_secs = {{ int .Values.gateway.jwt.ttlSeconds }}
     {{- end }}
 
-    [openshell.drivers.{{ .Values.gateway.computeDriverName }}]
+    [openshell.drivers.{{ .Values.gateway.computeDriverName | quote }}]
     socket_path = {{ include "space-openshell-gateway.socketPath" . | quote }}
     {{- with .Values.gateway.extraConfig }}
     {{ "" }}

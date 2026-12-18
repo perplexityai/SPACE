@@ -60,7 +60,8 @@ gateway:
     tag: "0.1.13"
     digest: sha256:63233dfd1b4b4bda687cadf8bc9948f90406eb5eda0efa901169faad518a006b
     pullPolicy: IfNotPresent
-  # Name the gateway registers the driver under. Not a built-in driver name.
+  # Name the gateway registers the driver under: letters, digits, "_" and
+  # "-", and not a built-in driver name.
   computeDriverName: space
   # Operator-facing gateway name; defaults to the release name.
   name: ""

@@ -20,7 +20,7 @@ and the rendered `gateway.toml` names the driver and that socket:
 [openshell.gateway]
 compute_driver = "space"
 
-[openshell.drivers.space]
+[openshell.drivers."space"]
 socket_path = "/run/openshell/space.sock"
 ```
 
@@ -56,8 +56,9 @@ chart refuses to render without a digest.
 
 The chart pins the index, so either architecture resolves to the manifest
 above. The published driver image is `linux/amd64` only, so the chart's default
-`nodeSelector` keeps the pod on amd64 nodes; `values-kind.yaml` clears it for
-the locally built image. Read a release's digests with:
+`nodeSelector` keeps the pod on amd64 nodes; `values-kind.yaml` clears it so
+that a Kind node on an arm64 host can run the amd64 driver image under
+emulation. Read a release's digests with:
 
 ```bash
 docker buildx imagetools inspect quay.io/ai-openshell/gateway:0.1.13
@@ -110,12 +111,14 @@ unauthenticated user calls, and a throwaway signing bundle that an init
 container generates for each new pod.
 
 ```bash
-# Build the driver image from this checkout.
-docker build -f docker/Dockerfile.rust-build-common \
+# Build the driver image from this checkout. The build stage's tooling is
+# x86_64 only, so both builds name the platform; an arm64 host emulates it.
+docker build --platform linux/amd64 -f docker/Dockerfile.rust-build-common \
   --target build-artifacts-openshell-driver \
   --build-arg SPACE_RUST_ARTIFACT_SET=openshell-driver \
   -t space-rust-build-openshell-driver:local .
-docker build -f docker/Dockerfile.openshell-driver -t space-openshell-driver:local .
+docker build --platform linux/amd64 -f docker/Dockerfile.openshell-driver \
+  -t space-openshell-driver:local .
 
 kind load docker-image space-openshell-driver:local --name space-local
 helm upgrade --install space-openshell-gateway infra/space/openshell/chart \
