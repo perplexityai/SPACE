@@ -68,7 +68,7 @@ if mountpoint -q /space/cache || [[ -d /space/cache && -n "$(ls -A /space/cache)
     exit 1
 fi
 if [[ ! -d /space/cache ]]; then
-    mkdir -p /space/cache
+    (umask 022 && mkdir -p /space/cache)
     cache_created=true
 fi
 mount --bind "$fixture/mount" /space/cache
