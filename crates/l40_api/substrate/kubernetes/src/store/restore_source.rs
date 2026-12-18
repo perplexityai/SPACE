@@ -430,22 +430,4 @@ impl K8sStore {
             .await
             .db_context("failed to query Kubernetes restore snapshot capture host")
     }
-
-    pub(crate) async fn activity_current_markerless_snapshot(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<Option<(String, SnapshotCaptureHostRow)>, SubstrateError> {
-        let Some((uri, capture)) =
-            capture_host::activity_current_markerless(&self.pool, sandbox_id)
-                .await
-                .db_context("failed to query Kubernetes activity-current restore snapshot")?
-        else {
-            return Ok(None);
-        };
-        let Some(uri) = validated_restore_storage_uri(Some(uri), "activity-current restore")?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((uri, capture)))
-    }
 }

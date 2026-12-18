@@ -9576,6 +9576,59 @@ mod kubernetes_tests {
             ),
             vec!["cascade-lake-source".to_string()]
         );
+
+        // A services-ready compatible node reserved by an untolerated taint
+        // cannot take the pod, so it must not prevent falling back to an
+        // untainted compatible worker that reads not-ready.
+        let tainted_ready_config = services_ready_config();
+        let with_tainted_ready = substrate_with_node_cache_and_config(
+            &[
+                with_cpu(
+                    node_with_services_ready(
+                        "cascade-lake-not-ready",
+                        &tainted_ready_config,
+                        Some(false),
+                    ),
+                    CASCADE_LAKE,
+                ),
+                tainted(
+                    with_cpu(
+                        node_with_services_ready(
+                            "cascade-lake-tainted",
+                            &tainted_ready_config,
+                            Some(true),
+                        ),
+                        CASCADE_LAKE,
+                    ),
+                    "dedicated",
+                    "other-org",
+                    "NoSchedule",
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-b", &tainted_ready_config, Some(true)),
+                    SKYLAKE,
+                ),
+                with_cpu(
+                    node_with_services_ready("skylake-c", &tainted_ready_config, Some(true)),
+                    SKYLAKE,
+                ),
+            ],
+            true,
+            tainted_ready_config,
+        );
+        let tainted_shortlist = with_tainted_ready.restore_node_shortlist(
+            SandboxId::new(),
+            "skylake-b",
+            None,
+            None,
+            &excluded,
+        );
+        assert!(
+            tainted_shortlist
+                .iter()
+                .any(|node| node == "cascade-lake-not-ready"),
+            "an untolerated tainted ready node must not hide an untainted compatible not-ready fallback: {tainted_shortlist:?}"
+        );
     }
 
     /// The exclusion lists every other identity the fleet publishes and
@@ -9674,46 +9727,6 @@ mod kubernetes_tests {
                 HostCpu::parse(SKYLAKE).unwrap()
             ],
             "the pair is one-way: a Cascade Lake snapshot still excludes Skylake"
-        );
-        Ok(())
-    }
-
-    /// A stranded restore whose pinned node can load the snapshot under the
-    /// compatibility list isn't stranded: it stays local. Without the pair the
-    /// same shape redirects.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_pinned_node_that_can_load_the_snapshot_keeps_the_local_plan() -> Result<(), BoxError>
-    {
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let plan_with = |config: SandboxPodConfigValues, sandbox_id: SandboxId| {
-            let nodes = [
-                node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
-                node_with_host_cpu("skylake-b", &config, Some(SKYLAKE), false),
-            ];
-            let substrate = substrate_with_store_and_nodes(&db.pool, &nodes, true, config);
-            let pool = db.pool.clone();
-            async move {
-                let sandbox = fetch_sandbox(&pool, sandbox_id)
-                    .await?
-                    .expect("seeded sandbox exists");
-                let plan = substrate
-                    .suspend_restore_plan(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-                    .await?;
-                Ok::<_, BoxError>((plan.source_node_name, plan.storage_uri))
-            }
-        };
-
-        let listed =
-            seed_stranded_restore(&db.pool, "cascade-lake-a", "gone-node", Some(SKYLAKE)).await?;
-        assert_eq!(
-            plan_with(skylake_loads_on_cascade_lake(), listed.sandbox_id).await?,
-            (Some("cascade-lake-a".to_string()), None)
-        );
-        let unlisted =
-            seed_stranded_restore(&db.pool, "cascade-lake-a", "gone-node", Some(SKYLAKE)).await?;
-        assert_eq!(
-            plan_with(host_cpu_placement_on(), unlisted.sandbox_id).await?,
-            (None, Some(unlisted.uri.to_string()))
         );
         Ok(())
     }
@@ -10106,6 +10119,188 @@ mod kubernetes_tests {
         .restore_host_cpu_requirement(&sandbox, &portable_restore(uri), None, None)
         .await?;
         assert_eq!(replaced_under_the_same_name, None);
+
+        // Non-string JSONB `host_cpu` values (e.g. number or boolean) must not
+        // coerce to a valid label string and suppress the live-node fallback.
+        let non_string_uri = "s3://space-test/suspend-snapshots/non-string-cpu?region=us-east-1";
+        let non_string_snap = SnapshotId::new();
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 execution_metadata, source_node_id)
+             VALUES ($1, $2, 'full', 'ready', NOW(), '00000000-0000-0000-0000-000000000001',
+                 '{\"host_cpu\": 85}'::jsonb, $3)"
+        ))
+        .bind(non_string_snap)
+        .bind(sandbox_id)
+        .bind(capturing_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(non_string_snap)
+        .bind(non_string_uri)
+        .execute(&db.pool)
+        .await?;
+        let fleet = [
+            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
+            node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
+        ];
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(
+                    &sandbox,
+                    &portable_restore(non_string_uri),
+                    None,
+                    None
+                )
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "numeric host_cpu metadata is ignored and falls back to the capturing node's label"
+        );
+
+        // When node B reuploads an artifact captured on node A without
+        // recording `host_cpu`, prefer recorded CPU evidence from node A's
+        // sibling backup of the same immutable artifact over node B's live label.
+        let reuploader_node = seed_k8s_node(&db.pool, "skylake-a").await?;
+        let shared_artifact = Uuid::now_v7();
+        let orig_snap = SnapshotId::new();
+        let reupload_snap = SnapshotId::new();
+        let orig_uri = "s3://space-test/suspend-snapshots/orig-artifact?region=us-east-1";
+        let reupload_uri = "s3://space-test/suspend-snapshots/reupload-artifact?region=us-east-1";
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 local_artifact_id, artifact_kind, artifact_origin, execution_metadata, source_node_id)
+             VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '10 minutes',
+                 '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend',
+                 jsonb_build_object('host_cpu', $4::text), $5)"
+        ))
+        .bind(orig_snap)
+        .bind(sandbox_id)
+        .bind(shared_artifact)
+        .bind(CASCADE_LAKE)
+        .bind(capturing_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(orig_snap)
+        .bind(orig_uri)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                 local_artifact_id, artifact_kind, artifact_origin, source_node_id)
+             VALUES ($1, $2, 'full', 'ready', NOW(),
+                 '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4)"
+        ))
+        .bind(reupload_snap)
+        .bind(sandbox_id)
+        .bind(shared_artifact)
+        .bind(reuploader_node)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sql!(
+            "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+             VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+        ))
+        .bind(reupload_snap)
+        .bind(reupload_uri)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(reupload_uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "reupload without recorded host_cpu inherits sibling backup's recorded capture CPU"
+        );
+
+        // If neither backup recorded `host_cpu` and multiple nodes uploaded the
+        // same artifact, the uploader is not unambiguously the capturing host,
+        // so leave capture CPU unknown instead of attributing it to the reuploader.
+        let unrecorded_artifact = Uuid::now_v7();
+        let legacy_a = SnapshotId::new();
+        let legacy_b = SnapshotId::new();
+        let legacy_b_uri = "s3://space-test/suspend-snapshots/legacy-reupload?region=us-east-1";
+        for (snap_id, node_id, uri_str) in [
+            (
+                legacy_a,
+                capturing_node,
+                "s3://space-test/suspend-snapshots/legacy-orig?region=us-east-1",
+            ),
+            (legacy_b, reuploader_node, legacy_b_uri),
+        ] {
+            sqlx::query(sql!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                     local_artifact_id, artifact_kind, artifact_origin, source_node_id)
+                 VALUES ($1, $2, 'full', 'ready', NOW(),
+                     '00000000-0000-0000-0000-000000000001', $3, 'full', 'suspend', $4)"
+            ))
+            .bind(snap_id)
+            .bind(sandbox_id)
+            .bind(unrecorded_artifact)
+            .bind(node_id)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(sql!(
+                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+                 VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+            ))
+            .bind(snap_id)
+            .bind(uri_str)
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(legacy_b_uri), None, None)
+                .await?,
+            None,
+            "multi-uploader artifact without recorded host_cpu withholds live-node fallback"
+        );
+
+        // Equal-timestamp rows sharing one storage URI break ties deterministically by id DESC.
+        let tie_uri = "s3://space-test/suspend-snapshots/equal-ts-tie?region=us-east-1";
+        let low_id = Uuid::from_u128(1);
+        let high_id = Uuid::from_u128(2);
+        for (snap_id, cpu) in [(low_id, SKYLAKE), (high_id, CASCADE_LAKE)] {
+            sqlx::query(sql!(
+                "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id,
+                     execution_metadata)
+                 VALUES ($1, $2, 'full', 'ready', '2026-01-01T00:00:00Z',
+                     '00000000-0000-0000-0000-000000000001', jsonb_build_object('host_cpu', $3::text))"
+            ))
+            .bind(snap_id)
+            .bind(sandbox_id)
+            .bind(cpu)
+            .execute(&db.pool)
+            .await?;
+            sqlx::query(sql!(
+                "INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
+                 VALUES ($1, $2, '00000000-0000-0000-0000-000000000001')"
+            ))
+            .bind(snap_id)
+            .bind(tie_uri)
+            .execute(&db.pool)
+            .await?;
+        }
+        assert_eq!(
+            substrate_with(&fleet)
+                .restore_host_cpu_requirement(&sandbox, &portable_restore(tie_uri), None, None)
+                .await?
+                .as_ref()
+                .map(HostCpu::as_str),
+            Some(CASCADE_LAKE),
+            "equal-timestamp duplicate URI rows pick the higher snapshot id deterministically"
+        );
         Ok(())
     }
 
@@ -10239,134 +10434,6 @@ mod kubernetes_tests {
         Ok(())
     }
 
-    /// The redirect hands the restore to scheduler placement inside the
-    /// sandbox's node-group set. With no capture-CPU host in that set it
-    /// would land on another incompatible host and be redirected again, so it
-    /// keeps the local-only plan; with one in the set, it redirects.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_stranded_restore_redirects_only_toward_an_in_set_compatible_host()
-    -> Result<(), BoxError> {
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, 'seed', NULL, 'generic')"
-        ))
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
-        sqlx::query(sql!(
-            "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-             VALUES ($1, 'workers', NULL, 'default', TRUE)"
-        ))
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
-        let config = host_cpu_placement_on();
-        let grouped =
-            |name: &str, group: &str, cpu: &str| grouped_cpu_node(name, &config, group, cpu);
-        let plan_with = |nodes: Vec<Arc<Node>>, sandbox_id: SandboxId| {
-            let substrate =
-                substrate_with_placement_gate_open(&nodes, config.clone(), db.pool.clone());
-            let pool = db.pool.clone();
-            async move {
-                let sandbox = fetch_sandbox(&pool, sandbox_id)
-                    .await?
-                    .expect("seeded sandbox exists");
-                let plan = substrate
-                    .suspend_restore_plan(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-                    .await?;
-                Ok::<_, BoxError>((plan.source_node_name, plan.storage_uri))
-            }
-        };
-
-        let outside =
-            seed_stranded_restore(&db.pool, "skylake-a", "gone-node", Some(CASCADE_LAKE)).await?;
-        assert_eq!(
-            plan_with(
-                vec![
-                    grouped("skylake-a", "workers", SKYLAKE),
-                    grouped("cascade-lake-a", "org-b-1", CASCADE_LAKE),
-                ],
-                outside.sandbox_id,
-            )
-            .await?,
-            (Some("skylake-a".to_string()), None),
-            "the only Cascade Lake host is outside the sandbox's node-group set"
-        );
-        let inside =
-            seed_stranded_restore(&db.pool, "skylake-a", "gone-node", Some(CASCADE_LAKE)).await?;
-        assert_eq!(
-            plan_with(
-                vec![
-                    grouped("skylake-a", "workers", SKYLAKE),
-                    grouped("cascade-lake-a", "workers", CASCADE_LAKE),
-                ],
-                inside.sandbox_id,
-            )
-            .await?,
-            (None, Some(inside.uri.to_string()))
-        );
-        Ok(())
-    }
-
-    /// The only hosts with the capture CPU can be the sandbox org's dedicated
-    /// group, tainted for that org. The redirected pod tolerates that taint,
-    /// so the cheap pre-check must not rule those hosts out before the final
-    /// check can count them.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_stranded_restore_redirects_toward_its_orgs_dedicated_hosts() -> Result<(), BoxError>
-    {
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let org_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001")?;
-        sqlx::query(sql!(
-            "INSERT INTO templates (id, name, org_id, visibility) VALUES ($1, 'seed', NULL, 'generic')"
-        ))
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
-        for (name, owner, is_default) in [("workers", None, true), ("org-own", Some(org_id), false)]
-        {
-            sqlx::query(sql!(
-                "INSERT INTO node_groups (id, name, org_id, template_policy, is_default)
-                 VALUES ($1, $2, $3, 'default', $4)"
-            ))
-            .bind(Uuid::now_v7())
-            .bind(name)
-            .bind(owner)
-            .bind(is_default)
-            .execute(&db.pool)
-            .await?;
-        }
-        let config = host_cpu_placement_on();
-        let grouped =
-            |name: &str, group: &str, cpu: &str| grouped_cpu_node(name, &config, group, cpu);
-        let nodes = vec![
-            grouped("skylake-a", "workers", SKYLAKE),
-            grouped("skylake-b", "workers", SKYLAKE),
-            tainted(
-                grouped("cascade-lake-dedicated", "org-own", CASCADE_LAKE),
-                pplx_space_sandbox_pod::DEDICATED_NODE_TAINT_KEY,
-                &org_id.to_string(),
-                "NoSchedule",
-            ),
-        ];
-        let substrate = substrate_with_placement_gate_open(&nodes, config.clone(), db.pool.clone());
-        let stranded =
-            seed_stranded_restore(&db.pool, "skylake-a", "gone-node", Some(CASCADE_LAKE)).await?;
-        let sandbox = fetch_sandbox(&db.pool, stranded.sandbox_id)
-            .await?
-            .expect("seeded sandbox exists");
-
-        let plan = substrate
-            .suspend_restore_plan(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-            .await?;
-
-        assert_eq!(
-            (plan.source_node_name, plan.storage_uri),
-            (None, Some(stranded.uri.to_string()))
-        );
-        Ok(())
-    }
-
     /// An evacuation's cohort pin is ANDed with the CPU term, so only hosts in
     /// the target cohort count: a drain into a cohort without the capture CPU
     /// must not render a term no cohort node can satisfy.
@@ -10427,323 +10494,6 @@ mod kubernetes_tests {
             .map(HostCpu::as_str),
             Some(SKYLAKE)
         );
-        Ok(())
-    }
-
-    /// The state a failed cross-node restore leaves: the sandbox's placement
-    /// points at the target that couldn't load the snapshot, and that
-    /// placement postdates the snapshot, so the freshness gate rejects the
-    /// remote copy and every wake becomes a local-only restore on that node.
-    struct StrandedRestore {
-        sandbox_id: SandboxId,
-        uri: &'static str,
-    }
-
-    async fn seed_stranded_restore(
-        pool: &PgPool,
-        pointer_node: &str,
-        capturing_node: &str,
-        snapshot_host_cpu: Option<&str>,
-    ) -> Result<StrandedRestore, BoxError> {
-        let sandbox_id = SandboxId::new();
-        insert_unplaced_k8s_sandbox(pool, sandbox_id, "suspended").await?;
-        let pointer_node_id = seed_k8s_node(pool, pointer_node).await?;
-        let capturing_node_id = seed_k8s_node(pool, capturing_node).await?;
-        let uri = "s3://space-test/suspend-snapshots/stranded?region=us-east-1";
-        seed_full_snapshot(
-            pool,
-            sandbox_id,
-            uri,
-            snapshot_host_cpu,
-            Some(capturing_node_id),
-            "NOW() - INTERVAL '2 hours'",
-        )
-        .await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET target_node_id = $2,
-                    placement_changed_at = NOW() - INTERVAL '1 hour',
-                    last_command_at = NOW() - INTERVAL '3 hours',
-                    last_access_at = NOW() - INTERVAL '3 hours'
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(pointer_node_id)
-        .execute(pool)
-        .await?;
-        Ok(StrandedRestore { sandbox_id, uri })
-    }
-
-    /// Operator-visible property: a suspended sandbox stranded on a host that
-    /// can't load its snapshot wakes on a host that can, from the snapshot's
-    /// durable copy, and only when that copy holds all of its recorded work.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_restore_stranded_on_an_incompatible_cpu_restores_from_its_snapshot()
-    -> Result<(), BoxError> {
-        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-        let config = host_cpu_placement_on();
-        let fleet = [
-            node_with_host_cpu("skylake-a", &config, Some(SKYLAKE), false),
-            node_with_host_cpu("cascade-lake-a", &config, Some(CASCADE_LAKE), false),
-            node_with_host_cpu("unlabeled-a", &config, None, false),
-        ];
-        let substrate = substrate_with_store_and_nodes(&db.pool, &fleet, true, config.clone());
-        let plan_for = |sandbox_id: SandboxId| {
-            let substrate = &substrate;
-            let pool = db.pool.clone();
-            async move {
-                let sandbox = fetch_sandbox(&pool, sandbox_id)
-                    .await?
-                    .expect("seeded sandbox exists");
-                let plan = substrate
-                    .suspend_restore_plan(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-                    .await?;
-                Ok::<_, BoxError>((plan.source_node_name, plan.storage_uri))
-            }
-        };
-
-        // Legacy snapshot, CPU known only from the capturing node's label.
-        let stranded = seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-        let gate_off = substrate_with_store_and_nodes(
-            &db.pool,
-            &fleet,
-            true,
-            SandboxPodConfigValues::default(),
-        );
-        let sandbox = fetch_sandbox(&db.pool, stranded.sandbox_id)
-            .await?
-            .expect("seeded sandbox exists");
-        let plan = gate_off
-            .suspend_restore_plan(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-            .await?;
-        assert_eq!(
-            (plan.source_node_name, plan.storage_uri),
-            (Some("skylake-a".to_string()), None),
-            "with the gate off by default, the stranded restore keeps its local-only plan"
-        );
-        assert_eq!(
-            plan_for(stranded.sandbox_id).await?,
-            (None, Some(stranded.uri.to_string())),
-            "the stranded restore moves to the snapshot's storage URI"
-        );
-        let recorded =
-            seed_stranded_restore(&db.pool, "skylake-a", "gone-node", Some(CASCADE_LAKE)).await?;
-        assert_eq!(
-            plan_for(recorded.sandbox_id).await?,
-            (None, Some(recorded.uri.to_string())),
-            "a recorded capture CPU needs no capturing node"
-        );
-
-        // Each case below keeps the local-only plan; each differs from the
-        // first stranded shape in one input.
-        let same_cpu =
-            seed_stranded_restore(&db.pool, "skylake-a", "gone-node", Some(SKYLAKE)).await?;
-        let unlabeled_pointer =
-            seed_stranded_restore(&db.pool, "unlabeled-a", "cascade-lake-a", None).await?;
-        let unknown_capture =
-            seed_stranded_restore(&db.pool, "skylake-a", "gone-node", None).await?;
-        let no_compatible_host = seed_stranded_restore(
-            &db.pool,
-            "skylake-a",
-            "gone-node",
-            Some("genuineintel-6-106-6"),
-        )
-        .await?;
-        let activity_after_snapshot =
-            seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET last_command_at = NOW() - INTERVAL '90 minutes' WHERE id = $1"
-        ))
-        .bind(activity_after_snapshot.sandbox_id)
-        .execute(&db.pool)
-        .await?;
-        // Wakes compute the plan after the restore lifecycle begins, so the
-        // row is `restoring` (the trigger stamps `lifecycle_changed_at`) and
-        // the retry selector rejects the snapshot as older than the failed
-        // placement. That's the shape the redirect has to handle.
-        let restoring =
-            seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
-        ))
-        .bind(restoring.sandbox_id)
-        .execute(&db.pool)
-        .await?;
-        assert_eq!(
-            plan_for(restoring.sandbox_id).await?,
-            (None, Some(restoring.uri.to_string())),
-            "a restoring row, as a wake sees it, is redirected"
-        );
-        // A full snapshot newer than the restore's start may be the restore's
-        // own artifact, so the redirect stands aside.
-        let restoring_with_later =
-            seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
-        ))
-        .bind(restoring_with_later.sandbox_id)
-        .execute(&db.pool)
-        .await?;
-        seed_full_snapshot(
-            &db.pool,
-            restoring_with_later.sandbox_id,
-            "s3://space-test/suspend-snapshots/during-restore?region=us-east-1",
-            // A known capture CPU, so only the restore-start bound can keep
-            // the redirect from picking this snapshot.
-            Some(CASCADE_LAKE),
-            None,
-            "NOW() + INTERVAL '1 minute'",
-        )
-        .await?;
-        assert_eq!(
-            plan_for(restoring_with_later.sandbox_id).await?,
-            (Some("skylake-a".to_string()), None),
-            "a snapshot published after the restore began keeps the local-only plan"
-        );
-        // A newer full snapshot that's still uploading may hold later state.
-        let uploading =
-            seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-        sqlx::query(sql!(
-            "INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, org_id)
-             VALUES ($1, $2, 'full', 'creating', NOW() - INTERVAL '30 minutes',
-                 '00000000-0000-0000-0000-000000000001')"
-        ))
-        .bind(SnapshotId::new())
-        .bind(uploading.sandbox_id)
-        .execute(&db.pool)
-        .await?;
-        let marked = seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = $2,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend'
-              WHERE id = $1"
-        ))
-        .bind(marked.sandbox_id)
-        .bind(Uuid::now_v7())
-        .execute(&db.pool)
-        .await?;
-        let unordered =
-            seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", Some(CASCADE_LAKE))
-                .await?;
-        // A generation-stamped snapshot alongside the ungenerated one yields an
-        // unordered history; the redirect must not bypass its refusal.
-        sqlx::query(sql!(
-            "WITH s AS (
-                 INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, generation, org_id)
-                 VALUES ($1, $2, 'full', 'ready', NOW() - INTERVAL '3 hours', 1,
-                     '00000000-0000-0000-0000-000000000001')
-                 RETURNING id, org_id
-             )
-             INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, org_id)
-             SELECT id, 's3://space-test/suspend-snapshots/gen1?region=us-east-1', org_id FROM s"
-        ))
-        .bind(SnapshotId::new())
-        .bind(unordered.sandbox_id)
-        .execute(&db.pool)
-        .await?;
-        for (case, sandbox_id, pointer) in [
-            (
-                "the pointer node has the capture CPU",
-                same_cpu.sandbox_id,
-                "skylake-a",
-            ),
-            (
-                "the pointer node's CPU is unknown",
-                unlabeled_pointer.sandbox_id,
-                "unlabeled-a",
-            ),
-            (
-                "the capture CPU is unknown",
-                unknown_capture.sandbox_id,
-                "skylake-a",
-            ),
-            (
-                "no host has the capture CPU",
-                no_compatible_host.sandbox_id,
-                "skylake-a",
-            ),
-            (
-                "work happened after the snapshot",
-                activity_after_snapshot.sandbox_id,
-                "skylake-a",
-            ),
-            (
-                "a local artifact marker names newer bytes",
-                marked.sandbox_id,
-                "skylake-a",
-            ),
-            (
-                "a newer full snapshot is still uploading",
-                uploading.sandbox_id,
-                "skylake-a",
-            ),
-            (
-                "an unordered snapshot history keeps the local-only fallback instead of redirecting",
-                unordered.sandbox_id,
-                "skylake-a",
-            ),
-        ] {
-            assert_eq!(
-                plan_for(sandbox_id).await?,
-                (Some(pointer.to_string()), None),
-                "{case}"
-            );
-        }
-
-        // A pod that could be hosting a live VM keeps the local-only plan; a
-        // `Pending` one, like a stranded pod no active execution owns any
-        // more, doesn't. The `Pending` case is the positive control on the
-        // same fixture, so a keep-local result can't come from the fixture
-        // alone.
-        for (phase, redirects) in [
-            (Some("Running"), false),
-            (Some("Unknown"), false),
-            (None, false),
-            (Some("Pending"), true),
-        ] {
-            let stranded =
-                seed_stranded_restore(&db.pool, "skylake-a", "cascade-lake-a", None).await?;
-            let pod = Pod {
-                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
-                    name: Some(format!("space-sbx-{}-g1", stranded.sandbox_id)),
-                    namespace: Some("space".to_string()),
-                    annotations: Some(BTreeMap::from([(
-                        pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION.to_string(),
-                        stranded.sandbox_id.to_string(),
-                    )])),
-                    ..Default::default()
-                },
-                status: phase.map(|phase| PodStatus {
-                    phase: Some(phase.to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let mut with_pod = substrate_with_inventory_caches_and_pool(
-                vec![pod],
-                fleet.iter().map(|node| (**node).clone()).collect(),
-                db.pool.clone(),
-            );
-            with_pod.k8s.sandbox_pod_config = config.clone();
-            let sandbox = fetch_sandbox(&db.pool, stranded.sandbox_id)
-                .await?
-                .expect("seeded sandbox exists");
-            let plan = with_pod
-                .suspend_restore_plan(&sandbox, RestoreSnapshotChoice::SourceNodeOrFresh)
-                .await?;
-            let expected = if redirects {
-                (None, Some(stranded.uri.to_string()))
-            } else {
-                (Some("skylake-a".to_string()), None)
-            };
-            assert_eq!(
-                (plan.source_node_name, plan.storage_uri),
-                expected,
-                "{phase:?}"
-            );
-        }
         Ok(())
     }
 

@@ -1503,11 +1503,12 @@ impl KubernetesSubstrate {
             .copied()
             .filter(|node| !exclude_not_ready_services || !adapter::node_services_not_ready(node))
             .collect();
-        // The readiness filter must not leave an excluded source on its own:
-        // `restore_host_cpu_requirement` decided a compatible host exists
-        // without consulting readiness, and a shortlist of only an incompatible
-        // source can't satisfy the CPU term at all. A not-ready node costs a
-        // slower restore; no candidate costs the restore, the same trade the
+        // The readiness filter must not leave an excluded source without a
+        // schedulable fallback: `restore_host_cpu_requirement` decided a
+        // compatible host exists without consulting readiness, and a shortlist
+        // of only an incompatible source (or only nodes with untolerated
+        // taints) can't place the pod at all. A not-ready node costs a slower
+        // restore; no viable candidate costs the restore, the same trade the
         // valve above makes. A source that can load the snapshot keeps the
         // bare source pin, as it would without the CPU term.
         let source_excluded = !excluded_host_cpus.is_empty()
@@ -1517,7 +1518,14 @@ impl KubernetesSubstrate {
                 .node_by_name(source_node)
                 .and_then(|node| node_host_cpu(&node))
                 .is_some_and(|host_cpu| excluded_host_cpus.contains(&host_cpu));
-        let candidates = if services_ready.is_empty() && source_excluded {
+        let tolerations: Vec<PodToleration> = node_group_placement
+            .and_then(NodeGroupPlacement::dedicated_toleration)
+            .into_iter()
+            .collect();
+        let has_viable_ready_fallback = services_ready
+            .iter()
+            .any(|node| node_taints_tolerated(node, &tolerations));
+        let candidates = if source_excluded && !has_viable_ready_fallback {
             cpu_compatible
         } else {
             services_ready

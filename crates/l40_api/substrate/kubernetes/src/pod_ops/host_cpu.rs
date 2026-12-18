@@ -1,8 +1,6 @@
 //! Host-CPU-aware restore placement: the capture CPU a restore pod must
-//! require, the published CPUs it stays off, and the redirect of a local-only
-//! restore stranded on a host that can't load its snapshot.
+//! require and the published CPUs it stays off.
 
-use super::restore::SuspendRestorePlan;
 use super::*;
 
 impl KubernetesSubstrate {
@@ -233,16 +231,14 @@ impl KubernetesSubstrate {
             .is_some()
     }
 
-    /// The CPU that captured a snapshot: the recorded identity, else the live
-    /// [`HOST_CPU_LABEL`] of the node that uploaded it. The label stands in
-    /// for a snapshot with no recorded CPU: one that predates the field, or a
-    /// full backup whose metadata was rebuilt without one. The uploader is the
-    /// capturing host for a suspend snapshot, but not for a copy one node
-    /// pulled and another backed up, so the stand-in can name the wrong CPU
-    /// there. It's only taken from a Node object created before the
-    /// snapshot's second: node names derive from the instance's IP, so a
-    /// replacement instance can reuse the uploader's name, and its Node object
-    /// is newer than the snapshot. `None` means unknown.
+    /// The CPU that captured a snapshot: the recorded identity (on the row
+    /// itself or an earlier ready backup of the same immutable artifact), else
+    /// the live [`HOST_CPU_LABEL`] of the node that uploaded it when no other
+    /// node uploaded the same artifact and the snapshot is not a fork. The
+    /// label is only taken from a Node object created before the snapshot's
+    /// second: node names derive from the instance's IP, so a replacement
+    /// instance can reuse the uploader's name, and its Node object is newer
+    /// than the snapshot. `None` means unknown.
     fn capture_host_cpu(
         &self,
         capture: &pplx_space_snapshot_store::capture_host::SnapshotCaptureHostRow,
@@ -273,178 +269,5 @@ impl KubernetesSubstrate {
                 .then(|| node_host_cpu(&node))
                 .flatten()
         })
-    }
-
-    /// Whether any pod of this sandbox could be hosting a live VM: phase
-    /// `Running`, `Unknown`, or not yet reported. `Pending` doesn't count, so
-    /// a pod whose sandbox kubelet can't create, which stays `Pending`, doesn't
-    /// block the redirect it exists for. That's a heuristic: the runtime
-    /// starts the VM while the pod is still `Pending`, so exclusion of a
-    /// second runtime rests on the execution claim, as the redirect's doc
-    /// says. `None` while the pod reflector is cold.
-    fn sandbox_pod_may_be_live(&self, sandbox_id: SandboxId) -> Option<bool> {
-        if !self.pod_reflector_ready.is_ready() {
-            return None;
-        }
-        let sandbox_id = sandbox_id.to_string();
-        Some(
-            self.pod_store
-                .find(|pod| {
-                    pod.annotation(SandboxPodKey::SandboxId) == Some(sandbox_id.as_str())
-                        && !matches!(pod.phase(), Some("Pending" | "Succeeded" | "Failed"))
-                })
-                .is_some(),
-        )
-    }
-
-    /// A portable plan to replace a local-only restore that can't succeed:
-    /// the plan pins the sandbox to `source_node`, but that node's CPU can't
-    /// load the CPU that captured the sandbox's newest snapshot (unequal, and
-    /// not a listed loader).
-    ///
-    /// This is the state a failed cross-node restore leaves behind. The target
-    /// node pulled the snapshot, couldn't load its vCPU state, and became the
-    /// sandbox's placement, which also moved `placement_changed_at` past the
-    /// snapshot. From then on the placement-freshness gate rejects the remote
-    /// snapshot, so every wake is a local-only restore pinned to the node that
-    /// can't load it. Restoring from the snapshot's storage URI instead lets
-    /// [`Self::restore_host_cpu_requirement`] place it on a compatible host.
-    ///
-    /// Returns `None`, keeping the local-only plan, unless all of these hold:
-    ///
-    /// * host-CPU-aware restore placement is enabled
-    ///   ([`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`](pplx_space_sandbox_pod::SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV));
-    /// * the plan didn't come from the active execution's pod (checked by the
-    ///   caller, `suspend_restore_plan`);
-    /// * the source node's CPU and the snapshot's capture CPU are both known
-    ///   and the source can't load it, and a node the redirected pod could land
-    ///   on, inside the sandbox's node-group set, can;
-    /// * no pod of the sandbox could be hosting a live VM
-    ///   ([`Self::sandbox_pod_may_be_live`]), read from a warm pod reflector;
-    /// * the sandbox has no local artifact marker, which would name bytes
-    ///   newer than any backup, its newest snapshot covers the last recorded
-    ///   command and access, and, for a `restoring` row, no full snapshot
-    ///   postdates the restore's start
-    ///   ([`K8sStore::activity_current_markerless_snapshot`]).
-    ///
-    /// The marker requirement limits which stranded rows this helps. The
-    /// drain and gone-node give-ups clear the marker of a row a stuck restore
-    /// left pinned; a stranded row that keeps its marker keeps the local-only
-    /// plan, as it would without the redirect.
-    ///
-    /// The restore-create path reaches this with the row already `restoring`:
-    /// the restore lifecycle begins before the plan is computed, and that's
-    /// also when the stranded state shows, since the retry selector rejects a
-    /// snapshot older than the failed placement. An access to a `suspended`
-    /// sandbox computes the plan before any restore begins, so the
-    /// restoring-row bound doesn't apply there.
-    ///
-    /// What these establish, and what they don't. The swap loses no work the
-    /// control plane recorded: the snapshot is at least as new as the
-    /// command and access clocks. Those clocks only move when a newer value
-    /// is more than a minute ahead (`published_state.rs`), and they see only
-    /// commands and accesses, so guest work after the snapshot with neither
-    /// isn't covered. The pod check is a cache read, not a lock, so it isn't
-    /// the exclusion [`newest_suspend_snapshot_activity_current`]'s contract
-    /// asks for. Exclusion of a second live runtime rests, as for every
-    /// restore, on the execution claim and on the create path deleting
-    /// older-generation pods before it materializes a successor.
-    ///
-    /// The checks that need only the caches run first, so a cluster whose
-    /// nodes all publish one CPU, or none, never reaches the snapshot read or
-    /// the node-group resolution.
-    ///
-    /// [`newest_suspend_snapshot_activity_current`]: pplx_space_sandbox_portability::newest_suspend_snapshot_activity_current
-    pub(super) async fn cpu_incompatible_local_source_redirect(
-        &self,
-        sandbox: &Sandbox,
-        source_node: &str,
-    ) -> Result<Option<SuspendRestorePlan>, SubstrateError> {
-        if !self
-            .k8s
-            .sandbox_pod_config
-            .restore_host_cpu_placement_enabled
-        {
-            return Ok(None);
-        }
-        let Some(source_cpu) = self
-            .k8s
-            .caches
-            .node_by_name(source_node)
-            .and_then(|node| node_host_cpu(&node))
-        else {
-            return Ok(None);
-        };
-        // A necessary condition only, so deliberately looser than the final
-        // check below: any node in the cache publishing a different CPU,
-        // whatever its taints or group.
-        if !self.k8s.caches.nodes_ready()
-            || self
-                .k8s
-                .caches
-                .nodes
-                .find(|node| node_host_cpu(node).is_some_and(|cpu| cpu != source_cpu))
-                .is_none()
-        {
-            return Ok(None);
-        }
-        if self.sandbox_pod_may_be_live(sandbox.id) != Some(false) {
-            return Ok(None);
-        }
-        let Some((storage_uri, capture)) = self
-            .store
-            .activity_current_markerless_snapshot(sandbox.id)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(capture_cpu) = self.capture_host_cpu(&capture) else {
-            return Ok(None);
-        };
-        if self.host_cpu_can_load(&capture_cpu, &source_cpu) {
-            return Ok(None);
-        }
-        // The redirected restore is a storage-only build, placed inside the
-        // sandbox's node-group set. Without a host in that set whose CPU can
-        // load the snapshot, the CPU term would be withheld and the restore
-        // could land on another incompatible host and fail there. With one, an
-        // unlabeled node still passes the `NotIn` term, so the redirect fully
-        // protects only a labeled fleet: a restore that lands on an unlabeled,
-        // incompatible node fails there and is pinned to it, and the redirect
-        // can't fire for it again until node-ctl labels that node.
-        let redirected = PodCreateContext::Restore(RestoreContext::UserRestore {
-            suspend_restore_storage_uri: Some(storage_uri.as_str()),
-            suspend_restore_source_node: None,
-            direct_node_name: None,
-            preferred_node_name: None,
-            runtime_upgrade: None,
-        });
-        let placement = self
-            .resolve_node_group_placement(sandbox, &redirected)
-            .await?;
-        let environment = self.resolve_pod_environment(sandbox, &redirected).await?;
-        if !self.restore_schedulable_node_exists(
-            RestorePlacementBounds::for_context(
-                &redirected,
-                placement.placement(),
-                environment.as_ref(),
-            ),
-            |node| self.node_can_load(node, &capture_cpu),
-        ) {
-            return Ok(None);
-        }
-        tracing::info!(
-            sandbox_id = %sandbox.id,
-            source_node,
-            %source_cpu,
-            %capture_cpu,
-            "local-only restore source's CPU can't load the snapshot's capture CPU; \
-             restoring from the snapshot's storage URI instead"
-        );
-        Ok(Some(SuspendRestorePlan {
-            source_node_name: None,
-            storage_uri: Some(storage_uri),
-            expected_local_artifact_id: None,
-        }))
     }
 }
