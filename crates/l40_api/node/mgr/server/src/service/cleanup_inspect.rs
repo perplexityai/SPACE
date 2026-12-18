@@ -397,6 +397,16 @@ impl NodeManagerService {
             "timed out waiting for device-stack cleanup ownership",
         )
         .await?;
+        // Nothing is stopped or removed while the attempt level can't be:
+        // a level this node-manager can't read keeps the instance too. The
+        // claim and locks held above exclude every writer of the level until
+        // removal checks it again.
+        if !req.keep_filesystem {
+            refuse_unremovable_attempts(
+                &super::attempt_namespace::AttemptRoot::node(),
+                sandbox_id,
+            )?;
+        }
         let force = req.force;
         let immediate_kill = req.immediate_kill;
         let return_after_slot_release = req.keep_filesystem && req.return_after_slot_release;
@@ -541,32 +551,11 @@ impl NodeManagerService {
             let (fs_errors, fs_actions) = spawn_lifecycle_blocking(
                 &_lifecycle_permit,
                 move || -> (Vec<String>, Vec<String>) {
-                    let mut errors = Vec::new();
-                    let mut actions = Vec::new();
-                    let cache_dir = format!("{CACHE_DIR}/{sandbox_id_owned}");
-                    cleanup_action(
-                        super::artifact_fs::remove(std::path::Path::new(&cache_dir))
-                            .map_err(|e| e.to_string()),
-                        || format!("Removed {cache_dir}"),
-                        &mut errors,
-                        &mut actions,
-                    );
-                    // A trial's disks live outside the cache directory, in
-                    // node-manager's private namespace.
-                    cleanup_action(
-                        super::trusted_paths::canonical_sandbox_id(&sandbox_id_owned)
-                            .and_then(|id| {
-                                super::attempt_namespace::remove_sandbox(
-                                    &super::attempt_namespace::AttemptRoot::node(),
-                                    &id,
-                                )
-                            })
-                            .map_err(|e| e.to_string()),
-                        || format!("Removed attempt disks of {sandbox_id_owned}"),
-                        &mut errors,
-                        &mut actions,
-                    );
-                    (errors, actions)
+                    remove_filesystem(
+                        std::path::Path::new(&format!("{CACHE_DIR}/{sandbox_id_owned}")),
+                        &super::attempt_namespace::AttemptRoot::node(),
+                        &sandbox_id_owned,
+                    )
                 },
             )
             .await
@@ -979,6 +968,54 @@ fn read_cgroup_file(dir: &std::path::Path, file: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+/// Fails unless `sandbox_id`'s attempt level, if made, is one this
+/// node-manager can read and remove.
+fn refuse_unremovable_attempts(
+    root: &super::attempt_namespace::AttemptRoot,
+    sandbox_id: &str,
+) -> Result<(), Status> {
+    super::trusted_paths::canonical_sandbox_id(sandbox_id)
+        .and_then(|id| root.open_if_made(&id))
+        .map(drop)
+}
+
+/// Removes `sandbox_id`'s cache directory and then its attempt disks, or
+/// nothing: the attempt level is checked first, so a level that can't be
+/// read or holds records this node-manager doesn't know keeps the instance
+/// as well as the disks.
+pub(super) fn remove_filesystem(
+    cache_dir: &std::path::Path,
+    root: &super::attempt_namespace::AttemptRoot,
+    sandbox_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut actions = Vec::new();
+    if let Err(error) = refuse_unremovable_attempts(root, sandbox_id) {
+        errors.push(format!(
+            "kept {} and its attempt disks: {error}",
+            cache_dir.display()
+        ));
+        return (errors, actions);
+    }
+    cleanup_action(
+        super::artifact_fs::remove(cache_dir).map_err(|e| e.to_string()),
+        || format!("Removed {}", cache_dir.display()),
+        &mut errors,
+        &mut actions,
+    );
+    // A trial's disks live outside the cache directory, in node-manager's
+    // private namespace.
+    cleanup_action(
+        super::trusted_paths::canonical_sandbox_id(sandbox_id)
+            .and_then(|id| super::attempt_namespace::remove_sandbox(root, &id))
+            .map_err(|e| e.to_string()),
+        || format!("Removed attempt disks of {sandbox_id}"),
+        &mut errors,
+        &mut actions,
+    );
+    (errors, actions)
 }
 
 fn parse_cleanup_request(

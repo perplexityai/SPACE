@@ -125,6 +125,49 @@ fn a_newer_node_managers_records_are_refused_and_kept() {
     assert!(!level.exists());
 }
 
+#[test]
+fn cleanup_keeps_the_instance_when_the_attempt_level_is_refused() {
+    // A newer node-manager's record, and a level that can't be trusted.
+    let refusals: [fn(&Path); 2] = [
+        |level| std::fs::write(level.join(".owner-d"), b"").unwrap(),
+        |level| chmod(level, 0o755),
+    ];
+    for refuse in refusals {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let root = layout(&top, 0o755, 0o755);
+        let id = sandbox_id();
+        root.create(&id).unwrap();
+        let level = namespace(&top).join(SANDBOX);
+        std::fs::create_dir(level.join("d")).unwrap();
+        let cache = top.join("cache");
+        std::fs::create_dir_all(cache.join("instance")).unwrap();
+        refuse(&level);
+        let (errors, actions) =
+            super::super::cleanup_inspect::remove_filesystem(&cache, &root, SANDBOX);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(errors[0].starts_with("kept "), "{errors:?}");
+        assert!(cache.join("instance").is_dir());
+        assert!(level.join("d").is_dir());
+        chmod(&level, 0o700);
+    }
+    // An ordinary level is removed with the cache directory, as before.
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let root = layout(&top, 0o755, 0o755);
+    let id = sandbox_id();
+    root.create(&id).unwrap();
+    std::fs::create_dir(namespace(&top).join(SANDBOX).join("d")).unwrap();
+    let cache = top.join("cache");
+    std::fs::create_dir_all(cache.join("instance")).unwrap();
+    let (errors, actions) =
+        super::super::cleanup_inspect::remove_filesystem(&cache, &root, SANDBOX);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert!(!cache.exists());
+    assert!(!namespace(&top).join(SANDBOX).exists());
+}
+
 /// A step that changes the namespace root's entry.
 type Step = fn(&Path);
 
