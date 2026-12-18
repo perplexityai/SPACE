@@ -294,11 +294,11 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
     let call = |b| discard_in_booted(&fx.sandbox, &fx.disk, || Ok(Some(b)), || Ok(true));
     let comp = |origin, cow| BootedFiles::Composite(Backings { origin, cow });
     refused(call(comp(inst, clone)), "PENDING_BOOTED");
-    let other_dev = [1, 2, 3]
-        .into_iter()
-        .find(|&d| d != inst.0 && d != clone.0)
-        .unwrap();
-    refused(call(comp(inst, (other_dev, 1))), "RUNNING");
+    let other = [1, 2, 3].into_iter().find(|&d| d != inst.0 && d != clone.0);
+    refused(call(comp(inst, (other.unwrap(), 1))), "RUNNING");
+    let err = || Err(Status::failed_precondition("sysfs unavailable"));
+    let res = discard_in_booted(&fx.sandbox, &fx.disk, err, || Ok(false));
+    refused(res, "UNPROVEN");
     assert!(discard_in(&fx.sandbox, &fx.disk, Some(inst), true).unwrap());
     assert!(!fx.clone_path().exists());
     assert_eq!(bytes(&fx.root.join("instance")), b"E0");

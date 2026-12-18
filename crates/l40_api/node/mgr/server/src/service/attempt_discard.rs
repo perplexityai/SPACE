@@ -73,7 +73,7 @@ fn discard_in_booted(
         Ok(AttemptDiskState::Absent) => return Ok(false),
         Err(error) => return Err(refuse("UNPROVEN", &name, error.message())),
     }
-    let booted = booted()?;
+    let booted = booted().map_err(|e| refuse("UNPROVEN", &name, e.message()))?;
     let live = live()?;
     // Each btrfs subvolume has its own st_dev, so this holds even after the
     // bound rootfs or COW is renamed or replaced inside the clone.

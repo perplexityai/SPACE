@@ -775,7 +775,6 @@ fn subvolume_has_children(directory: &File) -> Result<bool, Status> {
         // SAFETY: RootrefArgs matches Linux UAPI (4096 bytes) and outlives the synchronous ioctl.
         if unsafe { libc::ioctl(directory.as_raw_fd(), 0xd000_943du32 as _, &mut args) } == -1 {
             return match std::io::Error::last_os_error() {
-                e if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
                 e if e.raw_os_error() == Some(libc::EOVERFLOW) => Ok(true),
                 e => Err(artifact_fs::error(e)),
             };
@@ -976,7 +975,7 @@ fn refuse_resident_trial_booted(sandbox: &File, booted: BootedFiles) -> Result<(
 }
 
 /// No attempt-named subvolume is restored over `instance/`. A writable clone
-/// is a trial disk, published only through [`commit_in`]. A sealed displaced
+/// is a trial disk, published only through [`commit_in_booted`]. A sealed displaced
 /// copy is the pre-commit disk, and an instance restored from it would still
 /// read as that attempt's commit.
 pub(super) fn refuse_restore_of_trial_clone(name: &str) -> Result<(), Status> {
