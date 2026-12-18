@@ -1179,6 +1179,10 @@ fn lex_and_parse(
     source: &str,
     strict_sweep: bool,
 ) -> Result<(Vec<proc_macro2::TokenTree>, syn::File), String> {
+    // Rust normalizes CRLF in source files but `include_str!` keeps it, so
+    // normalize CRLF pairs first. A lone CR is still a forbidden control byte.
+    let normalized = source.replace("\r\n", "\n");
+    let source = normalized.as_str();
     if strict_sweep
         && let Some(&b) = source
             .as_bytes()
@@ -1708,10 +1712,10 @@ fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
         &[],
         &[(
             "attempt_disk_sweep.rs",
-            "#[cfg(test)]\nmod tests;\n#[allow(dead_code)]\n#[instrument(fields(path = \"x\"))]\npub(in crate::service) fn vis_ok() {}\npub(in crate::service::cache_cleanup) struct VisOk(pub(in crate::service) u32);\nfn f() { let cache_path = 1; let r#mod = stringify!(ok); let _ = (cache_path, r#mod); }\nfn g() -> impl Future<Output = ()> + use<> { async {} }\nfn h<T: Default>() -> (T, u32, Vec<u32>, Result<SandboxId, ()>) { (T::default(), u32::MAX, [1u32].into_iter().collect::<Vec<_>>(), \"x\".parse::<SandboxId>().map_err(|_| ())) }\n",
+            "#[cfg(test)]\r\nmod tests;\r\n#[allow(dead_code)]\n#[instrument(fields(path = \"x\"))]\npub(in crate::service) fn vis_ok() {}\npub(in crate::service::cache_cleanup) struct VisOk(pub(in crate::service) u32);\nfn f() { let cache_path = 1; let r#mod = stringify!(ok); let _ = (cache_path, r#mod); }\nfn g() -> impl Future<Output = ()> + use<> { async {} }\nfn h<T: Default>() -> (T, u32, Vec<u32>, Result<SandboxId, ()>) { (T::default(), u32::MAX, [1u32].into_iter().collect::<Vec<_>>(), \"x\".parse::<SandboxId>().map_err(|_| ())) }\n",
         )],
     )
-    .expect("benign forms, ancestor visibility paths, use<> bounds, and parent stringify! example must not false-positive");
+    .expect("benign forms, CRLF line endings, ancestor visibility paths, use<> bounds, and parent stringify! example must not false-positive");
 
     let check_reject = |roots: &[(&str, &str)],
                         parent,
@@ -1785,6 +1789,7 @@ fn attempt_disk_sweep_enforces_capability_and_allowlist_boundary() {
         ("const S: &str = r#\"hi\"#;\n", "raw string"),
         ("const S: &[u8] = br\"hi\";\n", "raw string"),
         ("let _ = 1;\x0b\n", "non-ASCII or control byte"),
+        ("let _ = 1;\rlet _ = 2;\n", "non-ASCII or control byte"),
         (
             "#\u{00a0}[path = \"x.rs\"]\nmod x;\n",
             "non-ASCII or control byte",
