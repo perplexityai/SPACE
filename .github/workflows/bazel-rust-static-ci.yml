@@ -101,6 +101,7 @@ jobs:
           path: |
             ${{ runner.temp }}/cargo-home/registry/cache
             ${{ runner.temp }}/cargo-home/registry/index
+            ${{ runner.temp }}/cargo-home/git/db
           key: ${{ steps.cargo-cache-keys.outputs.cargo-key }}
           restore-keys: |
             ${{ steps.cargo-cache-keys.outputs.cargo-lock }}
@@ -109,12 +110,14 @@ jobs:
         env:
           CARGO_KEY: ${{ steps.restore-cargo-registry.outputs.cache-matched-key }}
         run: >-
-          python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home/registry"
+          python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home"
           "${CARGO_KEY}" --lockfile Cargo.lock
       - name: Run sbx-mgr graph guards, release feature check, and Kind exclusion check
         shell: bash
         env:
           CARGO_HOME: ${{ runner.temp }}/cargo-home
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '30'
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles

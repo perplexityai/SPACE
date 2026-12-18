@@ -45,7 +45,11 @@ def run(*argv: str) -> str:
     return output.getvalue()
 
 
-def cargo_lock(path: Path, crates: dict[str, bytes]) -> Path:
+def cargo_lock(
+    path: Path,
+    crates: dict[str, bytes],
+    git_sources: dict[str, str] | None = None,
+) -> Path:
     blocks = ['version = 4\n\n[[package]]\nname = "workspace-member"\nversion = "0.1.0"\n']
     for crate, content in crates.items():
         name, version = crate.rsplit("-", 1)
@@ -54,6 +58,8 @@ def cargo_lock(path: Path, crates: dict[str, bytes]) -> Path:
             'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
             f'checksum = "{hashlib.sha256(content).hexdigest()}"\n'
         )
+    for name, source in (git_sources or {}).items():
+        blocks.append(f'[[package]]\nname = "{name}"\nversion = "0.1.0"\nsource = "{source}"\n')
     return write(path, "\n".join(blocks))
 
 
@@ -75,22 +81,23 @@ class CacheTest(unittest.TestCase):
 class RestoredTest(CacheTest):
     def test_empties_a_cache_whose_restore_matched_nothing(self) -> None:
         # A failed restore can leave part of an archive behind.
-        registry = self.tmp / "cargo-home/registry"
-        write(registry / "cache/index.example/partial-0.1.0.crate")
-        self.assertIn("fetches its packages from upstream", run("restored", "cargo", str(registry), ""))
-        self.assertEqual(list(registry.iterdir()), [])
-        self.assertTrue((self.tmp / "cargo-home/registry.restored").exists())
+        cargo_home = self.tmp / "cargo-home"
+        write(cargo_home / "registry/cache/index.example/partial-0.1.0.crate")
+        write(cargo_home / "git/db/sqlx-1234/objects/pack/partial.pack")
+        self.assertIn("fetches its packages from upstream", run("restored", "cargo", str(cargo_home), ""))
+        self.assertEqual(list(cargo_home.iterdir()), [])
+        self.assertTrue((self.tmp / "cargo-home.restored").exists())
 
     def test_drops_only_the_crates_whose_checksum_is_not_the_lockfiles(self) -> None:
-        registry = self.tmp / "registry"
+        cargo_home = self.tmp / "cargo-home"
         good, bad = b"good crate", b"truncated"
         lock = cargo_lock(self.tmp / "Cargo.lock", {"good-1.0.0": good, "bad-2.0.0": b"bad crate"})
-        write(registry / "cache/index.example/good-1.0.0.crate", good, old=True)
-        write(registry / "cache/index.example/bad-2.0.0.crate", bad, old=True)
-        write(registry / "cache/index.example/unlisted-3.0.0.crate", b"other", old=True)
-        output = run("restored", "cargo", str(registry), KEY, "--lockfile", str(lock))
+        write(cargo_home / "registry/cache/index.example/good-1.0.0.crate", good, old=True)
+        write(cargo_home / "registry/cache/index.example/bad-2.0.0.crate", bad, old=True)
+        write(cargo_home / "registry/cache/index.example/unlisted-3.0.0.crate", b"other", old=True)
+        output = run("restored", "cargo", str(cargo_home), KEY, "--lockfile", str(lock))
         self.assertIn("Deleted bad-2.0.0.crate", output)
-        remaining = sorted(p.name for p in (registry / "cache/index.example").iterdir())
+        remaining = sorted(p.name for p in (cargo_home / "registry/cache/index.example").iterdir())
         # Trimming, not checking, removes crates the lockfile does not list.
         self.assertEqual(remaining, ["good-1.0.0.crate", "unlisted-3.0.0.crate"])
 
@@ -130,12 +137,13 @@ class RestoredTest(CacheTest):
         self.assertFalse(path.exists())
 
     def test_empties_the_cache_when_checking_it_fails(self) -> None:
-        registry = self.tmp / "registry"
-        write(registry / "cache/index.example/kept-1.0.0.crate", old=True)
+        cargo_home = self.tmp / "cargo-home"
+        write(cargo_home / "registry/cache/index.example/kept-1.0.0.crate", old=True)
+        write(cargo_home / "git/db/sqlx-1234/objects/pack/a.pack", old=True)
         unreadable = write(self.tmp / "Cargo.lock", "not = [toml")
-        output = run("restored", "cargo", str(registry), KEY, "--lockfile", str(unreadable))
+        output = run("restored", "cargo", str(cargo_home), KEY, "--lockfile", str(unreadable))
         self.assertIn("::warning::Could not check the restored cargo packages", output)
-        self.assertEqual(list(registry.iterdir()), [])
+        self.assertEqual(list(cargo_home.iterdir()), [])
 
     def test_rewrites_a_wrong_or_missing_ziphash_of_a_verified_zip(self) -> None:
         # Go trusts the sidecar and fails on one that disagrees with go.sum.
@@ -175,9 +183,20 @@ class ReportTest(CacheTest):
 
     def test_counts_only_what_a_fetch_added_after_the_restore(self) -> None:
         cases = {
-            # An index entry counts: a copy without it is incomplete.
-            "cargo": ("cache/index.example/old-1.0.0.crate", ["cache/index.example/new-1.0.0.crate",
-                      "index/index.example/.cache/ne/w/new"], ["src/index.example/new-1.0.0/lib.rs"]),
+            # Index entries and git/db objects/refs count: a copy without them is incomplete.
+            "cargo": (
+                "registry/cache/index.example/old-1.0.0.crate",
+                [
+                    "registry/cache/index.example/new-1.0.0.crate",
+                    "registry/index/index.example/.cache/ne/w/new",
+                    "git/db/sqlx-1234/objects/pack/pack-abc.pack",
+                    "git/db/sqlx-1234/refs/heads/main",
+                ],
+                [
+                    "registry/src/index.example/new-1.0.0/lib.rs",
+                    "git/checkouts/sqlx-1234/10462fa/Cargo.toml",
+                ],
+            ),
             "go": ("cache/download/example.com/a/@v/v1.0.0.zip", ["cache/download/example.com/b/@v/v1.0.0.zip",
                    "cache/download/example.com/b/@v/v1.0.0.mod", "cache/download/example.com/b/@v/v1.0.0.info"],
                    ["cache/download/example.com/b/@v/v1.0.0.ziphash", "cache/download/sumdb/x/latest",
@@ -216,7 +235,7 @@ class ReportTest(CacheTest):
         output, outputs = self.report("cargo", root, "--decide", KEY, "--matched-key", this_lockfile)
         self.assertIn("This push to main will keep the restored copy", output)
         self.assertEqual(outputs, "cargo-save=false\n")
-        write(root / "cache/index.example/evicted-1.0.0.crate")
+        write(root / "registry/cache/index.example/evicted-1.0.0.crate")
         output, outputs = self.report("cargo", root, "--decide", KEY, "--matched-key", this_lockfile)
         self.assertIn("lacked 1 crates", output)
         self.assertEqual(outputs, "cargo-save=true\n")
@@ -250,23 +269,30 @@ class ReportTest(CacheTest):
 
 
 class TrimTest(CacheTest):
-    def test_cargo_keeps_only_the_lockfiles_crates_and_index_entries(self) -> None:
-        registry = self.tmp / "registry"
-        lock = cargo_lock(self.tmp / "Cargo.lock", {"kept-1.0.0": b"k", "Mixed_Case-2.0.0": b"m"})
+    def test_cargo_keeps_only_the_lockfiles_crates_index_entries_and_git_repos(self) -> None:
+        cargo_home = self.tmp / "cargo-home"
+        lock = cargo_lock(
+            self.tmp / "Cargo.lock",
+            {"kept-1.0.0": b"k", "Mixed_Case-2.0.0": b"m"},
+            git_sources={"sqlx": "git+https://github.com/launchbadge/sqlx?rev=abc#abc"},
+        )
         for name in ("kept-1.0.0", "kept-0.9.0", "Mixed_Case-2.0.0", "dropped-1.0.0"):
-            write(registry / f"cache/index.example/{name}.crate")
+            write(cargo_home / f"registry/cache/index.example/{name}.crate")
         for name in ("ke/pt/kept", "mi/xe/mixed_case", "dr/op/dropped"):
-            write(registry / f"index/index.example/.cache/{name}")
-        write(registry / "index/index.example/config.json")
-        run("trim", "cargo", str(registry), str(lock))
+            write(cargo_home / f"registry/index/index.example/.cache/{name}")
+        write(cargo_home / "registry/index/index.example/config.json")
+        write(cargo_home / "git/db/sqlx-1234567890abcdef/objects/pack/pack-1.pack")
+        write(cargo_home / "git/db/removed-repo-fedcba0987654321/objects/pack/pack-2.pack")
+        run("trim", "cargo", str(cargo_home), str(lock))
         self.assertEqual(
-            sorted(p.relative_to(registry).as_posix() for p in registry.rglob("*") if p.is_file()),
+            sorted(p.relative_to(cargo_home).as_posix() for p in cargo_home.rglob("*") if p.is_file()),
             [
-                "cache/index.example/Mixed_Case-2.0.0.crate",
-                "cache/index.example/kept-1.0.0.crate",
-                "index/index.example/.cache/ke/pt/kept",
-                "index/index.example/.cache/mi/xe/mixed_case",
-                "index/index.example/config.json",
+                "git/db/sqlx-1234567890abcdef/objects/pack/pack-1.pack",
+                "registry/cache/index.example/Mixed_Case-2.0.0.crate",
+                "registry/cache/index.example/kept-1.0.0.crate",
+                "registry/index/index.example/.cache/ke/pt/kept",
+                "registry/index/index.example/.cache/mi/xe/mixed_case",
+                "registry/index/index.example/config.json",
             ],
         )
 
