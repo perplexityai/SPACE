@@ -7,6 +7,10 @@ arch = "run -q --locked -p pplx-space-archcheck --"
 [registry]
 global-min-publish-age = "3 days"
 
+# Buf Schema Registry generated SDKs (public, unauthenticated index).
+[registries.buf]
+index = "sparse+https://buf.build/gen/cargo/public/"
+
 [target.aarch64-unknown-linux-musl]
 linker = "aarch64-linux-musl-gcc"
 rustflags = [

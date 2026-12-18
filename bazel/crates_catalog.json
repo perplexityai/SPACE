@@ -1760,6 +1760,20 @@
       ]
     },
     {
+      "name": "openshell_core_community_neoeinstein_prost",
+      "label": "@crates//:openshell_core_community_neoeinstein-prost-0.5.0-00000000000000-9fced1abd2e6.2",
+      "aliases": [
+        "@crates//:openshell_core_community_neoeinstein-prost"
+      ]
+    },
+    {
+      "name": "openshell_core_community_neoeinstein_tonic",
+      "label": "@crates//:openshell_core_community_neoeinstein-tonic-0.5.0-00000000000000-9fced1abd2e6.4",
+      "aliases": [
+        "@crates//:openshell_core_community_neoeinstein-tonic"
+      ]
+    },
+    {
       "name": "openssl_probe",
       "label": "@crates//:openssl-probe-0.2.1"
     },

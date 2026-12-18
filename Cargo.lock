@@ -4414,6 +4414,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "openshell_core_community_neoeinstein-prost"
+version = "0.5.0-00000000000000-9fced1abd2e6.2"
+source = "sparse+https://buf.build/gen/cargo/public/"
+checksum = "dff063f431f8a976b631e11eba20dcd7a7fa71274fbb7e586e73f5b658e704ae"
+dependencies = [
+ "prost",
+ "prost-types",
+]
+
+[[package]]
+name = "openshell_core_community_neoeinstein-tonic"
+version = "0.5.0-00000000000000-9fced1abd2e6.4"
+source = "sparse+https://buf.build/gen/cargo/public/"
+checksum = "6c395d4b0f54c50abdf526d1dcd8f078fabf41755762c416fba370bc93f28263"
+dependencies = [
+ "openshell_core_community_neoeinstein-prost",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8389,14 +8410,8 @@ dependencies = [
 name = "pplx-space-openshell-protocol"
 version = "0.8.2"
 dependencies = [
- "anyhow",
- "pplx-space-common-proto-build",
- "pplx-space-spaced-build",
- "prost",
- "prost-types",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
+ "openshell_core_community_neoeinstein-prost",
+ "openshell_core_community_neoeinstein-tonic",
 ]
 
 [[package]]

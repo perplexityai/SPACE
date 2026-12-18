@@ -31,7 +31,11 @@ allow = ["CDLA-Permissive-2.0"]
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+    # Buf Schema Registry generated SDKs: the OpenShell protocol bindings.
+    "sparse+https://buf.build/gen/cargo/public/",
+]
 # SQLx's pinned upstream compatibility fix permits the patched SQLite bundle.
 allow-git = ["https://github.com/launchbadge/sqlx"]
 
