@@ -10,11 +10,12 @@ use pplx_space_node_mgr_client::proto::{
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use tonic::Status;
 
+use super::super::NodeManagerAttemptDiskClient;
+use super::AttemptDiskNodeClient;
 use super::queue::{
     AttemptDiskSweepClock, AttemptDiskSweepQueue, EnqueueOutcome, FailureOutcome,
     backoff_for_failures,
 };
-use super::{AttemptDiskNodeClient, NodeManagerAttemptDiskClient};
 use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
 use crate::node_manager_transport::fake::FakeNodeManager;
 
@@ -42,431 +43,585 @@ impl AttemptDiskSweepClock for FakeClock {
     }
 }
 
-/// Strips comments and replaces string/char literal bodies with empty quotes
-/// while preserving newlines so attribute and `mod` checks never false-positive
-/// on doc comments or log messages.
-fn strip_comments_and_string_bodies(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
+/// Exact item allowlist for production `attempt_disk_sweep` sources (never
+/// parent modules) so unlisted imports and rooted paths fail closed.
+const ALLOWED_SWEEP_PATHS: &[&str] = &[
+    "std::collections::HashMap",
+    "std::collections::VecDeque",
+    "std::collections::hash_map::Entry",
+    "std::future::Future",
+    "std::sync::Arc",
+    "std::sync::Mutex",
+    "std::sync::PoisonError",
+    "std::time::Duration",
+    "std::time::Instant",
+    "pplx_space_node_mgr_client::execution_fence::ExecutionFence",
+    "pplx_space_sandbox_model::SandboxId",
+    "crate::btrfs_via_nodemgr::AttemptDiskState",
+    "crate::btrfs_via_nodemgr::BtrfsViaNodemgrError",
+    "crate::metrics::sandbox::worker::attempt_disk_sweep_queue_overflow",
+    "crate::metrics::sandbox::worker::attempt_disk_sweep_stuck",
+];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tok<'a> {
+    Ident(&'a str),
+    RawIdent,
+    ColonColon,
+    Punct(u8),
+    Other,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_raw_string_start(bytes: &[u8], i: usize) -> bool {
+    let pref = if matches!(bytes.get(i..i + 2), Some(b"br" | b"cr")) {
+        2
+    } else if bytes.get(i) == Some(&b'r') {
+        1
+    } else {
+        return false;
+    };
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return false;
+    }
+    let mut j = i + pref;
+    while bytes.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    bytes.get(j) == Some(&b'"')
+}
+
+/// Single-pass comment/string stripper + tokenizer. When `strict_sweep` is set,
+/// forbids non-ASCII/control bytes other than `\n`/`\t` and all raw strings.
+fn tokenize_source<'a>(
+    file: &str,
+    source: &'a str,
+    strict_sweep: bool,
+) -> Result<Vec<Tok<'a>>, String> {
+    let bytes = source.as_bytes();
+    if strict_sweep
+        && let Some(&b) = bytes
+            .iter()
+            .find(|&&b| b != b'\n' && b != b'\t' && !(0x20..=0x7e).contains(&b))
+    {
+        return Err(format!(
+            "{file} contains forbidden non-ASCII or control byte 0x{b:02x}"
+        ));
+    }
+    let (len, mut i, mut toks) = (bytes.len(), 0, Vec::new());
     while i < len {
-        // Line comment: `// ...`
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if bytes.get(i..i + 2) == Some(b"//") {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            continue;
-        }
-        // Block comment (supports nesting): `/* ... */`
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        } else if bytes.get(i..i + 2) == Some(b"/*") {
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
-                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    (depth, i) = (depth + 1, i + 2);
+                } else if bytes.get(i..i + 2) == Some(b"*/") {
+                    (depth, i) = (depth - 1, i + 2);
                 } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
                     i += 1;
                 }
             }
-            out.push(' ');
-            continue;
-        }
-        // Raw string literal: `r#"..."#` / `br#"..."#`
-        if bytes[i] == b'r' {
-            let prev_is_ident =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let prev_is_b_prefix = prev_is_ident
-                && bytes[i - 1] == b'b'
-                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
-            if !prev_is_ident || prev_is_b_prefix {
-                let mut j = i + 1;
-                while j < len && bytes[j] == b'#' {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'"' {
-                    let hashes = j - (i + 1);
-                    i = j + 1;
-                    out.push_str("\"\"");
-                    while i < len {
-                        if bytes[i] == b'\n' {
-                            out.push('\n');
-                            i += 1;
-                        } else if bytes[i] == b'"'
-                            && i + 1 + hashes <= len
-                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
-                        {
-                            i += 1 + hashes;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    continue;
-                }
+            if depth != 0 {
+                return Err(format!("{file} has an unclosed block comment"));
             }
-        }
-        // Standard string literal: `"..."`
-        if bytes[i] == b'"' {
+        } else if strict_sweep && is_raw_string_start(bytes, i) {
+            return Err(format!("{file} uses forbidden raw string literal"));
+        } else if b == b'"' {
             i += 1;
-            out.push_str("\"\"");
+            let mut closed = false;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
-                        out.push('\n');
-                    }
                     i += 2;
                 } else if bytes[i] == b'"' {
-                    i += 1;
+                    (i, closed) = (i + 1, true);
                     break;
                 } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
                     i += 1;
                 }
             }
-            continue;
+            if !closed {
+                return Err(format!("{file} has an unclosed string literal"));
+            }
+            toks.push(Tok::Other);
+        } else if b == b'\''
+            && ((i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'')
+                || (i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\''))
+        {
+            i += if bytes[i + 1] == b'\\' { 4 } else { 3 };
+            toks.push(Tok::Other);
+        } else if bytes.get(i..i + 2) == Some(b"r#")
+            && bytes
+                .get(i + 2)
+                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        {
+            i += 2;
+            while i < len && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            toks.push(Tok::RawIdent);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if let Some(id) = source.get(start..i) {
+                toks.push(Tok::Ident(id));
+            }
+        } else if b.is_ascii_digit() {
+            while i < len && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            toks.push(Tok::Other);
+        } else if bytes.get(i..i + 2) == Some(b"::") {
+            toks.push(Tok::ColonColon);
+            i += 2;
+        } else {
+            toks.push(Tok::Punct(b));
+            i += 1;
         }
-        // Char literal (avoid lifetimes like `'a` or `'static`): `'x'` or `'\x'`
-        if bytes[i] == b'\'' {
-            if i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                out.push_str("''");
+    }
+    Ok(toks)
+}
+
+fn matching_close(toks: &[Tok<'_>], open_idx: usize) -> Option<usize> {
+    let (open, close) = match toks.get(open_idx) {
+        Some(Tok::Punct(b'[')) => (b'[', b']'),
+        Some(Tok::Punct(b'(')) => (b'(', b')'),
+        Some(Tok::Punct(b'{')) => (b'{', b'}'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (idx, tok) in toks.iter().enumerate().skip(open_idx) {
+        if *tok == Tok::Punct(open) {
+            depth += 1;
+        } else if *tok == Tok::Punct(close) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn mod_decl_start(toks: &[Tok<'_>], mut i: usize) -> usize {
+    if i > 0 && toks[i - 1] == Tok::Punct(b')') {
+        while i > 0 && toks[i - 1] != Tok::Punct(b'(') {
+            i -= 1;
+        }
+        i = i.saturating_sub(1);
+    }
+    if i > 0 && toks[i - 1] == Tok::Ident("pub") {
+        i -= 1;
+    }
+    i
+}
+
+fn check_attribute(file: &str, attr: &[Tok<'_>]) -> Result<(), String> {
+    if matches!(attr, [Tok::Ident("path"), Tok::Punct(b'='), ..]) {
+        return Err(format!("{file} uses forbidden #[path = ...] attribute"));
+    }
+    for i in 0..attr.len() {
+        if attr[i] == Tok::Ident("cfg_attr") && attr.get(i + 1) == Some(&Tok::Punct(b'(')) {
+            let close = matching_close(attr, i + 1)
+                .ok_or_else(|| format!("{file} has unclosed cfg_attr(...)"))?;
+            let (inner, mut depth) = (&attr[i + 2..close], 0usize);
+            for j in 0..inner.len() {
+                match inner[j] {
+                    Tok::Punct(b'(' | b'[' | b'{') => depth += 1,
+                    Tok::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+                    Tok::Punct(b',')
+                        if depth == 0
+                            && inner.get(j + 1) == Some(&Tok::Ident("path"))
+                            && inner.get(j + 2) == Some(&Tok::Punct(b'=')) =>
+                    {
+                        return Err(format!(
+                            "{file} uses forbidden cfg_attr(..., path = ...) attribute"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_allowed_path(path: &str, allow_item_prefix: bool) -> bool {
+    let norm = path.strip_prefix("::").unwrap_or(path);
+    ALLOWED_SWEEP_PATHS.iter().any(|allowed| {
+        norm == *allowed
+            || (allow_item_prefix
+                && norm
+                    .strip_prefix(allowed)
+                    .is_some_and(|rest| rest.starts_with("::")))
+    })
+}
+
+fn parse_use_tree(
+    file: &str,
+    toks: &[Tok<'_>],
+    mut i: usize,
+    prefix: &mut Vec<String>,
+) -> Result<usize, String> {
+    let base = prefix.len();
+    if toks.get(i) == Some(&Tok::ColonColon) {
+        i += 1;
+    }
+    loop {
+        match toks.get(i) {
+            Some(Tok::Ident("as")) => return Err(format!("{file} uses forbidden `use ... as`")),
+            Some(Tok::Punct(b'*')) => return Err(format!("{file} uses forbidden glob `use`")),
+            Some(Tok::Punct(b'{')) => {
+                i += 1;
+                while i < toks.len() && toks[i] != Tok::Punct(b'}') {
+                    i = parse_use_tree(file, toks, i, prefix)?;
+                    if toks.get(i) == Some(&Tok::Punct(b',')) {
+                        i += 1;
+                    }
+                }
+                if toks.get(i) != Some(&Tok::Punct(b'}')) {
+                    return Err(format!("{file} has unclosed `use` group"));
+                }
+                i += 1;
+                break;
+            }
+            Some(Tok::Ident(seg)) => {
+                if !(*seg == "self" && !prefix.is_empty()) {
+                    prefix.push((*seg).to_owned());
+                }
+                i += 1;
+                if toks.get(i) == Some(&Tok::ColonColon) {
+                    i += 1;
+                    continue;
+                }
+                if toks.get(i) == Some(&Tok::Ident("as")) {
+                    return Err(format!("{file} uses forbidden `use ... as`"));
+                }
+                let full = prefix.join("::");
+                if !is_allowed_path(&full, false) {
+                    return Err(format!("{file} imports unlisted path `{full}`"));
+                }
+                break;
+            }
+            _ => return Err(format!("{file} has unsupported `use` syntax")),
+        }
+    }
+    prefix.truncate(base);
+    Ok(i)
+}
+
+fn check_parent_mod_decl(file: &str, source: &str, child_mod: &str) -> Result<(), String> {
+    let toks = tokenize_source(file, source, false)?;
+    let mut found = 0usize;
+    for i in 0..toks.len() {
+        if toks[i] == Tok::Ident("mod") && toks.get(i + 1) == Some(&Tok::Ident(child_mod)) {
+            if toks.get(i + 2) != Some(&Tok::Punct(b';')) {
+                return Err(format!("{file} has non-standalone `mod {child_mod}`"));
+            }
+            let start = mod_decl_start(&toks, i);
+            if start > 0 && toks[start - 1] == Tok::Punct(b']') {
+                return Err(format!(
+                    "{file} must not attach attributes to `mod {child_mod};`"
+                ));
+            }
+            found += 1;
+        }
+    }
+    if found != 1 {
+        return Err(format!(
+            "{file} must declare `mod {child_mod};` once (found {found})"
+        ));
+    }
+    Ok(())
+}
+
+fn audit_sweep_sources(
+    parent: Option<(&str, &str)>,
+    sources: &[(&str, &str)],
+) -> Result<(), String> {
+    if let Some((parent_file, parent_src)) = parent {
+        check_parent_mod_decl(parent_file, parent_src, "attempt_disk_sweep")?;
+    }
+    let names: BTreeSet<&str> = sources.iter().map(|(name, _)| *name).collect();
+    for &(file, source) in sources {
+        let toks = tokenize_source(file, source, true)?;
+        let prefix = file
+            .strip_suffix("/mod.rs")
+            .or_else(|| file.strip_suffix(".rs"))
+            .unwrap_or(file);
+        let (mut i, mut prev_cfg_test_end) = (0, None);
+        while i < toks.len() {
+            if toks[i] == Tok::Ident("stringify")
+                && toks.get(i + 1) == Some(&Tok::Punct(b'!'))
+                && matches!(toks.get(i + 2), Some(Tok::Punct(b'(' | b'[' | b'{')))
+            {
+                i = matching_close(&toks, i + 2)
+                    .ok_or_else(|| format!("{file} has unclosed stringify!"))?
+                    + 1;
+                continue;
+            }
+            if toks[i] == Tok::Punct(b'#') {
+                let open = if toks.get(i + 1) == Some(&Tok::Punct(b'!')) {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if toks.get(open) == Some(&Tok::Punct(b'[')) {
+                    let close = matching_close(&toks, open)
+                        .ok_or_else(|| format!("{file} has unclosed attribute"))?;
+                    let attr = &toks[open + 1..close];
+                    check_attribute(file, attr)?;
+                    prev_cfg_test_end = matches!(
+                        attr,
+                        [
+                            Tok::Ident("cfg"),
+                            Tok::Punct(b'('),
+                            Tok::Ident("test"),
+                            Tok::Punct(b')')
+                        ]
+                    )
+                    .then_some(close);
+                }
+                i += 1;
+                continue;
+            }
+            if let Tok::Ident(name @ ("macro_rules" | "include")) = toks[i]
+                && toks.get(i + 1) == Some(&Tok::Punct(b'!'))
+            {
+                return Err(format!("{file} uses forbidden `{name}!` macro"));
+            }
+            if toks[i] == Tok::Ident("use") {
+                let next = parse_use_tree(file, &toks, i + 1, &mut Vec::new())?;
+                if toks.get(next) != Some(&Tok::Punct(b';')) {
+                    return Err(format!("{file} has unsupported trailing tokens in `use`"));
+                }
+                i = next + 1;
+                continue;
+            }
+            if toks[i] == Tok::Ident("mod") {
+                let Some(Tok::Ident(submod)) = toks.get(i + 1) else {
+                    return Err(format!("{file} has unsupported `mod` declaration"));
+                };
+                if toks.get(i + 2) != Some(&Tok::Punct(b';')) {
+                    return Err(format!("{file} has unsupported inline `mod {submod}`"));
+                }
+                let start = mod_decl_start(&toks, i);
+                let attributed = start > 0 && toks[start - 1] == Tok::Punct(b']');
+                let cfg_test_tests =
+                    attributed && *submod == "tests" && prev_cfg_test_end == Some(start - 1);
+                if attributed && !cfg_test_tests {
+                    return Err(format!("{file} has unsupported attributed `mod {submod};`"));
+                }
+                if !cfg_test_tests {
+                    let (direct, nested) = (
+                        format!("{prefix}/{submod}.rs"),
+                        format!("{prefix}/{submod}/mod.rs"),
+                    );
+                    if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
+                        return Err(format!(
+                            "submodule {direct} (or {nested}) declared in {file} must be audited"
+                        ));
+                    }
+                }
                 i += 3;
                 continue;
             }
-            if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
-                out.push_str("''");
-                i += 4;
-                continue;
-            }
-        }
-
-        let ch = source
-            .get(i..)
-            .and_then(|s| s.chars().next())
-            .expect("valid utf-8 char");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn contains_mod_keyword(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        if &bytes[i..i + 3] == b"mod" {
-            let left_ok = i == 0 || !is_ident(bytes[i - 1]);
-            let right = i + 3;
-            let right_ok = right == bytes.len() || !is_ident(bytes[right]);
-            if left_ok && right_ok {
-                return true;
-            }
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn parse_standalone_mod_decl(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    let rest = if let Some(rest) = trimmed.strip_prefix("mod ") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("pub mod ") {
-        rest
-    } else {
-        let after_pub = trimmed.strip_prefix("pub(")?;
-        let (_, after_vis) = after_pub.split_once(") mod ")?;
-        after_vis
-    };
-    let name = rest.trim().strip_suffix(';')?.trim();
-    let valid_ident =
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    valid_ident.then_some(name)
-}
-
-fn parse_attr_start(bytes: &[u8], hash_idx: usize) -> Option<usize> {
-    if bytes.get(hash_idx) != Some(&b'#') {
-        return None;
-    }
-    let mut k = hash_idx + 1;
-    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-        k += 1;
-    }
-    if bytes.get(k) == Some(&b'!') {
-        k += 1;
-        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-            k += 1;
-        }
-    }
-    (bytes.get(k) == Some(&b'[')).then_some(k + 1)
-}
-
-fn check_no_path_attributes(file: &str, cleaned: &str) -> Result<(), String> {
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if let Some(start) = parse_attr_start(bytes, i) {
-            let mut depth = 1usize;
-            let mut j = start;
-            while j < len && depth > 0 {
-                match bytes[j] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
+            let prev_is_path_part = i > 0
+                && (matches!(toks[i - 1], Tok::Ident(_) | Tok::RawIdent)
+                    || (toks[i - 1] == Tok::Punct(b'>')
+                        && !(i >= 2 && toks[i - 2] == Tok::Punct(b'-'))));
+            let leading = toks[i] == Tok::ColonColon
+                && !prev_is_path_part
+                && matches!(toks.get(i + 1), Some(Tok::Ident(_)));
+            let rooted = matches!(
+                (toks[i], toks.get(i + 1), toks.get(i + 2)),
+                (Tok::Ident(first), Some(Tok::ColonColon), Some(Tok::Ident(_)))
+                    if first.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            );
+            if leading || rooted {
+                if leading {
+                    i += 1;
                 }
-                j += 1;
-            }
-            let body = cleaned
-                .get(start..j.saturating_sub(1))
-                .expect("attribute delimiters are ascii");
-            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact.contains("path=") {
-                return Err(format!(
-                    "{file} uses unsupported path= or cfg_attr(..., path=...) attribute"
-                ));
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-fn check_no_include_macro(file: &str, cleaned: &str) -> Result<(), String> {
-    let bytes = cleaned.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i + 7 <= bytes.len() {
-        if &bytes[i..i + 7] == b"include" {
-            let left_ok = i == 0 || !is_ident(bytes[i - 1]);
-            let mut k = i + 7;
-            let right_ok = k == bytes.len() || !is_ident(bytes[k]);
-            if left_ok && right_ok {
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
+                let mut segs = Vec::new();
+                if let Some(Tok::Ident(first)) = toks.get(i) {
+                    segs.push(*first);
+                    i += 1;
                 }
-                if bytes.get(k) == Some(&b'!') {
-                    k += 1;
-                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if matches!(bytes.get(k), Some(b'(' | b'[' | b'{')) {
-                        return Err(format!("{file} uses unsupported include! macro"));
+                while toks.get(i) == Some(&Tok::ColonColon) {
+                    if let Some(Tok::Ident(seg)) = toks.get(i + 1) {
+                        segs.push(*seg);
+                        i += 2;
+                    } else {
+                        break;
                     }
                 }
-            }
-            i += 7;
-            continue;
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-fn submodule_prefix(file: &str) -> &str {
-    file.strip_suffix("/mod.rs")
-        .or_else(|| file.strip_suffix(".rs"))
-        .unwrap_or(file)
-}
-
-fn audit_sweep_sources(sources: &[(&str, &str)]) -> Result<(), String> {
-    let names: BTreeSet<&str> = sources.iter().map(|(name, _)| *name).collect();
-    for (file, source) in sources {
-        for forbidden in [
-            "DeleteBtrfsSnapshot",
-            "delete_btrfs_snapshot",
-            "BtrfsDelete",
-        ] {
-            if source.contains(forbidden) {
-                return Err(format!("{file} must not reference {forbidden}"));
-            }
-        }
-
-        let cleaned = strip_comments_and_string_bodies(source);
-        check_no_path_attributes(file, &cleaned)?;
-        check_no_include_macro(file, &cleaned)?;
-
-        let prefix = submodule_prefix(file);
-        let mut prev_attr_is_cfg_test = false;
-        for line in cleaned.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if contains_mod_keyword(trimmed) {
-                if (trimmed.contains('#') && trimmed.contains('[')) || trimmed.contains(']') {
-                    return Err(format!(
-                        "{file} contains unsupported single-line attributed mod: {trimmed}"
-                    ));
-                }
-                let Some(submod) = parse_standalone_mod_decl(trimmed) else {
-                    return Err(format!(
-                        "{file} contains unsupported inline or compound mod form: {trimmed}"
-                    ));
-                };
-                let is_cfg_test_module = submod == "tests" && prev_attr_is_cfg_test;
-                prev_attr_is_cfg_test = false;
-                if is_cfg_test_module {
-                    continue;
-                }
-                let direct = format!("{prefix}/{submod}.rs");
-                let nested = format!("{prefix}/{submod}/mod.rs");
-                if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
-                    return Err(format!(
-                        "submodule {direct} (or {nested}) declared in {file} must be audited"
-                    ));
+                let full = segs.join("::");
+                if !is_allowed_path(&full, true) {
+                    return Err(format!("{file} references unlisted rooted path `{full}`"));
                 }
                 continue;
             }
-            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-            prev_attr_is_cfg_test = compact == "#[cfg(test)]";
+            i += 1;
         }
     }
     Ok(())
 }
 
-/// Structural guard: no file in the leftover attempt-disk sweep (including any
-/// nested submodules) may mention or invoke the named btrfs snapshot delete RPC,
-/// nor use unsupported `mod` or `path=` attribute forms to bypass the audit.
+/// Type-level capability boundary + thin fail-closed escape/allowlist backstop.
+///
+/// Primary guarantee (rustc): the sweep only receives the narrow
+/// `AttemptDiskNodeClient` capability handle constructed outside this module in
+/// `cache_cleanup.rs`, and `NodeRuntimeUpgradeEffects` / `RuntimeUpgradeEffects`
+/// are private to `service::runtime_upgrade`.
+///
+/// Backstop guarantee (token-allowlist variant): every `use` and rooted path in
+/// production `attempt_disk_sweep` sources is in `ALLOWED_SWEEP_PATHS`, source
+/// expansion (`macro_rules!`, `include!`, `use ... as`, raw strings,
+/// non-ASCII/control bytes, `#[path]`/`cfg_attr`) is forbidden, and the module
+/// graph is closed including the parent `mod attempt_disk_sweep;` declaration.
+/// Method calls on allowed types are covered by review; the sole RPC call site
+/// is `DiscardAttemptDisk` through the capability handle.
 #[test]
-fn sweep_module_never_references_delete_btrfs_snapshot() {
-    let embedded: [(&str, &str); 2] = [
+fn sweep_module_enforces_capability_and_allowlist_boundary() {
+    let embedded = [
         (
             "attempt_disk_sweep.rs",
             include_str!("../attempt_disk_sweep.rs"),
         ),
         ("attempt_disk_sweep/queue.rs", include_str!("queue.rs")),
     ];
+    audit_sweep_sources(
+        Some(("cache_cleanup.rs", include_str!("../../cache_cleanup.rs"))),
+        &embedded,
+    )
+    .expect("embedded sweep sources and parent mod decl must pass backstop audit");
 
-    // Purely embedded, self-closing audit: every `mod x;` declaration in an
-    // embedded production file must resolve to an embedded file, and unsupported
-    // `mod` / `path=` forms fail closed without touching the filesystem.
-    audit_sweep_sources(&embedded).expect("embedded sweep sources must pass structural audit");
+    audit_sweep_sources(
+        None,
+        &[(
+            "attempt_disk_sweep.rs",
+            "#[cfg(test)]\nmod tests;\n#[allow(dead_code)]\n#[instrument(fields(path = \"x\"))]\nfn f() { let cache_path = 1; let r#mod = stringify!(include!(\"x.rs\")); let _ = (cache_path, r#mod); }\n",
+        )],
+    )
+    .expect("benign forms must not false-positive");
 
-    // Positive check: standalone `#[cfg(test)]` directly above `mod tests;` is skipped.
-    audit_sweep_sources(&[("attempt_disk_sweep.rs", "#[cfg(test)]\nmod tests;\n")])
-        .expect("cfg(test) tests module must be allowed");
-
-    // Negative self-checks: every bypass form must fail closed.
-    type SourceEntry = (&'static str, &'static str);
-    let negative_cases: [(&str, Vec<SourceEntry>, &str); 14] = [
-        (
-            "un-embedded direct child module",
-            vec![("attempt_disk_sweep.rs", "mod extra;\n")],
-            "attempt_disk_sweep/extra.rs",
-        ),
-        (
-            "spaced hash cfg_attr path=",
-            vec![(
-                "attempt_disk_sweep.rs",
-                "# [cfg_attr(not(test), path = \"x.rs\")]\nmod queue;\n",
-            )],
-            "path=",
-        ),
-        (
-            "comment between hash and bracket path=",
-            vec![("attempt_disk_sweep.rs", "#/**/[path = \"x.rs\"]\nmod x;\n")],
-            "path=",
-        ),
-        (
-            "item-level include! macro",
-            vec![("attempt_disk_sweep.rs", "include!(\"escape.rs\");\n")],
-            "include!",
-        ),
-        (
-            "spaced item-level include ! ( macro",
-            vec![("attempt_disk_sweep.rs", "include ! (\"escape.rs\");\n")],
-            "include!",
-        ),
-        (
-            "omitted nested submodule",
-            vec![
-                ("attempt_disk_sweep.rs", "mod queue;\n"),
-                ("attempt_disk_sweep/queue.rs", "pub(super) mod retry;\n"),
-            ],
-            "attempt_disk_sweep/queue/retry.rs",
-        ),
-        (
-            "forbidden symbol in nested submodule",
-            vec![
-                ("attempt_disk_sweep.rs", "mod queue;\n"),
-                ("attempt_disk_sweep/queue.rs", "mod retry;\n"),
-                (
-                    "attempt_disk_sweep/queue/retry.rs",
-                    "const RPC: &str = \"DeleteBtrfsSnapshot\";\n",
-                ),
-            ],
-            "DeleteBtrfsSnapshot",
-        ),
-        (
-            "direct path= attribute",
-            vec![(
-                "attempt_disk_sweep.rs",
-                "#[path = \"../escape.rs\"]\nmod escape;\n",
-            )],
-            "path=",
-        ),
-        (
-            "single-line cfg_attr path=",
-            vec![(
-                "attempt_disk_sweep.rs",
-                "#[cfg_attr(all(), path = \"../escape.rs\")]\nmod escape;\n",
-            )],
-            "path=",
-        ),
-        (
-            "multiline cfg_attr path=",
-            vec![(
-                "attempt_disk_sweep.rs",
-                "#[cfg_attr(\n    unix,\n    path = \"../escape.rs\"\n)]\nmod escape;\n",
-            )],
-            "path=",
-        ),
-        (
-            "inline mod x { mod y; }",
-            vec![("attempt_disk_sweep.rs", "mod x { mod y; }\n")],
-            "inline or compound mod",
-        ),
-        (
-            "single-line #[cfg(..)] mod y;",
-            vec![("attempt_disk_sweep.rs", "#[cfg(unix)] mod y;\n")],
-            "single-line attributed mod",
-        ),
-        (
-            "single-line #[cfg(test)] mod tests;",
-            vec![("attempt_disk_sweep.rs", "#[cfg(test)] mod tests;\n")],
-            "single-line attributed mod",
-        ),
-        (
-            "non-cfg(test) mod tests;",
-            vec![("attempt_disk_sweep.rs", "mod tests;\n")],
-            "attempt_disk_sweep/tests.rs",
-        ),
-    ];
-    for (label, sources, expected_substr) in negative_cases {
-        let err = audit_sweep_sources(&sources)
-            .expect_err(&format!("structural audit must reject {label}"));
+    let check_reject = |label: &str, parent, sources: &[(&str, &str)], expected: &str| {
+        let err = audit_sweep_sources(parent, sources)
+            .expect_err(&format!("backstop audit must reject {label}"));
         assert!(
-            err.contains(expected_substr),
-            "expected error for {label} to contain {expected_substr:?}, got: {err}"
+            err.contains(expected),
+            "{label}: expected {expected:?}, got {err}"
         );
-    }
+    };
+    let single = |label: &str, src: &str, expected: &str| {
+        check_reject(label, None, &[("attempt_disk_sweep.rs", src)], expected);
+    };
+    single(
+        "NodeRuntimeUpgradeEffects import",
+        "use crate::service::runtime_upgrade::{NodeRuntimeUpgradeEffects, RuntimeUpgradeEffects};\nfn f(s: SandboxManagerService) { let _ = NodeRuntimeUpgradeEffects::for_recovery(s).discard_disk(\"a\", \"b\"); }\n",
+        "unlisted path",
+    );
+    single(
+        "inline rooted NodeRuntimeUpgradeEffects",
+        "fn f(s: SandboxManagerService) { let _ = crate::service::runtime_upgrade::NodeRuntimeUpgradeEffects::for_recovery(s); }\n",
+        "unlisted rooted path",
+    );
+    single(
+        "use-as macro alias",
+        "use std::include as load;\nload!(\"x.rs\");\n",
+        "use ... as",
+    );
+    single(
+        "macro_rules!",
+        "macro_rules! m { () => {} }\n",
+        "macro_rules!",
+    );
+    single("include!", "include!(\"x.rs\");\n", "include!");
+    single(
+        "raw C string cr#",
+        "const S: &CStr = cr#\"hi\"#;\n",
+        "raw string",
+    );
+    single(
+        "raw string r#",
+        "const S: &str = r#\"hi\"#;\n",
+        "raw string",
+    );
+    single(
+        "raw byte string br",
+        "const S: &[u8] = br\"hi\";\n",
+        "raw string",
+    );
+    single(
+        "vertical tab",
+        "let _ = 1;\x0b\n",
+        "non-ASCII or control byte",
+    );
+    single(
+        "non-ASCII attr ws",
+        "#\u{00a0}[path = \"x.rs\"]\nmod x;\n",
+        "non-ASCII or control byte",
+    );
+    single(
+        "direct #[path]",
+        "#[path = \"../x.rs\"]\nmod x;\n",
+        "#[path",
+    );
+    single(
+        "cfg_attr path=",
+        "# [cfg_attr(unix, path = \"../x.rs\")]\nmod x;\n",
+        "cfg_attr",
+    );
+    single(
+        "unlisted attr path",
+        "#[crate::evil::attr]\nfn f() {}\n",
+        "unlisted rooted path",
+    );
+    single(
+        "leading :: path after ->",
+        "fn f() -> ::std::fs::File { todo!() }\n",
+        "unlisted rooted path",
+    );
+    single("inline mod", "mod x { mod y; }\n", "inline `mod x`");
+    check_reject(
+        "omitted nested submodule",
+        None,
+        &[
+            ("attempt_disk_sweep.rs", "mod queue;\n"),
+            ("attempt_disk_sweep/queue.rs", "pub(super) mod retry;\n"),
+        ],
+        "attempt_disk_sweep/queue/retry.rs",
+    );
+    check_reject(
+        "parent #[path]",
+        Some((
+            "cache_cleanup.rs",
+            "#[path = \"other.rs\"]\nmod attempt_disk_sweep;\n",
+        )),
+        &[("attempt_disk_sweep.rs", "")],
+        "must not attach attributes",
+    );
+    check_reject(
+        "parent #[cfg_attr]",
+        Some((
+            "cache_cleanup.rs",
+            "#[cfg_attr(all(), path = \"other.rs\")]\nmod attempt_disk_sweep;\n",
+        )),
+        &[("attempt_disk_sweep.rs", "")],
+        "must not attach attributes",
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

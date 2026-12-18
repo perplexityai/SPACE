@@ -6,6 +6,7 @@ use super::cleanup_support::CleanupLockTryResult;
 use super::write_gate::DrainCompatible;
 use super::*;
 
+use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
 use crate::metrics::sandbox::worker::{
     InventoryReconcileOperation, InventoryReconcileOutcome, InventoryReconcileReason,
     inventory_reconcile,
@@ -18,6 +19,48 @@ mod periodic;
 #[cfg(test)]
 mod tests;
 pub(super) use periodic::PeriodicInventoryScan;
+
+/// Production capability handle for [`attempt_disk_sweep::AttemptDiskNodeClient`],
+/// constructed outside `attempt_disk_sweep` so the sweep never holds a
+/// `NodeManagerConnector` or reaches named snapshot deletion RPCs.
+// Constructed by the per-sandbox sweep pass in 3b-2.
+#[allow(dead_code)]
+struct NodeManagerAttemptDiskClient<'a> {
+    connector: &'a crate::node_manager_transport::NodeManagerConnector,
+}
+
+impl<'a> NodeManagerAttemptDiskClient<'a> {
+    // Constructed by the per-sandbox sweep pass in 3b-2.
+    #[allow(dead_code)]
+    fn new(connector: &'a crate::node_manager_transport::NodeManagerConnector) -> Self {
+        Self { connector }
+    }
+}
+
+impl attempt_disk_sweep::AttemptDiskNodeClient for NodeManagerAttemptDiskClient<'_> {
+    fn inspect_attempt_disk<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        attempt_id: &'a str,
+    ) -> impl std::future::Future<Output = Result<AttemptDiskState, BtrfsViaNodemgrError>> + Send + 'a
+    {
+        crate::btrfs_via_nodemgr::inspect_attempt_disk(sandbox_id, attempt_id, self.connector)
+    }
+
+    fn discard_attempt_disk<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        attempt_id: &'a str,
+        execution_fence: ExecutionFence,
+    ) -> impl std::future::Future<Output = Result<bool, BtrfsViaNodemgrError>> + Send + 'a {
+        crate::btrfs_via_nodemgr::discard_attempt_disk(
+            sandbox_id,
+            attempt_id,
+            execution_fence,
+            self.connector,
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReconcileSource {
