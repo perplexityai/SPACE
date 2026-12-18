@@ -216,19 +216,6 @@ pub(super) fn restore_cpu_budget(
         })
 }
 
-/// The shape a restored guest runs with. A Firecracker restore keeps the
-/// snapshot's vCPU topology; a requested vCPU count only sets the cgroup CPU
-/// budget ([`restore_cpu_budget`]), so the guest's vCPUs are the captured ones.
-pub(super) fn restored_effective_shape(
-    captured_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
-    snapshot_memory_mib: Option<u32>,
-) -> Option<SandboxEffectiveShape> {
-    super::tail_support::effective_shape(
-        captured_vcpu.map(|count| count.get().get()),
-        snapshot_memory_mib,
-    )
-}
-
 impl SandboxManagerService {
     pub(super) fn ensure_snapshot_restore_supported(
         &self,
@@ -1564,6 +1551,11 @@ impl SandboxManagerService {
                 route_identity_provenance,
             },
         )?;
+        let applied = super::tail_support::live_shape(id, snapshot_memory_mib.is_some());
+        // A legacy snapshot without memory evidence gets the node ceiling,
+        // which is not evidence of its guest allocation.
+        let effective_shape =
+            super::tail_support::effective_shape(applied.and_then(|s| s.vcpu), snapshot_memory_mib);
         drop(activation_fence);
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
@@ -1580,7 +1572,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: cpu_budget.map(|count| count.get().get()),
             memory_mib: u32::try_from(cgroup_memory_mib).unwrap_or(u32::MAX),
-            guest_vcpu: captured_vcpu.map(|count| count.get().get()),
+            guest_vcpu: effective_shape.and_then(|s| s.vcpu),
             guest_memory_mib: snapshot_memory_mib,
             has_netns_path,
             execution: &resolved_execution_metadata,
@@ -1650,7 +1642,7 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
-            effective_shape: restored_effective_shape(captured_vcpu, snapshot_memory_mib),
+            effective_shape,
         }))
     }
 }

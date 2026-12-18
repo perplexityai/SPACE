@@ -3800,7 +3800,8 @@ mod kubernetes_tests {
             .await?;
 
         // Assert.
-        assert_eq!(completion, ActivationCompletion::Joined);
+        assert_eq!(completion.completion, ActivationCompletion::Joined);
+        assert_eq!(completion.effective_shape, None);
         assert_eq!(request_count.load(Ordering::SeqCst), 0);
         Ok(())
     }
@@ -4046,7 +4047,8 @@ mod kubernetes_tests {
         completer.await??;
 
         // Assert: joined instead of driving node work.
-        assert_eq!(completion, ActivationCompletion::Joined);
+        assert_eq!(completion.completion, ActivationCompletion::Joined);
+        assert_eq!(completion.effective_shape, None);
         assert_eq!(
             request_count.load(Ordering::SeqCst),
             0,

@@ -107,6 +107,36 @@ fn pool_slot_claimed_event_details_preserve_federated_owner() {
 }
 
 #[test]
+fn applied_shape_is_independent_of_inherited_defaults_pool_claims_and_forks() {
+    for source in [
+        Some(CreateShapeSource::Default),
+        Some(CreateShapeSource::Build),
+        Some(CreateShapeSource::PoolConfig),
+        None,
+    ] {
+        let completed = |shape| {
+            completed_create_details(
+                SandboxEventDetails::default().vcpu("8").memory_mib("8192"),
+                source,
+                shape,
+                "fc",
+                "seed",
+            )
+        };
+        let old = completed(None);
+        assert_eq!(old.effective_vcpu, None);
+        assert_eq!(old.effective_memory_mib, None);
+        let applied = completed(Some(pplx_space_substrate::EffectiveSandboxShape {
+            vcpu: Some(2),
+            memory_mib: Some(3968),
+        }));
+        assert_eq!(applied.effective_vcpu.as_deref(), Some("2"));
+        assert_eq!(applied.effective_memory_mib.as_deref(), Some("3968"));
+        assert_eq!(applied.shape_source.as_deref(), source.map(|s| s.as_str()));
+    }
+}
+
+#[test]
 fn default_pool_hit_and_miss_emit_the_same_effective_shape() {
     let shape = PooledExecutionPoolShape::new(
         DEFAULT_POOL_VCPU.parse().unwrap(),

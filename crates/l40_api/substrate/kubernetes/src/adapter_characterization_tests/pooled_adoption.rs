@@ -35,9 +35,30 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
         return Ok(());
     }
     let inputs = PooledInputs::new();
-    let worker = start_scripted_worker(ScriptedWorkerConfig::new(inputs.accepted())).await?;
+    let mut replies = inputs.accepted::<prost::bytes::Bytes>();
+    let (_, ack) = replies
+        .iter_mut()
+        .find(|(method, _)| *method == WAKE)
+        .unwrap();
+    let mut response = sbx::WakeResponse::decode(ack.clone())?;
+    response.effective_shape = Some(sbx::SandboxEffectiveShape {
+        vcpu: Some(1),
+        memory_mib: Some(3968),
+        applied_limits: true,
+    });
+    *ack = response.encode_to_vec().into();
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new(
+        replies
+            .into_iter()
+            .map(|(method, data)| (method, ScriptedReply::from(data))),
+    ))
+    .await?;
 
-    prepare(&substrate_without_store(worker.port), &inputs, false).await?;
+    let shape = prepare_with_shape(&substrate_without_store(worker.port), &inputs, false)
+        .await?
+        .unwrap();
+    assert_eq!(shape.vcpu, Some(1));
+    assert_eq!(shape.memory_mib, Some(3968));
 
     assert_setup_precedes_wake(&worker);
     let [update] = worker

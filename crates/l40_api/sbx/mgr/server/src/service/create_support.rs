@@ -224,7 +224,7 @@ pub(super) struct RuntimeActivatedEvent<'a> {
     pub(super) vcpu: Option<u32>,
     /// The VM cgroup memory limit.
     pub(super) memory_mib: u32,
-    /// The vCPUs the guest runs with; a restore keeps the snapshot's.
+    /// Live CPU quota, which can differ from the snapshot's guest topology.
     pub(super) guest_vcpu: Option<u32>,
     /// The guest RAM the VM was given.
     pub(super) guest_memory_mib: Option<u32>,

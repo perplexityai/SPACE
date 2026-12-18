@@ -146,9 +146,9 @@ impl KubernetesSubstrate {
                 // started, not command-ready, as a create that owns its pod
                 // does. An error here would make the caller delete its sandbox
                 // row, and with it the execution the owner is still starting.
-                let binding = if request.wait_until_ready {
+                let (binding, effective_shape) = if request.wait_until_ready {
                     match self
-                        .poll_until_command_ready(
+                        .poll_ready_with_shape(
                             sandbox_id,
                             request.metric_identity,
                             command_ready_bound(
@@ -161,12 +161,12 @@ impl KubernetesSubstrate {
                         )
                         .await
                     {
-                        Ok(binding) => Some(binding),
-                        Err(SubstrateError::Timeout { .. }) => None,
+                        Ok((binding, shape)) => (Some(binding), shape),
+                        Err(SubstrateError::Timeout { .. }) => (None, None),
                         Err(error) => return Err(error),
                     }
                 } else {
-                    Some(binding)
+                    (Some(binding), None)
                 };
                 let joined_pod = match self.lookup_sandbox_pod(&execution.pod_name) {
                     Some(pod) => Some(pod),
@@ -201,6 +201,7 @@ impl KubernetesSubstrate {
                     initial_lifecycle: "started",
                     initial_placement: "on_node",
                     active_node_id: Some(active_node_id),
+                    effective_shape,
                 });
             }
             Err(error) => return Err(error),
@@ -510,7 +511,7 @@ impl KubernetesSubstrate {
                 // and converges on retry. So a guest that needs longer
                 // than this cap still heals; we don't hold the create
                 // call open for the full budget waiting on it.
-                self.poll_until_command_ready(
+                self.poll_ready_with_shape(
                     sandbox_id,
                     request.metric_identity,
                     command_ready_bound(
@@ -523,7 +524,7 @@ impl KubernetesSubstrate {
                 )
                 .await?
             } else {
-                binding
+                (binding, None)
             };
             // Verify and persist the created pod's UID-matched node placement inside
             // `create_budget` before deciding between readiness success and cleanup:
@@ -578,7 +579,7 @@ impl KubernetesSubstrate {
             Ok(outcome) => outcome,
             Err(_elapsed) => Err(create_ready_timeout_error(self.budgets.create_ready)),
         };
-        let binding = match select_outcome {
+        let (binding, effective_shape) = match select_outcome {
             Ok((binding, placed_nid)) => {
                 if let Some(nid) = placed_nid {
                     active_node_id = Some(nid);
@@ -625,6 +626,7 @@ impl KubernetesSubstrate {
                         initial_lifecycle: "started",
                         initial_placement: "on_node",
                         active_node_id: Some(node_id),
+                        effective_shape: None,
                         command_ready: false,
                     });
                 }
@@ -787,6 +789,7 @@ impl KubernetesSubstrate {
             initial_lifecycle,
             initial_placement,
             active_node_id,
+            effective_shape,
             command_ready: true,
         })
     }

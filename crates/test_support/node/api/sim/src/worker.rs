@@ -729,6 +729,7 @@ impl WorkerApi for SimWorkerApiService {
         // Resume keeps the execution the control plane already recorded, so
         // the receipt repeats the persisted generations.
         Ok(Response::new(sbx::ResumeResponse {
+            effective_shape: None,
             route_identity: Some(
                 record_route_identity(self.state.node_id(), &rec)
                     .unwrap_or_else(|| sim_direct_route_identity(self.state.node_id(), None)),
@@ -1120,6 +1121,7 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::SpacedWaitReadyResponse {
+            effective_shape: None,
             guest_uptime: None,
         }))
     }

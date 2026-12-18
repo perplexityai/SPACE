@@ -1443,6 +1443,7 @@ impl super::lifecycle_controller::LifecycleController {
             // substrate call, so a wake that reserves once it commits keeps
             // counting.
             let mut suspend_teardown = None;
+            let mut effective_shape = None;
             let result: Result<
                 (Option<SandboxLifecycleStatus>, serde_json::Value),
                 ControllerError,
@@ -1498,6 +1499,7 @@ impl super::lifecycle_controller::LifecycleController {
                     self.substrate
                         .complete_activation_lease(typed_id, execution.lease_completion)
                         .await;
+                    effective_shape = execution.effective_shape;
                     Ok((Some(SandboxLifecycleStatus::Started), body))
                 }
                 SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
@@ -1686,14 +1688,13 @@ impl super::lifecycle_controller::LifecycleController {
                     // 'started'` on the row we just CAS'd.
                     self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
-                    emit_api_sandbox_event(
-                        typed_id,
-                        action.completed_event(),
-                        action,
-                        SandboxEventDetails::default()
-                            .with_to_state("started")
-                            .placement("on_node"),
-                    );
+                    let mut details = SandboxEventDetails::default()
+                        .with_to_state("started")
+                        .placement("on_node");
+                    if let Some(shape) = execution.effective_shape {
+                        details = details.effective_shape(shape.vcpu, shape.memory_mib);
+                    }
+                    emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
                     Ok((None, body))
                 }
                 SandboxAction::Restore => {
@@ -1720,7 +1721,7 @@ impl super::lifecycle_controller::LifecycleController {
                             wake_completion::redrive_budget(),
                         ));
                     }
-                    let completion = match self
+                    let restore_outcome = match self
                         .substrate
                         .restore_execution(
                             metric_identity,
@@ -1735,7 +1736,7 @@ impl super::lifecycle_controller::LifecycleController {
                         )
                         .await
                     {
-                        Ok(completion) => completion,
+                        Ok(outcome) => outcome,
                         Err(err) => {
                             completion_guard.defuse();
                             crate::metrics::sandbox::api::lifecycle_error(
@@ -1754,7 +1755,7 @@ impl super::lifecycle_controller::LifecycleController {
                             return Err(ControllerError::from(err));
                         }
                     };
-                    if !completion.should_finalize_lifecycle() {
+                    if !restore_outcome.should_finalize_lifecycle() {
                         completion_guard.defuse();
                         requested_kind = None;
                         return Ok(body);
@@ -1833,9 +1834,7 @@ impl super::lifecycle_controller::LifecycleController {
                         typed_id,
                         action.completed_event(),
                         action,
-                        SandboxEventDetails::default()
-                            .with_to_state("started")
-                            .placement("on_node"),
+                        restore_completed_event_details(restore_outcome.effective_shape),
                     );
                     Ok((None, body))
                 }
@@ -1994,7 +1993,13 @@ impl super::lifecycle_controller::LifecycleController {
                             client
                                 .resume_sandbox(request)
                                 .await
-                                .map(|_| (Some(SandboxLifecycleStatus::Started), body))
+                                .map(|resp| {
+                                    effective_shape =
+                                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                                            resp.into_inner().effective_shape,
+                                        );
+                                    (Some(SandboxLifecycleStatus::Started), body)
+                                })
                                 .map_err(ControllerError::from)
                         }
                         SandboxAction::Checkpoint => {
@@ -2060,12 +2065,11 @@ impl super::lifecycle_controller::LifecycleController {
                     self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
                 }
-                emit_api_sandbox_event(
-                    typed_id,
-                    action.completed_event(),
-                    action,
-                    SandboxEventDetails::default().with_to_state(status.as_str()),
-                );
+                let mut details = SandboxEventDetails::default().with_to_state(status.as_str());
+                if let Some(shape) = effective_shape {
+                    details = details.effective_shape(shape.vcpu, shape.memory_mib);
+                }
+                emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
             }
             Ok(body)
         })
@@ -2360,6 +2364,21 @@ pub mod user_admission {
 
 #[cfg(test)]
 mod tests;
+
+fn restore_completed_event_details(
+    effective_shape: Option<pplx_space_substrate::EffectiveSandboxShape>,
+) -> SandboxEventDetails {
+    let mut details = SandboxEventDetails::default()
+        .with_to_state("started")
+        .placement("on_node");
+    if let Some(shape) = effective_shape {
+        details = details.effective_shape(shape.vcpu, shape.memory_mib);
+    }
+    details
+}
+
+#[cfg(test)]
+mod restore_effective_shape_tests;
 
 // Postgres-backed tests for the DB helpers. These pin down the contract every
 // caller of `ensure_resolved_node_not_draining` / `fetch_active_node_drain_phase`
