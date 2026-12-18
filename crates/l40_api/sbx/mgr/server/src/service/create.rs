@@ -161,22 +161,6 @@ fn restored_guest_memory_mib(
     Ok(captured.or(file_mib))
 }
 
-/// A restore records the guest the snapshot captured, not the allocation it
-/// runs under: the snapshot's vCPUs and its resolved memory, which for a
-/// legacy snapshot comes from the memory file rather than the sidecar.
-pub(super) fn restored_activation_metadata_json(
-    sandbox: &crate::db::SandboxRow,
-    cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
-    captured_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
-    snapshot_memory_mib: Option<u32>,
-) -> Result<String, Status> {
-    let guest_memory = snapshot_memory_mib
-        .map(|mib| pplx_space_byte_size::MemorySize::mib(u64::from(mib)))
-        .transpose()
-        .map_err(|error| Status::failed_precondition(error.to_string()))?;
-    activation_metadata_json(sandbox, cpu_budget, guest_memory, captured_vcpu)
-}
-
 fn base_snapshot_memory_file_mib(snapshot_dir: &str) -> Result<Option<u64>, Status> {
     memory_file_mib(&std::path::Path::new(snapshot_dir).join("snapshot.base"))
 }
@@ -214,19 +198,6 @@ pub(super) fn restore_cpu_budget(
         .map_err(|error| {
             Status::invalid_argument(format!("invalid restore CPU allocation: {error}"))
         })
-}
-
-/// The shape a restored guest runs with. A Firecracker restore keeps the
-/// snapshot's vCPU topology; a requested vCPU count only sets the cgroup CPU
-/// budget ([`restore_cpu_budget`]), so the guest's vCPUs are the captured ones.
-pub(super) fn restored_effective_shape(
-    captured_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
-    snapshot_memory_mib: Option<u32>,
-) -> Option<SandboxEffectiveShape> {
-    super::tail_support::effective_shape(
-        captured_vcpu.map(|count| count.get().get()),
-        snapshot_memory_mib,
-    )
 }
 
 impl SandboxManagerService {
@@ -691,7 +662,6 @@ impl SandboxManagerService {
                 boot_mode_used: effective_mode.into(),
                 reused_existing: false,
                 route_identity: r.route_identity,
-                effective_shape: r.effective_shape,
             }));
         }
 
@@ -750,6 +720,26 @@ impl SandboxManagerService {
         let original_state = sandbox.state.lifecycle();
         let mut uuid8 = sandbox.uuid8.clone();
         let cache_root = self.cache_root();
+        let snapshot_dir = cache_root
+            .join(id)
+            .join("snapshot")
+            .to_string_lossy()
+            .into_owned();
+        let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
+        let captured_memory = snapshot_execution.guest_memory();
+        let producer_execution = snapshot_execution.into_execution();
+        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+            saved.runtime().kind != producer_execution.runtime().kind
+                || saved.guest() != producer_execution.guest()
+                || saved.state_format() != producer_execution.state_format()
+                || saved.components() != producer_execution.components()
+        }) {
+            return Err(Status::failed_precondition(
+                "checkpoint runtime, guest, or environment differs from the sandbox binding",
+            ));
+        }
         let prepare_source = start_stage_timeout(
             "restore.template_prepare_source",
             START_TEMPLATE_RESOLUTION_TIMEOUT,
@@ -802,25 +792,6 @@ impl SandboxManagerService {
             Self::node_sandbox_memory_policy(&mut node_client),
         )
         .await?;
-        let snapshot_dir = cache_root
-            .join(id)
-            .join("snapshot")
-            .to_string_lossy()
-            .into_owned();
-        let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        let captured_vcpu = snapshot_execution.cpu_budget();
-        let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
-        let captured_memory = snapshot_execution.guest_memory();
-        let producer_execution = snapshot_execution.into_execution();
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.runtime().kind != producer_execution.runtime().kind
-                || saved.guest() != producer_execution.guest()
-        }) {
-            return Err(Status::failed_precondition(
-                "checkpoint runtime or guest differs from the sandbox binding",
-            ));
-        }
         let requested_execution = start_stage_timeout(
             "restore.select_consumer",
             START_NODE_METADATA_TIMEOUT,
@@ -832,16 +803,19 @@ impl SandboxManagerService {
             ),
         )
         .await?;
+        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+            saved.environment() != producer_execution.environment()
+                && saved.environment() != requested_execution.environment()
+        }) {
+            return Err(Status::failed_precondition(
+                "checkpoint runtime, guest, or environment differs from the sandbox binding",
+            ));
+        }
         let snapshot_memory_mib = ensure_snapshot_memory_allowed(
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
             node_memory_policy.guest_memory_max_mib,
         )?;
-        let metadata_json = restored_activation_metadata_json(
-            sandbox,
-            cpu_budget,
-            captured_vcpu,
-            snapshot_memory_mib,
-        )?;
+        let metadata_json = activation_metadata_json(sandbox, cpu_budget, captured_memory)?;
         let cgroup_memory_mib = snapshot_memory_mib
             .map(|memory_mib| node_memory_policy.cgroup_memory_mib_for_guest(memory_mib))
             .unwrap_or(node_memory_policy.cgroup_memory_mib);
@@ -1002,7 +976,6 @@ impl SandboxManagerService {
                 sandbox_id: id.clone(),
                 netns_path,
                 sandbox_cgroup_memory_mib: cgroup_memory_mib,
-                vcpu_count: cpu_budget.map(|count| count.get().get()),
             })
             .await
             .map_err(|e| {
@@ -1581,8 +1554,6 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: cpu_budget.map(|count| count.get().get()),
             memory_mib: u32::try_from(cgroup_memory_mib).unwrap_or(u32::MAX),
-            guest_vcpu: captured_vcpu.map(|count| count.get().get()),
-            guest_memory_mib: snapshot_memory_mib,
             has_netns_path,
             execution: &resolved_execution_metadata,
             execution_generation: execution_generation.map(|value| value.get()),
@@ -1651,7 +1622,6 @@ impl SandboxManagerService {
             log_path,
             vsock_uds_path,
             route_identity: response_route_identity,
-            effective_shape: restored_effective_shape(captured_vcpu, snapshot_memory_mib),
         }))
     }
 }

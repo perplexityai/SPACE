@@ -602,6 +602,7 @@ space_rust_test(
         "src/service/route_identity_tests.rs",
         "src/service/runtime_upgrade.rs",
         "src/service/runtime_upgrade/node_effects.rs",
+        "src/service/runtime_upgrade/node_effects/restore_retention_tests.rs",
         "src/service/runtime_upgrade/node_effects/tests.rs",
         "src/service/runtime_upgrade/retention.rs",
         "src/service/runtime_upgrade/retention/tests.rs",

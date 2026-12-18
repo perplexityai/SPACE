@@ -839,9 +839,13 @@ impl SandboxManagerService {
                 {
                     (Some(SandboxState::Suspended), None) => {
                         admit_producer(&mut guard)?;
-                        let sandbox_dir =
-                            std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
-                        let local_path = canonical_suspend_snapshot_dir(&sandbox_dir)
+                        let sandbox_dir = self.cache_root().join(&sandbox.id);
+                        let canonical_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+                        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                            &sandbox,
+                            &canonical_snapshot_dir,
+                        )?;
+                        let local_path = canonical_snapshot_dir
                             .to_string_lossy()
                             .into_owned();
                         require_artifact_backup_files(
@@ -1253,7 +1257,12 @@ impl SandboxManagerService {
         }
 
         let sandbox_dir = self.cache_root().join(&sandbox.id);
-        let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir)
+        let canonical_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+            &sandbox,
+            &canonical_snapshot_dir,
+        )?;
+        let snapshot_dir = canonical_snapshot_dir
             .to_string_lossy()
             .into_owned();
         // The reupload codec must match what the original suspend wrote.
