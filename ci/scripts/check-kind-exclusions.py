@@ -4,19 +4,22 @@
 A `!` line in a Kind path list (ci/kind-pull-paths.txt and its siblings)
 keeps the files it matches from selecting the Kind smoke, because a file
 named like a test is compiled only for tests and so cannot reach the release
-images Kind runs. Nothing in the name makes that true. This reads the
-dep-info rustc wrote for every workspace library, proc-macro, binary and
-build script that Rust clippy's workspace pass compiled outside test mode,
-with every feature on, and reports each excluded file one of them compiled: a change to
-it would reach a release build without running Kind.
+images Kind runs. Nothing in the name makes that true.
 
 Usage:
   check-kind-exclusions.py CARGO_JSON PATH_LIST...
+  check-kind-exclusions.py --file-list FILE PATH_LIST...
 
-CARGO_JSON holds the `--message-format=json` messages of that clippy pass, run
-from the workspace root: rustc writes dep-info paths relative to it, and this
-resolves them against the root of the current Git checkout. Exits 1 when a
-non-test target compiles an excluded file, 2 on input it cannot check.
+In the default mode, CARGO_JSON holds the `--message-format=json` messages of a
+workspace clippy pass run from the workspace root; this reads the dep-info rustc
+wrote for every non-test workspace library, proc-macro, binary and build script.
+
+In `--file-list` mode, FILE (or `-` for stdin) lists one checkout-relative input
+path per line (for example, the `srcs`, `compile_data`, and build-script `data`
+source files of all non-testonly Bazel Rust targets).
+
+Exits 1 when a non-test target compiles an excluded file, 2 on input it cannot
+check.
 """
 
 from __future__ import annotations
@@ -147,12 +150,42 @@ def violations(messages: str, root: Path, excluded: dict[str, str]) -> tuple[lis
     ], units
 
 
+def file_list_violations(
+    lines: str, root: Path, excluded: dict[str, str]
+) -> tuple[list[str], int]:
+    """Check one checkout-relative path per line against `excluded`."""
+
+    paths: set[str] = set()
+    for raw in lines.splitlines():
+        entry = raw.strip()
+        if not entry:
+            continue
+        resolved = Path(os.path.normpath(root / entry))
+        if not resolved.is_relative_to(root):
+            raise InputError(f"path escapes repository root: {entry}")
+        paths.add(resolved.relative_to(root).as_posix())
+    if not paths:
+        raise InputError("file list contains no paths")
+    return [
+        f"{path}: listed as a non-test target input, but {excluded[path]} keeps "
+        "a change to it from running the Kind smoke"
+        for path in sorted(paths & excluded.keys())
+    ], len(paths)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) < 2:
-        print(__doc__.split("\n\n")[1], file=sys.stderr)
-        return 2
-    messages, path_lists = args[0], args[1:]
+    file_list_mode = bool(args) and args[0] == "--file-list"
+    if file_list_mode:
+        if len(args) < 3:
+            print(__doc__.split("\n\n")[2], file=sys.stderr)
+            return 2
+        source, path_lists = args[1], args[2:]
+    else:
+        if len(args) < 2:
+            print(__doc__.split("\n\n")[2], file=sys.stderr)
+            return 2
+        source, path_lists = args[0], args[1:]
     root = Path(
         subprocess.run(
             ["git", "rev-parse", "--show-toplevel"], check=True, capture_output=True, text=True
@@ -164,12 +197,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     excluded = excluded_files(root, globs)
     try:
-        found, units = violations(Path(messages).read_text(), root, excluded)
+        if file_list_mode:
+            content = sys.stdin.read() if source == "-" else Path(source).read_text()
+            found, count = file_list_violations(content, root, excluded)
+        else:
+            found, count = violations(Path(source).read_text(), root, excluded)
     except (InputError, OSError, KeyError, ValueError) as error:
         print(f"check-kind-exclusions: {error}", file=sys.stderr)
         return 2
-    if units == 0:
-        print(f"check-kind-exclusions: {messages} reports no non-test workspace target",
+    if count == 0:
+        print(f"check-kind-exclusions: {source} reports no non-test workspace target",
               file=sys.stderr)
         return 2
     if found:
@@ -181,11 +218,18 @@ def main(argv: list[str] | None = None) -> int:
         for line in found:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(
-        f"No non-test target of {units} compiles any of the {len(excluded)} files "
-        "the Kind path lists exclude.",
-        file=sys.stderr,
-    )
+    if file_list_mode:
+        print(
+            f"None of {count} non-test target input files matches any of the "
+            f"{len(excluded)} files the Kind path lists exclude.",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"No non-test target of {count} compiles any of the {len(excluded)} files "
+            "the Kind path lists exclude.",
+            file=sys.stderr,
+        )
     return 0
 
 

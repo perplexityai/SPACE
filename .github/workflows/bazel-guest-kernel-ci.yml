@@ -1,16 +1,14 @@
-name: Bazel Guest Kernel CI (shadow)
+name: Bazel Guest Kernel CI
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
+    secrets:
+      BB_RW_KEY:
+        required: false
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-guest-kernel-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -24,6 +22,7 @@ env:
 jobs:
   diff-gate:
     name: Bazel diff gate
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -31,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: 0
           persist-credentials: false
       - id: gate
         uses: ./.github/actions/bazel-diff-gate
@@ -40,20 +39,20 @@ jobs:
           groups: |
             should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
 
-  guest-kernel-shadow:
-    name: Guest Kernel Smoke (Bazel shadow)
+  guest-kernel:
+    name: Guest Kernel Smoke (Bazel)
     needs: [diff-gate]
     if: >-
-      !cancelled() &&
+      always() && !cancelled() &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
       contents: read
       packages: read
-    # Shadow lane: not a required check during migration while the Bazel
-    # guest-kernel smoke target proves parity with main-ci.yml's guest_kernel
-    # job.
+    # Main CI's guest_kernel job publishes the GHCR pass marker and BuildKit
+    # cache; this read-only Bazel lane verifies input-hash parity, unit tests,
+    # and the QEMU smoke check across PRs, the merge queue, and main.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}

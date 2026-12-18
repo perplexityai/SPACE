@@ -1,11 +1,7 @@
 name: Bazel Rust Static CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -21,12 +17,9 @@ env:
 
 jobs:
   rust-format:
-    name: Bazel shadow Rust format
+    name: Bazel Rust format
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 15
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # rustfmt, Rust error policy, and env-contract parity; make it required
-    # once Bazel replaces `rust-static-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,12 +55,9 @@ jobs:
           if-no-files-found: ignore
 
   rust-clippy:
-    name: Bazel shadow Rust clippy & archcheck
+    name: Bazel Rust clippy & archcheck
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # workspace Clippy, Windows guest Clippy, and archcheck parity; make it
-    # required once Bazel replaces `rust-static-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,8 +85,56 @@ jobs:
             //crates/... //scripts:env_contract_generator \
             //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
-            --test_tag_filters=repo-structure --test_output=errors \
-            //bazel:repo_structure_test
+            --test_tag_filters= --test_output=errors \
+            //bazel:repo_structure_test //bazel:observability_otel_datadog_free_test
+      - name: Name the Cargo registry cache
+        id: cargo-cache-keys
+        run: python3 ci/scripts/package-cache.py key cargo --output-prefix cargo-
+      - name: Restore the Cargo registry
+        id: restore-cargo-registry
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry/cache
+            ${{ runner.temp }}/cargo-home/registry/index
+          key: ${{ steps.cargo-cache-keys.outputs.cargo-key }}
+          restore-keys: |
+            ${{ steps.cargo-cache-keys.outputs.cargo-lock }}
+            ${{ steps.cargo-cache-keys.outputs.cargo-family }}
+      - name: Prepare the Cargo registry cache
+        env:
+          CARGO_KEY: ${{ steps.restore-cargo-registry.outputs.cache-matched-key }}
+        run: >-
+          python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home/registry"
+          "${CARGO_KEY}" --lockfile Cargo.lock
+      - name: Run sbx-mgr graph guards, release feature check, and Kind exclusion check
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/cargo-graph-checks.profile.gz --config=ci --remote_download_outputs=toplevel \
+            //bazel:cargo_env_runner -- bash -euo pipefail -c \
+            'bash ci/scripts/check-sbxmgr-dependency-graph.sh && bash ci/scripts/check-release-build-features.sh'
+          kind_inputs="$(mktemp)"
+          trap 'rm -f "${kind_inputs}"' EXIT
+          prod_rust='kind("^(rust_library|rust_binary|rust_proc_macro|rust_shared_library|rust_static_library|cargo_build_script) rule$", //...) except attr(testonly, 1, //...)'
+          prod_build_scripts='kind("^cargo_build_script rule$", //...) except attr(testonly, 1, //...)'
+          bazel query \
+            "filter(\"^//\", kind(\"^source file$\", deps(labels(srcs, ${prod_rust}) union labels(compile_data, ${prod_rust}) union labels(data, ${prod_build_scripts}))))" \
+            | sed -E 's|^//([^:]*):|\1/|; s|^/||' >"${kind_inputs}"
+          python3 -I ci/scripts/check-kind-exclusions.py --file-list "${kind_inputs}" ci/kind-*-paths.txt
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash
