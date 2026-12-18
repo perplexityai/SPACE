@@ -286,12 +286,16 @@ pub(crate) fn disk_file(
 /// its presence means guest writes live in the COW and ONLY in the COW.
 const POOL_COW_FILE: &str = "cow.plain";
 
-fn instance_file_exists(sandbox_id: &str, name: &str) -> bool {
-    std::path::Path::new(crate::byok::CACHE_DIR)
+fn instance_file_exists_in(cache_root: &std::path::Path, sandbox_id: &str, name: &str) -> bool {
+    cache_root
         .join(sandbox_id)
         .join("instance")
         .join(name)
         .exists()
+}
+
+fn instance_file_exists(sandbox_id: &str, name: &str) -> bool {
+    instance_file_exists_in(std::path::Path::new(crate::byok::CACHE_DIR), sandbox_id, name)
 }
 
 /// Whether the sandbox has a committed plaintext pool COW on disk. Per the
@@ -313,13 +317,23 @@ pub(crate) fn rehomed_encrypted_cow_exists(sandbox_id: &str) -> bool {
     instance_file_exists(sandbox_id, ROOTFS_COW_FILE)
 }
 
+/// Committed COW state under `cache_root` that plaintext handling would
+/// silently abandon (`cow.plain` or `cow.luks`).
+pub(crate) fn committed_cow_state_exists_in(
+    cache_root: &std::path::Path,
+    sandbox_id: &str,
+) -> bool {
+    instance_file_exists_in(cache_root, sandbox_id, POOL_COW_FILE)
+        || instance_file_exists_in(cache_root, sandbox_id, ROOTFS_COW_FILE)
+}
+
 /// Committed COW state that plaintext handling would silently abandon:
 /// booting the bare rootfs file, or capturing a plaintext-format snapshot,
 /// reads only the origin — the guest's writes live in whichever COW exists
 /// (`cow.plain` pre-claim, `cow.luks` after an unstamped re-home) and would
 /// be rolled back.
 pub(crate) fn committed_cow_state_exists(sandbox_id: &str) -> bool {
-    pool_plain_cow_exists(sandbox_id) || rehomed_encrypted_cow_exists(sandbox_id)
+    committed_cow_state_exists_in(std::path::Path::new(crate::byok::CACHE_DIR), sandbox_id)
 }
 
 /// A pool-rootfs prepare failure, split by what it implies about node-side
