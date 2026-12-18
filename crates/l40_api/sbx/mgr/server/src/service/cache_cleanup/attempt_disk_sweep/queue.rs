@@ -1,8 +1,28 @@
 //! Bounded, insertion-ordered trigger queue and per-sandbox exponential backoff
 //! for the leftover attempt-disk sweep.
+//!
+//! ## Saturation and untracked sandboxes
+//!
+//! The queue tracks at most 256 sandboxes in memory. When the queue is
+//! saturated, an untracked sandbox discovered by the periodic inventory scan is
+//! not inserted (`enqueue` returns [`EnqueueOutcome::Overflow`] and
+//! `record_failure` returns [`FailureOutcome::UntrackedOverflow`]). Untracked
+//! sandboxes do not receive queue backoff or stuck-transition tracking;
+//! instead, they are retried at most once per periodic-scan visit, so the
+//! periodic scan's own cadence bounds their retry rate until a tracked sandbox
+//! settles and frees queue capacity.
+//!
+//! ## Cancellation safety
+//!
+//! Drained sandboxes remain in `order` (rotated to the back) and in `entries`
+//! until the caller explicitly records an outcome via
+//! [`AttemptDiskSweepQueue::record_failure`] or
+//! [`AttemptDiskSweepQueue::record_settled_or_clean`]. If a tick is cancelled
+//! or dropped mid-batch, every drained sandbox stays recoverable on later ticks
+//! with its backoff state preserved and no queue capacity leaks.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use pplx_space_sandbox_model::SandboxId;
@@ -34,6 +54,31 @@ impl AttemptDiskSweepClock for MonotonicClock {
     }
 }
 
+/// Outcome of [`AttemptDiskSweepQueue::enqueue`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EnqueueOutcome {
+    Enqueued,
+    AlreadyQueued,
+    Overflow,
+}
+
+/// Outcome of [`AttemptDiskSweepQueue::record_failure`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FailureOutcome {
+    /// Failure recorded for a tracked sandbox. `entered_stuck` is `true` only
+    /// on the single transition to [`STUCK_FAILURE_THRESHOLD`] (10) and rearms
+    /// after [`AttemptDiskSweepQueue::record_settled_or_clean`].
+    Recorded {
+        consecutive_failures: u32,
+        entered_stuck: bool,
+    },
+    /// Queue is saturated and the sandbox is not tracked; it was not inserted
+    /// and will be revisited only at the periodic scan's cadence.
+    UntrackedOverflow,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct QueueEntry {
     consecutive_failures: u32,
@@ -51,13 +96,15 @@ pub(super) fn backoff_for_failures(consecutive_failures: u32) -> Duration {
 /// Fixed-capacity insertion-ordered set of sandboxes awaiting leftover
 /// attempt-disk settlement, with per-sandbox exponential backoff and fair
 /// rotation of backed-off entries.
+///
+/// Invariant: `order` and `entries` contain the exact same set of `SandboxId`s
+/// with no duplicates in `order`.
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(super) struct AttemptDiskSweepQueue {
     capacity: usize,
     drain_cap: usize,
     order: VecDeque<SandboxId>,
-    queued: HashSet<SandboxId>,
     entries: HashMap<SandboxId, QueueEntry>,
 }
 
@@ -78,7 +125,6 @@ impl AttemptDiskSweepQueue {
             capacity,
             drain_cap,
             order: VecDeque::new(),
-            queued: HashSet::new(),
             entries: HashMap::new(),
         }
     }
@@ -95,22 +141,25 @@ impl AttemptDiskSweepQueue {
     ///
     /// Deduplicates existing entries without resetting their backoff state.
     /// On capacity overflow, drops the insert, emits the overflow metric, and
-    /// returns `false` so the periodic scan rediscovers the sandbox later.
-    pub(super) fn enqueue(&mut self, sandbox_id: SandboxId) -> bool {
+    /// returns [`EnqueueOutcome::Overflow`] so the periodic scan rediscovers
+    /// the sandbox on its own cadence.
+    pub(super) fn enqueue(&mut self, sandbox_id: SandboxId) -> EnqueueOutcome {
         if self.entries.contains_key(&sandbox_id) {
-            return true;
+            return EnqueueOutcome::AlreadyQueued;
         }
         if self.entries.len() >= self.capacity {
             attempt_disk_sweep_queue_overflow();
-            return false;
+            return EnqueueOutcome::Overflow;
         }
         self.entries.insert(sandbox_id, QueueEntry::default());
-        self.queued.insert(sandbox_id);
         self.order.push_back(sandbox_id);
-        true
+        EnqueueOutcome::Enqueued
     }
 
     /// Whether `sandbox_id` is currently eligible for a sweep attempt at `now`.
+    ///
+    /// Untracked sandboxes return `true` because they have no queue backoff and
+    /// are gated by the periodic scan's cadence.
     pub(super) fn is_eligible(&self, sandbox_id: SandboxId, now: Instant) -> bool {
         self.entries
             .get(&sandbox_id)
@@ -119,8 +168,13 @@ impl AttemptDiskSweepQueue {
     }
 
     /// Drain up to `drain_cap` (8 by default) eligible entries in insertion
-    /// order. Ineligible (backed-off) entries rotate to the back so they never
-    /// starve eligible entries behind them.
+    /// order.
+    ///
+    /// Both drained entries and ineligible (backed-off) entries rotate to the
+    /// back of `order` and remain tracked until an outcome is recorded. That
+    /// prevents backed-off entries from starving eligible ones behind them and
+    /// keeps drained batches recoverable if a tick is cancelled before
+    /// recording outcomes.
     pub(super) fn drain_eligible(&mut self, now: Instant) -> Vec<SandboxId> {
         let mut drained = Vec::with_capacity(self.drain_cap.min(self.order.len()));
         let mut remaining = self.order.len();
@@ -130,55 +184,71 @@ impl AttemptDiskSweepQueue {
                 break;
             };
             let Some(entry) = self.entries.get(&sandbox_id) else {
-                self.queued.remove(&sandbox_id);
                 continue;
             };
+            self.order.push_back(sandbox_id);
             let eligible = entry.next_eligible_at.is_none_or(|due| now >= due);
             if eligible {
-                self.queued.remove(&sandbox_id);
                 drained.push(sandbox_id);
-            } else {
-                self.order.push_back(sandbox_id);
             }
         }
         drained
     }
 
     /// Record a retryable failure, deferral, or alert-only outcome where a
-    /// leftover remains. Doubles backoff from 60s up to 30m, emits the stuck
-    /// alert metric once `consecutive_failures` reaches 10, and keeps the
-    /// sandbox queued at the back for future ticks.
-    pub(super) fn record_failure(&mut self, sandbox_id: SandboxId, now: Instant) -> u32 {
+    /// leftover remains.
+    ///
+    /// Doubles backoff from 60s up to 30m, transitions into the stuck state
+    /// once when `consecutive_failures` reaches 10 (rearmed by
+    /// [`Self::record_settled_or_clean`]), and places the sandbox at the back
+    /// of `order`. If the queue is saturated and `sandbox_id` is untracked,
+    /// returns [`FailureOutcome::UntrackedOverflow`] without inserting it or
+    /// disturbing tracked entries.
+    pub(super) fn record_failure(&mut self, sandbox_id: SandboxId, now: Instant) -> FailureOutcome {
         let len = self.entries.len();
-        let entry = match self.entries.entry(sandbox_id) {
-            Entry::Occupied(occupied) => occupied.into_mut(),
+        let (entry, inserted) = match self.entries.entry(sandbox_id) {
+            Entry::Occupied(occupied) => (occupied.into_mut(), false),
             Entry::Vacant(vacant) => {
                 if len >= self.capacity {
                     attempt_disk_sweep_queue_overflow();
-                    return 0;
+                    return FailureOutcome::UntrackedOverflow;
                 }
-                vacant.insert(QueueEntry::default())
+                (vacant.insert(QueueEntry::default()), true)
             }
         };
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        let failures = entry.consecutive_failures;
-        entry.next_eligible_at = Some(now + backoff_for_failures(failures));
-        if failures >= STUCK_FAILURE_THRESHOLD {
+        let consecutive_failures = entry.consecutive_failures;
+        entry.next_eligible_at = Some(now + backoff_for_failures(consecutive_failures));
+
+        let entered_stuck = consecutive_failures == STUCK_FAILURE_THRESHOLD;
+        if entered_stuck {
             attempt_disk_sweep_stuck();
         }
-        if self.queued.insert(sandbox_id) {
+
+        if inserted {
+            self.order.push_back(sandbox_id);
+        } else if self.order.back() != Some(&sandbox_id) {
+            self.order.retain(|id| *id != sandbox_id);
             self.order.push_back(sandbox_id);
         }
-        failures
+
+        FailureOutcome::Recorded {
+            consecutive_failures,
+            entered_stuck,
+        }
     }
 
-    /// Reset backoff and remove `sandbox_id` once every leftover is settled or
-    /// no leftover remains.
+    /// Reset backoff, rearm stuck alerts, and remove `sandbox_id` once every
+    /// leftover is settled or no leftover remains.
     pub(super) fn record_settled_or_clean(&mut self, sandbox_id: SandboxId) {
-        self.entries.remove(&sandbox_id);
-        if self.queued.remove(&sandbox_id) {
+        if self.entries.remove(&sandbox_id).is_some() {
             self.order.retain(|id| *id != sandbox_id);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_tracked(&self, sandbox_id: SandboxId) -> bool {
+        self.entries.contains_key(&sandbox_id)
     }
 
     #[cfg(test)]
