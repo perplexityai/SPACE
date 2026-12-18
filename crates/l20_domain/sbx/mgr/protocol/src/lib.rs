@@ -167,6 +167,11 @@ pub const SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE: &str =
 /// evidence. Its runtime may still be live; deleting its files is not a safe
 /// recovery action.
 pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
+/// `failure_reason` prefix sandbox-manager stamps on a sandbox quarantined
+/// with an unretired restore-upgrade backup (`d-operation-restore-upgrade-*`).
+/// Like suspend retention evidence, ordinary delete and cluster-deleted
+/// eviction refuse the row until an operator explicitly discards it.
+pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_backup";
 
 /// The shared retention policy for suspend evidence: whether a quarantined or
 /// failed sandbox with this `failure_reason` keeps its retained filesystem.
@@ -178,8 +183,16 @@ pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
 pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     matches!(
         failure_reason,
-        Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE | SUSPEND_CAPTURE_UNRESOLVED)
-    )
+        Some(
+            SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE
+                | SUSPEND_CAPTURE_UNRESOLVED
+                | RESTORE_UPGRADE_RETAINED_BACKUP
+        )
+    ) || failure_reason.is_some_and(|reason| {
+        reason
+            .strip_prefix(RESTORE_UPGRADE_RETAINED_BACKUP)
+            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(' '))
+    })
 }
 pub const PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.process-output-cursor.v1";

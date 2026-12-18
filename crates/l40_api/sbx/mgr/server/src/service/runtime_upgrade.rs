@@ -74,7 +74,7 @@ use crate::db::{
 use crate::proto::{StartRequest, StartResponse};
 use crate::state::{SandboxState, SandboxStatus};
 
-mod node_effects;
+pub(super) mod node_effects;
 pub(in crate::service) mod retention;
 mod rpc;
 mod staged_disk;
@@ -443,7 +443,7 @@ const SETTLE_POLL: Duration = Duration::from_millis(250);
 /// final. A catalog that can't be loaded is this binary's fault, not the
 /// request's: the failure is cached until sbx-manager restarts, which may load
 /// it, so it's left retryable.
-fn require_certified_upgrade_edge(
+pub(super) fn require_certified_upgrade_edge(
     source: &ExecutionMetadata,
     target: EnvironmentReference,
 ) -> Result<(), Refusal> {

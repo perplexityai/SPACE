@@ -273,6 +273,47 @@ pub(in crate::service) fn unrecorded_snapshots(
 /// An entry that's gone, or a VM state file that's missing or empty, is an
 /// answer; any other error reading them is returned rather than taken for one,
 /// since the eviction deletes whatever this doesn't keep.
+/// Snapshot name prefix for an unretired restore-upgrade backup created before
+/// cold-booting E1 on the sandbox's disk. Unlike disposable `d-operation-*`
+/// scratch, an unretired restore-upgrade backup is protected from eviction until
+/// E1 reaches `Started` and retires it or an operator discards the sandbox.
+pub(in crate::service) const RESTORE_UPGRADE_BACKUP_PREFIX: &str = "d-operation-restore-upgrade-";
+
+pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
+    name.starts_with(RESTORE_UPGRADE_BACKUP_PREFIX) && !name.contains(".gc-pending-")
+}
+
+/// Unretired restore-upgrade backup directories present under `snapshots_dir`,
+/// sorted by name.
+pub(in crate::service) fn unretired_restore_upgrade_backups(
+    snapshots_dir: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    use super::grpc_spaced_process_snapshots::snapshot_entry_metadata;
+    let entries = match std::fs::read_dir(snapshots_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if !is_restore_upgrade_backup_name(&name) {
+            continue;
+        }
+        match snapshot_entry_metadata(&entry.path()) {
+            Ok(metadata) if metadata.is_dir() => found.push(name),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 pub(in crate::service) fn is_unrecorded_user_snapshot(
     snapshots_dir: &std::path::Path,
     name: &str,
@@ -280,10 +321,9 @@ pub(in crate::service) fn is_unrecorded_user_snapshot(
 ) -> std::io::Result<bool> {
     use super::grpc_spaced_process_snapshots::{full_snapshot_complete, snapshot_entry_metadata};
     let is_disk = name.starts_with("d-");
-    if !(is_disk || name.starts_with("f-"))
-        || super::grpc_spaced_process_snapshots::is_internal_snapshot_name(name)
-        || recorded.contains(name)
-    {
+    let excluded_internal = super::grpc_spaced_process_snapshots::is_internal_snapshot_name(name)
+        && !is_restore_upgrade_backup_name(name);
+    if !(is_disk || name.starts_with("f-")) || excluded_internal || recorded.contains(name) {
         return Ok(false);
     }
     let path = snapshots_dir.join(name);
@@ -604,6 +644,37 @@ impl SandboxManagerService {
         result
     }
 
+    /// Refuse any eviction of `sandbox_id` while an unretired restore-upgrade
+    /// backup (`snapshots/d-operation-restore-upgrade-*`) sits on disk. Having
+    /// a remote URI alone isn't retention: the backup must survive eviction
+    /// until E1 commits `Started` and retires it or an operator discards the
+    /// sandbox explicitly via `DeleteRequest.discard_retained_filesystem_reason`.
+    fn refuse_unretired_restore_upgrade_backups(&self, sandbox_id: &str) -> Result<(), Status> {
+        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
+        let backups = unretired_restore_upgrade_backups(&snapshots_dir).map_err(|error| {
+            Status::unavailable(format!(
+                "couldn't inspect {} for restore-upgrade backups: {error}",
+                snapshots_dir.display()
+            ))
+        })?;
+        if backups.is_empty() {
+            Ok(())
+        } else {
+            tracing::warn!(
+                sandbox_id,
+                backups = ?backups,
+                "refusing eviction: unretired restore-upgrade backup is retained on disk"
+            );
+            Err(
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                    "sandbox {sandbox_id} has unretired restore-upgrade backup(s) ({}); \
+                     only a discard delete erases it",
+                    backups.join(", ")
+                )),
+            )
+        }
+    }
+
     /// Refuse a suspended eviction of `sandbox_id` while its snapshot
     /// directory holds a user snapshot no local artifact records (see
     /// [`unrecorded_snapshots`]). The caller holds the artifact lock.
@@ -726,6 +797,7 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
+        self.refuse_unretired_restore_upgrade_backups(sandbox_id)?;
         // Under the artifact lock, which every writer of a named snapshot
         // holds, a user snapshot without a row can't appear before the claim.
         // A cluster-deleted sandbox's snapshots went with its cluster row, so
