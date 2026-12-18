@@ -14,7 +14,9 @@ use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
-use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineReasonCode};
+use pplx_space_sandbox_model::{
+    SandboxId, SandboxQuarantineNextAction, SandboxQuarantineReasonCode, SandboxQuarantineSource,
+};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_state_reconciliation::{
     FACET_SANDBOX_DESIRED_STATE, SANDBOX_FAILURE_EPISODE_KEY, SANDBOX_LOCAL_SUSPEND_KEY,
@@ -429,6 +431,255 @@ async fn pause_failed_recovery_reads_every_ascii_spelling_of_a_healthy_state() -
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+async fn seed_k8s_resident_resume_quarantine(
+    pool: &PgPool,
+    node_id: NodeId,
+    execution_state: &str,
+    pod_uid: Option<&str>,
+    pod_ip: Option<&str>,
+    reason_code: SandboxQuarantineReasonCode,
+    evacuation_restore_target: Option<&str>,
+) -> TestResult<SandboxId> {
+    let sandbox_id = SandboxId::new();
+    insert_cold_create_placed(pool, sandbox_id, node_id).await?;
+    insert_k8s_execution(pool, sandbox_id, 7, execution_state, pod_ip).await?;
+    if let Some(uid) = pod_uid {
+        sqlx::query(
+            "UPDATE sandbox_k8s_executions SET pod_uid = $1 WHERE sandbox_id = $2 AND generation = 7",
+        )
+        .bind(uid)
+        .bind(sandbox_id)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE sandboxes SET lifecycle = 'quarantined', placement = 'on_node' WHERE id = $1",
+    )
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    if let Some(target) = evacuation_restore_target {
+        sqlx::query("UPDATE sandboxes SET evacuation_restore_target = $2 WHERE id = $1")
+            .bind(sandbox_id)
+            .bind(target)
+            .execute(pool)
+            .await?;
+    }
+    pplx_space_sandbox_quarantine_store::published_quarantine::upsert_states(
+        pool,
+        node_id,
+        SandboxQuarantineNextAction::RequiresOperatorAttention,
+        serde_json::json!([{
+            "sandbox_id": sandbox_id,
+            "from_lifecycle": "paused",
+            "failure_reason": "resume timed out",
+            "source": SandboxQuarantineSource::SbxManager.as_str(),
+            "reason_code": reason_code.as_str(),
+            "quarantine_id": Uuid::now_v7(),
+        }]),
+    )
+    .await?;
+    Ok(sandbox_id)
+}
+
+/// `recover_resident_resume_failed_from_inventory`: converges only when the
+/// owning node publishes `started` for the exact active execution generation
+/// and pod UID (reconciling `recovery_failed` -> `running` in the same
+/// transaction), and refuses stale generations, pod mismatches, missing
+/// evidence, `paused` publications, conflicting evacuation targets, non-running
+/// execution states, and unrelated quarantine reasons.
+#[tokio::test(flavor = "current_thread")]
+async fn resident_resume_failed_quarantine_recovers_only_for_matching_running_execution()
+-> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+
+    // 1. Convergence for both `running` and `recovery_failed` active executions.
+    for initial_exec_state in ["running", "recovery_failed"] {
+        let sandbox_id = seed_k8s_resident_resume_quarantine(
+            pool,
+            node_id,
+            initial_exec_state,
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+        )
+        .await?;
+        let mut state = published_sandbox_state(sandbox_id, "started");
+        state.execution_generation = Some(7);
+        state.pod_uid = Some("pod-uid-7".to_string());
+        publish(pool, node_id, state).await?;
+
+        assert_eq!(
+            lifecycle(pool, sandbox_id).await?,
+            "started",
+            "{initial_exec_state}"
+        );
+        let exec_state: String = sqlx::query_scalar(
+            "SELECT state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 7 AND active",
+        )
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(exec_state, "running", "{initial_exec_state}");
+        let active_quarantines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sandbox_quarantine_state WHERE sandbox_id = $1",
+        )
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(active_quarantines, 0, "{initial_exec_state}");
+    }
+
+    // 2. Refusal cases: all must keep lifecycle `quarantined` and leave quarantine/execution untouched.
+    for (
+        label,
+        exec_state,
+        exec_pod_uid,
+        exec_pod_ip,
+        reason_code,
+        evac_target,
+        pub_status,
+        pub_gen,
+        pub_pod_uid,
+    ) in [
+        (
+            "stale generation",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(6),
+            Some("pod-uid-7"),
+        ),
+        (
+            "mismatched pod UID",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(7),
+            Some("pod-uid-other"),
+        ),
+        (
+            "missing generation",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            None,
+            Some("pod-uid-7"),
+        ),
+        (
+            "missing pod UID",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(7),
+            None,
+        ),
+        (
+            "paused publication must not recover",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "paused",
+            Some(7),
+            Some("pod-uid-7"),
+        ),
+        (
+            "conflicting evacuation restore target",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            Some("started"),
+            "started",
+            Some(7),
+            Some("pod-uid-7"),
+        ),
+        (
+            "execution is suspended",
+            "suspended",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(7),
+            Some("pod-uid-7"),
+        ),
+        (
+            "execution missing pod_ip",
+            "recovery_failed",
+            Some("pod-uid-7"),
+            None,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            None,
+            "started",
+            Some(7),
+            Some("pod-uid-7"),
+        ),
+        (
+            "unrelated quarantine reason",
+            "running",
+            Some("pod-uid-7"),
+            Some("100.64.0.7"),
+            SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+            None,
+            "started",
+            Some(7),
+            Some("pod-uid-7"),
+        ),
+    ] {
+        let sandbox_id = seed_k8s_resident_resume_quarantine(
+            pool,
+            node_id,
+            exec_state,
+            exec_pod_uid,
+            exec_pod_ip,
+            reason_code,
+            evac_target,
+        )
+        .await?;
+        let mut state = published_sandbox_state(sandbox_id, pub_status);
+        state.execution_generation = pub_gen;
+        state.pod_uid = pub_pod_uid.map(str::to_string);
+        publish(pool, node_id, state).await?;
+
+        assert_eq!(lifecycle(pool, sandbox_id).await?, "quarantined", "{label}");
+        let active_quarantines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sandbox_quarantine_state WHERE sandbox_id = $1",
+        )
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(active_quarantines, 1, "{label}");
+        let stored_exec_state: String = sqlx::query_scalar(
+            "SELECT state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 7 AND active",
+        )
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(stored_exec_state, exec_state, "{label}");
+    }
+
     Ok(())
 }
 

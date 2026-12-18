@@ -646,6 +646,121 @@ pub fn recover_pause_failed_quarantine(
     Ok(true)
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ResidentResumeFailedRecoveryError {
+    #[error("resident-resume-failed recovery database operation failed: {0}")]
+    Database(#[from] Error),
+    #[error("resident-resume-failed sandbox state CAS affected {changed} rows for {sandbox_id}")]
+    SandboxStateInvariant { sandbox_id: String, changed: usize },
+    #[error(
+        "resident-resume-failed quarantine retirement CAS affected {changed} rows for {sandbox_id}"
+    )]
+    RetirementInvariant { sandbox_id: String, changed: usize },
+}
+
+/// Recover an sbx-manager `resident_resume_failed` quarantine back to `Started`
+/// after the caller has established both stable `VmState::Running` and an
+/// attested resident endpoint for `observed`.
+///
+/// Re-checks the full resident witness (unchanged row revision, execution
+/// identity, endpoint proof, no cleanup episode, and no restore transfer scope)
+/// inside the write transaction, and refuses any unrelated quarantine source or
+/// reason.
+pub fn recover_resident_resume_failed_quarantine(
+    conn: &Connection,
+    observed: &SandboxRow,
+) -> std::result::Result<bool, ResidentResumeFailedRecoveryError> {
+    if !observed.state.is_unowned(SandboxState::Quarantined) {
+        return Err(Error::invalid_query().into());
+    }
+    let source = SandboxQuarantineSource::SbxManager.as_str();
+    let reason = SandboxQuarantineReasonCode::ResidentResumeFailed.as_str();
+    let tx = immediate_transaction(conn)?;
+    if !startup_resident_witness_current(&tx, observed)? {
+        tx.commit()?;
+        return Ok(false);
+    }
+    let Some(quarantine_id): Option<String> = tx
+        .query_row(
+            "SELECT qs.quarantine_id
+               FROM sandboxes s
+               JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+              WHERE s.id = ?1
+                AND s.state = 'quarantined'
+                AND s.cleanup_state IS NULL
+                AND s.updated_at = ?2
+                AND qs.source = ?3
+                AND qs.reason_code = ?4",
+            params![&observed.id, &observed.updated_at, source, reason],
+            |row| row.get(0),
+        )
+        .optional()?
+    else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    let timestamp = now()?;
+    let changed = tx.execute(
+        "UPDATE sandboxes
+            SET state = 'started',
+                cleanup_state = NULL,
+                failure_reason = NULL,
+                state_changed_at = ?1,
+                updated_at = ?1
+          WHERE id = ?2
+            AND state = 'quarantined'
+            AND cleanup_state IS NULL
+            AND updated_at = ?3
+            AND EXISTS (
+                SELECT 1
+                  FROM sandbox_quarantine_state
+                 WHERE sandbox_id = ?2
+                   AND quarantine_id = ?4
+                   AND source = ?5
+                   AND reason_code = ?6
+            )",
+        params![
+            &timestamp,
+            &observed.id,
+            &observed.updated_at,
+            &quarantine_id,
+            source,
+            reason
+        ],
+    )?;
+    if changed != 1 {
+        return Err(ResidentResumeFailedRecoveryError::SandboxStateInvariant {
+            sandbox_id: observed.id.clone(),
+            changed,
+        });
+    }
+    let cleared = tx.execute(
+        "DELETE FROM sandbox_quarantine_state
+          WHERE sandbox_id = ?1
+            AND quarantine_id = ?2
+            AND source = ?3
+            AND reason_code = ?4",
+        params![&observed.id, &quarantine_id, source, reason],
+    )?;
+    if cleared != 1 {
+        return Err(ResidentResumeFailedRecoveryError::RetirementInvariant {
+            sandbox_id: observed.id.clone(),
+            changed: cleared,
+        });
+    }
+    tx.commit()?;
+    emit_sandbox_state_event(
+        &observed.id,
+        SandboxEventType::QuarantineRecovered,
+        Some(Ok(SandboxState::Quarantined.into())),
+        reason,
+        "recover_resident_resume_failed_quarantine",
+        SandboxState::Started,
+        None,
+    );
+    Ok(true)
+}
+
 db_private_outside_tests! {
     /// Load optional quarantine or transition-receipt metadata for inventory
     /// publication. Wire degradation for malformed rows happens in the State RPC,

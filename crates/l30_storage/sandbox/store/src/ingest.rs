@@ -987,6 +987,154 @@ where
     Ok(recovered == Some(sandbox_id.as_uuid()))
 }
 
+/// The quarantine source of an sbx-manager resident resume failure, as recorded.
+pub const RESIDENT_RESUME_FAILED_QUARANTINE_SOURCE: SandboxQuarantineSource =
+    SandboxQuarantineSource::SbxManager;
+
+/// The quarantine reason code of an sbx-manager resident resume failure, as recorded.
+pub const RESIDENT_RESUME_FAILED_QUARANTINE_REASON: SandboxQuarantineReasonCode =
+    SandboxQuarantineReasonCode::ResidentResumeFailed;
+
+/// Recover a `quarantined` row from an sbx-manager resident resume failure to
+/// `started` after the owning node publishes an attested running runtime for
+/// the same execution, reconciling a matching `recovery_failed` Kubernetes
+/// execution back to `running`, clearing the observed failure, and retiring the
+/// quarantine with a history entry. Returns `true` when the quarantine was
+/// retired. `false` may follow a partial write, so the caller must roll back
+/// its transaction on `false`. The caller must pass its open transaction
+/// holding `FOR UPDATE` on the sandbox and quarantine rows.
+pub async fn recover_published_resident_resume_failed<C>(
+    tx: &mut C,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+    quarantine_id: Uuid,
+    execution_generation: Option<i64>,
+    pod_uid: Option<&str>,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let quarantine_source = RESIDENT_RESUME_FAILED_QUARANTINE_SOURCE.as_str();
+    let quarantine_reason = RESIDENT_RESUME_FAILED_QUARANTINE_REASON.as_str();
+    let recovered = sqlx::query_scalar::<_, Uuid>(sql!(
+        "WITH execution_reconciled AS (
+                 UPDATE sandbox_k8s_executions e
+                    SET state = 'running',
+                        updated_at = GREATEST(
+                            NOW(),
+                            clock_timestamp(),
+                            e.updated_at + INTERVAL '1 microsecond'
+                        )
+                  WHERE e.sandbox_id = $1
+                    AND e.active
+                    AND e.generation = $6
+                    AND NULLIF(BTRIM(e.pod_uid), '') = NULLIF(BTRIM($7::TEXT), '')
+                    AND e.pod_ip IS NOT NULL
+                    AND e.state = 'recovery_failed'
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandboxes s
+                          JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+                         WHERE s.id = $1
+                           AND s.active_node_id = $2
+                           AND s.evacuation_restore_target IS NULL
+                           AND s.lifecycle = 'quarantined'
+                           AND s.managed_by = $8
+                           AND qs.quarantine_id = $3
+                           AND qs.source = $4
+                           AND qs.reason_code = $5
+                    )
+                 RETURNING e.sandbox_id
+             ),
+             recovered AS (
+                 UPDATE sandboxes s
+                    SET lifecycle = 'started'
+                  WHERE s.id = $1
+                    AND s.active_node_id = $2
+                    AND s.evacuation_restore_target IS NULL
+                    AND s.lifecycle = 'quarantined'
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandbox_quarantine_state qs
+                         WHERE qs.sandbox_id = $1
+                           AND qs.quarantine_id = $3
+                           AND qs.source = $4
+                           AND qs.reason_code = $5
+                    )
+                    AND (
+                        s.managed_by <> $8
+                        OR (
+                            $6::BIGINT IS NOT NULL
+                            AND NULLIF(BTRIM($7::TEXT), '') IS NOT NULL
+                            AND EXISTS (
+                                SELECT 1
+                                  FROM sandbox_k8s_executions e
+                                 WHERE e.sandbox_id = s.id
+                                   AND e.active
+                                   AND e.generation = $6
+                                   AND NULLIF(BTRIM(e.pod_uid), '') = NULLIF(BTRIM($7::TEXT), '')
+                                   AND e.pod_ip IS NOT NULL
+                                   AND e.state IN ('running', 'recovery_failed')
+                            )
+                        )
+                    )
+                 RETURNING s.id
+             ),
+             observed AS (
+                 UPDATE sandbox_observed_states observed
+                    SET failure_reason = NULL
+                   FROM recovered
+                  WHERE observed.sandbox_id = recovered.id
+                    AND observed.node_id = $2
+                 RETURNING observed.sandbox_id
+             ),
+             recorded AS (
+                 INSERT INTO sandbox_quarantine_history (
+                     id, quarantine_id, sandbox_id, occurred_at, source, action,
+                     reason_code, message, next_action, attempt_count, evidence
+                 )
+                 SELECT $9, quarantine.quarantine_id, quarantine.sandbox_id,
+                        NOW(), $10, $11, quarantine.reason_code,
+                        'node inventory reported an attested running resident execution',
+                        NULL, quarantine.attempt_count,
+                        quarantine.evidence
+                            || jsonb_build_object('recovered_by_node_id', $12::TEXT)
+                   FROM sandbox_quarantine_state quarantine
+                   JOIN observed ON observed.sandbox_id = quarantine.sandbox_id
+                  WHERE quarantine.sandbox_id = $1
+                    AND quarantine.quarantine_id = $3
+                    AND quarantine.source = $4
+                    AND quarantine.reason_code = $5
+                 RETURNING sandbox_id, quarantine_id
+             ),
+             retired AS (
+                 DELETE FROM sandbox_quarantine_state quarantine
+                  USING recorded
+                  WHERE quarantine.sandbox_id = recorded.sandbox_id
+                    AND quarantine.quarantine_id = recorded.quarantine_id
+                    AND quarantine.source = $4
+                    AND quarantine.reason_code = $5
+                 RETURNING quarantine.sandbox_id
+             )
+             SELECT sandbox_id FROM retired"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(quarantine_id)
+    .bind(quarantine_source)
+    .bind(quarantine_reason)
+    .bind(execution_generation)
+    .bind(pod_uid)
+    .bind(SubstrateKind::Kubernetes)
+    .bind(Uuid::now_v7())
+    .bind(SandboxQuarantineSource::NodeStatePublish.as_str())
+    .bind(SandboxQuarantineHistoryAction::RecoveredToStarted.as_str())
+    .bind(node_id.to_string())
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(recovered == Some(sandbox_id.as_uuid()))
+}
+
 /// List the omitted IDs a complete census can mutate. Include active Direct
 /// sandboxes without an observation: the census can still tombstone them.
 /// The caller locks these IDs along with its explicit reports before writing.

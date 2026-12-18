@@ -1909,6 +1909,8 @@ pub(super) async fn publish_sandbox_states_with_census(
 
     post_commit_events
         .extend(recover_pause_failed_sandboxes(conn, node_id, &accepted_row_refs).await?);
+    post_commit_events
+        .extend(recover_resident_resume_failed_sandboxes(conn, node_id, &accepted_row_refs).await?);
 
     queue_policy_reconcile_refs_for_new_inventory(
         conn,
@@ -2414,6 +2416,46 @@ async fn recover_pause_failed_sandboxes(
             prior_lifecycle: SandboxLifecycle::Quarantined,
             target_lifecycle: recovery.target_state,
             reason_code: SandboxQuarantineReasonCode::PauseFailed,
+            error: None,
+        })
+        .collect())
+}
+
+/// Recover node-owned `resident_resume_failed` quarantines from attested
+/// `started` inventory publications for the matching active execution.
+async fn recover_resident_resume_failed_sandboxes(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    rows: &[&PublishedSandboxRow],
+) -> Result<Vec<PostCommitSandboxEvent>, Status> {
+    let started_rows = rows
+        .iter()
+        .filter(|row| row.reports_lifecycle(SandboxLifecycle::Started))
+        .map(|row| row.resident_resume_recovery_projection())
+        .collect::<Vec<_>>();
+    let recoveries = if started_rows.is_empty() {
+        Vec::new()
+    } else {
+        let started_rows = serde_json::to_value(started_rows).map_err(|error| {
+            Status::internal(format!(
+                "serialize started resident-resume recovery publication rows: {error}"
+            ))
+        })?;
+        crate::sandbox_quarantine_store::recover_resident_resume_failed_from_inventory(
+            conn,
+            node_id,
+            started_rows,
+        )
+        .await?
+    };
+    Ok(recoveries
+        .into_iter()
+        .map(|sandbox_id| PostCommitSandboxEvent {
+            sandbox_id,
+            event_type: SandboxEventType::QuarantineRecovered,
+            prior_lifecycle: SandboxLifecycle::Quarantined,
+            target_lifecycle: SandboxTransitionTargetState::Started,
+            reason_code: SandboxQuarantineReasonCode::ResidentResumeFailed,
             error: None,
         })
         .collect())

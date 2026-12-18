@@ -7662,6 +7662,140 @@ fn pause_failed_recovery_requires_exact_quarantine_fence() {
     }
 }
 
+fn resident_resume_failed_test_row(conn: &Connection) -> SandboxId {
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(
+        conn,
+        TestSandboxInsert::new(&id, "resumebx", SandboxState::Resuming),
+    );
+    assert!(
+        mark_quarantined_from_state(
+            conn,
+            &id,
+            SandboxState::Resuming,
+            SandboxQuarantineSource::SbxManager,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            "resume timed out and runtime probe was inconclusive",
+            SandboxQuarantineNextAction::RequiresOperatorAttention,
+        )
+        .unwrap()
+    );
+    sandbox_id
+}
+
+#[test]
+fn resident_resume_failed_quarantine_converges_and_refuses_stale_or_conflicting_rows() {
+    // 1. Confirmed resident_resume_failed row is discovered by periodic scan and converges to Started.
+    let conn = test_conn();
+    let sandbox_id = resident_resume_failed_test_row(&conn);
+    let id = sandbox_id.to_string();
+    let unrelated_id = pause_failed_test_row(&conn).to_string();
+
+    let mut scan = PeriodicLifecycleRecoveryScan::default();
+    let batch = crate::db::scan::sandbox_pages(&conn, &mut scan).unwrap();
+    let scanned_ids: Vec<&str> = batch.iter().map(|row| row.id.as_str()).collect();
+    assert!(scanned_ids.contains(&id.as_str()));
+    assert!(!scanned_ids.contains(&unrelated_id.as_str()));
+
+    let observed = get_sandbox(&conn, &id).unwrap().unwrap();
+    assert!(recover_resident_resume_failed_quarantine(&conn, &observed).unwrap());
+    let recovered = get_sandbox(&conn, &id).unwrap().unwrap();
+    assert_eq!(recovered.state, SandboxStatus::from(SandboxState::Started));
+    assert_eq!(recovered.failure_reason, None);
+    assert_eq!(
+        current_quarantine_reason_wire_value(&conn, &id).unwrap(),
+        None
+    );
+    // Replaying with the stale witness is a no-op.
+    assert!(!recover_resident_resume_failed_quarantine(&conn, &observed).unwrap());
+
+    // 2. Non-quarantined observed row is rejected as an invalid query.
+    recover_resident_resume_failed_quarantine(&conn, &recovered).unwrap_err();
+
+    // 3. Refusal cases: unrelated reason, wrong source, stale witness, cleanup episode, restore scope.
+    for (label, mutate) in [
+        (
+            "non-sbx_manager source",
+            Box::new(|conn: &Connection, id: &str| {
+                conn.execute(
+                    "UPDATE sandbox_quarantine_state SET source = 'node_state_publish' WHERE sandbox_id = ?1",
+                    params![id],
+                )
+                .unwrap();
+            }) as Box<dyn Fn(&Connection, &str)>,
+        ),
+        (
+            "unrelated quarantine reason",
+            Box::new(|conn: &Connection, id: &str| {
+                conn.execute(
+                    "UPDATE sandbox_quarantine_state SET reason_code = 'pause_failed' WHERE sandbox_id = ?1",
+                    params![id],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "stale updated_at witness",
+            Box::new(|conn: &Connection, id: &str| {
+                conn.execute(
+                    "UPDATE sandboxes SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                    params![id],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "conflicting cleanup episode",
+            Box::new(|conn: &Connection, id: &str| {
+                conn.execute(
+                    "INSERT INTO sandbox_cleanup_episodes (
+                         cleanup_id, sandbox_id, completion, keep_filesystem, phase,
+                         entered_from_state, activation_state, requested_at, created_at
+                     ) VALUES ('ep-1', ?1, 'mark_stopped', 1, 'requested', 'quarantined', 'starting', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![id],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "conflicting restore transfer scope",
+            Box::new(|conn: &Connection, id: &str| {
+                conn.execute(
+                    "INSERT INTO sandbox_restore_transfer_scopes (
+                         sandbox_id, transfer_scope_id, execution_generation,
+                         activation_attempt_id, staging_dir, created_at
+                     ) VALUES (?1, 'xfer-1', 7, 'attempt-1', '/tmp/staging', '2026-01-01T00:00:00Z')",
+                    params![id],
+                )
+                .unwrap();
+            }),
+        ),
+    ] {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn);
+        let id = sandbox_id.to_string();
+        let observed = get_sandbox(&conn, &id).unwrap().unwrap();
+        mutate(&conn, &id);
+        assert!(
+            !recover_resident_resume_failed_quarantine(&conn, &observed).unwrap(),
+            "{label} must be refused"
+        );
+        let after = get_sandbox(&conn, &id).unwrap().unwrap();
+        assert_eq!(
+            after.state,
+            SandboxStatus::from(SandboxState::Quarantined),
+            "{label} must leave sandbox quarantined"
+        );
+        assert!(
+            current_quarantine_reason_wire_value(&conn, &id)
+                .unwrap()
+                .is_some(),
+            "{label} must leave quarantine state intact"
+        );
+    }
+}
+
 // The production collision shape: a launch-failure row keeps its
 // registration, then a later sandbox's gateway is assigned the same
 // (pid, uid). The stale Failed row must not shadow (two-match) or
@@ -9284,6 +9418,11 @@ fn every_recovery_table_writer_is_fenced_or_explicitly_exempt() {
              same transaction and fails typed on a row-count mismatch",
         ),
         (
+            "recover_resident_resume_failed_quarantine",
+            "a separate non-claim recovery path; pins the witness and episode it \
+             read in the same transaction and fails typed on a row-count mismatch",
+        ),
+        (
             "claim_quarantine_recovery_candidate",
             "acquires the claim, so it fences on the absence of one; covered by \
              acquiring_a_claim_refuses_every_changed_precondition",
@@ -9384,8 +9523,8 @@ fn every_recovery_table_writer_is_fenced_or_explicitly_exempt() {
 
     assert_eq!(
         writers.len(),
-        11,
-        "the scan found {} writers of sandbox_quarantine_state, not 11. A floor \
+        12,
+        "the scan found {} writers of sandbox_quarantine_state, not 12. A floor \
          rather than an equality let a detection regression on up to three \
          writers pass green — a writer rewritten into a shape the predicate \
          misses simply leaves the list, and the stale-exemption check below only \

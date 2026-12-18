@@ -16,7 +16,8 @@ use pplx_space_sandbox_model::{
 use pplx_space_sandbox_quarantine_store::node_recovery_receipt::{self, NodeRecovery};
 use pplx_space_sandbox_store::k8s_executions::quarantine_rollback;
 use pplx_space_sandbox_store::quarantine_publication::{
-    self, PauseFailedRecoveryCandidate, SuspendedProjectionBinds,
+    self, PauseFailedRecoveryCandidate, ResidentResumeFailedRecoveryCandidate,
+    SuspendedProjectionBinds,
 };
 use pplx_space_sandbox_store::quarantine_recovery_authority;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
@@ -537,6 +538,71 @@ pub(super) async fn recover_pause_failed_from_inventory(
             sandbox_id,
             target_state,
         });
+    }
+    Ok(recoveries)
+}
+
+/// Clear an sbx-manager-authored `resident_resume_failed` quarantine after the
+/// owning node publishes `started` for the same execution.
+pub(super) async fn recover_resident_resume_failed_from_inventory(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    rows_json: serde_json::Value,
+) -> Result<Vec<SandboxId>, Status> {
+    let candidates = quarantine_publication::lock_resident_resume_failed_recovery_candidates(
+        &mut *conn,
+        node_id,
+        rows_json,
+        pplx_space_sandbox_store::ingest::RESIDENT_RESUME_FAILED_QUARANTINE_SOURCE,
+        pplx_space_sandbox_store::ingest::RESIDENT_RESUME_FAILED_QUARANTINE_REASON,
+    )
+    .await
+    .map_err(|error| {
+        Status::internal(format!(
+            "select resident-resume-failed quarantine recoveries: {error}"
+        ))
+    })?;
+
+    let mut recoveries = Vec::with_capacity(candidates.len());
+    for ResidentResumeFailedRecoveryCandidate {
+        id: sandbox_id,
+        quarantine_id,
+        lifecycle: stored_lifecycle,
+        execution_generation,
+        pod_uid,
+    } in candidates
+    {
+        if !matches!(
+            stored_lifecycle.parse::<SandboxLifecycle>(),
+            Ok(SandboxLifecycle::Quarantined)
+        ) {
+            skip_non_canonical_stored_lifecycle(
+                node_id,
+                sandbox_id,
+                StatePublicationDisposition::SkipPauseFailedRecovery,
+            );
+            continue;
+        }
+        let recovered = pplx_space_sandbox_store::ingest::recover_published_resident_resume_failed(
+            &mut *conn,
+            node_id,
+            sandbox_id,
+            quarantine_id,
+            execution_generation,
+            pod_uid.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            Status::internal(format!(
+                "record node resident-resume-failed quarantine recovery: {error}"
+            ))
+        })?;
+        if !recovered {
+            return Err(Status::aborted(format!(
+                "resident-resume-failed recovery CAS failed for {sandbox_id}"
+            )));
+        }
+        recoveries.push(sandbox_id);
     }
     Ok(recoveries)
 }
