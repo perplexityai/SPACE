@@ -11,13 +11,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-prost = { workspace = true }
-prost-types = { workspace = true }
-tonic = { workspace = true }
-tonic-prost = { workspace = true }
-
-[build-dependencies]
-anyhow = { workspace = true }
-pplx-space-common-proto-build = { workspace = true }
-pplx-space-spaced-build = { workspace = true }
-tonic-prost-build = { workspace = true }
+openshell_core_community_neoeinstein-prost = { workspace = true }
+openshell_core_community_neoeinstein-tonic = { workspace = true }
