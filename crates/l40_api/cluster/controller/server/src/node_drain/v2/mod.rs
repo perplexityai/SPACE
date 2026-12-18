@@ -78,10 +78,12 @@
 //!    tick. Call `DrainNode{generation, Drain{evacuate}}`,
 //!    `evacuate` once the database clock has reached the deadline. An
 //!    `Aborted` call is another call in progress on the node: the tick
-//!    stores nothing and keeps the node's status, unless its cordon failed,
-//!    which the status then says. An answer that isn't a drain report under
-//!    the generation goes to `drain_last_error` and the loop records nothing
-//!    from it.
+//!    stores nothing and keeps the node's status. No call is made, and the
+//!    status says why, while the cordon isn't confirmed this tick or a
+//!    warm-pool pod holds the call (`warm_pods`); a hold past the stall
+//!    bound stalls the drain, and a failed read is unanswered. An answer
+//!    that isn't a drain report under the generation goes to
+//!    `drain_last_error` and the loop records nothing from it.
 //!    Otherwise record each evacuation the node reports, by one
 //!    default-deny answer for the whole report, driven by the reported ids
 //!    (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict`): a
@@ -200,6 +202,7 @@
 
 mod cleanup;
 mod step;
+pub mod warm_pods;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -844,6 +847,13 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node: &V2Node,
         request: DrainNodeRequest,
     ) -> impl std::future::Future<Output = Result<DrainNodeResponse, DrainCallError>> + Send;
+    /// The warm-pool pods bound to `node` that hold its next drain call
+    /// ([`warm_pods`]), read live from the API server. `Err` when a read
+    /// fails or the node has no Kubernetes name.
+    fn warm_pool_pods_holding(
+        &self,
+        node: &V2Node,
+    ) -> impl std::future::Future<Output = Result<Vec<warm_pods::WarmPod>, String>> + Send;
     /// Record `evacuated`, the sandboxes `node_id`'s `DrainNode` answer
     /// lists finished, in one read driven by the reported ids
     /// (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`):
@@ -1060,6 +1070,9 @@ enum Gauges {
     },
     /// The node didn't answer the tick's `DrainNode` call.
     Unanswered,
+    /// The tick held its call past the stall bound: the stall gauge, the
+    /// rest as they were.
+    Stalled,
 }
 
 impl Gauges {
@@ -1161,6 +1174,7 @@ async fn apply<S: DrainV2Sink>(
             }
         }
         Gauges::Unanswered => crate::metrics::node_drain::v2_unanswered(&label),
+        Gauges::Stalled => crate::metrics::node_drain::v2_stalled(&label),
     }
     let status = match outcome.status {
         Status::Kept => return outcome.step,

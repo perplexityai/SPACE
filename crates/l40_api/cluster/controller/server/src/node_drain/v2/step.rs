@@ -436,6 +436,35 @@ enum DrainAnswer {
     Moved,
     /// The call failed, or the answer isn't the drain's: why.
     Failed(String),
+    /// No call was made: why it is held ([`gated_drain`]).
+    Held(String),
+}
+
+/// Call `DrainNode` under `generation`, as [`call_drain`] does, only once
+/// the tick confirmed the node cordoned (`cordon_error` is `None`), so an
+/// empty pod list proves something, and no warm-pool pod holds the call
+/// ([`warm_pods`]). A failed read is a failed call. Every drain call goes
+/// through here; a cancel doesn't.
+async fn gated_drain<S: DrainV2Sink>(
+    sink: &S,
+    node: &V2Node,
+    generation: u64,
+    cordon_error: Option<String>,
+) -> DrainAnswer {
+    if let Some(error) = cordon_error {
+        return DrainAnswer::Held(format!(
+            "{error}; not calling DrainNode until the node is confirmed cordoned"
+        ));
+    }
+    match sink.warm_pool_pods_holding(node).await {
+        Ok(holding) => match warm_pods::waiting_status(&holding) {
+            Some(status) => DrainAnswer::Held(status),
+            None => call_drain(sink, node, generation).await,
+        },
+        Err(error) => DrainAnswer::Failed(format!(
+            "reading the node's warm-pool pods failed: {error}; not calling DrainNode"
+        )),
+    }
 }
 
 /// Call `DrainNode` under `generation`, evacuating once the deadline has
@@ -546,8 +575,8 @@ enum NoCall {
 /// it. `Err` when the Kubernetes Node under the name has another UID than
 /// the one the tick listed: the drain's node isn't the one a call would
 /// reach, so the caller makes no call; and when the row moved on since the
-/// tick listed it. `Ok(Some(status))` for any other failure, which the
-/// caller goes on past; `Ok(None)` once converged.
+/// tick listed it. `Ok(Some(status))` for any other failure, which holds
+/// a drain call ([`gated_drain`]); `Ok(None)` once converged.
 async fn converge_cordon<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -562,16 +591,38 @@ async fn converge_cordon<S: DrainV2Sink>(
     }
 }
 
+/// A draining node whose call [`gated_drain`] held: `status`, after the
+/// stall once the hold outlasts the stall bound. With no report stored this
+/// tick, the stall counts from the stored stamp, else from the deadline.
+fn held(node: &V2Node, config: &V2LoopConfig, status: String) -> NodeOutcome {
+    let report = node.report.as_ref();
+    let since = match report {
+        Some(report) if report.evacuate_asked_at.is_some() => report.evacuated_grew_at,
+        _ => node.deadline_at.unwrap_or(node.db_now),
+    };
+    let (pending, blocked) = report.map_or((0, 0), |r| (r.pending.len(), r.blocked.len()));
+    let stall = stalled(
+        false,
+        node.evacuate,
+        since,
+        node.db_now,
+        config.stall_bound,
+        pending,
+        blocked,
+    );
+    match stall {
+        Some(stall) => NodeOutcome::says(format!("{stall}; {status}")).with_gauges(Gauges::Stalled),
+        None => NodeOutcome::says(status),
+    }
+}
+
 /// Ask the node, record what it reports, and advance a node that has
-/// finished. The status is the stall, else a cordon that failed, else none.
+/// finished. The status is the stall, else none.
 /// A drain writes no sandbox row and retires no execution, so an undrain
 /// leaves every row as the drain found it.
 /// A call refused because another is in progress on the node (`Aborted`)
-/// stores nothing and keeps the status, unless the cordon failed this tick,
-/// which the status then says. With no report there is no stall to rank
-/// above that cordon failure, so it replaces whatever the row holds, a stall
-/// or a failed call's status that still holds among them, until a later tick
-/// writes its own status.
+/// stores nothing and keeps the status. A held call stores nothing either
+/// and says why ([`held`]).
 async fn drain<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -583,7 +634,7 @@ async fn drain<S: DrainV2Sink>(
         Err(NoCall::Moved) => return NodeOutcome::kept(),
         Err(NoCall::AnotherNode(error)) => return NodeOutcome::says(error),
     };
-    let report = match call_drain(sink, node, generation).await {
+    let report = match gated_drain(sink, node, generation, cordon_error).await {
         DrainAnswer::Report(report) => report,
         DrainAnswer::Aborted => {
             tracing::debug!(
@@ -591,12 +642,11 @@ async fn drain<S: DrainV2Sink>(
                 "node_drain v2: another DrainNode call is in progress on the node; skipping it \
                  this tick"
             );
-            // The call changed nothing, but a cordon that failed this tick
-            // still shows: nothing else confirms the node is cordoned.
-            return cordon_error.map_or_else(NodeOutcome::kept, NodeOutcome::says);
+            return NodeOutcome::kept();
         }
         DrainAnswer::Moved => return NodeOutcome::kept(),
         DrainAnswer::Failed(error) => return NodeOutcome::unanswered(error),
+        DrainAnswer::Held(status) => return held(node, config, status),
     };
     let stored = match store(sink, node, generation, &report, config).await {
         Ok(Some(stored)) => stored,
@@ -605,10 +655,7 @@ async fn drain<S: DrainV2Sink>(
     };
     let mut outcome = NodeOutcome {
         step: None,
-        status: stored
-            .stall
-            .or(cordon_error)
-            .map_or(Status::Clear, Status::Says),
+        status: stored.stall.map_or(Status::Clear, Status::Says),
         gauges: stored.gauges,
     };
     if !stored.report.finished() {
@@ -697,7 +744,8 @@ fn settling(report: &DrainReport) -> bool {
 /// recorded after the last re-read is read by the terminate transaction
 /// under the row's lock, which then fences that instance. A call refused because another one is in
 /// progress on the node (`Aborted`) changed nothing: the node stays
-/// `terminating` and the next tick checks again, its status saying so. With
+/// `terminating` and the next tick checks again, its status saying so. A
+/// call [`gated_drain`] holds is refused as a failed one is. With
 /// no terminating authority, the node isn't called: it waits for an
 /// operator, who may still undrain it.
 async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
@@ -731,7 +779,7 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
     let refused = match converge_cordon(sink, node).await {
         Err(NoCall::Moved) => return NodeOutcome::kept(),
         Err(NoCall::AnotherNode(error)) => format!("{TERMINATE_REFUSED}: {error}"),
-        Ok(_) => match call_drain(sink, node, generation).await {
+        Ok(cordon_error) => match gated_drain(sink, node, generation, cordon_error).await {
             DrainAnswer::Report(report) => {
                 let stored = match store(sink, node, generation, &report, config).await {
                     Ok(Some(stored)) => stored,
@@ -790,9 +838,9 @@ async fn terminate<S: DrainV2Sink, A: V2InstanceAuthority>(
             }
             DrainAnswer::Aborted => return NodeOutcome::says(TERMINATE_WAITS_FOR_A_CALL),
             DrainAnswer::Moved => return NodeOutcome::kept(),
-            // A failed fresh call changes no gauge: back in `drained`,
-            // nothing calls the node, so it isn't unanswered.
-            DrainAnswer::Failed(error) => {
+            // A failed or held fresh call changes no gauge: back in
+            // `drained`, nothing calls the node, so it isn't unanswered.
+            DrainAnswer::Failed(error) | DrainAnswer::Held(error) => {
                 return return_drained(
                     sink,
                     node,

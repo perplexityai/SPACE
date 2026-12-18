@@ -23,6 +23,7 @@ use pplx_space_node_registration_store::drain_v2::{
 
 use super::*;
 use crate::node_drain::guarded_delete::{self, GuardedDelete, NodeIdentity};
+use crate::node_drain::v2::warm_pods::{self, WarmPod};
 use crate::node_drain::v2::{
     CordonFailure, DrainCallError, DrainV2Sink, EvacuationRecord, Fence, NodeMachine,
     TerminatedDelete, V2Node,
@@ -593,6 +594,64 @@ pub(crate) async fn record_v2_evacuations(
         .collect())
 }
 
+/// [`DrainV2Sink::warm_pool_pods_holding`], listed in the sandbox
+/// namespace, where the warm-pool reconciler keeps its pods.
+async fn warm_pool_pods_holding(
+    pool: &PgPool,
+    substrate: &KubernetesSubstrate,
+    node: &V2Node,
+) -> Result<Vec<WarmPod>, String> {
+    use kube::api::ListParams;
+    use pplx_space_control_plane::controllers::substrate::kubernetes::{
+        SandboxPodKey, SandboxPodView,
+    };
+    use pplx_space_sandbox_pod::{SANDBOX_POOL_ROLE_KEY, SANDBOX_POOL_ROLE_WARM};
+
+    let Some(node_name) = node.k8s_node_name.as_deref() else {
+        return Err(format!("node {} has no Kubernetes name", node.id));
+    };
+    let pods: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(
+        substrate.k8s.client.clone(),
+        &substrate.k8s.sandbox_namespace,
+    );
+    let params = ListParams::default()
+        .labels(&format!("{SANDBOX_POOL_ROLE_KEY}={SANDBOX_POOL_ROLE_WARM}"))
+        .fields(&format!("spec.nodeName={node_name}"));
+    let listed = tokio::time::timeout(NODE_LOOKUP_TIMEOUT, pods.list(&params))
+        .await
+        .map_err(|_| {
+            format!(
+                "listing its pods didn't finish within {}s",
+                NODE_LOOKUP_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|error| format!("listing its pods failed: {error}"))?;
+    let pods: Vec<WarmPod> = listed
+        .items
+        .into_iter()
+        .map(|pod| {
+            let pod = SandboxPodView::from(pod);
+            WarmPod {
+                name: pod.name().to_owned(),
+                sandbox_id: pod
+                    .annotation_or_label(SandboxPodKey::SandboxId)
+                    .and_then(|raw| raw.parse().ok()),
+                terminal: pod.is_terminal(),
+            }
+        })
+        .collect();
+    let (sandbox_ids, pod_names) = warm_pods::candidates(&pods);
+    // No candidates, no query.
+    let live = pplx_space_cluster_pool::WarmPoolStore::new(pool.clone().into())
+        .live_execution_pod_names(&sandbox_ids, &pod_names)
+        .await
+        .map_err(|error| format!("reading their executions failed: {error}"))?;
+    Ok(pods
+        .into_iter()
+        .filter(|pod| warm_pods::holds(pod, &live))
+        .collect())
+}
+
 fn generation_i64(generation: u64) -> Result<i64, String> {
     i64::try_from(generation).map_err(|_| format!("generation {generation} is above i64::MAX"))
 }
@@ -666,6 +725,10 @@ impl DrainV2Sink for V2Sink {
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| DrainCallError::status(&status))
+    }
+
+    async fn warm_pool_pods_holding(&self, node: &V2Node) -> Result<Vec<WarmPod>, String> {
+        warm_pool_pods_holding(&self.pool, &self.substrate, node).await
     }
 
     async fn record_evacuations(
