@@ -2671,6 +2671,30 @@ async fn an_unparsable_expected_reference_is_invalid() {
     drain_service_tasks(&service).await;
 }
 
+/// An update naming both an override and inheritance is invalid whatever its
+/// reference names, so a reference to another default can't turn it into a
+/// status the caller retries.
+#[tokio::test]
+async fn an_update_naming_an_override_and_inheritance_is_invalid_before_its_reference_is_checked() {
+    use pplx_space_net_common::EffectiveNetworkPolicyRefScope::Template;
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let mut request = guarded(
+        inherit_expecting(&id, Egress::Allow, 5),
+        &cluster_reference(Template, "seed", 4, Egress::Allow),
+    );
+    request.get_mut().policy = Some(wire_policy(Egress::Deny));
+
+    let error = service.set_network_policy(request).await.unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        !pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// A sandbox inheriting `default`, on a Sandbox Manager whose Template
 /// Manager refuses lookups.
 async fn inheriting_with_cached_default(
