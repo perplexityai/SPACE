@@ -133,10 +133,12 @@ impl SandboxManagerService {
     /// What an update without an expected reference tells the store about
     /// forward rules. The template default counts when the sandbox inherits it
     /// before or after the update, unless the update leaves the policy in
-    /// place: a cluster update on a locally owned override or older than the
-    /// row's cluster generation, or a local clear of a cluster-owned policy. Sandbox Manager reads the default only while it
-    /// accepts forward rules: until then no default it reads can have them,
-    /// since every policy decodes through `network_policy_from_proto`.
+    /// place: a cluster update on a locally owned override, or one at or
+    /// below the row's cluster generation, which the store keeps or refuses
+    /// as a conflict, or a local clear of a cluster-owned policy. Sandbox
+    /// Manager reads the default only while it accepts forward rules: until
+    /// then no default it reads can have them, since every policy decodes
+    /// through `network_policy_from_proto`.
     pub(in crate::service) async fn unguarded_forward_rules(
         &self,
         accepts_forward_rules: bool,
@@ -150,7 +152,7 @@ impl SandboxManagerService {
         let policy_stays = match (requested_authority, sandbox.network_policy_authority) {
             (Cluster, Local) => true,
             (Local, Cluster) => !installs_override,
-            (Cluster, Cluster) => requested_generation < sandbox.network_policy_generation,
+            (Cluster, Cluster) => requested_generation <= sandbox.network_policy_generation,
             (Local, Local) => false,
         };
         let involves_template_default =

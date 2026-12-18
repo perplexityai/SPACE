@@ -2660,7 +2660,7 @@ async fn inheriting_with_cached_default(
 /// Once Sandbox Manager accepts forward rules, an update without an expected
 /// reference reads the template default when the sandbox inherits it before
 /// or after the update, unless the update leaves the policy in place,
-/// including a cluster update older than the row's cluster generation, and an
+/// including a cluster update at or below the row's cluster generation, and an
 /// unknown default refuses it.
 #[tokio::test]
 async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
@@ -2692,6 +2692,7 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
         (&inheriting, Cluster, 5, false, true),
         (&cluster_owned, Cluster, 5, false, true),
         (&cluster_owned, Cluster, 2, false, false),
+        (&cluster_owned, Cluster, 3, false, false),
         (&cluster_owned, Cluster, 5, true, false),
         (&cluster_owned, Local, 0, true, false),
         (&cluster_owned, Local, 0, false, false),
