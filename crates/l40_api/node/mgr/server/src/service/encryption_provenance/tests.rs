@@ -342,18 +342,25 @@ fn discardable_clone_allows_damaged_plaintext_trial_and_probe_errors_stay_unavai
         R::Unproven(_)
     ));
 
-    let checked = verify_plaintext_directory(&clone_fd).unwrap();
-    let id = checked.identity();
-    assert!(checked.matches_file_identity(id).unwrap());
-    assert!(!checked.matches_file_identity((id.0, id.1 + 1)).unwrap());
-    let wrong_dir = tempfile::tempdir().unwrap();
-    write_ext4(wrong_dir.path(), ROOTFS_FILE);
-    assert!(matches!(
-        verify_plaintext_directory(&open_dir(wrong_dir.path()))
-            .unwrap()
-            .matches_file_identity(id),
-        Ok(false)
-    ));
+    let id = crate::service::commit_exchange::file_identity(&clone_fd, ROOTFS_FILE)
+        .unwrap()
+        .unwrap();
+    without_host_dm_probe(|| {
+        let checked = verify_plaintext_directory(&clone_fd).unwrap();
+        assert!(checked.matches_file_identity(id).unwrap());
+        assert!(!checked.matches_file_identity((id.0, id.1 + 1)).unwrap());
+        let pinned = checked.into_file();
+        let meta = pinned.metadata().unwrap();
+        assert_eq!(meta.ino(), id.1);
+        let wrong_dir = tempfile::tempdir().unwrap();
+        write_ext4(wrong_dir.path(), ROOTFS_FILE);
+        assert!(matches!(
+            verify_plaintext_directory(&open_dir(wrong_dir.path()))
+                .unwrap()
+                .matches_file_identity(id),
+            Ok(false)
+        ));
+    });
     with_dm_probe_unavailable(|| {
         assert!(matches!(
             verify_plaintext_directory(&clone_fd),

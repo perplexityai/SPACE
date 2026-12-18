@@ -78,9 +78,8 @@ impl CheckedPlaintextRootfs {
         &self,
         id: super::commit_exchange::FileIdentity,
     ) -> Result<bool, tonic::Status> {
-        self.file
-            .metadata()
-            .map(|meta| (meta.dev(), meta.ino()) == id)
+        nix::sys::stat::fstat(&self.file)
+            .map(|stat| (stat.st_dev, stat.st_ino) == id)
             .map_err(|error| {
                 tonic::Status::unavailable(format!("attempt disk rootfs stat failed: {error}"))
             })
