@@ -911,10 +911,8 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     let ok_chain = chain("d-1m-20990101T000310Z", 10);
     assert!(del_ok(&ok_chain[0]).unwrap() && !ok_chain[0].exists());
     let deep_chain = chain("d-1m-20990101T000320Z", MAX_SNAPSHOT_WALK_DEPTH + 1);
-    btrfs::create(&open(&deep_chain[0]), os("keep")).unwrap();
     assert_eq!(code(del_ok(&deep_chain[0])), fp);
-    assert!(deep_chain[0].join("keep").exists());
-    artifact_fs::remove_at(&open(&deep_chain[0]), os("keep")).unwrap();
+    assert!(deep_chain.last().unwrap().exists());
     for p in deep_chain.iter().rev() {
         let (par, nm) = artifact_fs::parent(p).unwrap();
         artifact_fs::remove_at(&par, nm).unwrap();
@@ -926,7 +924,11 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     std::fs::create_dir_all(&bdl).unwrap();
     let bfd = open(&bdl);
     for s in ["parent", "source"] {
-        btrfs::snapshot(&fx.instance(), &bfd, os(s), true).unwrap();
+        btrfs::snapshot(&fx.instance(), &bfd, os(s), false).unwrap();
+        let deep =
+            (0..=MAX_SNAPSHOT_WALK_DEPTH + 1).fold(bdl.join(s), |p, i| p.join(format!("d{i}")));
+        std::fs::create_dir_all(&deep).unwrap();
+        btrfs::set_readonly(&open(&bdl.join(s)), true).unwrap();
     }
     assert!(del_ok(&retired).unwrap() && !retired.exists());
 

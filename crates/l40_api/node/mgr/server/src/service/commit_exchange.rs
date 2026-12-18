@@ -740,6 +740,9 @@ fn destroy_subvolume_resolved(
     remaining: &mut usize,
 ) -> Result<bool, Status> {
     use crate::clone_cleanup::{CloneDisposalError, destroy_pinned_subvolume};
+    if depth > MAX_SNAPSHOT_WALK_DEPTH {
+        return Err(Status::failed_precondition("snapshot tree exceeded depth"));
+    }
     if booted.matches_subvolume(dir_dev(snapshot)?) {
         return Err(booted_refusal());
     }
@@ -788,8 +791,6 @@ fn walk_dir_resolved(
                 }
                 if unlink {
                     destroy_subvolume_resolved(&child, booted, depth + 1, remaining)?;
-                } else {
-                    walk_dir_resolved(&child, booted, depth + 1, remaining, true, false)?;
                 }
             } else {
                 walk_dir_resolved(

@@ -205,6 +205,8 @@ or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::a_bo
 or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged))
 or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::a_live_vm_proven_on_instance_doesnt_block_the_discard))
 or (package(pplx-space-node-mgr) and test(=service::attempt_discard::tests::the_handler_path_refuses_a_clone_bound_into_the_jail))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::a_renamed_writable_trial_refuses_when_backing_lookup_fails))
+or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture))
 or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::linux_containment_benchmark$/))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes_every_owned_table_including_firewall_rules))
