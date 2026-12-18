@@ -53,10 +53,3 @@ space_rust_library(
         "@crates//:tonic-prost-0.14.6",  # keep
     ],
 )
-
-# Read by the OpenShell chart test, which holds the pinned gateway release to
-# OPENSHELL_RELEASE_VERSION.
-exports_files(
-    ["src/lib.rs"],
-    visibility = ["//scripts/tests:__pkg__"],
-)

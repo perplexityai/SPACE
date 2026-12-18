@@ -62,8 +62,6 @@ newer releases.
    [values.yaml](../../infra/space/openshell/chart/values.yaml) and
    `appVersion` in its `Chart.yaml`
    ([how to read the digest](../../infra/space/openshell/README.md#gateway-pin)).
-   `scripts/tests/test_openshell_gateway_chart.py` fails while the chart and
-   the bindings name different releases.
 4. Review RPC and capability changes, run
    `cargo test -p pplx-space-openshell-protocol -p pplx-space-openshell-driver`,
    and verify the handshake against the target Gateway. Matching bytes alone

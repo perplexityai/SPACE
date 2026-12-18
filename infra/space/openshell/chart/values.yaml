@@ -5,7 +5,10 @@ runAsGroup: 1000
 
 podAnnotations: {}
 podLabels: {}
-nodeSelector: {}
+# The published driver image is linux/amd64 only. Remove the key (set it to
+# null) for a driver image built for another architecture.
+nodeSelector:
+  kubernetes.io/arch: amd64
 tolerations: []
 affinity: {}
 imagePullSecrets: []
@@ -39,7 +42,8 @@ driver:
   # Extra environment entries, in Kubernetes form. Deliver secrets with
   # valueFrom.secretKeyRef, never as a literal value.
   extraEnv: []
-  # Time the driver has to bind its socket before the pod is restarted.
+  # Time the driver has to accept a connection on its socket before the
+  # kubelet restarts it.
   startupProbe:
     periodSeconds: 1
     timeoutSeconds: 1

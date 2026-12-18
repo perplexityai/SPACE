@@ -65,8 +65,8 @@ spec:
               mountPath: /var/openshell-local-tls
         {{- end }}
         # A sidecar: the kubelet starts it before the gateway, waits for its
-        # startup probe (the socket exists), restarts it on its own if it
-        # exits, and stops it after the gateway.
+        # startup probe, restarts it on its own if it exits, and stops it
+        # after the gateway.
         - name: space-openshell-driver
           restartPolicy: Always
           image: "{{ .Values.driver.image.repository }}:{{ .Values.driver.image.tag }}"
@@ -87,9 +87,16 @@ spec:
             {{- with .Values.driver.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          # Connects rather than tests for the file: a driver that was killed
+          # leaves its socket behind until the next one reclaims it. perl is
+          # part of the image's Debian base.
           startupProbe:
             exec:
-              command: ["test", "-S", {{ $socketPath | quote }}]
+              command:
+                - perl
+                - -e
+                - 'use IO::Socket::UNIX; exit(IO::Socket::UNIX->new(Peer => $ARGV[0]) ? 0 : 1)'
+                - {{ $socketPath | quote }}
             periodSeconds: {{ .Values.driver.startupProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.driver.startupProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.driver.startupProbe.failureThreshold }}

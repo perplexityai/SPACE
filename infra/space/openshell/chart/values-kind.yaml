@@ -1,5 +1,8 @@
 # Local Kind values: plaintext listener, unauthenticated user calls and a
 # throwaway signing bundle. Never use these outside local development.
+# The driver image is built locally, for the host's architecture.
+nodeSelector:
+  kubernetes.io/arch: null
 driver:
   spaceApiEndpoint: http://space-api:8080
 gateway:

@@ -7,7 +7,7 @@ type: application
 version: 0.1.0
 # The upstream OpenShell release the gateway image is pinned to. It matches
 # gateway.image.tag and the release the driver's protocol bindings are
-# generated from (scripts/tests/test_openshell_gateway_chart.py).
+# generated from (proto/openshell/README.md).
 appVersion: "0.1.13"
 # The driver runs as a sidecar container (an init container with
 # restartPolicy: Always), which is on by default from Kubernetes 1.29.

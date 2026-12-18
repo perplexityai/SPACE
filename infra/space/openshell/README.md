@@ -12,9 +12,9 @@
 The gateway does not start or supervise an external driver; it connects to a
 socket that must already be served. The chart therefore runs the driver as a
 sidecar (an init container with `restartPolicy: Always`): the kubelet starts
-it first, waits for its startup probe to find the socket, and only then starts
-the gateway. Both containers mount one `emptyDir` at `/run/openshell`, and the
-rendered `gateway.toml` names the driver and that socket:
+it first, waits for its startup probe to connect to the socket, and only then
+starts the gateway. Both containers mount one `emptyDir` at `/run/openshell`,
+and the rendered `gateway.toml` names the driver and that socket:
 
 ```toml
 [openshell.gateway]
@@ -44,9 +44,8 @@ the kubelet restarts it in place and it reclaims its socket.
 The gateway is pinned to the release the driver's protocol bindings are
 generated from (`OPENSHELL_RELEASE_VERSION` in
 `crates/l20_domain/openshell/protocol`, vendored under `proto/openshell`).
-`scripts/tests/test_openshell_gateway_chart.py` fails when `gateway.image.tag`
-or the chart's `appVersion` names another release, and the chart refuses to
-render without a digest.
+`gateway.image.tag` and the chart's `appVersion` name that release, and the
+chart refuses to render without a digest.
 
 | | |
 | --- | --- |
@@ -56,7 +55,9 @@ render without a digest.
 | `linux/arm64` manifest | `sha256:a49e623b532409a4b2384267747345f3967a198d3c78882a06ff20ea5942f826` |
 
 The chart pins the index, so either architecture resolves to the manifest
-above. Read a release's digests with:
+above. The published driver image is `linux/amd64` only, so the chart's default
+`nodeSelector` keeps the pod on amd64 nodes; `values-kind.yaml` clears it for
+the locally built image. Read a release's digests with:
 
 ```bash
 docker buildx imagetools inspect quay.io/ai-openshell/gateway:0.1.13
@@ -130,8 +131,8 @@ Check that the gateway negotiated with the driver, using the `openshell` CLI of
 the pinned release:
 
 ```bash
-kubectl --context kind-space-local -n space port-forward svc/space-openshell-gateway 8080:8080 &
-openshell gateway info --gateway-endpoint http://127.0.0.1:8080
+kubectl --context kind-space-local -n space port-forward svc/space-openshell-gateway 18080:8080 &
+openshell gateway info --gateway-endpoint http://127.0.0.1:18080
 ```
 
 The output names `space` as the compute driver and lists the capabilities it
