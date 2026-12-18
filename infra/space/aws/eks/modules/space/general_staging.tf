@@ -17,9 +17,12 @@ variable "general_staging_node_group" {
       group's serving max_size), while leaving the serving group's inputs
       unchanged. Because desired_size is held by ignore_changes,
       scaling_config.desired_size applies only when this apply creates the
-      group: staging an existing group keeps its live desired_size (with a
-      check warning when it differs) and fails the plan if live desired_size
-      falls outside [min_size, max_size].
+      group: staging an existing group ignores the requested desired_size
+      (with a check warning when live desired_size differs) and fails the plan
+      if refreshed desired_size falls outside [min_size, max_size]. As with
+      any bound edit, Terraform sends the refreshed desired_size whenever
+      min_size or max_size changes, so re-plan immediately before applying
+      after any EKS resize.
     - It carries cohort_taint with effect NO_SCHEDULE on top of
       general_taints, so any node it launches only runs pods that tolerate
       the taint.
@@ -46,8 +49,9 @@ variable "general_staging_node_group" {
     withdraws it and gives the plan it had before. Once the group exists,
     null lifts its taint and staging bounds in place without rolling its
     nodes (scaling_config.max_size is capped at the group's serving max_size,
-    so lifting staging never lowers max_size; while another group still
-    serves, min_size returns to zero). To abort a populated staged group,
+    so lifting staging never lowers max_size while the serving ceiling stays
+    unchanged; while another group still serves, min_size returns to zero). To
+    abort a populated staged group,
     lower min_size to zero, drain and scale its live desired_size to zero
     through EKS, then drop scaling_config or remove the group through
     general_node_group_retired or general_blue_green_node_group. Empty it
@@ -232,6 +236,6 @@ locals {
 check "general_staging_desired_size" {
   assert {
     condition     = length(local.general_staging_off_desired_size) == 0
-    error_message = "Staged node group ${join(", ", local.general_staging_off_desired_size)} already exists at another desired_size, and an apply doesn't resize it; general_staging_node_group.scaling_config.desired_size applies only when the group is created (resize an existing group through the EKS API)."
+    error_message = "Staged node group ${join(", ", local.general_staging_off_desired_size)} already exists at another desired_size; Terraform ignores general_staging_node_group.scaling_config.desired_size on update (it applies only on creation), and any min_size/max_size edit sends the refreshed desired_size, so resize through the EKS API and re-plan immediately before applying."
   }
 }

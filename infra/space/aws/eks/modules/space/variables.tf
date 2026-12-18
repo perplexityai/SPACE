@@ -1001,7 +1001,7 @@ variable "general_instance_types" {
 }
 
 variable "general_min_size" {
-  description = "Minimum size of the general node group while general_serving_node_group names it, and, beside general-2 or the per-AZ groups, its recorded floor; zero while another group serves."
+  description = "Minimum size of the general node group while general_serving_node_group names it, and, beside general-2 or the per-AZ groups, its recorded floor; zero while another group serves unless staged with an explicit scaling_config.min_size."
   type        = number
   default     = 1
 }
@@ -1047,7 +1047,7 @@ variable "general_taints" {
 }
 
 variable "general_blue_green_node_group" {
-  description = "Optional permanent general-2 MNG used for additive blue/green swaps. recorded_active_size is the pool's size at creation, its min_size while general_serving_node_group names it (zero otherwise), and the floor capacity checks use. min_size and max_size are applied by Terraform (max_size is capped at max(20, general_max_size) so general-2 can match a larger cluster's general pool ceiling while keeping the 20-node guard on smaller clusters); desired_size is left to operators or, while the pool serves, cluster-autoscaler. general_staging_node_group can stage it fenced (empty by default, or pre-sized via scaling_config) instead. node_group_tags are extra tags for the general-2 node group resource only, merged over common_tags: its launch template, instances, volumes and role keep their tags, the module's Name tag can't be set, and changing them is an in-place tag update that doesn't roll its nodes."
+  description = "Optional permanent general-2 MNG used for additive blue/green swaps. recorded_active_size is the pool's size at creation, its min_size while general_serving_node_group names it (zero when parked unless staged with an explicit scaling_config.min_size), and the floor capacity checks use. min_size and max_size are applied by Terraform (max_size is capped at max(20, general_max_size) so general-2 can match a larger cluster's general pool ceiling while keeping the 20-node guard on smaller clusters); desired_size is left to operators or, while the pool serves, cluster-autoscaler. general_staging_node_group can stage it fenced (empty by default, or pre-sized via scaling_config) instead. node_group_tags are extra tags for the general-2 node group resource only, merged over common_tags: its launch template, instances, volumes and role keep their tags, the module's Name tag can't be set, and changing them is an in-place tag update that doesn't roll its nodes."
   type = object({
     instance_types       = list(string)
     recorded_active_size = number
