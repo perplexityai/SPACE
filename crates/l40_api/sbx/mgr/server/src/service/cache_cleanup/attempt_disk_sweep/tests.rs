@@ -1,23 +1,33 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use pplx_space_host_layout::paths::INTERNAL_OPERATION_SNAPSHOT_PREFIX;
 use pplx_space_node_mgr_client::execution_fence::ExecutionFence;
 use pplx_space_node_mgr_client::proto::{
     AttemptDiskState as WireState, DiscardAttemptDiskRequest, DiscardAttemptDiskResponse,
     InspectAttemptDiskRequest, InspectAttemptDiskResponse,
 };
-use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
+use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId};
+use pplx_space_sbx_mgr_store::state::SandboxState;
 use tonic::Status;
 
 use super::super::attempt_disk_client::attempt_disk_node_client;
-use super::AttemptDiskNodeClient;
 use super::queue::{
     AttemptDiskSweepClock, AttemptDiskSweepQueue, EnqueueOutcome, FailureOutcome,
     backoff_for_failures,
 };
+use super::{
+    AttemptDiskEntry, AttemptDiskNodeClient, DurableProof, attempt_entry_present_on_relist,
+    dir_has_encrypted_disk_marker, list_attempt_disks, parse_attempt_disk_name,
+    verify_attempt_disk_durable_proof,
+};
 use crate::btrfs_via_nodemgr::{AttemptDiskState, BtrfsViaNodemgrError};
+use crate::db::fixture::{TraceEvent, TraceEventCodes, params};
+use crate::metrics::sandbox::worker::AttemptDiskSweepReason;
 use crate::node_manager_transport::fake::FakeNodeManager;
+use crate::service::tests::service_tests::insert_test_sandbox;
 
 struct FakeClock {
     now: Mutex<Instant>,
@@ -625,4 +635,379 @@ fn queue_backoff_doubles_to_ceiling_fires_stuck_once_at_ten_and_rearms_on_clean(
         }
     );
     drop(lease);
+}
+
+fn attempt_dir_name(attempt_id: &str) -> String {
+    format!("{INTERNAL_OPERATION_SNAPSHOT_PREFIX}restore-upgrade-{attempt_id}")
+}
+
+#[test]
+fn discovery_parses_canonical_attempt_names_lists_sorted_and_detects_encrypted_markers() {
+    let valid_a = "0193d1f4-6a2b-7c3d-8e4f-0123456789aa";
+    let valid_b = "0193d1f4-6a2b-7c3d-8e4f-0123456789ab";
+    let name_a = attempt_dir_name(valid_a);
+    let name_b = attempt_dir_name(valid_b);
+
+    assert_eq!(parse_attempt_disk_name(&name_a), Some(valid_a));
+    assert_eq!(parse_attempt_disk_name("user-snapshot-1"), None);
+    assert_eq!(
+        parse_attempt_disk_name(&format!(
+            "{INTERNAL_OPERATION_SNAPSHOT_PREFIX}other-{valid_a}"
+        )),
+        None
+    );
+    assert_eq!(
+        parse_attempt_disk_name(&attempt_dir_name("not-a-uuid")),
+        None
+    );
+    assert_eq!(
+        parse_attempt_disk_name(&attempt_dir_name(&valid_a.to_ascii_uppercase())),
+        None
+    );
+    assert_eq!(
+        parse_attempt_disk_name(&attempt_dir_name("0193d1f46a2b7c3d8e4f0123456789aa")),
+        None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let snaps = tmp.path().join("snapshots");
+    assert_eq!(list_attempt_disks(&snaps).unwrap(), Vec::new());
+
+    std::fs::create_dir_all(snaps.join(&name_b)).unwrap();
+    std::fs::create_dir_all(snaps.join(&name_a)).unwrap();
+    std::fs::create_dir_all(snaps.join("user-snap-1")).unwrap();
+    std::fs::create_dir_all(snaps.join(format!(
+        "{INTERNAL_OPERATION_SNAPSHOT_PREFIX}other-{valid_a}"
+    )))
+    .unwrap();
+
+    assert_eq!(
+        list_attempt_disks(&snaps).unwrap(),
+        vec![
+            AttemptDiskEntry {
+                entry_name: name_a.clone(),
+                attempt_id: valid_a.to_owned(),
+            },
+            AttemptDiskEntry {
+                entry_name: name_b.clone(),
+                attempt_id: valid_b.to_owned(),
+            },
+        ]
+    );
+    assert!(attempt_entry_present_on_relist(&snaps, &name_a).unwrap());
+    std::fs::remove_dir_all(snaps.join(&name_a)).unwrap();
+    assert!(!attempt_entry_present_on_relist(&snaps, &name_a).unwrap());
+
+    let plain_dir = tmp.path().join("plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::write(plain_dir.join("rootfs.ext4"), b"plain").unwrap();
+    assert!(!dir_has_encrypted_disk_marker(&plain_dir).unwrap());
+
+    let luks_dir = tmp.path().join("luks");
+    std::fs::create_dir_all(&luks_dir).unwrap();
+    std::fs::write(
+        luks_dir.join(crate::rootfs_encryption::ROOTFS_COW_FILE),
+        b"luks",
+    )
+    .unwrap();
+    assert!(dir_has_encrypted_disk_marker(&luks_dir).unwrap());
+
+    let cow_plain_dir = tmp.path().join("cow-plain");
+    std::fs::create_dir_all(&cow_plain_dir).unwrap();
+    std::fs::write(cow_plain_dir.join("cow.plain"), b"cow").unwrap();
+    assert!(dir_has_encrypted_disk_marker(&cow_plain_dir).unwrap());
+}
+
+#[test]
+fn durable_proof_proves_unowned_stopped_and_suspended_with_execution_fence() {
+    for state in [SandboxState::Stopped, SandboxState::Suspended] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, state);
+        let expected_fence = crate::db::read::sandbox_view(&conn, &id)
+            .node_execution_fence()
+            .unwrap()
+            .expect("inserted sandbox must have an execution fence");
+
+        assert_eq!(
+            verify_attempt_disk_durable_proof(&conn, &id),
+            DurableProof::Proven {
+                execution_fence: expected_fence,
+            },
+            "state {state:?} must prove durable disuse"
+        );
+    }
+}
+
+#[test]
+fn durable_proof_refuses_restoring_non_idle_states_missing_row_intents_runtime_fields_and_missing_fence()
+ {
+    enum RowCase {
+        State(SandboxState),
+        MissingRow,
+        CleanupStateOwned,
+        CleanupCompletionSet,
+        RuntimeFieldsSet,
+        MissingExecutionFence,
+        MissingCurrentFenceWithPreviousSet,
+    }
+
+    let cases = [
+        RowCase::State(SandboxState::Restoring),
+        RowCase::State(SandboxState::Starting),
+        RowCase::State(SandboxState::Started),
+        RowCase::State(SandboxState::Paused),
+        RowCase::State(SandboxState::Suspending),
+        RowCase::State(SandboxState::Deleting),
+        RowCase::State(SandboxState::Quarantined),
+        RowCase::MissingRow,
+        RowCase::CleanupStateOwned,
+        RowCase::CleanupCompletionSet,
+        RowCase::RuntimeFieldsSet,
+        RowCase::MissingExecutionFence,
+        RowCase::MissingCurrentFenceWithPreviousSet,
+    ];
+
+    for case in cases {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+
+        match case {
+            RowCase::State(state) => insert_test_sandbox(&conn, &id, state),
+            RowCase::MissingRow => {}
+            RowCase::CleanupStateOwned => {
+                insert_test_sandbox(&conn, &id, SandboxState::Stopping);
+                conn.raw()
+                    .execute(
+                        "UPDATE sandboxes SET cleanup_state = 'required' WHERE id = ?1",
+                        [&id],
+                    )
+                    .unwrap();
+            }
+            RowCase::CleanupCompletionSet => {
+                insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+                crate::db::set_cleanup_intent(
+                    &conn,
+                    &id,
+                    false,
+                    crate::db::CleanupCompletion::DeleteRow,
+                )
+                .unwrap();
+            }
+            RowCase::RuntimeFieldsSet => {
+                insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+                conn.raw()
+                    .execute(
+                        "UPDATE sandboxes SET spaced_host_pid = 4242 WHERE id = ?1",
+                        [&id],
+                    )
+                    .unwrap();
+            }
+            RowCase::MissingExecutionFence => {
+                insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+                conn.raw()
+                    .execute(
+                        "UPDATE sandboxes SET node_execution_id = NULL, previous_node_execution_id = NULL WHERE id = ?1",
+                        [&id],
+                    )
+                    .unwrap();
+            }
+            RowCase::MissingCurrentFenceWithPreviousSet => {
+                insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+                let prev = SandboxActivationAttemptId::new().to_string();
+                conn.raw()
+                    .execute(
+                        "UPDATE sandboxes SET node_execution_id = NULL, previous_node_execution_id = ?2 WHERE id = ?1",
+                        params![id, prev],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let proof = verify_attempt_disk_durable_proof(&conn, &id);
+        assert!(
+            matches!(
+                proof,
+                DurableProof::AlertOnly {
+                    reason: AttemptDiskSweepReason::RowState,
+                    ..
+                }
+            ),
+            "expected AlertOnly/RowState, got {proof:?}"
+        );
+    }
+}
+
+#[test]
+fn durable_proof_refuses_restore_scope_cleanup_episodes_and_encrypted_row() {
+    // Restore transfer scope present -> AlertOnly / ScopePresent.
+    {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        assert!(
+            crate::db::insert_restore_transfer_scope(
+                &conn,
+                &id,
+                pplx_space_snapshot_model::TransferScopeId::new(),
+                None,
+                None,
+                "/space/cache/.restore-staging",
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            verify_attempt_disk_durable_proof(&conn, &id),
+            DurableProof::AlertOnly {
+                reason: AttemptDiskSweepReason::ScopePresent,
+                ..
+            }
+        ));
+    }
+
+    // Cleanup episode naming the attempt AND unrelated cleanup episode -> AlertOnly / EpisodePresent.
+    for names_attempt in [true, false] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        let prepared_clone_root = names_attempt.then(|| {
+            format!(
+                "/space/cache/{id}/snapshots/{}",
+                attempt_dir_name(&uuid::Uuid::now_v7().to_string())
+            )
+        });
+        let (completion, keep_filesystem, activation_state) = if names_attempt {
+            ("delete_pool_clone", 0i64, "creating")
+        } else {
+            ("mark_stopped", 1i64, "restoring")
+        };
+        conn.raw()
+            .execute(
+                "INSERT INTO sandbox_cleanup_episodes (
+                    sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                    activation_state, created_at, prepared_clone_root
+                 ) VALUES (?1, ?2, ?3, ?4, 'armed', ?5, 1700000000, ?6)",
+                params![
+                    id,
+                    SandboxCleanupEpisodeId::new().to_string(),
+                    completion,
+                    keep_filesystem,
+                    activation_state,
+                    prepared_clone_root,
+                ],
+            )
+            .unwrap();
+        assert!(matches!(
+            verify_attempt_disk_durable_proof(&conn, &id),
+            DurableProof::AlertOnly {
+                reason: AttemptDiskSweepReason::EpisodePresent,
+                ..
+            }
+        ));
+    }
+
+    // Encrypted sandbox row -> AlertOnly / Encrypted.
+    {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+        conn.raw()
+            .execute(
+                "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert!(matches!(
+            verify_attempt_disk_durable_proof(&conn, &id),
+            DurableProof::AlertOnly {
+                reason: AttemptDiskSweepReason::Encrypted,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn durable_proof_db_budget_zero_queries_when_clean_and_at_most_four_pk_reads_zero_writes_per_leftover()
+ {
+    static QUERIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn record_query(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event {
+            QUERY_COUNT.fetch_add(1, Ordering::SeqCst);
+            QUERIES.lock().unwrap().push(sql.to_owned());
+        }
+    }
+
+    let cache = tempfile::tempdir().unwrap();
+    let mut conn = crate::db::test_conn();
+    let clean_id = SandboxId::new().to_string();
+    let leftover_id = SandboxId::new().to_string();
+    let attempt = uuid::Uuid::now_v7().to_string();
+
+    insert_test_sandbox(&conn, &clean_id, SandboxState::Stopped);
+    insert_test_sandbox(&conn, &leftover_id, SandboxState::Stopped);
+
+    let clean_snaps = cache.path().join(&clean_id).join("snapshots");
+    std::fs::create_dir_all(clean_snaps.join("user-snap-1")).unwrap();
+    std::fs::create_dir_all(
+        clean_snaps.join("d-operation-other-0193d1f4-6a2b-7c3d-8e4f-000000000001"),
+    )
+    .unwrap();
+
+    let leftover_snaps = cache.path().join(&leftover_id).join("snapshots");
+    std::fs::create_dir_all(leftover_snaps.join(attempt_dir_name(&attempt))).unwrap();
+
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_query))
+        .unwrap();
+
+    // 1. Clean sandbox: discovery finds no leftover entries -> strictly 0 DB queries.
+    QUERIES.lock().unwrap().clear();
+    QUERY_COUNT.store(0, Ordering::SeqCst);
+    let clean_entries = list_attempt_disks(&clean_snaps).unwrap();
+    assert!(clean_entries.is_empty());
+    assert_eq!(QUERY_COUNT.load(Ordering::SeqCst), 0);
+    assert!(QUERIES.lock().unwrap().is_empty());
+
+    // 2. Leftover sandbox: <= 4 primary-key reads, 0 writes, zero table scans.
+    QUERIES.lock().unwrap().clear();
+    QUERY_COUNT.store(0, Ordering::SeqCst);
+    let leftover_entries = list_attempt_disks(&leftover_snaps).unwrap();
+    assert_eq!(leftover_entries.len(), 1);
+    assert!(matches!(
+        verify_attempt_disk_durable_proof(&conn, &leftover_id),
+        DurableProof::Proven { .. }
+    ));
+    let recorded: Vec<String> = QUERIES.lock().unwrap().drain(..).collect();
+    assert!(
+        !recorded.is_empty() && recorded.len() <= 4,
+        "expected 1..=4 PK reads per leftover attempt, got {}: {recorded:?}",
+        recorded.len()
+    );
+
+    conn.trace_v2(TraceEventCodes::empty(), None).unwrap();
+    for sql in &recorded {
+        let upper = sql.trim_start().to_ascii_uppercase();
+        assert!(
+            upper.starts_with("SELECT"),
+            "sweep must perform 0 DB writes, got: {sql}"
+        );
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let details: Vec<String> = plan
+            .query_map([&leftover_id], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            details.iter().any(|detail| detail.contains("SEARCH ")),
+            "sweep query must use an index/PK SEARCH ({details:?}): {sql}"
+        );
+        for detail in &details {
+            assert!(
+                !detail.contains("SCAN ") || detail == "SCAN CONSTANT ROW",
+                "sweep query must be a PK lookup, not a table scan ({detail}): {sql}"
+            );
+        }
+    }
 }
