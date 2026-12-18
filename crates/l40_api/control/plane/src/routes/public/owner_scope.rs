@@ -231,6 +231,9 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         }
         // The grant lives in its own table, so the row is unchanged by the upsert.
         parts.extensions.insert(AuthorizedSandbox(sandbox));
+    } else if let Some(raw) = params.get("volume_id") {
+        let volume = super::volumes::authorize_volume(state, org_id, owner.as_ref(), raw).await?;
+        parts.extensions.insert(volume);
     } else if let Some(raw) = params.get("operation_id") {
         // As for sandboxes: malformed is the handler's 400, unseen is 404.
         let operation_id = super::operations::parse_operation_id(raw)?;

@@ -63,9 +63,23 @@ fn sandbox_in_scope(sandbox: &Sandbox, scope: &SandboxAccessScope) -> bool {
 /// Strict native identity matching intentionally excludes the ECW legacy bridge.
 pub(crate) fn sandbox_matches_federated_owner(sandbox: &Sandbox, owner: &FederatedOwner) -> bool {
     sandbox.owner_source == SandboxOwnerSource::FederatedIdentity
-        && sandbox.upstream_issuer.as_deref() == Some(owner.issuer.as_str())
-        && sandbox.upstream_org_id.as_deref() == Some(owner.org_id.as_str())
-        && sandbox.upstream_subject_id.as_deref() == Some(owner.subject_id.as_str())
+        && matches_federated_owner(
+            owner,
+            sandbox.upstream_issuer.as_deref(),
+            sandbox.upstream_org_id.as_deref(),
+            sandbox.upstream_subject_id.as_deref(),
+        )
+}
+
+pub(crate) fn matches_federated_owner(
+    owner: &FederatedOwner,
+    issuer: Option<&str>,
+    org_id: Option<&str>,
+    subject_id: Option<&str>,
+) -> bool {
+    issuer == Some(owner.issuer.as_str())
+        && org_id == Some(owner.org_id.as_str())
+        && subject_id == Some(owner.subject_id.as_str())
 }
 
 impl SandboxController {
