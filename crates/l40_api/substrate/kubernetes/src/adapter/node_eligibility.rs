@@ -182,6 +182,16 @@ impl KubernetesSubstrate {
         sandbox_uuid: SandboxId,
         pod_name: &str,
     ) -> Option<NodeId> {
+        self.preservable_create_node_with_pod(sandbox_uuid, pod_name, None)
+            .await
+    }
+
+    pub(crate) async fn preservable_create_node_with_pod(
+        &self,
+        sandbox_uuid: SandboxId,
+        pod_name: &str,
+        observed_pod: Option<Arc<SandboxPodView>>,
+    ) -> Option<NodeId> {
         let row = self
             .store
             .active_execution_status(sandbox_uuid)
@@ -194,27 +204,18 @@ impl KubernetesSubstrate {
         {
             return None;
         }
-        let pod = match self.lookup_sandbox_pod(pod_name) {
-            // Trust the cached pod only when it shows a node assignment and a
-            // published IP. The reflector can observe the scheduling update
-            // (`nodeName`) before the later `podIP`, and a published IP the
-            // cache has not seen supersedes the row's node-reported one; fall
-            // through to the authoritative GET in that window.
-            Some(pod)
-                if assigned_pod_node_name(&pod).is_some()
-                    && assigned_pod_ip(&pod).ok().flatten().is_some()
-                    && row
-                        .pod_uid
-                        .as_ref()
-                        .is_none_or(|u| Some(u.as_str()) == pod.uid()) =>
-            {
-                pod
-            }
-            _ => fetch_sandbox_pod_uncached(&self.k8s, pod_name)
-                .await
-                .ok()
-                .flatten()?,
-        };
+        let pod = resolve_preservable_pod(
+            observed_pod,
+            self.lookup_sandbox_pod(pod_name),
+            row.pod_uid.as_ref(),
+            || async {
+                fetch_sandbox_pod_uncached(&self.k8s, pod_name)
+                    .await
+                    .ok()
+                    .flatten()
+            },
+        )
+        .await?;
         assigned_pod_node_name(&pod)?;
         if pod.is_deleting() || terminal_pod_phase(&pod).is_some() {
             return None;
@@ -294,5 +295,110 @@ impl KubernetesSubstrate {
         // missing the annotation and legacy named port.
         let port = caches::pod_node_api_port(&pod).unwrap_or(self.k8s.node_api_port);
         Ok(SocketAddr::new(ip, port).to_string())
+    }
+}
+
+async fn resolve_preservable_pod<F, Fut>(
+    observed_pod: Option<Arc<SandboxPodView>>,
+    cached_pod: Option<Arc<SandboxPodView>>,
+    row_pod_uid: Option<&PodUid>,
+    fetch_uncached: F,
+) -> Option<Arc<SandboxPodView>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Arc<SandboxPodView>>>,
+{
+    if let Some(pod) = observed_pod
+        && row_pod_uid.is_none_or(|u| Some(u.as_str()) == pod.uid())
+    {
+        return Some(pod);
+    }
+    match cached_pod {
+        // Trust the cached pod only when it shows a node assignment and a
+        // published IP. The reflector can observe the scheduling update
+        // (`nodeName`) before the later `podIP`, and a published IP the
+        // cache has not seen supersedes the row's node-reported one; fall
+        // through to the authoritative GET in that window.
+        Some(pod)
+            if assigned_pod_node_name(&pod).is_some()
+                && assigned_pod_ip(&pod).ok().flatten().is_some()
+                && row_pod_uid.is_none_or(|u| Some(u.as_str()) == pod.uid()) =>
+        {
+            Some(pod)
+        }
+        _ => fetch_uncached().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use k8s_openapi::api::core::v1::{Pod, PodSpec, PodStatus};
+    use kube::api::ObjectMeta;
+
+    use super::*;
+
+    fn pod_view(uid: &str, node_name: Option<&str>, pod_ip: Option<&str>) -> Arc<SandboxPodView> {
+        Arc::new(SandboxPodView::from(Pod {
+            metadata: ObjectMeta {
+                name: Some("sbx-pod".to_string()),
+                uid: Some(uid.to_string()),
+                ..Default::default()
+            },
+            spec: Some(PodSpec {
+                node_name: node_name.map(str::to_string),
+                ..Default::default()
+            }),
+            status: Some(PodStatus {
+                pod_ip: pod_ip.map(str::to_string),
+                ..Default::default()
+            }),
+        }))
+    }
+
+    #[tokio::test]
+    async fn preservable_pod_reuses_recovery_observation_when_reflector_stale_and_second_get_stalls()
+     {
+        let stale_reflector_pod = pod_view("uid-1", None, None);
+        let recovery_get_pod = pod_view("uid-1", Some("worker-node-1"), Some("10.0.0.25"));
+        let row_uid = PodUid::try_from("uid-1".to_string()).expect("valid pod uid");
+        let second_get_called = AtomicBool::new(false);
+
+        let resolved = tokio::time::timeout(
+            Duration::from_millis(50),
+            resolve_preservable_pod(
+                Some(recovery_get_pod),
+                Some(stale_reflector_pod),
+                Some(&row_uid),
+                || {
+                    second_get_called.store(true, Ordering::SeqCst);
+                    std::future::pending::<Option<Arc<SandboxPodView>>>()
+                },
+            ),
+        )
+        .await
+        .expect("should not stall on second uncached GET")
+        .expect("should return recovery pod observation");
+
+        assert_eq!(assigned_pod_node_name(&resolved), Some("worker-node-1"));
+        assert_eq!(resolved.pod_ip(), Some("10.0.0.25"));
+        assert!(!second_get_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn preservable_pod_fetches_uncached_when_reflector_stale_and_no_recovery_observation() {
+        let stale_reflector_pod = pod_view("uid-1", Some("worker-node-1"), None);
+        let live_pod = pod_view("uid-1", Some("worker-node-1"), Some("10.0.0.30"));
+        let row_uid = PodUid::try_from("uid-1".to_string()).expect("valid pod uid");
+
+        let resolved =
+            resolve_preservable_pod(None, Some(stale_reflector_pod), Some(&row_uid), || async {
+                Some(live_pod)
+            })
+            .await
+            .expect("should return live uncached pod");
+
+        assert_eq!(resolved.pod_ip(), Some("10.0.0.30"));
     }
 }
