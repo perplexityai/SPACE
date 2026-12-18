@@ -122,7 +122,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff
+          # Gazelle prints the BUILD changes it would make and exits non-zero
+          # when there are any. A source file missing from a BUILD file also
+          # fails the build-and-test job with a compile error that does not
+          # mention Bazel, so name the cause and the fix on the files here.
+          gazelle_diff="$RUNNER_TEMP/gazelle.diff"
+          gazelle_rc=0
+          bazel run --config=ci //bazel/gazelle:gazelle -- -mode=diff >"$gazelle_diff" || gazelle_rc=$?
+          cat "$gazelle_diff"
+          if (( gazelle_rc != 0 )); then
+            stale_build_files="$(awk -F'\t' '/^\+\+\+ /{print substr($1, 5)}' "$gazelle_diff" | sort -u)"
+            if [[ -n "$stale_build_files" ]]; then
+              while IFS= read -r build_file; do
+                echo "::error file=${build_file},title=BUILD file is out of date::Run 'bazel run //bazel/gazelle:gazelle' and commit the result. A source file that is missing from its BUILD file also fails the Bazel build, for example with 'file not found for module'."
+              done <<<"$stale_build_files"
+              {
+                echo "### BUILD files are out of date"
+                echo
+                echo "Run \`bazel run //bazel/gazelle:gazelle\` and commit the result. Gazelle would change:"
+                echo
+                echo '```diff'
+                head -c 60000 "$gazelle_diff"
+                echo '```'
+              } >>"$GITHUB_STEP_SUMMARY"
+            fi
+            exit "$gazelle_rc"
+          fi
           bazel build --config=ci --remote_download_outputs=toplevel \
             @buildifier_prebuilt//:buildifier \
             //bazel:lefthook_bin \
