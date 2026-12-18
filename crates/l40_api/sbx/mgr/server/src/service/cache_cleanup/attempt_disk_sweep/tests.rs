@@ -72,20 +72,63 @@ fn declared_submodules(source: &str) -> Vec<&str> {
     source
         .lines()
         .filter_map(|line| {
-            let trimmed = line.trim();
-            let rest = trimmed
-                .strip_prefix("mod ")
-                .or_else(|| trimmed.strip_prefix("pub mod "))
-                .or_else(|| trimmed.strip_prefix("pub(super) mod "))
-                .or_else(|| trimmed.strip_prefix("pub(crate) mod "))?;
-            let name = rest.strip_suffix(';')?;
-            if name == "tests" { None } else { Some(name) }
+            let code = line.split("//").next().unwrap_or("").trim();
+            let rest = if let Some(rest) = code.strip_prefix("mod ") {
+                rest
+            } else if let Some(rest) = code.strip_prefix("pub mod ") {
+                rest
+            } else {
+                let after_pub = code.strip_prefix("pub(")?;
+                let (_, after_vis) = after_pub.split_once(") mod ")?;
+                after_vis
+            };
+            let name = rest.trim().strip_suffix(';')?.trim();
+            if name.is_empty() || name == "tests" {
+                None
+            } else {
+                Some(name)
+            }
         })
         .collect()
 }
 
-/// Structural guard: no file in the leftover attempt-disk sweep may mention or
-/// invoke the named btrfs snapshot delete RPC.
+fn submodule_prefix(file: &str) -> &str {
+    file.strip_suffix("/mod.rs")
+        .or_else(|| file.strip_suffix(".rs"))
+        .unwrap_or(file)
+}
+
+fn audit_sweep_sources(sources: &[(&str, &str)]) -> Result<(), String> {
+    let names: BTreeSet<&str> = sources.iter().map(|(name, _)| *name).collect();
+    for (file, source) in sources {
+        if source.contains("#[path") {
+            return Err(format!("{file} must not use #[path] to bypass audit"));
+        }
+        let prefix = submodule_prefix(file);
+        for submod in declared_submodules(source) {
+            let direct = format!("{prefix}/{submod}.rs");
+            let nested = format!("{prefix}/{submod}/mod.rs");
+            if !names.contains(direct.as_str()) && !names.contains(nested.as_str()) {
+                return Err(format!(
+                    "submodule {direct} (or {nested}) declared in {file} must be audited"
+                ));
+            }
+        }
+        for forbidden in [
+            "DeleteBtrfsSnapshot",
+            "delete_btrfs_snapshot",
+            "BtrfsDelete",
+        ] {
+            if source.contains(forbidden) {
+                return Err(format!("{file} must not reference {forbidden}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Structural guard: no file in the leftover attempt-disk sweep (including any
+/// nested submodules) may mention or invoke the named btrfs snapshot delete RPC.
 #[test]
 fn sweep_module_never_references_delete_btrfs_snapshot() {
     let embedded: [(&str, &str); 2] = [
@@ -97,20 +140,36 @@ fn sweep_module_never_references_delete_btrfs_snapshot() {
     ];
     let embedded_names: BTreeSet<&str> = embedded.iter().map(|(name, _)| *name).collect();
 
-    // Even in hermetic test sandboxes without source runfiles, every non-test
-    // submodule declared in `attempt_disk_sweep.rs` must be listed in `embedded`.
-    for submod in declared_submodules(embedded[0].1) {
-        let expected = format!("attempt_disk_sweep/{submod}.rs");
-        assert!(
-            embedded_names.contains(expected.as_str()),
-            "submodule {expected} declared in attempt_disk_sweep.rs must be audited in this test"
-        );
-    }
+    // Recursively verify every embedded module's `mod` declarations and contents
+    // so hermetic Bazel sandboxes without source runfiles still catch nested files.
+    audit_sweep_sources(&embedded).expect("embedded sweep sources must pass structural audit");
 
-    let mut all_sources: Vec<(String, String)> = embedded
-        .into_iter()
-        .map(|(name, src)| (name.to_owned(), src.to_owned()))
-        .collect();
+    // Self-check: nested submodule declarations (e.g. `attempt_disk_sweep/queue/retry.rs`)
+    // must fail the audit if omitted or if they reference a forbidden symbol.
+    let missing_nested = audit_sweep_sources(&[
+        ("attempt_disk_sweep.rs", "mod queue;\n"),
+        ("attempt_disk_sweep/queue.rs", "pub(super) mod retry;\n"),
+    ]);
+    assert!(
+        missing_nested
+            .unwrap_err()
+            .contains("attempt_disk_sweep/queue/retry.rs"),
+        "nested submodule omission must be rejected"
+    );
+    let forbidden_nested = audit_sweep_sources(&[
+        ("attempt_disk_sweep.rs", "mod queue;\n"),
+        ("attempt_disk_sweep/queue.rs", "mod retry;\n"),
+        (
+            "attempt_disk_sweep/queue/retry.rs",
+            "const RPC: &str = \"DeleteBtrfsSnapshot\";\n",
+        ),
+    ]);
+    assert!(
+        forbidden_nested
+            .unwrap_err()
+            .contains("attempt_disk_sweep/queue/retry.rs"),
+        "forbidden reference in nested submodule must be rejected"
+    );
 
     // When the crate source tree is present on disk, recursively scan every
     // `.rs` file under `attempt_disk_sweep/` too so nothing can slip past.
@@ -119,26 +178,20 @@ fn sweep_module_never_references_delete_btrfs_snapshot() {
     if sweep_dir.is_dir() {
         let mut on_disk = Vec::new();
         collect_rs_files(&sweep_dir, &cleanup_root, &mut on_disk);
-        for (rel, content) in on_disk {
+        for (rel, _) in &on_disk {
             assert!(
                 embedded_names.contains(rel.as_str()),
                 "sweep source {rel} on disk must also be embedded in this structural test"
             );
-            all_sources.push((rel, content));
         }
-    }
-
-    for (file, source) in all_sources {
-        for forbidden in [
-            "DeleteBtrfsSnapshot",
-            "delete_btrfs_snapshot",
-            "BtrfsDelete",
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "{file} must not reference {forbidden}"
-            );
-        }
+        let mut on_disk_refs: Vec<(&str, &str)> = vec![embedded[0]];
+        on_disk_refs.extend(
+            on_disk
+                .iter()
+                .map(|(rel, src)| (rel.as_str(), src.as_str())),
+        );
+        audit_sweep_sources(&on_disk_refs)
+            .expect("on-disk sweep sources must pass structural audit");
     }
 }
 
@@ -279,7 +332,7 @@ fn queue_enforces_capacity_deduplicates_and_rejects_untracked_overflow_failures(
     for _ in 0..32 {
         let batch = queue.drain_eligible(clock.now());
         assert_eq!(batch.len(), 8);
-        for id in batch {
+        for &id in batch.ids() {
             assert_ne!(id, overflow_id);
             seen.insert(id);
         }
@@ -300,17 +353,18 @@ fn queue_dropped_drain_remains_recoverable_and_does_not_leak_capacity() {
     assert_eq!(single.enqueue(replacement_id), EnqueueOutcome::Overflow);
 
     let abandoned = single.drain_eligible(clock.now());
-    assert_eq!(abandoned, vec![first_id]);
+    assert_eq!(abandoned.ids(), &[first_id]);
     drop(abandoned);
 
     assert_eq!(single.enqueue(first_id), EnqueueOutcome::AlreadyQueued);
     let redrained = single.drain_eligible(clock.now());
-    assert_eq!(redrained, vec![first_id]);
+    assert_eq!(redrained.ids(), &[first_id]);
     single.record_settled_or_clean(first_id);
+    drop(redrained);
     assert!(single.is_empty());
 
     assert_eq!(single.enqueue(replacement_id), EnqueueOutcome::Enqueued);
-    assert_eq!(single.drain_eligible(clock.now()), vec![replacement_id]);
+    assert_eq!(single.drain_eligible(clock.now()).ids(), &[replacement_id]);
 
     // Full queue (256): 32 abandoned drains of 8 must not wedge the queue or
     // drop backoff state, and settling re-drained entries frees capacity.
@@ -341,10 +395,11 @@ fn queue_dropped_drain_remains_recoverable_and_does_not_leak_capacity() {
 
     // Every entry is still recoverable on the next cycle.
     let recovered = full.drain_eligible(clock.now());
-    assert_eq!(recovered, ids[1..9]);
-    for id in recovered {
+    assert_eq!(recovered.ids(), &ids[1..9]);
+    for &id in recovered.ids() {
         full.record_settled_or_clean(id);
     }
+    drop(recovered);
     assert_eq!(full.len(), 248);
 
     // Freed slots accept new ids rather than rejecting them.
@@ -352,6 +407,95 @@ fn queue_dropped_drain_remains_recoverable_and_does_not_leak_capacity() {
         assert_eq!(full.enqueue(SandboxId::new()), EnqueueOutcome::Enqueued);
     }
     assert_eq!(full.len(), 256);
+}
+
+#[test]
+fn queue_blocks_overlapping_drains_and_recovers_rotated_ids_on_lease_drop() {
+    let clock = FakeClock::new(Instant::now());
+    let mut queue = AttemptDiskSweepQueue::new();
+    let ids: Vec<SandboxId> = (0..10)
+        .map(|_| {
+            let id = SandboxId::new();
+            assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
+            id
+        })
+        .collect();
+
+    let first_lease = queue.drain_eligible(clock.now());
+    assert_eq!(first_lease.ids(), &ids[..8]);
+
+    // While the first lease is outstanding, overlapping drains return empty and
+    // dropping an empty overlapping lease must not release the active lease.
+    let overlap_1 = queue.drain_eligible(clock.now());
+    assert!(overlap_1.is_empty());
+    drop(overlap_1);
+    let overlap_2 = queue.drain_eligible(clock.now());
+    assert!(overlap_2.is_empty());
+    drop(overlap_2);
+
+    // Dropping the live lease without recording outcomes leaves all ids queued,
+    // with the unrecorded drained batch rotated behind untouched eligible ids.
+    drop(first_lease);
+    assert_eq!(queue.len(), 10);
+
+    let next_lease = queue.drain_eligible(clock.now());
+    let expected: Vec<SandboxId> = ids[8..10].iter().chain(&ids[..6]).copied().collect();
+    assert_eq!(next_lease.ids(), expected.as_slice());
+}
+
+#[test]
+fn queue_failure_after_settled_during_live_lease_does_not_resurrect() {
+    let clock = FakeClock::new(Instant::now());
+    let mut queue = AttemptDiskSweepQueue::new();
+    let id = SandboxId::new();
+    assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
+
+    let lease = queue.drain_eligible(clock.now());
+    assert_eq!(lease.ids(), &[id]);
+    queue.record_settled_or_clean(id);
+    assert!(!queue.is_tracked(id));
+    assert!(queue.is_empty());
+
+    // A late failure arriving after settlement for the same id must not resurrect it.
+    assert_eq!(
+        queue.record_failure(id, clock.now()),
+        FailureOutcome::AlreadySettled
+    );
+    assert!(!queue.is_tracked(id));
+    assert!(queue.is_empty());
+    assert_eq!(queue.failure_count(id), 0);
+    drop(lease);
+
+    clock.advance(Duration::from_secs(60));
+    assert!(queue.drain_eligible(clock.now()).is_empty());
+}
+
+#[test]
+fn queue_record_failure_tracks_unknown_id_when_capacity_available_and_drains_after_backoff() {
+    let clock = FakeClock::new(Instant::now());
+    let mut queue = AttemptDiskSweepQueue::new();
+    let unknown_id = SandboxId::new();
+
+    assert_eq!(
+        queue.record_failure(unknown_id, clock.now()),
+        FailureOutcome::Recorded {
+            consecutive_failures: 1,
+            entered_stuck: false,
+        }
+    );
+    assert_eq!(queue.len(), 1);
+    assert!(queue.is_tracked(unknown_id));
+    assert_eq!(queue.failure_count(unknown_id), 1);
+    assert!(!queue.is_eligible(unknown_id, clock.now()));
+
+    // Not drained before the 60s initial backoff expires.
+    clock.advance(Duration::from_secs(59));
+    assert!(queue.drain_eligible(clock.now()).is_empty());
+
+    // Once 60s elapses, the newly tracked id drains normally.
+    clock.advance(Duration::from_secs(1));
+    assert!(queue.is_eligible(unknown_id, clock.now()));
+    assert_eq!(queue.drain_eligible(clock.now()).ids(), &[unknown_id]);
 }
 
 #[test]
@@ -390,10 +534,11 @@ fn queue_drains_at_most_eight_and_rotates_backed_off_entries_behind_untouched_id
     // eligible ids) and caps the batch at 8.
     let first = queue.drain_eligible(clock.now());
     assert_eq!(first.len(), 8);
-    assert_eq!(first, eligible[..8]);
-    for id in &first {
-        queue.record_settled_or_clean(*id);
+    assert_eq!(first.ids(), &eligible[..8]);
+    for &id in first.ids() {
+        queue.record_settled_or_clean(id);
     }
+    drop(first);
 
     // Before 60s elapses, backed-off ids stay ineligible.
     clock.advance(Duration::from_secs(59));
@@ -408,8 +553,8 @@ fn queue_drains_at_most_eight_and_rotates_backed_off_entries_behind_untouched_id
 
     let second = queue.drain_eligible(clock.now());
     assert_eq!(
-        second,
-        vec![eligible[8], eligible[9], backed_off_1, backed_off_2]
+        second.ids(),
+        &[eligible[8], eligible[9], backed_off_1, backed_off_2]
     );
 }
 
@@ -446,8 +591,9 @@ fn queue_backoff_doubles_to_ceiling_fires_stuck_once_at_ten_and_rearms_on_clean(
     for (idx, expected_delay) in expected_backoffs.iter().enumerate() {
         let attempt = u32::try_from(idx + 1).unwrap();
         let drained = queue.drain_eligible(clock.now());
-        assert_eq!(drained, vec![id], "attempt {attempt}");
+        assert_eq!(drained.ids(), &[id], "attempt {attempt}");
         let outcome = queue.record_failure(id, clock.now());
+        drop(drained);
         let expected_stuck = attempt == 10;
         assert_eq!(
             outcome,
@@ -478,7 +624,8 @@ fn queue_backoff_doubles_to_ceiling_fires_stuck_once_at_ten_and_rearms_on_clean(
     assert_eq!(queue.failure_count(id), 0);
     assert_eq!(queue.enqueue(id), EnqueueOutcome::Enqueued);
     assert!(queue.is_eligible(id, clock.now()));
-    assert_eq!(queue.drain_eligible(clock.now()), vec![id]);
+    let lease = queue.drain_eligible(clock.now());
+    assert_eq!(lease.ids(), &[id]);
 
     for attempt in 1..=8 {
         assert_eq!(
@@ -510,4 +657,5 @@ fn queue_backoff_doubles_to_ceiling_fires_stuck_once_at_ten_and_rearms_on_clean(
             entered_stuck: false,
         }
     );
+    drop(lease);
 }
