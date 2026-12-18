@@ -256,35 +256,29 @@ fn run_bounded_cleanup(program: &str, args: &[&str]) -> Result<std::process::Out
     Err(format!("{label} exited {status}: {detail}"))
 }
 
-/// Parse `dmsetup info --columns --noheadings --separator : -o name,attr`
-/// output into `(snapshots_with_suspended_flag, crypt_mappers)` owned by
-/// `sandbox_ids`.
-fn classify_sandbox_dm_mappings(
+/// Parse `dmsetup ls` (`<name>\t(<major>:<minor>)`) into `(snapshots, crypts)`
+/// owned by `sandbox_ids`. One `DM_LIST_DEVICES` ioctl avoids global `dmsetup
+/// info` failing when a sibling test removes an unrelated mapping mid-scan.
+fn classify_sandbox_dm_names(
     listing: &str,
     sandbox_ids: &[pplx_space_sandbox_model::SandboxId],
-) -> (Vec<(String, bool)>, Vec<String>) {
-    let mut snapshots = Vec::new();
-    let mut crypts = Vec::new();
+) -> (Vec<String>, Vec<String>) {
+    let (mut snapshots, mut crypts) = (Vec::new(), Vec::new());
     for line in listing.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((name, attr)) = trimmed.rsplit_once(':') else {
+        let Some((name, _)) = line.trim().rsplit_once('\t') else {
             continue;
         };
         let name = name.trim();
-        let attr = attr.trim();
         for sandbox_id in sandbox_ids {
-            let root_name = format!("sbxroot-{sandbox_id}");
-            let root_cow = format!("{root_name}-cow");
-            let root_fork = format!("{root_name}-fork-");
-            let vol_prefix = format!("sbxvol-{sandbox_id}-");
-            if name == root_name {
-                snapshots.push((name.to_owned(), attr.contains('s')));
+            let root = format!("sbxroot-{sandbox_id}");
+            if name == root {
+                snapshots.push(name.to_owned());
                 break;
             }
-            if name == root_cow || name.starts_with(&root_fork) || name.starts_with(&vol_prefix) {
+            if name == format!("{root}-cow")
+                || name.starts_with(&format!("{root}-fork-"))
+                || name.starts_with(&format!("sbxvol-{sandbox_id}-"))
+            {
                 crypts.push(name.to_owned());
                 break;
             }
@@ -294,29 +288,28 @@ fn classify_sandbox_dm_mappings(
 }
 
 #[test]
-fn classifies_dmsetup_colon_separated_inventory() {
+fn classifies_dmsetup_ls_inventory() {
     use pplx_space_sandbox_model::SandboxId;
-    let id_a = SandboxId::new();
-    let id_b = SandboxId::new();
-    let other = SandboxId::new();
-    let listing = format!(
-        "  sbxroot-{id_a}:L-sw\n\
-         sbxroot-{id_a}-cow:L--w\n\
-         sbxroot-{id_a}-fork-source:L--r\n\
-         sbxroot-{id_a}-fork-target:L--w\n\
-         sbxvol-{id_a}-snapshot:L--w\n\
-         sbxvol-{id_a}-snapshot-leak-1700000000:L--r\n\
-         sbxroot-{id_b}:L--w\n\
-         sbxroot-{other}:L-sw\n\
-         sbxvol-{other}-snapshot:L--w\n"
+    let (id_a, id_b, other) = (SandboxId::new(), SandboxId::new(), SandboxId::new());
+    assert_eq!(
+        classify_sandbox_dm_names("No devices found\n", &[id_a]),
+        (vec![], vec![])
     );
-    let (snapshots, crypts) = classify_sandbox_dm_mappings(&listing, &[id_a, id_b]);
+    let listing = format!(
+        "  sbxroot-{id_a}\t(253:0)\n\
+         sbxroot-{id_a}-cow\t(253:1)\n\
+         sbxroot-{id_a}-fork-source\t(253:2)\n\
+         sbxroot-{id_a}-fork-target\t(253:3)\n\
+         sbxvol-{id_a}-snapshot\t(253:4)\n\
+         sbxvol-{id_a}-snapshot-leak-1700000000\t(253:5)\n\
+         sbxroot-{id_b}\t(253, 6)\n\
+         sbxroot-{other}\t(253:7)\n\
+         sbxvol-{other}-snapshot\t(253:8)\n"
+    );
+    let (snapshots, crypts) = classify_sandbox_dm_names(&listing, &[id_a, id_b]);
     assert_eq!(
         snapshots,
-        vec![
-            (format!("sbxroot-{id_a}"), true),
-            (format!("sbxroot-{id_b}"), false),
-        ]
+        vec![format!("sbxroot-{id_a}"), format!("sbxroot-{id_b}")]
     );
     assert_eq!(
         crypts,
@@ -337,38 +330,43 @@ fn classifies_dmsetup_colon_separated_inventory() {
 /// atomically once the child's mount namespace has exited.
 #[cfg(target_os = "linux")]
 fn cleanup_sandbox_dm_mappings(sandbox_ids: &[pplx_space_sandbox_model::SandboxId]) -> Vec<String> {
-    let mut errors = Vec::new();
-    let listing = match run_bounded_cleanup(
-        "dmsetup",
-        &[
-            "info",
-            "--columns",
-            "--noheadings",
-            "--separator",
-            ":",
-            "-o",
-            "name,attr",
-        ],
-    ) {
+    let listing = match run_bounded_cleanup("dmsetup", &["ls"]) {
         Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Err(error) if error.contains("No devices found") => return errors,
-        Err(error) => {
-            errors.push(format!("dm inventory failed: {error}"));
-            return errors;
-        }
+        Err(error) if error.contains("No devices found") => return Vec::new(),
+        Err(error) => return vec![format!("dm inventory failed: {error}")],
     };
-    let (snapshots, crypts) = classify_sandbox_dm_mappings(&listing, sandbox_ids);
-    for (name, suspended) in snapshots {
-        if suspended
-            && let Err(error) = run_bounded_cleanup("dmsetup", &["resume", "--noudevsync", &name])
-        {
-            errors.push(format!("resume snapshot {name}: {error}"));
+    let (snapshots, crypts) = classify_sandbox_dm_names(&listing, sandbox_ids);
+    let mut errors = Vec::new();
+    for name in snapshots {
+        match run_bounded_cleanup(
+            "dmsetup",
+            &[
+                "info",
+                "--columns",
+                "--noheadings",
+                "-o",
+                "attr",
+                "--",
+                &name,
+            ],
+        ) {
+            Ok(out) if String::from_utf8_lossy(&out.stdout).contains('s') => {
+                if let Err(error) =
+                    run_bounded_cleanup("dmsetup", &["resume", "--noudevsync", "--", &name])
+                {
+                    errors.push(format!("resume snapshot {name}: {error}"));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => errors.push(format!("inspect snapshot {name}: {error}")),
         }
-        if let Err(first) =
-            run_bounded_cleanup("dmsetup", &["remove", "--retry", "--noudevsync", &name])
-            && let Err(second) =
-                run_bounded_cleanup("dmsetup", &["remove", "--force", "--noudevsync", &name])
-        {
+        if let Err(first) = run_bounded_cleanup(
+            "dmsetup",
+            &["remove", "--retry", "--noudevsync", "--", &name],
+        ) && let Err(second) = run_bounded_cleanup(
+            "dmsetup",
+            &["remove", "--force", "--noudevsync", "--", &name],
+        ) {
             errors.push(format!("remove snapshot {name}: {first}; {second}"));
         }
     }
