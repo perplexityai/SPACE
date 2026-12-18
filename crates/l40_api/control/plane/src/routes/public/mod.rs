@@ -91,6 +91,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::GET_TEMPLATE, templates::get_template),
         mount(native::CREATE_SANDBOX, sandboxes::create_sandbox),
         mount(native::CREATE_VOLUME, volumes::create_volume),
+        mount(native::GET_VOLUME, volumes::get_volume),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
@@ -274,7 +275,9 @@ async fn native_data_plane(
 pub fn v1_router(state: AppState) -> Router<AppState> {
     let mut operations = mounted_operations();
     if state.volume_store.is_none() {
-        operations.retain(|(operation, _)| *operation != native::CREATE_VOLUME);
+        operations.retain(|(operation, _)| {
+            !matches!(*operation, native::CREATE_VOLUME | native::GET_VOLUME)
+        });
     }
     native_router(state, operations)
 }

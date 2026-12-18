@@ -880,8 +880,8 @@ mod updates;
 #[cfg(test)]
 use responses::*;
 
-pub(crate) use org::sandbox_matches_federated_owner;
 pub use org::{SandboxAccessScope, SandboxPageCursor};
+pub(crate) use org::{matches_federated_owner, sandbox_matches_federated_owner};
 use pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 pub use pplx_space_substrate::fetch_sandbox;
 pub(crate) use queries::org_byok_enabled;
