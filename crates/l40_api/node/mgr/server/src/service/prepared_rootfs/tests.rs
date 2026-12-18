@@ -217,6 +217,66 @@ async fn reservation_filesystem_work_does_not_block_the_runtime(
 }
 
 #[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_reserve_retains_artifact_lock_until_blocking_work_finishes(
+    #[future] prepared_rootfs: PreparedRootfsFixture,
+) {
+    let mut fixture = prepared_rootfs.await;
+    let pause = Arc::new(ReservePause::new());
+    let tracker = tokio_util::task::TaskTracker::new();
+    fixture.reservations = fixture.reservations.with_task_tracker(tracker.clone());
+    fixture.reservations.reserve_pause = Some(Arc::clone(&pause));
+
+    let artifact_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let artifact_guard = Arc::clone(&artifact_lock).lock_owned().await;
+
+    let reservations = fixture.reservations.clone();
+    let disk_admission = Arc::clone(&fixture.disk_admission);
+    let sandbox_id = fixture.sandbox_id;
+    let rootfs_path = fixture.rootfs_path.clone();
+    let rpc = tokio::spawn(async move {
+        reservations
+            .reserve_on_blocking_pool_with_guard(
+                disk_admission,
+                sandbox_id,
+                rootfs_path,
+                1,
+                Some(artifact_guard),
+            )
+            .await
+    });
+
+    // Wait until the blocking worker is mid-reserve, then cancel the RPC waiter.
+    let entered = Arc::clone(&pause);
+    tokio::task::spawn_blocking(move || entered.entered.wait())
+        .await
+        .unwrap();
+    rpc.abort();
+    let _ = rpc.await;
+
+    // The artifact lock must remain held while the tracked blocking task runs.
+    // Record the observation before releasing the barrier so a regression fails
+    // the assertion instead of deadlocking Tokio's blocking-pool shutdown.
+    let held_while_blocked = artifact_lock.try_lock().is_err();
+
+    let release = Arc::clone(&pause);
+    tokio::task::spawn_blocking(move || release.release.wait())
+        .await
+        .unwrap();
+    tracker.close();
+    tracker.wait().await;
+
+    assert!(
+        held_while_blocked,
+        "cancelling the RPC waiter must not drop the sandbox artifact lock before blocking work finishes"
+    );
+    assert!(
+        artifact_lock.try_lock().is_ok(),
+        "artifact lock should release once the tracked blocking task finishes"
+    );
+}
+
+#[rstest]
 #[tokio::test(flavor = "current_thread")]
 async fn completion_filesystem_work_does_not_block_the_runtime(
     #[future] prepared_rootfs: PreparedRootfsFixture,

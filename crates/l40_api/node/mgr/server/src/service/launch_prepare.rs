@@ -254,6 +254,73 @@ fn prepare_sandbox_cache_paths(sandbox_id: &str) -> PrepareSandboxCachePaths {
     }
 }
 
+fn prepare_sandbox_cache_paths_in(cache_root: &Path, sandbox_id: &str) -> PrepareSandboxCachePaths {
+    if cache_root == Path::new(CACHE_DIR) {
+        return prepare_sandbox_cache_paths(sandbox_id);
+    }
+    let sandbox_dir = cache_root.join(sandbox_id);
+    let instance_dir = sandbox_dir.join("instance");
+    PrepareSandboxCachePaths {
+        rootfs: instance_dir
+            .join("rootfs.ext4")
+            .to_string_lossy()
+            .into_owned(),
+        instance_dir: instance_dir.to_string_lossy().into_owned(),
+        snapshots_dir: sandbox_dir.join("snapshots").to_string_lossy().into_owned(),
+        sandbox_dir: sandbox_dir.to_string_lossy().into_owned(),
+    }
+}
+
+/// Attempt disks only support Firecracker cold boots (matching launch rules).
+fn validate_attempt_disk_mode(
+    runtime_kind: pplx_space_execution_spec::RuntimeKind,
+    selection_mode: ExecutionSelectionMode,
+) -> Result<(), Status> {
+    if runtime_kind != pplx_space_execution_spec::RuntimeKind::Firecracker {
+        return Err(Status::failed_precondition(
+            "only Firecracker boots from an attempt disk",
+        ));
+    }
+    if selection_mode == ExecutionSelectionMode::PersistedStateRestore {
+        return Err(Status::failed_precondition(
+            "a memory restore can't boot from an attempt disk",
+        ));
+    }
+    Ok(())
+}
+
+/// Decides whether `PrepareSandbox` is consuming a local-builder prepared
+/// rootfs handoff.
+///
+/// An attempt disk clone lives under `snapshots/d-operation-restore-upgrade-<uuid>`,
+/// is validated by `launch_source` (which checks both `instance/` and the clone
+/// for active or invalid handoff markers), and never consumes local-builder
+/// admission.
+fn prepared_rootfs_for_prepare(
+    attempt_disk: Option<&super::launch_source::AttemptDisk>,
+    cache_dir: &Path,
+    rootfs_path: &Path,
+    requested_size_mib: Option<u32>,
+) -> Result<bool, Status> {
+    if let Some(disk) = attempt_disk {
+        if requested_size_mib.is_some() {
+            return Err(Status::invalid_argument(
+                "an attempt disk keeps its origin's size, so rootfs_size_mb isn't allowed",
+            ));
+        }
+        let expected_name = disk.snapshot_name();
+        if cache_dir.file_name() != Some(std::ffi::OsStr::new(&expected_name))
+            || rootfs_path != cache_dir.join("rootfs.ext4")
+        {
+            return Err(Status::internal(format!(
+                "attempt disk prepare paths don't match clone {expected_name}"
+            )));
+        }
+        return Ok(false);
+    }
+    super::prepared_rootfs::validate_ready_handoff(cache_dir, rootfs_path, requested_size_mib)
+}
+
 /// Only a template clone is a new placement. With no template, or when an
 /// earlier preparation already cloned the rootfs (a retry whose first waiter
 /// went away), the rootfs is already here: preparing over it, even with a
@@ -892,6 +959,16 @@ impl NodeManagerService {
         &self,
         request: Request<PrepareSandboxRequest>,
     ) -> Result<Response<PrepareSandboxResponse>, Status> {
+        self.prepare_sandbox_in(request, Path::new(CACHE_DIR), Path::new(RUN_DIR))
+            .await
+    }
+
+    async fn prepare_sandbox_in(
+        &self,
+        request: Request<PrepareSandboxRequest>,
+        cache_root: &Path,
+        run_root: &Path,
+    ) -> Result<Response<PrepareSandboxResponse>, Status> {
         let req = request.get_ref();
         let sandbox_id = &req.sandbox_id;
         validate_sandbox_id(sandbox_id)?;
@@ -905,9 +982,18 @@ impl NodeManagerService {
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
         let selection_mode = parse_execution_selection_mode(req.execution_selection_mode)?;
+        if req.launch_disk_source.is_some() {
+            validate_attempt_disk_mode(runtime, selection_mode)?;
+        }
         let runtime_installation = self
             .resolve_bound_execution(requested_runtime.as_ref(), runtime, selection_mode)
             .await?;
+        if req.launch_disk_source.is_some() {
+            validate_attempt_disk_mode(
+                runtime_installation.execution.runtime().kind,
+                selection_mode,
+            )?;
+        }
         log_resolved_execution("prepare", sandbox_id, &runtime_installation.execution);
         let metadata = sandbox_metadata(req, runtime_installation.execution.clone())?;
         let disk_layout = metadata.guest_image().disk();
@@ -929,24 +1015,45 @@ impl NodeManagerService {
         self.attempt_disk_gate
             .require_open(req.launch_disk_source.is_some())?;
         let uid = ownership.lease.sandbox_uid;
-        let cache_paths = prepare_sandbox_cache_paths(sandbox_id);
+        let cache_paths = prepare_sandbox_cache_paths_in(cache_root, sandbox_id);
         // An attempt's disk clone stands in for instance/, which this
-        // preparation then never opens, resizes or reowns.
-        let attempt_disk =
-            super::launch_source::resolve_clone_dir(sandbox_id, req.launch_disk_source.as_ref())
+        // preparation then never resizes or reowns (while still inspecting both
+        // directories for active or invalid external-builder handoff markers).
+        let attempt_disk = super::launch_source::resolve_clone_dir_in(
+            cache_root,
+            sandbox_id,
+            req.launch_disk_source.as_ref(),
+        )
+        .await?;
+        if let Some(disk) = attempt_disk.as_ref() {
+            if req.rootfs_size_mb.is_some() {
+                return Err(Status::invalid_argument(
+                    "an attempt disk keeps its origin's size, so rootfs_size_mb isn't allowed",
+                ));
+            }
+            let reservations = self.prepared_rootfs_reservations.clone();
+            let reserved_sandbox_id = *disk.sandbox_id();
+            self.off_runtime("check prepared rootfs reservation", move || {
+                reservations.ensure_no_active_reservation(&reserved_sandbox_id)
+            })
+            .await?;
+            self.attempt_disk_gate.require_open(true)?;
+        } else {
+            super::launch_source::refuse_pending_trial_in(cache_paths.snapshots_dir.clone())
                 .await?;
-        if attempt_disk.is_none() {
-            super::launch_source::refuse_pending_trial(sandbox_id).await?;
-        } else if req.rootfs_size_mb.is_some() {
-            return Err(Status::invalid_argument(
-                "an attempt disk keeps its origin's size, so rootfs_size_mb isn't allowed",
-            ));
         }
-        let (cache_dir, rootfs_path) = match attempt_disk.as_ref().map(|disk| disk.clone_dir()) {
+        let (cache_dir, rootfs_path) = match attempt_disk
+            .as_ref()
+            .map(|disk| disk.clone_dir_in(cache_root))
+        {
             Some(clone) => (clone.clone(), format!("{clone}/rootfs.ext4")),
             None => (cache_paths.instance_dir, cache_paths.rootfs),
         };
-        let run_dir = format!("{RUN_DIR}/{sandbox_id}");
+        let run_dir = if run_root == Path::new(RUN_DIR) {
+            format!("{RUN_DIR}/{sandbox_id}")
+        } else {
+            run_root.join(sandbox_id).to_string_lossy().into_owned()
+        };
         let config_path = format!("{run_dir}/vm-config.json");
         let log_path = format!("{run_dir}/fc.log");
         let sandbox_cache_dir = cache_paths.sandbox_dir;
@@ -962,7 +1069,8 @@ impl NodeManagerService {
         } else {
             None
         };
-        let prepared_rootfs = super::prepared_rootfs::validate_ready_handoff(
+        let prepared_rootfs = prepared_rootfs_for_prepare(
+            attempt_disk.as_ref(),
             std::path::Path::new(&cache_dir),
             std::path::Path::new(&rootfs_path),
             req.rootfs_size_mb,
@@ -979,7 +1087,10 @@ impl NodeManagerService {
             // vanish before the clone below decides whether to copy it.
             Some(
                 self.disk_admission.reserve(
-                    prepare_sandbox_allocation(master_rootfs.is_some(), Path::new(&rootfs_path)),
+                    prepare_sandbox_allocation(
+                        attempt_disk.is_none() && master_rootfs.is_some(),
+                        Path::new(&rootfs_path),
+                    ),
                     req.rootfs_size_mb
                         .map(|mib| u64::from(mib).saturating_mul(1024 * 1024)),
                 )?,
@@ -995,8 +1106,11 @@ impl NodeManagerService {
         let config_path_b = config_path.clone();
         let sandbox_cache_dir_b = sandbox_cache_dir.clone();
         let snapshots_dir_b = snapshots_dir.clone();
-        let sandbox_metadata_path_b =
-            pplx_space_host_layout::paths::sandbox_metadata_path(sandbox_id);
+        let sandbox_metadata_path_b = if cache_root == Path::new(CACHE_DIR) {
+            pplx_space_host_layout::paths::sandbox_metadata_path(sandbox_id)
+        } else {
+            format!("{sandbox_cache_dir}/metadata.json")
+        };
         let sandbox_metadata = sandbox_metadata.clone();
         let vm_config_json = req.vm_config_json.clone();
         let rootfs_size_mb = req.rootfs_size_mb;
@@ -1012,7 +1126,11 @@ impl NodeManagerService {
                 if let Some(disk) = attempt_disk.as_ref() {
                     // Revalidated under preparation ownership and changed only
                     // through its pinned descriptors.
-                    super::launch_source::prepare_pinned_clone(disk, uid)?;
+                    super::launch_source::prepare_pinned_clone_in_dir(
+                        Path::new(&sandbox_cache_dir_b),
+                        disk,
+                        uid,
+                    )?;
                     super::trusted_paths::create_directory(Path::new(&snapshots_dir_b))?;
                 } else if prepared_rootfs {
                     // A privileged local builder committed this exact file while
