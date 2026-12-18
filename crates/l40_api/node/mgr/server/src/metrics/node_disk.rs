@@ -105,24 +105,22 @@ pub fn rootfs_backing_last_success(timestamp: f64) {
     );
 }
 
-/// Btrfs-exclusive bytes held by locally cached template directories.
+/// Bytes locally cached template directories wrote themselves (see
+/// `service::disk::BtrfsDiskUsage::written_bytes`); a template's extents stay
+/// attributed to it however many instances reflink or snapshot them.
 pub fn templates_bytes(bytes: u64) {
     gauge("node_disk.templates_bytes", bytes as f64, &[]);
 }
 
-/// Btrfs-exclusive bytes held by suspended sandbox snapshot directories.
+/// Bytes suspended sandbox snapshot directories wrote after their creation.
 pub fn snapshotted_sandbox_bytes(bytes: u64) {
     gauge("node_disk.snapshotted_sandbox_bytes", bytes as f64, &[]);
 }
 
-/// Btrfs-exclusive bytes held by active sandbox instance directories.
+/// Bytes active sandbox instance directories wrote after their creation,
+/// excluding the template data they reflink or snapshot.
 pub fn active_sandbox_bytes(bytes: u64) {
     gauge("node_disk.active_sandbox_bytes", bytes as f64, &[]);
-}
-
-/// Btrfs-exclusive bytes held by rolling/named sandbox btrfs snapshots.
-pub fn btrfs_snapshot_bytes(bytes: u64) {
-    gauge("node_disk.btrfs_snapshot_bytes", bytes as f64, &[]);
 }
 
 /// Count of locally cached template directories.
