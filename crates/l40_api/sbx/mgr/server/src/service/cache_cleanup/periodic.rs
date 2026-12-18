@@ -244,7 +244,12 @@ impl SandboxManagerService {
                     &observe_execution,
                 )
                 .with_retirement(|id: &str| self.try_registration_retirement(id))
+                .with_first_materialization(|id: &str| {
+                    self.write_gate
+                        .admit(id, UnlockedWriter::FirstMaterialization)
+                })
                 .with_retained_sources(retained_sources),
+
             )
             .map_err(|error| {
                 if matches!(error, InventoryError::DatabaseMutexPoisoned) {
