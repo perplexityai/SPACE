@@ -19,12 +19,14 @@ const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 const MIB: usize = 1 << 20;
 
-/// A disposable sandbox directory on real btrfs: `instance/` holds E0 and
-/// `snapshots/` is ready for the clone. `None` unless opted in.
+/// A disposable cache on real btrfs laid out as on a node: the sandbox's
+/// `instance/` holds E0, `snapshots/` is empty, and its attempt namespace
+/// directory is ready for the clone. `None` unless opted in.
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
     sandbox: File,
+    attempt_root: AttemptRoot,
     disk: AttemptDisk,
 }
 
@@ -32,18 +34,35 @@ impl Fixture {
     fn new() -> Option<Self> {
         let root = crate::device_backing::tests::btrfs_fixture_dir()?;
         let temp = tempfile::tempdir_in(root).unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let root = top.join("firecracker/sandboxes").join(SANDBOX);
+        std::fs::create_dir_all(&root).unwrap();
         let sandbox = trusted_paths::open_directory(&root).unwrap();
+        let attempt_root = AttemptRoot::at(&top);
         btrfs::create(&sandbox, "instance".as_ref()).unwrap();
         std::fs::write(root.join("instance/rootfs.ext4"), vec![b'0'; MIB]).unwrap();
         std::fs::create_dir(root.join("snapshots")).unwrap();
         let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+        attempt_root.create(disk.sandbox_id()).unwrap();
         Some(Self {
             _temp: temp,
             root,
             sandbox,
+            attempt_root,
             disk,
         })
+    }
+
+    fn dirs(&self) -> AttemptDirs {
+        self.attempt_root.open(self.disk.sandbox_id()).unwrap()
+    }
+
+    fn attempts(&self) -> File {
+        self.dirs().attempts.unwrap()
+    }
+
+    fn attempts_path(&self) -> PathBuf {
+        self.attempt_root.attempt_path(self.disk.sandbox_id(), "")
     }
 
     fn snapshots(&self) -> File {
@@ -55,13 +74,13 @@ impl Fixture {
     }
 
     fn clone_path(&self) -> PathBuf {
-        self.root.join("snapshots").join(self.disk.snapshot_name())
+        self.attempts_path().join(self.disk.snapshot_name())
     }
 
     /// What sbx-mgr's CreateBtrfsSnapshot{writable} makes.
     fn make_clone(&self, readonly: bool) -> File {
         let name = self.disk.snapshot_name();
-        btrfs::snapshot(&self.instance(), &self.snapshots(), name.as_ref(), readonly).unwrap();
+        btrfs::snapshot(&self.instance(), &self.attempts(), name.as_ref(), readonly).unwrap();
         trusted_paths::open_directory(&self.clone_path()).unwrap()
     }
 
@@ -78,9 +97,10 @@ impl Fixture {
     }
 
     fn remove_subvolumes(&self) {
-        let snapshots = self.snapshots();
-        for name in artifact_fs::entries(&snapshots).unwrap() {
-            artifact_fs::remove_at(&snapshots, &name).unwrap();
+        for parent in [self.snapshots(), self.attempts()] {
+            for name in artifact_fs::entries(&parent).unwrap() {
+                artifact_fs::remove_at(&parent, &name).unwrap();
+            }
         }
         artifact_fs::remove_at(&self.sandbox, "instance".as_ref()).unwrap();
     }
@@ -113,6 +133,10 @@ fn first_byte(path: &Path) -> u8 {
     byte[0]
 }
 
+fn sandbox_id() -> pplx_space_sandbox_model::SandboxId {
+    trusted_paths::canonical_sandbox_id(SANDBOX).unwrap()
+}
+
 fn code<T: std::fmt::Debug>(result: Result<T, Status>) -> tonic::Code {
     result.unwrap_err().code()
 }
@@ -123,18 +147,18 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     let Some(fx) = Fixture::new() else { return };
     let disk = &fx.disk;
     assert_eq!(
-        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        launch_source::inspect(&fx.dirs(), disk).unwrap(),
         AttemptDiskState::Absent
     );
     assert_eq!(
-        code(commit_in(&fx.sandbox, disk, None)),
+        code(commit_in(&fx.dirs(), disk, None)),
         tonic::Code::NotFound
     );
 
     let clone = fx.make_clone(false);
-    launch_source::open_pending_clone(&fx.sandbox, disk).unwrap();
+    launch_source::open_pending_clone(&fx.dirs(), disk).unwrap();
     assert_eq!(
-        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        launch_source::inspect(&fx.dirs(), disk).unwrap(),
         AttemptDiskState::Pending
     );
     let (jail, booted) = fx.boot(&clone);
@@ -143,12 +167,12 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     let instance_rootfs = file_identity(&fx.instance(), ROOTFS).unwrap();
     for wrong in [None, instance_rootfs] {
         assert_eq!(
-            code(commit_in(&fx.sandbox, disk, wrong)),
+            code(commit_in(&fx.dirs(), disk, wrong)),
             tonic::Code::FailedPrecondition
         );
     }
     assert_eq!(
-        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        launch_source::inspect(&fx.dirs(), disk).unwrap(),
         AttemptDiskState::Pending
     );
     // Deleting the clone under the running VM is refused; other snapshots aren't affected.
@@ -181,19 +205,19 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     assert!(spare.join(ROOTFS).exists());
     artifact_fs::remove_at(&fx.snapshots(), "spare".as_ref()).unwrap();
     // A launch retry adopts the resident VM only when it runs on this clone.
-    resident_boots_from(&fx.sandbox, disk, booted).unwrap();
+    resident_boots_from(&fx.dirs(), disk, booted).unwrap();
     let wp = Some(BootedFiles::PlaintextComposite([booted.unwrap(), (0, 0)]));
     let fp = tonic::Code::FailedPrecondition;
-    assert_eq!(code(resident_boots_from_booted(&fx.sandbox, disk, wp)), fp);
+    assert_eq!(code(resident_boots_from_booted(&fx.dirs(), disk, wp)), fp);
     for wrong in [None, instance_rootfs] {
         assert_eq!(
-            code(resident_boots_from(&fx.sandbox, disk, wrong)),
+            code(resident_boots_from(&fx.dirs(), disk, wrong)),
             tonic::Code::FailedPrecondition
         );
     }
     let other = AttemptDisk::parse(SANDBOX, "0193d1f4-6a2b-7c3d-8e4f-000000000002").unwrap();
     assert_eq!(
-        code(resident_boots_from(&fx.sandbox, &other, booted)),
+        code(resident_boots_from(&fx.dirs(), &other, booted)),
         tonic::Code::FailedPrecondition
     );
 
@@ -205,9 +229,9 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     .unwrap();
     let loop_device = crate::device_backing::LoopDevice::attach(&backing, false).unwrap();
 
-    assert!(!commit_in(&fx.sandbox, disk, booted).unwrap());
+    assert!(!commit_in(&fx.dirs(), disk, booted).unwrap());
     assert_eq!(
-        launch_source::inspect(&fx.sandbox, disk).unwrap(),
+        launch_source::inspect(&fx.dirs(), disk).unwrap(),
         AttemptDiskState::Committed
     );
 
@@ -241,18 +265,18 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     );
     // A committed attempt can't be launched again from the displaced E0.
     assert_eq!(
-        code(launch_source::open_pending_clone(&fx.sandbox, disk)),
+        code(launch_source::open_pending_clone(&fx.dirs(), disk)),
         tonic::Code::FailedPrecondition
     );
     // A retry, even from a node-mgr that lost track of the VM, confirms.
-    assert!(commit_in(&fx.sandbox, disk, booted).unwrap());
-    assert!(commit_in(&fx.sandbox, disk, None).unwrap());
-    resident_boots_from(&fx.sandbox, disk, booted).unwrap();
+    assert!(commit_in(&fx.dirs(), disk, booted).unwrap());
+    assert!(commit_in(&fx.dirs(), disk, None).unwrap());
+    resident_boots_from(&fx.dirs(), disk, booted).unwrap();
     // A retry isn't confirmed for a VM running on anything but instance/.
     let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
     let elsewhere = file_identity(&displaced, ROOTFS).unwrap();
     assert_eq!(
-        code(commit_in(&fx.sandbox, disk, elsewhere)),
+        code(commit_in(&fx.dirs(), disk, elsewhere)),
         tonic::Code::FailedPrecondition
     );
     // The displaced E0 isn't running, so sbx-mgr may delete it.
@@ -272,7 +296,7 @@ fn a_commit_interrupted_after_the_exchange_seals_on_retry() {
     let clone = fx.make_clone(false);
     let (jail, _booted) = fx.boot(&clone);
     rustix::fs::renameat_with(
-        fx.snapshots(),
+        fx.attempts(),
         OsStr::new(&fx.disk.snapshot_name()),
         &fx.sandbox,
         "instance",
@@ -282,7 +306,7 @@ fn a_commit_interrupted_after_the_exchange_seals_on_retry() {
     let displaced = trusted_paths::open_directory(&fx.clone_path()).unwrap();
     assert!(!btrfs::is_readonly(&displaced).unwrap());
     // The restarted node-mgr may not see the VM, which doesn't matter once exchanged.
-    assert!(commit_in(&fx.sandbox, &fx.disk, None).unwrap());
+    assert!(commit_in(&fx.dirs(), &fx.disk, None).unwrap());
     assert!(btrfs::is_readonly(&displaced).unwrap());
     unmount(&jail);
     fx.remove_subvolumes();
@@ -292,26 +316,23 @@ fn a_commit_interrupted_after_the_exchange_seals_on_retry() {
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn an_exchange_that_publishes_a_replaced_name_is_reverted_only_when_instance_is_known() {
     let Some(fx) = Fixture::new() else { return };
-    let (name, snapshots, instance) = (fx.disk.snapshot_name(), fx.snapshots(), fx.instance());
+    let (name, attempts, instance) = (fx.disk.snapshot_name(), fx.attempts(), fx.instance());
     let clone = fx.make_clone(false);
-    // A peer replaces the validated clone's name before the exchange.
-    std::fs::rename(fx.clone_path(), fx.root.join("snapshots/moved")).unwrap();
-    btrfs::create(&snapshots, name.as_ref()).unwrap();
-    let held = |dir: &str, name: &str| {
-        let parent = trusted_paths::open_directory(&fx.root.join(dir)).unwrap();
-        artifact_fs::directory(&parent, name.as_ref()).unwrap()
-    };
-    let replacement = held("snapshots", &name);
-    let result = exchange_published(&fx.sandbox, &snapshots, &name, &instance, &clone);
+    // A root writer replaces the validated clone's name before the exchange.
+    std::fs::rename(fx.clone_path(), fx.attempts_path().join("moved")).unwrap();
+    btrfs::create(&attempts, name.as_ref()).unwrap();
+    let held = |name: &str| artifact_fs::directory(&fx.attempts(), name.as_ref()).unwrap();
+    let replacement = held(&name);
+    let result = exchange_published(&fx.sandbox, &attempts, &name, &instance, &clone);
     assert_eq!(code(result), tonic::Code::Aborted);
     assert!(launch_source::same_subvolume(&fx.instance(), &instance).unwrap());
-    assert!(launch_source::same_subvolume(&held("snapshots", &name), &replacement).unwrap());
+    assert!(launch_source::same_subvolume(&held(&name), &replacement).unwrap());
     // Unless the name then holds the validated instance/, nothing is reverted.
-    let unknown = held("snapshots", "moved");
-    let result = exchange_published(&fx.sandbox, &snapshots, &name, &unknown, &clone);
+    let unknown = held("moved");
+    let result = exchange_published(&fx.sandbox, &attempts, &name, &unknown, &clone);
     assert_eq!(code(result), tonic::Code::Internal);
     assert!(launch_source::same_subvolume(&fx.instance(), &replacement).unwrap());
-    assert!(launch_source::same_subvolume(&held("snapshots", &name), &instance).unwrap());
+    assert!(launch_source::same_subvolume(&held(&name), &instance).unwrap());
     fx.remove_subvolumes();
 }
 
@@ -322,7 +343,7 @@ fn clones_that_cant_boot_safely_are_refused_and_leave_instance_alone() {
     let disk = &fx.disk;
     let refused = |fx: &Fixture| {
         assert_eq!(
-            code(launch_source::open_pending_clone(&fx.sandbox, &fx.disk)),
+            code(launch_source::open_pending_clone(&fx.dirs(), &fx.disk)),
             tonic::Code::FailedPrecondition
         );
         assert!(
@@ -336,21 +357,21 @@ fn clones_that_cant_boot_safely_are_refused_and_leave_instance_alone() {
     // Read-only.
     fx.make_clone(true);
     refused(&fx);
-    artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), disk.snapshot_name().as_ref()).unwrap();
 
     // Encrypted: either the LUKS COW or the plaintext pool COW.
     for cow in launch_source::ENCRYPTED_DISK_FILES {
         fx.make_clone(false);
         std::fs::write(fx.clone_path().join(cow), b"cow").unwrap();
         refused(&fx);
-        artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+        artifact_fs::remove_at(&fx.attempts(), disk.snapshot_name().as_ref()).unwrap();
     }
 
     // No rootfs.
     fx.make_clone(false);
     std::fs::remove_file(fx.clone_path().join(ROOTFS)).unwrap();
     refused(&fx);
-    artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), disk.snapshot_name().as_ref()).unwrap();
 
     // Stale: the clone predates a restore that replaced instance/.
     fx.make_clone(false);
@@ -359,18 +380,18 @@ fn clones_that_cant_boot_safely_are_refused_and_leave_instance_alone() {
     btrfs::snapshot(&restored_from, &fx.sandbox, "instance".as_ref(), false).unwrap();
     refused(&fx);
     assert_eq!(
-        code(launch_source::inspect(&fx.sandbox, disk)),
+        code(launch_source::inspect(&fx.dirs(), disk)),
         tonic::Code::FailedPrecondition
     );
     assert_eq!(
-        code(commit_in(&fx.sandbox, disk, None)),
+        code(commit_in(&fx.dirs(), disk, None)),
         tonic::Code::FailedPrecondition
     );
     artifact_fs::remove_at(&fx.sandbox, "restored-from".as_ref()).unwrap();
 
     // Planted: an unrelated subvolume under the clone's name.
-    artifact_fs::remove_at(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
-    btrfs::create(&fx.snapshots(), disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), disk.snapshot_name().as_ref()).unwrap();
+    btrfs::create(&fx.attempts(), disk.snapshot_name().as_ref()).unwrap();
     std::fs::write(fx.clone_path().join(ROOTFS), b"planted").unwrap();
     refused(&fx);
     fx.remove_subvolumes();
@@ -403,7 +424,7 @@ fn a_refused_clone_leaves_the_jail_without_a_target_mount_or_descriptor() {
     let target = jail.join("rootfs.ext4");
     let bind = || {
         launch_source::bind_rootfs(
-            || launch_source::open_clone_rootfs_in(&fx.sandbox, &fx.disk),
+            || launch_source::open_clone_rootfs_in(&fx.dirs(), &fx.disk),
             &jail,
         )
     };
@@ -414,7 +435,7 @@ fn a_refused_clone_leaves_the_jail_without_a_target_mount_or_descriptor() {
         (true, tonic::Code::FailedPrecondition),
     ] {
         if plant {
-            btrfs::create(&fx.snapshots(), fx.disk.snapshot_name().as_ref()).unwrap();
+            btrfs::create(&fx.attempts(), fx.disk.snapshot_name().as_ref()).unwrap();
             std::fs::write(fx.clone_path().join(ROOTFS), b"planted").unwrap();
         }
         assert_eq!(code(bind()), refusal);
@@ -422,7 +443,7 @@ fn a_refused_clone_leaves_the_jail_without_a_target_mount_or_descriptor() {
         assert!(!mounted_at(&target));
         assert_eq!(open_under(&fx.root), Vec::<PathBuf>::new());
     }
-    artifact_fs::remove_at(&fx.snapshots(), fx.disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), fx.disk.snapshot_name().as_ref()).unwrap();
 
     // Control: a pending clone binds, and the same checks see it.
     fx.make_clone(false);
@@ -474,18 +495,21 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     let (jail, booted) = fx.boot(&clone);
     let booted = booted.unwrap();
     assert_eq!(
-        code(refuse_resident_trial_in(&fx.sandbox, booted)),
+        code(refuse_resident_trial_in(
+            &fx.sandbox,
+            Some(&fx.attempts()),
+            booted
+        )),
         tonic::Code::FailedPrecondition
     );
     let instance_rootfs = file_identity(&fx.instance(), ROOTFS).unwrap().unwrap();
-    refuse_resident_trial_in(&fx.sandbox, instance_rootfs).unwrap();
+    refuse_resident_trial_in(&fx.sandbox, Some(&fx.attempts()), instance_rootfs).unwrap();
     assert_eq!(
         code(refuse_restore_of_trial_clone(&name)),
         tonic::Code::FailedPrecondition
     );
     refuse_restore_of_trial_clone("d-operation-other").unwrap();
-    let snapshots = fx.root.join(SNAPSHOTS);
-    let snapshots_dir = File::open(&snapshots).unwrap();
+    let snapshots_dir = fx.attempts();
     assert_eq!(
         code(launch_source::refuse_trial_clones_except(
             &snapshots_dir,
@@ -496,23 +520,20 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
 
     let other = AttemptDisk::parse(SANDBOX, "0193d1f4-6a2b-7c3d-8e4f-000000000002").unwrap();
     assert_eq!(
-        code(launch_source::refuse_other_trial_clones(
-            &fx.sandbox,
-            &other
-        )),
+        code(launch_source::refuse_other_trial_clones(&fx.dirs(), &other)),
         tonic::Code::FailedPrecondition
     );
-    launch_source::refuse_other_trial_clones(&fx.sandbox, &fx.disk).unwrap();
-    launch_source::open_clone_rootfs_in(&fx.sandbox, &fx.disk).unwrap();
+    launch_source::refuse_other_trial_clones(&fx.dirs(), &fx.disk).unwrap();
+    launch_source::open_clone_rootfs_in(&fx.dirs(), &fx.disk).unwrap();
     // A second trial boots neither disk, since the config is the first's.
     let second = other.snapshot_name();
-    btrfs::snapshot(&fx.instance(), &fx.snapshots(), second.as_ref(), false).unwrap();
+    btrfs::snapshot(&fx.instance(), &fx.attempts(), second.as_ref(), false).unwrap();
     for disk in [&fx.disk, &other] {
-        let refused = launch_source::open_clone_rootfs_in(&fx.sandbox, disk);
+        let refused = launch_source::open_clone_rootfs_in(&fx.dirs(), disk);
         assert_eq!(code(refused), tonic::Code::FailedPrecondition);
     }
-    artifact_fs::remove_at(&fx.snapshots(), second.as_ref()).unwrap();
-    launch_source::prepare_pinned_clone_in(&fx.sandbox, &fx.disk, 4242).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), second.as_ref()).unwrap();
+    launch_source::prepare_pinned_clone_in(&fx.dirs(), &fx.disk, 4242).unwrap();
     let owner =
         |path: &Path| std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(path).unwrap());
     assert_eq!(owner(&fx.clone_path()), 4242);
@@ -522,14 +543,14 @@ fn a_pending_clone_is_never_captured_restored_or_joined_by_a_second_trial() {
     // Once committed, the sealed displaced copy blocks neither the next
     // attempt nor an ordinary preparation, but a restore from it would still
     // read as this attempt's commit. The VM's disk is instance/'s.
-    assert!(!commit_in(&fx.sandbox, &fx.disk, Some(booted)).unwrap());
-    refuse_resident_trial_in(&fx.sandbox, booted).unwrap();
+    assert!(!commit_in(&fx.dirs(), &fx.disk, Some(booted)).unwrap());
+    refuse_resident_trial_in(&fx.sandbox, Some(&fx.attempts()), booted).unwrap();
     assert_eq!(
         code(refuse_restore_of_trial_clone(&name)),
         tonic::Code::FailedPrecondition
     );
     launch_source::refuse_trial_clones_except(&snapshots_dir, None).unwrap();
-    launch_source::refuse_other_trial_clones(&fx.sandbox, &other).unwrap();
+    launch_source::refuse_other_trial_clones(&fx.dirs(), &other).unwrap();
     unmount(&jail);
     fx.remove_subvolumes();
 }
@@ -601,12 +622,17 @@ fn a_vm_booted_from_instance_is_captured_without_reading_snapshots() {
     let sandbox = File::open(temp.path()).unwrap();
     let instance = File::open(temp.path().join("instance")).unwrap();
     let booted = file_identity(&instance, ROOTFS).unwrap().unwrap();
-    refuse_resident_trial_in(&sandbox, booted).unwrap();
+    refuse_resident_trial_in(&sandbox, None, booted).unwrap();
     // Any other disk still needs snapshots/, so the failed lookup refuses.
     let other = file_identity(&sandbox, "other.ext4").unwrap().unwrap();
-    refuse_resident_trial_in(&sandbox, other).unwrap_err();
+    refuse_resident_trial_in(&sandbox, None, other).unwrap_err();
     // A failed jail lookup still refuses the capture before any shortcut.
-    refuse_resident_trial_at(&failing_lookup(&temp), temp.path()).unwrap_err();
+    refuse_resident_trial_at(
+        &failing_lookup(&temp),
+        &AttemptRoot::at(temp.path()),
+        &sandbox_id().to_string(),
+    )
+    .unwrap_err();
 }
 
 fn sysfs_err(_: &FileStat) -> Result<Option<ResolvedComposite>, Status> {
@@ -850,23 +876,37 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
     assert!(!exact(BootedFiles::File(io), &inst));
     assert!(!exact(wp, &inst) && wp.matches_instance_disk(&inst).unwrap());
     assert!(wp.matches_file(io) && wp.matches_file(pc));
-    refuse_resident_trial_booted(&sbx, wp).unwrap();
+    refuse_resident_trial_booted(&sbx, None, wp).unwrap();
     let wp_stale = BootedFiles::PlaintextComposite([(pc.0, pc.1 + 1), io]);
-    assert_eq!(code(refuse_resident_trial_booted(&sbx, wp_stale)), fp);
+    assert_eq!(code(refuse_resident_trial_booted(&sbx, None, wp_stale)), fp);
     let miss = root.join("missing");
-    assert_eq!(code(refuse_resident_trial_in_root(&miss, wp)), fp);
-    refuse_resident_trial_in_root(&miss, BootedFiles::File(io)).unwrap();
+    assert_eq!(
+        code(refuse_resident_trial_in_root(
+            &AttemptRoot::at(&miss),
+            SANDBOX,
+            wp
+        )),
+        fp
+    );
+    refuse_resident_trial_in_root(&AttemptRoot::at(&miss), SANDBOX, BootedFiles::File(io)).unwrap();
     assert!(!exact(BootedFiles::File(co), &clone));
     assert!(exact(cb(co, cc), &clone) && !exact(cb(co, (cc.0, cc.1 + 1)), &clone));
     let split = cb(io, cc);
-    assert_eq!(code(refuse_resident_trial_booted(&sbx, split)), fp);
+    assert_eq!(code(refuse_resident_trial_booted(&sbx, None, split)), fp);
     std::fs::write(ip.join(COW), "inst-cow").unwrap();
     let ic = fid(&inst, COW);
     std::fs::remove_dir_all(root.join(SNAPSHOTS)).unwrap();
-    assert_eq!(code(refuse_resident_trial_booted(&sbx, split)), fp);
-    assert_eq!(code(refuse_resident_trial_booted(&sbx, wp_stale)), fp);
-    assert_eq!(code(refuse_resident_trial_in_root(&miss, cb(io, ic))), fp);
-    refuse_resident_trial_booted(&sbx, cb(io, ic)).unwrap();
+    assert_eq!(code(refuse_resident_trial_booted(&sbx, None, split)), fp);
+    assert_eq!(code(refuse_resident_trial_booted(&sbx, None, wp_stale)), fp);
+    assert_eq!(
+        code(refuse_resident_trial_in_root(
+            &AttemptRoot::at(&miss),
+            SANDBOX,
+            cb(io, ic)
+        )),
+        fp
+    );
+    refuse_resident_trial_booted(&sbx, None, cb(io, ic)).unwrap();
 }
 
 #[test]
@@ -1075,10 +1115,24 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
         let cow = file_identity(&clone, COW).unwrap().unwrap();
         assert_eq!(booted, BootedFiles::Composite(Backings { origin, cow }));
         assert!(code(delete_unless_booted(&jail, &cp, |_| unreachable!())) == fp && cp.exists());
-        assert_eq!(code(refuse_resident_trial_at(&jail, &fx.root)), fp);
+        assert_eq!(
+            code(refuse_resident_trial_at(
+                &jail,
+                &fx.attempt_root,
+                &fx.disk.sandbox_id().to_string()
+            )),
+            fp
+        );
         let miss = fx.root.join("missing");
-        assert_eq!(code(refuse_resident_trial_at(&jail, &miss)), fp);
-        let rb = resident_boots_from_booted(&fx.sandbox, &fx.disk, Some(booted));
+        assert_eq!(
+            code(refuse_resident_trial_at(
+                &jail,
+                &AttemptRoot::at(&miss),
+                &fx.disk.sandbox_id().to_string()
+            )),
+            fp
+        );
+        let rb = resident_boots_from_booted(&fx.dirs(), &fx.disk, Some(booted));
         assert_eq!(code(rb), fp);
         let nm = "d-1m-20990101T000900Z";
         let other = fx.root.join(SNAPSHOTS).join(nm);
@@ -1094,4 +1148,50 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
     if let Err(payload) = res {
         std::panic::resume_unwind(payload);
     }
+}
+
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn an_attempt_clone_left_in_snapshots_blocks_new_trials_but_is_never_adopted() {
+    let Some(fx) = Fixture::new() else { return };
+    let name = fx.disk.snapshot_name();
+    // What an older node-manager left: a writable clone under snapshots/.
+    btrfs::snapshot(&fx.instance(), &fx.snapshots(), name.as_ref(), false).unwrap();
+    let legacy = artifact_fs::directory(&fx.snapshots(), name.as_ref()).unwrap();
+    let fp = tonic::Code::FailedPrecondition;
+    assert_eq!(
+        code(launch_source::refuse_other_trial_clones(
+            &fx.dirs(),
+            &fx.disk
+        )),
+        fp
+    );
+    assert_eq!(
+        code(launch_source::refuse_pending_trial_at(
+            &fx.root.join(SNAPSHOTS)
+        )),
+        fp
+    );
+    // Attempt operations never adopt it, nor report it absent: it has to be
+    // drained before the upgrade.
+    assert_eq!(code(launch_source::inspect(&fx.dirs(), &fx.disk)), fp);
+    assert_eq!(code(commit_in(&fx.dirs(), &fx.disk, None)), fp);
+    assert!(!btrfs::is_readonly(&legacy).unwrap(), "left as it was");
+    // Rollback and instance restore wait for it while it's writable, and
+    // pass once it's sealed.
+    let id = fx.disk.sandbox_id().to_string();
+    let replace = || {
+        launch_source::refuse_instance_replacement_during_trial(&fx.attempt_root, &fx.sandbox, &id)
+    };
+    assert_eq!(code(replace()), fp);
+    artifact_fs::set_readonly(&fx.root.join(SNAPSHOTS).join(&name), true).unwrap();
+    replace().unwrap();
+    assert!(
+        launch_source::same_subvolume(
+            &fx.instance(),
+            &trusted_paths::open_directory(&fx.root.join("instance")).unwrap()
+        )
+        .unwrap()
+    );
+    fx.remove_subvolumes();
 }

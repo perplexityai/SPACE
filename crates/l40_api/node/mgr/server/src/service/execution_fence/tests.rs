@@ -467,3 +467,101 @@ async fn canonical_artifact_rpcs_reject_missing_or_superseded_execution_before_h
             .contains(&scope.to_string())
     );
 }
+
+/// A stopped trial's clone keeps `instance/` from being created, received,
+/// deleted or materialized over (each passes `instance_target_root` first),
+/// with or without the sandbox's cache directory, and is kept. Without a
+/// trial, the same calls work as before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root and the disposable /space/cache fixture"]
+async fn instance_mutations_refuse_a_pending_trial_and_keep_it() {
+    use super::attempt_namespace::AttemptRoot;
+    use crate::proto::{
+        BtrfsCreateSandboxInstanceRequest as Create, BtrfsDeleteSandboxInstanceRequest as Delete,
+    };
+    use pplx_space_node_mgr_client::execution_fence::InstanceTarget;
+    if crate::device_backing::tests::cache_fixture_dir().is_none() {
+        return;
+    }
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+    let (id, attempt) = (SandboxId::new(), SandboxActivationAttemptId::new());
+    let sandbox = id.to_string();
+    let fence = ExecutionFence::new(attempt, None);
+    service.pool.bind_execution(&sandbox, fence).unwrap();
+    let root = AttemptRoot::node();
+    let instance = root.sandbox_dir(&id).join("instance");
+    std::fs::create_dir_all(&instance).unwrap();
+    let attempts = root.create(&id).unwrap().attempts.unwrap();
+    let name = super::launch_source::AttemptDisk::parse(&sandbox, &attempt.to_string()).unwrap();
+    let clone = root.attempt_path(&id, &name.snapshot_name());
+    crate::btrfs::create(&attempts, clone.file_name().unwrap()).unwrap();
+    fn request<T>(payload: T) -> Request<T> {
+        let mut request = Request::new(payload);
+        let peer = pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None);
+        request.extensions_mut().insert(peer);
+        request
+    }
+    let target = || Some(InstanceTarget::Execution(fence).into());
+    let (create, delete) = (
+        || Create {
+            sandbox_id: sandbox.clone(),
+            target: target(),
+        },
+        || Delete {
+            sandbox_id: sandbox.clone(),
+            target: target(),
+        },
+    );
+    for with_directory in [true, false] {
+        if !with_directory {
+            std::fs::remove_dir_all(root.sandbox_dir(&id)).unwrap();
+        }
+        let receive = crate::proto::BtrfsReceiveInstanceRequest {
+            sandbox_id: sandbox.clone(),
+            target: target(),
+            template_name: "test".into(),
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+            environment_build: None,
+        };
+        for result in [
+            service
+                .instance_target_root(&sandbox, InstanceTarget::Execution(fence))
+                .await
+                .map(|_| ()),
+            service
+                .btrfs_create_sandbox_instance(request(create()))
+                .await
+                .map(|_| ()),
+            service
+                .btrfs_receive_instance(request(receive))
+                .await
+                .map(|_| ()),
+            service
+                .btrfs_delete_sandbox_instance(request(delete()))
+                .await
+                .map(|_| ()),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+            assert!(error.message().contains("still pending"), "{error}");
+        }
+        assert!(clone.is_dir());
+        assert_eq!(instance.is_dir(), with_directory);
+    }
+    super::artifact_fs::remove_at(&attempts, clone.file_name().unwrap()).unwrap();
+    std::fs::create_dir_all(root.sandbox_dir(&id)).unwrap();
+    super::attempt_namespace::remove_sandbox(&root, &id).unwrap();
+    // No trial: the instance is made and deleted as before.
+    service
+        .btrfs_create_sandbox_instance(request(create()))
+        .await
+        .unwrap();
+    assert!(instance.is_dir());
+    service
+        .btrfs_delete_sandbox_instance(request(delete()))
+        .await
+        .unwrap();
+    assert!(!instance.exists());
+    std::fs::remove_dir_all(root.sandbox_dir(&id)).unwrap();
+}

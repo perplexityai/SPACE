@@ -420,8 +420,14 @@ impl CleanupNode {
     /// touching host artifacts or a real supervisor. The pool records
     /// node-status marks, so allocation never dials node-ctl.
     async fn leased() -> Self {
+        Self::leased_with(Default::default()).await
+    }
+
+    async fn leased_with(
+        script: crate::runtime_supervisor_client::tests::SupervisorScript,
+    ) -> Self {
         let (supervisor_socket, client, supervisor) =
-            crate::runtime_supervisor_client::tests::scripted_client(Default::default()).await;
+            crate::runtime_supervisor_client::tests::scripted_client(script).await;
         let mut service = crate::service::tests::service_tests::service_for_unit_tests().await;
         service.runtime_supervisor = client;
         // A second ready slot lets a replacement lease be granted mid-cleanup.
@@ -1024,4 +1030,85 @@ fn cgroup_only_inspect_reports_each_jailer_cgroup_file_in_its_own_field() {
             ..Default::default()
         }
     );
+}
+
+/// Through the real cleanup, on the node's own cache root: a level holding
+/// a newer node-manager's record, one that can't be trusted, or one with a
+/// mounted disk keeps the sandbox's instance and the level and stops
+/// nothing; a plain level is removed with the instance, as before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root and the disposable /space/cache fixture"]
+async fn cleanup_keeps_the_instance_when_the_attempt_level_is_refused() {
+    use super::attempt_namespace::AttemptRoot;
+    use nix::mount::{MntFlags, MsFlags, mount, umount2};
+    use std::os::unix::fs::PermissionsExt;
+    let Some(fixture) = crate::device_backing::tests::cache_fixture_dir() else {
+        return;
+    };
+    let elsewhere = tempfile::tempdir_in(&fixture).unwrap();
+    for case in ["record", "untrusted", "mounted", "plain"] {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let node =
+            CleanupNode::leased_with(crate::runtime_supervisor_client::tests::SupervisorScript {
+                stop_runtime: Some(Arc::new({
+                    let stops = stops.clone();
+                    move |_| {
+                        stops.fetch_add(1, Ordering::SeqCst);
+                        Ok(Default::default())
+                    }
+                })),
+                ..Default::default()
+            })
+            .await;
+        let root = AttemptRoot::node();
+        let instance = root.sandbox_dir(&node.sandbox_id).join("instance");
+        std::fs::create_dir_all(&instance).unwrap();
+        root.create(&node.sandbox_id).unwrap();
+        let disk = root.attempt_path(&node.sandbox_id, "d");
+        let level = disk.parent().unwrap().to_path_buf();
+        std::fs::create_dir(&disk).unwrap();
+        let mode = |mode| std::fs::set_permissions(&level, std::fs::Permissions::from_mode(mode));
+        match case {
+            "record" => std::fs::write(level.join(".owner-d"), b"").unwrap(),
+            "untrusted" => mode(0o755).unwrap(),
+            "mounted" => mount(
+                Some(elsewhere.path()),
+                &disk,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap(),
+            _ => {}
+        }
+        let result = node.cleanup(node.request(), None).await;
+        if case == "mounted" {
+            umount2(&disk, MntFlags::MNT_DETACH).unwrap();
+        }
+        if case == "plain" {
+            result.unwrap();
+            assert!(!instance.exists());
+            assert!(!level.exists());
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {error}"
+            );
+            assert_eq!(stops.load(Ordering::SeqCst), 0, "{case}");
+            assert!(instance.is_dir(), "{case}");
+            assert!(disk.is_dir(), "{case}");
+            assert_eq!(node.bound_execution(), Some(node.fence), "{case}");
+            mode(0o700).unwrap();
+            if case == "record" {
+                std::fs::remove_file(level.join(".owner-d")).unwrap();
+            }
+            super::attempt_namespace::remove_sandbox(&root, &node.sandbox_id).unwrap();
+            std::fs::remove_dir_all(root.sandbox_dir(&node.sandbox_id)).unwrap();
+        }
+        node.stop().await;
+    }
 }

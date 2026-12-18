@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -5,17 +6,20 @@ use super::*;
 use crate::service::artifact_fs::btrfs;
 use crate::service::commit_exchange::commit_in;
 use crate::service::commit_exchange::file_identity;
+use crate::service::trusted_paths;
 
 const ROOTFS: &str = "rootfs.ext4";
 const SANDBOX: &str = "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f";
 const ATTEMPT: &str = "0193d1f4-6a2b-7c3d-8e4f-000000000001";
 
-/// A disposable sandbox directory on real btrfs whose `instance/` holds E0.
-/// `None` unless opted in.
+/// A disposable cache on real btrfs laid out as on a node, whose sandbox's
+/// `instance/` holds E0 and whose attempt namespace is ready. `None` unless
+/// opted in.
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
     sandbox: File,
+    attempt_root: AttemptRoot,
     disk: AttemptDisk,
 }
 
@@ -23,18 +27,35 @@ impl Fixture {
     fn new() -> Option<Self> {
         let root = crate::device_backing::tests::btrfs_fixture_dir()?;
         let temp = tempfile::tempdir_in(root).unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let root = top.join("firecracker/sandboxes").join(SANDBOX);
+        std::fs::create_dir_all(&root).unwrap();
+        let attempt_root = AttemptRoot::at(&top);
         let sandbox = trusted_paths::open_directory(&root).unwrap();
         btrfs::create(&sandbox, "instance".as_ref()).unwrap();
         std::fs::write(root.join("instance").join(ROOTFS), b"E0").unwrap();
         std::fs::create_dir(root.join("snapshots")).unwrap();
         let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+        attempt_root.create(disk.sandbox_id()).unwrap();
         Some(Self {
             _temp: temp,
             root,
             sandbox,
+            attempt_root,
             disk,
         })
+    }
+
+    fn dirs(&self) -> AttemptDirs {
+        self.attempt_root.open(self.disk.sandbox_id()).unwrap()
+    }
+
+    fn attempts(&self) -> File {
+        self.dirs().attempts.unwrap()
+    }
+
+    fn attempts_path(&self) -> PathBuf {
+        self.attempt_root.attempt_path(self.disk.sandbox_id(), "")
     }
 
     fn dir(&self, path: &str) -> File {
@@ -42,7 +63,7 @@ impl Fixture {
     }
 
     fn clone_path(&self) -> PathBuf {
-        self.root.join("snapshots").join(self.disk.snapshot_name())
+        self.attempts_path().join(self.disk.snapshot_name())
     }
 
     /// A writable clone of `instance/`, as CreateBtrfsSnapshot makes it,
@@ -51,13 +72,14 @@ impl Fixture {
         let name = self.disk.snapshot_name();
         btrfs::snapshot(
             &self.dir("instance"),
-            &self.dir("snapshots"),
+            &self.attempts(),
             name.as_ref(),
             false,
         )
         .unwrap();
         std::fs::write(self.clone_path().join(ROOTFS), b"E1").unwrap();
-        file_identity(&self.dir(&format!("snapshots/{name}")), ROOTFS).unwrap()
+        let clone = trusted_paths::open_directory(&self.clone_path()).unwrap();
+        file_identity(&clone, ROOTFS).unwrap()
     }
 
     fn sibling(&self, name: &str) -> PathBuf {
@@ -72,13 +94,14 @@ impl Fixture {
     }
 
     fn discard(&self, booted: Option<FileIdentity>) -> Result<bool, Status> {
-        discard_in(&self.sandbox, &self.disk, booted, false)
+        discard_in(&self.dirs(), &self.disk, booted, false)
     }
 
     fn remove_subvolumes(&self) {
-        let snapshots = self.dir("snapshots");
-        for name in artifact_fs::entries(&snapshots).unwrap() {
-            artifact_fs::remove_at(&snapshots, &name).unwrap();
+        for parent in [self.dir("snapshots"), self.attempts()] {
+            for name in artifact_fs::entries(&parent).unwrap() {
+                artifact_fs::remove_at(&parent, &name).unwrap();
+            }
         }
         artifact_fs::remove_at(&self.sandbox, "instance".as_ref()).unwrap();
     }
@@ -107,7 +130,7 @@ fn refused(result: Result<bool, Status>, state: &str) {
 fn a_delayed_or_replayed_discard_after_commit_keeps_the_displaced_original() {
     let Some(fx) = Fixture::new() else { return };
     let booted = fx.make_clone();
-    assert!(!commit_in(&fx.sandbox, &fx.disk, booted).unwrap());
+    assert!(!commit_in(&fx.dirs(), &fx.disk, booted).unwrap());
     // The clone's name now holds E0, and instance/ is E1.
     for booted in [booted, None, booted] {
         refused(fx.discard(booted), "COMMITTED");
@@ -127,7 +150,7 @@ fn a_discard_before_commit_removes_only_the_clone_and_wins_the_race() {
     assert!(!fx.clone_path().exists());
     assert_eq!(bytes(&fx.root.join("instance")), b"E0");
     assert_eq!(bytes(&spare), b"E0");
-    let late = commit_in(&fx.sandbox, &fx.disk, booted).unwrap_err();
+    let late = commit_in(&fx.dirs(), &fx.disk, booted).unwrap_err();
     assert_eq!(late.code(), tonic::Code::NotFound, "{late}");
     assert!(!fx.discard(None).unwrap());
     assert_eq!(bytes(&spare), b"E0");
@@ -139,7 +162,7 @@ fn a_discard_before_commit_removes_only_the_clone_and_wins_the_race() {
 fn an_exchanged_but_unsealed_commit_isnt_discarded() {
     let Some(fx) = Fixture::new() else { return };
     let booted = fx.make_clone();
-    commit_in(&fx.sandbox, &fx.disk, booted).unwrap();
+    commit_in(&fx.dirs(), &fx.disk, booted).unwrap();
     // A crash between the exchange and the seal leaves the original writable.
     btrfs::set_readonly(
         &trusted_paths::open_directory(&fx.clone_path()).unwrap(),
@@ -159,7 +182,7 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     let booted = fx.make_clone();
     refused(fx.discard(booted), "PENDING_BOOTED");
     // A live VM must be proven to run from instance/.
-    let live = |booted| discard_in(&fx.sandbox, &fx.disk, booted, true);
+    let live = |booted| discard_in(&fx.dirs(), &fx.disk, booted, true);
     refused(live(None), "RUNNING");
     refused(
         live(file_identity(&fx.sandbox, "snapshots").unwrap()),
@@ -175,9 +198,9 @@ fn a_booted_unrelated_or_encrypted_clone_is_refused_unchanged() {
     std::fs::write(fx.clone_path().join("cow.luks"), b"header").unwrap();
     refused(fx.discard(None), "ENCRYPTED");
     assert!(fx.clone_path().join("cow.luks").exists());
-    artifact_fs::remove_at(&fx.dir("snapshots"), fx.disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), fx.disk.snapshot_name().as_ref()).unwrap();
     // A subvolume planted under the name isn't this instance's clone.
-    btrfs::create(&fx.dir("snapshots"), fx.disk.snapshot_name().as_ref()).unwrap();
+    btrfs::create(&fx.attempts(), fx.disk.snapshot_name().as_ref()).unwrap();
     std::fs::write(fx.clone_path().join(ROOTFS), b"other").unwrap();
     refused(fx.discard(None), "UNPROVEN");
     assert_eq!(bytes(&fx.clone_path()), b"other");
@@ -214,13 +237,21 @@ fn the_handler_path_refuses_a_clone_bound_into_the_jail() {
     )
     .unwrap();
     let bind = Bind(&bound);
-    let result = discard_at(&fx.root, &jail, &fx.disk, not_live);
+    let result = discard_at(&fx.attempt_root, &jail, &fx.disk, not_live);
     drop(bind);
     refused(result, "PENDING_BOOTED");
     assert_eq!(bytes(&fx.clone_path()), b"E1");
     // Once the jail lets go, the same path discards it.
-    assert!(discard_at(&fx.root, &jail, &fx.disk, not_live).unwrap());
-    assert!(!discard_at(&fx.root.join("gone"), &jail, &fx.disk, not_live).unwrap());
+    assert!(discard_at(&fx.attempt_root, &jail, &fx.disk, not_live).unwrap());
+    assert!(
+        !discard_at(
+            &AttemptRoot::at(&fx.root.join("gone")),
+            &jail,
+            &fx.disk,
+            not_live
+        )
+        .unwrap()
+    );
     fx.remove_subvolumes();
 }
 
@@ -261,14 +292,15 @@ async fn a_discard_needs_a_fence_and_is_refused_as_busy_during_other_artifact_wo
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn a_read_only_stand_in_or_a_nested_subvolume_is_refused_unchanged() {
     let Some(fx) = Fixture::new() else { return };
-    // An ordinary snapshot moved under the attempt's name isn't its clone.
-    fx.sibling(&fx.disk.snapshot_name());
+    // A read-only snapshot under the attempt's name isn't its clone.
+    let name = fx.disk.snapshot_name();
+    btrfs::snapshot(&fx.dir("instance"), &fx.attempts(), name.as_ref(), true).unwrap();
     refused(fx.discard(None), "READONLY");
     assert_eq!(bytes(&fx.clone_path()), b"E0");
-    artifact_fs::remove_at(&fx.dir("snapshots"), fx.disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&fx.attempts(), fx.disk.snapshot_name().as_ref()).unwrap();
     fx.make_clone();
     btrfs::create(
-        &fx.dir(&format!("snapshots/{}", fx.disk.snapshot_name())),
+        &trusted_paths::open_directory(&fx.clone_path()).unwrap(),
         "inner".as_ref(),
     )
     .unwrap();
@@ -285,15 +317,15 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
     let Some(fx) = Fixture::new() else { return };
     let clone = fx.make_clone().unwrap();
     let inst = file_identity(&fx.dir("instance"), ROOTFS).unwrap().unwrap();
-    let call = |b| discard_in_booted(&fx.sandbox, &fx.disk, || Ok(Some(b)), || Ok(true));
+    let call = |b| discard_in_booted(&fx.dirs(), &fx.disk, || Ok(Some(b)), || Ok(true));
     let comp = |origin, cow| BootedFiles::Composite(Backings { origin, cow });
     refused(call(comp(inst, clone)), "PENDING_BOOTED");
     let other = [1, 2, 3].into_iter().find(|&d| d != inst.0 && d != clone.0);
     refused(call(comp(inst, (other.unwrap(), 1))), "RUNNING");
     let err = || Err(Status::failed_precondition("sysfs unavailable"));
-    let res = discard_in_booted(&fx.sandbox, &fx.disk, err, || Ok(false));
+    let res = discard_in_booted(&fx.dirs(), &fx.disk, err, || Ok(false));
     refused(res, "UNPROVEN");
-    assert!(discard_in(&fx.sandbox, &fx.disk, Some(inst), true).unwrap());
+    assert!(discard_in(&fx.dirs(), &fx.disk, Some(inst), true).unwrap());
     assert!(!fx.clone_path().exists());
     assert_eq!(bytes(&fx.root.join("instance")), b"E0");
     fx.remove_subvolumes();
@@ -303,13 +335,35 @@ fn a_live_vm_proven_on_instance_doesnt_block_the_discard() {
 fn an_absent_attempt_on_a_non_btrfs_cache_is_a_clean_no_op() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let sandbox = File::open(&root).unwrap();
+    let dirs = || AttemptDirs {
+        sandbox: File::open(&root).unwrap(),
+        attempts: None,
+    };
     let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
-    assert!(!discard_in(&sandbox, &disk, None, true).unwrap());
+    assert!(!discard_in(&dirs(), &disk, None, true).unwrap());
     std::fs::create_dir(root.join("snapshots")).unwrap();
-    assert!(!discard_in(&sandbox, &disk, None, false).unwrap());
+    assert!(!discard_in(&dirs(), &disk, None, false).unwrap());
     let (bad_jail, gone) = (root.join("bad-jail"), root.join("gone"));
     std::fs::write(&bad_jail, "").unwrap();
-    assert!(!discard_at(&root, &bad_jail, &disk, || unreachable!()).unwrap());
-    assert!(!discard_at(&gone, &bad_jail, &disk, || unreachable!()).unwrap());
+    assert!(!discard_at(&AttemptRoot::at(&root), &bad_jail, &disk, || unreachable!()).unwrap());
+    assert!(!discard_at(&AttemptRoot::at(&gone), &bad_jail, &disk, || unreachable!()).unwrap());
+}
+
+#[test]
+fn a_disk_left_after_its_sandbox_directory_moves_isnt_discarded_as_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let sandboxes = top.join("firecracker/sandboxes");
+    std::fs::create_dir_all(sandboxes.join(SANDBOX)).unwrap();
+    let root = AttemptRoot::at(&top);
+    let disk = AttemptDisk::parse(SANDBOX, ATTEMPT).unwrap();
+    root.create(disk.sandbox_id()).unwrap();
+    std::fs::create_dir(root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())).unwrap();
+    std::fs::rename(sandboxes.join(SANDBOX), sandboxes.join("moved")).unwrap();
+    let error = discard_at(&root, &top.join("jail"), &disk, || Ok(false)).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(
+        root.attempt_path(disk.sandbox_id(), &disk.snapshot_name())
+            .exists()
+    );
 }

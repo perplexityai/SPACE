@@ -29,6 +29,9 @@ pub mod paths {
     pub const SANDBOX_RUN_DIR: &str = "/space/run/firecracker/sandboxes";
     /// Per-sandbox Firecracker cache directory root.
     pub const SANDBOX_CACHE_DIR: &str = "/space/cache/firecracker/sandboxes";
+    /// node-manager's private namespace for attempt disks, a root-owned
+    /// `0700` directory in [`FIRECRACKER_CACHE_DIR`] that only it may enter.
+    pub const NODE_MANAGER_ATTEMPT_DIR_NAME: &str = ".node-mgr-attempts";
     /// Reserved staging directory for cross-sandbox durable artifact copies.
     pub const FORK_COPY_STAGING_DIR_NAME: &str = ".fork-copies";
     /// Firecracker jail directory root.

@@ -2,18 +2,20 @@
 //! lineage check and the delete run as one operation under the same exclusion
 //! as `CommitAttemptDisk`, so a discard delivered or retried after a commit is
 //! refused rather than deleting the displaced original that now holds the
-//! clone's name. Retiring that original stays with `DeleteBtrfsSnapshot`.
+//! clone's name. That original now sits in node-manager's attempt namespace,
+//! which only that sandbox's cleanup removes so far.
 use std::fs::File;
 use std::path::Path;
 
 use pplx_space_sandbox_model::sandbox_storage::DiskFile;
 use tonic::{Request, Response, Status};
 
+use super::attempt_namespace::{AttemptDirs, AttemptRoot};
 #[cfg(test)]
 use super::commit_exchange::FileIdentity;
 use super::commit_exchange::{BootedFiles, booted_files_at};
 use super::launch_source::{self, AttemptDisk, AttemptDiskState};
-use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs, trusted_paths};
+use super::{ALLOW_NODE_ADMIN_OR_SBXMGR, NodeManagerService, artifact_fs};
 use crate::clone_cleanup::{CloneDisposalError, commit_transaction, destroy_pinned_subvolume};
 use crate::proto::{DiscardAttemptDiskRequest, DiscardAttemptDiskResponse};
 
@@ -32,13 +34,13 @@ fn refuse(state: &str, name: &str, why: &str) -> Status {
 
 #[cfg(test)]
 pub(super) fn discard_in(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     booted: Option<FileIdentity>,
     live: bool,
 ) -> Result<bool, Status> {
     let f = || Ok(booted.map(BootedFiles::File));
-    discard_in_booted(sandbox, disk, f, || Ok(live))
+    discard_in_booted(dirs, disk, f, || Ok(live))
 }
 
 /// Delete `disk`'s clone if it's a writable snapshot of the current
@@ -48,13 +50,14 @@ pub(super) fn discard_in(
 /// by ID through the descriptor lineage was proved on, so a name swapped in
 /// meanwhile is never the one deleted.
 fn discard_in_booted(
-    sandbox: &File,
+    dirs: &AttemptDirs,
     disk: &AttemptDisk,
     booted: impl FnOnce() -> Result<Option<BootedFiles>, Status>,
     live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
     let name = disk.snapshot_name();
-    let Some((_, instance, clone)) = launch_source::open_parts(sandbox, &name)? else {
+    let sandbox = &dirs.sandbox;
+    let Some((_, instance, clone)) = launch_source::open_parts(dirs, &name)? else {
         // A retry after a crash may find a delete that isn't committed yet.
         if artifact_fs::btrfs::is_on_btrfs(sandbox).map_err(artifact_fs::error)? {
             commit_transaction(sandbox).map_err(uncommitted)?;
@@ -132,13 +135,13 @@ fn discard_in_booted(
 /// exist, then inspect `jail_root` and whether a VM is `live` before discarding.
 /// A missing sandbox or already-removed clone is an idempotent no-op.
 fn discard_at(
-    sandbox_dir: &Path,
+    root: &AttemptRoot,
     jail_root: &Path,
     disk: &AttemptDisk,
     live: impl FnOnce() -> Result<bool, Status>,
 ) -> Result<bool, Status> {
-    match trusted_paths::open_directory(sandbox_dir) {
-        Ok(sandbox) => discard_in_booted(&sandbox, disk, || booted_files_at(jail_root), live),
+    match root.open(disk.sandbox_id()) {
+        Ok(dirs) => discard_in_booted(&dirs, disk, || booted_files_at(jail_root), live),
         Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
         Err(error) => Err(error),
     }
@@ -170,8 +173,7 @@ impl NodeManagerService {
                     let live = || {
                         Ok(super::runtime::firecracker_before_jail_rebuild(&sandbox_id)?.is_some())
                     };
-                    let was_present =
-                        discard_at(disk.sandbox_dir().as_ref(), &jail_root, &disk, live)?;
+                    let was_present = discard_at(&AttemptRoot::node(), &jail_root, &disk, live)?;
                     Ok(Response::new(DiscardAttemptDiskResponse { was_present }))
                 })
                 .await

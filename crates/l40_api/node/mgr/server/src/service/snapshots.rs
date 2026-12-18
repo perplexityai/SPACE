@@ -58,25 +58,26 @@ fn capture_instance_snapshot(
     writable: bool,
     encrypted: bool,
     resident_trial: impl FnOnce() -> Result<(), Status>,
+    attempt_parent: impl FnOnce() -> Result<super::attempt_namespace::AttemptDirs, Status>,
 ) -> Result<(), Status> {
     // A pending trial's VM writes its clone, so instance/ would miss them.
     resident_trial()?;
     let attempt = super::launch_source::is_attempt_name(name);
+    // A read-only attempt clone could never launch or be discarded, and its
+    // name couldn't be captured again, so it's refused before anything is made.
+    if attempt && !writable {
+        return Err(Status::failed_precondition(
+            "an attempt disk is captured writable",
+        ));
+    }
     super::attempt_disk_gate::refuse_encrypted_clone(attempt, encrypted)?;
-    // The caller's probe reads only cow.luks; a pool disk's cow.plain is
-    // refused here too, matching the launch-side check.
-    let markers = if attempt {
-        super::launch_source::ENCRYPTED_DISK_FILES.as_slice()
-    } else {
-        &[]
-    };
-    for file in markers {
-        let marked = match std::fs::symlink_metadata(instance_dir.join(file)) {
-            Ok(_) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(super::artifact_fs::error(error)),
-        };
-        super::attempt_disk_gate::refuse_encrypted_clone(attempt, marked)?;
+    if attempt {
+        // Refused before the namespace is touched, then checked again on the
+        // pinned source.
+        refuse_encrypted_markers(|file| {
+            nix::sys::stat::lstat(&instance_dir.join(file)).map(|_| ())
+        })?;
+        return capture_attempt(instance_dir, name, attempt_parent()?);
     }
     if !instance_dir.exists() {
         return Err(Status::not_found(format!(
@@ -94,6 +95,64 @@ fn capture_instance_snapshot(
         return capture_encrypted_instance(&source, &snapshots, name, writable);
     }
     super::artifact_fs::btrfs::snapshot(&source, &snapshots, name, !writable)
+        .map_err(super::artifact_fs::error)
+}
+
+/// The caller's probe reads only cow.luks; a pool disk's cow.plain is refused
+/// here too, matching the launch-side check.
+fn refuse_encrypted_markers(stat: impl Fn(&str) -> nix::Result<()>) -> Result<(), Status> {
+    for file in super::launch_source::ENCRYPTED_DISK_FILES {
+        let marked = match stat(file) {
+            Ok(()) => true,
+            Err(nix::errno::Errno::ENOENT) => false,
+            Err(error) => return Err(super::artifact_fs::error(std::io::Error::from(error))),
+        };
+        super::attempt_disk_gate::refuse_encrypted_clone(true, marked)?;
+    }
+    Ok(())
+}
+
+/// An attempt clone goes only to node-manager's private namespace, never to
+/// the cache peers' snapshots/. Its source is pinned under the verified
+/// sandbox directory once, so the instance that's checked, prepared and
+/// cloned is one directory. It's plaintext: encryption was refused.
+fn capture_attempt(
+    instance_dir: &Path,
+    name: &std::ffi::OsStr,
+    dirs: super::attempt_namespace::AttemptDirs,
+) -> Result<(), Status> {
+    let attempts = dirs
+        .attempts
+        .ok_or_else(|| Status::internal("attempt namespace wasn't created"))?;
+    let source = match super::artifact_fs::directory(&dirs.sandbox, "instance".as_ref()) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Status::not_found(format!(
+                "instance dir not found: {}",
+                instance_dir.display()
+            )));
+        }
+        Err(error) => return Err(super::artifact_fs::error(error)),
+    };
+    refuse_encrypted_markers(|file| {
+        nix::sys::stat::fstatat(&source, file, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW).map(|_| ())
+    })?;
+    let same = |path: &Path| -> Result<bool, Status> {
+        let pinned = source.metadata().map_err(super::artifact_fs::error)?;
+        let named = super::trusted_paths::open_directory(path)?
+            .metadata()
+            .map_err(super::artifact_fs::error)?;
+        Ok(pinned.dev() == named.dev() && pinned.ino() == named.ino())
+    };
+    // The request's path must name the pinned source; everything after works
+    // on the pinned descriptor.
+    if !same(instance_dir)? {
+        return Err(Status::failed_precondition(
+            "instance/ isn't the verified sandbox's instance",
+        ));
+    }
+    super::trusted_paths::export_directory_permissions(&source, Some(gids::SPACE_CACHE_RW))?;
+    super::artifact_fs::btrfs::snapshot(&source, &attempts, name, false)
         .map_err(super::artifact_fs::error)
 }
 
@@ -1108,6 +1167,7 @@ impl NodeManagerService {
         // refuses the capture.
         self.attempt_disk_gate.require_open(attempt)?;
         let create_id = req.sandbox_id.clone();
+        let create_sandbox = sandbox_id;
         let capture = self.off_runtime("create btrfs snapshot", move || {
             let name = Path::new(&snapshot_path)
                 .file_name()
@@ -1115,6 +1175,23 @@ impl NodeManagerService {
             super::attempt_disk_gate::refuse_live_clone(name, || {
                 Ok(super::runtime::firecracker_before_jail_rebuild(&create_id)?.is_some())
             })?;
+            if attempt {
+                // The namespace is keyed by the canonical id, so an attempt
+                // capture requires it.
+                super::trusted_paths::canonical_sandbox_id(&create_id)?;
+                // A writable trial left in snapshots/ by an older
+                // node-manager blocks new ones, as it does preparation.
+                // Checked before the source's permissions are prepared.
+                super::launch_source::refuse_pending_trial_at(Path::new(&snapshots_dir))?;
+                super::launch_source::refuse_legacy_name_at(Path::new(&snapshots_dir), name)?;
+                // So does another trial in the namespace; a retry of this one
+                // passes.
+                super::launch_source::refuse_other_trial_in(
+                    &super::attempt_namespace::AttemptRoot::node(),
+                    &create_sandbox,
+                    &name.to_string_lossy(),
+                )?;
+            }
             capture_instance_snapshot(
                 Path::new(&instance_dir),
                 Path::new(&snapshots_dir),
@@ -1124,9 +1201,11 @@ impl NodeManagerService {
                 || {
                     super::commit_exchange::refuse_resident_trial_at(
                         &pplx_space_host_layout::paths::jail_root(&create_id),
-                        Path::new(&format!("{CACHE_DIR}/{create_id}")),
+                        &super::attempt_namespace::AttemptRoot::node(),
+                        &create_id,
                     )
                 },
+                || super::attempt_namespace::AttemptRoot::node().create(&create_sandbox),
             )?;
             Ok(Response::new(CreateBtrfsSnapshotResponse {}))
         });
@@ -1339,6 +1418,11 @@ impl NodeManagerService {
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
             super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
+            super::launch_source::refuse_instance_replacement_during_trial(
+                &super::attempt_namespace::AttemptRoot::node(),
+                &sandbox,
+                &sandbox_id,
+            )?;
             restore_instance_snapshot_in(
                 &sandbox,
                 &snapshot_name,
@@ -1435,6 +1519,11 @@ impl NodeManagerService {
                 "{CACHE_DIR}/{sandbox_id}"
             )))?;
             super::commit_exchange::refuse_restore_of_trial_clone(&snapshot_name)?;
+            super::launch_source::refuse_instance_replacement_during_trial(
+                &super::attempt_namespace::AttemptRoot::node(),
+                &sandbox,
+                &sandbox_id,
+            )?;
             // An upgrade's preserved copy of a staged encrypted checkpoint holds
             // only its COW.
             restore_instance_snapshot_in(

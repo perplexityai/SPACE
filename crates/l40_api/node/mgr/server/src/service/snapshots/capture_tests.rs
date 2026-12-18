@@ -2,16 +2,15 @@ use super::*;
 
 /// [`capture_instance_snapshot`] with no trial VM resident.
 fn capture_idle(i: &Path, s: &Path, n: &std::ffi::OsStr, w: bool, e: bool) -> Result<(), Status> {
-    capture_instance_snapshot(i, s, n, w, e, || Ok(()))
+    capture_instance_snapshot(i, s, n, w, e, || Ok(()), || unreachable!())
 }
 
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn encrypted_capture_publishes_only_the_copy_permissions() {
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+    let Some(root) = crate::device_backing::tests::btrfs_fixture_dir() else {
         return;
     };
-    assert!(nix::unistd::geteuid().is_root());
     let fixture = tempfile::tempdir_in(root).unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let parent = super::super::trusted_paths::open_directory(&root).unwrap();
@@ -102,8 +101,130 @@ fn a_disk_checkpoint_is_refused_while_a_trial_vm_runs() {
     let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
     std::fs::create_dir(&instance).unwrap();
     let trial = || Err(Status::failed_precondition("trial"));
-    let refused =
-        capture_instance_snapshot(&instance, &snapshots, "d".as_ref(), false, false, trial);
+    let refused = capture_instance_snapshot(
+        &instance,
+        &snapshots,
+        "d".as_ref(),
+        false,
+        false,
+        trial,
+        || unreachable!(),
+    );
     assert_eq!(refused.unwrap_err().message(), "trial");
     assert!(!snapshots.exists(), "nothing was created or published");
+}
+
+#[test]
+fn a_read_only_attempt_capture_is_refused_before_anything_is_made() {
+    use super::super::launch_source::AttemptDisk;
+    let temp = tempfile::tempdir().unwrap();
+    let (instance, snapshots) = (temp.path().join("instance"), temp.path().join("snapshots"));
+    std::fs::create_dir(&instance).unwrap();
+    let name = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap()
+    .snapshot_name();
+    let refused = capture_idle(&instance, &snapshots, name.as_ref(), false, false).unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(!snapshots.exists(), "nothing was created or published");
+}
+
+/// A plaintext attempt capture goes only to the private namespace, so the
+/// cache peers' `snapshots/` never holds or publishes its name.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+fn an_attempt_capture_lands_only_in_the_private_namespace() {
+    use super::super::attempt_namespace::AttemptRoot;
+    use super::super::launch_source::{self, AttemptDisk, AttemptDiskState};
+    let Some(root) = crate::device_backing::tests::btrfs_fixture_dir() else {
+        return;
+    };
+    let fixture = tempfile::tempdir_in(root).unwrap();
+    let top = fixture.path().canonicalize().unwrap();
+    let disk = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap();
+    let sandbox_dir = top
+        .join("firecracker/sandboxes")
+        .join(disk.sandbox_id().to_string());
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let sandbox = super::super::trusted_paths::open_directory(&sandbox_dir).unwrap();
+    crate::btrfs::create(&sandbox, "instance".as_ref()).unwrap();
+    std::fs::write(sandbox_dir.join("instance/rootfs.ext4"), b"E0").unwrap();
+    let attempts = AttemptRoot::at(&top);
+    let name = disk.snapshot_name();
+    let snapshots = sandbox_dir.join("snapshots");
+    capture_instance_snapshot(
+        &sandbox_dir.join("instance"),
+        &snapshots,
+        name.as_ref(),
+        true,
+        false,
+        || Ok(()),
+        || attempts.create(disk.sandbox_id()),
+    )
+    .unwrap();
+    assert!(!snapshots.join(&name).exists(), "never in snapshots/");
+    let placed = attempts.attempt_path(disk.sandbox_id(), &name);
+    let dirs = attempts.open(disk.sandbox_id()).unwrap();
+    let state = launch_source::inspect(&dirs, &disk);
+    let clone = super::super::trusted_paths::open_directory(&placed).unwrap();
+    let writable = !crate::btrfs::is_readonly(&clone).unwrap();
+    // While it's pending, a capture of another trial refuses, and a retry of
+    // this one passes the guard.
+    let other = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000002",
+    )
+    .unwrap()
+    .snapshot_name();
+    let second = launch_source::refuse_other_trial_in(&attempts, disk.sandbox_id(), &other);
+    let retry = launch_source::refuse_other_trial_in(&attempts, disk.sandbox_id(), &name);
+    let ns = dirs.attempts.unwrap();
+    super::super::artifact_fs::remove_at(&ns, name.as_ref()).unwrap();
+    super::super::artifact_fs::remove_at(&sandbox, "instance".as_ref()).unwrap();
+    assert!(writable);
+    assert_eq!(state.unwrap(), AttemptDiskState::Pending);
+    assert_eq!(second.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    retry.unwrap();
+}
+
+/// The instance that's checked and prepared is the one under the verified
+/// sandbox directory, never another directory reached by the request's path.
+#[test]
+fn an_attempt_capture_refuses_a_source_that_isnt_the_verified_instance() {
+    use super::super::attempt_namespace::AttemptRoot;
+    use super::super::launch_source::AttemptDisk;
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let disk = AttemptDisk::parse(
+        "0193d1f4-6a2b-7c3d-8e4f-5a6b7c8d9e0f",
+        "0193d1f4-6a2b-7c3d-8e4f-000000000001",
+    )
+    .unwrap();
+    let sandbox_dir = top
+        .join("firecracker/sandboxes")
+        .join(disk.sandbox_id().to_string());
+    std::fs::create_dir_all(sandbox_dir.join("instance")).unwrap();
+    let elsewhere = top.join("elsewhere/instance");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let root = AttemptRoot::at(&top);
+    let name = disk.snapshot_name();
+    let refused = capture_instance_snapshot(
+        &elsewhere,
+        &sandbox_dir.join("snapshots"),
+        name.as_ref(),
+        true,
+        false,
+        || Ok(()),
+        || root.create(disk.sandbox_id()),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(!root.attempt_path(disk.sandbox_id(), &name).exists());
 }
