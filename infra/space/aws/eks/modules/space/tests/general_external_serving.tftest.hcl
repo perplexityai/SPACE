@@ -185,6 +185,10 @@ run "external_serving_over_general_sets_addon_flag" {
     target = data.aws_eks_node_groups.external_general
     values = { names = ["general", "general-ext"] }
   }
+  override_data {
+    target = data.aws_eks_node_groups.retiring_general
+    values = { names = ["general", "general-ext"] }
+  }
   assert {
     condition     = output.general_serving_node_group == "general-ext" && output.external_node_group_hosts_addons
     error_message = "External serving override over internal general must set external_node_group_hosts_addons."
@@ -475,6 +479,10 @@ run "reject_concurrent_general_2_removal_when_general_retained" {
     target = data.aws_eks_node_groups.external_general
     values = { names = ["general", "general-2", "general-ext"] }
   }
+  override_data {
+    target = data.aws_eks_node_groups.retiring_general
+    values = { names = ["general", "general-2", "general-ext"] }
+  }
   expect_failures = [output.general_serving_node_group]
 }
 
@@ -501,6 +509,10 @@ run "reject_concurrent_rollback_instance_type_reorder" {
   }
   override_data {
     target = data.aws_eks_node_groups.external_general
+    values = { names = ["general", "general-ext"] }
+  }
+  override_data {
+    target = data.aws_eks_node_groups.retiring_general
     values = { names = ["general", "general-ext"] }
   }
   override_data {
