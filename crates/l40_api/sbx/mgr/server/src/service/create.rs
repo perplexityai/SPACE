@@ -720,26 +720,6 @@ impl SandboxManagerService {
         let original_state = sandbox.state.lifecycle();
         let mut uuid8 = sandbox.uuid8.clone();
         let cache_root = self.cache_root();
-        let snapshot_dir = cache_root
-            .join(id)
-            .join("snapshot")
-            .to_string_lossy()
-            .into_owned();
-        let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
-        let captured_memory = snapshot_execution.guest_memory();
-        let producer_execution = snapshot_execution.into_execution();
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.runtime().kind != producer_execution.runtime().kind
-                || saved.guest() != producer_execution.guest()
-                || saved.state_format() != producer_execution.state_format()
-                || saved.components() != producer_execution.components()
-        }) {
-            return Err(Status::failed_precondition(
-                "checkpoint runtime, guest, or environment differs from the sandbox binding",
-            ));
-        }
         let prepare_source = start_stage_timeout(
             "restore.template_prepare_source",
             START_TEMPLATE_RESOLUTION_TIMEOUT,
@@ -792,6 +772,26 @@ impl SandboxManagerService {
             Self::node_sandbox_memory_policy(&mut node_client),
         )
         .await?;
+        let snapshot_dir = cache_root
+            .join(id)
+            .join("snapshot")
+            .to_string_lossy()
+            .into_owned();
+        let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
+        let captured_memory = snapshot_execution.guest_memory();
+        let producer_execution = snapshot_execution.into_execution();
+        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+            saved.runtime().kind != producer_execution.runtime().kind
+                || saved.guest() != producer_execution.guest()
+                || saved.state_format() != producer_execution.state_format()
+                || saved.components() != producer_execution.components()
+        }) {
+            return Err(Status::failed_precondition(
+                "checkpoint runtime, guest, or environment differs from the sandbox binding",
+            ));
+        }
         let requested_execution = start_stage_timeout(
             "restore.select_consumer",
             START_NODE_METADATA_TIMEOUT,
