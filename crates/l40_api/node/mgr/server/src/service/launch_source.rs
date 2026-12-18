@@ -175,19 +175,39 @@ pub(super) fn open_parts(
     name: &str,
 ) -> Result<Option<(File, File, File)>, Status> {
     let Some(attempts) = dirs.attempts.as_ref() else {
-        return Ok(None);
+        return absent_unless_legacy(&dirs.sandbox, name);
     };
     let attempts = attempts.try_clone().map_err(artifact_fs::error)?;
     let sandbox = &dirs.sandbox;
     let clone = match artifact_fs::directory(&attempts, OsStr::new(name)) {
         Ok(clone) => clone,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return absent_unless_legacy(sandbox, name);
+        }
         Err(error) => return Err(artifact_fs::error(error)),
     };
     let instance = artifact_fs::directory(sandbox, INSTANCE.as_ref()).map_err(|error| {
         Status::failed_precondition(format!("attempt disk has no instance: {error}"))
     })?;
     Ok(Some((attempts, instance, clone)))
+}
+
+/// A trial an older node-manager left under `snapshots/` is never adopted,
+/// but it isn't absent either: settling it here would acknowledge a disk that
+/// still exists. It has to be drained before the upgrade.
+fn absent_unless_legacy<T>(sandbox: &File, name: &str) -> Result<Option<T>, Status> {
+    let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
+        Ok(snapshots) => snapshots,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(artifact_fs::error(error)),
+    };
+    match nix::sys::stat::fstatat(&snapshots, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(error) => Err(artifact_fs::error(std::io::Error::from(error))),
+        Ok(_) => Err(Status::failed_precondition(
+            "this attempt's disk is under snapshots/ from an older node-manager; drain it before upgrading",
+        )),
+    }
 }
 
 /// Classify by lineage. Anything else, such as a clone of an older instance

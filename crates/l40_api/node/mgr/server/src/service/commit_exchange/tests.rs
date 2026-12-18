@@ -1172,12 +1172,10 @@ fn an_attempt_clone_left_in_snapshots_blocks_new_trials_but_is_never_adopted() {
         )),
         fp
     );
-    // Attempt operations look only in the namespace, so it reads as absent.
-    assert_eq!(
-        launch_source::inspect(&fx.dirs(), &fx.disk).unwrap(),
-        AttemptDiskState::Absent
-    );
-    commit_in(&fx.dirs(), &fx.disk, None).unwrap_err();
+    // Attempt operations never adopt it, nor report it absent: it has to be
+    // drained before the upgrade.
+    assert_eq!(code(launch_source::inspect(&fx.dirs(), &fx.disk)), fp);
+    assert_eq!(code(commit_in(&fx.dirs(), &fx.disk, None)), fp);
     assert!(!btrfs::is_readonly(&legacy).unwrap(), "left as it was");
     assert!(
         launch_source::same_subvolume(

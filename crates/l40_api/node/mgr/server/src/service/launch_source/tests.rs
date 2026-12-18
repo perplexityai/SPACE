@@ -91,14 +91,19 @@ fn a_missing_clone_is_absent_and_a_plain_directory_is_not_a_clone() {
             tonic::Code::NotFound
         );
     }
-    // An attempt-named entry left in snapshots/ is never an attempt disk.
+    // An attempt-named entry left in snapshots/ is never adopted, and it
+    // isn't reported absent either.
     let legacy = root.join("snapshots").join(disk.snapshot_name());
     std::fs::create_dir_all(&legacy).unwrap();
     std::fs::write(legacy.join("rootfs.ext4"), b"legacy").unwrap();
-    assert_eq!(
-        inspect(&dirs(true), &disk).unwrap(),
-        AttemptDiskState::Absent
-    );
+    for attempts in [false, true] {
+        for error in [
+            inspect(&dirs(attempts), &disk).unwrap_err(),
+            open_pending_clone(&dirs(attempts), &disk).unwrap_err(),
+        ] {
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+        }
+    }
     // A planted directory under the clone's name has no btrfs lineage.
     let planted = root.join("attempts").join(disk.snapshot_name());
     std::fs::create_dir_all(&planted).unwrap();
