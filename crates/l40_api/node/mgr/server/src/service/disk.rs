@@ -60,16 +60,20 @@ pub(super) fn read_pid_from_symlink(path: &str) -> Option<u32> {
 
 /// Bytes under one measured path.
 pub(super) struct BtrfsDiskUsage {
-    /// Logical bytes of the path's files whose data was written since its
-    /// owner directory (a sandbox's root or a template's directory) was
-    /// created, from extent generations (see
-    /// [`pplx_space_btrfs::fd::written_bytes`]). A reflink or snapshot keeps
-    /// the generation the data was written in, so this counts the owner's own
-    /// writes wherever they were later cloned within it (an exported
-    /// checkpoint, a rollback, a restored instance) and excludes template data
-    /// it shares. Not btrfs exclusivity, so values are not exactly additive:
-    /// an owner's instance and checkpoint can share bytes counted in both.
-    /// `None` when the caller supplied no owner.
+    /// Logical bytes of the path's files whose data was written at or after
+    /// the caller's [`WrittenSince`] cutoff, from extent generations (see
+    /// [`pplx_space_btrfs::fd::written_bytes`]). With
+    /// [`WrittenSince::Always`] that is all of the files' data. With a sandbox
+    /// root as owner, a reflink or snapshot keeps the generation the data was
+    /// written in, so this counts data written since the root was created
+    /// wherever it was later cloned within it (an exported checkpoint, a
+    /// rollback, a restored instance), and excludes template data the node
+    /// already held. It is a time-based estimate, not provenance: a template
+    /// first fetched to this node after the root was created, as a cold
+    /// cross-node restore does, counts toward that sandbox too. Not btrfs
+    /// exclusivity, so values are not exactly additive: an owner's instance
+    /// and checkpoint can share bytes counted in both.
+    /// `None` with [`WrittenSince::Unmeasured`].
     pub(super) written_bytes: Option<u64>,
     /// Bytes `stat` reports allocated to the path's files, shared or not.
     pub(super) allocated_bytes: u64,
@@ -80,9 +84,19 @@ pub(super) struct BtrfsDiskUsage {
 pub(super) const DISK_MEASUREMENT_BUDGET: Duration = Duration::from_secs(30);
 const MEASUREMENT_MAX_DEPTH: usize = 64;
 
+/// Where [`btrfs_extent_usage`] starts counting written bytes.
+#[derive(Clone, Copy)]
+pub(super) enum WrittenSince<'a> {
+    /// Leave written bytes unknown; measure allocation only.
+    Unmeasured,
+    /// Count every extent: the logical bytes of the files' data.
+    Always,
+    /// Count extents written since this directory was created.
+    OwnerCreation(&'a Path),
+}
+
 /// Measures the regular files under directory `path`, which must be on btrfs,
-/// without following symlinks. With an `owner` directory, also sums their
-/// written bytes since the owner's creation. Each kernel call reads at most one
+/// without following symlinks, and sums their written bytes from `since`. Each kernel call reads at most one
 /// fixed-size chunk of one file's own items, so cost is bounded by the files'
 /// extent-item count, never by how many subvolumes share an extent. This
 /// replaces `btrfs filesystem du`, whose FIEMAP sharedness walk is one
@@ -92,7 +106,7 @@ const MEASUREMENT_MAX_DEPTH: usize = 64;
 /// measured.
 pub(super) fn btrfs_extent_usage(
     path: &str,
-    owner: Option<&Path>,
+    since: WrittenSince<'_>,
     budget: Duration,
 ) -> Result<Option<BtrfsDiskUsage>, String> {
     let deadline = Instant::now() + budget.min(DISK_MEASUREMENT_BUDGET);
@@ -109,13 +123,16 @@ pub(super) fn btrfs_extent_usage(
     if !crate::btrfs::is_on_btrfs(&root).map_err(|error| format!("statfs {path}: {error}"))? {
         return Err(format!("{path} is not on btrfs"));
     }
-    let since = match owner
-        .map(|owner| open(owner).and_then(|owner| crate::btrfs::inode_generation(&owner)))
-    {
-        None => None,
-        Some(Ok(generation)) => Some(generation),
-        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Some(Err(error)) => return Err(format!("owner of {path}: {error}")),
+    let since = match since {
+        WrittenSince::Unmeasured => None,
+        WrittenSince::Always => Some(0),
+        WrittenSince::OwnerCreation(owner) => {
+            match open(owner).and_then(|owner| crate::btrfs::inode_generation(&owner)) {
+                Ok(generation) => Some(generation),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("owner of {path}: {error}")),
+            }
+        }
     };
     let mut usage = BtrfsDiskUsage {
         written_bytes: since.map(|_| 0),

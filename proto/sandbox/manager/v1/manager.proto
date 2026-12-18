@@ -1058,7 +1058,7 @@ message MissingDiskUsageId {
 }
 
 message GetDiskUsageResponse {
-  map<string, uint64> usage_bytes = 1; // sandbox_id -> bytes the instance wrote
+  map<string, uint64> usage_bytes = 1; // sandbox_id -> bytes the sandbox wrote, held by its instance
   repeated MissingDiskUsageId missing_ids = 2;
 }
 

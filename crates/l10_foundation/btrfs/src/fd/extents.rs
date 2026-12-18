@@ -11,9 +11,10 @@
 //! `BTRFS_IOC_TREE_SEARCH_V2` in fixed-size chunks, the mechanism
 //! `btrfs subvolume find-new` uses. It never visits the extent tree, so its
 //! cost is bounded by the file's own extent-item count, whatever the fan-out,
-//! and the caller regains control between chunks. The search also skips every
-//! tree block older than the cutoff, so items the file inherited and never
-//! changed cost nothing.
+//! and the caller regains control between chunks. The search also skips tree
+//! blocks older than the cutoff, so a file whose inherited items all sit in
+//! unchanged blocks costs little; a reflink can still place old items in newer
+//! blocks, which the search then reads and filters.
 //!
 //! Instead of exclusivity it reports the bytes whose data was written at or
 //! after a caller-chosen generation. A clone (reflink) copies the source's
@@ -23,6 +24,8 @@
 //! generation in which an owner came into being ([`inode_generation`] of its
 //! directory) counts what was written since, through any reflink or snapshot
 //! within its lineage, and excludes older data it shares, such as a template.
+//! The cutoff is chronology, not provenance: data someone else wrote after it
+//! and reflinked in counts, and the owner's own data written before it does not.
 //! A NoCoW in-place overwrite of an extent written before the cutoff keeps the
 //! old generation, so it is not counted.
 
