@@ -32,7 +32,9 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
             dek: key,
         })
     };
+    let mut nodes = super::super::released_nodes::ReleasedNodes::default();
     let source_device = open(source, source_cow.clone(), &source_key).await.unwrap();
+    nodes.record(&source, &source_device.mapper_path);
     let disk = File::options()
         .read(true)
         .write(true)
@@ -127,6 +129,7 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
         "source key unlocked child"
     );
     let child_device = open(child, child_cow.clone(), &child_key).await.unwrap();
+    nodes.record(&child, &child_device.mapper_path);
     let disk = File::options()
         .read(true)
         .write(true)
@@ -145,9 +148,13 @@ async fn encrypted_disk_copy_is_independent_sparse_and_replay_safe() {
         .await
         .unwrap();
     let child_device = open(child, child_cow.clone(), &child_key).await.unwrap();
+    nodes.record(&child, &child_device.mapper_path);
     let disk = File::open(child_device.mapper_path).unwrap();
     disk.read_exact_at(&mut bytes, 4096).unwrap();
     assert_eq!(&bytes, b"child writes!");
     drop(disk);
     release(&child, &origin).await.unwrap();
+    nodes
+        .remove(&[source, child], &[&origin, &source_cow, &child_cow])
+        .await;
 }
