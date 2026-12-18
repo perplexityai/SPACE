@@ -21,7 +21,7 @@ members = [
     "crates/l50_app/node/runtime/supervisor/svc",
     "crates/l20_domain/openshell/protocol",
     "crates/l40_api/openshell/driver",
-    "crates/l50_app/openshell/svc",
+    "crates/l50_app/openshell/driver/svc",
     "crates/l50_app/sbx/mgr/cli",
     "crates/l50_app/sbx/mgr/svc",
     "crates/l50_app/admin/cli",

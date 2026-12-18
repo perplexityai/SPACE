@@ -1,5 +1,5 @@
 [package]
-name = "pplx-space-openshell-svc"
+name = "pplx-space-openshell-driver-svc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

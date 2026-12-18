@@ -8386,6 +8386,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-openshell-driver-svc"
+version = "0.8.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pplx-space-openshell-driver",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "pplx-space-openshell-protocol"
 version = "0.8.2"
 dependencies = [
@@ -8397,18 +8409,6 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
-]
-
-[[package]]
-name = "pplx-space-openshell-svc"
-version = "0.8.2"
-dependencies = [
- "anyhow",
- "clap",
- "pplx-space-openshell-driver",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
