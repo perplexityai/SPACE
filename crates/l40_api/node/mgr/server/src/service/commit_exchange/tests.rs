@@ -30,14 +30,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        // CI includes ignored tests; host mutation still requires explicit opt-in.
-        let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-            eprintln!(
-                "not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory"
-            );
-            return None;
-        };
-        assert!(nix::unistd::geteuid().is_root());
+        let root = crate::device_backing::tests::btrfs_fixture_dir()?;
         let temp = tempfile::tempdir_in(root).unwrap();
         let root = temp.path().canonicalize().unwrap();
         let sandbox = trusted_paths::open_directory(&root).unwrap();
@@ -90,6 +83,27 @@ impl Fixture {
             artifact_fs::remove_at(&snapshots, &name).unwrap();
         }
         artifact_fs::remove_at(&self.sandbox, "instance".as_ref()).unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Ensure bind mounts and btrfs subvolumes are released on unwind so a
+        // failed assertion cannot leave the shared CI btrfs fixture busy.
+        for mount in [
+            self.root.join("jail-rootfs"),
+            self.root.join("jail").join(ROOTFS),
+        ] {
+            let _ = crate::service::cleanup_helpers::unmount_if_present(&mount);
+        }
+        if let Ok(snapshots) = trusted_paths::open_directory(&self.root.join("snapshots"))
+            && let Ok(entries) = artifact_fs::entries(&snapshots)
+        {
+            for name in entries {
+                let _ = artifact_fs::remove_at(&snapshots, &name);
+            }
+        }
+        let _ = artifact_fs::remove_at(&self.sandbox, "instance".as_ref());
     }
 }
 
@@ -182,18 +196,11 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
 
     // Writers opened before the commit: the jail bind, an fd and a loop device.
     let mut writer = std::fs::OpenOptions::new().write(true).open(&jail).unwrap();
-    let loop_device = String::from_utf8(
-        std::process::Command::new("losetup")
-            .args(["-f", "--show"])
-            .arg(fx.clone_path().join(ROOTFS))
-            .output()
-            .unwrap()
-            .stdout,
+    let backing = crate::device_backing::Backing::require(
+        crate::device_backing::Backing::open(&fx.clone_path().join(ROOTFS), true).unwrap(),
     )
-    .unwrap()
-    .trim()
-    .to_string();
-    assert!(loop_device.starts_with("/dev/loop"), "{loop_device}");
+    .unwrap();
+    let loop_device = crate::device_backing::LoopDevice::attach(&backing, false).unwrap();
 
     assert!(!commit_in(&fx.sandbox, disk, booted).unwrap());
     assert_eq!(
@@ -205,7 +212,7 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     writer.sync_all().unwrap();
     let mut device = std::fs::OpenOptions::new()
         .write(true)
-        .open(&loop_device)
+        .open(loop_device.path())
         .unwrap();
     device.seek(SeekFrom::Start(MIB as u64 - 1)).unwrap();
     device.write_all(b"1").unwrap();
@@ -248,13 +255,8 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     // The displaced E0 isn't running, so sbx-mgr may delete it.
     refuse_if_booted_from(booted, &fx.clone_path()).unwrap();
 
-    assert!(
-        std::process::Command::new("losetup")
-            .args(["-d", &loop_device])
-            .status()
-            .unwrap()
-            .success()
-    );
+    drop(loop_device);
+    drop(backing);
     drop(writer);
     unmount(&jail);
     fx.remove_subvolumes();
@@ -995,8 +997,12 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
 async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture() {
     use crate::rootfs_dmcrypt::{PrepareParams, prepare, release};
     use nix::mount::{MsFlags, mount};
+    let Some((_, sbx)) = crate::device_backing::tests::enter_isolated_btrfs_test(
+        "service::commit_exchange::tests::an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture",
+    ) else {
+        return;
+    };
     let Some(fx) = Fixture::new() else { return };
-    let sbx = pplx_space_sandbox_model::SandboxId::new();
     let clone = fx.make_clone(false);
     let (cp, op) = (fx.clone_path(), fx.clone_path().join(ROOTFS));
     let f = File::options().write(true).open(&op).unwrap();

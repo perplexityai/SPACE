@@ -1102,6 +1102,8 @@ jobs:
           SPACE_CI_CARGO_REGISTRY: ${{ runner.temp }}/cargo-home/registry
         run: |
           set -euo pipefail
+          source scripts/lib/space-smoke-prereqs.sh
+          space_smoke_prepare_encrypted_targets
           docker_args=(
             --rm
             --user root
@@ -1133,7 +1135,7 @@ jobs:
           fi
           mkdir -p "${GITHUB_WORKSPACE}/target/test-disk-tmp"
           docker run "${docker_args[@]}" "space-ci:${GITHUB_SHA}" \
-            bash -c 'git config --global --add safe.directory /workspace && exec bash ci/scripts/with-nocow-test-filesystem.sh bash ci/scripts/run-rust-checks.sh tests-privileged'
+            bash -c 'git config --global --add safe.directory /workspace && source scripts/lib/space-loop-devices.sh && space_loop_ensure_nodes >/dev/null && exec bash ci/scripts/with-nocow-test-filesystem.sh bash ci/scripts/run-rust-checks.sh tests-privileged'
 
       # Their logs print on every run: a test that fails and then passes on
       # nextest's retry leaves the job green.

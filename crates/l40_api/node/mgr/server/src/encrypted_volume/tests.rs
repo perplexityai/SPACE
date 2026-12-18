@@ -329,8 +329,10 @@ impl Drop for Holder {
     }
 }
 
-/// Spawn `sh -c 'wait for $1; exec 7<$1; echo ready; sleep'` in a new mount
+/// Spawn `sh -c 'wait for $1; exec 7<$1; echo ready; read _'` in a new mount
 /// namespace with `propagation`; `write` opens fd 7 read-write (`7<>`).
+/// Stdin is held open by [`Holder`], so the holder exits immediately if its
+/// parent drops [`Holder`] or dies abruptly.
 /// Returns the holder, its pid, and its stdout for [`wait_ready`].
 #[cfg(target_os = "linux")]
 fn spawn_holder(
@@ -339,13 +341,14 @@ fn spawn_holder(
     write: bool,
 ) -> (Holder, u32, std::process::ChildStdout) {
     let script = format!(
-        "while [ ! -e \"$1\" ]; do sleep 0.02; done; exec 7{}\"$1\"; echo ready; exec sleep 600",
+        "i=0; while [ ! -e \"$1\" ]; do i=$((i + 1)); [ \"$i\" -le 500 ] || exit 1; sleep 0.02; done; exec 7{}\"$1\"; echo ready; IFS= read -r _ || true",
         if write { "<>" } else { "<" }
     );
     let mut child = std::process::Command::new("unshare")
         .args(["--mount", "--propagation", propagation, "--"])
         .args(["sh", "-c", &script, "sh"])
         .arg(file)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -366,7 +369,140 @@ fn wait_ready(stdout: std::process::ChildStdout) {
     assert_eq!(ready.trim(), "ready");
 }
 
-/// Real dm-crypt + btrfs busy closes, from each kind of holder:
+#[cfg(target_os = "linux")]
+struct Unbind(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for Unbind {
+    fn drop(&mut self) {
+        let _ = nix::mount::umount2(&self.0, nix::mount::MntFlags::MNT_DETACH);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BusyCloseFixture {
+    // Dropped before `_temp` so the shared bind mount detaches before the
+    // backing directory is removed.
+    _unbind: Option<Unbind>,
+    _temp: tempfile::TempDir,
+    sandbox_id: SandboxId,
+    mapper: String,
+    backing_path: PathBuf,
+    mount_dir: PathBuf,
+    memory: PathBuf,
+    dek: zeroize::Zeroizing<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BusyCloseFixture {
+    fn drop(&mut self) {
+        // Detach the volume mount in-process before `_unbind` and `_temp`
+        // drop. Kernel-global dm-crypt mapper recovery runs in the parent
+        // isolation harness after draining this child's process group so no
+        // child-side cleanup subprocess can escape the group or race parent
+        // teardown.
+        let _ = nix::mount::umount2(&self.mount_dir, nix::mount::MntFlags::MNT_DETACH);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl BusyCloseFixture {
+    fn enter(test_name: &str, shared_parent: bool) -> Option<Self> {
+        let (root, sandbox_id) =
+            crate::device_backing::tests::enter_isolated_btrfs_test(test_name)?;
+        let temp = tempfile::tempdir_in(root).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let unbind = if shared_parent {
+            // A shared parent, like node-manager's Bidirectional /space/cache,
+            // so the volume mount propagates into a slave namespace.
+            use nix::mount::{MsFlags, mount};
+            mount(
+                Some(&root),
+                &root,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap();
+            let guard = Unbind(root.clone());
+            mount(
+                None::<&str>,
+                &root,
+                None::<&str>,
+                MsFlags::MS_SHARED,
+                None::<&str>,
+            )
+            .unwrap();
+            Some(guard)
+        } else {
+            None
+        };
+        let mapper = mapper_name(&sandbox_id, "snapshot");
+        let backing_path = root.join("snapshot.luks");
+        let mount_dir = root.join("snapshot-vol");
+        let memory = mount_dir.join("memory");
+        Some(Self {
+            _unbind: unbind,
+            _temp: temp,
+            sandbox_id,
+            mapper,
+            backing_path,
+            mount_dir,
+            memory,
+            dek: zeroize::Zeroizing::new(vec![42; 32]),
+        })
+    }
+
+    fn params(&self, fresh: bool) -> PrepareParams<'_> {
+        PrepareParams {
+            sandbox_id: self.sandbox_id,
+            volume_name: "snapshot".to_string(),
+            backing_path: self.backing_path.clone(),
+            restore_source: None,
+            mount_dir: self.mount_dir.clone(),
+            size_bytes: 64 * 1024 * 1024,
+            dek: &self.dek,
+            fresh,
+        }
+    }
+
+    /// Reopen the same backing once a force-freed mapping's holder is gone:
+    /// until then the renamed mapping keeps the dm UUID.
+    async fn reopen(&self) {
+        let mut reopened = prepare(self.params(false)).await;
+        for _ in 0..50 {
+            if reopened.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            reopened = prepare(self.params(false)).await;
+        }
+        reopened.expect("reopen succeeds after the holder exits");
+    }
+
+    async fn release_cleanly_and_assert_gone(&self) {
+        release(
+            &self.sandbox_id,
+            "snapshot",
+            &self.backing_path,
+            &self.mount_dir,
+        )
+        .await
+        .unwrap();
+        let names = run(
+            "dmsetup",
+            &["info", "--columns", "--noheadings", "-o", "name"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&names).contains(&self.mapper),
+            "no mapping of this volume, renamed or not, survives"
+        );
+    }
+}
+
+/// Real dm-crypt + btrfs busy close from mount-namespace and fd holders:
 ///
 /// - A process in a private mount namespace holding a file open, as a
 ///   `btrfs receive` child could before its namespace became a slave: its
@@ -379,67 +515,17 @@ fn wait_ready(stdout: std::process::ChildStdout) {
 ///   too, so its mount ID is unknown and only `st_dev` can match it.
 ///
 /// The close must succeed on retry once all of them exit.
-/// - A raw open of the dm device: the filesystem is torn down by the
-///   unmount, so the report must say so and match nothing by its stale
-///   superblock number. With the schedule exhausted the mapping is
-///   force-freed, and a reopen of the same backing must explain the dm UUID
-///   the renamed mapping still holds, then succeed once the holder lets go.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires root, loop/dm-crypt and an explicitly supplied disposable btrfs fixture directory"]
 async fn busy_close_reports_its_holders_and_recovers() {
     use std::sync::Mutex;
 
-    // CI includes ignored tests; host mutation still requires explicit opt-in.
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-        eprintln!("not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory");
+    let Some(fx) = BusyCloseFixture::enter(
+        "encrypted_volume::tests::busy_close_reports_its_holders_and_recovers",
+        true,
+    ) else {
         return;
-    };
-    assert!(nix::unistd::geteuid().is_root());
-    let temp = tempfile::tempdir_in(root).unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    // A shared parent, like node-manager's Bidirectional /space/cache, so the
-    // volume mount propagates into a slave namespace.
-    struct Unbind(PathBuf);
-    impl Drop for Unbind {
-        fn drop(&mut self) {
-            let _ = nix::mount::umount2(&self.0, nix::mount::MntFlags::MNT_DETACH);
-        }
-    }
-    {
-        use nix::mount::{MsFlags, mount};
-        mount(
-            Some(&root),
-            &root,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
-        )
-        .unwrap();
-    }
-    let _unbind = Unbind(root.clone());
-    nix::mount::mount(
-        None::<&str>,
-        &root,
-        None::<&str>,
-        nix::mount::MsFlags::MS_SHARED,
-        None::<&str>,
-    )
-    .unwrap();
-    let sandbox_id = SandboxId::new();
-    let mapper = mapper_name(&sandbox_id, "snapshot");
-    let backing_path = root.join("snapshot.luks");
-    let mount_dir = root.join("snapshot-vol");
-    let dek = zeroize::Zeroizing::new(vec![42; 32]);
-    let params = |fresh| PrepareParams {
-        sandbox_id,
-        volume_name: "snapshot".to_string(),
-        backing_path: backing_path.clone(),
-        restore_source: None,
-        mount_dir: mount_dir.clone(),
-        size_bytes: 64 * 1024 * 1024,
-        dek: &dek,
-        fresh,
     };
     let reports = Mutex::new(Vec::new());
     let record = |report: &busy_holders::BusyHolderReport| {
@@ -450,17 +536,16 @@ async fn busy_close_reports_its_holders_and_recovers() {
         ));
     };
 
-    let memory = mount_dir.join("memory");
     // The slave namespace exists before the volume is mounted, and opens
     // `memory` through the copy it receives by propagation.
-    let (slave, slave_pid, slave_ready) = spawn_holder("slave", &memory, false);
-    prepare(params(true)).await.unwrap();
-    std::fs::write(&memory, b"vmstate").unwrap();
+    let (slave, slave_pid, slave_ready) = spawn_holder("slave", &fx.memory, false);
+    prepare(fx.params(true)).await.unwrap();
+    std::fs::write(&fx.memory, b"vmstate").unwrap();
     wait_ready(slave_ready);
-    let (private, private_pid, private_ready) = spawn_holder("private", &memory, false);
+    let (private, private_pid, private_ready) = spawn_holder("private", &fx.memory, false);
     wait_ready(private_ready);
     let holders = Mutex::new(vec![slave, private]);
-    let own_file = Mutex::new(Some(std::fs::File::open(&memory).unwrap()));
+    let own_file = Mutex::new(Some(std::fs::File::open(&fx.memory).unwrap()));
     // Record, then let go, so the next attempt can succeed.
     let observe = |report: &busy_holders::BusyHolderReport| {
         record(report);
@@ -468,10 +553,10 @@ async fn busy_close_reports_its_holders_and_recovers() {
         own_file.lock().unwrap().take();
     };
     release_with(
-        &sandbox_id,
+        &fx.sandbox_id,
         "snapshot",
-        &backing_path,
-        &mount_dir,
+        &fx.backing_path,
+        &fx.mount_dir,
         &CloseRetry {
             delays: &[std::time::Duration::from_millis(100)],
             observe: &observe,
@@ -479,74 +564,89 @@ async fn busy_close_reports_its_holders_and_recovers() {
     )
     .await
     .expect("the close succeeds once the namespace holder exits");
-    {
-        let reports = std::mem::take(&mut *reports.lock().unwrap());
-        assert_eq!(reports.len(), 1, "recorded only at the first refusal");
-        let (alive, namespaces, files) = &reports[0];
-        assert_eq!(*alive, Some(true));
-        assert_eq!(namespaces.len(), 1, "{namespaces:?}");
-        assert!(!namespaces[0].is_node_manager);
-        assert!(
-            namespaces[0]
-                .processes
-                .iter()
-                .any(|process| process.starts_with(&format!("{private_pid} "))),
-            "{namespaces:?}"
-        );
-        assert!(
-            files
-                .iter()
-                .any(|file| file.pid == private_pid && file.via == "fd/7"),
-            "{files:?}"
-        );
-        assert!(
-            files
-                .iter()
-                .any(|file| file.pid == slave_pid && file.via == "fd/7"),
-            "the propagated copy's holder: {files:?}"
-        );
-        assert!(
-            files
-                .iter()
-                .any(|file| file.pid == std::process::id() && file.path.ends_with("/memory")),
-            "{files:?}"
-        );
-    }
+    let reports = std::mem::take(&mut *reports.lock().unwrap());
+    assert_eq!(reports.len(), 1, "recorded only at the first refusal");
+    let (alive, namespaces, files) = &reports[0];
+    assert_eq!(*alive, Some(true));
+    assert_eq!(namespaces.len(), 1, "{namespaces:?}");
+    assert!(!namespaces[0].is_node_manager);
+    assert!(
+        namespaces[0]
+            .processes
+            .iter()
+            .any(|process| process.starts_with(&format!("{private_pid} "))),
+        "{namespaces:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file.pid == private_pid && file.via == "fd/7"),
+        "{files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file.pid == slave_pid && file.via == "fd/7"),
+        "the propagated copy's holder: {files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file.pid == std::process::id() && file.path.ends_with("/memory")),
+        "{files:?}"
+    );
+    prepare(fx.params(false))
+        .await
+        .expect("a clean close leaves the backing free to reopen immediately");
+    assert_eq!(std::fs::read(&fx.memory).unwrap(), b"vmstate");
+    fx.release_cleanly_and_assert_gone().await;
+}
 
-    // Reopen the same backing once a force-freed mapping's holder is gone:
-    // until then the renamed mapping keeps the dm UUID.
-    async fn reopen<F, Fut>(prepare_again: F)
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<PreparedEncryptedVolume, DmCryptError>>,
-    {
-        let mut reopened = prepare_again().await;
-        for _ in 0..50 {
-            if reopened.is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            reopened = prepare_again().await;
-        }
-        reopened.expect("reopen succeeds after the holder exits");
-    }
+/// A raw read-write open of the dm device outlives the filesystem: the report
+/// says the filesystem is dead, the release seals read-only and force-frees
+/// the mapping while leaving its backing loop writable, and reopen explains
+/// the held dm UUID until the holder exits.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root, loop/dm-crypt and an explicitly supplied disposable btrfs fixture directory"]
+async fn busy_close_seals_a_raw_dm_holder_and_keeps_the_loop_writable() {
+    use std::sync::Mutex;
 
-    // A raw read-write open of the dm device, which outlives the filesystem.
-    // Every close is busy, but the superblock and the dm device are made
-    // read-only, so the release is sealed and the mapping force-freed. The
-    // loop device stays writable: a read-only flag would outlive its detach.
-    prepare(params(false)).await.unwrap();
-    assert_eq!(std::fs::read(&memory).unwrap(), b"vmstate");
+    let Some(fx) = BusyCloseFixture::enter(
+        "encrypted_volume::tests::busy_close_seals_a_raw_dm_holder_and_keeps_the_loop_writable",
+        false,
+    ) else {
+        return;
+    };
+    let reports = Mutex::new(Vec::new());
+    let record = |report: &busy_holders::BusyHolderReport| {
+        reports.lock().unwrap().push((
+            report.filesystem_alive,
+            report.namespaces.clone(),
+            report.files.clone(),
+        ));
+    };
+
+    prepare(fx.params(true)).await.unwrap();
+    std::fs::write(&fx.memory, b"vmstate").unwrap();
+    let deps = run("dmsetup", &["deps", "-o", "devname", &fx.mapper])
+        .await
+        .unwrap();
+    let sealed_loop = loop_dep(&String::from_utf8_lossy(&deps))
+        .expect("opened volume has a backing loop device")
+        .strip_prefix("/dev/")
+        .expect("loop_dep returns a /dev/loopN path")
+        .to_owned();
     let raw = std::fs::File::options()
         .read(true)
         .write(true)
-        .open(format!("/dev/mapper/{mapper}"))
+        .open(format!("/dev/mapper/{}", fx.mapper))
         .unwrap();
     release_with(
-        &sandbox_id,
+        &fx.sandbox_id,
         "snapshot",
-        &backing_path,
-        &mount_dir,
+        &fx.backing_path,
+        &fx.mount_dir,
         &CloseRetry {
             delays: &[],
             observe: &record,
@@ -572,17 +672,17 @@ async fn busy_close_reports_its_holders_and_recovers() {
             "a dead filesystem has no mappings, cwd or root: {files:?}"
         );
     }
-    let sealed = std::fs::read(&backing_path).unwrap();
+    let sealed = std::fs::read(&fx.backing_path).unwrap();
     {
         use std::os::unix::fs::FileExt;
         let write = raw.write_at(b"tampered", 0).unwrap_err();
         assert_eq!(write.raw_os_error(), Some(libc::EPERM), "{write}");
     }
     assert!(
-        std::fs::read(&backing_path).unwrap() == sealed,
+        std::fs::read(&fx.backing_path).unwrap() == sealed,
         "the sealed backing is unchanged"
     );
-    let error = prepare(params(false))
+    let error = prepare(fx.params(false))
         .await
         .expect_err("the renamed mapping still holds the dm UUID");
     assert!(
@@ -591,36 +691,52 @@ async fn busy_close_reports_its_holders_and_recovers() {
             .contains("still holds this volume's dm UUID"),
         "{error}"
     );
-    drop(raw);
-    reopen(|| prepare(params(false))).await;
-    assert_eq!(std::fs::read(&memory).unwrap(), b"vmstate");
-    let loops = std::fs::read_dir("/sys/block")
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("loop"))
-        .filter(|entry| {
-            std::fs::read_to_string(entry.path().join("ro"))
-                .unwrap_or_default()
-                .trim()
-                == "1"
-        })
-        .map(|entry| entry.file_name())
-        .collect::<Vec<_>>();
-    assert!(
-        loops.is_empty(),
-        "the seal left read-only loop devices: {loops:?}"
+    assert_ne!(
+        std::fs::read_to_string(format!("/sys/block/{sealed_loop}/ro"))
+            .unwrap()
+            .trim(),
+        "1",
+        "the seal left {sealed_loop} read-only"
     );
+    drop(raw);
+    fx.reopen().await;
+    assert_eq!(std::fs::read(&fx.memory).unwrap(), b"vmstate");
+    fx.release_cleanly_and_assert_gone().await;
+}
 
-    // A reader in a private namespace keeps its copy of the mount, as a
-    // `btrfs receive` child used to. The read-only superblock reaches that
-    // copy: the release is sealed, and the holder can no longer write.
-    let (reader, reader_pid, reader_ready) = spawn_holder("private", &memory, false);
+/// A reader in a private namespace keeps its copy of the mount, as a
+/// `btrfs receive` child used to. The read-only superblock reaches that copy:
+/// the release is sealed, and the holder can no longer write.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root, loop/dm-crypt and an explicitly supplied disposable btrfs fixture directory"]
+async fn busy_close_seals_a_read_only_private_mount_holder() {
+    use std::sync::Mutex;
+
+    let Some(fx) = BusyCloseFixture::enter(
+        "encrypted_volume::tests::busy_close_seals_a_read_only_private_mount_holder",
+        false,
+    ) else {
+        return;
+    };
+    let reports = Mutex::new(Vec::new());
+    let record = |report: &busy_holders::BusyHolderReport| {
+        reports.lock().unwrap().push((
+            report.filesystem_alive,
+            report.namespaces.clone(),
+            report.files.clone(),
+        ));
+    };
+
+    prepare(fx.params(true)).await.unwrap();
+    std::fs::write(&fx.memory, b"vmstate").unwrap();
+    let (reader, reader_pid, reader_ready) = spawn_holder("private", &fx.memory, false);
     wait_ready(reader_ready);
     release_with(
-        &sandbox_id,
+        &fx.sandbox_id,
         "snapshot",
-        &backing_path,
-        &mount_dir,
+        &fx.backing_path,
+        &fx.mount_dir,
         &CloseRetry {
             delays: &[],
             observe: &record,
@@ -643,27 +759,44 @@ async fn busy_close_reports_its_holders_and_recovers() {
     let write = std::process::Command::new("nsenter")
         .args(["-t", &reader_pid.to_string(), "-m", "--"])
         .args(["sh", "-c", "echo tampered >> \"$1\"", "sh"])
-        .arg(&memory)
+        .arg(&fx.memory)
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap();
     assert!(!write.success(), "the private copy is read-only");
     drop(reader);
-    reopen(|| prepare(params(false))).await;
-    assert_eq!(std::fs::read(&memory).unwrap(), b"vmstate");
+    fx.reopen().await;
+    assert_eq!(std::fs::read(&fx.memory).unwrap(), b"vmstate");
+    fx.release_cleanly_and_assert_gone().await;
+}
 
-    // A file open for writing refuses the read-only remount, so a busy close
-    // fails the release exactly as before: the volume was not sealed.
-    let (writer, _, writer_ready) = spawn_holder("private", &memory, true);
+/// A file open for writing refuses the read-only remount, so a busy close
+/// fails the release and a retry still sees the writable leak rather than
+/// reporting the volume sealed.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root, loop/dm-crypt and an explicitly supplied disposable btrfs fixture directory"]
+async fn busy_close_refuses_to_seal_a_writable_holder_and_tracks_the_leak() {
+    let Some(fx) = BusyCloseFixture::enter(
+        "encrypted_volume::tests::busy_close_refuses_to_seal_a_writable_holder_and_tracks_the_leak",
+        false,
+    ) else {
+        return;
+    };
+    let noop = |_: &busy_holders::BusyHolderReport| {};
+
+    prepare(fx.params(true)).await.unwrap();
+    std::fs::write(&fx.memory, b"vmstate").unwrap();
+    let (writer, _, writer_ready) = spawn_holder("private", &fx.memory, true);
     wait_ready(writer_ready);
     release_with(
-        &sandbox_id,
+        &fx.sandbox_id,
         "snapshot",
-        &backing_path,
-        &mount_dir,
+        &fx.backing_path,
+        &fx.mount_dir,
         &CloseRetry {
             delays: &[],
-            observe: &record,
+            observe: &noop,
         },
     )
     .await
@@ -671,34 +804,21 @@ async fn busy_close_reports_its_holders_and_recovers() {
     // The original name is gone now, but the writer still holds the leaked
     // mapping over this backing: a retry must not report it sealed.
     release_with(
-        &sandbox_id,
+        &fx.sandbox_id,
         "snapshot",
-        &backing_path,
-        &mount_dir,
+        &fx.backing_path,
+        &fx.mount_dir,
         &CloseRetry {
             delays: &[],
-            observe: &record,
+            observe: &noop,
         },
     )
     .await
     .expect_err("a writable leak keeps the volume unsealed");
-    reports.lock().unwrap().clear();
     drop(writer);
-    reopen(|| prepare(params(false))).await;
-    assert_eq!(std::fs::read(&memory).unwrap(), b"vmstate");
-    release(&sandbox_id, "snapshot", &backing_path, &mount_dir)
-        .await
-        .unwrap();
-    let names = run(
-        "dmsetup",
-        &["info", "--columns", "--noheadings", "-o", "name"],
-    )
-    .await
-    .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&names).contains(&mapper),
-        "no mapping of this volume, renamed or not, survives"
-    );
+    fx.reopen().await;
+    assert_eq!(std::fs::read(&fx.memory).unwrap(), b"vmstate");
+    fx.release_cleanly_and_assert_gone().await;
 }
 
 /// A retried release after a force-free sees the original name absent; the
@@ -746,15 +866,13 @@ fn only_writable_leaks_over_the_current_backing_keep_a_volume_unsealed() {
 async fn snapshot_volume_uses_direct_io() {
     use std::os::unix::fs::MetadataExt;
 
-    // CI includes ignored tests; host mutation still requires explicit opt-in.
-    let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-        eprintln!("not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory");
+    let Some((root, sandbox_id)) = crate::device_backing::tests::enter_isolated_btrfs_test(
+        "encrypted_volume::tests::snapshot_volume_uses_direct_io",
+    ) else {
         return;
     };
-    assert!(nix::unistd::geteuid().is_root());
     let temp = tempfile::tempdir_in(root).unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let sandbox_id = SandboxId::new();
     let mapper = mapper_name(&sandbox_id, "snapshot");
     let backing_path = root.join("snapshot.luks");
     let mount_dir = root.join("snapshot-vol");

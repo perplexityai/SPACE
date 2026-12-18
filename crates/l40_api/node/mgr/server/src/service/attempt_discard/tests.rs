@@ -21,13 +21,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        let Some(root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
-            eprintln!(
-                "not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory"
-            );
-            return None;
-        };
-        assert!(nix::unistd::geteuid().is_root());
+        let root = crate::device_backing::tests::btrfs_fixture_dir()?;
         let temp = tempfile::tempdir_in(root).unwrap();
         let root = temp.path().canonicalize().unwrap();
         let sandbox = trusted_paths::open_directory(&root).unwrap();
