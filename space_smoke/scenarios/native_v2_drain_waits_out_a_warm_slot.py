@@ -10,8 +10,10 @@ import space_smoke as smoke
 # round trip on a real worker: the pin puts a ready, unclaimed pool VM on it,
 # the drain cordons it, and the controller holds its `DrainNode` call until
 # the warm-pool reconciler has evicted that VM. A call made while the VM is
-# still there would hand the node a pool member to suspend, which leaves a
-# local record of the slot's sandbox behind once its pod is gone.
+# still there would hand the node a pool member to suspend, which can leave
+# a local record of the slot's sandbox behind once its pod is gone; whether
+# it does is a race, but the node reporting that sandbox running to the
+# drain (`observed_running`) shows the call was made.
 @smoke.scenario(
     "native.v2_drain_waits_out_a_warm_slot",
     api_surfaces=("native",),
@@ -23,8 +25,9 @@ import space_smoke as smoke
 )
 def v2_drain_waits_out_a_warm_slot(test: smoke.CommandSandboxFixture) -> None:
     """A worker holds a real, ready, unclaimed warm-pool VM. A v2 drain, due
-    now, reaches `drained` with no operator action, and the worker's
-    sandbox-manager keeps no record of that VM's sandbox."""
+    now, reaches `drained` with no operator action, the node never reports
+    that VM's sandbox running to the drain, and the worker's sandbox-manager
+    keeps no record of it."""
 
     drain = test.drain_v2
 
@@ -43,7 +46,14 @@ def v2_drain_waits_out_a_warm_slot(test: smoke.CommandSandboxFixture) -> None:
 
             with test.phase("the drain reaches drained with no operator action"):
                 drain.expect_drained()
-                test.record("drained_status", drain.status())
+                status = drain.status()
+                test.record("drained_status", status)
+                test.verify(
+                    candidate.sandbox_id not in status.get("observed_running", []),
+                    "the drain called the worker while the unclaimed warm slot still ran there",
+                    observed_running=status.get("observed_running"),
+                    candidate=asdict(candidate),
+                )
 
             with test.phase("the worker keeps no record of the warm slot's sandbox"):
                 states = drain.node_states([candidate.sandbox_id])
