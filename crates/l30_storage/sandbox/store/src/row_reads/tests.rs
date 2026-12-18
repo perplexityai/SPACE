@@ -70,3 +70,22 @@ async fn home_node_drain_reads_the_home_nodes_drain() -> TestResult {
     assert_eq!(home_node_drain(pool, SandboxId::new()).await?, None);
     Ok(())
 }
+
+/// Only ids with a row come back, a repeated id once; no ids read nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn existing_names_the_ids_with_a_row() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let present = insert_sandbox(pool, None).await?;
+    let absent = SandboxId::new();
+
+    assert_eq!(
+        existing(pool, &[present, absent, present]).await?,
+        std::collections::BTreeSet::from([present])
+    );
+    assert!(existing(pool, &[absent]).await?.is_empty());
+    assert!(existing(pool, &[]).await?.is_empty());
+    Ok(())
+}

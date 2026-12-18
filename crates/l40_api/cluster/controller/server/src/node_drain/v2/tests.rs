@@ -87,6 +87,9 @@ struct FakeSink {
         tokio::sync::mpsc::UnboundedSender<NodeId>,
         std::sync::Arc<tokio::sync::Semaphore>,
     )>,
+    /// Each read of the warm-pool pods holding a drain call answers the
+    /// next of these; none hold once they run out.
+    warm_pods: Mutex<std::collections::VecDeque<Result<Vec<warm_pods::WarmPod>, String>>>,
 }
 
 impl FakeSink {
@@ -205,6 +208,17 @@ impl DrainV2Sink for FakeSink {
             .cloned()
             .unwrap_or_else(|| Err("unscripted".into()))
             .map_err(DrainCallError::other)
+    }
+
+    async fn warm_pool_pods_holding(
+        &self,
+        _node: &V2Node,
+    ) -> Result<Vec<warm_pods::WarmPod>, String> {
+        self.warm_pods
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(Vec::new()))
     }
 
     async fn record_evacuations(
@@ -889,8 +903,8 @@ async fn a_node_that_does_not_answer_records_why() {
 
 /// An `Aborted` drain call, another `DrainNode` call in progress on the
 /// node, moves nothing, stores no report and leaves the gauges as they
-/// were. With its cordon converged the node keeps the status it was listed
-/// with; a cordon that failed in the same tick still shows, whatever the
+/// were, and the node keeps the status it was listed with. A cordon that
+/// failed in the same tick holds the call instead, and shows, whatever the
 /// row held: nothing confirmed the node cordoned.
 #[tokio::test(flavor = "current_thread")]
 async fn an_aborted_drain_call_keeps_the_status_unless_its_cordon_failed() {
@@ -915,10 +929,10 @@ async fn an_aborted_drain_call_keeps_the_status_unless_its_cordon_failed() {
             cordon_error: cordon_error.clone(),
             ..FakeSink::default()
         };
-        let called = [
-            format!("cordon {}", draining.id),
-            format!("drain_node {} 5 cancel=false", draining.id),
-        ];
+        let mut called = vec![format!("cordon {}", draining.id)];
+        if !fails {
+            called.push(format!("drain_node {} 5 cancel=false", draining.id));
+        }
 
         let stepped = sink();
         let outcome = step(
@@ -964,10 +978,10 @@ async fn an_aborted_drain_call_keeps_the_status_unless_its_cordon_failed() {
     }
 }
 
-/// A cordon that fails keeps its error past the report, which clears the
-/// last error; one that succeeds leaves none.
+/// A cordon that fails holds the tick's drain call, so the tick stores no
+/// report and shows the error; one that succeeds calls, and leaves none.
 #[tokio::test]
-async fn a_failed_cordon_keeps_its_error_until_a_cordon_succeeds() {
+async fn a_failed_cordon_holds_the_drain_call() {
     for (case, cordon_error, keeps) in [
         (
             "failed",
@@ -985,14 +999,21 @@ async fn a_failed_cordon_keeps_its_error_until_a_cordon_succeeds() {
         };
         run_tick(&sink, &FakeAuthority::ok()).await;
         let calls = sink.calls();
-        let report = calls
-            .iter()
-            .position(|call| call.starts_with("report"))
-            .expect("a report");
         assert_eq!(
-            calls[report..].iter().any(|call| call
+            called(&sink, "drain_node", &draining),
+            !keeps,
+            "{case}: {calls:?}"
+        );
+        assert_eq!(
+            sink.reports.lock().unwrap().is_empty(),
+            keeps,
+            "{case}: {calls:?}"
+        );
+        assert_eq!(
+            calls.iter().any(|call| call
                 == &format!(
-                    "error {} cordon convergence failed: node unreachable",
+                    "error {} cordon convergence failed: node unreachable; not calling DrainNode \
+                     until the node is confirmed cordoned",
                     draining.id
                 )),
             keeps,
@@ -1445,7 +1466,8 @@ async fn a_cleanup_recheck_cannot_outlive_the_terminating_drain() {
 /// than the one registration recorded isn't called: the call would reach
 /// another machine. The terminate is refused and the node returned to
 /// drained, saying why; the cancel records the error and is retried next
-/// tick. Any other cordon failure is recorded and the call goes on.
+/// tick. Any other cordon failure holds the terminate's call; the cancel's
+/// goes on.
 #[tokio::test]
 async fn a_cordon_on_another_machine_stops_the_terminate_and_the_cancel() {
     for (case, phase) in [("terminate", Some("terminating")), ("cancel", None)] {
@@ -1488,8 +1510,9 @@ async fn a_cordon_on_another_machine_stops_the_terminate_and_the_cancel() {
             ..FakeSink::default()
         };
         run_tick(&sink, &FakeAuthority::ok()).await;
-        assert!(
+        assert_eq!(
             called(&sink, "drain_node", &target),
+            phase.is_none(),
             "{case}: {:?}",
             sink.calls()
         );
@@ -3347,7 +3370,7 @@ async fn a_tick_writes_a_nodes_status_once_and_only_when_it_changes() {
             vec![Some(UNANSWERED.to_owned())],
         ),
         (
-            "stalled, with a cordon error",
+            "stalled, with a cordon error, which holds the call",
             V2Node {
                 report: Some(stale_report(DB_NOW - HOUR)),
                 ..node(Some("draining"), Some(5))
@@ -3355,8 +3378,8 @@ async fn a_tick_writes_a_nodes_status_once_and_only_when_it_changes() {
             Some(stalled_report()),
             Some(CordonFailure::Other("the API server timed out".to_owned())),
             vec![Some(
-                "the drain is stalled: no sandbox evacuated for over 15 minutes since the \
-                 drain began evacuating or last evacuated one (1 pending, 0 blocked)"
+                "cordon convergence failed: the API server timed out; not calling DrainNode \
+                 until the node is confirmed cordoned"
                     .to_owned(),
             )],
         ),
@@ -4133,4 +4156,119 @@ async fn a_terminating_node_fences_on_its_clean_report() {
             assert!(sink.requests().is_empty(), "{case}: no DrainNode call");
         }
     }
+}
+
+/// An unclaimed warm-pool slot's pod still bound to the node, as
+/// [`DrainV2Sink::warm_pool_pods_holding`] answers it.
+fn warm_pod() -> warm_pods::WarmPod {
+    let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
+    warm_pods::WarmPod {
+        name: format!("space-sbx-{}", sandbox_id.as_uuid().simple()),
+        sandbox_id: Some(sandbox_id),
+        slot_id: Some(uuid::Uuid::now_v7()),
+        terminal: false,
+        terminating: false,
+    }
+}
+
+/// While an unclaimed warm-pool pod is still bound to a draining node, the
+/// tick makes no `DrainNode` call, stores no report, and says what it waits
+/// for; once the reconciler has evicted it, the next tick calls. Without the
+/// wait the call suspends the slot's record, which no control-plane row can
+/// make durable.
+#[tokio::test]
+async fn a_drain_call_waits_for_the_nodes_unclaimed_warm_pool_pods() {
+    let draining = node(Some("draining"), Some(5));
+    let pod = warm_pod();
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
+        warm_pods: Mutex::new([Ok(vec![pod.clone()]), Ok(Vec::new())].into()),
+        ..FakeSink::default()
+    };
+
+    let waited = run_tick(&sink, &FakeAuthority::ok()).await;
+    assert!(waited.drained.is_empty());
+    assert!(sink.requests().is_empty(), "{:?}", sink.calls());
+    assert!(sink.reports.lock().unwrap().is_empty());
+    let id = pod.sandbox_id.unwrap().to_string();
+    assert!(
+        matches!(
+            status_writes(&sink, &draining).as_slice(),
+            [Some(status)] if status.contains("evict 1 unclaimed warm-pool slot") && status.contains(&id)
+        ),
+        "{:?}",
+        sink.calls()
+    );
+
+    let called_once_evicted = run_tick(&sink, &FakeAuthority::ok()).await;
+    assert_eq!(called_once_evicted.drained, [draining.id]);
+    assert_eq!(sink.requests().len(), 1);
+}
+
+/// A read of the node's warm-pool pods that fails holds the call: an
+/// unclaimed pod it couldn't see would be suspended.
+#[tokio::test]
+async fn a_failed_warm_pool_read_holds_the_drain_call() {
+    let draining = node(Some("draining"), Some(5));
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
+        warm_pods: Mutex::new([Err("the API server timed out".to_owned())].into()),
+        ..FakeSink::default()
+    };
+    run_tick(&sink, &FakeAuthority::ok()).await;
+    assert!(sink.requests().is_empty(), "{:?}", sink.calls());
+    assert_eq!(
+        status_writes(&sink, &draining),
+        [Some(
+            "reading the node's warm-pool pods failed: the API server timed out; not calling \
+             DrainNode"
+                .to_owned()
+        )]
+    );
+}
+
+/// The terminate's fresh check waits as a draining node's call does: no
+/// call, no fence, and the node stays `terminating`, saying why.
+#[tokio::test]
+async fn a_terminate_recheck_waits_for_the_nodes_unclaimed_warm_pool_pods() {
+    let terminating = node(Some("terminating"), Some(5));
+    let sink = FakeSink {
+        nodes: vec![terminating.clone()],
+        responses: HashMap::from([((terminating.id, false), Ok(response(5, &[])))]),
+        warm_pods: Mutex::new([Ok(vec![warm_pod()])].into()),
+        ..FakeSink::default()
+    };
+    let report = run_tick(&sink, &FakeAuthority::ok()).await;
+    assert!(sink.requests().is_empty(), "{:?}", sink.calls());
+    assert!(!fence_called(&sink));
+    assert!(report.returned.is_empty() && report.fenced.is_empty());
+    assert!(
+        matches!(
+            status_writes(&sink, &terminating).as_slice(),
+            [Some(status)] if status.starts_with("terminate waiting: waiting for the warm-pool")
+        ),
+        "{:?}",
+        sink.calls()
+    );
+}
+
+/// A cancel is never held: it unseals the node, and the pods don't matter.
+#[tokio::test]
+async fn a_cancel_is_not_held_by_warm_pool_pods() {
+    let cancelling = node(None, Some(5));
+    let sink = FakeSink {
+        nodes: vec![cancelling.clone()],
+        responses: HashMap::from([((cancelling.id, true), Ok(cancelled(5)))]),
+        warm_pods: Mutex::new([Ok(vec![warm_pod()])].into()),
+        ..FakeSink::default()
+    };
+    run_tick(&sink, &FakeAuthority::ok()).await;
+    assert!(
+        called(&sink, "finish_cancel", &cancelling),
+        "{:?}",
+        sink.calls()
+    );
+    assert_eq!(sink.warm_pods.lock().unwrap().len(), 1, "never read");
 }

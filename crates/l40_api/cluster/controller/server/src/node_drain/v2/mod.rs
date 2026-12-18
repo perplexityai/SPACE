@@ -200,6 +200,7 @@
 
 mod cleanup;
 mod step;
+pub mod warm_pods;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -844,6 +845,15 @@ pub trait DrainV2Sink: Send + Sync + 'static {
         node: &V2Node,
         request: DrainNodeRequest,
     ) -> impl std::future::Future<Output = Result<DrainNodeResponse, DrainCallError>> + Send;
+    /// The pods bound to `node`'s Kubernetes Node with the warm-pool role
+    /// label that hold its next drain call ([`warm_pods::holds`]), from a
+    /// live read of the API server and the control plane's `sandboxes` and
+    /// warm-pool slot rows. `Err` when any read fails or the node has no
+    /// Kubernetes name: what holds the call isn't known.
+    fn warm_pool_pods_holding(
+        &self,
+        node: &V2Node,
+    ) -> impl std::future::Future<Output = Result<Vec<warm_pods::WarmPod>, String>> + Send;
     /// Record `evacuated`, the sandboxes `node_id`'s `DrainNode` answer
     /// lists finished, in one read driven by the reported ids
     /// (`pplx_space_sandbox_store::drain_terminate::evacuation_verdict::evacuation_verdicts`):

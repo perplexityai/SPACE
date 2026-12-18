@@ -208,6 +208,7 @@ py_library(
         "scenarios/native_v2_drain_terminates_its_worker.py",
         "scenarios/native_v2_drain_waits_for_a_lingering_node.py",
         "scenarios/native_v2_drain_waits_for_an_unreachable_node.py",
+        "scenarios/native_v2_drain_waits_out_a_warm_slot.py",
         "scenarios/native_v2_drain_waits_out_blocked_uploads.py",
         "scenarios/native_v2_refuses_v1_drains.py",
         "scenarios/native_v2_undrain_before_terminate_keeps_its_pins.py",
