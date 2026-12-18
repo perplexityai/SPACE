@@ -116,7 +116,10 @@ fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
         // its second lookup, and the armed step replaces it there.
         std::fs::write(namespace(&top), b"").unwrap();
         BETWEEN_ROOT_LOOKUPS.set(Some(replace));
-        assert!(root.open_if_made(&sandbox_id()).unwrap().is_none(), "{case}");
+        assert!(
+            root.open_if_made(&sandbox_id()).unwrap().is_none(),
+            "{case}"
+        );
         assert!(
             BETWEEN_ROOT_LOOKUPS.get().is_none(),
             "{case}: the second lookup didn't run"
@@ -125,7 +128,10 @@ fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
         if case == "recreated loose" {
             refused(root.open(&sandbox_id()));
         } else {
-            assert!(root.open(&sandbox_id()).unwrap().attempts.is_none(), "{case}");
+            assert!(
+                root.open(&sandbox_id()).unwrap().attempts.is_none(),
+                "{case}"
+            );
         }
         if case == "removed" {
             assert!(!remove_sandbox(&root, &sandbox_id()).unwrap());
@@ -136,7 +142,10 @@ fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
         // Creating verifies whatever is there now and refuses it.
         refused(root.create(&sandbox_id()));
         let left = std::fs::symlink_metadata(namespace(&top)).unwrap();
-        assert!(left.is_symlink() || left.permissions().mode() & 0o777 == 0o755, "{case}");
+        assert!(
+            left.is_symlink() || left.permissions().mode() & 0o777 == 0o755,
+            "{case}"
+        );
     }
 }
 

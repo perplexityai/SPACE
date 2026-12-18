@@ -375,15 +375,15 @@ fn level_of(directory: &File) -> Result<Level, Status> {
 #[cfg(target_os = "linux")]
 fn entry_mount(parent: &File, name: &OsStr) -> Result<u64, Status> {
     use rustix::fs::{AtFlags, StatxFlags, statx};
-    let stat = statx(parent, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID).map_err(
-        |error| match error {
-            rustix::io::Errno::NOENT => Status::not_found(format!(
-                "{} doesn't exist",
-                name.to_string_lossy()
-            )),
-            error => artifact_fs::error(std::io::Error::from(error)),
-        },
-    )?;
+    let stat =
+        statx(parent, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID).map_err(|error| {
+            match error {
+                rustix::io::Errno::NOENT => {
+                    Status::not_found(format!("{} doesn't exist", name.to_string_lossy()))
+                }
+                error => artifact_fs::error(std::io::Error::from(error)),
+            }
+        })?;
     if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
         return Err(unsupported("the kernel doesn't report mount ids"));
     }
