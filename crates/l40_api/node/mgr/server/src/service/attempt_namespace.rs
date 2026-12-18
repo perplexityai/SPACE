@@ -190,8 +190,11 @@ impl AttemptRoot {
         // A peer can only create an entry on firecracker/'s own mount. A
         // mount at the root is root's doing, so it's verified instead.
         // The peer can remove its entry between the lookups, which is the
-        // same absence.
+        // same absence. Never made only skips a lookup: creating verifies
+        // whatever is there from its own descriptor.
         let parent = trusted_paths::open_directory(&firecracker)?;
+        #[cfg(test)]
+        tests::between_root_lookups(&root);
         let mount = match entry_mount(&parent, NODE_MANAGER_ATTEMPT_DIR_NAME.as_ref()) {
             Ok(mount) => mount,
             Err(error) if error.code() == tonic::Code::NotFound => return Ok(false),

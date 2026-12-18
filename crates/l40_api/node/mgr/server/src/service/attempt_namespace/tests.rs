@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -76,6 +77,58 @@ fn creates_under(parents: u32) {
     assert!(!namespace(&top).join(SANDBOX).exists());
     assert!(!remove_sandbox(&root, &id).unwrap());
     assert!(root.open(&id).unwrap().attempts.is_none());
+}
+
+thread_local! {
+    static BETWEEN_ROOT_LOOKUPS: RefCell<Option<Box<dyn FnOnce(&Path)>>> = RefCell::new(None);
+}
+
+/// Runs the armed step once, between `root_made`'s two lookups of the root.
+pub(super) fn between_root_lookups(root: &Path) {
+    if let Some(step) = BETWEEN_ROOT_LOOKUPS.with(|hook| hook.borrow_mut().take()) {
+        step(root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
+    let replacements: [(&str, fn(&Path)); 3] = [
+        ("removed", |root| std::fs::remove_file(root).unwrap()),
+        ("recreated loose", |root| {
+            std::fs::remove_file(root).unwrap();
+            std::fs::create_dir(root).unwrap();
+            chmod(root, 0o755);
+        }),
+        ("swapped for a symlink", |root| {
+            std::fs::remove_file(root).unwrap();
+            std::os::unix::fs::symlink("sandboxes", root).unwrap();
+        }),
+    ];
+    for (case, replace) in replacements {
+        let temp = tempfile::tempdir().unwrap();
+        let top = temp.path().canonicalize().unwrap();
+        let root = layout(&top, 0o755, 0o755);
+        // Something that isn't node-manager's directory sends the check to
+        // its second lookup, and the armed step replaces it there.
+        std::fs::write(namespace(&top), b"").unwrap();
+        BETWEEN_ROOT_LOOKUPS.with(|hook| *hook.borrow_mut() = Some(Box::new(replace)));
+        assert!(root.open_if_made(&sandbox_id()).unwrap().is_none(), "{case}");
+        assert!(
+            BETWEEN_ROOT_LOOKUPS.with(|hook| hook.borrow().is_none()),
+            "{case}: the second lookup didn't run"
+        );
+        if case == "removed" {
+            assert!(!remove_sandbox(&root, &sandbox_id()).unwrap());
+            root.create(&sandbox_id()).unwrap();
+            assert_eq!(mode(&namespace(&top)), 0o700);
+            continue;
+        }
+        // Creating verifies whatever is there now and refuses it.
+        refused(root.create(&sandbox_id()));
+        let left = std::fs::symlink_metadata(namespace(&top)).unwrap();
+        assert!(left.is_symlink() || left.permissions().mode() & 0o777 == 0o755, "{case}");
+    }
 }
 
 #[test]
