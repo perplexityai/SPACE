@@ -19,8 +19,8 @@ TIMEOUT_MINUTES = 100
     manual_reason=(
         "Rolls the Internal API, every worker node-manager and node-ctl, the cluster controller and "
         "the public APIs to turn the firewall rules path on, and back, kills every cluster controller "
-        "twice, and cuts a worker's node-api for over ten minutes; it can't share the bench with "
-        "another firewall rules scenario."
+        "twice, and holds a worker's node-api trigger past the attempt deadline; it can't share the "
+        "bench with another firewall rules scenario."
     ),
     # Node readbacks aren't access; no guest may idle out within the run.
     sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),
