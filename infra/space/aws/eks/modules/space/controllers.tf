@@ -17,26 +17,28 @@ locals {
     },
   )
 
-  # The groups general_serving_node_group names, each with the recorded floor
-  # its min has to meet: one group, or every per-AZ group for
-  # general-per-az. Its validations guarantee the names exist in
-  # general_node_groups: general can only be retired while another group
-  # serves, and general-2 or the per-AZ groups can only serve once they're
-  # declared.
-  serving_general_node_group_floors = var.general_serving_node_group == "general-per-az" ? local.general_per_az_floors : {
+  # The module-owned groups general_serving_node_group names, each with the
+  # recorded floor its min has to meet. Kept separate from
+  # serving_general_node_groups so an active external_general_node_group
+  # override preserves the internal pool's rollback floor while targeting only
+  # the external group for controller readiness and cluster-autoscaler.
+  internal_serving_general_node_group_floors = var.general_serving_node_group == "general-per-az" ? local.general_per_az_floors : {
     (var.general_serving_node_group) = (
       var.general_serving_node_group == "general-2" ? var.general_blue_green_node_group.recorded_active_size :
       var.general_blue_green_node_group == null && var.general_per_az_node_groups == null ? 1 : var.general_min_size
     )
+  }
+  internal_serving_general_node_groups = {
+    for name in keys(local.internal_serving_general_node_group_floors) : name => local.general_node_groups[name]
   }
   general_node_groups_outside_bounds = [
     for group in concat(aws_eks_node_group.general_blue_green, values(aws_eks_node_group.general_per_az)) : group.node_group_name
     if group.scaling_config[0].desired_size < group.scaling_config[0].min_size ||
     group.scaling_config[0].desired_size > group.scaling_config[0].max_size
   ]
-  serving_general_node_groups = {
-    for name in keys(local.serving_general_node_group_floors) : name => local.general_node_groups[name]
-  }
+  serving_general_node_groups = local.external_general_enabled ? {
+    (var.external_general_node_group.name) = local.external_general_node_group_target
+  } : local.internal_serving_general_node_groups
 }
 
 module "controllers" {
@@ -60,7 +62,7 @@ module "controllers" {
   # The serving general groups carry the general pool's labels, so they're the
   # ones the releases schedule onto, and once general is retired they're the
   # only ones.
-  nodes_ready = alltrue([for group in values(local.serving_general_node_groups) : group.arn != ""])
+  nodes_ready = local.external_general_enabled ? local.external_general_ready : alltrue([for group in values(local.serving_general_node_groups) : group.arn != ""])
 
   # A managed node group is backed by one ASG. one() fails the plan if it
   # reports several, and gives null if it reports none, which the controllers

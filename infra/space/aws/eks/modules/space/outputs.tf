@@ -96,18 +96,18 @@ output "general_node_security_group_id" {
 }
 
 output "general_serving_node_group" {
-  description = "Operator-maintained record of the general MNG currently intended to serve SPACE workloads."
-  value       = var.general_serving_node_group
+  description = "Effective general MNG currently serving SPACE workloads: external_general_node_group.name when set, otherwise general_serving_node_group."
+  value       = local.effective_general_serving_node_group
 
   precondition {
     # Existing single-pool environments retain their positive-capacity gate.
     # Blue/green and per-AZ configurations additionally enforce the
-    # operator-recorded floor on every serving group. Terraform sets a serving
-    # group's minimum to that floor, so those hold by construction; the
-    # single-pool gate still refuses a general_min_size of zero.
+    # operator-recorded floor on every serving group. When
+    # external_general_node_group is active, this continues to verify that the
+    # internal rollback pool retains its floor.
     condition = alltrue([
-      for name, group in local.serving_general_node_groups :
-      group.scaling_config[0].min_size >= local.serving_general_node_group_floors[name]
+      for name, group in local.internal_serving_general_node_groups :
+      group.scaling_config[0].min_size >= local.internal_serving_general_node_group_floors[name]
     ])
     error_message = "The recorded general_serving_node_group must be live and, for blue/green and per-AZ configurations, meet its recorded capacity floor."
   }
@@ -158,11 +158,28 @@ output "general_serving_node_group" {
     condition     = !var.general_node_group_retired || alltrue([for clusters in data.aws_eks_clusters.retiring_general : contains(clusters.names, local.name)])
     error_message = "general_node_group_retired retires a general that exists, and cluster ${local.name} doesn't exist yet. Create it with general, cut over to general-2 or the per-AZ groups, park general at zero, then retire it."
   }
+
+  precondition {
+    condition = !local.external_general_enabled || (
+      length(local.external_general_undeclared_internal_groups) == 0 &&
+      !local.external_general_rollback_replacing &&
+      length(data.aws_eks_node_group.retiring_general) == 0 &&
+      length(local.general_per_az_replacing) == 0
+    )
+    error_message = "Do not retire or replace an internal general node group in the same apply as external_general_node_group; complete the external serving handoff and internal lifecycle transitions in separate applies."
+  }
 }
 
 output "general_serving_min_size" {
-  description = "Largest configured minimum among the declared general groups: the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero. A root-owned DaemonSet that must roll on the general pool gates on this; referencing it also orders the consumer after a floor update."
-  value       = max([for group in values(local.general_node_groups) : group.scaling_config[0].min_size]...)
+  description = "Configured minimum of the serving general group: the lower of the external group's live EKS and ASG minimums when external_general_node_group is set, otherwise the largest configured minimum among the declared internal general groups (the serving group's floor, or the largest zone floor while the per-AZ groups serve, since the parked groups' minimums are zero). A root-owned DaemonSet that must roll on the general pool gates on this; for internal serving, referencing it also orders the consumer after a module-managed floor update, whereas with external_general_node_group set the output reads existing EKS/ASG state by static name and does not depend on a pending external resource update (order against the external node group explicitly or apply floor changes first)."
+  value = local.external_general_enabled ? (
+    try(min(local.external_general_node_group_target.scaling_config[0].min_size, data.aws_autoscaling_group.external_general[0].min_size), null)
+  ) : max([for group in values(local.general_node_groups) : group.scaling_config[0].min_size]...)
+}
+
+output "external_node_group_hosts_addons" {
+  description = "Whether deployment-backed EKS addons rely on a general node group declared outside module.eks (general-2, general-per-az, or an active external_general_node_group)."
+  value       = local.external_node_group_hosts_addons
 }
 
 output "vpc_cni_service_account_role_arn" {

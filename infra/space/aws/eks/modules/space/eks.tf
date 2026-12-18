@@ -27,9 +27,10 @@ module "eks" {
   node_pool_user_data = local.core_node_pool_user_data
   node_group_tags     = var.node_group_tags
 
-  # Once general-2 or the per-AZ groups serve, they're general capacity the
-  # addons can run on, even with general retired.
-  external_node_group_hosts_addons = var.general_serving_node_group != "general"
+  # Once general-2, the per-AZ groups, or an externally managed general group
+  # serve, they're general capacity the addons can run on, even with general
+  # retired or parked.
+  external_node_group_hosts_addons = local.external_node_group_hosts_addons
 }
 
 # Joins the general and cred-authority pools' launch templates through
