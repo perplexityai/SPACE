@@ -33,6 +33,7 @@ space_rust_test(
         "src/io/tests.rs",
         "src/lib.rs",
         "src/memory.rs",
+        "src/memory/tests.rs",
         "src/memory_events.rs",
         "src/occupancy.rs",
         "src/occupancy/tests.rs",

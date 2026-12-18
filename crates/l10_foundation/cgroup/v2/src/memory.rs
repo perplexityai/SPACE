@@ -3,6 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::flat_keyed;
+
 /// One reading of a cgroup's memory files. Byte counts are as the kernel
 /// reports them; a `memory.stat` key the running kernel does not report is
 /// `None`.
@@ -13,7 +15,14 @@ pub struct CgroupMemoryState {
     /// `memory.current`.
     pub current_bytes: u64,
     pub stat: CgroupMemoryStat,
+    /// Reclaim and refault counters from `memory.stat`.
+    pub reclaim: CgroupReclaimCounters,
+    /// `memory.events`, which counts events in this cgroup and all of its
+    /// descendants unless cgroup2 is mounted with `memory_localevents`.
     pub events: CgroupMemoryEvents,
+    /// `memory.events.local`: events of this cgroup alone. `None` on kernels
+    /// without the file.
+    pub events_local: Option<CgroupMemoryEvents>,
     /// `memory.pressure`; `None` when PSI is unavailable.
     pub pressure: Option<CgroupMemoryPressure>,
 }
@@ -50,9 +59,56 @@ pub struct CgroupMemoryStat {
     pub pagetables: Option<u64>,
     pub sec_pagetables: Option<u64>,
     pub shmem: Option<u64>,
+    pub file_mapped: Option<u64>,
+    pub file_dirty: Option<u64>,
+    pub file_writeback: Option<u64>,
+    pub active_file: Option<u64>,
+    pub inactive_file: Option<u64>,
 }
 
-/// Cumulative `memory.events` counters, hierarchical over descendants.
+/// Declares [`CgroupReclaimCounters`] from one list of `memory.stat` keys,
+/// each also its field name, so parsing and naming cannot drift apart.
+macro_rules! reclaim_counters {
+    ($($key:ident),* $(,)?) => {
+        /// Cumulative `memory.stat` event counters, in pages or events. Like
+        /// every `memory.stat` counter they include descendants, dead ones
+        /// among them, since the cgroup was created. A key the running kernel
+        /// does not report, or whose value does not parse, is `None`.
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub struct CgroupReclaimCounters {
+            $(pub $key: Option<u64>,)*
+        }
+
+        impl CgroupReclaimCounters {
+            const KEYS: &[&str] = &[$(stringify!($key)),*];
+
+            /// Each counter keyed by its `memory.stat` name.
+            pub fn named(&self) -> [(&'static str, Option<u64>); Self::KEYS.len()] {
+                [$((stringify!($key), self.$key)),*]
+            }
+
+            /// Parses the counters from `memory.stat` content.
+            pub fn parse(stat: &str) -> Self {
+                Self {
+                    $($key: flat_keyed::keyed_u64(stat, stringify!($key)),)*
+                }
+            }
+        }
+    };
+}
+
+reclaim_counters!(
+    workingset_refault_file,
+    workingset_refault_anon,
+    workingset_activate_file,
+    pgmajfault,
+    pgscan_direct,
+    pgsteal_direct,
+    pgscan_kswapd,
+    pgsteal_kswapd,
+);
+
+/// Cumulative `memory.events` or `memory.events.local` counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CgroupMemoryEvents {
     pub low: u64,
@@ -78,6 +134,10 @@ pub struct CgroupMemoryUsage {
     pub current_bytes: u64,
     pub anon_bytes: Option<u64>,
     pub limit: CgroupMemoryLimit,
+    pub reclaim: CgroupReclaimCounters,
+    /// The `max` count of `memory.events.local`: how often this cgroup
+    /// alone reached its own `memory.max`.
+    pub local_max_events: Option<u64>,
 }
 
 /// `memory.max`, distinguishing an unlimited cgroup from an unreadable limit.
@@ -88,16 +148,20 @@ pub enum CgroupMemoryLimit {
     Unknown,
 }
 
-/// Reads only usage and limit files, without reading event counters or PSI.
-/// An invalid `memory.current` is an error; missing or malformed limit and
-/// anonymous memory readings do not hide an otherwise valid usage sample.
+/// Reads usage, limit, `memory.stat` and the local `max` event count,
+/// without PSI. An invalid `memory.current` is an error; missing or malformed
+/// limit, `memory.stat` and event readings do not hide an otherwise valid
+/// usage sample.
 pub fn read_cgroup_memory_usage(cgroup: &Path) -> io::Result<CgroupMemoryUsage> {
     let read = |file| std::fs::read_to_string(cgroup.join(file));
     let current_bytes = parse_u64(cgroup, "memory.current", read("memory.current")?.trim())?;
-    let anon_bytes = read("memory.stat")
-        .and_then(|stat| parse_keyed_u64(cgroup, "memory.stat", &stat, "anon"))
+    let stat = read("memory.stat").unwrap_or_default();
+    let anon_bytes = parse_keyed_u64(cgroup, "memory.stat", &stat, "anon")
         .ok()
         .flatten();
+    let local_max_events = read("memory.events.local")
+        .ok()
+        .and_then(|events| flat_keyed::keyed_u64(&events, "max"));
     let limit = match read("memory.max").and_then(|max| parse_memory_max(cgroup, &max)) {
         Ok(Some(bytes)) => CgroupMemoryLimit::Limited(bytes),
         Ok(None) => CgroupMemoryLimit::Unlimited,
@@ -107,22 +171,41 @@ pub fn read_cgroup_memory_usage(cgroup: &Path) -> io::Result<CgroupMemoryUsage> 
         current_bytes,
         anon_bytes,
         limit,
+        reclaim: CgroupReclaimCounters::parse(&stat),
+        local_max_events,
     })
 }
 
 /// Reads the memory files of the cgroup at `cgroup`. Fails when `memory.max`,
 /// `memory.current`, `memory.stat` or `memory.events` is unreadable, or when
-/// one of their values read here is malformed; an unreadable
-/// `memory.pressure` yields `pressure: None`.
+/// one of their byte or event values read here is malformed. An unreadable
+/// `memory.pressure` yields `pressure: None`, an unreadable or malformed
+/// `memory.events.local` yields `events_local: None`, and a malformed reclaim
+/// counter or file-cache breakdown field (`file_mapped`, `file_dirty`,
+/// `file_writeback`, `active_file`, `inactive_file`) is `None`.
 pub fn read_cgroup_memory_state(cgroup: &Path) -> io::Result<CgroupMemoryState> {
     let read = |file: &str| std::fs::read_to_string(cgroup.join(file));
     let max = read("memory.max")?;
     let current = read("memory.current")?;
     let stat = read("memory.stat")?;
     let events = read("memory.events")?;
+    let events_local = read("memory.events.local").ok();
     let keyed = |file: &str, content: &str, key: &str| parse_keyed_u64(cgroup, file, content, key);
+    // The file-cache breakdown is additive diagnostics: a missing or malformed
+    // field is `None` without rejecting the sample.
+    let optional_stat = |key: &str| keyed("memory.stat", &stat, key).ok().flatten();
     // A counter the running kernel does not report has never fired.
-    let event = |key: &str| Ok::<_, io::Error>(keyed("memory.events", &events, key)?.unwrap_or(0));
+    let events_in = |file: &str, content: &str| {
+        let event = |key: &str| Ok::<_, io::Error>(keyed(file, content, key)?.unwrap_or(0));
+        Ok::<_, io::Error>(CgroupMemoryEvents {
+            low: event("low")?,
+            high: event("high")?,
+            max: event("max")?,
+            oom: event("oom")?,
+            oom_kill: event("oom_kill")?,
+            oom_group_kill: event("oom_group_kill")?,
+        })
+    };
     Ok(CgroupMemoryState {
         max_bytes: parse_memory_max(cgroup, &max)?,
         current_bytes: parse_u64(cgroup, "memory.current", current.trim())?,
@@ -133,15 +216,16 @@ pub fn read_cgroup_memory_state(cgroup: &Path) -> io::Result<CgroupMemoryState> 
             pagetables: keyed("memory.stat", &stat, "pagetables")?,
             sec_pagetables: keyed("memory.stat", &stat, "sec_pagetables")?,
             shmem: keyed("memory.stat", &stat, "shmem")?,
+            file_mapped: optional_stat("file_mapped"),
+            file_dirty: optional_stat("file_dirty"),
+            file_writeback: optional_stat("file_writeback"),
+            active_file: optional_stat("active_file"),
+            inactive_file: optional_stat("inactive_file"),
         },
-        events: CgroupMemoryEvents {
-            low: event("low")?,
-            high: event("high")?,
-            max: event("max")?,
-            oom: event("oom")?,
-            oom_kill: event("oom_kill")?,
-            oom_group_kill: event("oom_group_kill")?,
-        },
+        reclaim: CgroupReclaimCounters::parse(&stat),
+        events: events_in("memory.events", &events)?,
+        events_local: events_local
+            .and_then(|content| events_in("memory.events.local", &content).ok()),
         pressure: read("memory.pressure")
             .ok()
             .and_then(|content| parse_pressure(&content)),
@@ -156,7 +240,7 @@ fn parse_memory_max(cgroup: &Path, contents: &str) -> io::Result<Option<u64>> {
 }
 
 fn parse_keyed_u64(cgroup: &Path, file: &str, content: &str, key: &str) -> io::Result<Option<u64>> {
-    keyed_u64(content, key)
+    keyed_str(content, key)
         .map(|value| parse_u64(cgroup, &format!("{file} {key}"), value))
         .transpose()
 }
@@ -172,9 +256,11 @@ fn parse_u64(cgroup: &Path, file: &str, value: &str) -> io::Result<u64> {
 }
 
 /// The value of a `key value` line, as in `memory.stat` and `memory.events`.
-fn keyed_u64<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+/// A line with the key but no value is an empty value, which fails to parse,
+/// rather than a missing key.
+fn keyed_str<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     content.lines().find_map(|line| {
-        let (name, value) = line.split_once(' ')?;
+        let (name, value) = line.split_once(' ').unwrap_or((line, ""));
         (name == key).then(|| value.trim())
     })
 }
@@ -199,129 +285,4 @@ fn parse_pressure(content: &str) -> Option<CgroupMemoryPressure> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_cgroup(dir: &Path, files: &[(&str, &str)]) {
-        for (name, content) in files {
-            std::fs::write(dir.join(name), content).unwrap();
-        }
-    }
-
-    const STAT: &str = "anon 3000\nfile 2000\nkernel 700\nkernel_stack 50\n\
-        pagetables 300\nsec_pagetables 40\npercpu 10\nshmem 100\nfile_mapped 5\n";
-    const EVENTS: &str = "low 0\nhigh 4\nmax 9\noom 2\noom_kill 1\noom_group_kill 0\n";
-    const PRESSURE: &str = "some avg10=12.50 avg60=3.00 avg300=0.10 total=987654\n\
-        full avg10=4.25 avg60=1.00 avg300=0.00 total=123456\n";
-
-    #[test]
-    fn reads_limited_cgroup_with_pressure() {
-        let dir = tempfile::tempdir().unwrap();
-        write_cgroup(
-            dir.path(),
-            &[
-                ("memory.max", "8589934592\n"),
-                ("memory.current", "6100\n"),
-                ("memory.stat", STAT),
-                ("memory.events", EVENTS),
-                ("memory.pressure", PRESSURE),
-            ],
-        );
-
-        let state = read_cgroup_memory_state(dir.path()).unwrap();
-
-        assert_eq!(state.unreclaimable_bytes(), Some(3800));
-        assert_eq!(state.headroom_bytes(), Some(8_589_934_592 - 3800));
-        assert_eq!(
-            state,
-            CgroupMemoryState {
-                max_bytes: Some(8_589_934_592),
-                current_bytes: 6100,
-                stat: CgroupMemoryStat {
-                    anon: Some(3000),
-                    file: Some(2000),
-                    kernel: Some(700),
-                    pagetables: Some(300),
-                    sec_pagetables: Some(40),
-                    shmem: Some(100),
-                },
-                events: CgroupMemoryEvents {
-                    low: 0,
-                    high: 4,
-                    max: 9,
-                    oom: 2,
-                    oom_kill: 1,
-                    oom_group_kill: 0,
-                },
-                pressure: Some(CgroupMemoryPressure {
-                    some_avg10: 12.5,
-                    full_avg10: 4.25,
-                    some_total_us: 987_654,
-                    full_total_us: 123_456,
-                }),
-            }
-        );
-    }
-
-    #[test]
-    fn unlimited_cgroup_on_older_kernel_without_psi() {
-        let dir = tempfile::tempdir().unwrap();
-        write_cgroup(
-            dir.path(),
-            &[
-                ("memory.max", "max\n"),
-                ("memory.current", "10\n"),
-                ("memory.stat", "anon 7\nfile 3\n"),
-                ("memory.events", "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n"),
-            ],
-        );
-
-        let state = read_cgroup_memory_state(dir.path()).unwrap();
-
-        assert_eq!(state.max_bytes, None);
-        assert_eq!(state.headroom_bytes(), None);
-        assert_eq!(state.unreclaimable_bytes(), None);
-        assert_eq!(state.stat.anon, Some(7));
-        assert_eq!(state.stat.kernel, None);
-        assert_eq!(state.events.oom_group_kill, 0);
-        assert_eq!(state.pressure, None);
-    }
-
-    #[test]
-    fn rejects_missing_or_malformed_required_files() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(
-            read_cgroup_memory_state(dir.path()).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-
-        write_cgroup(
-            dir.path(),
-            &[
-                ("memory.max", "lots\n"),
-                ("memory.current", "10\n"),
-                ("memory.stat", STAT),
-                ("memory.events", EVENTS),
-            ],
-        );
-        let error = read_cgroup_memory_state(dir.path()).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        for (file, content) in [
-            ("memory.stat", "anon invalid\n"),
-            ("memory.events", "oom invalid\n"),
-        ] {
-            write_cgroup(
-                dir.path(),
-                &[
-                    ("memory.max", "max\n"),
-                    ("memory.stat", STAT),
-                    ("memory.events", EVENTS),
-                    (file, content),
-                ],
-            );
-            let error = read_cgroup_memory_state(dir.path()).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{file}");
-        }
-    }
-}
+mod tests;

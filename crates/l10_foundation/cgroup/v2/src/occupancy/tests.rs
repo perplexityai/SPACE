@@ -55,3 +55,20 @@ fn task_ids_skip_lines_that_are_not_ids() {
         [12, 34]
     );
 }
+
+#[test]
+fn dying_descendants_come_from_cgroup_stat() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        read_nr_dying_descendants(dir.path()).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    std::fs::write(
+        dir.path().join("cgroup.stat"),
+        "nr_descendants 4\nnr_dying_descendants 37\n",
+    )
+    .unwrap();
+    assert_eq!(read_nr_dying_descendants(dir.path()).unwrap(), Some(37));
+    std::fs::write(dir.path().join("cgroup.stat"), "nr_descendants 4\n").unwrap();
+    assert_eq!(read_nr_dying_descendants(dir.path()).unwrap(), None);
+}
