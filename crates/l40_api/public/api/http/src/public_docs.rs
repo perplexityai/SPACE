@@ -584,7 +584,11 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
                                 "required": ["limit_mib"],
                                 "additionalProperties": false,
                                 "properties": {
-                                    "limit_mib": { "type": "integer", "minimum": 1 }
+                                    "limit_mib": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": pplx_space_public_api::limits::MAX_VOLUME_MIB
+                                    }
                                 }
                             }
                         }

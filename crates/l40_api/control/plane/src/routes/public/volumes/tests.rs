@@ -33,6 +33,7 @@ type ReplayKey = (OrgId, &'static str, &'static str, String);
 #[derive(Default)]
 struct InMemoryVolumeStore {
     entries: Mutex<HashMap<ReplayKey, (RequestFingerprint, VolumeRecord)>>,
+    create_calls: AtomicUsize,
     fail_next: AtomicUsize,
 }
 
@@ -44,6 +45,7 @@ impl InMemoryVolumeStore {
 
 impl VolumeStore for InMemoryVolumeStore {
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let mut entries = self.entries.lock().expect("lock");
             let key = (
@@ -429,6 +431,48 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
 }
 
 #[tokio::test]
+async fn create_volume_size_bounds() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "vol-size";
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+
+    // 2^44 MiB would overflow a u64 byte count.
+    for size in [1_u64 << 44, 524_289, u64::MAX, 1, 524_288] {
+        let before = store.create_calls.load(Ordering::SeqCst);
+        let (status, _, body) = send(
+            &app,
+            Method::POST,
+            "/v1/volumes",
+            Some(key),
+            Some(&format!("size-{size}")),
+            &[],
+            Some(&format!(r#"{{"limit_mib":{size}}}"#)),
+        )
+        .await;
+        if size > 524_288 {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{size} MiB");
+            assert_eq!(body["code"], "invalid_request");
+            assert_eq!(body["message"], "Size must be at most 524288 MiB.");
+            assert_eq!(store.create_calls.load(Ordering::SeqCst), before);
+        } else {
+            assert_eq!(status, StatusCode::CREATED, "{size} MiB");
+            assert_eq!(body["limit_mib"], size);
+            assert_eq!(store.create_calls.load(Ordering::SeqCst), before + 1);
+        }
+    }
+
+    let spec = pplx_space_public_api_http::public_docs::public_openapi_value();
+    let schema =
+        &spec["paths"]["/volumes"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["properties"]["limit_mib"]["minimum"], 1);
+    assert_eq!(schema["properties"]["limit_mib"]["maximum"], 524_288);
+    Ok(())
+}
+
+#[tokio::test]
 async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
@@ -459,7 +503,23 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
     let (st, _, _) = post(&app, None, "k-anonymous", &headers).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
+    let invalid = StatusCode::UNPROCESSABLE_ENTITY;
     for (idem, body, expected) in [
+        (Some("k-array"), "[1]", invalid),
+        (Some("k-empty"), "{}", invalid),
+        (Some("k-string"), r#"{"limit_mib":"1"}"#, invalid),
+        (Some("k-bool"), r#"{"limit_mib":true}"#, invalid),
+        (Some("k-null"), r#"{"limit_mib":null}"#, invalid),
+        (Some("k-neg"), r#"{"limit_mib":-1}"#, invalid),
+        (Some("k-neg-zero"), r#"{"limit_mib":-0}"#, invalid),
+        (Some("k-zero-float"), r#"{"limit_mib":0.0}"#, invalid),
+        (Some("k-fraction"), r#"{"limit_mib":1.5}"#, invalid),
+        (
+            Some("k-over-u64"),
+            r#"{"limit_mib":18446744073709551616}"#,
+            invalid,
+        ),
+        (Some("k-dup"), r#"{"limit_mib":1,"limit_mib":2}"#, invalid),
         (Some("k0"), r#"{"limit_mib":0}"#, StatusCode::BAD_REQUEST),
         (None, r#"{"limit_mib":51200}"#, StatusCode::BAD_REQUEST),
         (Some(""), r#"{"limit_mib":51200}"#, StatusCode::BAD_REQUEST),
@@ -490,13 +550,27 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
             Some(body),
         )
         .await;
-        assert_eq!(st, expected);
+        assert_eq!(st, expected, "{body}");
         assert_eq!(err["code"], json!("invalid_request"));
-        if idem == Some("k0") {
-            assert_eq!(err["message"], "Size must be positive.");
-        }
+        let message = match idem {
+            Some("k0") => "Size must be positive.",
+            Some("k-neg") => concat!(
+                "invalid request body: limit_mib: invalid value: integer `-1`, ",
+                "expected u64 at line 1 column 15"
+            ),
+            Some("k-mal") => concat!(
+                "request body is not valid JSON: limit_mib: ",
+                "EOF while parsing a value at line 1 column 13"
+            ),
+            Some("k-t") => concat!(
+                "invalid request body: tenant_id: unknown field `tenant_id`, ",
+                "expected `limit_mib` at line 1 column 30"
+            ),
+            _ => continue,
+        };
+        assert_eq!(err["message"], message);
     }
-    assert_eq!(store.len(), 0);
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
 
     store.fail_next.store(1, Ordering::SeqCst);
     let ok_body = r#"{"limit_mib":51200}"#;

@@ -5,10 +5,11 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_accounts::OrgId;
+use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_public_api::{IdempotencyKey, PublicVolumeId, RequestFingerprint, routes as native};
 use pplx_space_public_api_http::PublicJson;
 use pplx_space_tenant_http::Tenant;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use std::{future::Future, pin::Pin};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
@@ -20,10 +21,39 @@ use crate::{
     routes::{AppState, mirror},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct CreateVolumeRequest {
     pub limit_mib: u64,
+}
+
+// A derived struct also accepts positional arrays. Read only a map, without
+// collecting into a JSON value that would discard duplicate keys.
+impl<'de> Deserialize<'de> for CreateVolumeRequest {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+
+        impl<'de> de::Visitor<'de> for Object {
+            type Value = CreateVolumeRequest;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a volume creation object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    limit_mib: u64,
+                }
+
+                let Fields { limit_mib } =
+                    Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(CreateVolumeRequest { limit_mib })
+            }
+        }
+
+        deserializer.deserialize_map(Object)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +135,11 @@ pub(super) async fn create_volume(
 ) -> Result<impl IntoResponse, PublicApiError> {
     if body.limit_mib == 0 {
         return Err(PublicApiError::bad_request("Size must be positive."));
+    }
+    if body.limit_mib > MAX_VOLUME_MIB {
+        return Err(PublicApiError::bad_request(format!(
+            "Size must be at most {MAX_VOLUME_MIB} MiB."
+        )));
     }
 
     let idempotency_key = mirror::idempotency_key(&headers)?;
