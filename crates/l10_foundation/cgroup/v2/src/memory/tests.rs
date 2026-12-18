@@ -165,6 +165,8 @@ fn rejects_missing_or_malformed_required_files() {
     for (file, content) in [
         ("memory.stat", "anon invalid\n"),
         ("memory.events", "oom invalid\n"),
+        ("memory.stat", "anon\n"),
+        ("memory.events", "max\n"),
     ] {
         write_cgroup(
             dir.path(),
@@ -198,6 +200,56 @@ fn malformed_local_events_leave_the_other_readings() {
     assert_eq!(state.current_bytes, 10);
     assert_eq!(state.events.max, 9);
     assert_eq!(state.reclaim.pgmajfault, Some(18));
+    // A key without a value is malformed, not a counter that never fired: a
+    // false 0 would make the next valid reading count its whole value.
+    std::fs::write(dir.path().join("memory.events.local"), "max\n").unwrap();
+    let state = read_cgroup_memory_state(dir.path()).unwrap();
+    assert_eq!(state.events_local, None);
+    assert_eq!(state.events.max, 9);
+}
+
+#[test]
+fn malformed_file_cache_breakdown_leaves_the_other_readings() {
+    let dir = tempfile::tempdir().unwrap();
+    for key in [
+        "file_mapped",
+        "file_dirty",
+        "file_writeback",
+        "active_file",
+        "inactive_file",
+    ] {
+        let stat: String = STAT
+            .lines()
+            .map(|line| match line.split_once(' ') {
+                Some((name, _)) if name == key => format!("{key} invalid\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        assert!(stat.contains(&format!("{key} invalid")), "{key}");
+        write_cgroup(
+            dir.path(),
+            &[
+                ("memory.max", "max\n"),
+                ("memory.current", "10\n"),
+                ("memory.stat", &stat),
+                ("memory.events", EVENTS),
+            ],
+        );
+        let state = read_cgroup_memory_state(dir.path()).unwrap();
+        let fields = [
+            ("file_mapped", state.stat.file_mapped, 5),
+            ("file_dirty", state.stat.file_dirty, 6),
+            ("file_writeback", state.stat.file_writeback, 7),
+            ("active_file", state.stat.active_file, 500),
+            ("inactive_file", state.stat.inactive_file, 1500),
+        ];
+        for (name, value, valid) in fields {
+            let expected = (name != key).then_some(valid);
+            assert_eq!(value, expected, "{name} with {key} malformed");
+        }
+        assert_eq!(state.stat.anon, Some(3000), "{key}");
+        assert_eq!(state.current_bytes, 10, "{key}");
+    }
 }
 
 #[test]

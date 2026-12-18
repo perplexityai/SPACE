@@ -86,6 +86,39 @@ fn growth_counts_increases_and_rebaselines_after_a_reset() {
         growth(&reset, &reading(2, Some(1), Some(5))),
         [(Events, "max", 1), (LocalEvents, "max", 1)]
     );
+    // Every hierarchical and local event key reports its own growth.
+    let events = |base: u64| CgroupMemoryEvents {
+        low: base + 1,
+        high: base + 2,
+        max: base + 3,
+        oom: base + 4,
+        oom_kill: base + 5,
+        oom_group_kill: base + 6,
+    };
+    let all_events = |hierarchical: u64, local: u64| {
+        cumulative_counters(&CgroupMemoryState {
+            events: events(hierarchical),
+            events_local: Some(events(local)),
+            ..CgroupMemoryState::default()
+        })
+    };
+    assert_eq!(
+        growth(&all_events(0, 0), &all_events(10, 20)),
+        [
+            (Events, "low", 10),
+            (Events, "high", 10),
+            (Events, "max", 10),
+            (Events, "oom", 10),
+            (Events, "oom_kill", 10),
+            (Events, "oom_group_kill", 10),
+            (LocalEvents, "low", 20),
+            (LocalEvents, "high", 20),
+            (LocalEvents, "max", 20),
+            (LocalEvents, "oom", 20),
+            (LocalEvents, "oom_kill", 20),
+            (LocalEvents, "oom_group_kill", 20),
+        ]
+    );
     // A counter that appears only in the current reading has no baseline.
     let without = reading(2, None, None);
     assert_eq!(growth(&without, &reading(2, Some(4), Some(9))), []);

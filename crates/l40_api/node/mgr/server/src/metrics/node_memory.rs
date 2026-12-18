@@ -132,9 +132,9 @@ pub fn space_cgroup_io_growth(growth: CgroupIoGrowth) {
     }
 }
 
-/// `nr_dying_descendants` of the parent's `cgroup.stat`: removed sandbox
-/// cgroups the kernel keeps because memory, usually page cache, is still
-/// charged to them.
+/// `nr_dying_descendants` of the parent's `cgroup.stat`: removed descendant
+/// cgroups the kernel has not yet destroyed, for example because memory such
+/// as page cache is still charged to them.
 pub fn space_cgroup_dying_descendants(count: u64) {
     gauge(
         "node_memory.space_cgroup.dying_descendants",

@@ -170,11 +170,13 @@ fn sandbox(byte: u8) -> SandboxId {
 }
 
 #[test]
-fn growth_counts_new_cgroups_from_zero_after_the_first_sweep() {
+fn growth_counts_a_new_cgroup_from_zero_only_when_a_listing_lacked_it() {
     let start = Instant::now();
     let at = |secs| start + Duration::from_secs(secs);
+    // Each read takes a second, so a rate from zero must run to its end.
     let counters = |sampled_at, inode, refaults, max| VmCounters {
         sampled_at: at(sampled_at),
+        read_by: at(sampled_at + 1),
         identity: (1, inode),
         refault_file: Some(refaults),
         local_max_events: Some(max),
@@ -186,45 +188,51 @@ fn growth_counts_new_cgroups_from_zero_after_the_first_sweep() {
         local_max_events: max,
         io_read_bytes: None,
     };
-    let (vm, other, late, restored) = (sandbox(1), sandbox(2), sandbox(3), sandbox(4));
+    let (vm, other, late, fresh) = (sandbox(1), sandbox(2), sandbox(3), sandbox(4));
+    let listing = |secs, cgroups: &[(SandboxId, u64)]| {
+        Some(Listing {
+            at: at(secs),
+            cgroups: cgroups.iter().copied().collect(),
+        })
+    };
     let tags = (CgroupLimitBucket::UpTo2Gib, AgeBucket::Under5m);
     let mut tracker = GrowthTracker::default();
     let sweep = |tracker: &mut GrowthTracker,
-                 sweep_at,
+                 listing: Option<Listing>,
                  resident: &[SandboxId],
                  sampled: Vec<(SandboxId, VmCounters)>| {
         let resident: HashSet<_> = resident.iter().copied().collect();
+        let listed = listing.as_ref().map(|listing| listing.cgroups.len());
         let growth = tracker.record(
-            at(sweep_at),
-            &resident,
+            listing,
             sampled
                 .into_iter()
                 .map(|(id, counters)| (id, counters, tags.0, tags.1))
                 .collect(),
         );
-        let max_events = vms_with_max_events(&resident, &growth);
+        let max_events = vms_with_max_events(&resident, listed, &growth);
         let growth: Vec<_> = growth.into_iter().map(|(growth, ..)| growth).collect();
         (growth, max_events)
     };
 
-    // The first sweep after start is only a baseline, even for VMs it does
-    // not reach.
+    // The first sweep has no earlier listing, so every sample is a baseline:
+    // its counters may predate the sandbox's registration.
     assert_eq!(
         sweep(
             &mut tracker,
-            0,
+            listing(0, &[(vm, 9), (other, 3)]),
             &[vm, other],
             vec![(vm, counters(1, 9, 100, 2))]
         ),
         (vec![], None)
     );
-    // Same cgroup: growth since its previous sample. `other` was resident
-    // but unsampled at the first sweep, so its cgroup may be old: baseline.
-    // `late` arrived after the first sweep: everything counts, since then.
+    // Same cgroup: growth since its previous sample. `other` was listed at
+    // the previous sweep, so its first sample is a baseline. `late` was not,
+    // so it counts from zero since that listing began, to the end of its read.
     assert_eq!(
         sweep(
             &mut tracker,
-            30,
+            listing(30, &[(vm, 9), (other, 3), (late, 5)]),
             &[vm, other, late],
             vec![
                 (vm, counters(31, 9, 160, 5)),
@@ -233,63 +241,207 @@ fn growth_counts_new_cgroups_from_zero_after_the_first_sweep() {
             ]
         ),
         (
-            vec![growth(30, Some(60), Some(3)), growth(33, Some(40), Some(4))],
+            vec![growth(30, Some(60), Some(3)), growth(34, Some(40), Some(4))],
             Some(2)
         )
     );
-    // Recreated while resident (new identity): counts from zero since the
-    // previous sample. A counter that went backwards in the same cgroup is
-    // unknown. `restored` arrived but was not reached: it counts from zero
-    // at its first sample, since the sweep before it arrived.
+    // Recreated (new identity): counts from zero since the previous sample
+    // began, when the cgroup it replaced still existed. A counter that went
+    // backwards in the same cgroup is unknown.
     assert_eq!(
         sweep(
             &mut tracker,
-            60,
-            &[vm, other, late, restored],
-            vec![(vm, counters(61, 10, 7, 1)), (other, counters(62, 3, 0, 0)),]
+            listing(60, &[(vm, 10), (other, 3), (late, 5)]),
+            &[vm, other, late],
+            vec![(vm, counters(61, 10, 7, 1)), (other, counters(62, 3, 0, 0))]
         ),
         (
-            vec![growth(30, Some(7), Some(1)), growth(30, None, Some(0))],
+            vec![growth(31, Some(7), Some(1)), growth(30, None, Some(0))],
             Some(1)
         )
     );
+    // A VM that leaves keeps its last sample while its cgroup exists, so a
+    // return with the same cgroup grows from that sample, and a return with
+    // a new cgroup counts from zero since it.
+    assert_eq!(tracker_departed(&tracker, &[vm]), [other, late]);
     assert_eq!(
         sweep(
             &mut tracker,
-            90,
-            &[vm, restored],
-            vec![(restored, counters(95, 6, 50, 9))]
+            listing(120, &[(vm, 10), (other, 11), (late, 5)]),
+            &[vm, other, late],
+            vec![
+                (late, counters(121, 5, 46, 4)),
+                (other, counters(122, 11, 8, 2))
+            ]
         ),
-        (vec![growth(65, Some(50), Some(9))], Some(1))
+        (
+            vec![growth(88, Some(6), Some(0)), growth(61, Some(8), Some(2))],
+            Some(1)
+        )
     );
-    // A VM that leaves keeps its identity while its cgroup exists, so a
-    // return with the same cgroup grows from the last sample, not from zero.
-    assert_eq!(tracker_departed(&tracker, &[vm, restored]), [other, late]);
-    assert_eq!(
-        sweep(
-            &mut tracker,
-            120,
-            &[vm, restored, late],
-            vec![(late, counters(121, 5, 46, 4))]
-        ),
-        (vec![growth(88, Some(6), Some(0))], Some(0))
-    );
-    // Once its cgroup is gone it is forgotten, and a return counts from zero
-    // since the previous sweep.
+    // Once its cgroup is gone it is forgotten. A return with a cgroup the
+    // previous listing had under another inode counts from zero since it.
     tracker.forget(&[other]);
     assert_eq!(
         sweep(
             &mut tracker,
-            150,
+            listing(150, &[(vm, 10), (other, 12)]),
             &[vm, other],
-            vec![(other, counters(152, 11, 8, 2))]
+            vec![(other, counters(152, 12, 9, 3))]
         ),
-        (vec![growth(32, Some(8), Some(2))], Some(1))
+        (vec![growth(33, Some(9), Some(3))], Some(1))
     );
-    // Without a comparable local max count the gauge is unknown; with no
-    // resident VM it is a known 0.
-    assert_eq!(sweep(&mut tracker, 180, &[vm], vec![]), (vec![], None));
-    assert_eq!(sweep(&mut tracker, 210, &[], vec![]), (vec![], Some(0)));
+    // After a failed listing, a new cgroup's first sample is a baseline.
+    assert_eq!(sweep(&mut tracker, None, &[vm], vec![]), (vec![], None));
+    assert_eq!(
+        sweep(
+            &mut tracker,
+            listing(210, &[(vm, 10), (fresh, 20)]),
+            &[vm, fresh],
+            vec![(fresh, counters(212, 20, 5, 1))]
+        ),
+        (vec![], None)
+    );
+    // With no resident VM the gauge is a known 0 only when the listing found
+    // no jailer cgroup: an empty inventory before startup recovery is not.
+    assert_eq!(
+        sweep(&mut tracker, listing(240, &[]), &[], vec![]),
+        (vec![], Some(0))
+    );
+    assert_eq!(
+        sweep(&mut tracker, listing(270, &[(vm, 10)]), &[], vec![]),
+        (vec![], None)
+    );
+    assert_eq!(sweep(&mut tracker, None, &[], vec![]), (vec![], None));
+}
+
+#[test]
+fn a_bound_survives_sweeps_that_list_but_do_not_sample_the_cgroup() {
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    let counters = |sampled_at, inode, max| VmCounters {
+        sampled_at: at(sampled_at),
+        read_by: at(sampled_at + 1),
+        identity: (1, inode),
+        refault_file: None,
+        local_max_events: Some(max),
+        io: None,
+    };
+    let listing = |secs, cgroups: &[(SandboxId, u64)]| {
+        Some(Listing {
+            at: at(secs),
+            cgroups: cgroups.iter().copied().collect(),
+        })
+    };
+    let (vm, restored) = (sandbox(1), sandbox(2));
+    let tags = (CgroupLimitBucket::UpTo2Gib, AgeBucket::Under5m);
+    let record = |tracker: &mut GrowthTracker, listing, sampled: Vec<(SandboxId, VmCounters)>| {
+        let growth = tracker.record(
+            listing,
+            sampled
+                .into_iter()
+                .map(|(id, counters)| (id, counters, tags.0, tags.1))
+                .collect(),
+        );
+        growth
+            .into_iter()
+            .map(|(growth, ..)| (growth.elapsed.as_secs(), growth.local_max_events))
+            .collect::<Vec<_>>()
+    };
+    let mut tracker = GrowthTracker::default();
+    assert_eq!(
+        record(
+            &mut tracker,
+            listing(0, &[(vm, 9)]),
+            vec![(vm, counters(1, 9, 2))]
+        ),
+        []
+    );
+    // `restored` appears after the first listing, is listed twice and is
+    // missed by a failed listing between, and is first sampled at 91 s: it
+    // still counts from zero since the listing that lacked it, so its
+    // restore-time reclaim is kept.
+    assert_eq!(
+        record(&mut tracker, listing(30, &[(vm, 9), (restored, 4)]), vec![]),
+        []
+    );
+    assert_eq!(record(&mut tracker, None, vec![]), []);
+    assert_eq!(
+        record(&mut tracker, listing(60, &[(vm, 9), (restored, 4)]), vec![]),
+        []
+    );
+    assert_eq!(
+        record(
+            &mut tracker,
+            listing(90, &[(vm, 9), (restored, 4)]),
+            vec![(restored, counters(91, 4, 7))]
+        ),
+        [(92, Some(7))]
+    );
+    // A bound belongs to one inode: a cgroup recreated at the same name
+    // before its first sample is bounded by the listing that had the old one.
+    let mut tracker = GrowthTracker::default();
+    record(&mut tracker, listing(0, &[]), vec![]);
+    record(&mut tracker, listing(30, &[(restored, 4)]), vec![]);
+    record(&mut tracker, listing(60, &[(restored, 5)]), vec![]);
+    assert_eq!(
+        record(
+            &mut tracker,
+            listing(90, &[(restored, 5)]),
+            vec![(restored, counters(91, 5, 7))]
+        ),
+        [(62, Some(7))]
+    );
+}
+
+#[test]
+fn a_resident_vm_with_unchanged_local_max_is_a_known_zero() {
+    let growth = |max| {
+        (
+            VmCgroupGrowth {
+                elapsed: Duration::from_secs(30),
+                refault_file: None,
+                local_max_events: max,
+                io_read_bytes: None,
+            },
+            CgroupLimitBucket::UpTo2Gib,
+            AgeBucket::Under5m,
+        )
+    };
+    let resident = HashSet::from([sandbox(1)]);
+    assert_eq!(
+        vms_with_max_events(&resident, Some(1), &[growth(Some(0))]),
+        Some(0)
+    );
+    assert_eq!(
+        vms_with_max_events(&resident, None, &[growth(Some(0))]),
+        Some(0)
+    );
+    assert_eq!(
+        vms_with_max_events(&resident, Some(1), &[growth(None)]),
+        None
+    );
+}
+
+#[test]
+fn listing_names_jailer_cgroups_by_inode_and_skips_other_entries() {
+    let parent = tempfile::tempdir().expect("temporary cgroup parent");
+    let (vm, other) = (sandbox(1), sandbox(2));
+    for name in [vm.to_string(), other.to_string(), format!("sbx-{vm}")] {
+        std::fs::create_dir(parent.path().join(name)).unwrap();
+    }
+    std::fs::write(parent.path().join("memory.max"), "max\n").unwrap();
+    let before = Instant::now();
+    let listing = list_jailer_cgroups(parent.path()).expect("readable parent");
+    assert!(listing.at >= before);
+    assert_eq!(
+        listing.cgroups,
+        HashMap::from([
+            (vm, identity(&parent.path().join(vm.to_string())).1),
+            (other, identity(&parent.path().join(other.to_string())).1),
+        ])
+    );
+    assert_eq!(list_jailer_cgroups(&parent.path().join("missing")), None);
 }
 
 fn tracker_departed(tracker: &GrowthTracker, resident: &[SandboxId]) -> Vec<SandboxId> {
@@ -342,52 +494,74 @@ fn resident_info(sandbox_id: SandboxId) -> SidecarInfo {
 }
 
 #[tokio::test(start_paused = true)]
-async fn first_sweep_after_recovery_baselines_the_recovered_vms() {
+async fn a_surviving_vm_is_unknown_then_baselined_then_grows_and_a_new_vm_counts_from_zero() {
     let parent = tempfile::tempdir().expect("temporary cgroup parent");
     let vm = sandbox(1);
     let cgroup = parent.path().join(vm.to_string());
     std::fs::create_dir(&cgroup).unwrap();
-    // A VM that survived the restart, with large lifetime counters.
+    // A VM that survived a restart, with large lifetime counters, not yet
+    // re-registered by startup recovery.
     write_counters(&cgroup, 2_000_000, 40);
     let sidecars = Arc::new(Mutex::new(HashMap::new()));
-    let (recovered, shutdown) = (CancellationToken::new(), CancellationToken::new());
+    let shutdown = CancellationToken::new();
     let (sweeps, mut swept) = tokio::sync::mpsc::unbounded_channel();
     let sampler = tokio::spawn(sample(
         Arc::clone(&sidecars),
         HostReads::new(1),
         Arc::from(parent.path()),
-        recovered.clone(),
         shutdown.clone(),
         move |max_events, growth: &[(VmCgroupGrowth, CgroupLimitBucket, AgeBucket)]| {
-            let growth: Vec<_> = growth
+            let mut growth: Vec<_> = growth
                 .iter()
                 .map(|(growth, ..)| (growth.refault_file, growth.local_max_events))
                 .collect();
+            growth.sort_unstable();
             sweeps.send((max_events, growth)).unwrap();
         },
     ));
+    // Each sweep reports within one interval plus its listing and sampling
+    // deadlines; a missing sweep fails the test instead of hanging it.
+    let mut next_sweep = async || {
+        tokio::time::timeout(SAMPLE_INTERVAL + SWEEP_DEADLINE * 2, swept.recv())
+            .await
+            .expect("the sampler reports every sweep")
+    };
 
-    // Before recovery finishes the inventory is empty and nothing is swept.
-    tokio::time::sleep(SAMPLE_INTERVAL * 3).await;
-    assert_eq!(
-        swept.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    );
+    // An empty inventory with a listed jailer cgroup is unknown, not 0.
+    assert_eq!(next_sweep().await, Some((None, vec![])));
 
-    // Recovery re-registers the VM, then signals.
+    // Once re-registered, the first sample is a baseline, not the lifetime
+    // counters as growth: the previous listing already had the cgroup.
     sidecars
         .lock()
         .await
         .insert(vm.to_string(), resident_info(vm));
-    recovered.cancel();
-    assert_eq!(swept.recv().await, Some((None, vec![])));
+    assert_eq!(next_sweep().await, Some((None, vec![])));
 
     // The next sweep counts growth since that baseline.
     write_counters(&cgroup, 2_000_090, 41);
     assert_eq!(
-        swept.recv().await,
+        next_sweep().await,
         Some((Some(1), vec![(Some(90), Some(1))]))
     );
+
+    // A VM whose cgroup the previous sweep's listing lacked counts its whole
+    // counters from zero.
+    let new_vm = sandbox(2);
+    let new_cgroup = parent.path().join(new_vm.to_string());
+    std::fs::create_dir(&new_cgroup).unwrap();
+    write_counters(&new_cgroup, 500, 3);
+    sidecars
+        .lock()
+        .await
+        .insert(new_vm.to_string(), resident_info(new_vm));
+    assert_eq!(
+        next_sweep().await,
+        Some((Some(1), vec![(Some(0), Some(0)), (Some(500), Some(3))]))
+    );
     shutdown.cancel();
-    sampler.await.unwrap();
+    tokio::time::timeout(SAMPLE_INTERVAL, sampler)
+        .await
+        .expect("the sampler stops on shutdown")
+        .unwrap();
 }

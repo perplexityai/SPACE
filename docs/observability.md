@@ -804,32 +804,44 @@ cgroup excludes sidecars. Missing or unreadable usage is not reported as zero.
 | `sandbox.cgroup.memory.workingset_refault_file_per_sec` | distribution | per second: growth of `workingset_refault_file` in `memory.stat`, in pages |
 | `sandbox.cgroup.memory.local_max_events_per_sec` | distribution | per second: growth of `max` in `memory.events.local`, the times the VM cgroup itself reached its `memory.max` |
 | `sandbox.cgroup.io.read_bytes_per_sec` | distribution | per second: growth of `rbytes` in `io.stat`, counted per device |
-| `sandbox.cgroup.memory.vms_with_max_events` | gauge | VMs sampled in the latest sweep whose `local_max_events` grew; 0 when no VM is resident, and not emitted when no sampled VM had a comparable count |
+| `sandbox.cgroup.memory.vms_with_max_events` | gauge | VMs sampled in the latest sweep whose `local_max_events` grew; 0 when no VM is resident and the sweep listed no jailer cgroup, and not emitted when no sampled VM had a comparable count, or when no VM is resident and the listing failed or still found jailer cgroups (as before startup recovery, or while a removed VM's cgroup directory is left behind) |
 
 The rate distributions record one value per VM per sample: the counter's
 growth divided by the time it covers, normally the 30 seconds since the VM's
-previous sample, and longer for a VM a truncated sweep skipped. The first
-sweep after sandbox-manager has re-registered the VMs that survived its
-restart is a baseline and records nothing. After that, a cgroup that is new
-since the previous sweep counts its whole value from zero: a VM whose jailer
-cgroup was recreated (its directory's device and inode changed), and a VM
-that became resident since the previous sweep, so the first sample after a
-restore shows its restore-time reclaim. For a new cgroup the time runs from
-the start of the latest sweep at which the VM was not resident, or from the
-last sample of the cgroup it replaced, not from the cgroup's creation, so the
-first value understates the rate of a cgroup created late in that interval.
-A VM that
+previous sample, and longer for a VM a truncated sweep skipped. Neither a VM's
+registration nor the previous sweep bounds when its cgroup's counters started:
+cold start creates the jailer cgroup before it registers the sandbox, and a VM
+that survived a sandbox-manager restart carries its lifetime counters. So each
+sweep first lists the jailer cgroups in the sandbox parent cgroup, and a
+cgroup's first sample counts its whole value from zero only when a listing
+lacked it (or had another inode at that name), over the time from the start of
+the latest such listing to the end of the sample's reads. That bound is kept
+across later sweeps that list the cgroup without sampling it, such as
+truncated sweeps, and across a failed listing. Otherwise, including at the
+first sweep after a restart, the first sample is a baseline and records
+nothing; so is the first sample of a cgroup first listed, or first sampled, at
+the sweep after a failed listing, when no kept bound covers it.
+A VM whose jailer cgroup was recreated (its directory's device and inode
+changed) between two samples counts the new cgroup's whole value from zero,
+over the time from the start of the previous sample, when the cgroup it
+replaced still existed, to the end of the new sample's reads. Values counted
+from zero can therefore only understate the rate, as long as each listing is
+complete, and a restored VM's first sample shows its restore-time reclaim when
+it is counted from zero. Absence from a listing is taken as proof that the
+cgroup did not exist yet, so a directory read that skips an entry while
+another cgroup is removed would let an older cgroup's first sample count its
+lifetime value and overstate that one rate, or, when that was the only jailer
+cgroup and no VM is resident, report a gauge of 0 for one sweep. A VM that
 leaves and returns with the same cgroup, which sandbox-manager keeps track of
-until the cgroup directory is gone, grows from its last sample. A VM that was
-resident at the first sweep but not sampled then has a baseline as its first
-sample. A counter that went backwards in the same cgroup records nothing for
-that interval. A counter the kernel does not report, or `io.stat` when the io
-controller is not enabled for VM cgroups, records nothing rather than zero.
-`io.stat` lists only devices the cgroup has used and drops a removed device's
-line, so read bytes are counted per device and a removed device subtracts
-nothing. A device whose `rbytes` was missing or malformed at the previous
-sample is a new baseline. I/O through a stacked device, such as device-mapper or a loop device
-over a file on NVMe, counts once per layer.
+until the cgroup directory is gone, grows from its last sample. A counter that
+went backwards in the same cgroup records nothing for that interval. A counter
+the kernel does not report, or `io.stat` when the io controller is not enabled
+for VM cgroups, records nothing rather than zero. `io.stat` lists only devices
+the cgroup has used and drops a removed device's line, so read bytes are
+counted per device and a removed device subtracts nothing. A device whose
+`rbytes` was missing or malformed at the previous sample is a new baseline.
+I/O through a stacked device, such as device-mapper or a loop device over a
+file on NVMe, counts once per layer.
 
 These metrics cover only VM jailer cgroups. A sandbox's sidecar cgroup
 (`sbx-<id>`) has its own `memory.max` and feeds the parent's hierarchical
@@ -1397,7 +1409,7 @@ or malformed.
 | `node_memory.space_cgroup.headroom_bytes` | gauge | `memory.max` minus anonymous, kernel and shared memory |
 | `node_memory.space_cgroup.psi_some_avg10`, `psi_full_avg10` | gauge | `memory.pressure` |
 | `node_memory.space_cgroup.read_success` | gauge | 1 when the last read succeeded |
-| `node_memory.space_cgroup.dying_descendants` | gauge | `nr_dying_descendants` in `cgroup.stat`: removed cgroups still pinned by charged memory, usually page cache |
+| `node_memory.space_cgroup.dying_descendants` | gauge | `nr_dying_descendants` in `cgroup.stat`: removed descendant cgroups the kernel has not yet destroyed, for example because page cache is still charged to them |
 | `node_memory.space_cgroup.events`, `events_cumulative` | counter, gauge | `memory.events`, tagged `event` |
 | `node_memory.space_cgroup.local_events`, `local_events_cumulative` | counter, gauge | `memory.events.local`, tagged `event` |
 | `node_memory.space_cgroup.memory_stat`, `memory_stat_cumulative` | counter, gauge | `memory.stat` counters, tagged `stat`: `workingset_refault_file`, `workingset_refault_anon`, `workingset_activate_file`, `pgmajfault`, `pgscan_direct`, `pgsteal_direct`, `pgscan_kswapd`, `pgsteal_kswapd` |
@@ -1433,7 +1445,9 @@ subtree at its `memory.max` or `memory.high`, the parent at its own limit, or
 the host short of free memory. `pgscan_kswapd` is the host's background
 reclaim. Compare `pgscan_direct` with `local_events{event:max}` to tell
 parent-cap reclaim from per-VM reclaim, and use the per-VM
-`sandbox.cgroup.memory.local_max_events_per_sec` to find the VMs.
+`sandbox.cgroup.memory.local_max_events_per_sec`, tagged by limit and age
+bucket, to see which VM cohorts reach their caps. The rate does not name a
+VM; read a suspect VM's `memory.events.local` on the worker to identify it.
 
 ## Guest memory in use
 

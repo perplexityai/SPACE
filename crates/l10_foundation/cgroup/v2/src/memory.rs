@@ -181,7 +181,8 @@ pub fn read_cgroup_memory_usage(cgroup: &Path) -> io::Result<CgroupMemoryUsage> 
 /// one of their byte or event values read here is malformed. An unreadable
 /// `memory.pressure` yields `pressure: None`, an unreadable or malformed
 /// `memory.events.local` yields `events_local: None`, and a malformed reclaim
-/// counter is `None`.
+/// counter or file-cache breakdown field (`file_mapped`, `file_dirty`,
+/// `file_writeback`, `active_file`, `inactive_file`) is `None`.
 pub fn read_cgroup_memory_state(cgroup: &Path) -> io::Result<CgroupMemoryState> {
     let read = |file: &str| std::fs::read_to_string(cgroup.join(file));
     let max = read("memory.max")?;
@@ -190,6 +191,9 @@ pub fn read_cgroup_memory_state(cgroup: &Path) -> io::Result<CgroupMemoryState> 
     let events = read("memory.events")?;
     let events_local = read("memory.events.local").ok();
     let keyed = |file: &str, content: &str, key: &str| parse_keyed_u64(cgroup, file, content, key);
+    // The file-cache breakdown is additive diagnostics: a missing or malformed
+    // field is `None` without rejecting the sample.
+    let optional_stat = |key: &str| keyed("memory.stat", &stat, key).ok().flatten();
     // A counter the running kernel does not report has never fired.
     let events_in = |file: &str, content: &str| {
         let event = |key: &str| Ok::<_, io::Error>(keyed(file, content, key)?.unwrap_or(0));
@@ -212,11 +216,11 @@ pub fn read_cgroup_memory_state(cgroup: &Path) -> io::Result<CgroupMemoryState> 
             pagetables: keyed("memory.stat", &stat, "pagetables")?,
             sec_pagetables: keyed("memory.stat", &stat, "sec_pagetables")?,
             shmem: keyed("memory.stat", &stat, "shmem")?,
-            file_mapped: keyed("memory.stat", &stat, "file_mapped")?,
-            file_dirty: keyed("memory.stat", &stat, "file_dirty")?,
-            file_writeback: keyed("memory.stat", &stat, "file_writeback")?,
-            active_file: keyed("memory.stat", &stat, "active_file")?,
-            inactive_file: keyed("memory.stat", &stat, "inactive_file")?,
+            file_mapped: optional_stat("file_mapped"),
+            file_dirty: optional_stat("file_dirty"),
+            file_writeback: optional_stat("file_writeback"),
+            active_file: optional_stat("active_file"),
+            inactive_file: optional_stat("inactive_file"),
         },
         reclaim: CgroupReclaimCounters::parse(&stat),
         events: events_in("memory.events", &events)?,
@@ -252,9 +256,11 @@ fn parse_u64(cgroup: &Path, file: &str, value: &str) -> io::Result<u64> {
 }
 
 /// The value of a `key value` line, as in `memory.stat` and `memory.events`.
+/// A line with the key but no value is an empty value, which fails to parse,
+/// rather than a missing key.
 fn keyed_str<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     content.lines().find_map(|line| {
-        let (name, value) = line.split_once(' ')?;
+        let (name, value) = line.split_once(' ').unwrap_or((line, ""));
         (name == key).then(|| value.trim())
     })
 }

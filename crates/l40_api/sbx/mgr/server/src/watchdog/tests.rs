@@ -517,7 +517,6 @@ async fn recover_all_monitors_running_vm_without_consulting_cache_dir() {
 
     watchdog.recover_all_in(run_dir.path()).await;
 
-    assert!(watchdog.recovered.is_cancelled());
     assert!(
         watchdog.get_health(&sandbox_id).await.is_some(),
         "running VM with a DB row must be re-registered for monitoring \
@@ -547,15 +546,12 @@ async fn recover_all_skips_dead_vm() {
     let run_dir = tempfile::tempdir().expect("temp run dir must be creatable");
     write_run_dir_fc_pid(run_dir.path(), &sandbox_id, false);
 
-    assert!(!watchdog.recovered.is_cancelled());
     watchdog.recover_all_in(run_dir.path()).await;
 
     assert!(
         watchdog.get_health(&sandbox_id).await.is_none(),
         "a sandbox whose fc.pid does not resolve has no VM to monitor"
     );
-    // With no VM recovered, the memory sampler may still start.
-    assert!(watchdog.recovered.is_cancelled());
 }
 
 #[tokio::test]
