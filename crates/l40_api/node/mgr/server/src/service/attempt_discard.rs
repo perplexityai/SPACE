@@ -30,12 +30,6 @@ fn refuse(state: &str, name: &str, why: &str) -> Status {
     Status::failed_precondition(format!("{state}: attempt disk {name} {why}"))
 }
 
-/// Delete `disk`'s clone if it's a writable snapshot of the current
-/// `instance/` that `booted`, the jail's rootfs, doesn't live on. With a
-/// `live` VM, `booted` must be proven to live on `instance/`. Returns whether a clone was
-/// deleted. Every other target is refused and left as it was. The delete goes
-/// by ID through the descriptor lineage was proved on, so a name swapped in
-/// meanwhile is never the one deleted.
 #[cfg(test)]
 pub(super) fn discard_in(
     sandbox: &File,
@@ -46,6 +40,12 @@ pub(super) fn discard_in(
     discard_in_booted(sandbox, disk, booted.map(BootedFiles::File), live)
 }
 
+/// Delete `disk`'s clone if it's a writable snapshot of the current
+/// `instance/` that `booted`, the jail's rootfs, doesn't live on. With a
+/// `live` VM, `booted` must be proven to live on `instance/`. Returns whether a clone was
+/// deleted. Every other target is refused and left as it was. The delete goes
+/// by ID through the descriptor lineage was proved on, so a name swapped in
+/// meanwhile is never the one deleted.
 fn discard_in_booted(
     sandbox: &File,
     disk: &AttemptDisk,

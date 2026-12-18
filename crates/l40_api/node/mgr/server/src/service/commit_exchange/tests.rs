@@ -777,7 +777,7 @@ fn incomplete_sysfs_metadata_fails_closed() {
     let sysfs = temp.path();
     let rdev = nix::sys::stat::makedev(253, 9);
     let dev_dir = sysfs.join("dev/block/253:9");
-    let no_loop = |_: &str| Ok(None);
+    let no_loop = |_: &str, _: u64| Ok(None);
 
     // Missing sysfs node -> Err; non-dm block -> Ok(None); dm/ without name -> Err;
     // non-sbxroot dm -> Ok(None); empty slaves -> Err.
@@ -792,22 +792,29 @@ fn incomplete_sysfs_metadata_fails_closed() {
     std::fs::create_dir_all(dev_dir.join("slaves")).unwrap();
     composite_backings_in(sysfs, rdev, no_loop).unwrap_err();
 
-    // Warm-pool sbxroot-* with two live bare loops -> Ok(None); detached loop -> Err.
-    for loop_name in ["loop1", "loop2"] {
-        std::fs::create_dir_all(sysfs.join("class/block").join(loop_name)).unwrap();
+    // Warm-pool sbxroot-* needs valid sysfs `dev` numbers and live bare loops.
+    for (loop_name, dev_num) in [("loop1", "7:1\n"), ("loop2", "7:2\n")] {
+        let dir = sysfs.join("class/block").join(loop_name);
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dev_dir.join("slaves").join(loop_name), "").unwrap();
+        std::fs::write(dir.join("dev"), dev_num).unwrap();
     }
-    let only_loop1 = |n: &str| Ok((n == "loop1").then_some((1, 10)));
-    let map_loops = |n: &str| match n {
-        "loop1" => Ok(Some((1, 10))),
-        "loop2" => Ok(Some((1, 20))),
-        "loop3" => Ok(Some((2, 30))),
+    let only_loop1 = |n: &str, d: u64| {
+        Ok((n == "loop1" && d == nix::sys::stat::makedev(7, 1)).then_some((1, 10)))
+    };
+    let map_loops = |n: &str, d: u64| match (n, d) {
+        ("loop1", x) if x == nix::sys::stat::makedev(7, 1) => Ok(Some((1, 10))),
+        ("loop2", x) if x == nix::sys::stat::makedev(7, 2) => Ok(Some((1, 20))),
+        ("loop3", x) if x == nix::sys::stat::makedev(7, 3) => Ok(Some((2, 30))),
         _ => Ok(None),
     };
     assert_eq!(composite_backings_in(sysfs, rdev, map_loops).unwrap(), None);
     composite_backings_in(sysfs, rdev, only_loop1).unwrap_err();
+    std::fs::write(sysfs.join("class/block/loop1/dev"), "bad\n").unwrap();
+    composite_backings_in(sysfs, rdev, map_loops).unwrap_err();
+    std::fs::write(sysfs.join("class/block/loop1/dev"), "7:1\n").unwrap();
 
-    // Encrypted sbxroot-* (origin + -cow crypt leg): detached crypt loop -> Err; both -> Some.
+    // Encrypted sbxroot-* (origin + -cow crypt leg): missing crypt loop `dev` or detached -> Err.
     std::fs::remove_file(dev_dir.join("slaves/loop2")).unwrap();
     let cow = sysfs.join("class/block/dm-10");
     std::fs::create_dir_all(cow.join("dm")).unwrap();
@@ -815,6 +822,9 @@ fn incomplete_sysfs_metadata_fails_closed() {
     std::fs::write(cow.join("dm/name"), "sbxroot-test-cow\n").unwrap();
     std::fs::write(cow.join("slaves/loop3"), "").unwrap();
     std::fs::write(dev_dir.join("slaves/dm-10"), "").unwrap();
+    composite_backings_in(sysfs, rdev, map_loops).unwrap_err();
+    std::fs::create_dir_all(sysfs.join("class/block/loop3")).unwrap();
+    std::fs::write(sysfs.join("class/block/loop3/dev"), "7:3\n").unwrap();
     composite_backings_in(sysfs, rdev, only_loop1).unwrap_err();
     assert_eq!(
         composite_backings_in(sysfs, rdev, map_loops).unwrap(),
@@ -867,16 +877,6 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
             .unwrap()
     );
 
-    // Capture refusal doesn't shortcut on instance/rootfs.ext4 when COW is in a clone.
-    let split = BootedFiles::Composite(Backings {
-        origin: inst_origin,
-        cow: clone_cow,
-    });
-    assert_eq!(
-        code(refuse_resident_trial_booted(&sandbox, split)),
-        tonic::Code::FailedPrecondition
-    );
-
     // Commit verification requires BOTH origin and cow for composites.
     assert!(clone_composite.matches_exact_disk(&clone).unwrap());
     let wrong_cow = BootedFiles::Composite(Backings {
@@ -889,6 +889,32 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
             .matches_exact_disk(&clone)
             .unwrap()
     );
+
+    // Capture refuses any composite that doesn't match BOTH instance files,
+    // including a replaced COW with no snapshots/, and allows an exact match.
+    let split = BootedFiles::Composite(Backings {
+        origin: inst_origin,
+        cow: clone_cow,
+    });
+    assert_eq!(
+        code(refuse_resident_trial_booted(&sandbox, split)),
+        tonic::Code::FailedPrecondition
+    );
+    std::fs::write(instance_path.join(COW), "inst-cow").unwrap();
+    let inst_cow = file_identity(&instance, COW).unwrap().unwrap();
+    std::fs::remove_dir_all(root.join(SNAPSHOTS)).unwrap();
+    assert_eq!(
+        code(refuse_resident_trial_booted(&sandbox, split)),
+        tonic::Code::FailedPrecondition
+    );
+    refuse_resident_trial_booted(
+        &sandbox,
+        BootedFiles::Composite(Backings {
+            origin: inst_origin,
+            cow: inst_cow,
+        }),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -942,28 +968,47 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     drop((live_loop, backing));
     btrfs::set_readonly(&moved_fd, false).unwrap();
 
-    // Read-only subvolume holding a nested subvolume refuses on both degraded & resolved paths.
+    // Read-only subvolume holding a nested subvolume refuses degraded delete,
+    // while resolved delete reclaims unrelated retained send-source bundles and
+    // still refuses a booted subvolume nested or swapped into a child path.
     let outer = fx.root.join("snapshots/d-1m-20990101T000300Z");
     btrfs::create(&fx.snapshots(), OsStr::new("d-1m-20990101T000300Z")).unwrap();
     let outer_fd = trusted_paths::open_directory(&outer).unwrap();
     btrfs::snapshot(&fx.instance(), &outer_fd, OsStr::new("nested"), false).unwrap();
     btrfs::set_readonly(&outer_fd, true).unwrap();
     assert_eq!(code(del_err(&outer)), tonic::Code::FailedPrecondition);
-    assert_eq!(code(del_ok(&outer)), tonic::Code::FailedPrecondition);
-    assert!(outer.join("nested").exists());
+    assert!(outer.join("nested").exists() && del_ok(&outer).unwrap() && !outer.exists());
 
-    // Plain dir on btrfs wrapping a nested subvolume refuses without unlinking sibling files.
-    let plain_outer = fx.root.join("snapshots/d-1m-20990101T000400Z");
-    std::fs::create_dir(&plain_outer).unwrap();
-    std::fs::write(plain_outer.join("sibling.txt"), b"keep").unwrap();
-    let plain_outer_fd = trusted_paths::open_directory(&plain_outer).unwrap();
-    btrfs::snapshot(&fx.instance(), &plain_outer_fd, OsStr::new("nested"), false).unwrap();
-    assert_eq!(code(del_ok(&plain_outer)), tonic::Code::FailedPrecondition);
-    assert!(plain_outer.join("nested").exists() && plain_outer.join("sibling.txt").exists());
+    let gc_id = "019a0000-0000-7000-8000-000000000001";
+    let retired = fx
+        .root
+        .join(format!("snapshots/.suspend-gc-pending-{gc_id}"));
+    let bundle = retired.join("rootfs.btrfs-source");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let bundle_fd = trusted_paths::open_directory(&bundle).unwrap();
+    for sub in ["parent", "source"] {
+        btrfs::snapshot(&fx.instance(), &bundle_fd, OsStr::new(sub), true).unwrap();
+    }
+    assert!(del_ok(&retired).unwrap() && !retired.exists());
+
+    let swap_parent = fx.root.join("snapshots/d-1m-20990101T000400Z");
+    std::fs::create_dir_all(swap_parent.join("child")).unwrap();
+    let moved_id = file_identity(&moved_fd, ROOTFS).unwrap();
+    let checked = refuse_if_booted_from(moved_id, &swap_parent)
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir(swap_parent.join("child")).unwrap();
+    std::fs::rename(&moved, swap_parent.join("child")).unwrap();
+    assert_eq!(
+        code(remove_checked(&checked, &swap_parent.join("child"))),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(swap_parent.join("child").join(ROOTFS).exists());
+    std::fs::rename(swap_parent.join("child"), &moved).unwrap();
+    std::fs::remove_dir(&swap_parent).unwrap();
 
     // Single read-only non-attempt snapshot & canonical GC staging entries refuse nested
     // subpath removal and delete cleanly as a whole subvolume when backing lookup fails.
-    let gc_id = "019a0000-0000-7000-8000-000000000001";
     for name in [
         "d-1m-20990101T000000Z".to_owned(),
         format!(".gc-pending-{gc_id}"),
@@ -984,12 +1029,6 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
         );
     }
 
-    std::fs::remove_file(plain_outer.join("sibling.txt")).unwrap();
-    artifact_fs::remove_at(&plain_outer_fd, OsStr::new("nested")).unwrap();
-    std::fs::remove_dir(&plain_outer).unwrap();
-    btrfs::set_readonly(&outer_fd, false).unwrap();
-    artifact_fs::remove_at(&outer_fd, OsStr::new("nested")).unwrap();
-    artifact_fs::remove_at(&fx.snapshots(), OsStr::new("d-1m-20990101T000300Z")).unwrap();
     artifact_fs::remove_at(&fx.snapshots(), OsStr::new("renamed-trial")).unwrap();
     artifact_fs::remove_at(&fx.sandbox, OsStr::new("instance")).unwrap();
 }

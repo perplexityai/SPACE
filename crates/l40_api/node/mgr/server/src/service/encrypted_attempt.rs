@@ -64,7 +64,7 @@ pub(super) fn composite_backings(rdev: u64) -> std::io::Result<Option<Backings>>
 pub(super) fn composite_backings_in(
     sysfs: &Path,
     rdev: u64,
-    mut read_loop: impl FnMut(&str) -> std::io::Result<Option<FileIdentity>>,
+    mut read_loop: impl FnMut(&str, u64) -> std::io::Result<Option<FileIdentity>>,
 ) -> std::io::Result<Option<Backings>> {
     let composite = sysfs_device(sysfs, rdev);
     std::fs::metadata(&composite)?;
@@ -86,24 +86,27 @@ pub(super) fn composite_backings_in(
                     "unexpected dm slave {other} under composite {name}"
                 )));
             }
-            None => loops.push(slave),
+            None => loops.push((slave, sysfs_rdev(&device)?)),
         }
     }
     match (loops.as_slice(), crypt.as_slice()) {
-        ([origin], [crypt]) => {
-            let Some(origin) = read_loop(origin)? else {
+        ([(origin, origin_rdev)], [crypt]) => {
+            let Some(origin) = read_loop(origin, *origin_rdev)? else {
                 return Err(std::io::Error::other(format!(
                     "composite {name} origin loop has no backing"
                 )));
             };
-            let Some(cow) = crypt_backing(crypt, &mut read_loop)? else {
+            let Some(cow) = crypt_backing(sysfs, crypt, &mut read_loop)? else {
                 return Err(std::io::Error::other(format!(
                     "composite {name} crypt leg has no usable loop backing"
                 )));
             };
             Ok(Some(Backings { origin, cow }))
         }
-        ([first, second], []) if read_loop(first)?.is_some() && read_loop(second)?.is_some() => {
+        ([(first, first_rdev), (second, second_rdev)], [])
+            if read_loop(first, *first_rdev)?.is_some()
+                && read_loop(second, *second_rdev)?.is_some() =>
+        {
             Ok(None)
         }
         _ => Err(std::io::Error::other(format!(
@@ -116,21 +119,38 @@ pub(super) fn composite_backings_in(
 /// other shape.
 #[cfg(target_os = "linux")]
 fn crypt_backing(
+    sysfs: &Path,
     crypt: &Path,
-    read_loop: &mut impl FnMut(&str) -> std::io::Result<Option<FileIdentity>>,
+    read_loop: &mut impl FnMut(&str, u64) -> std::io::Result<Option<FileIdentity>>,
 ) -> std::io::Result<Option<FileIdentity>> {
     match slaves(crypt)?.as_slice() {
-        [cow] => read_loop(cow),
+        [cow] => {
+            let rdev = sysfs_rdev(&sysfs.join("class/block").join(cow))?;
+            read_loop(cow, rdev)
+        }
         _ => Ok(None),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn loop_backing(name: &str) -> std::io::Result<Option<FileIdentity>> {
-    if !name.starts_with("loop") {
+fn sysfs_rdev(device: &Path) -> std::io::Result<u64> {
+    let raw = std::fs::read_to_string(device.join("dev"))?;
+    let (major, minor) = raw
+        .trim()
+        .split_once(':')
+        .and_then(|(maj, min)| Some((maj.parse::<u64>().ok()?, min.parse::<u64>().ok()?)))
+        .ok_or_else(|| {
+            std::io::Error::other(format!("invalid sysfs dev in {}", device.display()))
+        })?;
+    Ok(nix::sys::stat::makedev(major, minor))
+}
+
+#[cfg(target_os = "linux")]
+fn loop_backing(name: &str, expected_rdev: u64) -> std::io::Result<Option<FileIdentity>> {
+    if !name.starts_with("loop") || nix::sys::stat::major(expected_rdev) != 7 {
         return Ok(None);
     }
-    crate::device_backing::loop_backing(&Path::new("/dev").join(name))
+    crate::device_backing::loop_backing_with_rdev(&Path::new("/dev").join(name), expected_rdev)
 }
 
 #[cfg(target_os = "linux")]
