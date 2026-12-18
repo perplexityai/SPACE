@@ -539,6 +539,45 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
     cache.task_tracker.wait().await;
 }
 
+/// Clear attempts keep at most as many sandboxes as the cache keeps
+/// templates, dropping the one attempted longest ago, and an ordinary read
+/// drops those attempted more than the retry window ago.
+#[tokio::test(start_paused = true)]
+async fn clear_attempts_are_bounded_and_expire_without_another_clear() {
+    let cache = refusing_cache().0;
+    let hint = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        1,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    for i in 0..=TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY {
+        cache
+            .require_hint_fetched_since_first_attempt("t", &hint, &format!("sandbox-{i}"), "clear")
+            .await
+            .expect_err("Template Manager refuses");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    {
+        let state = cache.inner.lock().await;
+        assert_eq!(
+            state.refresh_floors.len(),
+            TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
+        );
+        assert!(!state.refresh_floors.contains_key("sandbox-0"));
+    }
+
+    tokio::time::sleep(TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW).await;
+    cache
+        .get_or_fetch("other")
+        .await
+        .expect_err("Template Manager refuses");
+
+    assert!(cache.inner.lock().await.refresh_floors.is_empty());
+    cache.task_tracker.close();
+    cache.task_tracker.wait().await;
+}
+
 #[test]
 fn network_policy_retirement_forgets_only_the_retired_obligation() {
     let queue = NetworkPolicyReconcileQueue::default();

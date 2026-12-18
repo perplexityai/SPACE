@@ -1894,11 +1894,98 @@ async fn a_slow_template_lookup_lets_the_override_go_on_a_later_attempt() {
 }
 
 /// A clear that timed out leaves the default its lookup fetched for its own
-/// retries only. After an override written since, a later clear takes a
-/// default fetched after it began: Template Manager's owner may have changed
-/// in between without a notification having arrived.
+/// retries only. After an override written since, through SetNetworkPolicy or
+/// by another writer such as pool adoption, the same clear takes a default
+/// fetched after it began: Template Manager's owner may have changed in
+/// between without a notification having arrived.
 #[tokio::test(start_paused = true)]
 async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for through_set_network_policy in [true, false] {
+        let owner_changed = Arc::new(AtomicBool::new(false));
+        let changed = Arc::clone(&owner_changed);
+        let template_manager = Arc::new(
+            crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+                let (egress, generation) = if changed.load(Ordering::SeqCst) {
+                    (Egress::Deny, 6)
+                } else {
+                    (Egress::Allow, 5)
+                };
+                let mut response = tonic::Response::new(
+                    pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                        network_policy: Some(wire_policy(egress)),
+                        network_policy_generation: generation,
+                        network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                        ..Default::default()
+                    },
+                );
+                pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                    .receipt(&mut response);
+                Ok(response)
+            })
+            .delayed(std::time::Duration::from_secs(6)),
+        );
+        let (service, id) = override_with_cached_default(template_manager.clone()).await;
+        let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+        // The same clear before and after the write, so only the write tells
+        // them apart.
+        let clear = || {
+            let mut request = inherit_expecting(&id, Egress::Allow, 5);
+            request.get_mut().policy_generation = 5;
+            request
+        };
+
+        service
+            .set_network_policy(clear())
+            .await
+            .expect_err("the first clear outlasts the wait");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if through_set_network_policy {
+            service
+                .set_network_policy(set_policy_request(
+                    &id,
+                    Some(Egress::Allow),
+                    false,
+                    4,
+                    cluster,
+                ))
+                .await
+                .expect("a newer override");
+        } else {
+            crate::db::set_network_policy_fields(
+                &service.db_conn().unwrap(),
+                &id,
+                Some(&stored_policy(Egress::Allow)),
+                4,
+                PolicyAuthority::Cluster,
+            )
+            .unwrap();
+        }
+        owner_changed.store(true, Ordering::SeqCst);
+
+        service
+            .set_network_policy(clear())
+            .await
+            .expect_err("the later clear waits for a lookup of its own");
+        let response = service
+            .set_network_policy(clear())
+            .await
+            .expect("its own lookup lets the override go")
+            .into_inner();
+
+        let case = format!("through SetNetworkPolicy: {through_set_network_policy}");
+        assert_eq!(response.effective_generation, 6, "{case}");
+        assert_eq!(template_manager.lookups().len(), 2, "{case}");
+        drain_service_tasks(&service).await;
+    }
+}
+
+/// A locally owned override written away and back leaves a row that looks
+/// unchanged, since local writes carry no generation. A clear after those
+/// writes still takes a default fetched after it began, not the one fetched
+/// for the clear before them.
+#[tokio::test(start_paused = true)]
+async fn a_clear_after_a_local_override_written_away_and_back_takes_its_own_lookup() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let owner_changed = Arc::new(AtomicBool::new(false));
     let changed = Arc::clone(&owner_changed);
@@ -1923,13 +2010,55 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
         .delayed(std::time::Duration::from_secs(6)),
     );
     let (service, id) = override_with_cached_default(template_manager.clone()).await;
-    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
+    let local = policy_proto::PolicyAuthority::Local as i32;
+    service
+        .set_network_policy(set_policy_request(&id, Some(Egress::Deny), false, 0, local))
+        .await
+        .expect("a locally owned override");
+    let clear = || {
+        let mut request = inherit_expecting(&id, Egress::Allow, 5);
+        request.get_mut().authority = local;
+        request.get_mut().policy_generation = 0;
+        request
+    };
 
     service
-        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .set_network_policy(clear())
         .await
         .expect_err("the first clear outlasts the wait");
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    for egress in [Egress::Allow, Egress::Deny] {
+        service
+            .set_network_policy(set_policy_request(&id, Some(egress), false, 0, local))
+            .await
+            .expect("a local override write");
+    }
+    owner_changed.store(true, Ordering::SeqCst);
+
+    service
+        .set_network_policy(clear())
+        .await
+        .expect_err("the later clear waits for a lookup of its own");
+    service
+        .set_network_policy(clear())
+        .await
+        .expect("its own lookup lets the override go");
+
+    assert_eq!(template_manager.lookups().len(), 2);
+    drain_service_tasks(&service).await;
+}
+
+/// A cluster update older than the row's cluster generation leaves the
+/// override in place, so it has no template default to check: it answers
+/// SKIP without waiting on Template Manager.
+#[tokio::test(start_paused = true)]
+async fn an_older_cluster_clear_skips_without_a_template_lookup() {
+    use pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5).delayed(std::time::Duration::from_secs(6)),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    let cluster = policy_proto::PolicyAuthority::Cluster as i32;
     service
         .set_network_policy(set_policy_request(
             &id,
@@ -1940,25 +2069,16 @@ async fn a_later_clear_takes_none_of_an_earlier_clears_default() {
         ))
         .await
         .expect("a newer override");
-    owner_changed.store(true, Ordering::SeqCst);
-    let later_clear = || {
-        let mut request = inherit_expecting(&id, Egress::Allow, 5);
-        request.get_mut().policy_generation = 5;
-        request
-    };
 
-    service
-        .set_network_policy(later_clear())
-        .await
-        .expect_err("the later clear waits for a lookup of its own");
     let response = service
-        .set_network_policy(later_clear())
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
         .await
-        .expect("its own lookup lets the override go")
+        .expect("an older clear is answered without a lookup")
         .into_inner();
 
-    assert_eq!(response.effective_generation, 6);
-    assert_eq!(template_manager.lookups().len(), 2);
+    assert_eq!(response.apply_decision, Skip as i32);
+    assert_eq!(response.effective_generation, 4);
+    assert!(template_manager.lookups().is_empty());
     drain_service_tasks(&service).await;
 }
 

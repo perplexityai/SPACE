@@ -190,13 +190,16 @@ impl SandboxManagerService {
         let requested_authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         require_local_authority_peer(peer.principal(), requested_authority)?;
-        // A cluster update leaves a locally owned override in place, so it has
-        // no template default to check. A locally owned row without an
-        // override inherits the default, which the update must still check.
-        let local_override_stays = requested_authority == crate::db::PolicyAuthority::Cluster
-            && sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
-            && sandbox.network_policy_override.is_some();
-        let checked_template_default = if req.inherit_template && !local_override_stays {
+        // A cluster update leaves a locally owned override in place, and so
+        // does one older than the row's cluster generation, so neither has a
+        // template default to check. A locally owned row without an override
+        // inherits the default, which the update must still check.
+        let override_stays = requested_authority == crate::db::PolicyAuthority::Cluster
+            && sandbox.network_policy_override.is_some()
+            && (sandbox.network_policy_authority == crate::db::PolicyAuthority::Local
+                || (req.policy_generation != 0
+                    && req.policy_generation < sandbox.network_policy_generation));
+        let checked_template_default = if req.inherit_template && !override_stays {
             self.require_expected_template_default(&sandbox, req)
                 .await?
         } else {
@@ -258,6 +261,13 @@ impl SandboxManagerService {
             return Err(Status::failed_precondition(
                 "network policy generation conflict",
             ));
+        }
+        // Local writes all carry generation 0, so a row written away and back
+        // looks unchanged to a clear that began before those writes.
+        if outcome.decision == crate::db::NetworkPolicyOverrideUpdate::Apply {
+            self.template_network_policies
+                .forget_clear(&sandbox.id)
+                .await;
         }
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self

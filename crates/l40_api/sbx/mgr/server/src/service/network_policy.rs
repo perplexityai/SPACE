@@ -216,6 +216,17 @@ struct TemplateNetworkPolicyCacheState {
     refresh_floors: BTreeMap<String, RefreshFloor>,
 }
 
+impl TemplateNetworkPolicyCacheState {
+    /// Drop clear attempts whose latest attempt is older than the retry
+    /// window. Every access does this, so they go without another clear.
+    fn retire_stale_clears(&mut self, now: tokio::time::Instant) {
+        self.refresh_floors.retain(|_, floor| {
+            now.saturating_duration_since(floor.last_attempt)
+                < TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW
+        });
+    }
+}
+
 /// One transition's attempts to clear a sandbox's override.
 struct RefreshFloor {
     template: String,
@@ -329,10 +340,19 @@ impl TemplateNetworkPolicyCache {
         let (since, fetched) = {
             let now = tokio::time::Instant::now();
             let mut state = self.inner.lock().await;
-            state.refresh_floors.retain(|_, floor| {
-                now.saturating_duration_since(floor.last_attempt)
-                    < TEMPLATE_NETWORK_POLICY_CLEAR_RETRY_WINDOW
-            });
+            state.retire_stale_clears(now);
+            // As many sandboxes as the cache keeps templates; the one
+            // attempted longest ago makes room.
+            if !state.refresh_floors.contains_key(caller)
+                && state.refresh_floors.len() >= TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
+                && let Some(oldest) = state
+                    .refresh_floors
+                    .iter()
+                    .min_by_key(|(_, floor)| floor.last_attempt)
+                    .map(|(caller, _)| caller.clone())
+            {
+                state.refresh_floors.remove(&oldest);
+            }
             let first_attempt = || RefreshFloor {
                 template: template.to_string(),
                 transition: transition.to_string(),
@@ -359,6 +379,11 @@ impl TemplateNetworkPolicyCache {
             self.inner.lock().await.refresh_floors.remove(caller);
         }
         checked
+    }
+
+    /// End `caller`'s clear attempts: its row has changed since they began.
+    pub(crate) async fn forget_clear(&self, caller: &str) {
+        self.inner.lock().await.refresh_floors.remove(caller);
     }
 
     async fn check_hint(
@@ -446,6 +471,7 @@ impl TemplateNetworkPolicyCache {
             state
                 .pending_fetches
                 .retain(|_, pending| pending.fetch.upgrade().is_some());
+            state.retire_stale_clears(tokio::time::Instant::now());
             if self.shutdown_token.is_cancelled() {
                 return Err(Status::unavailable(
                     "template policy cache is shutting down",
@@ -555,6 +581,7 @@ impl TemplateNetworkPolicyCache {
     pub(crate) async fn invalidate(&self, template: &str) {
         let mut state = self.inner.lock().await;
         state.cached.remove(template);
+        state.retire_stale_clears(tokio::time::Instant::now());
         for floor in state.refresh_floors.values_mut() {
             if floor.template == template {
                 floor.fetched = None;
@@ -591,6 +618,7 @@ impl TemplateNetworkPolicyCache {
         let policy = result?;
         let now = tokio::time::Instant::now();
         state.cached.retain(|_, cached| cached.refresh_after > now);
+        state.retire_stale_clears(now);
         if state.cached.len() >= TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
             && let Some(oldest) = state
                 .cached
