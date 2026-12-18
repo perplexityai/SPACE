@@ -441,11 +441,9 @@ enum DrainAnswer {
 }
 
 /// Call `DrainNode` under `generation`, as [`call_drain`] does, only once
-/// the tick has confirmed the node cordoned (`cordon_error` is `None`) and
-/// no unclaimed warm-pool pod is still bound to it
-/// ([`DrainV2Sink::warm_pool_pods_holding`]); else make no call and say why.
-/// An empty read of the node's pods proves nothing unless the node is
-/// cordoned, and a failed read holds the call too. Every drain call goes
+/// the tick confirmed the node cordoned (`cordon_error` is `None`), so an
+/// empty pod list proves something, and no warm-pool pod holds the call
+/// ([`warm_pods`]). A failed read is a failed call. Every drain call goes
 /// through here; a cancel doesn't.
 async fn gated_drain<S: DrainV2Sink>(
     sink: &S,
@@ -463,7 +461,7 @@ async fn gated_drain<S: DrainV2Sink>(
             Some(status) => DrainAnswer::Held(status),
             None => call_drain(sink, node, generation).await,
         },
-        Err(error) => DrainAnswer::Held(format!(
+        Err(error) => DrainAnswer::Failed(format!(
             "reading the node's warm-pool pods failed: {error}; not calling DrainNode"
         )),
     }
@@ -593,14 +591,38 @@ async fn converge_cordon<S: DrainV2Sink>(
     }
 }
 
+/// A draining node whose call [`gated_drain`] held: `status`, after the
+/// stall once the hold outlasts the stall bound. With no report stored this
+/// tick, the stall counts from the stored stamp, else from the deadline.
+fn held(node: &V2Node, config: &V2LoopConfig, status: String) -> NodeOutcome {
+    let report = node.report.as_ref();
+    let since = match report {
+        Some(report) if report.evacuate_asked_at.is_some() => report.evacuated_grew_at,
+        _ => node.deadline_at.unwrap_or(node.db_now),
+    };
+    let (pending, blocked) = report.map_or((0, 0), |r| (r.pending.len(), r.blocked.len()));
+    let stall = stalled(
+        false,
+        node.evacuate,
+        since,
+        node.db_now,
+        config.stall_bound,
+        pending,
+        blocked,
+    );
+    match stall {
+        Some(stall) => NodeOutcome::says(format!("{stall}; {status}")).with_gauges(Gauges::Stalled),
+        None => NodeOutcome::says(status),
+    }
+}
+
 /// Ask the node, record what it reports, and advance a node that has
 /// finished. The status is the stall, else none.
 /// A drain writes no sandbox row and retires no execution, so an undrain
 /// leaves every row as the drain found it.
 /// A call refused because another is in progress on the node (`Aborted`)
-/// stores nothing and keeps the status. A call [`gated_drain`] holds stores
-/// nothing either and says why, replacing whatever the row holds until a
-/// later tick writes its own status.
+/// stores nothing and keeps the status. A held call stores nothing either
+/// and says why ([`held`]).
 async fn drain<S: DrainV2Sink>(
     sink: &S,
     node: &V2Node,
@@ -624,7 +646,7 @@ async fn drain<S: DrainV2Sink>(
         }
         DrainAnswer::Moved => return NodeOutcome::kept(),
         DrainAnswer::Failed(error) => return NodeOutcome::unanswered(error),
-        DrainAnswer::Held(status) => return NodeOutcome::says(status),
+        DrainAnswer::Held(status) => return held(node, config, status),
     };
     let stored = match store(sink, node, generation, &report, config).await {
         Ok(Some(stored)) => stored,

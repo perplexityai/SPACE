@@ -47,6 +47,12 @@ pub fn v2_unanswered(node_id: &str) {
     gauge("node_drain.v2.unanswered", 1.0, &[tag("node", node_id)]);
 }
 
+/// A v2 drain held its `DrainNode` call past the stall bound: the stall
+/// gauge alone, the rest as the last report left them.
+pub fn v2_stalled(node_id: &str) {
+    gauge("node_drain.v2.stalled", 1.0, &[tag("node", node_id)]);
+}
+
 /// How many of the sandboxes a v2 drain has seen running are suspended, and
 /// have been for longer than the loop's bound: a drain restores nothing, so
 /// each waits for a call to bring it back.

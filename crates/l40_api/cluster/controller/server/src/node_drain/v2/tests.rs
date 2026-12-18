@@ -3370,7 +3370,7 @@ async fn a_tick_writes_a_nodes_status_once_and_only_when_it_changes() {
             vec![Some(UNANSWERED.to_owned())],
         ),
         (
-            "stalled, with a cordon error, which holds the call",
+            "stalled, with a cordon error that holds the call",
             V2Node {
                 report: Some(stale_report(DB_NOW - HOUR)),
                 ..node(Some("draining"), Some(5))
@@ -3378,8 +3378,10 @@ async fn a_tick_writes_a_nodes_status_once_and_only_when_it_changes() {
             Some(stalled_report()),
             Some(CordonFailure::Other("the API server timed out".to_owned())),
             vec![Some(
-                "cordon convergence failed: the API server timed out; not calling DrainNode \
-                 until the node is confirmed cordoned"
+                "the drain is stalled: no sandbox evacuated for over 15 minutes since the \
+                 drain began evacuating or last evacuated one (0 pending, 0 blocked); cordon \
+                 convergence failed: the API server timed out; not calling DrainNode until the \
+                 node is confirmed cordoned"
                     .to_owned(),
             )],
         ),
@@ -4158,16 +4160,13 @@ async fn a_terminating_node_fences_on_its_clean_report() {
     }
 }
 
-/// An unclaimed warm-pool slot's pod still bound to the node, as
-/// [`DrainV2Sink::warm_pool_pods_holding`] answers it.
+/// A live warm-pool pod with no `sandboxes` row still bound to the node.
 fn warm_pod() -> warm_pods::WarmPod {
     let sandbox_id = pplx_space_sandbox_model::SandboxId::new();
     warm_pods::WarmPod {
         name: format!("space-sbx-{}", sandbox_id.as_uuid().simple()),
         sandbox_id: Some(sandbox_id),
-        slot_id: Some(uuid::Uuid::now_v7()),
         terminal: false,
-        terminating: false,
     }
 }
 
@@ -4195,7 +4194,7 @@ async fn a_drain_call_waits_for_the_nodes_unclaimed_warm_pool_pods() {
     assert!(
         matches!(
             status_writes(&sink, &draining).as_slice(),
-            [Some(status)] if status.contains("evict 1 unclaimed warm-pool slot") && status.contains(&id)
+            [Some(status)] if status.starts_with("waiting for 1 warm-pool pod with no sandbox row") && status.contains(&id)
         ),
         "{:?}",
         sink.calls()
@@ -4206,26 +4205,63 @@ async fn a_drain_call_waits_for_the_nodes_unclaimed_warm_pool_pods() {
     assert_eq!(sink.requests().len(), 1);
 }
 
-/// A read of the node's warm-pool pods that fails holds the call: an
-/// unclaimed pod it couldn't see would be suspended.
-#[tokio::test]
+/// A failed read of the node's warm-pool pods holds the call, and is
+/// unanswered: an unclaimed pod it couldn't see would be suspended.
+#[tokio::test(flavor = "current_thread")]
 async fn a_failed_warm_pool_read_holds_the_drain_call() {
     let draining = node(Some("draining"), Some(5));
     let sink = FakeSink {
         nodes: vec![draining.clone()],
-        responses: HashMap::from([((draining.id, false), Ok(response(5, &[])))]),
         warm_pods: Mutex::new([Err("the API server timed out".to_owned())].into()),
         ..FakeSink::default()
     };
-    run_tick(&sink, &FakeAuthority::ok()).await;
+    let outcome = step(
+        &sink,
+        &FakeAuthority::ok(),
+        &draining,
+        None,
+        &V2LoopState::default(),
+    )
+    .await;
     assert!(sink.requests().is_empty(), "{:?}", sink.calls());
+    assert_eq!(outcome.gauges, Gauges::Unanswered);
     assert_eq!(
-        status_writes(&sink, &draining),
-        [Some(
+        outcome.status,
+        Status::Says(
             "reading the node's warm-pool pods failed: the API server timed out; not calling \
              DrainNode"
                 .to_owned()
-        )]
+        )
+    );
+}
+
+/// A call held past the stall bound since evacuation was asked stalls the
+/// drain: the stall gauge, and the stall before the wait in the status.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hold_past_the_stall_bound_stalls_the_drain() {
+    let draining = V2Node {
+        deadline_at: Some(DB_NOW - HOUR),
+        ..node(Some("draining"), Some(5))
+    };
+    let sink = FakeSink {
+        nodes: vec![draining.clone()],
+        warm_pods: Mutex::new([Ok(vec![warm_pod()])].into()),
+        ..FakeSink::default()
+    };
+    let outcome = step(
+        &sink,
+        &FakeAuthority::ok(),
+        &draining,
+        None,
+        &V2LoopState::default(),
+    )
+    .await;
+    assert!(sink.requests().is_empty(), "{:?}", sink.calls());
+    assert_eq!(outcome.gauges, Gauges::Stalled);
+    assert!(
+        matches!(&outcome.status, Status::Says(status)
+            if status.starts_with("the drain is stalled") && status.contains("; waiting for 1 warm-pool pod")),
+        "{outcome:?}"
     );
 }
 
@@ -4247,7 +4283,7 @@ async fn a_terminate_recheck_waits_for_the_nodes_unclaimed_warm_pool_pods() {
     assert!(
         matches!(
             status_writes(&sink, &terminating).as_slice(),
-            [Some(status)] if status.starts_with("terminate waiting: waiting for the warm-pool")
+            [Some(status)] if status.starts_with("terminate waiting: waiting for 1 warm-pool pod")
         ),
         "{:?}",
         sink.calls()

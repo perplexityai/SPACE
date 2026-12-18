@@ -594,11 +594,8 @@ pub(crate) async fn record_v2_evacuations(
         .collect())
 }
 
-/// [`DrainV2Sink::warm_pool_pods_holding`]: list the pods bound to the
-/// node's Kubernetes Node with the warm-pool role label, live from the API
-/// server in the sandbox namespace, where the warm-pool reconciler keeps its
-/// pods, then read which of their sandboxes have a `sandboxes` row and the
-/// slot rows reserving them, and keep the pods that hold the call.
+/// [`DrainV2Sink::warm_pool_pods_holding`], listed in the sandbox
+/// namespace, where the warm-pool reconciler keeps its pods.
 async fn warm_pool_pods_holding(
     pool: &PgPool,
     substrate: &KubernetesSubstrate,
@@ -639,24 +636,18 @@ async fn warm_pool_pods_holding(
                 sandbox_id: pod
                     .annotation_or_label(SandboxPodKey::SandboxId)
                     .and_then(|raw| raw.parse().ok()),
-                slot_id: pod
-                    .annotation(SandboxPodKey::PoolSlotId)
-                    .and_then(|raw| Uuid::parse_str(raw).ok()),
                 terminal: pod.is_terminal(),
-                terminating: pod.is_deleting(),
             }
         })
         .collect();
     let ids = warm_pods::sandbox_ids(&pods);
+    // No ids, no query.
     let with_rows = pplx_space_sandbox_store::row_reads::existing(pool, &ids)
         .await
         .map_err(|error| format!("reading their sandbox rows failed: {error}"))?;
-    let slots = pplx_space_cluster_pool::drain_preview::reservation_evidence(pool, &ids)
-        .await
-        .map_err(|error| format!("reading their warm-pool slots failed: {error}"))?;
     Ok(pods
         .into_iter()
-        .filter(|pod| warm_pods::holds(pod, &with_rows, &slots))
+        .filter(|pod| warm_pods::holds(pod, &with_rows))
         .collect())
 }
 
