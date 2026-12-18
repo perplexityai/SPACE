@@ -314,29 +314,41 @@ impl TestCtx {
     }
 
     async fn assert_guards_released(&self, sandbox_id: &SandboxId) {
-        drop(self.artifact_lock().await.try_lock().unwrap());
         drop(
-            self.svc
-                .sandbox_cgroup_gate_lock(&self.id)
+            within_timeout("artifact_lock lookup", self.artifact_lock())
                 .await
-                .try_write()
+                .try_lock()
                 .unwrap(),
         );
         drop(
-            NodeManagerService::sandbox_cgroup_family_lock(
-                &self.svc.sandbox_vm_cgroup_locks,
-                &self.id,
+            within_timeout(
+                "sandbox_cgroup_gate_lock lookup",
+                self.svc.sandbox_cgroup_gate_lock(&self.id),
+            )
+            .await
+            .try_write()
+            .unwrap(),
+        );
+        drop(
+            within_timeout(
+                "sandbox_cgroup_family_lock lookup",
+                NodeManagerService::sandbox_cgroup_family_lock(
+                    &self.svc.sandbox_vm_cgroup_locks,
+                    &self.id,
+                ),
             )
             .await
             .try_lock()
             .unwrap(),
         );
         drop(
-            self.svc
-                .sandbox_device_stack_lock(sandbox_id)
-                .await
-                .try_lock()
-                .unwrap(),
+            within_timeout(
+                "sandbox_device_stack_lock lookup",
+                self.svc.sandbox_device_stack_lock(sandbox_id),
+            )
+            .await
+            .try_lock()
+            .unwrap(),
         );
         drop(self.svc.claim_sandbox_mutation(&self.id).unwrap());
         for method in LifecycleMethod::ALL {
@@ -767,9 +779,28 @@ mod privileged_btrfs {
         }
         let cache_temp = tempfile::tempdir_in(btrfs_root).unwrap();
         let cache_backing = cache_temp.path().canonicalize().unwrap();
+        // Stage outside `/space` (even when `TMPDIR` points under `/space`) and keep
+        // ownership in the joining parent so the directory is always cleaned up after
+        // the namespace thread exits, even on panic.
+        let stage_parent = {
+            let candidate = std::env::temp_dir();
+            let canonical = fs::canonicalize(&candidate).unwrap_or(candidate);
+            if canonical.starts_with("/space") {
+                PathBuf::from("/tmp")
+            } else {
+                canonical
+            }
+        };
+        let stage_temp = tempfile::tempdir_in(&stage_parent).unwrap();
+        let stage_path = stage_temp.path().canonicalize().unwrap();
+        assert!(
+            !stage_path.starts_with("/space"),
+            "staging dir {} must live outside /space",
+            stage_path.display()
+        );
         let result = std::thread::scope(|s| {
             s.spawn(move || {
-                enter_private_space_namespace(&cache_backing);
+                enter_private_space_namespace(&cache_backing, &stage_path);
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(3)
                     .enable_all()
@@ -779,13 +810,22 @@ mod privileged_btrfs {
             })
             .join()
         });
-        drop(cache_temp);
+        let stage_cleanup = stage_temp.close();
+        let cache_cleanup = cache_temp.close();
         if let Err(payload) = result {
+            if let Err(err) = stage_cleanup {
+                eprintln!("cleanup staging tempdir after panic failed: {err}");
+            }
+            if let Err(err) = cache_cleanup {
+                eprintln!("cleanup cache tempdir after panic failed: {err}");
+            }
             std::panic::resume_unwind(payload);
         }
+        stage_cleanup.expect("remove staging tempdir");
+        cache_cleanup.expect("remove btrfs cache tempdir");
     }
 
-    fn enter_private_space_namespace(cache_backing: &Path) {
+    fn enter_private_space_namespace(cache_backing: &Path, stage_path: &Path) {
         let bind = |s: &Path, d: &Path| {
             mount(Some(s), d, None::<&str>, MsFlags::MS_BIND, None::<&str>).unwrap();
         };
@@ -794,8 +834,7 @@ mod privileged_btrfs {
         mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none).unwrap();
         // Stage outside `/space` before overmounting `/space` so the fixture root
         // works even when it lives under `/space/cache` (as in `with-nocow-test-filesystem.sh`).
-        let stage = tempfile::tempdir().unwrap();
-        bind(cache_backing, stage.path());
+        bind(cache_backing, stage_path);
         mount(
             Some("tmpfs"),
             "/space",
@@ -806,9 +845,8 @@ mod privileged_btrfs {
         .unwrap();
         fs::create_dir("/space/cache").unwrap();
         fs::create_dir("/space/run").unwrap();
-        bind(stage.path(), Path::new("/space/cache"));
-        umount2(stage.path(), MntFlags::MNT_DETACH).unwrap();
-        drop(stage);
+        bind(stage_path, Path::new("/space/cache"));
+        umount2(stage_path, MntFlags::MNT_DETACH).unwrap();
         for dir in [
             CACHE_DIR,
             "/space/cache/firecracker/jails/firecracker",
@@ -1017,7 +1055,11 @@ mod privileged_btrfs {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("LaunchSandbox never reached supervisor");
 
-            let gate = h.ctx.svc.sandbox_cgroup_gate_lock(&h.ctx.id).await;
+            let gate = within_timeout(
+                "sandbox_cgroup_gate_lock lookup",
+                h.ctx.svc.sandbox_cgroup_gate_lock(&h.ctx.id),
+            )
+            .await;
             gate.try_write()
                 .expect_err("cgroup read lock dropped early");
             h.ctx.assert_mutation_busy();

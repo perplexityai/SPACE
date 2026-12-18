@@ -262,3 +262,9 @@ or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::postgres_b
 or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::execution_record_view_tests::/))
 '''
 test-group = "privileged"
+
+[[profile.default.overrides]]
+# Hard runner deadline for the privileged btrfs continuity tests so a wedged
+# blocking task or mount operation cannot hang runtime drop indefinitely.
+filter = "package(pplx-space-node-mgr) and test(/^service::launch_source::discard_continuity_tests::privileged_btrfs::/)"
+slow-timeout = { period = "30s", terminate-after = 4 }
