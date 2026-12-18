@@ -18,7 +18,8 @@ use pplx_space_execution_spec::ExecutionMetadata;
 use pplx_space_host_layout::paths::{FIRECRACKER_CACHE_DIR, SANDBOX_CACHE_DIR};
 use pplx_space_node_runtime_core::boot::GuestProfile;
 use pplx_space_sandbox_model::SandboxId;
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 use uuid::Uuid;
@@ -94,46 +95,46 @@ struct StagedAttemptRecord {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FailStep {
-    ParentDirFsync,
-    Write,
-    Fsync,
-    Rename,
-    DirFsync,
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static ACTIVE_FAIL_POINT: std::cell::Cell<Option<FailStep>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) struct FailPointGuard(Option<FailStep>);
-#[cfg(test)]
-impl FailPointGuard {
-    pub(super) fn arm(step: FailStep) -> Self {
-        Self(ACTIVE_FAIL_POINT.with(|c| c.replace(Some(step))))
+mod failpoint {
+    use std::cell::Cell;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FailStep {
+        ParentDirFsync,
+        Write,
+        Fsync,
+        Rename,
+        DirFsync,
+    }
+    thread_local! { pub(super) static ACTIVE: Cell<Option<FailStep>> = const { Cell::new(None) }; }
+    pub(super) struct FailPointGuard(Option<FailStep>);
+    impl FailPointGuard {
+        pub(super) fn arm(s: FailStep) -> Self {
+            Self(ACTIVE.with(|c| c.replace(Some(s))))
+        }
+    }
+    impl Drop for FailPointGuard {
+        fn drop(&mut self) {
+            ACTIVE.with(|c| c.set(self.0));
+        }
     }
 }
 #[cfg(test)]
-impl Drop for FailPointGuard {
-    fn drop(&mut self) {
-        ACTIVE_FAIL_POINT.with(|c| c.set(self.0));
-    }
-}
+use failpoint::{FailPointGuard, FailStep};
 
 macro_rules! fail_point {
     ($step:ident) => {
         #[cfg(test)]
-        if ACTIVE_FAIL_POINT.with(|c| c.get() == Some(FailStep::$step)) {
+        if failpoint::ACTIVE.with(|c| c.get() == Some(FailStep::$step)) {
             return Err(unavail("injected crash", format!("{:?}", FailStep::$step)));
         }
     };
 }
 
+fn precond_msg(msg: impl Into<String>) -> Status {
+    Status::failed_precondition(msg)
+}
 fn precond(ctx: &str, err: impl std::fmt::Display) -> Status {
-    Status::failed_precondition(format!("{ctx}: {err}"))
+    precond_msg(format!("{ctx}: {err}"))
 }
 fn unavail(ctx: &str, err: impl std::fmt::Display) -> Status {
     Status::unavailable(format!("{ctx}: {err}"))
@@ -141,19 +142,8 @@ fn unavail(ctx: &str, err: impl std::fmt::Display) -> Status {
 fn mode_bits(bits: u32) -> Mode {
     Mode::from_bits_truncate(bits as _)
 }
-fn staged_file_name(attempt_id: Uuid) -> OsString {
-    OsString::from(format!("{attempt_id}.json"))
-}
-fn temp_file_name(attempt_id: Uuid) -> OsString {
-    OsString::from(format!(
-        "{STAGE_TMP_PREFIX}{attempt_id}.{}.tmp",
-        Uuid::now_v7()
-    ))
-}
-fn is_temp_for_attempt(name: &OsStr, attempt_id: Uuid) -> bool {
-    name.to_str().is_some_and(|s| {
-        s.ends_with(".tmp") && s.starts_with(&format!("{STAGE_TMP_PREFIX}{attempt_id}."))
-    })
+fn staged_file_name(id: Uuid) -> OsString {
+    OsString::from(format!("{id}.json"))
 }
 fn stat_meta(file: &File, label: &str) -> Result<std::fs::Metadata, Status> {
     file.metadata()
@@ -179,9 +169,7 @@ fn verify_canonical_sandbox_dir(
         stat_meta(pinned, "pinned sandbox dir")?,
     );
     if (cur.dev(), cur.ino()) != (exp.dev(), exp.ino()) {
-        return Err(Status::failed_precondition(
-            "sandbox directory changed under pinned handle",
-        ));
+        return Err(precond_msg("sandbox directory changed under pinned handle"));
     }
     verify_same_mount_id(pinned, &canonical)
 }
@@ -189,13 +177,11 @@ fn verify_canonical_sandbox_dir(
 fn verify_protected_parent(parent: &File, expected_owner: u32) -> Result<(), Status> {
     let meta = stat_meta(parent, "staging parent")?;
     if !meta.is_dir() || meta.uid() != expected_owner {
-        return Err(Status::failed_precondition(
-            "staging parent isn't an owned directory",
-        ));
+        return Err(precond_msg("staging parent isn't an owned directory"));
     }
     let mode = meta.permissions().mode();
     if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
-        return Err(Status::failed_precondition(format!(
+        return Err(precond_msg(format!(
             "staging parent mode {:04o} is non-owner writable without sticky bit",
             mode & 0o7777
         )));
@@ -213,7 +199,7 @@ fn verify_private_dir(
     let mode = meta.permissions().mode() & 0o7777;
     let mode_ok = mode == 0o700 || (allow_inherited_setgid && mode == 0o2700);
     if !meta.is_dir() || meta.uid() != expected_owner || !mode_ok {
-        return Err(Status::failed_precondition(format!(
+        return Err(precond_msg(format!(
             "{label} isn't an owned private 0700 directory (uid={}, mode={mode:04o})",
             meta.uid()
         )));
@@ -234,7 +220,7 @@ fn verify_private_regular_file(
         || meta.nlink() != 1
         || meta.len() > MAX_METADATA_BYTES
     {
-        return Err(Status::failed_precondition(format!(
+        return Err(precond_msg(format!(
             "{label} failed private regular-file checks (uid={}, mode={mode:04o}, nlink={}, len={})",
             meta.uid(),
             meta.nlink(),
@@ -250,28 +236,25 @@ fn ensure_private_dir(
     owner: u32,
     label: &str,
 ) -> Result<File, Status> {
-    let created = match rustix::fs::mkdirat(parent, name, mode_bits(0o700)) {
+    let created = match rfs::mkdirat(parent, name, mode_bits(0o700)) {
         Ok(()) => true,
-        Err(rustix::io::Errno::EXIST) => false,
+        Err(Errno::EXIST) => false,
         Err(e) => return Err(unavail(&format!("create {label}"), e)),
     };
     let dir = File::from(
-        rustix::fs::openat(parent, name, DIR_OFLAGS, Mode::empty())
+        rfs::openat(parent, name, DIR_OFLAGS, Mode::empty())
             .map_err(|e| precond(&format!("open {label}"), e))?,
     );
-    // Reject bind-mounted or cross-device directories before repairing modes or
-    // creating child directories beneath them.
+    // Reject bind-mounted or cross-device directories before repairing modes or creating children.
     verify_same_mount(parent, &dir)?;
-    // On a setgid parent (`03775`), `mkdirat` inherits `02700`; repair it
-    // without touching tampered `0755`/`0770`/`02770` directories.
+    // On a setgid parent (`03775`), `mkdirat` inherits `02700`; repair without touching tampered dirs.
     let mode = verify_private_dir(&dir, owner, label, true)?;
     if created || mode == 0o2700 {
         if owner == 0 {
-            rustix::fs::fchown(&dir, None, Some(rustix::fs::Gid::from_raw(0)))
+            rfs::fchown(&dir, None, Some(rfs::Gid::from_raw(0)))
                 .map_err(|e| unavail(&format!("chown {label}"), e))?;
         }
-        rustix::fs::fchmod(&dir, mode_bits(0o700))
-            .map_err(|e| unavail(&format!("chmod {label}"), e))?;
+        rfs::fchmod(&dir, mode_bits(0o700)).map_err(|e| unavail(&format!("chmod {label}"), e))?;
     }
     verify_private_dir(&dir, owner, label, false)?;
     fail_point!(ParentDirFsync);
@@ -287,23 +270,21 @@ fn open_private_dir_if_exists(
     owner: u32,
     label: &str,
 ) -> Result<Option<File>, Status> {
-    match rustix::fs::openat(parent, name, DIR_OFLAGS, Mode::empty()) {
+    match rfs::openat(parent, name, DIR_OFLAGS, Mode::empty()) {
         Ok(fd) => {
             let dir = File::from(fd);
             verify_same_mount(parent, &dir)?;
-            // Accept `02700` on read paths so an interrupted `mkdirat` under a
-            // `03775` parent can't brick reads before the next write repairs it.
+            // Accept `02700` on read paths so an interrupted `mkdirat` under `03775` stays readable.
             verify_private_dir(&dir, owner, label, true)?;
             Ok(Some(dir))
         }
-        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(Errno::NOENT) => Ok(None),
         Err(e) => Err(precond(&format!("open {label}"), e)),
     }
 }
 
-/// Pre-create and verify the root-only staging directory under
-/// `FIRECRACKER_CACHE_DIR` during node-manager startup when the host cache
-/// directory is present, so cache peers can't claim the absent name.
+/// Pre-create and verify the root-only staging directory under `FIRECRACKER_CACHE_DIR`
+/// during startup when the host cache directory exists, so peers can't claim the name.
 #[cfg(target_os = "linux")]
 pub(crate) fn ensure_host_staging_root() -> Result<(), Status> {
     ensure_staging_root_if_parent_exists(StagingLayout::host())
@@ -324,20 +305,19 @@ fn open_verified_stage_parent(layout: StagingLayout<'_>) -> Result<Option<File>,
     let ancestor_path = layout
         .stage_parent
         .parent()
-        .ok_or_else(|| Status::failed_precondition("staging parent has no cache ancestor"))?;
+        .ok_or_else(|| precond_msg("staging parent has no cache ancestor"))?;
     let name = layout
         .stage_parent
         .file_name()
-        .ok_or_else(|| Status::failed_precondition("staging parent has no directory name"))?;
+        .ok_or_else(|| precond_msg("staging parent has no directory name"))?;
     let Some(ancestor) = open_dir_if_exists(ancestor_path)? else {
         return Ok(None);
     };
-    // Verify the shared cache ancestor (`/space/cache`) before checking whether
-    // `firecracker/` exists, so a non-sticky ancestor can't mask a displaced tree.
+    // Verify `/space/cache` before probing `firecracker/` so a non-sticky ancestor can't hide displacement.
     verify_protected_parent(&ancestor, layout.expected_owner)?;
-    let parent = match rustix::fs::openat(&ancestor, name, DIR_OFLAGS, Mode::empty()) {
+    let parent = match rfs::openat(&ancestor, name, DIR_OFLAGS, Mode::empty()) {
         Ok(fd) => File::from(fd),
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(precond("open staging parent", e)),
     };
     verify_same_mount(&ancestor, &parent)?;
@@ -348,9 +328,13 @@ fn open_verified_stage_parent(layout: StagingLayout<'_>) -> Result<Option<File>,
 pub(super) fn ensure_staging_root_if_parent_exists(
     layout: StagingLayout<'_>,
 ) -> Result<(), Status> {
-    if let Some(parent) = open_verified_stage_parent(layout)? {
-        let root = OsStr::new(STAGING_ROOT_NAME);
-        ensure_private_dir(&parent, root, layout.expected_owner, "staging root")?;
+    if let Some(p) = open_verified_stage_parent(layout)? {
+        ensure_private_dir(
+            &p,
+            OsStr::new(STAGING_ROOT_NAME),
+            layout.expected_owner,
+            "staging root",
+        )?;
     }
     Ok(())
 }
@@ -358,27 +342,35 @@ pub(super) fn ensure_staging_root_if_parent_exists(
 fn open_or_create_sandbox_stage(
     parent: &File,
     owner: u32,
-    sandbox_id: &SandboxId,
+    sbx: &SandboxId,
 ) -> Result<File, Status> {
-    let sbx = sandbox_id.to_string();
     let root = ensure_private_dir(parent, OsStr::new(STAGING_ROOT_NAME), owner, "staging root")?;
-    ensure_private_dir(&root, OsStr::new(&sbx), owner, "sandbox staging dir")
+    ensure_private_dir(
+        &root,
+        OsStr::new(&sbx.to_string()),
+        owner,
+        "sandbox staging dir",
+    )
 }
 
 fn open_sandbox_stage_if_exists(
     layout: StagingLayout<'_>,
-    sandbox_id: &SandboxId,
+    sbx: &SandboxId,
 ) -> Result<Option<File>, Status> {
     let owner = layout.expected_owner;
-    let Some(parent) = open_verified_stage_parent(layout)? else {
+    let Some(p) = open_verified_stage_parent(layout)? else {
         return Ok(None);
     };
     let root_name = OsStr::new(STAGING_ROOT_NAME);
-    let Some(root) = open_private_dir_if_exists(&parent, root_name, owner, "staging root")? else {
+    let Some(root) = open_private_dir_if_exists(&p, root_name, owner, "staging root")? else {
         return Ok(None);
     };
-    let sbx = sandbox_id.to_string();
-    open_private_dir_if_exists(&root, OsStr::new(&sbx), owner, "sandbox staging dir")
+    open_private_dir_if_exists(
+        &root,
+        OsStr::new(&sbx.to_string()),
+        owner,
+        "sandbox staging dir",
+    )
 }
 
 fn open_staged_file_if_exists(
@@ -386,7 +378,7 @@ fn open_staged_file_if_exists(
     file_name: &OsStr,
     owner: u32,
 ) -> Result<Option<File>, Status> {
-    match rustix::fs::openat(sandbox_stage, file_name, FILE_OFLAGS, Mode::empty()) {
+    match rfs::openat(sandbox_stage, file_name, FILE_OFLAGS, Mode::empty()) {
         Ok(fd) => {
             let file = File::from(fd);
             // Reject a file-level bind mount over the staged record.
@@ -394,7 +386,7 @@ fn open_staged_file_if_exists(
             verify_private_regular_file(&file, owner, "staged attempt metadata")?;
             Ok(Some(file))
         }
-        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(Errno::NOENT) => Ok(None),
         Err(e) => Err(precond("open staged attempt metadata", e)),
     }
 }
@@ -409,15 +401,12 @@ fn read_and_validate_record(
         .read_to_end(&mut raw)
         .map_err(|e| unavail("read staged attempt metadata", e))?;
     if raw.len() as u64 > MAX_METADATA_BYTES {
-        return Err(Status::failed_precondition(
-            "staged attempt metadata exceeds size limit",
-        ));
+        return Err(precond_msg("staged attempt metadata exceeds size limit"));
     }
-    let record: StagedAttemptRecord = serde_json::from_slice(&raw).map_err(|e| {
-        Status::failed_precondition(format!("invalid staged attempt metadata: {e}"))
-    })?;
+    let record: StagedAttemptRecord =
+        serde_json::from_slice(&raw).map_err(|e| precond("invalid staged attempt metadata", e))?;
     if record.attempt_id != expected_attempt || &record.metadata.sandbox_id != expected_sandbox {
-        return Err(Status::failed_precondition(
+        return Err(precond_msg(
             "staged attempt metadata disagrees with target sandbox or attempt",
         ));
     }
@@ -425,17 +414,21 @@ fn read_and_validate_record(
 }
 
 fn unlink_ignore_enoent(dir: &File, name: &OsStr) -> Result<bool, Status> {
-    match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+    match rfs::unlinkat(dir, name, AtFlags::empty()) {
         Ok(()) => Ok(true),
-        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(Errno::NOENT) => Ok(false),
         Err(e) => Err(unavail("unlink staged attempt entry", e)),
     }
 }
 
 fn sweep_attempt_temps(dir: &File, attempt_id: Uuid) -> Result<(), Status> {
+    let prefix = format!("{STAGE_TMP_PREFIX}{attempt_id}.");
     let mut removed = false;
     for name in artifact_fs::entries(dir)? {
-        if is_temp_for_attempt(&name, attempt_id) && unlink_ignore_enoent(dir, &name)? {
+        let is_match = name
+            .to_str()
+            .is_some_and(|s| s.ends_with(".tmp") && s.starts_with(&prefix));
+        if is_match && unlink_ignore_enoent(dir, &name)? {
             removed = true;
         }
     }
@@ -466,9 +459,13 @@ fn serialize_staged_record(record: &StagedAttemptRecord) -> Result<Vec<u8>, Stat
 fn write_staged_record(sandbox_stage: &File, record: &StagedAttemptRecord) -> Result<(), Status> {
     let bytes = serialize_staged_record(record)?;
     let final_name = staged_file_name(record.attempt_id);
-    let temp_name = temp_file_name(record.attempt_id);
+    let temp_name = OsString::from(format!(
+        "{STAGE_TMP_PREFIX}{}.{}.tmp",
+        record.attempt_id,
+        Uuid::now_v7()
+    ));
     let mut file = File::from(
-        rustix::fs::openat(
+        rfs::openat(
             sandbox_stage,
             &temp_name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -480,14 +477,14 @@ fn write_staged_record(sandbox_stage: &File, record: &StagedAttemptRecord) -> Re
         fail_point!(Write);
         file.write_all(&bytes)
             .map_err(|e| unavail("write metadata temp file", e))?;
-        rustix::fs::fchmod(&file, mode_bits(0o600))
+        rfs::fchmod(&file, mode_bits(0o600))
             .map_err(|e| unavail("fchmod metadata temp file", e))?;
         fail_point!(Fsync);
         file.sync_all()
             .map_err(|e| unavail("fsync metadata temp file", e))?;
         drop(file);
         fail_point!(Rename);
-        rustix::fs::renameat(sandbox_stage, &temp_name, sandbox_stage, &final_name)
+        rfs::renameat(sandbox_stage, &temp_name, sandbox_stage, &final_name)
             .map_err(|e| unavail("rename metadata file into place", e))?;
         fail_point!(DirFsync);
         sandbox_stage
@@ -496,89 +493,70 @@ fn write_staged_record(sandbox_stage: &File, record: &StagedAttemptRecord) -> Re
         Ok(())
     })();
     if res.is_err()
-        && let Err(cleanup_err) = unlink_ignore_enoent(sandbox_stage, &temp_name)
+        && let Err(error) = unlink_ignore_enoent(sandbox_stage, &temp_name)
     {
-        tracing::warn!(
-            tmp = %temp_name.to_string_lossy(),
-            error = %cleanup_err,
-            "failed to remove temporary attempt metadata file after write error"
-        );
+        tracing::warn!(tmp = %temp_name.to_string_lossy(), %error, "remove temp attempt metadata");
     }
     res
 }
 
-#[cfg(target_os = "linux")]
-fn fd_mount_id(fd: &File, label: &str) -> Result<u64, Status> {
-    use std::os::fd::AsRawFd;
-    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
-        .map_err(|e| unavail(&format!("read fdinfo for {label}"), e))?;
-    pplx_space_procfs::fdinfo::parse_fdinfo_mount_id(&fdinfo)
-        .ok_or_else(|| unavail(&format!("parse mount id for {label}"), "missing mnt_id"))
-}
-
-#[cfg(target_os = "linux")]
 fn verify_same_mount_id(lhs: &File, rhs: &File) -> Result<(), Status> {
-    if fd_mount_id(lhs, "pinned handle")? != fd_mount_id(rhs, "target handle")? {
-        return Err(Status::failed_precondition(
-            "pinned handles aren't on the same mount",
-        ));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mount_id = |fd: &File, label| {
+            let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+                .map_err(|e| unavail(&format!("read fdinfo for {label}"), e))?;
+            pplx_space_procfs::fdinfo::parse_fdinfo_mount_id(&fdinfo)
+                .ok_or_else(|| unavail(&format!("parse mount id for {label}"), "missing mnt_id"))
+        };
+        if mount_id(lhs, "pinned handle")? != mount_id(rhs, "target handle")? {
+            return Err(precond_msg("pinned handles aren't on the same mount"));
+        }
     }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn verify_same_mount_id(_lhs: &File, _rhs: &File) -> Result<(), Status> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (lhs, rhs);
     Ok(())
 }
 
 fn verify_same_mount(lhs: &File, rhs: &File) -> Result<(), Status> {
     if stat_meta(lhs, "pinned handle")?.dev() != stat_meta(rhs, "target handle")?.dev() {
-        return Err(Status::failed_precondition(
-            "pinned handles aren't on the same filesystem",
-        ));
+        return Err(precond_msg("pinned handles aren't on the same filesystem"));
     }
     verify_same_mount_id(lhs, rhs)
 }
 
-#[cfg(target_os = "linux")]
 fn verify_mutable_inode(fd: &File, label: &str) -> Result<(), Status> {
-    use rustix::fs::IFlags;
-    use rustix::io::Errno;
-    match rustix::fs::ioctl_getflags(fd) {
-        Ok(f) if f.intersects(IFlags::IMMUTABLE | IFlags::APPEND) => {
-            Err(precond(label, "immutable or append-only inode flags"))
+    #[cfg(target_os = "linux")]
+    match rfs::ioctl_getflags(fd) {
+        Ok(f) if f.intersects(rfs::IFlags::IMMUTABLE | rfs::IFlags::APPEND) => {
+            return Err(precond(label, "immutable or append-only inode flags"));
         }
-        Ok(_) | Err(Errno::NOTTY | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(()),
-        Err(e) => Err(precond(&format!("read inode flags for {label}"), e)),
+        Ok(_) | Err(Errno::NOTTY | Errno::OPNOTSUPP | Errno::NOSYS) => {}
+        Err(e) => return Err(precond(&format!("read inode flags for {label}"), e)),
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn verify_mutable_inode(_fd: &File, _label: &str) -> Result<(), Status> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, label);
     Ok(())
 }
 
 fn verify_publish_target_replaceable(sandbox_dir: &File) -> Result<(), Status> {
     verify_mutable_inode(sandbox_dir, "sandbox directory")?;
-    match rustix::fs::openat(
+    let file = match rfs::openat(
         sandbox_dir,
         TARGET_METADATA_NAME,
         FILE_OFLAGS,
         Mode::empty(),
     ) {
-        Ok(fd) => {
-            let file = File::from(fd);
-            if !stat_meta(&file, "metadata target")?.is_file() {
-                return Err(Status::failed_precondition(
-                    "sandbox metadata.json isn't a regular file",
-                ));
-            }
-            verify_same_mount(sandbox_dir, &file)?;
-            verify_mutable_inode(&file, "sandbox metadata.json")
-        }
-        Err(rustix::io::Errno::NOENT) => Ok(()),
-        Err(e) => Err(precond("inspect sandbox metadata.json target", e)),
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(precond("inspect sandbox metadata.json target", e)),
+    };
+    if !stat_meta(&file, "metadata target")?.is_file() {
+        return Err(precond_msg("sandbox metadata.json isn't a regular file"));
     }
+    verify_same_mount(sandbox_dir, &file)?;
+    verify_mutable_inode(&file, "sandbox metadata.json")
 }
 
 /// Stage metadata for a restore attempt privately without touching `metadata.json`.
@@ -589,15 +567,15 @@ fn verify_publish_target_replaceable(sandbox_dir: &File) -> Result<(), Status> {
 )]
 pub(super) fn stage(
     disk: &AttemptDisk,
-    pinned_sandbox: &File,
-    pinned_clone: &File,
+    sandbox: &File,
+    clone: &File,
     metadata: &SandboxArtifactMetadata,
 ) -> Result<(), Status> {
     stage_in(
         StagingLayout::host(),
-        pinned_sandbox,
+        sandbox,
         disk,
-        subvolume_uuid(pinned_clone)?,
+        subvolume_uuid(clone)?,
         metadata,
     )
 }
@@ -636,32 +614,31 @@ pub(super) fn stage_in(
 
     let parent = open_verified_stage_parent(layout)?
         .ok_or_else(|| Status::not_found("attempt metadata staging parent is absent"))?;
-    // Verify mount compatibility before creating staging directories or
-    // admitting a launch that can't later rename into `<sandbox>/metadata.json`.
+    // Verify mount compatibility before creating staging dirs or admitting launch.
     verify_same_mount(&parent, sandbox_dir)?;
 
-    let sandbox_stage =
+    let stage_dir =
         open_or_create_sandbox_stage(&parent, layout.expected_owner, disk.sandbox_id())?;
-    verify_same_mount(&sandbox_stage, sandbox_dir)?;
+    verify_same_mount(&stage_dir, sandbox_dir)?;
 
     let file_name = staged_file_name(disk.attempt_id());
     if let Some(existing) =
-        open_staged_file_if_exists(&sandbox_stage, &file_name, layout.expected_owner)?
+        open_staged_file_if_exists(&stage_dir, &file_name, layout.expected_owner)?
     {
         if read_and_validate_record(existing, disk.sandbox_id(), disk.attempt_id())? == record {
-            sandbox_stage
+            stage_dir
                 .sync_all()
                 .map_err(|e| unavail("fsync sandbox staging dir on retry", e))?;
-            return sweep_attempt_temps(&sandbox_stage, disk.attempt_id());
+            return sweep_attempt_temps(&stage_dir, disk.attempt_id());
         }
-        return Err(Status::failed_precondition(format!(
+        return Err(precond_msg(format!(
             "attempt {} already has conflicting staged metadata",
             disk.attempt_id()
         )));
     }
-    sweep_attempt_temps(&sandbox_stage, disk.attempt_id())?;
-    write_staged_record(&sandbox_stage, &record)?;
-    sweep_attempt_temps(&sandbox_stage, disk.attempt_id())
+    sweep_attempt_temps(&stage_dir, disk.attempt_id())?;
+    write_staged_record(&stage_dir, &record)?;
+    sweep_attempt_temps(&stage_dir, disk.attempt_id())
 }
 
 #[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
@@ -671,12 +648,16 @@ fn open_verified_clone_and_rootfs(
 ) -> Result<(File, File), Status> {
     let (snapshots, instance, clone, rootfs) =
         launch_source::open_pinned_clone_and_rootfs_in(sandbox_dir, disk)?;
-    // Confirm all exchange participants share `sandbox_dir`'s mount ID on the
-    // exact tuple validated for lineage and exclusivity (btrfs subvolumes have
-    // distinct `st_dev`), and `rootfs.ext4` shares `clone`'s subvolume and mount.
-    verify_same_mount_id(sandbox_dir, &snapshots)?;
-    verify_same_mount_id(sandbox_dir, &instance)?;
-    verify_same_mount_id(sandbox_dir, &clone)?;
+    // Confirm exchange participants share `sandbox_dir`'s mount ID and are mutable
+    // (no immutable/append-only flags), and `rootfs.ext4` shares `clone`'s subvolume + mount.
+    for (fd, label) in [
+        (&snapshots, "sandbox snapshots dir"),
+        (&instance, "sandbox instance dir"),
+        (&clone, "attempt clone dir"),
+    ] {
+        verify_same_mount_id(sandbox_dir, fd)?;
+        verify_mutable_inode(fd, label)?;
+    }
     verify_same_mount(&clone, &rootfs)?;
     Ok((clone, rootfs))
 }
@@ -689,13 +670,8 @@ pub(super) fn verify_for_launch_with_clone(
     expected_execution: &ExecutionMetadata,
 ) -> Result<(GuestProfile, File), Status> {
     let (clone, rootfs) = open_verified_clone_and_rootfs(sandbox_dir, disk)?;
-    let profile = verify_for_launch_in(
-        layout,
-        sandbox_dir,
-        disk,
-        subvolume_uuid(&clone)?,
-        expected_execution,
-    )?;
+    let uuid = subvolume_uuid(&clone)?;
+    let profile = verify_for_launch_in(layout, sandbox_dir, disk, uuid, expected_execution)?;
     Ok((profile, rootfs))
 }
 
@@ -713,10 +689,6 @@ pub(super) fn verify_for_launch(
     verify_for_launch_with_clone(StagingLayout::host(), &sandbox, disk, expected_execution)
 }
 
-fn missing_stage_err(attempt_id: Uuid) -> Status {
-    precond("staged attempt metadata is absent", attempt_id)
-}
-
 pub(super) fn verify_for_launch_in(
     layout: StagingLayout<'_>,
     sandbox_dir: &File,
@@ -724,18 +696,18 @@ pub(super) fn verify_for_launch_in(
     clone_subvolume_uuid: Uuid,
     expected_execution: &ExecutionMetadata,
 ) -> Result<GuestProfile, Status> {
+    let missing = || precond("staged attempt metadata is absent", disk.attempt_id());
     verify_canonical_sandbox_dir(layout.cache_root, disk.sandbox_id(), sandbox_dir)?;
-    let sandbox_stage = open_sandbox_stage_if_exists(layout, disk.sandbox_id())?
-        .ok_or_else(|| missing_stage_err(disk.attempt_id()))?;
+    let stage = open_sandbox_stage_if_exists(layout, disk.sandbox_id())?.ok_or_else(missing)?;
     // Re-check mount compatibility and metadata.json replaceability before launch.
-    verify_same_mount(&sandbox_stage, sandbox_dir)?;
+    verify_same_mount(&stage, sandbox_dir)?;
     verify_publish_target_replaceable(sandbox_dir)?;
     let name = staged_file_name(disk.attempt_id());
-    let file = open_staged_file_if_exists(&sandbox_stage, &name, layout.expected_owner)?
-        .ok_or_else(|| missing_stage_err(disk.attempt_id()))?;
+    let file =
+        open_staged_file_if_exists(&stage, &name, layout.expected_owner)?.ok_or_else(missing)?;
     // Confirm the directory entry's rename is durable before trusting it for launch.
     fail_point!(DirFsync);
-    sandbox_stage
+    stage
         .sync_all()
         .map_err(|e| unavail("fsync sandbox staging dir before launch", e))?;
     let record = read_and_validate_record(file, disk.sandbox_id(), disk.attempt_id())?;
@@ -746,12 +718,12 @@ pub(super) fn verify_for_launch_in(
         return Err(precond("attempt metadata isn't staged", disk.attempt_id()));
     }
     if &record.metadata.execution != expected_execution {
-        return Err(Status::failed_precondition(
+        return Err(precond_msg(
             "launch execution disagrees with staged metadata",
         ));
     }
     GuestProfile::resolve(&record.metadata.execution, record.metadata.guest_image())
-        .map_err(|e| Status::failed_precondition(e.to_string()))
+        .map_err(|e| precond_msg(e.to_string()))
 }
 
 /// Read the phase and pinned clone subvolume UUID of a staged attempt record if
@@ -760,12 +732,11 @@ pub(super) fn inspect_record_phase_in(
     layout: StagingLayout<'_>,
     disk: &AttemptDisk,
 ) -> Result<Option<(AttemptStagePhase, Uuid)>, Status> {
-    let Some(sandbox_stage) = open_sandbox_stage_if_exists(layout, disk.sandbox_id())? else {
+    let Some(stage) = open_sandbox_stage_if_exists(layout, disk.sandbox_id())? else {
         return Ok(None);
     };
     let name = staged_file_name(disk.attempt_id());
-    let Some(file) = open_staged_file_if_exists(&sandbox_stage, &name, layout.expected_owner)?
-    else {
+    let Some(file) = open_staged_file_if_exists(&stage, &name, layout.expected_owner)? else {
         return Ok(None);
     };
     let record = read_and_validate_record(file, disk.sandbox_id(), disk.attempt_id())?;
