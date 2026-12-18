@@ -223,6 +223,7 @@ pub fn inventory_reconcile(
     );
 }
 
+// Used by the per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptDiskSweepOutcome {
@@ -249,11 +250,14 @@ impl fmt::Display for AttemptDiskSweepOutcome {
     }
 }
 
+// Variants, `as_str`, and the emission helper below are wired by the
+// per-sandbox sweep pass in 3b-2.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttemptDiskSweepReason {
     Discarded,
     AlreadyAbsent,
+    WakeLockBusy,
     WriteGateBusy,
     CleanupFenceBusy,
     StagingGuardBusy,
@@ -263,6 +267,7 @@ pub enum AttemptDiskSweepReason {
     UnknownState,
     Encrypted,
     RowState,
+    InvalidFence,
     NodeRefused,
     AbsentMismatch,
     DatabaseError,
@@ -270,10 +275,12 @@ pub enum AttemptDiskSweepReason {
 }
 
 impl AttemptDiskSweepReason {
+    #[allow(dead_code)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Discarded => "discarded",
             Self::AlreadyAbsent => "already_absent",
+            Self::WakeLockBusy => "wake_lock_busy",
             Self::WriteGateBusy => "write_gate_busy",
             Self::CleanupFenceBusy => "cleanup_fence_busy",
             Self::StagingGuardBusy => "staging_guard_busy",
@@ -283,6 +290,7 @@ impl AttemptDiskSweepReason {
             Self::UnknownState => "unknown_state",
             Self::Encrypted => "encrypted",
             Self::RowState => "row_state",
+            Self::InvalidFence => "invalid_fence",
             Self::NodeRefused => "node_refused",
             Self::AbsentMismatch => "absent_mismatch",
             Self::DatabaseError => "database_error",
