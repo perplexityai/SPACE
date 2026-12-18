@@ -117,6 +117,34 @@ fn code<T: std::fmt::Debug>(result: Result<T, Status>) -> tonic::Code {
     result.unwrap_err().code()
 }
 
+fn assert_loop_detached(loop_path: &Path, backing_path: &Path) {
+    // LO_FLAGS_AUTOCLEAR clears the device once every opener (including any transient udev probe)
+    // closes it; poll briefly so busy CI hosts don't flake while still failing if detach stalled.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let output = std::process::Command::new("losetup")
+            .args(["-j"])
+            .arg(backing_path)
+            .output()
+            .unwrap();
+        let file = File::open(backing_path).unwrap();
+        let matched = crate::device_backing::LoopDevice::matching(loop_path, &file).unwrap();
+        if output.status.success() && output.stdout.is_empty() && matched.is_none() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "loop device {} remained attached to {} after drop (losetup status={:?}, stdout={:?}, matching={})",
+            loop_path.display(),
+            backing_path.display(),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            matched.is_some(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 #[test]
 #[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
 fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanly() {
@@ -258,7 +286,9 @@ fn a_booted_clone_commits_into_instance_with_its_open_writers_and_retries_cleanl
     // The displaced E0 isn't running, so sbx-mgr may delete it.
     refuse_if_booted_from(booted, &fx.clone_path()).unwrap();
 
+    let loop_path = loop_device.path().to_path_buf();
     drop(loop_device);
+    assert_loop_detached(&loop_path, &published);
     drop(backing);
     drop(writer);
     unmount(&jail);
@@ -907,7 +937,10 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     let lp = LoopDevice::attach(&bk, false).unwrap();
     btrfs::set_readonly(&mfd, true).unwrap();
     del_err(&moved).unwrap_err();
-    drop((lp, bk));
+    let lp_path = lp.path().to_path_buf();
+    drop(lp);
+    assert_loop_detached(&lp_path, &moved.join(ROOTFS));
+    drop(bk);
     btrfs::set_readonly(&mfd, false).unwrap();
 
     // Deep flat leaf subvolume (> MAX_SNAPSHOT_WALK_DEPTH) deletes in O(1).
