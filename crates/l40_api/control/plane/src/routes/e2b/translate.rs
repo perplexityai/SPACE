@@ -1173,17 +1173,19 @@ fn is_quarantined_terminal_conflict(status: StatusCode, message: &str) -> bool {
         return false;
     }
     let normalized = message.trim().to_ascii_lowercase();
-    [
+    let trailing_lifecycle = [
         "sandbox cannot be restored while lifecycle is ",
         "sandbox cannot be woken while lifecycle is ",
-        "sandbox cannot be recovered while lifecycle is ",
     ]
     .into_iter()
-    .any(|prefix| {
+    .find_map(|prefix| normalized.strip_prefix(prefix))
+    .or_else(|| {
         normalized
-            .strip_prefix(prefix)
-            .is_some_and(|lifecycle| lifecycle.trim() == "quarantined")
-    })
+            .strip_prefix("sandbox ")
+            .and_then(|rest| rest.split_once(" cannot begin direct restore from lifecycle "))
+            .map(|(_, lifecycle)| lifecycle)
+    });
+    trailing_lifecycle.is_some_and(|lifecycle| lifecycle.trim() == "quarantined")
 }
 
 fn is_sandbox_not_running_error(status: StatusCode, message: &str) -> bool {

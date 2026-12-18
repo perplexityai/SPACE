@@ -119,7 +119,7 @@ fn quarantined_terminal_restore_conflict_becomes_sandbox_quarantined() {
     for message in [
         "sandbox cannot be restored while lifecycle is quarantined",
         "sandbox cannot be woken while lifecycle is quarantined",
-        "sandbox cannot be recovered while lifecycle is quarantined",
+        "sandbox 019f8b57-c1a5-7923-ae02-72019d0f65ca cannot begin Direct restore from lifecycle quarantined",
         "sandbox cannot be woken while lifecycle is  Quarantined ",
     ] {
         for translate in [controller_error, restore_controller_error] {
