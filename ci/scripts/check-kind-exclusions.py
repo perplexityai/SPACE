@@ -276,15 +276,51 @@ def _cfg_requires_test(attr_tokens: list[tuple[str, str]]) -> bool:
     return eval_pred(attr_tokens[2:-1])
 
 
-def _extract_path_attr(attr_tokens: list[tuple[str, str]]) -> str | None:
+def _split_top_level_commas(tokens: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
+    parts: list[list[tuple[str, str]]] = []
+    cur: list[tuple[str, str]] = []
+    depth = 0
+    for t in tokens:
+        if t[0] == "punct" and t[1] in ("(", "[", "{"):
+            depth += 1
+            cur.append(t)
+        elif t[0] == "punct" and t[1] in (")", "]", "}"):
+            depth -= 1
+            cur.append(t)
+        elif t == ("punct", ",") and depth == 0:
+            if cur:
+                parts.append(cur)
+                cur = []
+        else:
+            cur.append(t)
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def _extract_path_attrs(attr_tokens: list[tuple[str, str]]) -> list[str]:
+    """Return `path = "..."` targets from bare `path` or `cfg_attr(..., path = "...")`."""
+
     if (
         len(attr_tokens) == 3
         and attr_tokens[0] == ("ident", "path")
         and attr_tokens[1] == ("punct", "=")
         and attr_tokens[2][0] == "str"
     ):
-        return attr_tokens[2][1]
-    return None
+        return [attr_tokens[2][1]]
+    if (
+        len(attr_tokens) >= 4
+        and attr_tokens[0] == ("ident", "cfg_attr")
+        and attr_tokens[1] == ("punct", "(")
+        and attr_tokens[-1] == ("punct", ")")
+    ):
+        parts = _split_top_level_commas(attr_tokens[2:-1])
+        if len(parts) >= 2 and not _cfg_requires_test([("ident", "cfg"), ("punct", "("), *parts[0], ("punct", ")")]):
+            results: list[str] = []
+            for sub in parts[1:]:
+                results.extend(_extract_path_attrs(sub))
+            return results
+    return []
 
 
 _OUT_DIR_SENTINEL = object()
@@ -387,6 +423,45 @@ def _walk_rust_file(
             idx += 1
         return idx
 
+    def handle_include_call(macro_name: str, arg_tokens: list[tuple[str, str]]) -> None:
+        resolved_expr = _resolve_include_expr(arg_tokens, manifest_dir)
+        if resolved_expr is None:
+            raise InputError(
+                f"{resolved}: unsupported nonliteral {macro_name}!(...) path cannot be checked statically"
+            )
+        if isinstance(resolved_expr, str):
+            raw_path = Path(resolved_expr)
+            inc_path = (raw_path if raw_path.is_absolute() else (file_dir / raw_path)).resolve()
+            if macro_name == "include":
+                _walk_rust_file(inc_path, False, inc_path.parent, manifest_dir, visited)
+            elif inc_path.is_file():
+                visited.add(inc_path)
+
+    def scan_attr_includes(attr_tokens: list[tuple[str, str]]) -> None:
+        m = len(attr_tokens)
+        j = 0
+        while j < m:
+            t = attr_tokens[j]
+            if (
+                t[0] == "ident"
+                and t[1] in ("include", "include_str", "include_bytes")
+                and j + 2 < m
+                and attr_tokens[j + 1] == ("punct", "!")
+                and attr_tokens[j + 2] == ("punct", "(")
+            ):
+                depth = 1
+                k = j + 3
+                while k < m and depth > 0:
+                    if attr_tokens[k] == ("punct", "("):
+                        depth += 1
+                    elif attr_tokens[k] == ("punct", ")"):
+                        depth -= 1
+                    k += 1
+                handle_include_call(t[1], attr_tokens[j + 3 : k - 1])
+                j = k
+                continue
+            j += 1
+
     def walk_block(start: int, end: int, cur_dir: Path, top_level: bool) -> None:
         i = start
         pending_attrs: list[list[tuple[str, str]]] = []
@@ -400,17 +475,17 @@ def _walk_rust_file(
                     continue
                 if tokens[i + 1] == ("punct", "!") and i + 2 < end and tokens[i + 2] == ("punct", "["):
                     j = skip_balanced(i + 2, "[", "]")
-                    if _cfg_requires_test(tokens[i + 3 : j - 1]):
+                    inner_attr = tokens[i + 3 : j - 1]
+                    if _cfg_requires_test(inner_attr):
                         return
+                    scan_attr_includes(inner_attr)
                     i = j
                     continue
 
             is_test_only = any(_cfg_requires_test(a) for a in pending_attrs)
-            path_override = None
+            path_overrides: list[str] = []
             for attr in pending_attrs:
-                p = _extract_path_attr(attr)
-                if p is not None:
-                    path_override = p
+                path_overrides.extend(_extract_path_attrs(attr))
 
             if tok == ("ident", "pub"):
                 i += 1
@@ -421,16 +496,24 @@ def _walk_rust_file(
             if tok == ("ident", "mod") and i + 1 < end and tokens[i + 1][0] == "ident":
                 mod_name = tokens[i + 1][1]
                 k = i + 2
+                if not is_test_only:
+                    for attr in pending_attrs:
+                        scan_attr_includes(attr)
                 pending_attrs = []
                 if k < end and tokens[k] == ("punct", ";"):
                     if not is_test_only:
-                        if path_override is not None:
+                        if path_overrides:
                             # Rust resolves top-level `#[path]` relative to the
                             # declaring file's directory, not the nested module
                             # directory (`cur_dir`).
                             base = file_dir if top_level else cur_dir
-                            child = base / path_override
-                            _walk_rust_file(child, False, child.parent, manifest_dir, visited)
+                            for override in path_overrides:
+                                child = base / override
+                                if not child.is_file():
+                                    raise InputError(
+                                        f"{resolved}: cannot resolve `#[path = {override!r}] mod {mod_name};` ({child})"
+                                    )
+                                _walk_rust_file(child, False, child.parent, manifest_dir, visited)
                         else:
                             cand1 = cur_dir / f"{mod_name}.rs"
                             cand2 = cur_dir / mod_name / "mod.rs"
@@ -438,13 +521,18 @@ def _walk_rust_file(
                                 _walk_rust_file(cand1, False, cur_dir / mod_name, manifest_dir, visited)
                             elif cand2.is_file():
                                 _walk_rust_file(cand2, False, cur_dir / mod_name, manifest_dir, visited)
+                            else:
+                                raise InputError(f"{resolved}: cannot resolve `mod {mod_name};`")
                     i = k + 1
                     continue
                 if k < end and tokens[k] == ("punct", "{"):
                     body_end = skip_balanced(k, "{", "}")
                     if not is_test_only:
-                        next_dir = (cur_dir / path_override) if path_override else (cur_dir / mod_name)
-                        walk_block(k + 1, body_end - 1, next_dir, False)
+                        if path_overrides:
+                            for override in path_overrides:
+                                walk_block(k + 1, body_end - 1, cur_dir / override, False)
+                        else:
+                            walk_block(k + 1, body_end - 1, cur_dir / mod_name, False)
                     i = body_end
                     continue
 
@@ -457,19 +545,9 @@ def _walk_rust_file(
             ):
                 call_end = skip_balanced(i + 2, "(", ")")
                 if not is_test_only:
-                    arg_tokens = tokens[i + 3 : call_end - 1]
-                    resolved_expr = _resolve_include_expr(arg_tokens, manifest_dir)
-                    if resolved_expr is None:
-                        raise ValueError(
-                            f"{resolved}: unsupported nonliteral {tok[1]}!(...) path cannot be checked statically"
-                        )
-                    if isinstance(resolved_expr, str):
-                        raw_path = Path(resolved_expr)
-                        inc_path = (raw_path if raw_path.is_absolute() else (file_dir / raw_path)).resolve()
-                        if tok[1] == "include":
-                            _walk_rust_file(inc_path, False, inc_path.parent, manifest_dir, visited)
-                        elif inc_path.is_file():
-                            visited.add(inc_path)
+                    for attr in pending_attrs:
+                        scan_attr_includes(attr)
+                    handle_include_call(tok[1], tokens[i + 3 : call_end - 1])
                 pending_attrs = []
                 i = call_end
                 continue
@@ -499,6 +577,9 @@ def _walk_rust_file(
                 continue
 
             if tok == ("punct", "{"):
+                if not is_test_only:
+                    for attr in pending_attrs:
+                        scan_attr_includes(attr)
                 pending_attrs = []
                 body_end = skip_balanced(i, "{", "}")
                 walk_block(i + 1, body_end - 1, cur_dir, False)
@@ -506,8 +587,14 @@ def _walk_rust_file(
                 continue
 
             if tok == ("punct", ";"):
+                if not is_test_only:
+                    for attr in pending_attrs:
+                        scan_attr_includes(attr)
                 pending_attrs = []
             elif tok[0] == "ident" and tok[1] not in ("unsafe", "async", "const", "extern", "default"):
+                if not is_test_only:
+                    for attr in pending_attrs:
+                        scan_attr_includes(attr)
                 pending_attrs = []
             i += 1
 
@@ -515,56 +602,134 @@ def _walk_rust_file(
     walk_block(0, n, base_dir, True)
 
 
+def _iter_path_deps(data: dict, base_dir: Path, root_resolved: Path) -> list[Path]:
+    """Return in-root Cargo path dependencies declared in a manifest table."""
+
+    dep_tables: list[dict] = []
+    for key in ("dependencies", "build-dependencies", "dev-dependencies"):
+        if isinstance(data.get(key), dict):
+            dep_tables.append(data[key])
+    ws = data.get("workspace")
+    if isinstance(ws, dict) and isinstance(ws.get("dependencies"), dict):
+        dep_tables.append(ws["dependencies"])
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for tdata in targets.values():
+            if isinstance(tdata, dict):
+                for key in ("dependencies", "build-dependencies", "dev-dependencies"):
+                    if isinstance(tdata.get(key), dict):
+                        dep_tables.append(tdata[key])
+
+    found: list[Path] = []
+    for table in dep_tables:
+        for spec in table.values():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                cand = (base_dir / spec["path"]).resolve()
+                if cand.is_relative_to(root_resolved) and (cand / "Cargo.toml").is_file():
+                    found.append(cand)
+    return found
+
+
 def workspace_violations(root: Path, excluded: dict[str, str]) -> tuple[list[str], int]:
     """Walk every non-test workspace Rust target's non-`#[cfg(test)]` module tree."""
 
+    root_resolved = root.resolve()
     root_toml = tomllib.loads((root / "Cargo.toml").read_text())
     members = root_toml.get("workspace", {}).get("members", [])
-    member_dirs: list[Path] = []
+    exclude_patterns = root_toml.get("workspace", {}).get("exclude", [])
+    excluded_dirs: set[Path] = set()
+    for pat in exclude_patterns:
+        if any(ch in pat for ch in "*?["):
+            excluded_dirs.update(p.resolve() for p in root.glob(pat))
+        else:
+            excluded_dirs.add((root / pat).resolve())
+
+    queue: list[Path] = []
     for member in members:
         if any(ch in member for ch in "*?["):
-            member_dirs.extend(sorted(root.glob(member)))
+            queue.extend(sorted(p.resolve() for p in root.glob(member)))
         else:
-            member_dirs.append(root / member)
+            queue.append((root / member).resolve())
+    # Also include in-root path dependencies declared in [workspace.dependencies]
+    # and transitively in workspace members (Cargo implicit workspace members).
+    queue.extend(_iter_path_deps(root_toml, root_resolved, root_resolved))
+
+    seen_dirs: set[Path] = set()
+    member_dirs: list[Path] = []
+    while queue:
+        mdir = queue.pop(0)
+        if mdir in seen_dirs or mdir in excluded_dirs or not (mdir / "Cargo.toml").is_file():
+            continue
+        seen_dirs.add(mdir)
+        member_dirs.append(mdir)
+        mdata = tomllib.loads((mdir / "Cargo.toml").read_text())
+        for dep_dir in _iter_path_deps(mdata, mdir, root_resolved):
+            if dep_dir not in seen_dirs:
+                queue.append(dep_dir)
 
     targets: list[tuple[str, Path, Path]] = []
     for mdir in member_dirs:
         manifest = mdir / "Cargo.toml"
-        if not manifest.is_file():
-            continue
         data = tomllib.loads(manifest.read_text())
         pkg = data.get("package", {})
+        if not pkg:
+            continue
         pkg_name = pkg.get("name", mdir.name)
         if "lib" in data:
             entry = mdir / data["lib"].get("path", "src/lib.rs")
-            if entry.is_file():
-                targets.append((f"{pkg_name} (lib)", entry, mdir))
+            if not entry.is_file():
+                raise InputError(f"{manifest}: declared [lib] target not found at {entry}")
+            targets.append((f"{pkg_name} (lib)", entry, mdir))
         elif (mdir / "src/lib.rs").is_file():
             targets.append((f"{pkg_name} (lib)", mdir / "src/lib.rs", mdir))
+
+        seen_bins: set[Path] = set()
         if "bin" in data:
             for bin_entry in data["bin"]:
                 bname = bin_entry.get("name", pkg_name)
-                entry = mdir / bin_entry.get("path", f"src/bin/{bname}.rs")
-                if entry.is_file():
+                if "path" in bin_entry:
+                    entry = mdir / bin_entry["path"]
+                elif bname == pkg_name and (mdir / "src/main.rs").is_file():
+                    entry = mdir / "src/main.rs"
+                elif (mdir / f"src/bin/{bname}.rs").is_file():
+                    entry = mdir / f"src/bin/{bname}.rs"
+                elif (mdir / f"src/bin/{bname}/main.rs").is_file():
+                    entry = mdir / f"src/bin/{bname}/main.rs"
+                else:
+                    entry = mdir / f"src/bin/{bname}.rs"
+                if not entry.is_file():
+                    raise InputError(f"{manifest}: declared [[bin]] {bname!r} not found at {entry}")
+                resolved_bin = entry.resolve()
+                if resolved_bin not in seen_bins:
+                    seen_bins.add(resolved_bin)
                     targets.append((f"{bname} (bin)", entry, mdir))
-        else:
+
+        if pkg.get("autobins", True) is not False:
             if (mdir / "src/main.rs").is_file():
-                targets.append((f"{pkg_name} (bin)", mdir / "src/main.rs", mdir))
+                entry = mdir / "src/main.rs"
+                if entry.resolve() not in seen_bins:
+                    seen_bins.add(entry.resolve())
+                    targets.append((f"{pkg_name} (bin)", entry, mdir))
             if (mdir / "src/bin").is_dir():
                 for entry in sorted((mdir / "src/bin").glob("*.rs")):
-                    targets.append((f"{entry.stem} (bin)", entry, mdir))
+                    if entry.resolve() not in seen_bins:
+                        seen_bins.add(entry.resolve())
+                        targets.append((f"{entry.stem} (bin)", entry, mdir))
                 for entry in sorted((mdir / "src/bin").glob("*/main.rs")):
-                    targets.append((f"{entry.parent.name} (bin)", entry, mdir))
+                    if entry.resolve() not in seen_bins:
+                        seen_bins.add(entry.resolve())
+                        targets.append((f"{entry.parent.name} (bin)", entry, mdir))
+
         build = pkg.get("build", True)
         if isinstance(build, str):
             entry = mdir / build
-            if entry.is_file():
-                targets.append((f"{pkg_name} (custom-build)", entry, mdir))
+            if not entry.is_file():
+                raise InputError(f"{manifest}: declared build script not found at {entry}")
+            targets.append((f"{pkg_name} (custom-build)", entry, mdir))
         elif build is True and (mdir / "build.rs").is_file():
             targets.append((f"{pkg_name} (custom-build)", mdir / "build.rs", mdir))
 
     found: dict[str, set[str]] = {}
-    root_resolved = root.resolve()
     for unit, entry, mdir in targets:
         visited: set[Path] = set()
         _walk_rust_file(entry, True, entry.parent, mdir, visited)
