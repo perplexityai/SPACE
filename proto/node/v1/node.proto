@@ -1465,7 +1465,7 @@ message MissingDiskUsageId {
   MissingDiskUsageReason reason = 2;
 }
 message GetDiskUsageResponse {
-  map<string, uint64> usage_bytes = 1;  // sandbox_id -> bytes the sandbox wrote, held by its instance
+  map<string, uint64> usage_bytes = 1;  // sandbox_id -> estimated bytes the sandbox wrote since its cache root was created, held by its instance
   repeated MissingDiskUsageId missing_ids = 2;
 }
 
