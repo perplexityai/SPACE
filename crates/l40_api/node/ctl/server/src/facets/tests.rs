@@ -2607,6 +2607,63 @@ async fn an_inheritor_is_sent_with_the_default_this_pass_applied() {
     assert!(element_errors[&later].contains("earlier in this pass"));
 }
 
+/// A sandbox whose own wait for its template's default timed out doesn't
+/// hold back the template's other inheritors: the lookup it waited on is
+/// still running in Sandbox Manager, and another inheritor may already have
+/// what it needs. They are still sent this pass, and only the one that timed
+/// out is an item error.
+#[tokio::test]
+async fn a_wait_timeout_leaves_the_templates_other_inheritors_their_turn() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let inheritor = || SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: "cold".to_owned(),
+    };
+    let waiting = inheritor();
+    let later = inheritor();
+    let mut managers = FakeManagers::default();
+    managers.sandbox_refusals.insert(
+        waiting.sandbox_id.clone(),
+        pplx_space_sbx_mgr_client::template_policy_dependency_status(
+            tonic::Status::deadline_exceeded("template policy wait timed out"),
+        ),
+    );
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: vec![TemplateNetworkPolicyState {
+                template: "cold".to_owned(),
+                policy: Some(ProtoNetworkPolicyV1::default()),
+                generation: 7,
+            }],
+            sandboxes: vec![waiting.clone(), later.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut network_policy::PassRecord::default(),
+        &mut element_errors,
+    )
+    .await
+    .expect("a sandbox whose wait timed out doesn't fail the pass");
+
+    assert!(
+        managers
+            .applied_sandboxes
+            .iter()
+            .any(|(sandbox_id, _)| *sandbox_id == later.sandbox_id)
+    );
+    assert_eq!(
+        element_errors.keys().collect::<Vec<_>>(),
+        [&format!("sandbox:{}", waiting.sandbox_id)]
+    );
+}
+
 /// Templates deferred again wait behind the ones already waiting, so a
 /// backlog longer than two budgets still reaches every template, and a
 /// sandbox inheriting the last one is delivered.
@@ -3021,6 +3078,71 @@ async fn a_deferred_inheritor_keeps_its_place_until_it_is_sent() {
             .iter()
             .any(|(sandbox_id, _)| *sandbox_id == healthy)
     );
+}
+
+/// A send cut off having had the whole inheritance budget goes behind the
+/// inheritors that waited for it, so one sandbox whose update never answers
+/// in time, say one waiting on its wake lock, can't take every pass's budget
+/// from an unrelated inheritor.
+#[tokio::test(start_paused = true)]
+async fn a_send_that_used_the_whole_budget_goes_behind_the_inheritors_that_waited() {
+    use network_policy::ForwardRuleReaders;
+    use pplx_space_node_api_client::proto::TemplateNetworkPolicyState;
+    let inheritor = |template: &str| SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: template.to_owned(),
+    };
+    let slow = inheritor("slow");
+    let healthy = inheritor("healthy");
+    let mut managers = FakeManagers {
+        refusal_delay: Duration::from_secs(30),
+        ..Default::default()
+    };
+    managers.sandbox_refusals.insert(
+        slow.sandbox_id.clone(),
+        tonic::Status::unavailable("sandbox-manager answered late"),
+    );
+    // Every pass gets the same answer, the slow inheritor first.
+    let mut pass = network_policy::PassRecord::default();
+    let mut healthy_sends = 0;
+    for _ in 0..4 {
+        let mut next = network_policy::PassRecord {
+            deferred_inheritors: pass.deferred_inheritors.clone(),
+            ..Default::default()
+        };
+        let sent_before = managers.applied_sandboxes.len();
+        network_policy::apply_network_policy_state(
+            GetNodeNetworkPolicyStateResponse {
+                templates: ["slow", "healthy"]
+                    .map(|name| TemplateNetworkPolicyState {
+                        template: name.to_owned(),
+                        policy: Some(ProtoNetworkPolicyV1::default()),
+                        generation: 2,
+                    })
+                    .to_vec(),
+                sandboxes: vec![slow.clone(), healthy.clone()],
+            },
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut next,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        next.end();
+        healthy_sends += managers.applied_sandboxes[sent_before..]
+            .iter()
+            .filter(|(sandbox_id, _)| *sandbox_id == healthy.sandbox_id)
+            .count();
+        pass = next;
+    }
+
+    assert_eq!(healthy_sends, 2);
 }
 
 /// A template whose default fails to apply doesn't stop the pass: the next

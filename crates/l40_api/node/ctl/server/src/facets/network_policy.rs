@@ -60,12 +60,19 @@ pub(super) struct PassRecord {
     /// oldest first, and one deferred again keeps its place, so every
     /// inheritor in the backlog is reached.
     pub(super) deferred_inheritors: BTreeMap<SandboxId, u64>,
+    /// Inheritors whose send was cut off having had the whole
+    /// [`INHERITANCE_PASS_BUDGET`]. [`PassRecord::end`] moves them behind
+    /// every inheritor deferred during the pass, so one that never answers in
+    /// time doesn't take every pass's budget.
+    pub(super) cut_off_with_whole_budget: Vec<SandboxId>,
     /// Items the pass didn't get to. The cluster gets their claimed refs back
     /// without an attempt counted against them.
     pub(super) unattempted: BTreeSet<String>,
-    /// Templates whose default Sandbox Manager couldn't serve this pass. Their
-    /// later inheritors aren't sent again, so one slow Template Manager fetch
-    /// costs the pass once per template, not once per inheritor.
+    /// Templates whose default Sandbox Manager refused to serve this pass.
+    /// Their later inheritors aren't sent again, so one refusal costs the pass
+    /// once per template, not once per inheritor. A wait that ran out isn't a
+    /// refusal: the lookup is still running, and the template's other
+    /// inheritors may not need it.
     pub(super) templates_not_served: BTreeSet<String>,
     /// The facet run's progress marker, touched after each slow step of a
     /// batch so the watchdog times the gaps between them.
@@ -78,6 +85,17 @@ impl PassRecord {
     fn defer_inheritor(&mut self, sandbox_id: SandboxId, place: Option<u64>) {
         let place = place.unwrap_or_else(|| NEXT_DEFERRAL.fetch_add(1, Ordering::Relaxed));
         self.deferred_inheritors.insert(sandbox_id, place);
+    }
+
+    /// End the pass: an inheritor cut off having had the whole budget takes
+    /// the back of the backlog, behind the inheritors that waited for it. One
+    /// cut off with less keeps its place.
+    pub(super) fn end(&mut self) {
+        for sandbox_id in std::mem::take(&mut self.cut_off_with_whole_budget) {
+            if self.deferred_inheritors.contains_key(&sandbox_id) {
+                self.defer_inheritor(sandbox_id, None);
+            }
+        }
     }
 
     fn touch(&self) {
@@ -326,6 +344,7 @@ pub(super) async fn refresh_network_policy(
         Ok::<(), String>(())
     }
     .await;
+    pass.end();
     // Published after a failed pass too, but only a complete full pass knows
     // which held items are gone.
     finish_forward_rules_pass((full_pass && passed.is_ok()).then_some(&pass.seen));
@@ -912,9 +931,14 @@ where
             let applied = tokio::time::timeout(remaining, apply).await;
             pass.inheritance_spent += started.elapsed();
             // The write may have landed, so the sandbox counts as attempted
-            // and goes first next pass, which checks it again.
+            // and goes first next pass, which checks it again: ahead of the
+            // inheritors that waited if it had only part of the budget, behind
+            // them if it had all of it.
             let Ok(applied) = applied else {
                 pass.defer_inheritor(sandbox_id, deferred_place);
+                if remaining == INHERITANCE_PASS_BUDGET {
+                    pass.cut_off_with_whole_budget.push(sandbox_id);
+                }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");
                 record_element_error(
                     element_errors,
@@ -941,9 +965,11 @@ where
             }
             // Sandbox Manager couldn't serve the template's default: the
             // sandbox keeps its override, or already inherits and only the
-            // reply failed. Either way the cluster retries the item.
+            // reply failed. Either way the cluster retries the item. A wait
+            // that ran out holds back only this sandbox; Sandbox Manager
+            // finishes a clear it began once its lookup is in.
             Err(status) if pplx_space_sbx_mgr_client::is_template_policy_dependency(&status) => {
-                if inherit_template {
+                if inherit_template && status.code() != tonic::Code::DeadlineExceeded {
                     pass.templates_not_served.insert(sandbox.template.clone());
                 }
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");
