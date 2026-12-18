@@ -1014,9 +1014,10 @@ message LaunchSandboxRequest {
   optional LaunchDiskSource launch_disk_source = 13;
 }
 
-// A writable btrfs snapshot of the sandbox's own instance/, named
-// `snapshots/d-operation-restore-upgrade-<attempt_id>` and created with
-// CreateBtrfsSnapshot. node-manager derives the path from the id and refuses a
+// A writable btrfs snapshot of the sandbox's own instance/, captured with
+// CreateBtrfsSnapshot as `d-operation-restore-upgrade-<attempt_id>` (writable
+// must be true) and kept in node-manager's private attempt namespace, never
+// under snapshots/. node-manager derives the path from the id and refuses a
 // clone that's missing, read-only, not a snapshot of the current instance/, or
 // holds an encrypted disk. instance/ isn't opened or changed until
 // CommitAttemptDisk, and the clone keeps its origin's size (rootfs_size_mb is
@@ -1315,7 +1316,7 @@ message TokenBucket {
 message CreateBtrfsSnapshotRequest {
   string sandbox_id = 1;
   string snapshot_name = 2;  // e.g. "1m-20260331T140000Z"
-  bool writable = 3;         // true = writable snapshot (for full checkpoints that need vmstate written into them)
+  bool writable = 3;         // true = writable snapshot (for full checkpoints that need vmstate written into them, and required for an attempt disk)
   ExecutionFence execution_fence = 4;
 }
 message CreateBtrfsSnapshotResponse {}
