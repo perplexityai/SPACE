@@ -6,15 +6,19 @@
 //! placement, the node of its latest Kubernetes execution) and from the
 //! snapshot's source node. The statement reads `snapshots`, which
 //! `pplx-space-snapshot-store` owns, and resolves each node through
-//! `node_k8s`, which `pplx-space-node-registration-store` owns. It is one
-//! statement because it answers one question about the sandbox, and it writes
-//! nothing.
+//! `node_k8s`, which `pplx-space-node-registration-store` owns. The volume-key
+//! owner lookup also reads `public_operations`, owned by
+//! `pplx-space-public-operation-store`, to find destinations being restored
+//! from that sandbox. These queries write nothing.
 
+use pplx_space_accounts::OrgId;
 use pplx_space_k8s_ids::{K8sNodeName, K8sNodeUid};
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotId;
 use pplx_space_sql_locator::sql;
+
+use crate::row_reads::OwnerRecord;
 
 /// A node attributed to the sandbox, by its Kubernetes identity.
 #[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
@@ -23,36 +27,42 @@ pub struct AttributedK8sNode {
     pub k8s_node_uid: K8sNodeUid,
 }
 
-/// Every registered node, with a UID, that `sandbox_id`'s records attribute
-/// to it: its active and target placement, the node of its latest Kubernetes
-/// execution, and the source node of `snapshot_id` when that snapshot is the
-/// sandbox's own or a fork copy in the sandbox's organization. In no
-/// particular order; a node attributed more than once is listed once. An
-/// unknown sandbox has none.
-pub async fn attributed_k8s_nodes(
+/// The registered nodes named by the sandbox's active placement, target
+/// placement, or latest Kubernetes execution. Snapshot source nodes are not
+/// included. Placement resolves through the current node registration; it
+/// does not retain the UID of a replaced Kubernetes Node.
+pub async fn attributed_k8s_nodes_for_sandbox(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    snapshot_id: SnapshotId,
 ) -> Result<Vec<AttributedK8sNode>, DbError> {
+    read_attributed_k8s_nodes(executor, &[sandbox_id], None).await
+}
+
+async fn read_attributed_k8s_nodes(
+    executor: impl Executor<'_>,
+    sandbox_ids: &[SandboxId],
+    snapshot_id: Option<SnapshotId>,
+) -> Result<Vec<AttributedK8sNode>, DbError> {
+    // The CTEs keep the latest execution per sandbox separate from the
+    // placement records, which can name both ends of a handoff.
     Ok(sqlx::query_as::<_, AttributedK8sNode>(sql!(
         "WITH latest_execution AS (
-             SELECT k8s_node_name
+             SELECT DISTINCT ON (sandbox_id) k8s_node_name
              FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1 AND k8s_node_name IS NOT NULL
-             ORDER BY generation DESC
-             LIMIT 1
+             WHERE sandbox_id = ANY($1::UUID[]) AND k8s_node_name IS NOT NULL
+             ORDER BY sandbox_id, generation DESC
          ), candidate_nodes AS (
-             SELECT active_node_id AS node_id FROM sandboxes WHERE id = $1
+             SELECT active_node_id AS node_id FROM sandboxes WHERE id = ANY($1::UUID[])
              UNION
-             SELECT target_node_id AS node_id FROM sandboxes WHERE id = $1
+             SELECT target_node_id AS node_id FROM sandboxes WHERE id = ANY($1::UUID[])
              UNION
              SELECT snapshot.source_node_id AS node_id
              FROM snapshots snapshot
-             JOIN sandboxes subject ON subject.id = $1
+             JOIN sandboxes subject ON subject.id = ANY($1::UUID[])
              WHERE snapshot.id = $2
                AND snapshot.source_node_id IS NOT NULL
                AND (
-                   snapshot.sandbox_id = $1
+                   snapshot.sandbox_id = subject.id
                    OR (
                        snapshot.artifact_origin = 'fork'
                        AND snapshot.org_id = subject.org_id
@@ -68,8 +78,91 @@ pub async fn attributed_k8s_nodes(
          JOIN node_k8s k ON k.node_id = candidates.node_id
          WHERE k.k8s_node_uid IS NOT NULL"
     ))
-    .bind(sandbox_id)
+    .bind(
+        sandbox_ids
+            .iter()
+            .map(|id| id.as_uuid())
+            .collect::<Vec<_>>(),
+    )
     .bind(snapshot_id)
     .fetch_all(executor.into_sqlx())
     .await?)
+}
+
+/// Resolve a volume key's owner for a worker assigned to the sandbox.
+/// A fork destination also needs the source key while re-encrypting the copied
+/// rootfs. That access lasts only while a same-organization fork is restoring
+/// the destination. One database snapshot keeps ownership, placement, and the
+/// operation's phase consistent.
+pub async fn volume_key_owner_for_k8s_node(
+    db: &Db,
+    sandbox_id: SandboxId,
+    node_name: &K8sNodeName,
+    node_uid: &K8sNodeUid,
+) -> Result<Option<OwnerRecord>, DbError> {
+    let mut tx = db.begin_snapshot().await?;
+    let Some(owner) = crate::row_reads::owner(&mut tx, sandbox_id).await? else {
+        return Ok(None);
+    };
+    let matches_caller = |node: &AttributedK8sNode| {
+        node.k8s_node_name == *node_name && node.k8s_node_uid == *node_uid
+    };
+    if attributed_k8s_nodes_for_sandbox(&mut tx, sandbox_id)
+        .await?
+        .iter()
+        .any(matches_caller)
+    {
+        return Ok(Some(owner));
+    }
+
+    let targets = restoring_fork_targets(&mut tx, sandbox_id, owner.org_id).await?;
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let allowed = read_attributed_k8s_nodes(&mut tx, &targets, None)
+        .await?
+        .iter()
+        .any(matches_caller);
+    Ok(allowed.then_some(owner))
+}
+
+/// Read the versioned fork relationship recorded by the operation engine.
+/// Comparing the JSON id as text avoids turning malformed old payloads into
+/// query errors; an unrecognized version or phase grants no access.
+async fn restoring_fork_targets(
+    executor: impl Executor<'_>,
+    source: SandboxId,
+    org_id: OrgId,
+) -> Result<Vec<SandboxId>, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT DISTINCT target.id
+         FROM public_operations operation
+         JOIN sandboxes target
+           ON target.id::TEXT = operation.payload_json #>> '{payload,target_sandbox_id}'
+         WHERE operation.org_id = $2 AND target.org_id = $2
+           AND operation.kind = 'fork_sandbox'
+           AND operation.target_id IN ($1, 'sbx_' || $1)
+           AND operation.state IN ('queued', 'running')
+           AND operation.payload_json ->> 'version' = '1'
+           AND operation.payload_json #>> '{payload,source_sandbox_id}' = $1
+           AND operation.payload_json #>> '{payload,workflow,phase}' = 'restoring_target'"
+    ))
+    .bind(source.to_string())
+    .bind(org_id)
+    .fetch_all(executor.into_sqlx())
+    .await?)
+}
+
+/// Every registered node, with a UID, that `sandbox_id`'s records attribute
+/// to it: its active and target placement, the node of its latest Kubernetes
+/// execution, and the source node of `snapshot_id` when that snapshot is the
+/// sandbox's own or a fork copy in the sandbox's organization. In no
+/// particular order; a node attributed more than once is listed once. An
+/// unknown sandbox has none.
+pub async fn attributed_k8s_nodes(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    snapshot_id: SnapshotId,
+) -> Result<Vec<AttributedK8sNode>, DbError> {
+    read_attributed_k8s_nodes(executor, &[sandbox_id], Some(snapshot_id)).await
 }

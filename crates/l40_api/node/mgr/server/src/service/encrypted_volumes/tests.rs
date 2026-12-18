@@ -1,6 +1,51 @@
 use super::*;
 use uuid::Uuid;
 
+#[tokio::test(start_paused = true)]
+async fn dek_placement_retry_waits_only_for_not_found() {
+    let calls = std::cell::Cell::new(0);
+    let started = tokio::time::Instant::now();
+    let value = retry_dek_fetch_on_placement_race(|| {
+        let attempt = calls.get() + 1;
+        calls.set(attempt);
+        async move {
+            if attempt < 3 {
+                Err(Status::not_found("placement not recorded"))
+            } else {
+                Ok(7)
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(value, 7);
+    assert_eq!(calls.get(), 3);
+    assert_eq!(started.elapsed(), DEK_PLACEMENT_RETRY_DELAY * 2);
+
+    for (code, expected_calls) in [
+        (tonic::Code::NotFound, DEK_PLACEMENT_MAX_ATTEMPTS),
+        (tonic::Code::PermissionDenied, 1),
+        (tonic::Code::FailedPrecondition, 1),
+    ] {
+        calls.set(0);
+        let error = retry_dek_fetch_on_placement_race(|| {
+            calls.set(calls.get() + 1);
+            async move {
+                Err::<(), _>(Status::with_details(
+                    code,
+                    "final status",
+                    tonic::codegen::Bytes::from_static(b"final-detail"),
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), expected_calls);
+        assert_eq!(error.code(), code);
+        assert_eq!(error.details(), b"final-detail");
+    }
+}
+
 /// Root reads the copy across the uploader's actual DAC boundary, as uid 65534
 /// in the copy's group, without changing this test process's credentials.
 #[test]
