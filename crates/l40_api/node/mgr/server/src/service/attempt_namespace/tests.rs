@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -79,13 +79,16 @@ fn creates_under(parents: u32) {
     assert!(root.open(&id).unwrap().attempts.is_none());
 }
 
+/// A step that changes the namespace root's entry.
+type Step = fn(&Path);
+
 thread_local! {
-    static BETWEEN_ROOT_LOOKUPS: RefCell<Option<Box<dyn FnOnce(&Path)>>> = RefCell::new(None);
+    static BETWEEN_ROOT_LOOKUPS: Cell<Option<Step>> = const { Cell::new(None) };
 }
 
 /// Runs the armed step once, between `root_made`'s two lookups of the root.
 pub(super) fn between_root_lookups(root: &Path) {
-    if let Some(step) = BETWEEN_ROOT_LOOKUPS.with(|hook| hook.borrow_mut().take()) {
+    if let Some(step) = BETWEEN_ROOT_LOOKUPS.take() {
         step(root);
     }
 }
@@ -93,7 +96,7 @@ pub(super) fn between_root_lookups(root: &Path) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
-    let replacements: [(&str, fn(&Path)); 3] = [
+    let replacements: [(&str, Step); 3] = [
         ("removed", |root| std::fs::remove_file(root).unwrap()),
         ("recreated loose", |root| {
             std::fs::remove_file(root).unwrap();
@@ -112,10 +115,10 @@ fn a_root_removed_or_replaced_between_lookups_is_never_adopted() {
         // Something that isn't node-manager's directory sends the check to
         // its second lookup, and the armed step replaces it there.
         std::fs::write(namespace(&top), b"").unwrap();
-        BETWEEN_ROOT_LOOKUPS.with(|hook| *hook.borrow_mut() = Some(Box::new(replace)));
+        BETWEEN_ROOT_LOOKUPS.set(Some(replace));
         assert!(root.open_if_made(&sandbox_id()).unwrap().is_none(), "{case}");
         assert!(
-            BETWEEN_ROOT_LOOKUPS.with(|hook| hook.borrow().is_none()),
+            BETWEEN_ROOT_LOOKUPS.get().is_none(),
             "{case}: the second lookup didn't run"
         );
         if case == "removed" {
