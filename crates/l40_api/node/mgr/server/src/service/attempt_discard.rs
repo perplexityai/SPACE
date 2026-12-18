@@ -37,12 +37,8 @@ pub(super) fn discard_in(
     booted: Option<FileIdentity>,
     live: bool,
 ) -> Result<bool, Status> {
-    discard_in_booted(
-        sandbox,
-        disk,
-        || Ok(booted.map(BootedFiles::File)),
-        || Ok(live),
-    )
+    let f = || Ok(booted.map(BootedFiles::File));
+    discard_in_booted(sandbox, disk, f, || Ok(live))
 }
 
 /// Delete `disk`'s clone if it's a writable snapshot of the current

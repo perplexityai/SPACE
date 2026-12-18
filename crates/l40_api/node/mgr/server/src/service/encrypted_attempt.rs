@@ -40,12 +40,9 @@ pub(super) fn composite_backings_in(
     let (maj, min) = (nix::sys::stat::major(rdev), nix::sys::stat::minor(rdev));
     let composite = sysfs.join(format!("dev/block/{maj}:{min}"));
     std::fs::metadata(&composite)?;
-    let Some(name) = dm_name(&composite)? else {
+    let Some(name) = dm_name(&composite)?.filter(|n| n.starts_with("sbxroot-")) else {
         return Ok(None);
     };
-    if !name.starts_with("sbxroot-") {
-        return Ok(None);
-    }
     let cow_name = format!("{name}-cow");
     let (mut loops, mut crypt) = (Vec::new(), Vec::new());
     for slave in slaves(&composite)? {
@@ -57,33 +54,25 @@ pub(super) fn composite_backings_in(
             None => loops.push((slave, sysfs_rdev(&device)?)),
         }
     }
+    let mut req = |n: &str, r: u64, m| read_loop(n, r)?.ok_or_else(|| io::Error::other(m));
     match (loops.as_slice(), crypt.as_slice()) {
-        ([(origin, origin_rdev)], [crypt]) => {
-            let origin = read_loop(origin, *origin_rdev)?
-                .ok_or_else(|| io::Error::other("composite origin loop has no backing"))?;
-            let cow = crypt_backing(sysfs, crypt, &mut read_loop)?
-                .ok_or_else(|| io::Error::other("composite crypt leg has no loop backing"))?;
+        ([(origin, r)], [crypt]) => {
+            let origin = req(origin, *r, "composite origin loop has no backing")?;
+            let cow = match slaves(crypt)?.as_slice() {
+                [c] => req(
+                    c,
+                    sysfs_rdev(&sysfs.join("class/block").join(c))?,
+                    "composite crypt leg has no loop backing",
+                )?,
+                _ => return Err(io::Error::other("composite crypt leg has no loop backing")),
+            };
             Ok(Some(ResolvedComposite::Encrypted(Backings { origin, cow })))
         }
-        ([(a, a_rdev), (b, b_rdev)], []) => {
-            let (Some(a), Some(b)) = (read_loop(a, *a_rdev)?, read_loop(b, *b_rdev)?) else {
-                return Err(io::Error::other("plaintext composite loop has no backing"));
-            };
-            Ok(Some(ResolvedComposite::Plaintext([a, b])))
-        }
+        ([(a, ar), (b, br)], []) => Ok(Some(ResolvedComposite::Plaintext([
+            req(a, *ar, "plaintext composite loop has no backing")?,
+            req(b, *br, "plaintext composite loop has no backing")?,
+        ]))),
         _ => Err(io::Error::other("incomplete slave set for composite")),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn crypt_backing(
-    sysfs: &Path,
-    crypt: &Path,
-    read_loop: &mut impl FnMut(&str, u64) -> io::Result<Option<FileIdentity>>,
-) -> io::Result<Option<FileIdentity>> {
-    match slaves(crypt)?.as_slice() {
-        [cow] => read_loop(cow, sysfs_rdev(&sysfs.join("class/block").join(cow))?),
-        _ => Ok(None),
     }
 }
 

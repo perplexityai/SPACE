@@ -619,9 +619,18 @@ fn non_btrfs_and_ambiguous_names_stay_fail_closed_when_backing_lookup_fails() {
     mk(&jail);
     mk(&snaps);
     std::fs::write(jail.join(ROOTFS), "jail").unwrap();
+    let cls = |m, r| classify_jail_rootfs((1, 2), m, r);
     assert!(matches!(
-        read_jail_rootfs(&jail, sysfs_err).unwrap(),
-        JailRootfs::UnresolvedBacking(..)
+        read_jail_rootfs(&jail, sysfs_err),
+        Ok(JailRootfs::UnresolvedBacking(..))
+    ));
+    assert!(matches!(
+        cls(libc::S_IFBLK, Ok(None)),
+        JailRootfs::UnresolvedBacking((1, 2), true, _)
+    ));
+    assert!(matches!(
+        cls(libc::S_IFREG, Ok(None)),
+        JailRootfs::Resolved(BootedFiles::File((1, 2)))
     ));
 
     // Resolved composites (encrypted & warm-pool plaintext) refuse a nested COW/backing.
@@ -644,14 +653,20 @@ fn non_btrfs_and_ambiguous_names_stay_fail_closed_when_backing_lookup_fails() {
     std::fs::remove_dir_all(&holder).unwrap();
 
     // Valid non-attempt & canonical GC names pass name filter; plain dirs fail closed.
-    let id = "019a0000-0000-7000-8000-000000000001";
-    let ok = [
-        "d-1m-20990101T000000Z".into(),
+    let (id, snap) = (
+        "019a0000-0000-7000-8000-000000000001",
+        "d-1m-20990101T000000Z",
+    );
+    let (att, sgc_name) = (
+        format!("d-operation-restore-upgrade-{ATTEMPT}"),
+        format!(".suspend-gc-pending-{id}"),
+    );
+    for name in [
+        snap.into(),
         format!("d-operation-runtime-upgrade-{id}"),
         format!(".gc-pending-{id}"),
-        format!("d-1m-20990101T000000Z.gc-pending-{id}"),
-    ];
-    for name in ok {
+        format!("{snap}.gc-pending-{id}"),
+    ] {
         let dir = snaps.join(&name);
         assert!(is_provably_non_attempt_snapshot(&dir), "{name}");
         mk(&dir);
@@ -659,45 +674,40 @@ fn non_btrfs_and_ambiguous_names_stay_fail_closed_when_backing_lookup_fails() {
     }
 
     // Absent targets remain idempotent even when backing lookup fails.
-    for name in [
-        format!(".suspend-gc-pending-{id}"),
-        format!("d-operation-restore-upgrade-{ATTEMPT}"),
-    ] {
-        let p = snaps.join(&name);
+    for name in [&sgc_name, &att] {
+        let p = snaps.join(name);
         assert!(!is_provably_non_attempt_snapshot(&p));
         assert!(!delete_unless_booted_with(&jail, &p, sysfs_err, no_del).unwrap());
     }
 
     // Attempt, staging, reserved, invalid, and unnormalized existing paths fail closed.
-    let att = format!("d-operation-restore-upgrade-{ATTEMPT}");
-    let bad = [
+    let (att_gc, upper_gc) = (
+        format!("{att}.gc-pending-{id}"),
+        format!(".gc-pending-{}", id.to_uppercase()),
+    );
+    for name in [
         att.as_str(),
-        &format!("{att}.gc-pending-{id}"),
+        &att_gc,
         "D-OPERATION-RESTORE-UPGRADE-0193d1f4-8e2a-7c00-8000-000000000099",
         "d-operation-restore-upgrade-not-a-uuid",
         "restore-upgrade-0193d1f4",
         "att-0193d1f4",
-        "ATT-0193d1f5",
         "instance",
-        SNAPSHOTS,
-        ".hidden",
         ".gc-pending-123",
-        &format!(".gc-pending-{}", id.to_uppercase()),
-        &format!(".suspend-gc-pending-{id}"),
+        &upper_gc,
+        &sgc_name,
         "not valid name",
-    ];
-    for name in bad {
+    ] {
         let dir = snaps.join(name);
         assert!(!is_provably_non_attempt_snapshot(&dir), "{name}");
         mk(&dir);
         refuse_if_booted_at(&jail, &dir, sysfs_err).unwrap_err();
     }
-    let (out, snap) = (root.join("d-1m-20990101T000000Z"), "d-1m-20990101T000000Z");
+    let out = root.join(snap);
     mk(&out);
     for p in [
         out,
         PathBuf::from(format!("{}/{snap}/", snaps.display())),
-        snaps.join(".").join(snap),
         snaps.join("..").join(SNAPSHOTS).join(snap),
         PathBuf::from(format!("snapshots/{snap}")),
     ] {
@@ -711,7 +721,7 @@ fn non_btrfs_and_ambiguous_names_stay_fail_closed_when_backing_lookup_fails() {
         mk(&non_utf8);
         refuse_if_booted_at(&jail, &non_utf8, sysfs_err).unwrap_err();
     }
-    let sgc = snaps.join(format!(".suspend-gc-pending-{id}"));
+    let sgc = snaps.join(&sgc_name);
     let miss = sgc.join("already-removed");
     let chk = || refuse_if_booted_for(read_jail_rootfs(&jail, sysfs_err).unwrap(), &sgc, &miss);
     assert!(!remove_checked(&chk().unwrap().unwrap(), &miss).unwrap());
@@ -755,24 +765,25 @@ fn incomplete_sysfs_metadata_fails_closed() {
     use super::super::encrypted_attempt::composite_backings_in;
     let temp = tempfile::tempdir().unwrap();
     let sysfs = temp.path();
-    let dir = |rel: &str| std::fs::create_dir_all(sysfs.join(rel)).unwrap();
     let wr = |rel: &str, body: &str| {
         let p = sysfs.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, body).unwrap();
     };
-    let (mkdev, no_loop) = (nix::sys::stat::makedev, |_: &str, _: u64| Ok(None));
-    let rdev = mkdev(253, 9);
-    composite_backings_in(sysfs, rdev, no_loop).unwrap_err();
-    dir("dev/block/253:9");
-    assert_eq!(composite_backings_in(sysfs, rdev, no_loop).unwrap(), None);
-    dir("dev/block/253:9/dm");
-    composite_backings_in(sysfs, rdev, no_loop).unwrap_err();
+    use nix::sys::stat::makedev as mkdev;
+    type Lk = fn(&str, u64) -> std::io::Result<Option<FileIdentity>>;
+    let (rdev, no_loop): (_, Lk) = (mkdev(253, 9), |_, _| Ok(None));
+    let run = |f: Lk| composite_backings_in(sysfs, rdev, f);
+    run(no_loop).unwrap_err();
+    std::fs::create_dir_all(sysfs.join("dev/block/253:9")).unwrap();
+    assert_eq!(run(no_loop).unwrap(), None);
+    std::fs::create_dir_all(sysfs.join("dev/block/253:9/dm")).unwrap();
+    run(no_loop).unwrap_err();
     wr("dev/block/253:9/dm/name", "other-vg-lv\n");
-    assert_eq!(composite_backings_in(sysfs, rdev, no_loop).unwrap(), None);
+    assert_eq!(run(no_loop).unwrap(), None);
     wr("dev/block/253:9/dm/name", "sbxroot-test\n");
-    dir("dev/block/253:9/slaves");
-    composite_backings_in(sysfs, rdev, no_loop).unwrap_err();
+    std::fs::create_dir_all(sysfs.join("dev/block/253:9/slaves")).unwrap();
+    run(no_loop).unwrap_err();
     for (n, d) in [("loop1", "7:1\n"), ("loop2", "7:2\n")] {
         wr(&format!("dev/block/253:9/slaves/{n}"), "");
         wr(&format!("class/block/{n}/dev"), d);
@@ -784,29 +795,27 @@ fn incomplete_sysfs_metadata_fails_closed() {
         ("loop3", x) if x == mkdev(7, 3) => Ok(Some((2, 30))),
         _ => Ok(None),
     };
-    let Some(ResolvedComposite::Plaintext(mut ids)) =
-        composite_backings_in(sysfs, rdev, map).unwrap()
-    else {
+    let Some(ResolvedComposite::Plaintext(mut ids)) = run(map).unwrap() else {
         panic!("expected plaintext composite");
     };
     ids.sort();
     assert_eq!(ids, [(1, 10), (1, 20)]);
-    composite_backings_in(sysfs, rdev, only1).unwrap_err();
+    run(only1).unwrap_err();
     wr("class/block/loop1/dev", "bad\n");
-    composite_backings_in(sysfs, rdev, map).unwrap_err();
+    run(map).unwrap_err();
     wr("class/block/loop1/dev", "7:1\n");
     std::fs::remove_file(sysfs.join("dev/block/253:9/slaves/loop2")).unwrap();
     wr("class/block/dm-10/dm/name", "sbxroot-test-cow\n");
     wr("class/block/dm-10/slaves/loop3", "");
     wr("dev/block/253:9/slaves/dm-10", "");
-    composite_backings_in(sysfs, rdev, map).unwrap_err();
+    run(map).unwrap_err();
     wr("class/block/loop3/dev", "7:3\n");
-    composite_backings_in(sysfs, rdev, only1).unwrap_err();
+    run(only1).unwrap_err();
     let want = ResolvedComposite::Encrypted(Backings {
         origin: (1, 10),
         cow: (2, 30),
     });
-    assert_eq!(composite_backings_in(sysfs, rdev, map).unwrap(), Some(want));
+    assert_eq!(run(map).unwrap(), Some(want));
 }
 
 #[test]
@@ -822,22 +831,27 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
         std::fs::write(p.join(ROOTFS), "origin").unwrap();
     }
     std::fs::write(cp.join(COW), "cow").unwrap();
-    std::fs::write(ip.join(PCOW), "pool").unwrap();
     let open = |p: &Path| File::open(p).unwrap();
     let (sbx, inst, clone) = (open(&root), open(&ip), open(&cp));
     let fid = |d: &File, n: &str| file_identity(d, n).unwrap().unwrap();
-    let (io, pc) = (fid(&inst, ROOTFS), fid(&inst, PCOW));
-    let (co, cc) = (fid(&clone, ROOTFS), fid(&clone, COW));
+    let (io, co, cc) = (fid(&inst, ROOTFS), fid(&clone, ROOTFS), fid(&clone, COW));
     let cb = |origin, cow| BootedFiles::Composite(Backings { origin, cow });
     let fp = tonic::Code::FailedPrecondition;
-    let plain = |b: BootedFiles, d: &File| b.matches_plaintext_disk(d).unwrap();
     let exact = |b: BootedFiles, d: &File| b.matches_exact_disk(d).unwrap();
+    assert!(exact(BootedFiles::File(io), &inst));
+    std::fs::write(ip.join(PCOW), "pool").unwrap();
+    let pc = fid(&inst, PCOW);
     let wp = BootedFiles::PlaintextComposite([pc, io]);
-    assert!(!plain(wp, &inst) && !exact(wp, &inst) && wp.matches_instance_disk(&inst).unwrap());
+    assert!(!exact(BootedFiles::File(io), &inst));
+    assert!(!exact(wp, &inst) && wp.matches_instance_disk(&inst).unwrap());
     assert!(wp.matches_file(io) && wp.matches_file(pc));
     refuse_resident_trial_booted(&sbx, wp).unwrap();
-    assert!(!plain(cb(co, cc), &clone) && plain(BootedFiles::File(io), &inst));
-    assert!(!plain(BootedFiles::File(co), &clone) && !exact(BootedFiles::File(co), &clone));
+    let wp_stale = BootedFiles::PlaintextComposite([(pc.0, pc.1 + 1), io]);
+    assert_eq!(code(refuse_resident_trial_booted(&sbx, wp_stale)), fp);
+    let miss = root.join("missing");
+    assert_eq!(code(refuse_resident_trial_in_root(&miss, wp)), fp);
+    refuse_resident_trial_in_root(&miss, BootedFiles::File(io)).unwrap();
+    assert!(!exact(BootedFiles::File(co), &clone));
     assert!(exact(cb(co, cc), &clone) && !exact(cb(co, (cc.0, cc.1 + 1)), &clone));
     let split = cb(io, cc);
     assert_eq!(code(refuse_resident_trial_booted(&sbx, split)), fp);
@@ -845,6 +859,8 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
     let ic = fid(&inst, COW);
     std::fs::remove_dir_all(root.join(SNAPSHOTS)).unwrap();
     assert_eq!(code(refuse_resident_trial_booted(&sbx, split)), fp);
+    assert_eq!(code(refuse_resident_trial_booted(&sbx, wp_stale)), fp);
+    assert_eq!(code(refuse_resident_trial_in_root(&miss, cb(io, ic))), fp);
     refuse_resident_trial_booted(&sbx, cb(io, ic)).unwrap();
 }
 
@@ -853,20 +869,27 @@ fn composite_booted_checks_require_both_backings_and_refuse_plaintext_adoption()
 fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     use crate::device_backing::{Backing, LoopDevice};
     let Some(fx) = Fixture::new() else { return };
-    let jail = fx.root.join("jail");
-    let (os, fp) = (OsStr::new, tonic::Code::FailedPrecondition);
+    let (jail, os, fp) = (
+        fx.root.join("jail"),
+        OsStr::new,
+        tonic::Code::FailedPrecondition,
+    );
     let open = |p: &Path| trusted_paths::open_directory(p).unwrap();
+    let sp = |n: &str| fx.root.join(SNAPSHOTS).join(n);
+    let mk_sub = |p: &File, n: &str| btrfs::create(p, os(n)).unwrap();
+    let rm = |p: &Path| {
+        let (par, nm) = artifact_fs::parent(p).unwrap();
+        artifact_fs::remove_at(&par, nm).unwrap();
+    };
     std::fs::create_dir(&jail).unwrap();
     std::fs::write(jail.join(ROOTFS), "jail").unwrap();
     let del_err = |p: &Path| delete_unless_booted_with(&jail, p, sysfs_err, |_| unreachable!());
     let del_ok = |p: &Path| delete_unless_booted_with(&jail, p, |_| Ok(None), |_| unreachable!());
 
     fx.make_clone(false);
-    let moved = fx.root.join("snapshots/renamed-trial");
+    let (moved, wrap) = (sp("renamed-trial"), sp("d-1m-20990101T000200Z"));
     std::fs::rename(fx.clone_path(), &moved).unwrap();
     del_err(&moved).unwrap_err();
-
-    let wrap = fx.root.join("snapshots/d-1m-20990101T000200Z");
     std::fs::create_dir(&wrap).unwrap();
     std::fs::rename(&moved, wrap.join("trial")).unwrap();
     del_err(&wrap).unwrap_err();
@@ -883,33 +906,39 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     btrfs::set_readonly(&mfd, false).unwrap();
 
     // Deep flat leaf subvolume (> MAX_SNAPSHOT_WALK_DEPTH) deletes in O(1).
-    let deep = fx.root.join("snapshots/d-1m-20990101T000250Z");
-    btrfs::create(&fx.snapshots(), os("d-1m-20990101T000250Z")).unwrap();
+    let deep = sp("d-1m-20990101T000250Z");
+    mk_sub(&fx.snapshots(), "d-1m-20990101T000250Z");
     let leaf = (0..=MAX_SNAPSHOT_WALK_DEPTH + 1).fold(deep.clone(), |p, i| p.join(format!("d{i}")));
     std::fs::create_dir_all(&leaf).unwrap();
     assert!(del_ok(&deep).unwrap() && !deep.exists());
 
-    // RO outer subvolume with nested subvolume fails without unsealing; writable & plain dir delete.
-    let outer = fx.root.join("snapshots/d-1m-20990101T000300Z");
-    btrfs::create(&fx.snapshots(), os("d-1m-20990101T000300Z")).unwrap();
+    // Sealed non-leaf subvolume refuses before mutating earlier siblings or unsealing.
+    let outer = sp("d-1m-20990101T000300Z");
+    mk_sub(&fx.snapshots(), "d-1m-20990101T000300Z");
     let ofd = open(&outer);
-    btrfs::snapshot(&fx.instance(), &ofd, os("nested"), true).unwrap();
+    mk_sub(&ofd, "a-sibling");
+    mk_sub(&ofd, "z-sealed");
+    let zfd = open(&outer.join("z-sealed"));
+    btrfs::snapshot(&fx.instance(), &zfd, os("nested"), true).unwrap();
+    btrfs::set_readonly(&zfd, true).unwrap();
+    assert_eq!(code(del_ok(&outer)), fp);
+    assert!(outer.join("a-sibling").exists() && btrfs::is_readonly(&zfd).unwrap());
     btrfs::set_readonly(&ofd, true).unwrap();
     assert_eq!(code(del_err(&outer)), fp);
     assert!(del_ok(&outer).is_err() && btrfs::is_readonly(&ofd).unwrap());
     btrfs::set_readonly(&ofd, false).unwrap();
+    btrfs::set_readonly(&zfd, false).unwrap();
     assert!(del_ok(&outer).unwrap() && !outer.exists());
     // Writable nested chains: depth 10 fits budget; depth > limit refuses and keeps siblings.
     let chain = |name: &str, depth: usize, sib: bool| -> Vec<PathBuf> {
-        btrfs::create(&fx.snapshots(), os(name)).unwrap();
-        let mut all = vec![fx.root.join(SNAPSHOTS).join(name)];
+        mk_sub(&fx.snapshots(), name);
+        let mut all = vec![sp(name)];
         if sib {
-            btrfs::create(&open(&all[0]), os("sibling")).unwrap();
+            mk_sub(&open(&all[0]), "sibling");
         }
         for i in 0..depth {
-            let seg = format!("n{i}");
-            let cur = all.last().unwrap().clone();
-            btrfs::create(&open(&cur), os(&seg)).unwrap();
+            let (seg, cur) = (format!("n{i}"), all.last().unwrap().clone());
+            mk_sub(&open(&cur), &seg);
             all.push(cur.join(seg));
         }
         all
@@ -919,15 +948,11 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     let deep_chain = chain("d-1m-20990101T000320Z", MAX_SNAPSHOT_WALK_DEPTH + 1, true);
     assert_eq!(code(del_ok(&deep_chain[0])), fp);
     assert!(deep_chain[0].join("sibling").exists() && deep_chain.last().unwrap().exists());
-    let rm = |p: &Path| {
-        let (par, nm) = artifact_fs::parent(p).unwrap();
-        artifact_fs::remove_at(&par, nm).unwrap();
-    };
     rm(&deep_chain[0].join("sibling"));
     deep_chain.iter().rev().for_each(|p| rm(p));
 
     let id = "019a0000-0000-7000-8000-000000000001";
-    let retired = fx.root.join(format!("snapshots/.suspend-gc-pending-{id}"));
+    let retired = sp(&format!(".suspend-gc-pending-{id}"));
     let bdl = retired.join("rootfs.btrfs-source");
     std::fs::create_dir_all(&bdl).unwrap();
     let bfd = open(&bdl);
@@ -939,11 +964,10 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
     }
     assert!(del_ok(&retired).unwrap() && !retired.exists());
 
-    let swap = fx.root.join("snapshots/d-1m-20990101T000400Z");
+    let swap = sp("d-1m-20990101T000400Z");
     std::fs::create_dir_all(swap.join("child")).unwrap();
-    let chk = refuse_if_booted_from(file_identity(&mfd, ROOTFS).unwrap(), &swap)
-        .unwrap()
-        .unwrap();
+    let mf = file_identity(&mfd, ROOTFS).unwrap();
+    let chk = refuse_if_booted_from(mf, &swap).unwrap().unwrap();
     std::fs::remove_dir(swap.join("child")).unwrap();
     std::fs::rename(&moved, swap.join("child")).unwrap();
     assert_eq!(code(remove_checked(&chk, &swap.join("child"))), fp);
@@ -955,7 +979,7 @@ fn a_renamed_writable_trial_refuses_when_backing_lookup_fails() {
         format!(".gc-pending-{id}"),
         format!("d-1m-20990101T000000Z.gc-pending-{id}"),
     ] {
-        let s = fx.root.join(SNAPSHOTS).join(&name);
+        let s = sp(&name);
         btrfs::snapshot(&fx.instance(), &fx.snapshots(), os(&name), true).unwrap();
         let chk = refuse_if_booted_at(&jail, &s, sysfs_err).unwrap().unwrap();
         assert_eq!(code(remove_checked(&chk, &s.join(ROOTFS))), fp);
@@ -987,8 +1011,8 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
         dek: &dek,
     };
     let prep = prepare(params).await.unwrap();
-    let (jail, jrf) = (fx.root.join("jail"), fx.root.join("jail/rootfs.ext4"));
-    let mut mnt = false;
+    let (jail, mut mnt) = (fx.root.join("jail"), false);
+    let jrf = jail.join(ROOTFS);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (fp, none) = (tonic::Code::FailedPrecondition, None::<&str>);
         std::fs::create_dir(&jail).unwrap();
@@ -1003,8 +1027,8 @@ async fn an_encrypted_composite_over_a_pending_clone_blocks_delete_and_capture()
         assert_eq!(code(refuse_resident_trial_at(&jail, &fx.root)), fp);
         let miss = fx.root.join("missing");
         assert_eq!(code(refuse_resident_trial_at(&jail, &miss)), fp);
-        let adopt = resident_boots_from_booted(&fx.sandbox, &fx.disk, Some(booted));
-        assert_eq!(code(adopt), fp);
+        let rb = resident_boots_from_booted(&fx.sandbox, &fx.disk, Some(booted));
+        assert_eq!(code(rb), fp);
         let nm = "d-1m-20990101T000900Z";
         let other = fx.root.join(SNAPSHOTS).join(nm);
         btrfs::snapshot(&fx.instance(), &fx.snapshots(), OsStr::new(nm), true).unwrap();

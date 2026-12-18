@@ -45,7 +45,11 @@ fn dir_dev(dir: &File) -> Result<libc::dev_t, Status> {
 }
 
 pub(super) fn file_identity(directory: &File, name: &str) -> Result<Option<FileIdentity>, Status> {
-    Ok(stat_entry(directory, OsStr::new(name))?.map(|s| (s.st_dev, s.st_ino)))
+    match nix::sys::stat::fstatat(directory, name, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some((stat.st_dev, stat.st_ino))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(errno) => Err(artifact_fs::error(std::io::Error::from(errno))),
+    }
 }
 
 /// The full booted-disk identity bound into the sandbox's VM jail, failing
@@ -211,7 +215,7 @@ fn resident_boots_from_booted(
         None => None,
     };
     let matches = match (booted, expected.as_ref()) {
-        (Some(booted), Some(dir)) => booted.matches_plaintext_disk(dir)?,
+        (Some(b @ BootedFiles::File(_)), Some(dir)) => b.matches_exact_disk(dir)?,
         _ => false,
     };
     if !matches {
@@ -233,8 +237,13 @@ impl BootedFiles {
     /// Exact disk match for commit (warm-pool plaintext composites never commit or adopt).
     fn matches_exact_disk(&self, directory: &File) -> Result<bool, Status> {
         match self {
-            Self::File(id) => Ok(file_identity(directory, ROOTFS)? == Some(*id)
-                && file_identity(directory, COW)?.is_none()),
+            Self::File(id) => {
+                let mut ok = file_identity(directory, ROOTFS)? == Some(*id);
+                for m in launch_source::ENCRYPTED_DISK_FILES {
+                    ok &= file_identity(directory, m)?.is_none();
+                }
+                Ok(ok)
+            }
             Self::Composite(b) => b.matches_both(directory),
             Self::PlaintextComposite(_) => Ok(false),
         }
@@ -249,13 +258,6 @@ impl BootedFiles {
                     && (pair == (Some(*a), Some(*b)) || pair == (Some(*b), Some(*a))))
             }
             _ => self.matches_exact_disk(directory),
-        }
-    }
-
-    fn matches_plaintext_disk(&self, directory: &File) -> Result<bool, Status> {
-        match self {
-            Self::File(_) => self.matches_exact_disk(directory),
-            Self::Composite(_) | Self::PlaintextComposite(_) => Ok(false),
         }
     }
 
@@ -293,10 +295,7 @@ impl BootedFiles {
     }
 }
 
-fn read_bounded_entries(
-    dir_fd: &File,
-    remaining: &mut usize,
-) -> Result<Vec<std::ffi::OsString>, Status> {
+fn read_bounded_entries(dir_fd: &File, rem: &mut usize) -> Result<Vec<std::ffi::OsString>, Status> {
     use std::os::unix::ffi::OsStrExt;
     let mode = nix::sys::stat::Mode::empty();
     let mut dir =
@@ -308,12 +307,9 @@ fn read_bounded_entries(
         if matches!(raw, b"." | b"..") {
             continue;
         }
-        let Some(left) = remaining.checked_sub(1) else {
-            return Err(Status::failed_precondition(
-                "snapshot tree exceeded entry limit",
-            ));
-        };
-        *remaining = left;
+        *rem = rem
+            .checked_sub(1)
+            .ok_or_else(|| Status::failed_precondition("snapshot tree exceeded entry limit"))?;
         names.push(OsStr::from_bytes(raw).to_os_string());
     }
     Ok(names)
@@ -339,6 +335,26 @@ pub(super) struct CheckedSnapshot {
     kind: CheckedKind,
 }
 
+fn classify_jail_rootfs(
+    own: FileIdentity,
+    mode: libc::mode_t,
+    resolved: Result<Option<ResolvedComposite>, Status>,
+) -> JailRootfs {
+    use {JailRootfs::*, ResolvedComposite::*};
+    let (kind, blk) = (mode & libc::S_IFMT, mode & libc::S_IFMT == libc::S_IFBLK);
+    match resolved {
+        Ok(Some(Encrypted(b))) => Resolved(BootedFiles::Composite(b)),
+        Ok(Some(Plaintext(p))) => Resolved(BootedFiles::PlaintextComposite(p)),
+        Ok(None) if kind == libc::S_IFREG => Resolved(BootedFiles::File(own)),
+        Ok(None) => UnresolvedBacking(
+            own,
+            blk,
+            Status::failed_precondition("jail rootfs device is not a recognized composite"),
+        ),
+        Err(error) => UnresolvedBacking(own, blk, error),
+    }
+}
+
 fn read_jail_rootfs(
     root: &Path,
     resolve: impl FnOnce(&FileStat) -> Result<Option<ResolvedComposite>, Status>,
@@ -348,26 +364,14 @@ fn read_jail_rootfs(
     }
     let jail = match trusted_paths::open_directory(root) {
         Ok(jail) => jail,
-        Err(error) if error.code() == tonic::Code::NotFound => return Ok(JailRootfs::Absent),
-        Err(error) => return Err(error),
+        Err(e) if e.code() == tonic::Code::NotFound => return Ok(JailRootfs::Absent),
+        Err(e) => return Err(e),
     };
     let Some(stat) = stat_entry(&jail, OsStr::new(ROOTFS))? else {
         return Ok(JailRootfs::Absent);
     };
-    let (own, is_block) = (
-        (stat.st_dev, stat.st_ino),
-        stat.st_mode & libc::S_IFMT == libc::S_IFBLK,
-    );
-    Ok(match resolve(&stat) {
-        Ok(Some(ResolvedComposite::Encrypted(b))) => {
-            JailRootfs::Resolved(BootedFiles::Composite(b))
-        }
-        Ok(Some(ResolvedComposite::Plaintext(p))) => {
-            JailRootfs::Resolved(BootedFiles::PlaintextComposite(p))
-        }
-        Ok(None) => JailRootfs::Resolved(BootedFiles::File(own)),
-        Err(error) => JailRootfs::UnresolvedBacking(own, is_block, error),
-    })
+    let own = (stat.st_dev, stat.st_ino);
+    Ok(classify_jail_rootfs(own, stat.st_mode, resolve(&stat)))
 }
 
 fn is_canonical_uuid(value: &str) -> bool {
@@ -393,20 +397,17 @@ fn is_non_attempt_snapshot_name(name: &str) -> bool {
 fn is_provably_non_attempt_snapshot(snapshot_dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let raw = snapshot_dir.as_os_str().as_bytes();
-    if !snapshot_dir.is_absolute()
-        || raw.ends_with(b"/")
-        || raw.windows(2).any(|p| p == b"//")
-        || raw.split(|&b| b == b'/').any(|p| matches!(p, b"." | b".."))
-    {
-        return false;
-    }
+    let clean = snapshot_dir.is_absolute()
+        && !raw.ends_with(b"/")
+        && !raw.windows(2).any(|p| p == b"//")
+        && !raw.split(|&b| b == b'/').any(|p| matches!(p, b"." | b".."));
     let (Some(snaps), Some(name)) = (
         snapshot_dir.parent(),
         snapshot_dir.file_name().and_then(OsStr::to_str),
     ) else {
         return false;
     };
-    if snaps.file_name() != Some(OsStr::new(SNAPSHOTS)) || snaps.parent().is_none() {
+    if !clean || snaps.file_name() != Some(OsStr::new(SNAPSHOTS)) || snaps.parent().is_none() {
         return false;
     }
     if let Some(id) = name.strip_prefix(".gc-pending-") {
@@ -442,10 +443,7 @@ fn parse_loop_partitions(contents: &str) -> Option<Vec<(u64, String)>> {
         let rest = name.strip_prefix("loop")?;
         if digits(rest) {
             whole.push((minor, (*name).to_owned()));
-        } else if let Some((d, p)) = rest.split_once('p')
-            && digits(d)
-            && digits(p)
-        {
+        } else if let Some((d, _)) = rest.split_once('p').filter(|(d, p)| digits(d) && digits(p)) {
             parents.push(format!("loop{d}"));
         } else {
             return None;
@@ -477,6 +475,11 @@ fn no_loop_backs_in(
         })
 }
 
+fn is_ro_subvolume(dir: &File) -> Result<bool, Status> {
+    Ok(is_btrfs_subvolume(dir)?
+        && artifact_fs::btrfs::is_readonly(dir).map_err(artifact_fs::error)?)
+}
+
 /// Degraded fallback predicate: only a read-only btrfs subvolume holding neither
 /// `booted_own` nor any active loop backing from `/proc/partitions` qualifies.
 fn allow_degraded_removal(
@@ -484,9 +487,7 @@ fn allow_degraded_removal(
     booted_own: FileIdentity,
     is_block: bool,
 ) -> Result<bool, Status> {
-    if !is_btrfs_subvolume(snapshot)?
-        || !artifact_fs::btrfs::is_readonly(snapshot).map_err(artifact_fs::error)?
-    {
+    if !is_ro_subvolume(snapshot)? {
         return Ok(false);
     }
     let subvol_dev = dir_dev(snapshot)?;
@@ -499,9 +500,9 @@ fn allow_degraded_removal(
             let rdev = nix::sys::stat::makedev(LOOP_BLOCK_MAJOR, m);
             crate::device_backing::loop_backing_with_rdev(p, rdev)
         };
-        let (parts, dev) = (Path::new("/proc/partitions"), Path::new("/dev"));
-        Ok(no_loop_backs_in(parts, dev, is_block, inspect, |(d, _)| {
-            d == subvol_dev
+        let (p, d) = (Path::new("/proc/partitions"), Path::new("/dev"));
+        Ok(no_loop_backs_in(p, d, is_block, inspect, |(x, _)| {
+            x == subvol_dev
         }))
     }
     #[cfg(not(target_os = "linux"))]
@@ -560,18 +561,20 @@ fn refuse_if_booted_for(
     if matches!(booted, JailRootfs::Absent) {
         return Ok(None);
     }
-    let make = |kind| CheckedSnapshot {
-        dir: snapshot_dir.to_path_buf(),
-        kind,
+    let make = |kind| {
+        Ok(Some(CheckedSnapshot {
+            dir: snapshot_dir.to_path_buf(),
+            kind,
+        }))
     };
     let names = relative_components(snapshot_dir, target)?;
     let snapshot = match trusted_paths::open_directory(snapshot_dir) {
         Ok(snapshot) => snapshot,
-        Err(e) if e.code() == tonic::Code::NotFound => return Ok(Some(make(CheckedKind::Absent))),
+        Err(e) if e.code() == tonic::Code::NotFound => return make(CheckedKind::Absent),
         Err(e) => return Err(e),
     };
     if !names.is_empty() && walk_to_leaf(&snapshot, &names)?.is_none() {
-        return Ok(Some(make(CheckedKind::Absent)));
+        return make(CheckedKind::Absent);
     }
     let (booted, degraded) = match booted {
         JailRootfs::Absent => unreachable!(),
@@ -590,11 +593,11 @@ fn refuse_if_booted_for(
     booted.refuse_if_matches_snapshot(&snapshot)?;
     let checked = snapshot.metadata().map_err(artifact_fs::error)?;
     let id = (checked.dev(), checked.ino());
-    Ok(Some(make(if degraded {
+    make(if degraded {
         CheckedKind::Degraded(id)
     } else {
         CheckedKind::Resolved(id, booted)
-    })))
+    })
 }
 
 const BOOTED_REFUSAL_MSG: &str = "the running VM boots from this snapshot; commit or stop it first";
@@ -672,9 +675,7 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
                 "nested delete needs backing lookup",
             ));
         }
-        if !is_btrfs_subvolume(&snapshot)?
-            || !artifact_fs::btrfs::is_readonly(&snapshot).map_err(artifact_fs::error)?
-        {
+        if !is_ro_subvolume(&snapshot)? {
             return Err(changed());
         }
         return match destroy_pinned_subvolume(&snapshot) {
@@ -729,6 +730,9 @@ fn remove_dir_resolved(
     unlink_entry(parent, name, nix::unistd::UnlinkatFlags::RemoveDir)
 }
 
+const RO_NESTED_ERR: &str = "read-only snapshot contains nested subvolumes";
+const DEPTH_ERR: &str = "snapshot tree exceeded depth";
+
 /// Destroy a pinned subvolume not holding `booted`, clearing writable nested
 /// subvolumes first without ever unsealing a read-only subvolume.
 fn destroy_subvolume_resolved(
@@ -739,7 +743,7 @@ fn destroy_subvolume_resolved(
 ) -> Result<bool, Status> {
     use crate::clone_cleanup::{CloneDisposalError, destroy_pinned_subvolume};
     if depth > MAX_SNAPSHOT_WALK_DEPTH {
-        return Err(Status::failed_precondition("snapshot tree exceeded depth"));
+        return Err(Status::failed_precondition(DEPTH_ERR));
     }
     if booted.matches_subvolume(dir_dev(snapshot)?) {
         return Err(booted_refusal());
@@ -748,9 +752,7 @@ fn destroy_subvolume_resolved(
         Ok(deleted) => Ok(deleted),
         Err(CloneDisposalError::Io(e)) if e.raw_os_error() == Some(libc::ENOTEMPTY) => {
             if artifact_fs::btrfs::is_readonly(snapshot).map_err(artifact_fs::error)? {
-                return Err(Status::failed_precondition(
-                    "read-only snapshot contains nested subvolumes",
-                ));
+                return Err(Status::failed_precondition(RO_NESTED_ERR));
             }
             let mut check = *remaining;
             walk_dir_resolved(snapshot, booted, depth, &mut check, true, false)?;
@@ -758,6 +760,32 @@ fn destroy_subvolume_resolved(
             destroy_pinned_subvolume(snapshot).map_err(artifact_fs::error)
         }
         Err(error) => Err(artifact_fs::error(error)),
+    }
+}
+
+fn subvolume_has_children(directory: &File) -> Result<bool, Status> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct RootrefArgs(u64, [[u64; 2]; 255], u8, [u8; 7]);
+        const _: () = assert!(std::mem::size_of::<RootrefArgs>() == 4096);
+        let mut args = RootrefArgs(0, [[0; 2]; 255], 0, [0; 7]);
+        // BTRFS_IOC_GET_SUBVOL_ROOTREF: O(1) non-destructive child-subvol probe.
+        // SAFETY: RootrefArgs matches Linux UAPI (4096 bytes) and outlives the synchronous ioctl.
+        if unsafe { libc::ioctl(directory.as_raw_fd(), 0xd000_943du32 as _, &mut args) } == -1 {
+            return match std::io::Error::last_os_error() {
+                e if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+                e if e.raw_os_error() == Some(libc::EOVERFLOW) => Ok(true),
+                e => Err(artifact_fs::error(e)),
+            };
+        }
+        Ok(args.2 > 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = directory;
+        Ok(false)
     }
 }
 
@@ -771,7 +799,7 @@ fn walk_dir_resolved(
 ) -> Result<(), Status> {
     use nix::unistd::UnlinkatFlags;
     if depth > MAX_SNAPSHOT_WALK_DEPTH {
-        return Err(Status::failed_precondition("snapshot tree exceeded depth"));
+        return Err(Status::failed_precondition(DEPTH_ERR));
     }
     let changed = || Status::aborted("the snapshot changed during its booted check; retry");
     for entry in read_bounded_entries(dir, rem)? {
@@ -784,14 +812,17 @@ fn walk_dir_resolved(
             };
             if is_btrfs_subvolume(&child)? {
                 if depth + 1 > MAX_SNAPSHOT_WALK_DEPTH {
-                    return Err(Status::failed_precondition("snapshot tree exceeded depth"));
+                    return Err(Status::failed_precondition(DEPTH_ERR));
                 }
                 if booted.matches_subvolume(dir_dev(&child)?) {
                     return Err(booted_refusal());
                 }
                 if unlink {
                     destroy_subvolume_resolved(&child, booted, depth + 1, rem)?;
-                } else if !artifact_fs::btrfs::is_readonly(&child).map_err(artifact_fs::error)? {
+                } else if subvolume_has_children(&child)? {
+                    if artifact_fs::btrfs::is_readonly(&child).map_err(artifact_fs::error)? {
+                        return Err(Status::failed_precondition(RO_NESTED_ERR));
+                    }
                     walk_dir_resolved(&child, booted, depth + 1, rem, true, false)?;
                 }
             } else {
@@ -877,22 +908,26 @@ pub(super) async fn refuse_resident_trial(sandbox_id: &str) -> Result<(), Status
     .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?
 }
 
-fn encrypted_not_instance() -> Status {
-    Status::failed_precondition(
-        "the running encrypted VM doesn't boot from instance/; commit or stop it first",
-    )
+fn allow_unmatched_booted(booted: BootedFiles) -> Result<(), Status> {
+    if matches!(booted, BootedFiles::File(_)) {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(
+        "the running composite VM doesn't boot from instance/; commit or stop it first",
+    ))
 }
 
 pub(super) fn refuse_resident_trial_at(jail: &Path, root: &Path) -> Result<(), Status> {
     let Some(booted) = booted_files_at(jail)? else {
         return Ok(());
     };
+    refuse_resident_trial_in_root(root, booted)
+}
+
+fn refuse_resident_trial_in_root(root: &Path, booted: BootedFiles) -> Result<(), Status> {
     match trusted_paths::open_directory(root) {
         Ok(sandbox) => refuse_resident_trial_booted(&sandbox, booted),
-        Err(error) if error.code() == tonic::Code::NotFound => match booted {
-            BootedFiles::Composite(_) => Err(encrypted_not_instance()),
-            BootedFiles::File(_) | BootedFiles::PlaintextComposite(_) => Ok(()),
-        },
+        Err(error) if error.code() == tonic::Code::NotFound => allow_unmatched_booted(booted),
         Err(error) => Err(error),
     }
 }
@@ -911,41 +946,37 @@ fn refuse_resident_trial_booted(sandbox: &File, booted: BootedFiles) -> Result<(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(artifact_fs::error(error)),
     }
-    match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
-        Ok(snapshots) => {
-            for name in artifact_fs::entries(&snapshots)? {
-                if !launch_source::is_attempt_name(&name) {
-                    continue;
-                }
-                let clone = match artifact_fs::directory(&snapshots, &name) {
-                    Ok(clone) => clone,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(artifact_fs::error(error)),
-                };
-                if let Err(e) = booted.refuse_if_matches_snapshot(&clone) {
-                    if e.code() == tonic::Code::FailedPrecondition
-                        && e.message() == BOOTED_REFUSAL_MSG
-                    {
-                        return Err(Status::failed_precondition(format!(
-                            "the VM boots from pending attempt disk {}; commit or discard it first",
-                            name.to_string_lossy()
-                        )));
-                    }
-                    return Err(e);
-                }
-            }
+    let snapshots = match artifact_fs::directory(sandbox, SNAPSHOTS.as_ref()) {
+        Ok(snapshots) => snapshots,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return allow_unmatched_booted(booted);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(artifact_fs::error(error)),
+    };
+    for name in artifact_fs::entries(&snapshots)? {
+        if !launch_source::is_attempt_name(&name) {
+            continue;
+        }
+        let clone = match artifact_fs::directory(&snapshots, &name) {
+            Ok(clone) => clone,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(artifact_fs::error(error)),
+        };
+        if let Err(e) = booted.refuse_if_matches_snapshot(&clone) {
+            if e.code() == tonic::Code::FailedPrecondition && e.message() == BOOTED_REFUSAL_MSG {
+                return Err(Status::failed_precondition(format!(
+                    "the VM boots from pending attempt disk {}; commit or discard it first",
+                    name.to_string_lossy()
+                )));
+            }
+            return Err(e);
+        }
     }
-    if matches!(booted, BootedFiles::Composite(_)) {
-        return Err(encrypted_not_instance());
-    }
-    Ok(())
+    allow_unmatched_booted(booted)
 }
 
 /// No attempt-named subvolume is restored over `instance/`. A writable clone
-/// is a trial disk, published only through [`commit_in_booted`]. A sealed displaced
+/// is a trial disk, published only through [`commit_in`]. A sealed displaced
 /// copy is the pre-commit disk, and an instance restored from it would still
 /// read as that attempt's commit.
 pub(super) fn refuse_restore_of_trial_clone(name: &str) -> Result<(), Status> {
