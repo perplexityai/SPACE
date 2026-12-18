@@ -2659,7 +2659,8 @@ async fn inheriting_with_cached_default(
 
 /// Once Sandbox Manager accepts forward rules, an update without an expected
 /// reference reads the template default when the sandbox inherits it before
-/// or after the update, unless the update leaves the policy in place, and an
+/// or after the update, unless the update leaves the policy in place,
+/// including a cluster update older than the row's cluster generation, and an
 /// unknown default refuses it.
 #[tokio::test]
 async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
@@ -2684,34 +2685,51 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
     };
     let cluster_owned = overridden(Cluster);
     let locally_owned = overridden(Local);
-    // (sandbox, requested authority, installs an override, reads the default)
+    // (sandbox, requested authority and generation, installs an override,
+    // reads the default). The overridden rows are at generation 3.
     let cases = [
-        (&inheriting, Cluster, true, true),
-        (&inheriting, Cluster, false, true),
-        (&cluster_owned, Cluster, false, true),
-        (&cluster_owned, Cluster, true, false),
-        (&cluster_owned, Local, true, false),
-        (&cluster_owned, Local, false, false),
-        (&locally_owned, Cluster, false, false),
-        (&locally_owned, Local, false, true),
+        (&inheriting, Cluster, 5, true, true),
+        (&inheriting, Cluster, 5, false, true),
+        (&cluster_owned, Cluster, 5, false, true),
+        (&cluster_owned, Cluster, 2, false, false),
+        (&cluster_owned, Cluster, 5, true, false),
+        (&cluster_owned, Local, 0, true, false),
+        (&cluster_owned, Local, 0, false, false),
+        (&locally_owned, Cluster, 5, false, false),
+        (&locally_owned, Local, 0, false, true),
     ];
-    for (id, authority, installs_override, reads) in cases {
+    for (id, authority, generation, installs_override, reads) in cases {
         let sandbox = service.lookup_sandbox(id).unwrap();
         assert_eq!(
             service
-                .unguarded_forward_rules(true, &sandbox, authority, installs_override, None)
+                .unguarded_forward_rules(
+                    true,
+                    &sandbox,
+                    authority,
+                    generation,
+                    installs_override,
+                    None
+                )
                 .await
                 .unwrap(),
             Unguarded {
                 template_default_has_rules: reads
             },
-            "{authority:?} update installing an override: {installs_override}, on {:?} {:?}",
+            "{authority:?} update at generation {generation} installing an override: \
+             {installs_override}, on {:?} {:?}",
             sandbox.network_policy_authority,
             sandbox.network_policy_override.is_some(),
         );
         assert_eq!(
             service
-                .unguarded_forward_rules(false, &sandbox, authority, installs_override, None)
+                .unguarded_forward_rules(
+                    false,
+                    &sandbox,
+                    authority,
+                    generation,
+                    installs_override,
+                    None
+                )
                 .await
                 .unwrap(),
             Unguarded {
@@ -2723,7 +2741,7 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
     service.template_network_policies.invalidate("seed").await;
     let sandbox = service.lookup_sandbox(&inheriting).unwrap();
     let error = service
-        .unguarded_forward_rules(true, &sandbox, Cluster, true, None)
+        .unguarded_forward_rules(true, &sandbox, Cluster, 5, true, None)
         .await
         .unwrap_err();
     assert!(

@@ -133,8 +133,8 @@ impl SandboxManagerService {
     /// What an update without an expected reference tells the store about
     /// forward rules. The template default counts when the sandbox inherits it
     /// before or after the update, unless the update leaves the policy in
-    /// place: a cluster update on a locally owned override, or a local clear of
-    /// a cluster-owned policy. Sandbox Manager reads the default only while it
+    /// place: a cluster update on a locally owned override or older than the
+    /// row's cluster generation, or a local clear of a cluster-owned policy. Sandbox Manager reads the default only while it
     /// accepts forward rules: until then no default it reads can have them,
     /// since every policy decodes through `network_policy_from_proto`.
     pub(in crate::service) async fn unguarded_forward_rules(
@@ -142,6 +142,7 @@ impl SandboxManagerService {
         accepts_forward_rules: bool,
         sandbox: &crate::db::SandboxRow,
         requested_authority: crate::db::PolicyAuthority,
+        requested_generation: u64,
         installs_override: bool,
         template_default: Option<crate::service::network_policy::EffectiveNetworkPolicy>,
     ) -> Result<crate::db::ForwardRulesWrite, Status> {
@@ -149,7 +150,8 @@ impl SandboxManagerService {
         let policy_stays = match (requested_authority, sandbox.network_policy_authority) {
             (Cluster, Local) => true,
             (Local, Cluster) => !installs_override,
-            _ => false,
+            (Cluster, Cluster) => requested_generation < sandbox.network_policy_generation,
+            (Local, Local) => false,
         };
         let involves_template_default =
             !policy_stays && (!installs_override || sandbox.network_policy_override.is_none());
@@ -370,6 +372,7 @@ impl SandboxManagerService {
                 crate::service::network_policy::ACCEPTS_EGRESS_FORWARD_RULES,
                 &sandbox,
                 requested_authority,
+                desired_generation,
                 policy_override.is_some(),
                 checked_template_default.clone(),
             )
