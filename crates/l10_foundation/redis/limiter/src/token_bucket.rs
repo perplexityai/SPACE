@@ -8,7 +8,7 @@ use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
 use tracing::Instrument as _;
 
-use crate::span::{RedisEndpoint, record_redis_result, redis_client_span};
+use crate::span::{RedisEndpoint, evalsha_query_text, record_redis_result, redis_client_span};
 
 mod metrics;
 #[cfg(test)]
@@ -205,7 +205,17 @@ impl RedisTokenBucket {
         burst: f64,
         requested: f64,
     ) -> Result<ConsumeOutcome, BucketError> {
-        let span = redis_client_span("EVALSHA", &self.endpoint);
+        let query_text = evalsha_query_text(
+            &TOKEN_BUCKET_SCRIPT,
+            key,
+            &[&refill_rps, &burst, &requested],
+        );
+        let span = redis_client_span(
+            "EVALSHA",
+            "EVALSHA token_bucket.consume",
+            &query_text,
+            &self.endpoint,
+        );
         async move {
             // Bound the whole operation so a stalled Redis / exhausted pool
             // surfaces as an error the caller fails open on, rather than
