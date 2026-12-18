@@ -11,8 +11,9 @@ locals {
   # interpolated into "…:secret:${remote_key}*" below, so an empty string is
   # not a no-op — it grants read on every secret in the account. An entry
   # whose *name* is the deployment choice rather than a fact about the account
-  # (space-eppo, off where no flag provider is configured) is disabled by
-  # having nothing to name, so this is the shape that has to stay safe.
+  # (for example, an optional flag-provider secret when no provider is
+  # configured) is disabled by having nothing to name, so this is the shape
+  # that has to stay safe.
   external_secret_remote_keys = toset(flatten([
     for secret in var.external_secrets : [
       for item in secret.data : item.remote_key if trimspace(item.remote_key) != ""

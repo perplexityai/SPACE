@@ -92,7 +92,7 @@ fn classify_routes_only_allowlisted_ids_to_their_own_bucket() {
 }
 
 #[test]
-fn eppo_override_key_allowlists_a_client_at_runtime() {
+fn flag_override_key_allowlists_a_client_at_runtime() {
     // A config whose static allowlist does NOT include `newbot`.
     let config = ClientConcurrencyConfig {
         known_clients: known_set(&["foreground_client"]),
@@ -122,7 +122,7 @@ fn cap_for_falls_back_to_env_when_no_overrides() {
 }
 
 #[test]
-fn eppo_overrides_take_precedence_over_env() {
+fn flag_overrides_take_precedence_over_env() {
     let json = serde_json::json!({
         "unspecified": 4,
         "overrides": { "foreground_client": 256, "scheduled-client": 32 },
@@ -143,7 +143,7 @@ fn eppo_overrides_take_precedence_over_env() {
 }
 
 #[test]
-fn partial_eppo_overrides_fall_back_to_env_per_field() {
+fn partial_flag_overrides_fall_back_to_env_per_field() {
     let json = serde_json::json!({ "overrides": { "scheduled-client": 8 } });
     let overrides: QuotaOverrides = serde_json::from_value(json).unwrap();
     let config = env_caps();

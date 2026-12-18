@@ -234,8 +234,8 @@ dataPlanePublicUrl: ""
 # `text/event-stream`. Empty answers those creates with the JSON handle.
 dataPlaneInternalUrl: http://space-data-plane:8090
 
-# Deploy-time masters for the two space-api guardrails whose dynamic flag the
-# `eppo` block below can only ever *close*. What they add is the ability to
+# Deploy-time masters for the two space-api guardrails whose dynamic flag a
+# feature-flag provider can only ever *close*. What they add is the ability to
 # turn a guardrail off on a bench with no flag provider.
 #
 # Empty rather than the binary's own default, and rendered either way: an

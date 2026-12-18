@@ -35,10 +35,7 @@ fn unreachable_template_manager() -> FakeTemplateResolver {
 async fn create_checks_auto_lifecycle_authority_before_template_lookup(
     #[values(false, true)] scoped: bool,
 ) {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     let forwarded = PeerIdentity::new(

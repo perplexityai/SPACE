@@ -23,10 +23,7 @@ fn service_peer(user: &pplx_space_host_layout::identities::LinuxUser) -> PeerIde
 /// route-fence environment, so service construction cannot start a provider.
 /// Call before constructing any service; return when false.
 fn enter_isolated_test_process() -> bool {
-    crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ])
+    crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)])
 }
 
 /// A service whose host dependencies all resolve under `scratch`; see

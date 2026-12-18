@@ -399,7 +399,6 @@ where
         ("SPACE_SUSPEND_DEFAULT_FORMAT", Some(OsStr::new("full"))),
         // Service construction reads its feature-flag provider from the
         // environment; keep the child off any provider the host configures.
-        ("EPPO_SDK_KEY", None),
         ("SPACE_FLAGD_ENABLED", None),
     ]);
     if child {

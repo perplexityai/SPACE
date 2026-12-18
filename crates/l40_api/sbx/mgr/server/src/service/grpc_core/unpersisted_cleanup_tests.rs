@@ -107,10 +107,7 @@ impl Rpc {
 
 #[tokio::test]
 async fn unpersisted_stop_and_delete_clean_up_through_node_manager_and_report_the_claim_failure() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     for rpc in [Rpc::Stop, Rpc::Delete] {
@@ -323,10 +320,7 @@ async fn unpersisted_admission_preserves_flush_qualification_after_row_loss() {
 /// exists, stay UNAVAILABLE so the caller retries.
 #[tokio::test]
 async fn unpersisted_stop_of_a_sandbox_deleted_during_cleanup_reports_not_found() {
-    if !crate::service::tests::enter_route_test_process(&[
-        ("EPPO_SDK_KEY", None),
-        ("SPACE_FLAGD_ENABLED", None),
-    ]) {
+    if !crate::service::tests::enter_route_test_process(&[("SPACE_FLAGD_ENABLED", None)]) {
         return;
     }
     for (row_deleted, cache_remains, want) in [

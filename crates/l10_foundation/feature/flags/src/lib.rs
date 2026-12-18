@@ -253,7 +253,7 @@ pub const SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS_FLAG: JsonFlag =
 /// The counter does not say *why* nothing resolved, and at least four
 /// deployments land on `outcome:no_provider` here: endpoint discovery off,
 /// which is the default; discovery on but the EndpointSlice client failed to
-/// connect; discovery on with that client up but no SDK key; and any build
+/// connect; discovery on with that client up but no provider configured; and any build
 /// with no backend feature compiled in, where there is nothing for
 /// [`FeatureFlagClient::from_env`] to install. The first two leave the master
 /// false and the third leaves it true, so the tag does not even separate the

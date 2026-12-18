@@ -1322,24 +1322,3 @@ variable "cluster_smoke_slack_webhook_external_secret_enabled" {
   type        = bool
   default     = false
 }
-
-# Why the empty string rather than the `null` + `nullable = true` shape
-# load_test_api_key_secret_id uses: that one is consumed by a `count` on a
-# whole module, where a null never reaches an attribute. This one flows into
-# an external_secrets entry whose `remote_key` is a non-optional string, so a
-# null would have to be coalesced back to "" before the grant's trimspace saw
-# it — two spellings of unset instead of one.
-variable "eppo_secret_id" {
-  description = "AWS Secrets Manager secret ID holding the SPACE Eppo SDK key as JSON with an EPPO_SDK_KEY field, synced into secret/space-eppo. Account-level and shared by every cluster in the account; no stack creates it, so a new cluster names the one its account already has rather than expecting a per-cluster secret to appear. Naming one is also the gate: empty is the provider-free deployment, where the space-eppo ExternalSecret does not render and no Secrets Manager grant is derived for it. Defaulted here rather than in the root stack: this module is reusable, so omitting the input means provider-free, while the root keeps it required so each new cluster it declares states its choice."
-  type        = string
-  # Not nullable, or `null` would be the second spelling of unset the
-  # note above says this shape avoids — and it would fail inside
-  # `trimspace` rather than through the error_message below.
-  nullable = false
-  default  = ""
-
-  validation {
-    condition     = var.eppo_secret_id == trimspace(var.eppo_secret_id)
-    error_message = "eppo_secret_id must be either empty — the provider-free deployment, which renders no space-eppo ExternalSecret — or a trimmed Secrets Manager secret name. A whitespace-only or space-padded value is neither: it is non-empty, so the entry renders, and the external-secrets read grant is interpolated from the same string."
-  }
-}

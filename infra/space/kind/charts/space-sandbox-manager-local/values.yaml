@@ -35,12 +35,6 @@ snapshotStreamBtrfsSend: true
 networkCredentials:
   enabled: true
 
-# Dynamic feature-flag provider. Empty is the supported provider-free
-# deployment, not a missing setting: with no secret named, `knownEgress` below
-# is the only control over the one flag this binary reads. That flag is
-# JSON-typed and so declares no fallback — nothing resolves, and local
-# configuration is the whole answer.
-
 # Diagnostic logging for failed egress from the sandbox network gateway. These
 # domains decide which failed DNS or TCP connections net-gateway reports; they
 # neither permit nor deny egress, so this is not a network control.
@@ -56,10 +50,10 @@ networkCredentials:
 # This is a launch argument: an existing gateway picks a change up only when
 # its sandbox cycles.
 #
-# A bench is provider-free unless someone pastes an Eppo key in, so `domains` is
-# the only way to get these diagnostics here at all. Empty is the default rather
-# than the recommendation: set it to the hosts you want reported, e.g.
-# "egress-proxy.example.test,git-proxy.example.test".
+# Kind charts expose no flag-provider setting, so a Kind bench is always
+# provider-free and `domains` is the only way to get these diagnostics here at
+# all. Empty is the default rather than the recommendation: set it to the hosts
+# you want reported, e.g. "egress-proxy.example.test,git-proxy.example.test".
 knownEgress:
   domains: ""
 
