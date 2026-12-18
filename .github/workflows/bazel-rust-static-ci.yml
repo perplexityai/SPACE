@@ -87,8 +87,34 @@ jobs:
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
             --test_tag_filters= --test_output=errors \
             //bazel:repo_structure_test //bazel:observability_otel_datadog_free_test
+      - name: Name the Cargo registry cache
+        id: cargo-cache-keys
+        run: python3 ci/scripts/package-cache.py key cargo --output-prefix cargo-
+      - name: Restore the Cargo registry
+        id: restore-cargo-registry
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry/cache
+            ${{ runner.temp }}/cargo-home/registry/index
+          key: ${{ steps.cargo-cache-keys.outputs.cargo-key }}
+          restore-keys: |
+            ${{ steps.cargo-cache-keys.outputs.cargo-lock }}
+            ${{ steps.cargo-cache-keys.outputs.cargo-family }}
+      - name: Prepare the Cargo registry cache
+        env:
+          CARGO_KEY: ${{ steps.restore-cargo-registry.outputs.cache-matched-key }}
+        run: >-
+          python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home/registry"
+          "${CARGO_KEY}" --lockfile Cargo.lock
       - name: Run sbx-mgr graph guards, release feature check, and Kind exclusion check
         shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
@@ -98,10 +124,9 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/sbxmgr-graph-check.profile.gz --config=ci --remote_download_outputs=toplevel \
-            //bazel:cargo_env_runner -- bash ci/scripts/check-sbxmgr-dependency-graph.sh
-          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/release-features-check.profile.gz --config=ci --remote_download_outputs=toplevel \
-            //bazel:cargo_env_runner -- bash ci/scripts/check-release-build-features.sh
+          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/cargo-graph-checks.profile.gz --config=ci --remote_download_outputs=toplevel \
+            //bazel:cargo_env_runner -- bash -euo pipefail -c \
+            'bash ci/scripts/check-sbxmgr-dependency-graph.sh && bash ci/scripts/check-release-build-features.sh'
           kind_inputs="$(mktemp)"
           trap 'rm -f "${kind_inputs}"' EXIT
           prod_rust='kind("^(rust_library|rust_binary|rust_proc_macro|rust_shared_library|rust_static_library|cargo_build_script) rule$", //...) except attr(testonly, 1, //...)'

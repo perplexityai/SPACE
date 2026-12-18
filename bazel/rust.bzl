@@ -618,6 +618,7 @@ def space_rust_library(name, **kwargs):
         if "manual" not in tags:
             tags.append("manual")
         test_hooks_kwargs["tags"] = tags
+        test_hooks_kwargs["testonly"] = True
         _space_rust_library(name = "lib_test_hooks", **test_hooks_kwargs)
 
 # A copy of a service binary built as `--config=kind-test-hooks` builds it.

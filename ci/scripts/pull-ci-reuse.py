@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Let the merge queue reuse a Pull CI run that passed the same trees.
 
-A merge-queue entry's checks are Pull CI's rust_static and common jobs, run
-on the merge group's commit against its base. When a Pull CI run already
-passed for a synthetic merge with the same tree, against a base with the same
-tree, those jobs would rerun on identical inputs. Pull CI records each pass as
-an artifact named after both trees (`name`); the merge queue looks for one
-(`lookup`) and skips its copies of the jobs when it finds one.
+A merge-queue entry's reusable checks are Pull CI's `bazel_rust_static`,
+`rust_static`, `bazel_dependency_vetting`, and `common` jobs, run on the merge
+group's commit against its base (while `bazel_guest_kernel` always runs directly
+on `merge_group`). When a Pull CI run already passed for a synthetic merge with
+the same tree, against a base with the same tree, those jobs would rerun on
+identical inputs. Pull CI records each pass as an artifact named after both
+trees (`name`); the merge queue looks for one (`lookup`) and skips its copies of
+the reusable jobs when it finds one.
 
 `lookup` trusts a record only from a Pull CI run of this repository's own
 branches, never a fork's, whose latest attempt passed the required

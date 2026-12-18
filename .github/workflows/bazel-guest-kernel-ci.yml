@@ -22,6 +22,7 @@ env:
 jobs:
   diff-gate:
     name: Bazel diff gate
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -29,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          fetch-depth: 0
           persist-credentials: false
       - id: gate
         uses: ./.github/actions/bazel-diff-gate
@@ -42,7 +43,7 @@ jobs:
     name: Guest Kernel Smoke (Bazel)
     needs: [diff-gate]
     if: >-
-      !cancelled() &&
+      always() && !cancelled() &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
