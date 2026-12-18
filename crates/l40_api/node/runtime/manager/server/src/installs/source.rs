@@ -28,6 +28,13 @@ use pplx_space_execution_spec::{
 pub const FIRECRACKER_CI_KERNEL_SOURCE: &str =
     "s3://spec.ccfc.min/firecracker-ci?region=us-east-1&path_style=true";
 
+/// Cloud Hypervisor's upstream Linux guest-kernel release download base.
+/// A mirror with the same `<tag>/<asset>` layout can be supplied through
+/// `--cloud-hypervisor-kernel-source`; the download base never alters the
+/// compiled SHA-256 or fs-verity pins.
+pub const CLOUD_HYPERVISOR_KERNEL_SOURCE: &str =
+    "https://github.com/cloud-hypervisor/linux/releases/download";
+
 /// A release line of a runtime, `1.15`: all patch releases in a line use
 /// the same catalog of guest kernels.
 #[derive(
@@ -364,7 +371,10 @@ pub enum KernelLocationError {
 impl std::str::FromStr for KernelLocation {
     type Err = KernelLocationError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text.starts_with("https://") {
+        if text
+            .get(.."https://".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
             Ok(Self::Https(text.parse()?))
         } else {
             Ok(Self::S3(text.parse()?))

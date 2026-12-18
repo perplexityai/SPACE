@@ -277,6 +277,10 @@ fn snapshot_dispatch_uses_the_recorded_boot_contract() {
     for (name, expected) in [
         ("e0", None),
         ("ch-54.0-linux-7.2.8", Some(BootSource::LinuxDirect)),
+        (
+            "ch-54.0-linux-7.2.8-20261125",
+            Some(BootSource::LinuxDirect),
+        ),
         ("ch-54.0-windows-uefi", Some(BootSource::Uefi)),
     ] {
         let environment = catalog.iter().find(|entry| entry.name() == name).unwrap();
