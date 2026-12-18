@@ -615,13 +615,16 @@ pub enum BootstrapRolesError {
         #[source]
         source: sqlx::Error,
     },
-    #[error("failed to revoke {granted} from {member}: {source}")]
+    #[error("failed to revoke {granted} from {member} (granted by {grantor}): {source}")]
     RevokeMembership {
         granted: String,
         member: String,
+        grantor: String,
         #[source]
         source: sqlx::Error,
     },
+    #[error("unexpected managed role memberships remain after revoke: {remaining}")]
+    UnexpectedMembershipsRemaining { remaining: String },
     #[error("failed to enumerate managed role memberships: {0}")]
     EnumerateMemberships(#[source] sqlx::Error),
     #[error("failed to enumerate {objects} for ownership adoption: {source}")]
@@ -1162,6 +1165,46 @@ async fn revoke_unexpected_memberships(
     session_user: &str,
     admin_scope: AdminScope,
 ) -> Result<(), BootstrapRolesError> {
+    let memberships = unexpected_memberships(conn, session_user, admin_scope).await?;
+    for (member, granted, grantor) in &memberships {
+        tracing::warn!(%member, %granted, %grantor, "revoking unexpected privileged membership");
+        execute(
+            conn,
+            &format!(
+                "REVOKE {} FROM {} GRANTED BY {}",
+                quote_ident(granted),
+                quote_ident(member),
+                quote_ident(grantor)
+            ),
+        )
+        .await
+        .map_err(|source| BootstrapRolesError::RevokeMembership {
+            granted: granted.clone(),
+            member: member.clone(),
+            grantor: grantor.clone(),
+            source,
+        })?;
+    }
+
+    let remaining = unexpected_memberships(conn, session_user, admin_scope).await?;
+    if !remaining.is_empty() {
+        let remaining = remaining
+            .into_iter()
+            .map(|(member, granted, grantor)| {
+                format!("{granted} from {member} (granted by {grantor})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(BootstrapRolesError::UnexpectedMembershipsRemaining { remaining });
+    }
+    Ok(())
+}
+
+async fn unexpected_memberships(
+    conn: &mut PgConnection,
+    session_user: &str,
+    admin_scope: AdminScope,
+) -> Result<Vec<(String, String, String)>, BootstrapRolesError> {
     let expected: &[(&str, &str)] = &[
         (SUPERADMIN_ROLE, MIGRATOR_ROLE),
         (CREDS_ROLE, CREDMGR_CAPABILITY_ROLE),
@@ -1175,15 +1218,16 @@ async fn revoke_unexpected_memberships(
         CREDMGR_CAPABILITY_ROLE,
     ];
 
-    let memberships: Vec<(String, String)> = sqlx::query_as(sql!(
+    let memberships: Vec<(String, String, String)> = sqlx::query_as(sql!(
         r"
-        SELECT member.rolname, granted.rolname
+        SELECT member.rolname, granted.rolname, grantor.rolname
         FROM pg_auth_members m
         JOIN pg_roles member ON member.oid = m.member
         JOIN pg_roles granted ON granted.oid = m.roleid
+        JOIN pg_roles grantor ON grantor.oid = m.grantor
         WHERE member.rolname = ANY($1)
           AND ($4 OR granted.rolname = ANY($2) OR granted.rolname = $3 OR granted.rolsuper)
-        ORDER BY member.rolname, granted.rolname
+        ORDER BY member.rolname, granted.rolname, grantor.rolname
         "
     ))
     .bind(&managed[..])
@@ -1194,32 +1238,16 @@ async fn revoke_unexpected_memberships(
     .await
     .map_err(BootstrapRolesError::EnumerateMemberships)?;
 
-    for (member, granted) in &memberships {
-        if member == session_user
-            || expected.iter().any(|(m, g)| m == member && g == granted)
-            || (admin_scope.allows_instance_privileges()
-                && member == SUPERADMIN_ROLE
-                && granted == RDS_SUPERUSER_ROLE)
-        {
-            continue;
-        }
-        tracing::warn!(%member, %granted, "revoking unexpected privileged membership");
-        execute(
-            conn,
-            &format!(
-                "REVOKE {} FROM {}",
-                quote_ident(granted),
-                quote_ident(member)
-            ),
-        )
-        .await
-        .map_err(|source| BootstrapRolesError::RevokeMembership {
-            granted: granted.clone(),
-            member: member.clone(),
-            source,
-        })?;
-    }
-    Ok(())
+    Ok(memberships
+        .into_iter()
+        .filter(|(member, granted, _)| {
+            member != session_user
+                && !expected.iter().any(|(m, g)| m == member && g == granted)
+                && !(admin_scope.allows_instance_privileges()
+                    && member == SUPERADMIN_ROLE
+                    && granted == RDS_SUPERUSER_ROLE)
+        })
+        .collect())
 }
 
 /// Move ownership of application relations in schema `public` onto

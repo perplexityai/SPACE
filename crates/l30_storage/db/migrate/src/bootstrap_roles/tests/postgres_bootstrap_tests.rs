@@ -120,6 +120,17 @@ async fn database_scope_removes_instance_and_cross_database_privileges() -> Test
     sqlx::query(sql!("CREATE ROLE other_service_reader NOLOGIN"))
         .execute(&mut admin)
         .await?;
+    sqlx::query(sql!("CREATE ROLE delegated_admin LOGIN"))
+        .execute(&mut admin)
+        .await?;
+    sqlx::query(sql!("CREATE ROLE delegated_service_reader NOLOGIN"))
+        .execute(&mut admin)
+        .await?;
+    sqlx::query(sql!(
+        "GRANT delegated_service_reader TO delegated_admin WITH ADMIN OPTION"
+    ))
+    .execute(&mut admin)
+    .await?;
     sqlx::query(sql!("CREATE DATABASE other_service"))
         .execute(&mut admin)
         .await?;
@@ -134,10 +145,24 @@ async fn database_scope_removes_instance_and_cross_database_privileges() -> Test
     sqlx::query(sql!("GRANT SELECT ON other_data TO other_service_reader"))
         .execute(&mut other_admin)
         .await?;
+    sqlx::query(sql!("CREATE TABLE delegated_data (id INT)"))
+        .execute(&mut other_admin)
+        .await?;
+    sqlx::query(sql!(
+        "GRANT SELECT ON delegated_data TO delegated_service_reader"
+    ))
+    .execute(&mut other_admin)
+    .await?;
     sqlx::query(sql!(
         "GRANT other_service_reader TO space_superadmin, space_user, space_ro, space_creds, space_migrator"
     ))
     .execute(&mut admin)
+    .await?;
+    let mut delegated = fixture.connect_as("delegated_admin").await?;
+    sqlx::query(sql!(
+        "GRANT delegated_service_reader TO space_superadmin, space_user, space_ro, space_creds, space_migrator"
+    ))
+    .execute(&mut delegated)
     .await?;
 
     for _ in 0..2 {
@@ -165,11 +190,16 @@ async fn database_scope_removes_instance_and_cross_database_privileges() -> Test
         }
         let mut other_conn =
             PgConnection::connect_with(&other_options.clone().username(role.role_name())).await?;
-        let error = sqlx::query(sql!("SELECT * FROM other_data"))
-            .fetch_all(&mut other_conn)
-            .await
-            .expect_err("bootstrap must remove cross-database group membership");
-        assert_sqlstate(&error, "42501");
+        for query in [
+            sql!("SELECT * FROM other_data"),
+            sql!("SELECT * FROM delegated_data"),
+        ] {
+            let error = sqlx::query(query)
+                .fetch_all(&mut other_conn)
+                .await
+                .expect_err("bootstrap must remove cross-database group membership");
+            assert_sqlstate(&error, "42501");
+        }
     }
 
     let mut migrator = fixture.connect_as(MIGRATOR_ROLE).await?;

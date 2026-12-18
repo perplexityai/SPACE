@@ -40,9 +40,13 @@ secretStore:
 #     targetSecretName: space-postgres
 #     refreshInterval: 5m
 #     # Optional ESO v2 target template. Expressions are evaluated by ESO, not Helm.
+#     # ESO defaults to mergePolicy: Replace, so template.data must include every
+#     # key consumers expect in the target Secret.
 #     template:
 #       engineVersion: v2
 #       data:
+#         POSTGRES_CONNECTION_STRING: '{{ .POSTGRES_CONNECTION_STRING }}'
+#         PGHOST: '{{ .PGHOST }}'
 #         DATABASE_URL: '{{ .POSTGRES_CONNECTION_STRING }}'
 #     data:
 #       POSTGRES_CONNECTION_STRING:
