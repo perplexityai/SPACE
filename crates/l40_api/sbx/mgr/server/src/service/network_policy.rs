@@ -311,19 +311,7 @@ impl TemplateNetworkPolicyCache {
         &self,
         template: &str,
     ) -> Result<EffectiveNetworkPolicy, Status> {
-        self.get_or_fetch_until(
-            template,
-            tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
-        )
-        .await
-    }
-
-    /// [`Self::get_or_fetch`], waiting only until `deadline`.
-    async fn get_or_fetch_until(
-        &self,
-        template: &str,
-        deadline: tokio::time::Instant,
-    ) -> Result<EffectiveNetworkPolicy, Status> {
+        let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
         let templates = Arc::clone(&self.templates);
         self.get_or_fetch_with_until(
             template,
@@ -340,6 +328,7 @@ impl TemplateNetworkPolicyCache {
             deadline,
         )
         .await
+        .map(|(policy, _changes)| policy)
     }
 
     /// Create/Adopt may lead the owner's independently reconciled Cluster policy.
@@ -373,10 +362,18 @@ impl TemplateNetworkPolicyCache {
         let (policy, changes, cached) = match self.read_current(template, deadline).await? {
             Some((policy, changes)) => (policy, changes, false),
             None => {
-                // A notification before this invalidated what the cache
-                // holds, and one after it is in `changes`.
-                let changes = self.watch_changes();
-                let policy = self.get_or_fetch_until(template, deadline).await?;
+                // The read was just refused, so only GetTemplate is asked.
+                let templates = Arc::clone(&self.templates);
+                let (policy, changes) = self
+                    .get_or_fetch_with_until(
+                        template,
+                        |template| async move {
+                            fetch_template_default_network_policy(templates.as_ref(), &template)
+                                .await
+                        },
+                        deadline,
+                    )
+                    .await?;
                 (policy, changes, true)
             }
         };
@@ -413,6 +410,9 @@ impl TemplateNetworkPolicyCache {
             loop {
                 let (asked_after, changes) = {
                     let state = self.inner.lock().await;
+                    if tokio::time::Instant::now() >= deadline {
+                        return None;
+                    }
                     (state.writes, self.watch_changes())
                 };
                 let read =
@@ -448,6 +448,20 @@ impl TemplateNetworkPolicyCache {
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
     }
 
+    /// Whether the cache holds a default for `template` other than `checked`,
+    /// which it kept. Only a lookup that asked after `checked` was kept can
+    /// replace it, so the other default is newer. It never waits on
+    /// Template Manager.
+    pub(crate) async fn replaced(&self, template: &str, checked: &EffectiveNetworkPolicy) -> bool {
+        self.inner
+            .lock()
+            .await
+            .cached
+            .get(template)
+            .and_then(|cached| cached.policy.as_ref())
+            .is_some_and(|cached| !same_default(cached, checked))
+    }
+
     /// Change notifications from now on, so an update can tell whether the
     /// default it checked was replaced while it waited.
     fn watch_changes(&self) -> TemplatePolicyChanges {
@@ -481,14 +495,18 @@ impl TemplateNetworkPolicyCache {
             tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
         )
         .await
+        .map(|(policy, _changes)| policy)
     }
 
+    /// The cached default for `template`, or `fetch`'s, waiting only until
+    /// `deadline`, with the change notifications since the cache answered or
+    /// the lookup that answered was joined or started.
     async fn get_or_fetch_with_until<F, Fut>(
         &self,
         template: &str,
         fetch: F,
         deadline: tokio::time::Instant,
-    ) -> Result<EffectiveNetworkPolicy, Status>
+    ) -> Result<(EffectiveNetworkPolicy, TemplatePolicyChanges), Status>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
@@ -526,7 +544,7 @@ impl TemplateNetworkPolicyCache {
         template: &str,
         fetch: F,
         observation: &mut crate::metrics::reconcile::NetworkPolicyWait,
-    ) -> Result<EffectiveNetworkPolicy, Status>
+    ) -> Result<(EffectiveNetworkPolicy, TemplatePolicyChanges), Status>
     where
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<EffectiveNetworkPolicy, Status>> + Send,
@@ -548,15 +566,18 @@ impl TemplateNetworkPolicyCache {
                 && let Some(policy) = &cached.policy
             {
                 observation.set_path(NetworkPolicyWaitPath::Cached);
-                return Ok(policy.clone());
+                return Ok((policy.clone(), self.watch_changes()));
             }
             observation.set_path(NetworkPolicyWaitPath::Fetch);
+            // A notification after this ends the lookup, so a watcher
+            // subscribed now sees every one its answer could predate.
             if let Some(pending) = state.pending_fetches.get(template)
                 && let Some(fetch) = pending.fetch.upgrade()
             {
+                let changes = self.watch_changes();
                 drop(state);
                 drop(permit);
-                return fetch.await;
+                return fetch.await.map(|policy| (policy, changes));
             }
             let Some(permit) = permit.take() else {
                 // Never hold the cache lock while waiting for capacity. Recheck
@@ -627,8 +648,9 @@ impl TemplateNetworkPolicyCache {
                     tracing::debug!(%error, "template policy background fetch ended without a policy");
                 }
             });
+            let changes = self.watch_changes();
             drop(state);
-            return pending.await;
+            return pending.await.map(|policy| (policy, changes));
         }
     }
 
@@ -709,14 +731,11 @@ impl TemplateNetworkPolicyCacheState {
             self.write(template, Some(policy));
             return true;
         }
-        let matches = current
-            .and_then(|cached| cached.policy.as_ref())
-            .is_some_and(|cached| {
-                cached.authority == policy.authority
-                    && cached.generation == policy.generation
-                    && cached.policy_hash == policy.policy_hash
-            });
-        if !matches {
+        let cached = current.and_then(|cached| cached.policy.as_ref());
+        let matches = cached.is_some_and(|cached| same_default(cached, &policy));
+        // Clear a differing default. An empty entry already orders later
+        // answers; writing it again would refuse other lookups' retries.
+        if !matches && cached.is_some() {
             self.write(template, None);
         }
         matches
@@ -773,6 +792,11 @@ impl TemplateNetworkPolicyCacheState {
             },
         );
     }
+}
+
+/// Whether two answers for a template name the same default.
+fn same_default(a: &EffectiveNetworkPolicy, b: &EffectiveNetworkPolicy) -> bool {
+    a.authority == b.authority && a.generation == b.generation && a.policy_hash == b.policy_hash
 }
 
 /// Change notifications since [`TemplateNetworkPolicyCache::watch_changes`].

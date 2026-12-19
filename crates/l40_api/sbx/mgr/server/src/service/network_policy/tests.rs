@@ -611,6 +611,152 @@ async fn a_watcher_that_misses_a_notification_cant_read_what_it_invalidated() {
     assert!(changes.changed("seed") || !read_old_entry);
 }
 
+/// A read that gets the cache only as its wait ends doesn't ask Template
+/// Manager for an answer it couldn't use.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_gets_the_cache_as_its_wait_ends_doesnt_ask() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let (cache, templates) = cache_serving(&served);
+    let state = cache.inner.lock().await;
+    let check = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.require_hint("seed", &served, true).await }
+    });
+    tokio::task::yield_now().await;
+
+    drop(state);
+    tokio::time::advance(TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT).await;
+
+    let error = check.await.unwrap().expect_err("the wait ran out");
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert!(templates.lookups().is_empty(), "{:?}", templates.lookups());
+}
+
+/// Reads a notification overtook leave its boundary in place, so each
+/// one's retry, which asks after the notification, is kept whatever the
+/// others answer meanwhile.
+#[tokio::test(start_paused = true)]
+async fn reads_a_notification_overtook_dont_hold_back_each_others_retries() {
+    let allow = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::allow_all(),
+        4,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let deny = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let mut state = TemplateNetworkPolicyCacheState::default();
+    assert!(state.publish("seed", state.writes, allow));
+    let asked = state.writes;
+    state.invalidate("seed");
+
+    assert!(
+        !state.publish("seed", asked, deny.clone()),
+        "the first read"
+    );
+    let retry = state.writes;
+    assert!(
+        !state.publish("seed", asked, deny.clone()),
+        "the second read"
+    );
+
+    assert!(
+        state.publish("seed", retry, deny.clone()),
+        "the first retry"
+    );
+    let cached = state.cached["seed"].policy.as_ref().map(|p| p.generation);
+    assert_eq!(cached, Some(5));
+}
+
+/// A refusal that takes most of the wait leaves GetTemplate the rest of it.
+#[tokio::test(start_paused = true)]
+async fn a_slow_refusal_leaves_get_template_the_rest_of_the_wait() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates = template_manager_serving(&served)
+        .delayed(Duration::from_millis(500))
+        .delaying_policy_reads(Duration::from_secs(4))
+        .refusing_policy_reads(Status::not_found("no settings"));
+    let (cache, templates) = cache_with(templates);
+
+    let checked = cache
+        .require_hint("seed", &served, true)
+        .await
+        .expect("GetTemplate answers within the wait");
+
+    assert_eq!(checked.map(|policy| policy.generation), Some(5));
+    use crate::template_resolver::fake::LookupChannel::{PolicyRead, Shared};
+    let channels = templates
+        .lookups()
+        .iter()
+        .map(|lookup| lookup.channel)
+        .collect::<Vec<_>>();
+    assert_eq!(channels, [PolicyRead, Shared]);
+    cache.task_tracker.close();
+}
+
+/// A check answered through the cache watches for changes from the lookup
+/// that answered it, so a notification before that lookup asked isn't
+/// reported as one the check missed.
+#[tokio::test(start_paused = true)]
+async fn a_cache_checked_hint_watches_changes_from_the_lookup_that_answered_it() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates = template_manager_serving(&served)
+        .refusing_policy_reads(Status::unimplemented("no such method"));
+    let (cache, _templates) = cache_with(templates);
+    let mut releases = Vec::new();
+    for i in 0..TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        releases.push(release);
+        let busy = served.clone();
+        tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                cache
+                    .get_or_fetch_with(&format!("busy-{i}"), move |_| async move {
+                        let _ = released.await;
+                        Ok(busy)
+                    })
+                    .await
+            }
+        });
+    }
+    tokio::task::yield_now().await;
+    let check = tokio::spawn({
+        let cache = cache.clone();
+        let served = served.clone();
+        async move { cache.check_hint("seed", &served).await }
+    });
+    tokio::task::yield_now().await;
+
+    // While the check waits for a fetch slot.
+    cache.template_changed("seed").await;
+    drop(releases);
+
+    let (policy, mut changes) = check.await.unwrap().expect("the lookup meets the hint");
+    assert_eq!(policy.generation, 5);
+    assert!(!changes.changed("seed"));
+    cache.task_tracker.close();
+}
+
 /// A read's wait covers waiting for the cache, too.
 #[tokio::test(start_paused = true)]
 async fn a_read_waiting_for_the_cache_answers_within_its_wait() {
@@ -1120,6 +1266,9 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
     }));
     assert!(futures_util::poll!(&mut waiting).is_pending());
     let claim = Arc::clone(&cache.inner.lock().await.pending_fetches["pending"].claim);
+    let mut invalidated =
+        Box::pin(cache.get_or_fetch_with("invalidated", |_| std::future::pending()));
+    assert!(futures_util::poll!(&mut invalidated).is_pending());
     // All within the read wait: eviction has to take entries a read may need.
     for i in 0..TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY + 2 {
         cache
@@ -1139,6 +1288,7 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
         let state = cache.inner.lock().await;
         assert_eq!(state.cached.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY);
         assert!(Arc::ptr_eq(&state.pending_fetches["pending"].claim, &claim));
+        assert!(state.pending_fetches.contains_key("invalidated"));
         assert!(!state.cached.contains_key("template-0"));
     }
     let fresh = cache
@@ -1153,9 +1303,15 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
         .await
         .unwrap();
     assert_eq!(fresh.policy, NetworkPolicyV1::allow_all());
-    // Evicting other templates doesn't refuse the pending lookup's answer.
+    // Evicting other templates doesn't refuse the pending lookup's answer,
+    // and a change still ends the other one.
     release.send(()).unwrap();
     assert_eq!(waiting.await.unwrap().generation, 7);
+    cache.invalidate("invalidated").await;
+    assert_eq!(
+        invalidated.await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
     cache.task_tracker.close();
     cache.task_tracker.wait().await;
 }
