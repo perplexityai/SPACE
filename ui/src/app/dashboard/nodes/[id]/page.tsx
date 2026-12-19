@@ -637,7 +637,7 @@ export default function NodeDetailPage() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', gap: 16 }}>
             <SectionPanel title="Node Metadata">
-              <Descriptions size="small" column={{ xs: 1, sm: 2 }}>
+              <Descriptions size="small" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
                 <Descriptions.Item label="ID" span={2}>
                   <Text code copyable>{node.id}</Text>
                 </Descriptions.Item>
@@ -682,7 +682,7 @@ export default function NodeDetailPage() {
             </SectionPanel>
 
             <SectionPanel title="Occupancy">
-              <Descriptions size="small" column={{ xs: 1, sm: 2 }}>
+              <Descriptions size="small" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
                 <Descriptions.Item label="Active sandboxes">
                   <span className="space-tabular">{countLabel(counts?.sandboxes_active, countsFailed)}</span>
                 </Descriptions.Item>
