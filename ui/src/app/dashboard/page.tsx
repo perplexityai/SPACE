@@ -486,7 +486,12 @@ export default function DashboardOverviewPage() {
           if (current !== requestId.current) return;
           const groups = parseServerSpacedCounts(res);
           if (!groups) {
-            setFleetCounts((prev) => ({ ...prev, loading: false, loaded: true }));
+            setFleetCounts((prev) => ({
+              ...prev,
+              loading: false,
+              loaded: true,
+              error: 'Unexpected sandbox count response',
+            }));
             return;
           }
           anySucceeded = true;
@@ -733,9 +738,11 @@ export default function DashboardOverviewPage() {
     void fillOccupancy(
       ids,
       (nodeId) =>
-        adminApi.get<AdminNodeResponse>(occupancyPath(nodeId), {
-          signal: controller.signal,
-        }),
+        fetchWithTimeout(controller.signal, (reqSignal) =>
+          adminApi.get<AdminNodeResponse>(occupancyPath(nodeId), {
+            signal: reqSignal,
+          }),
+        ),
       (nodeId, result) => {
         const atMs = Date.now();
         setWatchlistOccupancy((prev) => ({
@@ -1069,6 +1076,7 @@ export default function DashboardOverviewPage() {
   const anyFeedError = Boolean(
     attention.error ||
       nodes.error ||
+      fleetCounts.error ||
       operationMetrics.anyDegraded ||
       warmPools.error ||
       warmPoolPolicies.error ||
@@ -1424,20 +1432,36 @@ export default function DashboardOverviewPage() {
                             </td>
                             <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
                               {(() => {
-                                const rowOcc = watchlistOccupancy[node.id]?.counted;
-                                const active = rowOcc?.sandboxes_active ?? (node.occupancy_unavailable ? null : node.sandboxes_active);
-                                return active === null || active === undefined ? (
-                                  <span style={{ color: 'var(--fg-tertiary)' }}>-</span>
-                                ) : (
-                                  active
-                                );
+                                const rowOcc = watchlistOccupancy[node.id];
+                                const active = rowOcc?.counted?.sandboxes_active ?? (node.occupancy_unavailable ? null : node.sandboxes_active);
+                                const stale = Boolean(rowOcc?.unavailable && rowOcc.counted);
+                                if (active === null || active === undefined) {
+                                  return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
+                                }
+                                if (stale) {
+                                  return (
+                                    <Tooltip title="Last occupancy read failed; showing previous count">
+                                      <span style={{ color: 'var(--status-warning)' }}>{active} (stale)</span>
+                                    </Tooltip>
+                                  );
+                                }
+                                return active;
                               })()}
                             </td>
                             <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', color: 'var(--fg-secondary)' }}>
                               {(() => {
-                                const rowOcc = watchlistOccupancy[node.id]?.counted;
-                                const snaps = rowOcc?.sandboxes_local_snapshots ?? (node.occupancy_unavailable ? null : node.sandboxes_local_snapshots);
-                                return snaps === null || snaps === undefined ? '-' : snaps;
+                                const rowOcc = watchlistOccupancy[node.id];
+                                const snaps = rowOcc?.counted?.sandboxes_local_snapshots ?? (node.occupancy_unavailable ? null : node.sandboxes_local_snapshots);
+                                const stale = Boolean(rowOcc?.unavailable && rowOcc.counted);
+                                if (snaps === null || snaps === undefined) return '-';
+                                if (stale) {
+                                  return (
+                                    <Tooltip title="Last occupancy read failed; showing previous count">
+                                      <span style={{ color: 'var(--status-warning)' }}>{snaps} (stale)</span>
+                                    </Tooltip>
+                                  );
+                                }
+                                return snaps;
                               })()}
                             </td>
                             <td style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>

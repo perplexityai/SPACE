@@ -344,8 +344,8 @@ function releaseTagsDisplay(sandbox: Sandbox) {
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, maxWidth: '100%', minWidth: 0 }}>
       {tags.map((tag) => (
-        <Tooltip key={tag} title={tag}>
-          <span style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+        <Tooltip key={tag} title={tag} trigger={['hover', 'focus']}>
+          <span tabIndex={0} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
             <StatusPill tone={tag === 'latest' ? 'positive' : 'info'}>
               {tag}
             </StatusPill>
