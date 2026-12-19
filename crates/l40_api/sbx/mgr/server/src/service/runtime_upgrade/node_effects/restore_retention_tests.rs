@@ -150,8 +150,7 @@ fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
         );
     }
 
-    // Quarantine reason classification stays distinct from suspend-publication failure,
-    // and quarantine recovery scan + claim both exclude restore-upgrade-retained rows.
+    // Quarantine reason classification stays distinct from suspend-publication failure.
     let conn = db::test_conn();
     for (reason, expected) in [
         (LEGACY_PUBLISH, ReasonCode::SuspendSnapshotPublicationFailed),
@@ -169,32 +168,6 @@ fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
         let sql = "SELECT reason_code FROM sandbox_quarantine_state WHERE sandbox_id = ?1";
         let code: String = conn.query_row(sql, [&id], |r| r.get(0)).unwrap();
         assert_eq!(code, expected.as_str());
-        if reason == MARKER {
-            let scan = db::scan_quarantine_recovery_candidates(&conn).unwrap();
-            assert!(
-                !scan
-                    .candidates
-                    .iter()
-                    .any(|c| c.sandbox_id.to_string() == id)
-            );
-            let fake_candidate = db::QuarantineRecoveryCandidate {
-                sandbox_id: id.parse().unwrap(),
-                local_quarantine_id: uuid::Uuid::now_v7(),
-                entered_at: 0,
-                reason_code: ReasonCode::RuntimeProbeInconsistent,
-                recovery: db::QuarantineRecoveryBranch::RestoreOrphanedStaging,
-                attempt_count: 0,
-            };
-            assert!(
-                db::claim_quarantine_recovery_candidate(
-                    &conn,
-                    &fake_candidate,
-                    db::PlanRejectionRunEffect::Leaves,
-                )
-                .unwrap()
-                .is_none()
-            );
-        }
     }
 }
 

@@ -804,6 +804,64 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
 }
 
 #[test]
+fn quarantine_recovery_scan_and_claim_exclude_restore_upgrade_retained_backup() {
+    let conn = test_conn();
+    let sandbox_id =
+        setup_quarantine_recovery_episode(&conn, SandboxQuarantineReasonCode::RestorePrepareFailed);
+    let candidate = scan_quarantine_recovery_candidates(&conn)
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.sandbox_id == sandbox_id)
+        .expect("unmarked RestorePrepareFailed episode must be scan-eligible");
+
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = 'restore_upgrade_retained_backup: cold boot failed'
+         WHERE id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    let marked_scan = scan_quarantine_recovery_candidates(&conn).unwrap();
+    assert!(
+        !marked_scan
+            .candidates
+            .iter()
+            .any(|entry| entry.sandbox_id == sandbox_id),
+        "restore-upgrade-retained row must be excluded from quarantine recovery scan"
+    );
+    assert!(
+        claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .is_none(),
+        "stale candidate claim must fail closed once restore_upgrade_retained_backup is set"
+    );
+
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    assert!(
+        claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .is_none(),
+        "non-UTF-8 failure_reason must fail closed rather than claiming"
+    );
+
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = NULL WHERE id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    assert!(
+        claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .is_some(),
+        "clearing the retention marker must allow claiming the exact scanned candidate"
+    );
+}
+
+#[test]
 fn activation_route_provenance_reconciles_legacy_retained_substrate() {
     let conn = test_conn();
     let sandbox_id = SandboxId::new();
