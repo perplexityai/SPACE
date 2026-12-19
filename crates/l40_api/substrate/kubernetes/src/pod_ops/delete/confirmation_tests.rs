@@ -1,136 +1,14 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
-use axum::http::{Method, Request, Response, StatusCode};
-use kube::client::Body;
+use axum::http::StatusCode;
 use kube::runtime::watcher::Event;
 use pplx_space_test_env::TestResult;
-use sqlx::postgres::PgPoolOptions;
 use tokio::sync::Notify;
-use tower::service_fn;
 
+use super::harness::{
+    ScriptedGet, build_harness, emit, pod_with_uid, status_json, wait_subscriber,
+};
 use super::*;
-use crate::test_fixtures::substrate_with_store_client_proxy_port_and_pod;
-
-fn pod_with_uid(name: &str, uid: &str) -> Pod {
-    serde_json::from_value(serde_json::json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": name, "namespace": "space", "uid": uid, "resourceVersion": "1" }, "status": { "phase": "Running" } })).expect("valid pod fixture")
-}
-fn json_response(status: StatusCode, body: serde_json::Value) -> Response<Body> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&body).expect("json body")))
-        .expect("http response")
-}
-fn status_json(code: u16, reason: &str) -> serde_json::Value {
-    serde_json::json!({ "kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": reason, "code": code })
-}
-
-enum ScriptedGet {
-    Reply(StatusCode, serde_json::Value),
-    Hang,
-}
-
-struct DeleteConfirmHarness {
-    substrate: KubernetesSubstrate,
-    writer: sandbox_pod_view::SandboxPodWriter,
-    publisher: pod_reflector::PodEventPublisher,
-    delete_seen: Arc<Notify>,
-    gets: Arc<AtomicUsize>,
-    get_notifies: Arc<Mutex<Vec<Arc<Notify>>>>,
-}
-
-fn build_confirm_harness(
-    seeded: Vec<Pod>,
-    delete_pod: Pod,
-    get_replies: Vec<ScriptedGet>,
-    blocking_delete_timeout: Duration,
-) -> Result<DeleteConfirmHarness, Box<dyn std::error::Error + Send + Sync>> {
-    let delete_seen = Arc::new(Notify::new());
-    let gets = Arc::new(AtomicUsize::new(0));
-    let get_notifies: Arc<Mutex<Vec<Arc<Notify>>>> = Arc::new(Mutex::new(Vec::new()));
-    let queue = Arc::new(Mutex::new(get_replies));
-
-    let delete_seen_svc = Arc::clone(&delete_seen);
-    let gets_svc = Arc::clone(&gets);
-    let get_notifies_svc = Arc::clone(&get_notifies);
-    let svc = service_fn(move |req: Request<Body>| {
-        let delete_seen = Arc::clone(&delete_seen_svc);
-        let gets = Arc::clone(&gets_svc);
-        let get_notifies = Arc::clone(&get_notifies_svc);
-        let queue = Arc::clone(&queue);
-        let delete_pod = delete_pod.clone();
-        async move {
-            match *req.method() {
-                Method::DELETE => {
-                    delete_seen.notify_one();
-                    Ok::<_, std::convert::Infallible>(json_response(
-                        StatusCode::OK,
-                        serde_json::to_value(&delete_pod).expect("pod json"),
-                    ))
-                }
-                Method::GET => {
-                    let idx = gets.fetch_add(1, Ordering::SeqCst);
-                    if let Some(n) = get_notifies.lock().expect("notifies").get(idx).cloned() {
-                        n.notify_one();
-                    }
-                    let next = queue.lock().expect("response queue").remove(0);
-                    match next {
-                        ScriptedGet::Reply(status, body) => Ok(json_response(status, body)),
-                        ScriptedGet::Hang => std::future::pending().await,
-                    }
-                }
-                ref other => panic!("unexpected method {other}"),
-            }
-        }
-    });
-
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(1))
-        .connect_lazy("postgres://postgres@127.0.0.1:1/postgres")?;
-    let mut substrate = substrate_with_store_client_proxy_port_and_pod(
-        pool,
-        Client::new(svc, "space"),
-        DEFAULT_SANDBOX_PROXY_PORT,
-        None,
-    );
-    let (pod_store, _, writer) = sandbox_pod_view::seeded_sandbox_pod_cache(seeded);
-    let (pod_events, publisher) = pod_reflector::PodEvents::new();
-    substrate.pod_store = pod_store;
-    substrate.pod_events = pod_events;
-    substrate.k8s.k8s_blocking_delete_timeout = blocking_delete_timeout;
-    Ok(DeleteConfirmHarness {
-        substrate,
-        writer,
-        publisher,
-        delete_seen,
-        gets,
-        get_notifies,
-    })
-}
-
-async fn wait_subscriber(publisher: &pod_reflector::PodEventPublisher) {
-    const MAX_YIELDS: usize = 1_000;
-    for _ in 0..MAX_YIELDS {
-        if publisher.receiver_count() > 0 {
-            tokio::task::yield_now().await;
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("reflector subscriber did not register within {MAX_YIELDS} yields");
-}
-
-fn emit(
-    writer: &mut sandbox_pod_view::SandboxPodWriter,
-    publisher: &pod_reflector::PodEventPublisher,
-    ev: Event<SandboxPodView>,
-) {
-    writer.apply_watcher_event(&ev);
-    publisher.record_watcher_event(&ev);
-}
 
 #[tokio::test(start_paused = true)]
 async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_deadline_get()
@@ -185,7 +63,7 @@ async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_dead
         ),
     ] {
         let target = pod_with_uid(pod_name, expected_uid.as_str());
-        let mut h = build_confirm_harness(
+        let mut h = build_harness(
             vec![target.clone()],
             target.clone(),
             replies,
@@ -296,7 +174,7 @@ async fn inconclusive_early_get_retries_once_after_backoff_then_caps_to_deadline
                     Duration::from_secs(3),
                 ),
             };
-        let mut h = build_confirm_harness(vec![target.clone()], target.clone(), replies, timeout)?;
+        let mut h = build_harness(vec![target.clone()], target.clone(), replies, timeout)?;
         let first_get = Arc::new(Notify::new());
         if matches!(case, Case::BackoffCrossesDeadlineStillRunsFinalGet) {
             *h.get_notifies.lock().expect("notifies") = vec![Arc::clone(&first_get)];
@@ -339,7 +217,7 @@ async fn flapping_stale_uids_stop_at_early_get_cap_and_sleep_to_deadline() -> Te
     let expected_uid = PodUid::parse("target-uid-1")?;
     let target = pod_with_uid(pod_name, expected_uid.as_str());
     let target_val = serde_json::to_value(&target)?;
-    let mut h = build_confirm_harness(
+    let mut h = build_harness(
         vec![],
         target.clone(),
         vec![
@@ -366,7 +244,7 @@ async fn flapping_stale_uids_stop_at_early_get_cap_and_sleep_to_deadline() -> Te
         pod_name,
         "suspend",
         Some((expected_uid.as_str(), None)),
-        deadline,
+        ConfirmationDeadline::internal(deadline),
         Some(teardown_deadline),
     );
     let drv = async {
@@ -392,5 +270,55 @@ async fn flapping_stale_uids_stop_at_early_get_cap_and_sleep_to_deadline() -> Te
         "combined early GETs across both suspend windows must stop at K8S_BLOCKING_DELETE_MAX_EARLY_GETS before each window's deadline GET"
     );
     assert_eq!(started.elapsed(), Duration::from_secs(60));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn caller_enforced_deadline_allows_immediate_sub_floor_early_get_within_budget() -> TestResult
+{
+    let pod_name = "space-sbx-caller-deadline-g1";
+    let expected_uid = PodUid::parse("target-uid-1")?;
+    let target = pod_with_uid(pod_name, expected_uid.as_str());
+    let mut h = build_harness(
+        vec![target.clone()],
+        target.clone(),
+        vec![ScriptedGet::Reply(
+            StatusCode::NOT_FOUND,
+            status_json(404, "NotFound"),
+        )],
+        Duration::from_secs(30),
+    )?;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(3);
+    let del = tokio::time::timeout_at(
+        deadline,
+        h.substrate.k8s_blocking_delete_sandbox_pod_until_detailed(
+            pod_name,
+            "projection_cleanup",
+            Some((expected_uid.as_str(), None)),
+            ConfirmationDeadline {
+                at: deadline,
+                caller_enforced: true,
+            },
+            None,
+        ),
+    );
+    let drv = async {
+        h.delete_seen.notified().await;
+        wait_subscriber(&h.publisher).await;
+        // 150ms remaining (< 200ms internal RTT floor): must still issue the
+        // early GET before the outer timeout_at cancels cleanup at 3s.
+        tokio::time::sleep(Duration::from_millis(2850)).await;
+        emit(&mut h.writer, &h.publisher, Event::Delete(target.into()));
+    };
+    let (outcome, ()) = tokio::join!(del, drv);
+    assert_eq!(
+        outcome
+            .expect("outer timeout_at must not cancel before confirmation")?
+            .into_public(),
+        K8sBlockingDeleteOutcome::Deleted
+    );
+    assert_eq!(h.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(started.elapsed(), Duration::from_millis(2850));
     Ok(())
 }
