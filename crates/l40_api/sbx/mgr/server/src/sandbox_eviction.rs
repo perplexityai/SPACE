@@ -913,6 +913,15 @@ pub(crate) fn report_eviction_outcome(
                 status.code(),
                 tonic::Code::FailedPrecondition | tonic::Code::NotFound
             ) => {}
+        Err(status) if crate::service::is_pre_claim_eviction_inspection_error(status) => {
+            warn!(
+                sandbox_id,
+                reason = reason.as_str(),
+                code = %status.code(),
+                message = %status.message(),
+                "eviction deferred before claim: snapshot inspection failed",
+            );
+        }
         Err(status) => {
             crate::metrics::sandbox_eviction::failed();
             warn!(
@@ -1818,6 +1827,22 @@ async fn evict_tick(
                     cursor,
                     claim_refusal_skip_reason(&status, still_proven),
                     scan_started,
+                );
+            }
+            Err(status) if crate::service::is_pre_claim_eviction_inspection_error(&status) => {
+                record_continuing_candidate_skip(
+                    &mut report,
+                    scan_state,
+                    &sandbox_id,
+                    cursor,
+                    SkipReason::LocalReadError,
+                    scan_started,
+                );
+                warn!(
+                    sandbox_id = %sandbox_id,
+                    code = %status.code(),
+                    message = %status.message(),
+                    "sandbox eviction: deferred before claim because snapshot inspection failed",
                 );
             }
             Err(status) => {

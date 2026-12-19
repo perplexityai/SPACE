@@ -29,7 +29,8 @@ use crate::service::activation_support::internal_request;
 use crate::service::cleanup::CleanupAdmissionError;
 use crate::service::eviction::{
     EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX as PREFIX, SnapshotDrainHold,
-    inspect_eviction_snapshots, is_unrecorded_user_snapshot,
+    inspect_eviction_snapshots, is_pre_claim_eviction_inspection_error,
+    is_unrecorded_user_snapshot,
 };
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
 use crate::state::SandboxState;
@@ -295,7 +296,8 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(fs::read(orphan_dir.join("rootfs.ext4")).unwrap(), DISK);
     assert!(orphan.cleanups.lock().unwrap().is_empty());
 
-    // Unreadable snapshots/ never masks a durable SQLite retention refusal.
+    // Unreadable snapshots/ never masks a durable retention refusal, and pre-claim
+    // inspection errors on non-retained rows stay distinct from claimed cleanup failures.
     let bad = H::new();
     fs::create_dir_all(bad.snaps().parent().unwrap()).unwrap();
     fs::write(bad.snaps(), b"not-a-dir").unwrap();
@@ -304,6 +306,14 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert!(is_retained(
         &bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await
     ));
+    bad.seed("quarantined", Some("ordinary failure"));
+    let bu = bad.svc.lookup_sandbox(&bad.id).unwrap().updated_at;
+    let pre = bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await;
+    assert!(is_pre_claim_eviction_inspection_error(&pre) && pre.metadata().is_empty());
+    assert_eq!(
+        bad.svc.lookup_sandbox(&bad.id).unwrap().state.lifecycle(),
+        SandboxState::Quarantined
+    );
 }
 
 #[tokio::test]
