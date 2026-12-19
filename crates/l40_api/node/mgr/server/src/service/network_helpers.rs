@@ -14,12 +14,6 @@ const UNIX_SOCKET_READY_RETRY_DELAYS: [std::time::Duration; 9] = [
 ];
 const UNIX_SOCKET_READY_MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// How long a launched spaced-host may take to accept connections. It binds
-/// its socket before any other work, so this is headroom for a starved node;
-/// the Firecracker API socket and the sidecar exec handshake get the same.
-pub(super) const SPACED_HOST_SOCKET_READY_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(5);
-
 pub(super) fn unix_socket_ready_retry_delay(attempt: usize) -> std::time::Duration {
     UNIX_SOCKET_READY_RETRY_DELAYS
         .get(attempt)

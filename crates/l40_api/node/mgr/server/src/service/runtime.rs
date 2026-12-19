@@ -835,7 +835,7 @@ impl NodeManagerService {
                 };
                 wait_for_unix_socket_accepting(
                     socket_path,
-                    SPACED_HOST_SOCKET_READY_TIMEOUT,
+                    std::time::Duration::from_secs(1),
                     exited,
                 )
                 .await
