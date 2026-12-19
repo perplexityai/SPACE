@@ -511,6 +511,8 @@ pub struct SandboxNetworkPolicyInputs {
     /// `templates.network_policy_json` of the sandbox's template, when the
     /// template exists and has one.
     pub template_network_policy_json: Option<JsonValue>,
+    /// `templates.network_policy_generation` of the same template row.
+    pub template_network_policy_generation: Option<i64>,
 }
 
 /// The network-policy inputs for those of `sandbox_ids` that are placed on
@@ -530,7 +532,8 @@ pub async fn network_policy_inputs_placed_on(
                 s.template_id,
                 s.network_policy_override_json AS network_policy_json,
                 s.network_policy_generation,
-                t.network_policy_json AS template_network_policy_json
+                t.network_policy_json AS template_network_policy_json,
+                t.network_policy_generation AS template_network_policy_generation
          FROM sandboxes s
          LEFT JOIN templates t ON t.name = s.template_id
          WHERE s.id = ANY($1)

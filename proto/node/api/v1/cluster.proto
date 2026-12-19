@@ -635,6 +635,10 @@ message GetNodeNetworkPolicyStateRequest {
   repeated string templates = 2;
   repeated string sandbox_ids = 3;
   optional NodeRole role = 4;
+  // The caller carries each sandbox's expected_policy_ref into
+  // SetNetworkPolicy. A cluster API refuses a batch holding a policy with
+  // egress forward rules to a caller that doesn't set it.
+  bool guarded_read = 5;
 }
 
 message TemplateNetworkPolicyState {
@@ -649,6 +653,12 @@ message SandboxNetworkPolicyState {
   space.net.policy.v1.NetworkPolicyV1 policy = 3;
   uint64 generation = 4;
   string template = 5;
+  // The policy reference the sandbox's gateway is expected to install
+  // (`EffectiveNetworkPolicyRef`): for an inheritor its template at the
+  // template's generation, otherwise the sandbox at `generation`. Empty when
+  // the cluster sends none, as one that predates the field or doesn't emit
+  // guarded writes does, and for a policy with no owner generation to name.
+  string expected_policy_ref = 6;
 }
 
 message GetNodeNetworkPolicyStateResponse {
