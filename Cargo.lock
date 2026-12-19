@@ -6919,6 +6919,7 @@ dependencies = [
  "pplx-space-public-operation-store",
  "pplx-space-reconcile-metrics",
  "pplx-space-rpc-auth",
+ "pplx-space-rpc-contracts",
  "pplx-space-rpc-status-protocol",
  "pplx-space-runtime-environment-catalog-store",
  "pplx-space-runtime-environment-policy-store",

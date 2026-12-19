@@ -220,7 +220,10 @@ sandbox's access-wake policy before preparing a dormant backend. Route resolutio
 first prepares the current worker path. If activation or recovery is needed,
 the cluster API delegates through the authenticated `IngressActivationApi` to
 the API process's existing lifecycle controller. It re-resolves and reauthorizes
-after activation, within the original request deadline. The cluster API does
+after activation, within the original request deadline. A session attach to a
+`started` sandbox that has had no node for a minute, with nothing queued or in
+flight to place it, takes the same delegated path, so the lifecycle
+controller's started recovery returns it to a node. The cluster API does
 not construct a Kubernetes substrate or retain the sandbox-pod reflector cache.
 Accepted activation remains owned by the API's tracked lifecycle tasks and
 existing execution leases; a caller timeout only ends its wait. Transport idle

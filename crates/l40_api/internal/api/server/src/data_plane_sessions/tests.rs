@@ -1309,3 +1309,350 @@ async fn route_reset_enqueue_keeps_a_claimed_refs_progress_and_saves_the_trace()
     );
     Ok(())
 }
+
+/// How a `started` sandbox with no node stands, for
+/// [`a_started_route_with_no_node_asks_for_started_recovery_only_when_nothing_will_place_it`].
+#[derive(Clone, Copy, Debug)]
+enum StartedWithNoNode {
+    /// Its pod was torn down an hour ago, and nothing is about to place it.
+    Stranded,
+    /// As [`Self::Stranded`], but a started recovery claimed it an hour ago
+    /// and never wrote again: its lease lapsed, so a new recovery takes over.
+    RecoveryLeaseLapsed,
+    /// As [`Self::Stranded`], but a wake is queued for it.
+    WakeQueued,
+    /// As [`Self::Stranded`], but its execution holds a live activation
+    /// attempt.
+    ActivationAttemptLive,
+    /// As [`Self::Stranded`], but a started recovery is running for it.
+    RecoveryRunning,
+    /// Its pod was just torn down.
+    WithinGrace,
+    /// It is still on its node, placed an hour ago.
+    OnNode,
+}
+
+impl StartedWithNoNode {
+    /// Whether the route asks the activation owner for started recovery.
+    fn recovers(self) -> bool {
+        matches!(self, Self::Stranded | Self::RecoveryLeaseLapsed)
+    }
+
+    /// Seed a new sandbox started on `node_id` in this case's state, with a
+    /// terminal session `session_id` on it.
+    async fn seed(
+        self,
+        pool: &sqlx::PgPool,
+        node_id: NodeId,
+        session_id: &str,
+    ) -> pplx_space_test_env::TestResult<SandboxId> {
+        use pplx_space_sandbox_test_fixtures::aged;
+        let sandbox_id = SandboxId::new();
+        let hour = Duration::from_secs(3600);
+        crate::tests::insert_data_plane_active_sandbox(pool, sandbox_id, node_id).await?;
+        crate::tests::insert_data_plane_session(pool, session_id, sandbox_id).await?;
+        if matches!(self, Self::ActivationAttemptLive) {
+            // A claim whose activation attempt has not finished yet.
+            sandbox_store::k8s_executions::claim::insert_creating_claim(
+                pool,
+                sandbox_id,
+                1,
+                "sandbox-pod-attempt",
+                "space",
+            )
+            .await?
+            .ok_or("the sandbox claims its execution")?;
+            sandbox_store::k8s_executions::activation_fence::claim_attempt_initializing_route(
+                &mut *pool.acquire().await?,
+                sandbox_id,
+                1,
+                pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+                "started",
+                300,
+            )
+            .await?
+            .ok_or("the claim takes the activation attempt")?;
+        } else {
+            crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.51", 1).await?;
+        }
+        if matches!(self, Self::OnNode) {
+            aged::placement_changed_ago(pool, sandbox_id, hour).await?;
+            return Ok(sandbox_id);
+        }
+        let operation = matches!(self, Self::WakeQueued).then_some(("wake_sandbox", "queued"));
+        rest_sandbox(pool, sandbox_id, SandboxLifecycle::Started, operation).await?;
+        if !matches!(self, Self::WithinGrace) {
+            aged::placement_changed_ago(pool, sandbox_id, hour).await?;
+        }
+        if matches!(self, Self::RecoveryRunning | Self::RecoveryLeaseLapsed) {
+            let lease_secs = i64::try_from(
+                pplx_space_rpc_contracts::restore_ownership::NODE_RPC_TIMEOUT.as_secs(),
+            )?;
+            sandbox_store::k8s_executions::started_recovery::claim(
+                pool, sandbox_id, 1, false, lease_secs,
+            )
+            .await?
+            .ok_or("the execution claims its started recovery")?;
+        }
+        if matches!(self, Self::RecoveryLeaseLapsed) {
+            aged::active_execution_idle_for(pool, sandbox_id, hour).await?;
+        }
+        Ok(sandbox_id)
+    }
+}
+
+/// An activation owner whose access path stands in for started recovery:
+/// each call it is asked to prepare puts the sandbox back on `node_id`, as a
+/// recovery that reverts the row and whose restore lands leaves it.
+struct RecoveringOwner {
+    pool: sqlx::PgPool,
+    node_id: NodeId,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[tonic::async_trait]
+impl crate::ingress_activation::IngressActivation for RecoveringOwner {
+    async fn prepare(&self, sandbox_id: SandboxId, _: Duration) -> Result<(), Status> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        sandbox_store::wake::record_pod_node_placement(&mut *conn, sandbox_id, self.node_id)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+    async fn queue_implicit_wake(
+        &self,
+        _: SandboxId,
+        _: ImplicitWakeActivity,
+        _: Duration,
+    ) -> Result<bool, Status> {
+        Ok(true)
+    }
+}
+
+async fn resolve_terminal_route(
+    pool: &sqlx::PgPool,
+    owner: &dyn crate::ingress_activation::IngressActivation,
+    session_id: &str,
+) -> Result<ResolveDataPlaneSessionRouteResponse, Status> {
+    let authority = crate::tests::test_route_ed25519_authority();
+    Box::pin(resolve_session_route(
+        Duration::from_secs(5),
+        Some(owner),
+        &Db::from(pool.clone()),
+        Some(&authority),
+        Some(DataPlaneSessionRefreshAuthority::Granted),
+        ResolveDataPlaneSessionRouteRequest {
+            session_id: session_id.to_string(),
+            protocol_session_id: None,
+            token_sha256: None,
+            required_scope: None,
+            requested_transport: None,
+        },
+    ))
+    .await
+}
+
+/// A `started` sandbox left with no node (a suspend tore its pod down
+/// without moving the lifecycle) has nothing that will place it, so its
+/// route asks the activation owner for started recovery once and then routes
+/// to where the recovery put it. While anything else may still place it (a
+/// queued wake, a live activation attempt, a recovery inside its lease, a
+/// teardown that just happened) or it still has a node, the route asks for
+/// nothing and keeps its retryable refusal.
+#[rstest::rstest]
+#[case::stranded(StartedWithNoNode::Stranded)]
+#[case::recovery_lease_lapsed(StartedWithNoNode::RecoveryLeaseLapsed)]
+#[case::wake_queued(StartedWithNoNode::WakeQueued)]
+#[case::activation_attempt_live(StartedWithNoNode::ActivationAttemptLive)]
+#[case::recovery_running(StartedWithNoNode::RecoveryRunning)]
+#[case::within_grace(StartedWithNoNode::WithinGrace)]
+#[case::on_node(StartedWithNoNode::OnNode)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_started_route_with_no_node_asks_for_started_recovery_only_when_nothing_will_place_it(
+    #[case] case: StartedWithNoNode,
+) -> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.51").await?;
+    let session_id = format!("term_{}", uuid::Uuid::now_v7());
+    let sandbox_id = case.seed(pool, node_id, &session_id).await?;
+    let owner = RecoveringOwner {
+        pool: pool.clone(),
+        node_id,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let resolved = resolve_terminal_route(pool, &owner, &session_id).await;
+    let calls = owner.calls.load(std::sync::atomic::Ordering::SeqCst);
+    if case.recovers() || matches!(case, StartedWithNoNode::OnNode) {
+        let route = resolved.map_err(|error| format!("{case:?}: {error:?}"))?;
+        assert_eq!(route.session_id, session_id);
+        assert_eq!(route.current_node_id, node_id.to_string());
+        assert_eq!(
+            calls,
+            usize::from(case.recovers()),
+            "started recovery is asked for once, and only when nothing will place the sandbox"
+        );
+    } else {
+        let error = resolved.expect_err("a sandbox with no node must not be routed to");
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+        assert_eq!(
+            pplx_space_sandbox_grpc::session_route_not_ready(&error),
+            pplx_space_sandbox_grpc::SessionRouteNotReady {
+                sandbox_id: Some(sandbox_id),
+                reason: Some(pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Unplaced),
+            },
+            "the refusal stays the retryable unplaced one"
+        );
+        assert_eq!(calls, 0, "something else will place it");
+    }
+    Ok(())
+}
+
+/// A started recovery that does not finish leaves the attach with the
+/// retryable unplaced refusal, never the owner's error. Each resolve asks
+/// once: a refusal that writes nothing leaves the row stranded, so the data
+/// plane's next resolve of the same attach asks again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_started_recovery_keeps_the_route_retryable() -> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.52").await?;
+    let session_id = format!("term_{}", uuid::Uuid::now_v7());
+    let sandbox_id = StartedWithNoNode::Stranded
+        .seed(pool, node_id, &session_id)
+        .await?;
+    let owner = PreparingOwner::default();
+    for resolve in 1..=3 {
+        let error = resolve_terminal_route(pool, &owner, &session_id)
+            .await
+            .expect_err("a sandbox with no node must not be routed to");
+        assert_eq!(
+            owner.0.load(std::sync::atomic::Ordering::SeqCst),
+            resolve,
+            "each resolve asks for started recovery once"
+        );
+        assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
+        assert!(
+            !error.message().contains("synthetic"),
+            "the owner's error must not leak: {error:?}"
+        );
+        assert_eq!(
+            pplx_space_sandbox_grpc::session_route_not_ready(&error),
+            pplx_space_sandbox_grpc::SessionRouteNotReady {
+                sandbox_id: Some(sandbox_id),
+                reason: Some(pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Unplaced),
+            },
+        );
+        assert_eq!(
+            pplx_space_sandbox_grpc::session_route_at_rest(&error),
+            None,
+            "a started sandbox is not at rest"
+        );
+    }
+    Ok(())
+}
+
+/// An activation owner whose access path claims started recovery, as
+/// `claim_or_join_started_recovery` does, and whose recovery has not
+/// finished when the resolve gives up.
+struct ClaimingOwner {
+    pool: sqlx::PgPool,
+    calls: std::sync::atomic::AtomicUsize,
+    claims: std::sync::atomic::AtomicUsize,
+}
+
+#[tonic::async_trait]
+impl crate::ingress_activation::IngressActivation for ClaimingOwner {
+    async fn prepare(&self, sandbox_id: SandboxId, _: Duration) -> Result<(), Status> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let lease_secs =
+            i64::try_from(pplx_space_rpc_contracts::restore_ownership::NODE_RPC_TIMEOUT.as_secs())
+                .map_err(|error| Status::internal(error.to_string()))?;
+        let claimed = sandbox_store::k8s_executions::started_recovery::claim(
+            &self.pool, sandbox_id, 1, false, lease_secs,
+        )
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?;
+        if claimed.is_some() {
+            self.claims
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Err(Status::unavailable(
+            "synthetic started recovery still running",
+        ))
+    }
+    async fn queue_implicit_wake(
+        &self,
+        _: SandboxId,
+        _: ImplicitWakeActivity,
+        _: Duration,
+    ) -> Result<bool, Status> {
+        Ok(true)
+    }
+}
+
+/// Attaches that race to a stranded sandbox claim its started recovery
+/// once, and while that claim's lease holds, a later resolve asks for
+/// nothing: the row is no longer stranded.
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_attaches_claim_started_recovery_once() -> pplx_space_test_env::TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    crate::tests::insert_data_plane_worker_node(pool, node_id, "10.0.0.53").await?;
+    let session_id = format!("term_{}", uuid::Uuid::now_v7());
+    let sandbox_id = StartedWithNoNode::Stranded
+        .seed(pool, node_id, &session_id)
+        .await?;
+    let owner = ClaimingOwner {
+        pool: pool.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        claims: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let attaches = futures_util::future::join_all(
+        (0..4).map(|_| resolve_terminal_route(pool, &owner, &session_id)),
+    )
+    .await;
+    for resolved in attaches {
+        let error = resolved.expect_err("the recovery has not placed the sandbox");
+        assert_eq!(
+            pplx_space_sandbox_grpc::session_route_not_ready(&error).reason,
+            Some(pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Unplaced),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        owner.claims.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one started recovery is claimed"
+    );
+    let asked = owner.calls.load(std::sync::atomic::Ordering::SeqCst);
+    let error = resolve_terminal_route(pool, &owner, &session_id)
+        .await
+        .expect_err("the recovery has not placed the sandbox");
+    assert_eq!(
+        pplx_space_sandbox_grpc::session_route_not_ready(&error),
+        pplx_space_sandbox_grpc::SessionRouteNotReady {
+            sandbox_id: Some(sandbox_id),
+            reason: Some(pplx_space_sandbox_grpc::SessionRouteNotReadyReason::Unplaced),
+        },
+    );
+    assert_eq!(
+        owner.calls.load(std::sync::atomic::Ordering::SeqCst),
+        asked,
+        "inside the claimed recovery's lease the route asks for nothing"
+    );
+    Ok(())
+}
