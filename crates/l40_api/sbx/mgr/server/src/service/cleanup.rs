@@ -172,9 +172,11 @@ impl CleanupAdmissionError {
             }
             Self::DiscardNotApplicable { sandbox_id } => Status::failed_precondition(format!(
                 "sandbox {sandbox_id}'s retained filesystem isn't held as its only copy; a discard \
-                 delete applies only to a row quarantined or failed with {} or {}",
+                 delete applies only to a row quarantined or failed with {}, {}, or {}, or a \
+                 non-suspending row holding an unretired restore-upgrade backup on disk",
                 crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-                crate::db::SUSPEND_CAPTURE_UNRESOLVED
+                crate::db::SUSPEND_CAPTURE_UNRESOLVED,
+                crate::db::RESTORE_UPGRADE_RETAINED_BACKUP,
             )),
             Self::DiscardCaptureUnfinished { sandbox_id, reason } => {
                 Status::failed_precondition(format!(
@@ -1282,23 +1284,28 @@ impl SandboxManagerService {
         // cleanup fence before taking the shared SQLite mutex so a slow
         // snapshot directory cannot stall unrelated database traffic and a
         // SQLite transaction-begin failure cannot fall back to unpersisted
-        // deletion while a backup is retained on disk.
-        let unretired_restore_upgrade_backups = if target_state == SandboxState::Deleting
+        // deletion while a backup is retained on disk. Keep any scan I/O error
+        // until after `row.erase_safety()` is inspected inside the transaction
+        // so `SuspendPublicationPending` and `RetainedFilesystemOnlyCopy`
+        // preserve their typed deferrals, and an unreadable snapshot directory
+        // on an ordinary delete still returns the typed retained-copy refusal
+        // that defers control-plane deletion.
+        let restore_upgrade_backup_probe: Result<bool, String> = if target_state
+            == SandboxState::Deleting
             && completion.deletes_row()
         {
             let snapshots_dir = self.cache_root().join(&sandbox_id_string).join("snapshots");
-            super::eviction::unretired_restore_upgrade_backups(&snapshots_dir).map_err(
+            super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir).map_err(
                     |error| {
-                        Status::unavailable(format!(
+                        format!(
                             "inspect {} for restore-upgrade backups during delete admission failed: {error}",
                             snapshots_dir.display()
-                        ))
+                        )
                     },
-                )?
+                )
         } else {
-            Vec::new()
+            Ok(false)
         };
-        let has_unretired_restore_upgrade_backup = !unretired_restore_upgrade_backups.is_empty();
         let db = self
             .db
             .lock()
@@ -1377,7 +1384,9 @@ impl SandboxManagerService {
                             crate::db::SandboxEraseSafety::Safe => {}
                         }
                     }
-                    if has_unretired_restore_upgrade_backup && !discard_retained_filesystem {
+                    if !discard_retained_filesystem
+                        && !matches!(restore_upgrade_backup_probe, Ok(false))
+                    {
                         return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
                             sandbox_id,
                         });
@@ -1471,14 +1480,20 @@ impl SandboxManagerService {
                 // copy (including an unretired restore-upgrade backup on disk
                 // when no suspend publication is pending), and it erases
                 // nothing else.
-                let discard_applicable = matches!(
-                    erase_safety,
-                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy))
-                ) || (has_unretired_restore_upgrade_backup
-                    && !matches!(
-                        erase_safety,
-                        Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending))
-                    ));
+                let discard_applicable = match erase_safety {
+                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy)) => true,
+                    Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending)) => false,
+                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {
+                        match &restore_upgrade_backup_probe {
+                            Ok(has_backup) => *has_backup,
+                            Err(detail) => {
+                                return Err(CleanupAdmissionError::Status(Status::unavailable(
+                                    detail.clone(),
+                                )));
+                            }
+                        }
+                    }
+                };
                 if !discard_applicable {
                     return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
                 }
@@ -1518,18 +1533,23 @@ impl SandboxManagerService {
                             sandbox_id,
                         });
                     }
-                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {
-                        if has_unretired_restore_upgrade_backup {
-                            tracing::warn!(
-                                sandbox_id = %sandbox_id,
-                                backups = ?unretired_restore_upgrade_backups,
-                                "deferring delete: unretired restore-upgrade backup is retained on disk"
-                            );
-                            return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
-                                sandbox_id,
-                            });
-                        }
+                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None
+                        if !matches!(restore_upgrade_backup_probe, Ok(false)) =>
+                    {
+                        let detail = restore_upgrade_backup_probe
+                            .as_ref()
+                            .err()
+                            .map(String::as_str);
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            ?detail,
+                            "deferring delete: restore-upgrade backup retained or snapshots unreadable"
+                        );
+                        return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                            sandbox_id,
+                        });
                     }
+                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {}
                 }
             }
         }
@@ -3122,24 +3142,23 @@ impl SandboxManagerService {
         // must never become permission to delete. Keep the filesystem scan off
         // the DB lock, then apply row precedence (`SuspendPublicationPending`
         // before `RetainedFilesystemOnlyCopy`) inside the lock.
-        let has_unretired_restore_upgrade_backup = if !request.keep_filesystem {
+        let restore_upgrade_backup_probe: Result<bool, String> = if !request.keep_filesystem {
             let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
             })
             .await
-            .map_err(|error| {
-                Status::unavailable(format!(
-                    "join restore-upgrade backup scan during unpersisted cleanup failed: {error}"
-                ))
-            })?
-            .map_err(|error| {
-                Status::unavailable(format!(
+            {
+                Ok(Ok(has_backup)) => Ok(has_backup),
+                Ok(Err(error)) => Err(format!(
                     "inspect snapshots for restore-upgrade backups during unpersisted cleanup failed: {error}"
-                ))
-            })?
+                )),
+                Err(error) => Err(format!(
+                    "join restore-upgrade backup scan during unpersisted cleanup failed: {error}"
+                )),
+            }
         } else {
-            false
+            Ok(false)
         };
         let row_missing = {
             let db = self
@@ -3196,11 +3215,17 @@ impl SandboxManagerService {
                         crate::db::SandboxEraseSafety::Safe => {}
                     }
                 }
-                if has_unretired_restore_upgrade_backup {
-                    return Err(
-                        pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                if !matches!(restore_upgrade_backup_probe, Ok(false)) {
+                    let msg = match &restore_upgrade_backup_probe {
+                        Err(detail) => format!(
+                            "sandbox {sandbox_id} cannot inspect restore-upgrade backups ({detail}); retain resources"
+                        ),
+                        _ => format!(
                             "sandbox {sandbox_id} has unretired restore-upgrade backup; retain resources"
-                        )),
+                        ),
+                    };
+                    return Err(
+                        pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(msg),
                     );
                 }
             }

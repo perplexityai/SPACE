@@ -74,12 +74,25 @@ impl NodeRuntimeUpgradeEffects {
     fn node(&self) -> pplx_space_node_mgr_client::NodeManagerGrpcClient {
         self.service.node_manager.lazy()
     }
+
+    /// Hand retired bytes to the bounded immediate reclaim, which removes
+    /// them locally or through node-manager. Whatever it can't remove stays
+    /// where a sweep finds it.
+    fn reclaim(&self, sandbox_id: &str, retired: std::path::PathBuf) {
+        drop(
+            crate::service::recovery::staging_cleanup::reclaim_garbage_now(
+                sandbox_id.to_string(),
+                retired,
+                self.service.node_manager.clone(),
+            ),
+        );
+    }
 }
 
 /// Device, inode and birth time: a subvolume root's inode is always 256 and
 /// a freed device number is reused, so those two alone can match a newer
 /// directory. Filesystems without a birth time fall back to the change time.
-pub(in crate::service) fn directory_identity(path: &Path) -> std::io::Result<Option<String>> {
+fn directory_identity(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             let born = metadata
@@ -174,204 +187,50 @@ impl NodeRuntimeUpgradeEffects {
     /// execution, and it lives outside the instance subvolume the preserved
     /// copy holds; backup reads it.
     fn preserved_metadata(&self, sandbox_id: &str, name: &str) -> std::path::PathBuf {
-        preserved_metadata_path(self.service.cache_root(), sandbox_id, name)
+        self.service
+            .cache_root()
+            .join(sandbox_id)
+            .join(format!(".metadata.json.{name}"))
     }
-}
 
-pub(in crate::service) fn preserved_metadata_path(
-    cache_root: &Path,
-    sandbox_id: &str,
-    name: &str,
-) -> std::path::PathBuf {
-    cache_root
-        .join(sandbox_id)
-        .join(format!(".metadata.json.{name}"))
-}
-
-/// Protect canonical `metadata.json` and read-only btrfs snapshot `name`
-/// without discarding or overwriting an existing backup.
-pub(in crate::service) async fn preserve_disk_without_discard(
-    service: &SandboxManagerService,
-    sandbox_id: &str,
-    name: &str,
-) -> Result<(), Status> {
-    let preserved = preserved_metadata_path(service.cache_root(), sandbox_id, name);
-    if preserved.exists() {
-        return Err(Status::already_exists(format!(
-            "preserved source metadata {} already exists; refusing to overwrite",
-            preserved.display()
-        )));
-    }
-    let metadata = service.cache_root().join(sandbox_id).join("metadata.json");
-    let bytes = std::fs::read(&metadata).map_err(|error| {
-        Status::failed_precondition(format!("read {}: {error}", metadata.display()))
-    })?;
-    crate::snapshot_scheduler::write_file_atomic(preserved, &bytes)
-        .map_err(|error| Status::internal(format!("preserve {}: {error}", metadata.display())))?;
-    let mut node = service.node_manager.lazy();
-    node.create_btrfs_snapshot(CreateBtrfsSnapshotRequest {
-        sandbox_id: sandbox_id.to_string(),
-        snapshot_name: name.to_string(),
-        writable: false,
-        execution_fence: read_node_execution_fence(&service.db, sandbox_id)?.map(Into::into),
-    })
-    .await?;
-    Ok(())
-}
-
-/// Resolve the exact target execution metadata on the node for `target`.
-pub(in crate::service) async fn resolve_target_execution(
-    service: &SandboxManagerService,
-    target: EnvironmentReference,
-    source: &ExecutionMetadata,
-) -> Result<ExecutionMetadata, Status> {
-    use crate::service::environment_selection as sel;
-    let boot = sel::compiled_custom_kernel_environment(target).and_then(|e| {
-        source.environment()?;
-        let b = e
-            .cold_boot_execution(source)
-            .ok()?
-            .components()
-            .first()?
-            .clone();
-        e.kernel()
-            .is_none_or(|k| Some(k.sha256) != b.digest)
-            .then_some(b)
-    });
-    let mut node = service.node_manager.lazy();
-    sel::resolve_exact(&mut node, target, boot.as_ref())
-        .await
-        .map(|selected| selected.execution)
-}
-
-fn retire_catalogued_for_service(
-    service: &SandboxManagerService,
-    sandbox_id: &str,
-    artifact: LocalArtifactId,
-) -> Result<Option<std::path::PathBuf>, Status> {
-    let mut lease = match service.local_artifacts.check_out_for_delete(artifact) {
-        Ok(lease) => lease,
-        // Superseded by a newer suspend, or already retired.
-        Err(CheckoutError::NotFound(_)) => return Ok(None),
-        // Another row claims the same bytes, so they aren't identifiably
-        // this checkpoint's. Leave them, as the reaper does, and stay
-        // unretired: a warm start or restore would otherwise load them.
-        Err(error @ CheckoutError::SharedLocalPath { .. }) => {
-            return Err(catalog_conflict(sandbox_id, &error.to_string()));
-        }
-        Err(error) if error.is_in_use() => {
-            return Err(Status::unavailable(format!(
-                "retire checkpoint {artifact}: {error}"
-            )));
-        }
-        Err(error) => {
-            return Err(Status::internal(format!(
-                "retire checkpoint {artifact}: {error}"
-            )));
-        }
-    };
-    // A rename error drops the lease, which returns the row to `ready`.
-    let staged = lease
-        .vacate_to_gc_staging()
-        .map_err(|error| Status::internal(format!("retire checkpoint {artifact}: {error}")))?;
-    lease
-        .commit()
-        .map_err(|error| Status::internal(format!("retire checkpoint {artifact}: {error}")))?;
-    Ok(staged.map(std::path::PathBuf::from))
-}
-
-/// Retire a catalogued or uncatalogued suspend checkpoint using the same
-/// durable staging/garbage moves as `NodeRuntimeUpgradeEffects::retire_checkpoint`,
-/// acquiring `write_gate` itself.
-pub(in crate::service) async fn retire_checkpoint_artifact(
-    service: &SandboxManagerService,
-    sandbox_id: &str,
-    checkpoint_artifact_id: Option<LocalArtifactId>,
-    checkpoint_dir_identity: Option<&str>,
-) -> Result<(), Status> {
-    if checkpoint_artifact_id.is_none() && checkpoint_dir_identity.is_none() {
-        return Ok(());
-    }
-    let artifact = tokio::time::timeout(
-        ARTIFACT_LOCK_WAIT,
-        service
-            .write_gate
-            .lock(sandbox_id, DrainCompatible::CheckpointRetirement),
-    )
-    .await
-    .map_err(|_| {
-        Status::unavailable("the sandbox's artifacts are busy; retirement retries later")
-    })?;
-    retire_checkpoint_artifact_under_guard(
-        service,
-        sandbox_id,
-        &artifact,
-        checkpoint_artifact_id,
-        checkpoint_dir_identity,
-    )
-    .await
-}
-
-/// Retire a catalogued or uncatalogued suspend checkpoint using the same
-/// durable staging/garbage moves as `NodeRuntimeUpgradeEffects::retire_checkpoint`,
-/// reusing an already-held `ArtifactWriteGuard` to avoid self-deadlock.
-pub(in crate::service) async fn retire_checkpoint_artifact_under_guard(
-    service: &SandboxManagerService,
-    sandbox_id: &str,
-    _artifact: &crate::service::write_gate::ArtifactWriteGuard,
-    checkpoint_artifact_id: Option<LocalArtifactId>,
-    checkpoint_dir_identity: Option<&str>,
-) -> Result<(), Status> {
-    if checkpoint_artifact_id.is_none() && checkpoint_dir_identity.is_none() {
-        return Ok(());
-    }
-    let retired = match checkpoint_artifact_id {
-        Some(artifact) => retire_catalogued_for_service(service, sandbox_id, artifact)?,
-        None => {
-            let sandbox_dir = service.cache_root().join(sandbox_id);
-            let checkpoint = canonical_suspend_snapshot_dir(&sandbox_dir);
-            let current = directory_identity(&checkpoint).map_err(|error| {
-                Status::internal(format!("inspect {}: {error}", checkpoint.display()))
-            })?;
-            if current.is_none() || current.as_deref() != checkpoint_dir_identity {
-                return Ok(());
+    /// Retire one catalogued checkpoint through a delete lease, as the reaper
+    /// does, returning where its bytes went. The caller holds the artifact
+    /// lock.
+    fn retire_catalogued(
+        &self,
+        sandbox_id: &str,
+        artifact: LocalArtifactId,
+    ) -> Result<Option<std::path::PathBuf>, Status> {
+        let mut lease = match self.service.local_artifacts.check_out_for_delete(artifact) {
+            Ok(lease) => lease,
+            // Superseded by a newer suspend, or already retired.
+            Err(CheckoutError::NotFound(_)) => return Ok(None),
+            // Another row claims the same bytes, so they aren't identifiably
+            // this checkpoint's. Leave them, as the reaper does, and stay
+            // unretired: a warm start or restore would otherwise load them.
+            Err(error @ CheckoutError::SharedLocalPath { .. }) => {
+                return Err(catalog_conflict(sandbox_id, &error.to_string()));
             }
-            let catalogued = crate::db::read::local_artifacts_at_path(
-                &*service.db_conn()?,
-                sandbox_id,
-                &checkpoint.to_string_lossy(),
-            )
-            .map_err(|error| Status::internal(format!("read checkpoint catalog: {error}")))?;
-            match catalogued.as_slice() {
-                [] => {
-                    let garbage = garbage_suspend_snapshot_dir(&sandbox_dir);
-                    std::fs::create_dir_all(suspend_snapshot_staging_parent_dir(&sandbox_dir))
-                        .and_then(|()| std::fs::rename(&checkpoint, &garbage))
-                        .map_err(|error| {
-                            Status::internal(format!("retire {}: {error}", checkpoint.display()))
-                        })?;
-                    Some(garbage)
-                }
-                [artifact] => retire_catalogued_for_service(service, sandbox_id, *artifact)?,
-                _ => {
-                    return Err(catalog_conflict(
-                        sandbox_id,
-                        &format!("{} catalog rows claim it", catalogued.len()),
-                    ));
-                }
+            Err(error) if error.is_in_use() => {
+                return Err(Status::unavailable(format!(
+                    "retire checkpoint {artifact}: {error}"
+                )));
             }
-        }
-    };
-    if let Some(retired) = retired {
-        drop(
-            crate::service::recovery::staging_cleanup::reclaim_garbage_now(
-                sandbox_id.to_string(),
-                retired,
-                service.node_manager.clone(),
-            ),
-        );
+            Err(error) => {
+                return Err(Status::internal(format!(
+                    "retire checkpoint {artifact}: {error}"
+                )));
+            }
+        };
+        // A rename error drops the lease, which returns the row to `ready`.
+        let staged = lease
+            .vacate_to_gc_staging()
+            .map_err(|error| Status::internal(format!("retire checkpoint {artifact}: {error}")))?;
+        lease
+            .commit()
+            .map_err(|error| Status::internal(format!("retire checkpoint {artifact}: {error}")))?;
+        Ok(staged.map(std::path::PathBuf::from))
     }
-    Ok(())
 }
 
 #[tonic::async_trait]
@@ -506,7 +365,29 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
         // A copy left by an interrupted attempt of this operation predates no
         // boot, but replacing it keeps the copy exactly the current instance.
         self.discard_disk(sandbox_id, name).await?;
-        preserve_disk_without_discard(&self.service, sandbox_id, name).await
+        let metadata = self
+            .service
+            .cache_root()
+            .join(sandbox_id)
+            .join("metadata.json");
+        let bytes = std::fs::read(&metadata).map_err(|error| {
+            Status::failed_precondition(format!("read {}: {error}", metadata.display()))
+        })?;
+        crate::snapshot_scheduler::write_file_atomic(
+            self.preserved_metadata(sandbox_id, name),
+            &bytes,
+        )
+        .map_err(|error| Status::internal(format!("preserve {}: {error}", metadata.display())))?;
+        self.node()
+            .create_btrfs_snapshot(CreateBtrfsSnapshotRequest {
+                sandbox_id: sandbox_id.to_string(),
+                snapshot_name: name.to_string(),
+                writable: false,
+                execution_fence: read_node_execution_fence(&self.service.db, sandbox_id)?
+                    .map(Into::into),
+            })
+            .await?;
+        Ok(())
     }
 
     async fn restore_disk(&self, sandbox_id: &str, name: &str) -> Result<(), Status> {
@@ -566,7 +447,22 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
         target: EnvironmentReference,
         source: &ExecutionMetadata,
     ) -> Result<ExecutionMetadata, Status> {
-        resolve_target_execution(&self.service, target, source).await
+        use crate::service::environment_selection as sel;
+        let boot = sel::compiled_custom_kernel_environment(target).and_then(|e| {
+            source.environment()?;
+            let b = e
+                .cold_boot_execution(source)
+                .ok()?
+                .components()
+                .first()?
+                .clone();
+            e.kernel()
+                .is_none_or(|k| Some(k.sha256) != b.digest)
+                .then_some(b)
+        });
+        sel::resolve_exact(&mut self.node(), target, boot.as_ref())
+            .await
+            .map(|selected| selected.execution)
     }
 
     async fn cold_boot(
@@ -641,28 +537,68 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
     /// lane, and each lane's sweep deletes whatever the immediate reclaim
     /// leaves.
     async fn retire_checkpoint(&self, record: &RuntimeUpgradeRecord) -> Result<(), Status> {
-        retire_checkpoint_artifact(
-            &self.service,
-            &record.sandbox_id,
-            record.checkpoint_artifact_id,
-            record.checkpoint_dir_identity.as_deref(),
+        if record.checkpoint_artifact_id.is_none() && record.checkpoint_dir_identity.is_none() {
+            return Ok(());
+        }
+        // Excludes suspend publication, restore staging and the reaper, as the
+        // reaper's own deletions do.
+        let _artifact = tokio::time::timeout(
+            ARTIFACT_LOCK_WAIT,
+            self.service
+                .write_gate
+                .lock(&record.sandbox_id, DrainCompatible::CheckpointRetirement),
         )
         .await
+        .map_err(|_| {
+            Status::unavailable("the sandbox's artifacts are busy; retirement retries later")
+        })?;
+        let retired = match record.checkpoint_artifact_id {
+            Some(artifact) => self.retire_catalogued(&record.sandbox_id, artifact)?,
+            None => {
+                let sandbox_dir = self.service.cache_root().join(&record.sandbox_id);
+                let checkpoint = canonical_suspend_snapshot_dir(&sandbox_dir);
+                let current = directory_identity(&checkpoint).map_err(|error| {
+                    Status::internal(format!("inspect {}: {error}", checkpoint.display()))
+                })?;
+                if current.is_none() || current != record.checkpoint_dir_identity {
+                    return Ok(());
+                }
+                // The directory the upgrade saw. Catalogued since, it is
+                // retired through its catalog row, never behind it.
+                let catalogued = crate::db::read::local_artifacts_at_path(
+                    &*self.service.db_conn()?,
+                    &record.sandbox_id,
+                    &checkpoint.to_string_lossy(),
+                )
+                .map_err(|error| Status::internal(format!("read checkpoint catalog: {error}")))?;
+                match catalogued.as_slice() {
+                    [] => {
+                        let garbage = garbage_suspend_snapshot_dir(&sandbox_dir);
+                        std::fs::create_dir_all(suspend_snapshot_staging_parent_dir(&sandbox_dir))
+                            .and_then(|()| std::fs::rename(&checkpoint, &garbage))
+                            .map_err(|error| {
+                                Status::internal(format!(
+                                    "retire {}: {error}",
+                                    checkpoint.display()
+                                ))
+                            })?;
+                        Some(garbage)
+                    }
+                    [artifact] => self.retire_catalogued(&record.sandbox_id, *artifact)?,
+                    _ => {
+                        return Err(catalog_conflict(
+                            &record.sandbox_id,
+                            &format!("{} catalog rows claim it", catalogued.len()),
+                        ));
+                    }
+                }
+            }
+        };
+        if let Some(retired) = retired {
+            self.reclaim(&record.sandbox_id, retired);
+        }
+        Ok(())
     }
-}
-
-/// Internal snapshot name for a restore-upgrade pre-write backup copy.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation names pre-write backup snapshots in a later change"
-    )
-)]
-pub(in crate::service) fn backup_snapshot_name(
-    attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
-) -> String {
-    format!("d-operation-restore-upgrade-{attempt_id}")
 }
 
 #[cfg(test)]

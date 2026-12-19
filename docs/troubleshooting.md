@@ -171,11 +171,16 @@ space-sbxmgr delete <sandbox-uuid> --discard-retained-filesystem \
 
 The command takes the sandbox's full UUID and runs as root or as an account
 sandbox-manager grants its local operator role; a service account, such as
-node-api's, is refused. It's refused for every sandbox that isn't quarantined
-(or failed) with one of those two failure reasons, and for a sandbox that
-isn't on the node. The command reads the sandbox's state and failure reason
-before it sends anything, and sandbox-manager checks them again under the
-sandbox's cleanup lock. It also refuses while a capture could still finish:
+node-api's, is refused. It applies to a sandbox quarantined or failed with one
+of those suspend retention failure reasons, a row marked with
+`restore_upgrade_retained_backup`, or a non-suspending sandbox that still holds
+an unretired restore-upgrade backup on disk, and is refused for every other
+sandbox or for a sandbox that isn't on the node. Note that discarding removes
+the entire sandbox and its filesystem, not just the restore-upgrade backup.
+The command reads the sandbox's state and failure reason over a single
+non-redialing connection before it sends anything, and sandbox-manager checks
+them again under the sandbox's cleanup lock. It also refuses while a capture
+could still finish:
 while the sandbox's suspend attempt is inside its six-hour window, while a
 backup of its artifacts is being admitted or its upload is pending, running
 or cancelling, and while its runtime is live or its liveness can't be read.
