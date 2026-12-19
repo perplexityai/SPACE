@@ -195,7 +195,7 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
     // Mixed-version rollback safety: a pre-discard server does not recognize
     // `restore_upgrade_retained_backup` and never emits the capability header,
     // so headerless precheck refuses those rows while server-confirmed responses
-    // accept both reason-only restore-upgrade rows and disk-only Suspended rows.
+    // accept only Quarantined/Failed rows carrying the marker.
     for restore_upgrade_reason in [
         Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
         Some("restore_upgrade_retained_backup: cold boot failed"),
@@ -225,8 +225,15 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
         )
         .unwrap();
     }
-    discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).unwrap();
+    assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).is_err());
     assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), false).is_err());
+    assert!(
+        discard_precheck(
+            &sandbox(SandboxLifecycleState::Quarantined, Some("pause_failed")),
+            true,
+        )
+        .is_err()
+    );
     for (case, info) in [
         (
             "a stopped sandbox",

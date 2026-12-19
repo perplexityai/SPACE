@@ -42,7 +42,6 @@ pub(super) struct ActivationCleanupGuard {
     interrupted_reason_code: SandboxQuarantineReasonCode,
     interrupted_reason: &'static str,
     failure_reason: Option<String>,
-    retain_backup_reason: bool,
 }
 
 impl ActivationCleanupGuard {
@@ -66,23 +65,7 @@ impl ActivationCleanupGuard {
             interrupted_reason_code,
             interrupted_reason,
             failure_reason: None,
-            retain_backup_reason: false,
         }
-    }
-
-    /// Mark this activation as holding an unretired restore-upgrade backup so
-    /// any failure or drop records
-    /// [`pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP`] on the
-    /// quarantined row and classifies it as `RetainedFilesystemOnlyCopy`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "cold-boot restore activation arms backup retention in a later change"
-        )
-    )]
-    pub(super) fn arm_retained_backup_reason(&mut self) {
-        self.retain_backup_reason = true;
     }
 
     pub(super) fn update_runtime_label(&mut self, runtime_label: SandboxRuntimeLabel) {
@@ -100,31 +83,13 @@ impl ActivationCleanupGuard {
         self.in_flight = Some(in_flight);
     }
 
-    fn format_cleanup_reason(&self, raw_reason: String) -> String {
-        if self.retain_backup_reason
-            && !pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(Some(
-                raw_reason.as_str(),
-            ))
-        {
-            let prefix = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
-            if raw_reason.is_empty() {
-                prefix.to_string()
-            } else {
-                format!("{prefix}: {raw_reason}")
-            }
-        } else {
-            raw_reason
-        }
-    }
-
     pub(super) fn cleanup(mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            let reason = self.format_cleanup_reason(self.interrupted_reason.to_string());
             cleanup(
                 self.runtime_label.clone(),
                 self.permit.take(),
                 self.interrupted_reason_code,
-                reason,
+                self.interrupted_reason.to_string(),
             );
         }
     }
@@ -136,12 +101,11 @@ impl ActivationCleanupGuard {
     ) {
         self.mark_permit_failed();
         if let Some(cleanup) = self.cleanup.take() {
-            let reason = self.format_cleanup_reason(reason.into());
             cleanup(
                 self.runtime_label.clone(),
                 self.permit.take(),
                 reason_code,
-                reason,
+                reason.into(),
             );
         }
     }
@@ -189,11 +153,10 @@ impl Drop for ActivationCleanupGuard {
         // Persist cleanup before Rust drops the owned permit and admits another
         // activation onto a node that still has this activation's runtime.
         if let Some(cleanup) = self.cleanup.take() {
-            let raw_reason = self
+            let reason = self
                 .failure_reason
                 .take()
                 .unwrap_or_else(|| self.interrupted_reason.to_string());
-            let reason = self.format_cleanup_reason(raw_reason);
             cleanup(
                 self.runtime_label.clone(),
                 self.permit.take(),

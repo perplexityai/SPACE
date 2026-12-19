@@ -1,6 +1,6 @@
 //! Proof tests for restore-upgrade backup scan guards (eviction, drain,
-//! cross-node orphan reclaim), DB/recovery retention markers, unreadable
-//! snapshot dirs, and ordinary vs operator discard delete.
+//! cross-node orphan reclaim), DB retention-marker readers, unreadable
+//! snapshot dirs, State header confirmation, and ordinary vs operator discard delete.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -11,15 +11,13 @@ use pplx_space_node_mgr_client::proto::{CleanupSandboxRequest, CleanupSandboxRes
 use pplx_space_sandbox_model::{
     ExecutionGeneration, SandboxActivationAttemptId as AttemptId,
     SandboxCleanupEpisodeId as EpisodeId, SandboxId, SandboxQuarantineReasonCode as ReasonCode,
-    SandboxRuntimeLabel,
 };
 use pplx_space_sbx_mgr_client as client;
 use pplx_space_snapshot_model::LocalArtifactId;
 use tonic::{Code, Status};
 
 use crate::db::{
-    self, ActivationKind, ActivationRouteAdmission, QuarantinedEvictionClaim,
-    SUSPEND_CAPTURE_UNRESOLVED, SandboxEraseSafety as EraseSafety,
+    self, QuarantinedEvictionClaim, SUSPEND_CAPTURE_UNRESOLVED, SandboxEraseSafety as EraseSafety,
 };
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::proto::{DeleteRequest, StateRequest};
@@ -29,8 +27,6 @@ use crate::service::eviction::{
     EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX, SnapshotDrainHold,
     has_unretired_restore_upgrade_backup, is_unrecorded_user_snapshot,
 };
-use crate::service::recovery::CleanupRecoveryAuthority;
-use crate::service::start_support::ActivationCleanupGuard;
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
 use crate::state::SandboxState;
 
@@ -105,34 +101,12 @@ impl H {
             .execute(sql, [&self.artifact.to_string()])
             .unwrap();
     }
-    fn begin(&self, kind: ActivationKind, attempt: AttemptId, armed: bool) -> EpisodeId {
-        let db = self.svc.db_conn().unwrap();
-        let adm = ActivationRouteAdmission {
-            restore_upgrade: armed,
-            ..Default::default()
-        };
-        let eg = ExecutionGeneration::new(1).ok();
-        let r = db::begin_activation_with_route_evidence(
-            &db,
-            &self.id,
-            SandboxState::Suspended,
-            kind,
-            eg,
-            Some(attempt),
-            adm,
-        );
-        r.unwrap().unwrap().id
-    }
-    fn quarantine(&self, ep: EpisodeId, code: ReasonCode, msg: &str) {
-        let db = self.svc.db_conn().unwrap();
-        let ok =
-            db::request_and_quarantine_cleanup_episode_for_job(&db, &self.id, ep, code, msg, None);
-        assert!(ok.unwrap());
-    }
-    fn complete_ep(&self, ep: EpisodeId) {
-        let db = self.svc.db_conn().unwrap();
-        db::complete_cleanup_episode_for_job(&db, &self.id, ep, None)
+    fn seed_terminal(&self, state: &str, failure_reason: Option<&str>) {
+        let sql = "UPDATE sandboxes SET state = ?1, cleanup_state = NULL, failure_reason = ?2 WHERE id = ?3";
+        self.svc
+            .db_conn()
             .unwrap()
+            .execute(sql, db::fixture::params![state, failure_reason, &self.id])
             .unwrap();
     }
     async fn state_hdr(&self, opt_in: bool) -> Result<bool, Status> {
@@ -146,9 +120,9 @@ impl H {
             self.svc.state(req).await?.metadata(),
         ))
     }
-    fn assert_retained(&self) {
+    fn assert_retained(&self, expected_state: SandboxState) {
         let r = self.row();
-        assert_eq!(r.state, SandboxState::Quarantined.into());
+        assert_eq!(r.state, expected_state.into());
         assert_eq!(r.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
         let p = client::RESTORE_UPGRADE_RETAINED_BACKUP;
         assert!(
@@ -197,26 +171,7 @@ async fn restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     h.mark_backed_up();
     let (backup, backup_dir) = h.backup(attempt);
 
-    // 1. Guard arming prefixes interruption reason with retained-backup marker.
-    let recorded = Arc::new(Mutex::new(None::<String>));
-    let slot = Arc::clone(&recorded);
-    let label = SandboxRuntimeLabel::from_sandbox_id(h.id.parse().unwrap());
-    let mut guard = ActivationCleanupGuard::with_interruption_reason(
-        label,
-        ReasonCode::ColdActivationInterrupted,
-        "interrupted restore-upgrade",
-        move |_, _, _, r| *slot.lock().unwrap() = Some(r),
-    );
-    guard.arm_retained_backup_reason();
-    let _ = guard.failure(Status::internal("injected E1 launch failure"));
-    drop(guard);
-    let reason = recorded.lock().unwrap().clone().unwrap();
-    assert!(
-        reason.starts_with(client::RESTORE_UPGRADE_RETAINED_BACKUP),
-        "{reason}"
-    );
-
-    // 2. Suspended row with backup: eviction refuses via snapshot scan with disk-only guidance,
+    // 1. Suspended row with backup: eviction refuses via snapshot scan with disk-only guidance,
     //    while State and ordinary Delete perform no snapshots/ I/O.
     let sus = H::new();
     sus.mark_backed_up();
@@ -232,15 +187,14 @@ async fn restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     sus.del(None).await.unwrap();
     assert!(sus.svc.lookup_sandbox(&sus.id).is_err());
 
-    // 3. Quarantined row: DB-backed State header, store + service eviction, UUID/symlink/GC,
-    //    drain hold, ordinary Delete refusal, and operator discard.
-    let ep = h.begin(ActivationKind::ColdStart, attempt, true);
-    h.quarantine(
-        ep,
-        ReasonCode::ColdActivationFirecrackerLaunchFailed,
-        &reason,
+    // 2. Quarantined row with restore-upgrade marker: DB-backed State header, store + service
+    //    eviction, UUID/symlink/GC checks, drain hold, ordinary Delete refusal, and discard.
+    let reason = format!(
+        "{}: cold boot failed",
+        client::RESTORE_UPGRADE_RETAINED_BACKUP
     );
-    h.assert_retained();
+    h.seed_terminal("quarantined", Some(&reason));
+    h.assert_retained(SandboxState::Quarantined);
     assert!(!h.state_hdr(false).await.unwrap() && h.state_hdr(true).await.unwrap());
     let db = h.svc.db_conn().unwrap();
     let claim = db::claim_quarantined_sandbox_for_eviction(&db, &h.id, "t").unwrap();
@@ -302,74 +256,69 @@ async fn restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
 }
 
 #[tokio::test]
-async fn restore_upgrade_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
+async fn restore_upgrade_marker_readers_and_unreadable_snapshots() {
     let (fp, unav) = (Code::FailedPrecondition, Code::Unavailable);
     let marker = client::RESTORE_UPGRADE_RETAINED_BACKUP;
-    let code = ReasonCode::ColdActivationInterrupted;
 
-    let (h, attempt) = (H::new(), AttemptId::new());
-    let (_, backup_dir) = h.backup(attempt);
-    let ep = h.begin(ActivationKind::ColdStart, attempt, true);
-    let auth = CleanupRecoveryAuthority::Startup;
-    let targets = SandboxManagerService::recover_required_cleanup_targets(&h.svc.db, auth).unwrap();
-    assert!(targets.iter().any(|t| {
-        t.sandbox_id.to_string() == h.id && t.cleanup_id == Some(ep) && t.keep_filesystem
-    }));
-    h.complete_ep(ep);
-    h.assert_retained();
-    let hu = h.row().updated_at;
-    h.evict_retained(EvictionClaim::Quarantined, Some(&hu))
-        .await;
-    intact(&backup_dir);
-
-    // Row-only Restore completion preserves retention + unrecorded-snapshot drain hold.
+    // 1. Row-only marker (no on-disk backup) preserves retention on Failed and Quarantined,
+    //    and unrecorded user snapshot drain hold stays distinct.
     let h2 = H::new();
-    let ep2 = h2.begin(ActivationKind::Restore, AttemptId::new(), true);
-    {
-        let db = h2.svc.db_conn().unwrap();
-        db::request_cleanup_episode(&db, &h2.id, ep2, code, "restore-upgrade interrupted").unwrap();
-    }
-    h2.complete_ep(ep2);
-    h2.assert_retained();
+    h2.seed_terminal("failed", Some(&format!("{marker}: interrupted")));
+    h2.assert_retained(SandboxState::Failed);
     assert!(h2.state_hdr(true).await.unwrap());
     assert_eq!(h2.svc.snapshot_drain_hold(&h2.id).unwrap(), None);
     std::fs::create_dir_all(h2.snaps().join("d-manual-unrecorded")).unwrap();
     let hold2 = h2.svc.snapshot_drain_hold(&h2.id).unwrap();
     assert_eq!(hold2, Some(SnapshotDrainHold::UnrecordedUserSnapshots));
-    let u2 = h2.row().updated_at;
-    h2.evict_retained(EvictionClaim::Quarantined, Some(&u2))
-        .await;
+    let del_err = h2.del(None).await.unwrap_err();
+    assert!(client::is_retained_filesystem_only_copy_status(&del_err));
+    h2.del(Some("operator-discard")).await.unwrap();
 
-    for (armed, expect_prefix) in [(true, true), (false, false)] {
+    // 2. Restore-upgrade marker vs legacy suspend sentinel: State opt-in header matches only
+    //    restore-upgrade rows, never legacy suspend sentinels, even when snapshots/ is corrupt.
+    for (reason, expect_hdr) in [
+        (format!("{marker}: {SUSPEND_CAPTURE_UNRESOLVED}"), true),
+        (SUSPEND_CAPTURE_UNRESOLVED.to_string(), false),
+    ] {
         let h = H::new();
-        let ep = h.begin(ActivationKind::ColdStart, AttemptId::new(), armed);
-        h.quarantine(ep, code, SUSPEND_CAPTURE_UNRESOLVED);
-        let reason = h.row().failure_reason.unwrap();
-        assert_eq!(reason.starts_with(marker), expect_prefix, "{reason}");
-        assert!(reason.contains(SUSPEND_CAPTURE_UNRESOLVED), "{reason}");
+        h.seed_terminal("quarantined", Some(&reason));
         h.corrupt_snaps();
-        assert_eq!(h.state_hdr(true).await.unwrap(), expect_prefix);
+        assert_eq!(h.state_hdr(true).await.unwrap(), expect_hdr);
         h.del(Some("operator-discard")).await.unwrap();
+    }
+    // Old (origin/main) vs new (PR 1) retention reader parity and divergence:
+    // both classify the two legacy suspend sentinels as retained, while only
+    // the new reader recognizes `restore_upgrade_retained_backup` (old reads Safe,
+    // which is why PR 1 ships reader-only with zero writers).
+    for legacy in [
+        db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+        SUSPEND_CAPTURE_UNRESOLVED,
+    ] {
+        assert!(client::legacy_suspend_evidence_requires_retention(Some(
+            legacy
+        )));
+        assert!(client::suspend_evidence_requires_retention(Some(legacy)));
     }
     for s in ["", "; detail", ": detail"] {
         let v = format!("{marker}{s}");
+        assert!(!client::legacy_suspend_evidence_requires_retention(Some(
+            &v
+        )));
         assert!(client::suspend_evidence_requires_retention(Some(&v)));
     }
+    assert!(!client::is_restore_upgrade_retained_backup_reason(Some(
+        "restore_upgrade_retained_backup_extra"
+    )));
 
+    // 3. Suspending row with corrupt snapshots/ still refuses with SuspendPublicationPending.
     let pending = H::new();
     pending.corrupt_snaps();
-    let sql = "UPDATE sandboxes SET state = 'suspending', failure_reason = NULL WHERE id = ?1";
-    pending
-        .svc
-        .db_conn()
-        .unwrap()
-        .execute(sql, [&pending.id])
-        .unwrap();
+    pending.seed_terminal("suspending", None);
     let pe = pending.del(None).await.unwrap_err();
     assert!(client::is_suspend_publication_pending_status(&pe));
     assert_eq!(pending.del_code(Some("operator-discard")).await, fp);
 
-    // Safe row: State/Delete do no snapshots/ I/O; eviction fails closed on unreadable dir.
+    // 4. Safe row: State/Delete do no snapshots/ I/O; eviction fails closed on unreadable dir.
     let safe = H::new();
     safe.mark_backed_up();
     safe.corrupt_snaps();
@@ -379,7 +328,7 @@ async fn restore_upgrade_crash_recovery_unsafe_quarantine_and_unreadable_snapsho
     safe.del(None).await.unwrap();
     assert!(safe.svc.lookup_sandbox(&safe.id).is_err());
 
-    // Mixed-version undecodable row: ordinary State degrades, opt-in check fails closed.
+    // 5. Mixed-version undecodable row: ordinary State degrades, opt-in check fails closed.
     let newer = H::new();
     let ndb = newer.svc.db_conn().unwrap();
     db::test_fixtures::other_release::newer_worker_state_under_cleanup(&ndb, &newer.id);
@@ -387,10 +336,10 @@ async fn restore_upgrade_crash_recovery_unsafe_quarantine_and_unreadable_snapsho
     assert!(!newer.state_hdr(false).await.unwrap());
     assert_eq!(newer.state_hdr(true).await.unwrap_err().code(), unav);
 
-    // Orphaned backup without SQLite row refuses discard and dispatches no cleanup.
+    // 6. Orphaned backup without SQLite row refuses discard and dispatches no cleanup.
     let orphan = H::new();
     *orphan.svc.cleanup_executor.cache_dir.lock().unwrap() = Some(orphan.cache.clone());
-    let (_, orphan_dir) = orphan.backup(attempt);
+    let (_, orphan_dir) = orphan.backup(AttemptId::new());
     db::delete_sandbox(&orphan.svc.db_conn().unwrap(), &orphan.id).unwrap();
     let adm = orphan
         .svc

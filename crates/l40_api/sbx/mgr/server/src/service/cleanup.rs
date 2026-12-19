@@ -185,7 +185,7 @@ impl CleanupAdmissionError {
                  delete applies only to a row quarantined or failed with {}, {}, or {}",
                 crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
                 crate::db::SUSPEND_CAPTURE_UNRESOLVED,
-                crate::db::RESTORE_UPGRADE_RETAINED_BACKUP,
+                pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP,
             )),
             Self::DiscardCaptureUnfinished { sandbox_id, reason } => {
                 Status::failed_precondition(format!(

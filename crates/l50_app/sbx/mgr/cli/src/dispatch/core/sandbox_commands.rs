@@ -388,7 +388,8 @@ async fn handle_discard_delete(id: Option<SandboxSelector>, blocking: bool, reas
 
 /// A discard applies only to a sandbox quarantined or failed with one of the
 /// two legacy suspend retention sentinels (which every older server's ordinary
-/// delete also refuses), or to a sandbox whose single-sandbox `State` response
+/// delete also refuses), or to a quarantined/failed sandbox carrying
+/// `restore_upgrade_retained_backup` whose single-sandbox `State` response
 /// carries the server-proven `x-space-retained-restore-upgrade-backup` header
 /// (proving the connected server enforces `restore_upgrade_retained_backup`;
 /// older servers never emit this header).
@@ -400,15 +401,19 @@ fn discard_precheck(
     let lifecycle = sandbox
         .lifecycle
         .and_then(|value| SandboxLifecycleState::try_from(value).ok());
-    let held_by_legacy_reason = matches!(
+    let is_retained_terminal = matches!(
         lifecycle,
         Some(SandboxLifecycleState::Quarantined | SandboxLifecycleState::Failed)
-    )
+    );
+    let held_by_legacy_reason = is_retained_terminal
         && pplx_space_sbx_mgr_client::legacy_suspend_evidence_requires_retention(
             sandbox.failure_reason.as_deref(),
         );
-    let held_by_server_confirmed_restore_upgrade = server_confirms_restore_upgrade_retention
-        && lifecycle.is_some_and(|state| state != SandboxLifecycleState::Unspecified);
+    let held_by_server_confirmed_restore_upgrade = is_retained_terminal
+        && server_confirms_restore_upgrade_retention
+        && pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(
+            sandbox.failure_reason.as_deref(),
+        );
     if held_by_legacy_reason || held_by_server_confirmed_restore_upgrade {
         return Ok(());
     }
