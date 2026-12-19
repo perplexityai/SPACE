@@ -60,8 +60,9 @@ def test_infra_error_with_no_evidence_sandbox_exports_the_one_its_failure_names(
 
 def test_named_forms_and_case_are_canonical():
     upper = BUILD_VM.upper()
-    lines = [result("s", "fail", f"sandbox {upper} gone; sandbox_id={WORKER}; sbx_{BUILD_VM}", {})]
-    assert telemetry.failed_sandboxes(lines) == {"s": [BUILD_VM, WORKER]}
+    prefixed = "01a285f0-207f-74d6-a492-d22e8be06c5d"
+    lines = [result("s", "fail", f"sandbox {upper} gone; sandbox_id={WORKER}; sbx_{prefixed}", {})]
+    assert telemetry.failed_sandboxes(lines) == {"s": [BUILD_VM, WORKER, prefixed]}
 
 
 def test_passing_scenario_summary_is_not_read():
