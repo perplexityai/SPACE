@@ -182,13 +182,16 @@ fn a_name_that_isnt_utf8_is_left_out() {
     write_snapshot_dir(&snapshots, replaced, Contents::Complete);
     write_snapshot_dir(&snapshots, UNRECORDED, Contents::Complete);
 
-    let found = crate::service::eviction::unrecorded_snapshots(
+    let found = crate::service::eviction::inspect_eviction_snapshots(
         &snapshots,
-        &std::collections::HashSet::new(),
+        Some(&std::collections::HashSet::new()),
     )
     .unwrap();
 
-    assert_eq!(found, vec![UNRECORDED.to_string(), replaced.to_string()]);
+    assert_eq!(
+        found,
+        (None, vec![UNRECORDED.to_string(), replaced.to_string()])
+    );
 }
 
 impl Fixture {
