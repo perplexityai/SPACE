@@ -28,11 +28,15 @@ impl ReceiveRoot {
     /// snapshot, which `btrfs receive` rejects. When the receive fails and the
     /// staged stream is one, receive its complete stream instead. Returns the
     /// offset received from when it salvaged one.
+    ///
+    /// `parent` is what the staged stream's first command names, matched to a
+    /// template by the caller; every stream received here must name it too.
     pub(in crate::service) fn receive_staged(
         &self,
+        parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<u64>, Status> {
-        let failure = match self.receive(self.stream()?, cancel) {
+        let failure = match self.receive(self.stream()?, parent, cancel) {
             Ok(()) => return Ok(None),
             Err(status)
                 if matches!(
@@ -57,7 +61,7 @@ impl ReceiveRoot {
             Some(offset) if offset > 0 => {
                 use std::io::{Seek, SeekFrom};
                 stream.seek(SeekFrom::Start(offset)).map_err(error)?;
-                self.receive(stream, cancel)?;
+                self.receive(stream, parent, cancel)?;
                 Ok(Some(offset))
             }
             _ => Err(failure),
@@ -67,10 +71,11 @@ impl ReceiveRoot {
     pub(in crate::service) fn receive(
         &self,
         stream: File,
+        parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), Status> {
         let deadline = std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
-        let stream = ValidatedStream::prepare(&self.directory, &stream, cancel, deadline)?;
+        let stream = ValidatedStream::prepare(&self.directory, &stream, parent, cancel, deadline)?;
         self.receive_validated(stream, cancel)
     }
 
@@ -134,6 +139,7 @@ impl ValidatedStream {
     fn prepare(
         directory: &File,
         mut source: &File,
+        parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
         deadline: std::time::Instant,
     ) -> Result<Self, Status> {
@@ -183,7 +189,7 @@ impl ValidatedStream {
         stream
             .seek(std::io::SeekFrom::Start(offset))
             .map_err(error)?;
-        let mut framing = SendStreamFraming::new();
+        let mut framing = SendStreamFraming::expecting_parent(parent);
         let mut buffer = [0_u8; 128 * 1024];
         loop {
             check_budget()?;
@@ -211,6 +217,7 @@ impl ValidatedStream {
     fn prepare(
         _directory: &File,
         _source: &File,
+        _parent: Option<uuid::Uuid>,
         _cancel: Option<&CancellationToken>,
         _deadline: std::time::Instant,
     ) -> Result<Self, Status> {

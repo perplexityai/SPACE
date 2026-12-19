@@ -108,7 +108,8 @@ fn only_v1_commands_are_accepted_even_under_a_v1_header() {
                 header[6..10].copy_from_slice(&crc.to_le_bytes());
                 stream.extend(header);
             }
-            let accepted = version == 1 && matches!(cmd, 1 | 22);
+            // The first command must also start the stream's one subvolume.
+            let accepted = version == 1 && cmd == 1;
             assert_eq!(
                 check(&[&stream]).is_ok(),
                 accepted,
@@ -302,27 +303,53 @@ type Command<'a> = (u16, &'a [(u16, &'a [u8])]);
 
 /// One stream of `commands`, each with its CRC, followed by `END`.
 fn stream_of(commands: &[Command<'_>]) -> Vec<u8> {
-    let end: Command<'_> = (END_COMMAND, &[]);
+    let payloads: Vec<(u16, Vec<u8>)> = commands
+        .iter()
+        .map(|(cmd, attrs)| (*cmd, encode(attrs)))
+        .collect();
+    let payloads: Vec<(u16, &[u8])> = payloads
+        .iter()
+        .map(|(cmd, payload)| (*cmd, payload.as_slice()))
+        .collect();
+    stream_of_payloads(&payloads)
+}
+
+fn encode(attrs: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (attr, value) in attrs {
+        payload.extend(attr.to_le_bytes());
+        payload.extend(u16::try_from(value.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(value);
+    }
+    payload
+}
+
+/// One stream of commands with the given raw payloads, then `END`.
+fn stream_of_payloads(commands: &[(u16, &[u8])]) -> Vec<u8> {
     let mut stream = MAGIC.to_vec();
     stream.extend(1_u32.to_le_bytes());
-    for (cmd, attrs) in commands.iter().chain(std::iter::once(&end)) {
-        let mut payload = Vec::new();
-        for (attr, value) in *attrs {
-            payload.extend(attr.to_le_bytes());
-            payload.extend(u16::try_from(value.len()).unwrap().to_le_bytes());
-            payload.extend_from_slice(value);
-        }
+    for (cmd, payload) in commands
+        .iter()
+        .chain(std::iter::once(&(END_COMMAND, &[][..])))
+    {
         let mut header = [0_u8; 10];
         header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
         header[4..6].copy_from_slice(&cmd.to_le_bytes());
         let mut digest = CRC32C.digest();
         digest.update(&header);
-        digest.update(&payload);
+        digest.update(payload);
         header[6..10].copy_from_slice(&digest.finalize().to_le_bytes());
         stream.extend(header);
-        stream.extend(payload);
+        stream.extend_from_slice(payload);
     }
     stream
+}
+
+fn check_expecting(parent: Option<&[u8]>, stream: &[u8]) -> Result<(), FramingError> {
+    let parent = parent.map(|parent| uuid::Uuid::from_slice(parent).unwrap());
+    let mut framing = SendStreamFraming::expecting_parent(parent);
+    framing.feed(stream)?;
+    framing.finish()
 }
 
 const OWN: &[u8] = &[1; 16];
@@ -398,12 +425,6 @@ fn a_clone_from_another_subvolume_is_rejected() {
         SNAPSHOT,
         (CLONE_COMMAND, &[(CLONE_PATH_ATTR, b"rootfs.ext4")])
     ]));
-    // Only the first command names the parent.
-    assert!(rejected(&[
-        SNAPSHOT,
-        (SNAPSHOT_COMMAND, &[(1, OTHER), (CLONE_UUID_ATTR, OTHER)]),
-        (CLONE_COMMAND, &clone_from(OTHER, b"rootfs.ext4")),
-    ]));
 }
 
 #[test]
@@ -427,4 +448,134 @@ fn a_clone_path_leaving_the_parent_is_rejected() {
         check(&[&unnamed]),
         Err(FramingError::ClonePath { .. })
     ));
+}
+
+#[test]
+fn later_v1_commands_are_accepted() {
+    assert_eq!(check(&[&stream_of(&[SUBVOL, (22, &[])])]), Ok(()));
+    assert!(matches!(
+        check(&[&stream_of(&[SUBVOL, (23, &[])])]),
+        Err(FramingError::Command { cmd: 23, .. })
+    ));
+}
+
+#[test]
+fn a_repeated_or_malformed_attribute_is_rejected() {
+    let attributes = |commands: &[Command<'_>]| {
+        matches!(
+            check(&[&stream_of(commands)]),
+            Err(FramingError::Attributes { .. })
+        )
+    };
+    // The receiver takes the last of a repeated attribute.
+    assert!(attributes(&[(
+        SNAPSHOT_COMMAND,
+        &[
+            (15, b"subvol"),
+            (CLONE_UUID_ATTR, PARENT),
+            (CLONE_UUID_ATTR, OTHER)
+        ]
+    )]));
+    assert!(attributes(&[
+        SNAPSHOT,
+        (
+            CLONE_COMMAND,
+            &[
+                (CLONE_UUID_ATTR, PARENT),
+                (CLONE_PATH_ATTR, b"rootfs.ext4"),
+                (CLONE_PATH_ATTR, b"../rootfs.ext4")
+            ]
+        )
+    ]));
+    // A SNAPSHOT without a parent, or with one of the wrong size.
+    assert!(attributes(&[(SNAPSHOT_COMMAND, &[(15, b"subvol")])]));
+    assert!(attributes(&[(
+        SNAPSHOT_COMMAND,
+        &[(15, b"subvol"), (CLONE_UUID_ATTR, &[7; 15])]
+    )]));
+    // Bytes after the last attribute that do not form one.
+    let mut payload = encode(SNAPSHOT.1);
+    payload.extend_from_slice(&[CLONE_UUID_ATTR as u8, 0, 16]);
+    assert!(matches!(
+        check(&[&stream_of_payloads(&[(SNAPSHOT_COMMAND, &payload)])]),
+        Err(FramingError::Attributes { .. })
+    ));
+    // The parent lookup the receiver is prepared with reads it the same way.
+    let repeated = stream_starting_with(
+        SNAPSHOT_COMMAND,
+        &[
+            (15, b"subvol"),
+            (CLONE_UUID_ATTR, PARENT),
+            (CLONE_UUID_ATTR, OTHER),
+        ],
+    );
+    incremental_parent_uuid(&std::fs::File::open(repeated.path()).unwrap()).unwrap_err();
+}
+
+#[test]
+fn only_one_initial_subvol_or_snapshot_is_accepted() {
+    let subvolume = |commands: &[Command<'_>]| {
+        matches!(
+            check(&[&stream_of(commands)]),
+            Err(FramingError::Subvolume { .. })
+        )
+    };
+    // The receiver starts another subvolume at a later SNAPSHOT or SUBVOL.
+    assert!(subvolume(&[
+        SNAPSHOT,
+        (
+            SNAPSHOT_COMMAND,
+            &[(15, b"other"), (CLONE_UUID_ATTR, OTHER)]
+        )
+    ]));
+    assert!(subvolume(&[SNAPSHOT, SUBVOL]));
+    assert!(subvolume(&[SUBVOL, SNAPSHOT]));
+    // The first command starts the stream's subvolume.
+    assert!(subvolume(&[(3, &[(15, b"file")])]));
+    assert!(subvolume(&[(3, &[(15, b"file")]), SNAPSHOT]));
+}
+
+#[test]
+fn a_receive_prepared_for_a_parent_accepts_only_streams_naming_it() {
+    let incremental = stream_of(&[
+        SNAPSHOT,
+        (CLONE_COMMAND, &clone_from(PARENT, b"rootfs.ext4")),
+    ]);
+    let full = stream_of(&[SUBVOL]);
+    assert_eq!(check_expecting(Some(PARENT), &incremental), Ok(()));
+    assert!(matches!(
+        check_expecting(Some(OTHER), &incremental),
+        Err(FramingError::Parent { .. })
+    ));
+    assert!(matches!(
+        check_expecting(None, &incremental),
+        Err(FramingError::Parent { .. })
+    ));
+    assert_eq!(check_expecting(None, &full), Ok(()));
+    assert!(matches!(
+        check_expecting(Some(PARENT), &full),
+        Err(FramingError::Parent { .. })
+    ));
+}
+
+/// A restarted send's salvage receives the complete stream that follows the
+/// partial one. It must name the parent the receive was prepared for.
+#[test]
+fn a_salvaged_stream_must_name_the_prepared_parent() {
+    let prepared = stream_of(&[SNAPSHOT, (3, &[(15, b"rootfs.ext4")])]);
+    let other = stream_of(&[
+        (
+            SNAPSHOT_COMMAND,
+            &[(15, b"subvol"), (CLONE_UUID_ATTR, OTHER)],
+        ),
+        (3, &[(15, b"rootfs.ext4")]),
+    ]);
+    let cut = prepared.len() - 4;
+    let file = [&prepared[..cut], &other].concat();
+    assert_eq!(salvage(&file), Some(cut as u64));
+    assert!(matches!(
+        check_expecting(Some(PARENT), &file[cut..]),
+        Err(FramingError::Parent { .. })
+    ));
+    assert_eq!(check_expecting(Some(OTHER), &file[cut..]), Ok(()));
 }

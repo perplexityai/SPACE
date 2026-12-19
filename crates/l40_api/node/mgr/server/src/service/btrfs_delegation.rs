@@ -1258,7 +1258,7 @@ impl NodeManagerService {
     ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
         let instance_path = sandbox_root.join("instance");
         let stream_path = rootfs_btrfs_send_path(&sandbox_root.join("snapshot"));
-        let (template, stream_len) = {
+        let (template, stream_parent, stream_len) = {
             let stream_path = stream_path.clone();
             self.off_runtime("validate restore template", move || {
                 // These two precondition checks (template-is-a-subvolume and
@@ -1307,6 +1307,7 @@ impl NodeManagerService {
                 let template = choose_stream_parent(passing, stream_parent)?;
                 Ok((
                     template,
+                    stream_parent,
                     std::fs::metadata(&stream_path)
                         .ok()
                         .map(|metadata| metadata.len()),
@@ -1326,7 +1327,7 @@ impl NodeManagerService {
         let salvaged = self
             .off_runtime("receive and publish btrfs stream", move || {
                 let receive = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?;
-                receive.receive_staged(owner.as_ref().map(|owner| &owner.cancel))
+                receive.receive_staged(stream_parent, owner.as_ref().map(|owner| &owner.cancel))
             })
             .await
             .inspect_err(|status| {

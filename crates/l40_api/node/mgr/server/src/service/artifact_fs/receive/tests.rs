@@ -55,6 +55,10 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             let stream = File::create(case.join("stream")).unwrap();
             btrfs::send(&template, &snapshot, &stream).unwrap();
             drop(snapshot);
+            let parent = crate::service::btrfs_send_stream::incremental_parent_uuid(
+                &File::open(case.join("stream")).unwrap(),
+            )
+            .unwrap();
             remove_at(&case_fd, "instance.ro".as_ref()).unwrap();
             let destination = case.join("destination");
             std::fs::create_dir(&destination).unwrap();
@@ -66,7 +70,11 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             cancelled.cancel();
             assert_eq!(
                 receive
-                    .receive(File::open(case.join("stream")).unwrap(), Some(&cancelled))
+                    .receive(
+                        File::open(case.join("stream")).unwrap(),
+                        parent,
+                        Some(&cancelled)
+                    )
                     .unwrap_err()
                     .code(),
                 tonic::Code::Cancelled,
@@ -78,7 +86,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             let bytes = std::fs::read(case.join("stream")).unwrap();
             std::fs::write(case.join("partial"), &bytes[..bytes.len() / 2]).unwrap();
             receive
-                .receive(File::open(case.join("partial")).unwrap(), None)
+                .receive(File::open(case.join("partial")).unwrap(), parent, None)
                 .unwrap_err();
             assert!(destination.join("instance/stale").exists());
             assert!(!destination.join("instance.ro").exists());
@@ -98,6 +106,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                     ValidatedStream::prepare(
                         &receive.directory,
                         &File::open(case.join("stream")).unwrap(),
+                        parent,
                         None,
                         std::time::Instant::now() + crate::host_command::MUTATION_BUDGET,
                     )
@@ -136,7 +145,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                 if replacement != "unchanged" {
                     original = replace_destination(&destination, replacement == "symlink").unwrap();
                 }
-                receive.receive(File::open(case.join("stream")).unwrap(), None)
+                receive.receive(File::open(case.join("stream")).unwrap(), parent, None)
             };
             if replacement.ends_with("symlink") || replacement.ends_with("directory") {
                 assert!(
@@ -148,7 +157,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                 result.unwrap_err();
                 assert!(!original.join("instance").exists());
                 receive
-                    .receive(File::open(case.join("stream")).unwrap(), None)
+                    .receive(File::open(case.join("stream")).unwrap(), parent, None)
                     .unwrap();
             } else {
                 result.unwrap();
