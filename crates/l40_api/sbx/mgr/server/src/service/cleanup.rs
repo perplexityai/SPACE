@@ -3119,11 +3119,13 @@ impl SandboxManagerService {
         }
         // Recheck immediately before the persistence-failure escape hatch. A
         // failed/unknown ownership read or any retained backup/only-copy guard
-        // must never become permission to delete.
-        if !request.keep_filesystem {
+        // must never become permission to delete. Keep the filesystem scan off
+        // the DB lock, then apply row precedence (`SuspendPublicationPending`
+        // before `RetainedFilesystemOnlyCopy`) inside the lock.
+        let has_unretired_restore_upgrade_backup = if !request.keep_filesystem {
             let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-            let unretired = tokio::task::spawn_blocking(move || {
-                super::eviction::unretired_restore_upgrade_backups(&snapshots_dir)
+            tokio::task::spawn_blocking(move || {
+                super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
             })
             .await
             .map_err(|error| {
@@ -3135,15 +3137,10 @@ impl SandboxManagerService {
                 Status::unavailable(format!(
                     "inspect snapshots for restore-upgrade backups during unpersisted cleanup failed: {error}"
                 ))
-            })?;
-            if !unretired.is_empty() {
-                return Err(
-                    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
-                        "sandbox {sandbox_id} has unretired restore-upgrade backup; retain resources"
-                    )),
-                );
-            }
-        }
+            })?
+        } else {
+            false
+        };
         let row_missing = {
             let db = self
                 .db
@@ -3178,15 +3175,6 @@ impl SandboxManagerService {
                 })?;
                 if let Some(row) = row {
                     match row.erase_safety() {
-                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
-                            return Err(
-                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
-                                    format!(
-                                        "sandbox {sandbox_id} retains its filesystem as its only copy"
-                                    ),
-                                ),
-                            );
-                        }
                         crate::db::SandboxEraseSafety::SuspendPublicationPending => {
                             return Err(
                                 pplx_space_sbx_mgr_client::suspend_publication_pending_status(
@@ -3196,8 +3184,24 @@ impl SandboxManagerService {
                                 ),
                             );
                         }
+                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                            return Err(
+                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                                    format!(
+                                        "sandbox {sandbox_id} retains its filesystem as its only copy"
+                                    ),
+                                ),
+                            );
+                        }
                         crate::db::SandboxEraseSafety::Safe => {}
                     }
+                }
+                if has_unretired_restore_upgrade_backup {
+                    return Err(
+                        pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                            "sandbox {sandbox_id} has unretired restore-upgrade backup; retain resources"
+                        )),
+                    );
                 }
             }
             request.completion == CleanupCompletion::DeleteRow

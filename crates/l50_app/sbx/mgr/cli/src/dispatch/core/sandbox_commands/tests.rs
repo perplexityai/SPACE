@@ -188,15 +188,43 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
     for held in [
         stranded,
         Some(pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED),
-        Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
-        Some("restore_upgrade_retained_backup: cold boot failed"),
     ] {
         discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held), false).unwrap();
         discard_precheck(&sandbox(SandboxLifecycleState::Failed, held), false).unwrap();
     }
-    // A server-proven disk-only restore-upgrade backup header allows discard
-    // on a Suspended row (older servers never emit the header, so mixed-version
-    // precheck safety still holds when the flag is false).
+    // Mixed-version rollback safety: a pre-discard server does not recognize
+    // `restore_upgrade_retained_backup` and never emits the capability header,
+    // so headerless precheck refuses those rows while server-confirmed responses
+    // accept both reason-only restore-upgrade rows and disk-only Suspended rows.
+    for restore_upgrade_reason in [
+        Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+        Some("restore_upgrade_retained_backup: cold boot failed"),
+    ] {
+        assert!(
+            discard_precheck(
+                &sandbox(SandboxLifecycleState::Quarantined, restore_upgrade_reason),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            discard_precheck(
+                &sandbox(SandboxLifecycleState::Failed, restore_upgrade_reason),
+                false,
+            )
+            .is_err()
+        );
+        discard_precheck(
+            &sandbox(SandboxLifecycleState::Quarantined, restore_upgrade_reason),
+            true,
+        )
+        .unwrap();
+        discard_precheck(
+            &sandbox(SandboxLifecycleState::Failed, restore_upgrade_reason),
+            true,
+        )
+        .unwrap();
+    }
     discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).unwrap();
     assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), false).is_err());
     for (case, info) in [

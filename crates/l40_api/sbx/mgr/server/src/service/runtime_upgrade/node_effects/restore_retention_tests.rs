@@ -298,9 +298,9 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
     let suspended = RetentionHarness::new();
     suspended.mark_backup_completed();
     suspended.create_backup(attempt_id);
-    // Single-sandbox State advertises the server-proven disk-only backup header
-    // so the CLI discard precheck admits it without loosening mixed-version safety.
-    let state_resp = suspended
+    // Ordinary single-sandbox State omits the header (no filesystem scan);
+    // opt-in CLI precheck State advertises it for disk-only retained backups.
+    let ordinary_state = suspended
         .service
         .state(internal_request(crate::proto::StateRequest {
             sandbox_ids: vec![suspended.sandbox_id.clone()],
@@ -308,8 +308,17 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
         .await
         .unwrap();
     assert!(
+        !pplx_space_sbx_mgr_client::has_retained_restore_upgrade_backup(ordinary_state.metadata()),
+        "ordinary State must not opt into restore-upgrade backup inspection"
+    );
+    let mut opt_in_req = internal_request(crate::proto::StateRequest {
+        sandbox_ids: vec![suspended.sandbox_id.clone()],
+    });
+    pplx_space_sbx_mgr_client::request_retained_restore_upgrade_backup_inspection(&mut opt_in_req);
+    let state_resp = suspended.service.state(opt_in_req).await.unwrap();
+    assert!(
         pplx_space_sbx_mgr_client::has_retained_restore_upgrade_backup(state_resp.metadata()),
-        "single-sandbox State should mark an unretired restore-upgrade backup"
+        "opt-in single-sandbox State should mark an unretired restore-upgrade backup"
     );
     // Persistence-failure cleanup paths must also refuse to erase the
     // filesystem when an unretired backup is on disk: (a) a SQLite BEGIN
@@ -481,6 +490,37 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
     assert_eq!(
         unretired_restore_upgrade_backups(&snapshots_dir).unwrap(),
         vec![backup.clone()]
+    );
+    // Only canonical lowercase hyphenated UUID suffixes match node-manager's
+    // attempt-disk naming; non-attempt names must never block eviction/delete.
+    for non_attempt in [
+        "d-operation-restore-upgrade-",
+        "d-operation-restore-upgrade-manual",
+        "d-operation-restore-upgrade-0193D1F4-6A2B-7C3D-8E4F-000000000001",
+    ] {
+        std::fs::create_dir_all(snapshots_dir.join(non_attempt)).unwrap();
+    }
+    assert_eq!(
+        unretired_restore_upgrade_backups(&snapshots_dir).unwrap(),
+        vec![backup.clone()]
+    );
+    // Opt-in State also confirms a reason-only quarantined row (even if no
+    // backup directory sits on disk).
+    let reason_only = RetentionHarness::new();
+    let reason_ep = reason_only.begin_activation(ActivationKind::ColdStart, attempt_id, true);
+    reason_only.quarantine(
+        reason_ep,
+        SandboxQuarantineReasonCode::ColdActivationInterrupted,
+        &failure_reason,
+    );
+    let mut reason_req = internal_request(crate::proto::StateRequest {
+        sandbox_ids: vec![reason_only.sandbox_id.clone()],
+    });
+    pplx_space_sbx_mgr_client::request_retained_restore_upgrade_backup_inspection(&mut reason_req);
+    let reason_state = reason_only.service.state(reason_req).await.unwrap();
+    assert!(
+        pplx_space_sbx_mgr_client::has_retained_restore_upgrade_backup(reason_state.metadata()),
+        "opt-in State should confirm reason-only restore-upgrade retained rows"
     );
     // A symlinked `snapshots` directory must not be followed.
     let symlink_dir = harness.cache.join("symlink-snapshots");
