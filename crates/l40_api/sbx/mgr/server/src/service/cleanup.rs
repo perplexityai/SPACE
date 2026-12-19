@@ -1412,9 +1412,7 @@ impl SandboxManagerService {
                             crate::db::SandboxEraseSafety::Safe => {}
                         }
                     }
-                    if !discard_retained_filesystem
-                        && !matches!(restore_upgrade_backup_probe, Ok(false))
-                    {
+                    if !matches!(restore_upgrade_backup_probe, Ok(false)) {
                         return Err(CleanupAdmissionError::retained_probe(
                             sandbox_id,
                             &restore_upgrade_backup_probe,
@@ -1513,8 +1511,9 @@ impl SandboxManagerService {
                     // DB state already proves retention hold, so emergency
                     // discard does not depend on re-probing `snapshots/`.
                     Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy, _)) => true,
-                    Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending, _)) => false,
-                    Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {
+                    Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending, _))
+                    | None => false,
+                    Some((_, crate::db::SandboxEraseSafety::Safe, _)) => {
                         match &restore_upgrade_backup_probe {
                             Ok(has_backup) => *has_backup,
                             Err(detail) => {
@@ -1765,9 +1764,10 @@ impl SandboxManagerService {
             Err(crate::db::SupersedeActivationError::StateWriteNotApplied(
                 crate::db::SandboxStateWriteNotApplied::Missing,
             )) => {
-                if mode.auto_lifecycle_delete_expectation().is_some() {
+                if mode.auto_lifecycle_delete_expectation().is_some() || discard_retained_filesystem
+                {
                     return Err(Status::unavailable(
-                        "sandbox disappeared during auto-lifecycle delete admission",
+                        "sandbox disappeared during cleanup admission",
                     )
                     .into());
                 }

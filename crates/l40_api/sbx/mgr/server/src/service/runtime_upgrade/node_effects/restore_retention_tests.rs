@@ -40,6 +40,7 @@ struct H {
     _tmp: tempfile::TempDir,
     cache: PathBuf,
     _node: ServedNodeManager,
+    cleanups: Arc<Mutex<Vec<CleanupSandboxRequest>>>,
     svc: SandboxManagerService,
     id: String,
     artifact: LocalArtifactId,
@@ -56,8 +57,11 @@ impl H {
         std::fs::create_dir_all(&snap).unwrap();
         let artifact = LocalArtifactId::new();
         db::adopt_suspended_local_artifact(&conn, &id, artifact, &snap.to_string_lossy()).unwrap();
+        let cleanups = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&cleanups);
         let node = FakeNodeManager::default()
-            .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
+            .unary("CleanupSandbox", move |req: CleanupSandboxRequest| {
+                recorded.lock().unwrap().push(req);
                 Ok(CleanupSandboxResponse::default())
             })
             .serve();
@@ -74,6 +78,7 @@ impl H {
             _tmp: tmp,
             cache,
             _node: node,
+            cleanups,
             svc,
             id,
             artifact,
@@ -157,17 +162,37 @@ impl H {
         };
         self.svc.delete(internal_request(req)).await.map(|_| ())
     }
-    async fn evict_code(&self, claim: EvictionClaim) -> Code {
-        let r = self.svc.evict_local_sandbox(&self.id, claim, None).await;
-        r.unwrap_err().code()
+    fn assert_discarded(&self) {
+        assert!(self.svc.lookup_sandbox(&self.id).is_err());
+        let calls = self.cleanups.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|r| r.sandbox_id == self.id && !r.keep_filesystem),
+            "{calls:?}"
+        );
     }
-    async fn admit_open_tx(&self) -> Result<CleanupAdmission, CleanupAdmissionError> {
+    async fn evict_err(&self, claim: EvictionClaim, updated_at: Option<&str>) -> Status {
+        self.svc
+            .evict_local_sandbox(&self.id, claim, updated_at)
+            .await
+            .unwrap_err()
+    }
+    async fn admit_open_tx(
+        &self,
+        discard: bool,
+    ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         self.svc.db_conn().unwrap().execute_batch("BEGIN").unwrap();
         let c = CleanupCompletion::DeleteRow;
-        let r = self
-            .svc
-            .admit_selected_cleanup(self.pid(), c, false, true, None, false)
-            .await;
+        let r = if discard {
+            self.svc
+                .admit_retained_filesystem_discard(self.pid(), true)
+                .await
+        } else {
+            self.svc
+                .admit_selected_cleanup(self.pid(), c, false, true, None, false)
+                .await
+        };
         self.svc
             .db_conn()
             .unwrap()
@@ -221,27 +246,52 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
         "{reason}"
     );
 
-    // 2. Armed in Starting: ordinary Delete refuses and keeps backup intact.
+    // 2. Armed in Starting: isolated armed row (no backup) refuses ordinary Delete with episode
+    //    diagnostic and rejects discard; armed row with backup also keeps backup intact.
     let fp = Code::FailedPrecondition;
+    let armed = H::new();
+    let _ = armed.begin(ActivationKind::ColdStart, attempt, true);
+    let armed_del = armed.del(None).await.unwrap_err();
+    assert!(client::is_retained_filesystem_only_copy_status(&armed_del));
+    assert!(
+        armed_del
+            .message()
+            .contains("active restore-upgrade retention episode"),
+        "{armed_del}"
+    );
+    let armed_disc = armed.del(Some("operator-discard")).await.unwrap_err();
+    assert_eq!(armed_disc.code(), fp);
+    assert!(
+        armed_disc
+            .message()
+            .contains("restore-upgrade retention episode owns"),
+        "{armed_disc}"
+    );
     let ep = h.begin(ActivationKind::ColdStart, attempt, true);
-    assert_eq!(h.del_code(None).await, fp);
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &h.del(None).await.unwrap_err()
+    ));
     H::disk_intact(&backup_dir);
 
-    // 3. Suspended row with backup: opt-in State header, BEGIN failure, unpersisted fallback
-    //    (+ SuspendPublicationPending precedence), eviction, ordinary delete, discard.
+    // 3. Suspended row with backup: opt-in State header, BEGIN failure (ordinary + discard),
+    //    unpersisted fallback (+ SuspendPublicationPending precedence), eviction, delete, discard.
     let sus = H::new();
     sus.backed_up();
     sus.backup(attempt);
     assert!(!sus.state_hdr(false).await.unwrap() && sus.state_hdr(true).await.unwrap());
-    let err = sus.admit_open_tx().await;
     assert!(matches!(
-        err,
+        sus.admit_open_tx(false).await,
         Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { .. })
     ));
 
     let fb = H::new();
     fb.backed_up();
-    let adm = fb.admit_open_tx().await.unwrap();
+    // Discard must never fall back to unpersisted cleanup on BEGIN failure, even with no backup.
+    assert!(matches!(
+        fb.admit_open_tx(true).await,
+        Err(CleanupAdmissionError::Status(s)) if s.code() == Code::Unavailable
+    ));
+    let adm = fb.admit_open_tx(false).await.unwrap();
     assert!(adm.is_unpersisted_for_sandbox(fb.pid()).unwrap());
     fb.backup(attempt);
     let ran = Arc::new(AtomicBool::new(false));
@@ -255,7 +305,9 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     assert!(client::is_suspend_publication_pending_status(&err));
 
     let pin = EvictionClaim::SuspendedPinned(Some(sus.artifact));
-    assert_eq!(sus.evict_code(pin).await, fp);
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &sus.evict_err(pin, None).await
+    ));
     let sus_del = sus.del(None).await.unwrap_err();
     assert!(client::is_retained_filesystem_only_copy_status(&sus_del));
     assert!(
@@ -265,9 +317,9 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
         "{sus_del}"
     );
     sus.del(Some("operator-discard-test")).await.unwrap();
-    assert!(sus.svc.lookup_sandbox(&sus.id).is_err());
+    sus.assert_discarded();
 
-    // 4. Quarantined row: store + service eviction, UUID/symlink/GC filtering, reason-only State, discard.
+    // 4. Quarantined row: store + service eviction (row-only and with backup), UUID/symlink/GC, discard.
     h.quarantine(
         ep,
         ReasonCode::ColdActivationFirecrackerLaunchFailed,
@@ -283,14 +335,18 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     let page = db::scan::local_artifacts(&db, &mut Default::default()).unwrap();
     drop(db);
     assert_eq!(claim, QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy);
-    assert_eq!(h.evict_code(EvictionClaim::Quarantined).await, fp);
-    assert_eq!(
-        h.evict_code(EvictionClaim::SuspendedPinned(Some(h.artifact)))
-            .await,
-        fp
-    );
+    let h_updated = h.row().updated_at;
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &h.evict_err(EvictionClaim::Quarantined, Some(&h_updated))
+            .await
+    ));
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &h.evict_err(EvictionClaim::SuspendedPinned(Some(h.artifact)), None)
+            .await
+    ));
 
     let (snaps, empty) = (h.snaps(), HashSet::new());
+    std::fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(is_unrecorded_user_snapshot(&snaps, &backup, &empty).unwrap());
     assert!(!is_unrecorded_user_snapshot(&snaps, "d-operation-other-internal", &empty).unwrap());
     assert!(has_unretired_restore_upgrade_backup(&snaps).unwrap());
@@ -311,6 +367,11 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     let rep = ro.begin(ActivationKind::ColdStart, attempt, true);
     ro.quarantine(rep, ReasonCode::ColdActivationInterrupted, &reason);
     assert!(ro.state_hdr(true).await.unwrap());
+    let ro_updated = ro.row().updated_at;
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &ro.evict_err(EvictionClaim::Quarantined, Some(&ro_updated))
+            .await
+    ));
 
     let aid = h.artifact.to_string();
     assert!(
@@ -323,7 +384,7 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     assert_eq!(h.del_code(None).await, fp);
     H::disk_intact(&backup_dir);
     h.del(Some("operator verified recovery")).await.unwrap();
-    assert!(h.svc.lookup_sandbox(&h.id).is_err());
+    h.assert_discarded();
 }
 
 #[tokio::test]
@@ -337,11 +398,9 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     let ep = h.begin(ActivationKind::ColdStart, attempt, true);
     let auth = CleanupRecoveryAuthority::Startup;
     let targets = SandboxManagerService::recover_required_cleanup_targets(&h.svc.db, auth).unwrap();
-    assert!(
-        targets
-            .iter()
-            .any(|t| t.sandbox_id.to_string() == h.id && t.cleanup_id == Some(ep))
-    );
+    assert!(targets.iter().any(|t| t.sandbox_id.to_string() == h.id
+        && t.cleanup_id == Some(ep)
+        && t.keep_filesystem));
     {
         let db = h.svc.db_conn().unwrap();
         db::complete_cleanup_episode_for_job(&db, &h.id, ep, None)
@@ -353,14 +412,23 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
         SandboxStatus::from(SandboxState::Quarantined)
     );
     h.assert_retained();
-    assert_eq!(h.evict_code(EvictionClaim::Quarantined).await, fp);
+    let h_updated = h.row().updated_at;
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &h.evict_err(EvictionClaim::Quarantined, Some(&h_updated))
+            .await
+    ));
     H::disk_intact(&backup_dir);
 
-    // Unsafe quarantine + restoring completion preserve retention; unarmed keeps legacy sentinel exact.
+    // Unsafe quarantine + restoring completion preserve retention (row-only eviction + unarmed legacy).
     let h1 = H::new();
     let ep1 = h1.begin(ActivationKind::ColdStart, AttemptId::new(), true);
     h1.quarantine(ep1, code, "runtime not gone");
     h1.assert_retained();
+    let h1_updated = h1.row().updated_at;
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &h1.evict_err(EvictionClaim::Quarantined, Some(&h1_updated))
+            .await
+    ));
 
     let h2 = H::new();
     let ep2 = h2.begin(ActivationKind::Restore, AttemptId::new(), true);
