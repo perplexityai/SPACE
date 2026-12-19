@@ -10556,84 +10556,65 @@ mod kubernetes_tests {
     #[test]
     fn taint_toleration_matching_follows_kubernetes_rules() {
         let config = host_cpu_placement_on();
+        let (cohort, dedicated) = ("space.pplx.net/rollout-cohort", "space.pplx.net/dedicated");
         let node = tainted(
             node_with_host_cpu("worker-a", &config, Some(SKYLAKE), false),
-            "space.pplx.net/rollout-cohort",
+            cohort,
             "target",
             "NoSchedule",
         );
-        let toleration = |key: Option<&str>, operator: &str, value: Option<&str>| PodToleration {
-            key: key.map(str::to_string),
-            operator: Some(operator.to_string()),
-            value: value.map(str::to_string),
-            effect: Some("NoSchedule".to_string()),
+        let tol = |k: Option<&str>, op: &str, v: Option<&str>, eff: Option<&str>| PodToleration {
+            key: k.map(str::to_string),
+            operator: Some(op.to_string()),
+            value: v.map(str::to_string),
+            effect: eff.map(str::to_string),
             toleration_seconds: None,
         };
-
+        let nosched = Some("NoSchedule");
+        let first = tol(Some(cohort), "Equal", Some("target"), nosched);
         assert!(!node_taints_tolerated(&node, &[]));
-        assert!(node_taints_tolerated(
-            &node,
-            &[toleration(
-                Some("space.pplx.net/rollout-cohort"),
-                "Equal",
-                Some("target")
-            )]
-        ));
+        assert!(node_taints_tolerated(&node, std::slice::from_ref(&first)));
         assert!(!node_taints_tolerated(
             &node,
-            &[toleration(
-                Some("space.pplx.net/rollout-cohort"),
-                "Equal",
-                Some("other")
-            )]
+            &[tol(Some(cohort), "Equal", Some("other"), nosched)]
         ));
         assert!(node_taints_tolerated(
             &node,
-            &[toleration(
-                Some("space.pplx.net/rollout-cohort"),
-                "Exists",
-                None
-            )]
+            &[tol(Some(cohort), "Exists", None, nosched)]
         ));
         assert!(node_taints_tolerated(
             &node,
-            &[toleration(None, "Exists", None)]
+            &[tol(None, "Exists", None, nosched)]
         ));
+        // Two NoSchedule taints with distinct keys and the same value require
+        // a matching toleration for each taint.
+        let two_taints = tainted(node.clone(), dedicated, "target", "NoSchedule");
+        let second = tol(Some(dedicated), "Equal", Some("target"), nosched);
+        assert!(!node_taints_tolerated(
+            &two_taints,
+            std::slice::from_ref(&first)
+        ));
+        assert!(node_taints_tolerated(&two_taints, &[first, second]));
         // Only NoSchedule and NoExecute keep a pod off a node.
+        let unreach = "node.kubernetes.io/unreachable";
         let no_execute = tainted(
             node_with_host_cpu("worker-exec", &config, Some(SKYLAKE), false),
-            "node.kubernetes.io/unreachable",
+            unreach,
             "true",
             "NoExecute",
         );
         assert!(!node_taints_tolerated(&no_execute, &[]));
         assert!(!node_taints_tolerated(
             &no_execute,
-            &[toleration(
-                Some("node.kubernetes.io/unreachable"),
-                "Equal",
-                Some("true")
-            )]
+            &[tol(Some(unreach), "Equal", Some("true"), nosched)]
         ));
         assert!(node_taints_tolerated(
             &no_execute,
-            &[PodToleration {
-                key: Some("node.kubernetes.io/unreachable".to_string()),
-                operator: Some("Equal".to_string()),
-                value: Some("true".to_string()),
-                effect: Some("NoExecute".to_string()),
-                toleration_seconds: None,
-            }]
+            &[tol(Some(unreach), "Equal", Some("true"), Some("NoExecute"))]
         ));
         assert!(node_taints_tolerated(
             &no_execute,
-            &[PodToleration {
-                key: Some("node.kubernetes.io/unreachable".to_string()),
-                operator: Some("Exists".to_string()),
-                value: None,
-                effect: None,
-                toleration_seconds: None,
-            }]
+            &[tol(Some(unreach), "Exists", None, None)]
         ));
         let soft = tainted(
             node_with_host_cpu("worker-b", &config, Some(SKYLAKE), false),
