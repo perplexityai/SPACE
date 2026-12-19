@@ -11013,10 +11013,13 @@ type SetNetworkPolicyResponse struct {
 	AppliedSource       v11.NetworkPolicySource        `protobuf:"varint,6,opt,name=applied_source,json=appliedSource,proto3,enum=space.net.policy.v1.NetworkPolicySource" json:"applied_source,omitempty"`
 	ApplyDecision       v11.NetworkPolicyApplyDecision `protobuf:"varint,7,opt,name=apply_decision,json=applyDecision,proto3,enum=space.net.policy.v1.NetworkPolicyApplyDecision" json:"apply_decision,omitempty"`
 	Authority           v11.PolicyAuthority            `protobuf:"varint,8,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
-	// The policy reference the sandbox's current net-gateway installed and
-	// checked against its digest, recorded with applied_generation. Empty when
-	// no such gateway has confirmed one. After a synchronous update, the
-	// reference just confirmed.
+	// The policy reference the sandbox's current net-gateway last confirmed
+	// installing and checking against its digest, recorded with
+	// applied_generation. Empty when no such gateway has confirmed one. After a
+	// synchronous update, the reference just confirmed. A later refresh that
+	// fails leaves it in place even when the gateway has dropped that policy
+	// and refuses traffic, so it is the last confirmation, not live status: the
+	// gateway's own state says what it enforces now.
 	AppliedPolicyRef string `protobuf:"bytes,10,opt,name=applied_policy_ref,json=appliedPolicyRef,proto3" json:"applied_policy_ref,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

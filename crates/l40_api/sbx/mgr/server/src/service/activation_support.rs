@@ -1400,6 +1400,7 @@ pub(super) async fn wait_ready_and_mark_started(
             refresh_network_policy(&db, &sandbox_id, None, phase)
                 .await
                 .map_err(network_policy_refresh_error_to_status)
+                .map(drop)
         }
     });
     let image_and_fence = {
@@ -1813,6 +1814,7 @@ async fn complete_restore_after_guest_ready(
         refresh_network_policy(&db, sandbox_id, None, "snapshot-restore")
             .await
             .map_err(network_policy_refresh_error_to_status)
+            .map(drop)
     })
     .await?;
     // A restored guest runs the agent captured in its snapshot, which may

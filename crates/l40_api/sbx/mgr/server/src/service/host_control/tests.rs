@@ -694,7 +694,14 @@ async fn a_pull_queues_a_confirmation_instead_of_recording_one() {
                     .unwrap()
                     .netgtw_pid;
             service
-                .mark_network_policy_applied(&sandbox_id.to_string(), false, 1, netgtw_pid)
+                .mark_network_policy_applied(
+                    &sandbox_id.to_string(),
+                    false,
+                    1,
+                    crate::db::PolicyAuthority::Cluster,
+                    netgtw_pid,
+                    "",
+                )
                 .unwrap();
             client.get_network_policy(policy_request()).await.unwrap();
             assert!(

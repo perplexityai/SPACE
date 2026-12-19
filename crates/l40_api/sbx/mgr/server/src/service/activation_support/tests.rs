@@ -89,6 +89,7 @@ async fn restore_completion_requires_gateway_readiness_only_when_starting() {
                 refresh_network_policy(&db, &sandbox_id, None, "snapshot-restore")
                     .await
                     .map_err(network_policy_refresh_error_to_status)
+                    .map(drop)
             },
         )
         .await;

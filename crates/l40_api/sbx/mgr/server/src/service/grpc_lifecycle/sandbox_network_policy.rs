@@ -225,7 +225,7 @@ impl SandboxManagerService {
                 applied_generation: sandbox.applied_network_policy_generation,
                 applied_source: sandbox.applied_network_policy_source.as_proto(),
                 authority: effective_policy.authority.as_proto_i32(),
-                applied_policy_ref: String::new(),
+                applied_policy_ref: sandbox.applied_network_policy_ref.clone(),
             };
             response.policies.push(detail);
         }
@@ -555,7 +555,7 @@ impl SandboxManagerService {
             )
             .await
             {
-                Ok(Ok(())) => {
+                Ok(Ok(digest)) => {
                     // Record the applied state, mirroring the periodic reconciler
                     // (refresh + mark_network_policy_applied). Without this the
                     // applied_* columns stay stale: the response would misreport
@@ -566,7 +566,9 @@ impl SandboxManagerService {
                         &sandbox.id,
                         effective_policy.inherited,
                         effective_policy.generation,
+                        effective_policy.authority,
                         sandbox.netgtw_pid,
+                        &digest.installed_reference(&effective_policy_ref),
                     )?;
                     // Still hand the sandbox to the in-memory reconciler: it reads
                     // the *latest* desired policy at drain time, so a concurrent
@@ -660,7 +662,7 @@ impl SandboxManagerService {
                 }
             }),
             authority: effective_policy.authority.as_proto_i32(),
-            applied_policy_ref: String::new(),
+            applied_policy_ref: response_sandbox.applied_network_policy_ref.clone(),
         }))
     }
 

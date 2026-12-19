@@ -3399,6 +3399,31 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
     .unwrap();
     assert_eq!(outcome.decision, NetworkPolicyOverrideUpdate::Conflict);
 
+    assert!(
+        mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            3,
+            PolicyAuthority::Cluster,
+            None,
+            ""
+        )
+        .unwrap()
+    );
+    assert!(
+        !mark_network_policy_applied(
+            &conn,
+            "sandbox-1",
+            NetworkPolicyAppliedSource::Override,
+            3,
+            PolicyAuthority::Cluster,
+            None,
+            ""
+        )
+        .unwrap()
+    );
+
     let outcome = update_network_policy_override(
         &conn,
         "sandbox-1",
@@ -3415,29 +3440,11 @@ fn network_policy_generations_are_monotonic_and_applied_is_separate() {
         mark_network_policy_applied(
             &conn,
             "sandbox-1",
-            NetworkPolicyAppliedSource::Override,
-            1,
-            None
-        )
-        .unwrap()
-    );
-    assert!(
-        !mark_network_policy_applied(
-            &conn,
-            "sandbox-1",
-            NetworkPolicyAppliedSource::Override,
-            1,
-            None
-        )
-        .unwrap()
-    );
-    assert!(
-        mark_network_policy_applied(
-            &conn,
-            "sandbox-1",
             NetworkPolicyAppliedSource::Template,
             1,
-            None
+            PolicyAuthority::Cluster,
+            None,
+            ""
         )
         .unwrap()
     );
@@ -3467,13 +3474,23 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
         &conn,
         TestSandboxInsert::new("sandbox-1", "sandbox1", SandboxState::Started),
     );
+    set_network_policy_fields(
+        &conn,
+        "sandbox-1",
+        Some(&NetworkPolicyV1::deny_all()),
+        3,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
     update_netgtw_pid(&conn, "sandbox-1", 10_042, 4_242).unwrap();
     mark_network_policy_applied(
         &conn,
         "sandbox-1",
         NetworkPolicyAppliedSource::Override,
         3,
+        PolicyAuthority::Cluster,
         Some(4_242),
+        "",
     )
     .unwrap();
 
@@ -3496,7 +3513,9 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
-            Some(4_242)
+            PolicyAuthority::Cluster,
+            Some(4_242),
+            ""
         )
         .unwrap(),
         "the replaced gateway's confirmation doesn't count"
@@ -3507,7 +3526,9 @@ fn replacing_the_net_gateway_clears_the_applied_network_policy() {
             "sandbox-1",
             NetworkPolicyAppliedSource::Override,
             3,
-            Some(4_243)
+            PolicyAuthority::Cluster,
+            Some(4_243),
+            ""
         )
         .unwrap()
     );
@@ -3532,7 +3553,9 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         &id,
         NetworkPolicyAppliedSource::Template,
         5,
+        PolicyAuthority::Cluster,
         Some(4_242),
+        "",
     )
     .unwrap();
 
@@ -3555,7 +3578,9 @@ fn a_relaunched_net_gateway_has_not_applied_its_predecessors_policy() {
         &id,
         NetworkPolicyAppliedSource::Template,
         5,
+        PolicyAuthority::Cluster,
         Some(4_243),
+        "",
     )
     .unwrap();
     update_runtime_fields(
@@ -10613,6 +10638,7 @@ fn teardown_suspend_reconciliation_skips_healthy_and_retained_jobs_and_bounds_cl
 mod accepted_shapes_cleanup_episodes;
 mod accepted_shapes_quarantine;
 mod accepted_shapes_single_statement;
+mod applied_network_policy_ref;
 mod cleanup_delete_receipt;
 mod cleanup_quarantine_refusal;
 mod cleanup_state_split;

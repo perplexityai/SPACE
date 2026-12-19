@@ -1964,10 +1964,13 @@ message SetNetworkPolicyResponse {
   // applied_synchronously was removed in 0.9.0.
   reserved 9;
   reserved "applied_synchronously";
-  // The policy reference the sandbox's current net-gateway installed and
-  // checked against its digest, recorded with applied_generation. Empty when
-  // no such gateway has confirmed one. After a synchronous update, the
-  // reference just confirmed.
+  // The policy reference the sandbox's current net-gateway last confirmed
+  // installing and checking against its digest, recorded with
+  // applied_generation. Empty when no such gateway has confirmed one. After a
+  // synchronous update, the reference just confirmed. A later refresh that
+  // fails leaves it in place even when the gateway has dropped that policy
+  // and refuses traffic, so it is the last confirmation, not live status: the
+  // gateway's own state says what it enforces now.
   string applied_policy_ref = 10;
 }
 

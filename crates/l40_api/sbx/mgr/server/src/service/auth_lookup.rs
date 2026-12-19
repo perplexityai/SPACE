@@ -1293,14 +1293,17 @@ impl SandboxManagerService {
         else {
             return Ok(());
         };
-        refresh_network_policy(&self.db, sandbox_id, Some(&effective_policy_ref), reason)
-            .await
-            .map_err(network_policy_refresh_error_to_status)?;
+        let digest =
+            refresh_network_policy(&self.db, sandbox_id, Some(&effective_policy_ref), reason)
+                .await
+                .map_err(network_policy_refresh_error_to_status)?;
         self.mark_network_policy_applied(
             sandbox_id,
             effective_policy.inherited,
             effective_policy.generation,
+            effective_policy.authority,
             sandbox.netgtw_pid,
+            &digest.installed_reference(&effective_policy_ref),
         )
     }
 
@@ -1315,7 +1318,9 @@ impl SandboxManagerService {
         sandbox_id: &str,
         inherited: bool,
         generation: u64,
+        authority: crate::db::PolicyAuthority,
         netgtw_pid: Option<u32>,
+        applied_policy_ref: &str,
     ) -> Result<(), Status> {
         let db = self.db_conn()?;
         let recorded = crate::db::mark_network_policy_applied(
@@ -1323,7 +1328,9 @@ impl SandboxManagerService {
             sandbox_id,
             Self::network_policy_applied_source(inherited),
             generation,
+            authority,
             netgtw_pid,
+            applied_policy_ref,
         )
         .map_err(|e| Status::internal(format!("db network_policy applied failed: {e}")))?;
         if !recorded
