@@ -17,6 +17,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 Rejects values that would start an unusable or silently insecure pair.
 */}}
 {{- define "space-openshell-gateway.validate" -}}
+{{- $db := .Values.gateway.database -}}
+{{- $state := .Values.gateway.state -}}
+{{- if and (not $state.allowEphemeral) (not $db.existingSecret.name) (not (regexMatch "^postgres(ql)?://" $db.url)) -}}
+{{- if or (not $state.existingClaim) (not (hasPrefix "sqlite:/var/openshell/" $db.url)) -}}
+{{- fail "gateway requires durable storage: set gateway.state.existingClaim for SQLite under /var/openshell, or configure an external database; gateway.state.allowEphemeral is for disposable tests only" -}}
+{{- end -}}
+{{- end -}}
 {{- if not .Values.driver.spaceApiEndpoint -}}
 {{- fail "driver.spaceApiEndpoint is required: the SPACE native API base URL" -}}
 {{- end -}}

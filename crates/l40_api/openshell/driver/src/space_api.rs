@@ -101,6 +101,14 @@ pub trait SpaceApi: fmt::Debug + Send + Sync + 'static {
         request: &CreateSandboxRequest,
     ) -> Result<SandboxOperationResponse, SpaceApiError>;
 
+    /// Reads the retained create without submitting it. Only a successful
+    /// lookup can report that no operation is recorded.
+    async fn lookup_create(
+        &self,
+        key: &IdempotencyKey,
+        request: &CreateSandboxRequest,
+    ) -> Result<Option<SandboxOperationResponse>, SpaceApiError>;
+
     /// Reads one sandbox; `None` when SPACE has no such sandbox.
     async fn get_sandbox(
         &self,
@@ -280,6 +288,20 @@ impl SpaceApi for HttpSpaceApi {
             .request(Method::POST, self.url(&["v1", "sandboxes"]))
             .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
             .json(request);
+        self.send(http).await
+    }
+
+    async fn lookup_create(
+        &self,
+        key: &IdempotencyKey,
+        request: &CreateSandboxRequest,
+    ) -> Result<Option<SandboxOperationResponse>, SpaceApiError> {
+        let http = self
+            .http
+            .post(self.url(&["v1", "sandbox-create-lookups"]))
+            .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
+            .json(request);
+        // A 404 (e.g. an old control plane) is not proof of absence.
         self.send(http).await
     }
 

@@ -69,8 +69,6 @@ pub enum InventoryError {
     ListingDidNotEnd,
     #[error("a newer SPACE listing has already completed")]
     Superseded,
-    #[error("a SPACE create is unresolved; retry reconciliation")]
-    UnresolvedCreate,
     #[error("SPACE sandbox listing did not end within {waited:?}")]
     TimedOut { waited: Duration },
 }
@@ -165,6 +163,8 @@ struct Pairings {
     /// Written before submission: cancellation or a lost response must not
     /// turn a pending create into a successful "nothing to delete".
     submitting: HashMap<OpenShellSandboxId, Binding>,
+    /// Serialize submission and recovery for the same ID, not unrelated RPCs.
+    gates: HashMap<OpenShellSandboxId, std::sync::Weak<tokio::sync::Mutex<()>>>,
     /// The last delete operation that failed for a sandbox. SPACE answers a
     /// repeated key with the operation it first started, so the next delete
     /// has to start after this one to make a new attempt.
@@ -176,6 +176,16 @@ struct Pairings {
 }
 
 impl Pairings {
+    fn gate(&mut self, id: &OpenShellSandboxId) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(gate) = self.gates.get(id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        self.gates.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        self.gates.insert(id.clone(), Arc::downgrade(&gate));
+        gate
+    }
+
     fn get(&self, sandbox_id: &OpenShellSandboxId) -> Option<Paired> {
         if let Some(listed) = self.listed.by_openshell_id(sandbox_id) {
             return Some(Paired {
@@ -379,6 +389,8 @@ impl SandboxLifecycle {
         binding: Binding,
         wait: &Wait,
     ) -> Result<BoundSandbox, CreateError> {
+        let gate = self.pairings().gate(&binding.sandbox_id);
+        let submission = gate.lock().await;
         self.list_once().await?;
         if let Some(paired) = self.paired(&binding.sandbox_id) {
             let space_id = paired.space_id;
@@ -442,36 +454,53 @@ impl SandboxLifecycle {
                 .insert(binding.sandbox_id.clone(), binding.clone())
                 .is_none()
         };
-        let mut response = self.api.create_sandbox(&key, &request).await;
+        let submit = || wait.call(self.api.create_sandbox(&key, &request));
+        let mut response = submit().await;
         // A broken response can hide a committed create. Replay once with
         // precisely the same key and body, never submit a create from delete.
         let ambiguous = matches!(
             response,
-            Err(SpaceApiError::Transport(_) | SpaceApiError::UnreadableResponse { .. })
+            Err(WaitError::Space(
+                SpaceApiError::Transport(_) | SpaceApiError::UnreadableResponse { .. }
+            ))
         );
         if ambiguous {
             wait.pause().await.map_err(|_| CreateError::TimedOut {
                 waited: self.timing.create_deadline,
             })?;
-            response = self.api.create_sandbox(&key, &request).await;
+            response = submit().await;
         }
-        if first && !ambiguous && matches!(response, Err(SpaceApiError::Refused { .. })) {
+        if first
+            && !ambiguous
+            && matches!(
+                response,
+                Err(WaitError::Space(SpaceApiError::Refused { .. }))
+            )
+        {
             self.pairings().submitting.remove(&binding.sandbox_id);
         }
         let accepted = match response {
             Ok(accepted) => accepted,
+            Err(WaitError::Expired) => {
+                return Err(CreateError::TimedOut {
+                    waited: self.timing.create_deadline,
+                });
+            }
             // The key was first used with a different request body.
-            Err(error) if error.code() == Some(&PublicErrorCode::IdempotencyConflict) => {
+            Err(WaitError::Space(error))
+                if error.code() == Some(&PublicErrorCode::IdempotencyConflict) =>
+            {
                 return Err(CreateError::Conflict {
                     sandbox_id: binding.sandbox_id,
                 });
             }
-            Err(error) => return Err(CreateError::Space(error)),
+            Err(WaitError::Space(error)) => return Err(CreateError::Space(error)),
         };
         let space_id = accepted.sandbox_id;
         // Paired before waiting, so a delete reaches the sandbox even if this
         // call times out or is dropped before the sandbox is readable.
         self.pairings().accept(binding.clone(), space_id);
+        drop(submission);
         match self.await_created(&binding, accepted, wait).await {
             Ok(sandbox) => {
                 self.pairings().mark_readable(&binding.sandbox_id, space_id);
@@ -577,6 +606,14 @@ impl SandboxLifecycle {
         sandbox_id: &OpenShellSandboxId,
         wait: &Wait,
     ) -> Result<DeleteOutcome, DeleteError> {
+        let stopped = |error| match error {
+            WaitError::Expired => DeleteError::TimedOut {
+                waited: self.timing.delete_deadline,
+            },
+            WaitError::Space(error) => DeleteError::Space(error),
+        };
+        let gate = self.pairings().gate(sandbox_id);
+        let recovery = gate.lock().await;
         let paired = match self.paired(sandbox_id) {
             Some(paired) => paired,
             // The Gateway drops its record when told nothing is bound, so this
@@ -585,15 +622,28 @@ impl SandboxLifecycle {
             // Unlike `get`, look in SPACE again before saying so.
             None => {
                 self.list().await?;
-                let Some(paired) = self.paired(sandbox_id) else {
-                    if self.pairings().submitting.contains_key(sandbox_id) {
-                        return Err(InventoryError::UnresolvedCreate.into());
+                let unresolved = self.pairings().submitting.get(sandbox_id).cloned();
+                if let Some(binding) = unresolved {
+                    let accepted = wait
+                        .call(
+                            self.api
+                                .lookup_create(&create_key(sandbox_id), &space_request(&binding)),
+                        )
+                        .await
+                        .map_err(stopped)?;
+                    if let Some(accepted) = accepted {
+                        self.pairings().accept(binding, accepted.sandbox_id);
+                    } else {
+                        self.pairings().submitting.remove(sandbox_id);
                     }
+                }
+                let Some(paired) = self.paired(sandbox_id) else {
                     return Ok(DeleteOutcome::NotBound);
                 };
                 paired
             }
         };
+        drop(recovery);
         let space_id = paired.space_id;
         // A sandbox that is not readable is still deleted by ID: a SPACE
         // delete cancels, or waits for, a create SPACE has accepted and not
@@ -607,20 +657,13 @@ impl SandboxLifecycle {
             return Ok(DeleteOutcome::NotBound);
         }
 
-        let stopped = |error| match error {
-            WaitError::Expired => DeleteError::TimedOut {
-                waited: self.timing.delete_deadline,
-            },
-            WaitError::Space(error) => DeleteError::Space(error),
-        };
-
         // SPACE answers a repeated key with the operation that key first
         // started, even after that operation failed. Following a failed
         // operation with a key derived from it lets a retry start a new
         // delete, while repeats of the same retry still share one operation.
         // After a restart the chain is walked again from its first key.
         let last_failed = self.pairings().failed_deletes.get(&space_id).copied();
-        let mut key = delete_key(sandbox_id, space_id, last_failed);
+        let mut key = delete_key(sandbox_id, last_failed);
         let mut attempts = 0;
         loop {
             let Some(accepted) = wait
@@ -660,7 +703,7 @@ impl SandboxLifecycle {
                 }
                 wait.pause().await.map_err(stopped)?;
             }
-            key = delete_key(sandbox_id, space_id, Some(operation.id));
+            key = delete_key(sandbox_id, Some(operation.id));
             // The binding can have been removed in SPACE since the attempt
             // that failed.
             if let Held::Unbound = wait
@@ -893,17 +936,13 @@ fn create_key(sandbox_id: &OpenShellSandboxId) -> IdempotencyKey {
 /// The key for the first delete of a SPACE sandbox, or for the delete that
 /// follows the failed operation `after`.
 ///
-/// The key names the SPACE sandbox as well: an OpenShell ID can come to be
-/// bound to a new SPACE sandbox while SPACE still remembers the key that
-/// deleted the previous one.
-fn delete_key(
-    sandbox_id: &OpenShellSandboxId,
-    space_id: PublicSandboxId,
-    after: Option<OperationId>,
-) -> IdempotencyKey {
+/// The first key must not change when inventory picks another claimant.
+/// SPACE fingerprints the target ID, so a replay against a successor fails
+/// with an idempotency conflict instead of deleting a second sandbox.
+fn delete_key(sandbox_id: &OpenShellSandboxId, after: Option<OperationId>) -> IdempotencyKey {
     idempotency_key(&match after {
-        None => format!("openshell-delete-{sandbox_id}-{space_id}"),
-        Some(failed) => format!("openshell-delete-{sandbox_id}-{space_id}-after-{failed}"),
+        None => format!("openshell-delete-id-{sandbox_id}"),
+        Some(failed) => format!("openshell-delete-after-{failed}"),
     })
 }
 
