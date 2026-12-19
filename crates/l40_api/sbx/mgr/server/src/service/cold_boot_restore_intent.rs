@@ -14,6 +14,14 @@
 //! path that consumes the intent isn't present: [`refuse_unsupported`] turns a
 //! well-formed intent away with `FAILED_PRECONDITION`.
 
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "cold-boot restore activation adopts these helpers in a later change"
+    )
+)]
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -108,13 +116,6 @@ pub(super) fn refuse_unsupported(intent: &ColdBootRestoreIntent) -> Status {
 
 /// Whether a cold-boot restore operates on a locally resident checkpoint or
 /// stages a remote checkpoint from object storage.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RestoreLocality {
     /// The suspended checkpoint already lives on this node (`UseLocal`).
@@ -129,24 +130,10 @@ pub(super) enum RestoreLocality {
 
 /// Upper bound for probing node-manager's live restore-upgrade capability gate
 /// (matching the clone-capability probe budget in `grpc_pool_wait_clone.rs`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 const NODE_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum size accepted when reading checkpoint JSON sidecars (`snapshot.json`,
 /// `runtime.json`, `metadata.json`) through pinned `openat` descriptors.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 const MAX_SIDECAR_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Query node-manager's live `upgrade_on_restore` gate (`attempt_disk_launch`
@@ -156,24 +143,10 @@ const MAX_SIDECAR_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// times out, or reports either support or rollout enablement as false so
 /// gate-off behavior matches ordinary E0 restore and refuses cold-boot restore
 /// before any lookup, staging, or mutation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 pub(super) async fn node_cold_boot_restore_gate_open(node_manager: &NodeManagerConnector) -> bool {
     node_cold_boot_restore_gate_open_with_timeout(node_manager, NODE_CAPABILITY_PROBE_TIMEOUT).await
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 async fn node_cold_boot_restore_gate_open_with_timeout(
     node_manager: &NodeManagerConnector,
     timeout: Duration,
@@ -196,13 +169,6 @@ async fn node_cold_boot_restore_gate_open_with_timeout(
 
 /// Explicitly classify whether this suspended restore is local or remote using
 /// the existing `decide_suspend_restore` rules.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 pub(super) fn classify_restore_locality(
     cache_root: &Path,
     sandbox_id: &str,
@@ -237,13 +203,6 @@ pub(super) fn classify_restore_locality(
 
 /// Files inside `instance/` that mark an encrypted or composite-COW disk layout
 /// even when `sandboxes.volume_encryption` is false.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 const CONFLICTING_INSTANCE_FILES: &[&str] = &[
     "cow.plain",
     "cow.luks",
@@ -256,13 +215,6 @@ const CONFLICTING_INSTANCE_FILES: &[&str] = &[
 
 /// Files inside `snapshot/` that mark an encrypted or composite-COW checkpoint
 /// layout even when `sandboxes.volume_encryption` is false.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 const CONFLICTING_SNAPSHOT_FILES: &[&str] = &[
     "cow.plain",
     "cow.luks",
@@ -287,13 +239,6 @@ const CONFLICTING_SNAPSHOT_FILES: &[&str] = &[
 ///   (`snapshots/d-operation-restore-upgrade-*` with
 ///   `RESTORE_UPGRADE_RETAINED_BACKUP` quarantine retention armed) for that
 ///   checkpoint.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct DurableCopyEvidence<'a> {
     pub artifact_id: Option<LocalArtifactId>,
@@ -327,13 +272,6 @@ impl DurableCopyEvidence<'_> {
 
 /// Identity of the standalone regular plaintext disk file selected by ordinary
 /// restore (`instance/rootfs.ext4`, matching `launch_prepare.rs:1276-1303`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SelectedPlaintextDisk {
     pub dev: u64,
@@ -343,13 +281,6 @@ pub(super) struct SelectedPlaintextDisk {
 
 /// Outcome of the fail-closed plaintext-only eligibility check before any
 /// upgrade-specific mutation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 #[derive(Clone, Debug)]
 pub(super) enum PlaintextUpgradeEligibility {
     /// Standalone regular plaintext disk with unanimous source environment
@@ -364,13 +295,6 @@ pub(super) enum PlaintextUpgradeEligibility {
     SkipToOrdinaryE0Restore { reason: String },
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn mapper_belongs_to_sandbox(name: &str, sandbox_id: &str) -> bool {
     name == format!("sbxroot-{sandbox_id}")
         || name == format!("sbxroot-{sandbox_id}-cow")
@@ -379,13 +303,6 @@ fn mapper_belongs_to_sandbox(name: &str, sandbox_id: &str) -> bool {
         || name.starts_with(&format!("sbxvol-{sandbox_id}-"))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn sandbox_backing_roots(
     cache_root: &Path,
     sandbox_id: &str,
@@ -400,13 +317,6 @@ fn sandbox_backing_roots(
     Ok(roots)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn backing_belongs_to_sandbox(backing: &str, roots: &[std::path::PathBuf]) -> bool {
     let trimmed = backing.strip_suffix(" (deleted)").unwrap_or(backing);
     let path = Path::new(trimmed);
@@ -416,6 +326,22 @@ fn backing_belongs_to_sandbox(backing: &str, roots: &[std::path::PathBuf]) -> bo
     })
 }
 
+const SYS_BLOCK_RESCAN_DELAYS: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+/// A device being removed keeps its sysfs entry briefly after its attributes
+/// stop answering: dm returns EINVAL once a mapped device is freeing or
+/// deleting, and sysfs returns ENODEV for an attribute removed while read.
+/// On a shared node this is typically another sandbox's device mid-teardown.
+fn device_disappearing(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENODEV))
+}
+
 /// Probe `sys_block` (`/sys/block/dm-*/dm/name` and
 /// `/sys/block/loop*/loop/backing_file`) and `mapper_dir` (`/dev/mapper`) for
 /// active device-mapper or loop devices attached to `sandbox_id`.
@@ -423,14 +349,10 @@ fn backing_belongs_to_sandbox(backing: &str, roots: &[std::path::PathBuf]) -> bo
 /// Checking sysfs catches live kernel devices even inside containers that do
 /// not mount host `/dev/mapper` and on udev-less hosts before `dmsetup mknodes`
 /// runs. When `require_sys_block` is true (Linux hosts), an unreadable or
-/// missing `sys_block` fails closed (`true`).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
+/// missing `sys_block` fails closed (`true`). Transient `EINVAL`/`ENODEV`
+/// reads on disappearing sysfs entries trigger bounded rescans keyed by
+/// `(path, inode)` so unrelated concurrent teardowns do not cause false skips,
+/// while persistently unreadable entries still fail closed (`true`).
 fn dm_mapper_or_loop_present_in(
     sys_block: &Path,
     mapper_dir: &Path,
@@ -438,42 +360,91 @@ fn dm_mapper_or_loop_present_in(
     sandbox_id: &str,
     require_sys_block: bool,
 ) -> bool {
+    dm_mapper_or_loop_present_in_with(
+        sys_block,
+        mapper_dir,
+        cache_root,
+        sandbox_id,
+        require_sys_block,
+        |path| std::fs::read_to_string(path),
+        std::thread::sleep,
+    )
+}
+
+fn dm_mapper_or_loop_present_in_with(
+    sys_block: &Path,
+    mapper_dir: &Path,
+    cache_root: &Path,
+    sandbox_id: &str,
+    require_sys_block: bool,
+    mut read_attribute: impl FnMut(&Path) -> std::io::Result<String>,
+    mut pause: impl FnMut(Duration),
+) -> bool {
+    use std::os::unix::fs::DirEntryExt as _;
+
     let cache_roots = match sandbox_backing_roots(cache_root, sandbox_id) {
         Ok(roots) => roots,
         Err(_) => return true,
     };
-    match std::fs::read_dir(sys_block) {
-        Ok(entries) => {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    return true;
-                };
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
+    let mut unresolved: Option<Vec<(std::path::PathBuf, u64)>> = None;
+    for delay in std::iter::once(None).chain(SYS_BLOCK_RESCAN_DELAYS.map(Some)) {
+        if let Some(delay) = delay {
+            pause(delay);
+        }
+        let entries = match std::fs::read_dir(sys_block) {
+            Ok(entries) => entries,
+            Err(error) if !require_sys_block && error.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(_) => return true,
+        };
+        let mut disappearing = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let probe = if name.starts_with("dm-") {
+                "dm/name"
+            } else if name.starts_with("loop") {
+                "loop/backing_file"
+            } else {
+                continue;
+            };
+            let path = entry.path().join(probe);
+            let value = match read_attribute(&path) {
+                Ok(value) => value,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if device_disappearing(&error) => {
+                    disappearing.push((path, entry.ino()));
                     continue;
-                };
-                let probe = if name.starts_with("dm-") {
-                    "dm/name"
-                } else if name.starts_with("loop") {
-                    "loop/backing_file"
-                } else {
-                    continue;
-                };
-                let value = match std::fs::read_to_string(entry.path().join(probe)) {
-                    Ok(value) => value,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return true,
-                };
-                let value = value.trim();
-                if (name.starts_with("dm-") && mapper_belongs_to_sandbox(value, sandbox_id))
-                    || (name.starts_with("loop") && backing_belongs_to_sandbox(value, &cache_roots))
-                {
-                    return true;
                 }
+                Err(_) => return true,
+            };
+            let value = value.trim();
+            if (name.starts_with("dm-") && mapper_belongs_to_sandbox(value, sandbox_id))
+                || (name.starts_with("loop") && backing_belongs_to_sandbox(value, &cache_roots))
+            {
+                return true;
             }
         }
-        Err(error) if !require_sys_block && error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return true,
+        let still: Vec<_> = match unresolved.take() {
+            None => disappearing,
+            Some(previous) => disappearing
+                .into_iter()
+                .filter(|seen| previous.contains(seen))
+                .collect(),
+        };
+        if still.is_empty() {
+            break;
+        }
+        unresolved = Some(still);
+    }
+    if unresolved.is_some() {
+        return true;
     }
     match std::fs::read_dir(mapper_dir) {
         Ok(entries) => {
@@ -519,13 +490,6 @@ pub(super) fn default_dm_mapper_present(cache_root: &Path, sandbox_id: &str) -> 
 /// `uid:SPACE_CACHE_RW`) so `sandbox-manager` can traverse into it without
 /// listing its entries; `O_PATH` opens a search-only directory descriptor that
 /// `openat` and `fstatat` accept, whereas `O_RDONLY` would fail with `EACCES`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn dir_open_flags() -> nix::fcntl::OFlag {
     use nix::fcntl::OFlag;
 
@@ -539,13 +503,6 @@ fn dir_open_flags() -> nix::fcntl::OFlag {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn validate_single_path_segment(sandbox_id: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::path::Component;
@@ -566,13 +523,6 @@ fn validate_single_path_segment(sandbox_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn open_pinned_sandbox_dir(cache_root: &Path, sandbox_id: &str) -> Result<std::fs::File, String> {
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
@@ -600,13 +550,6 @@ fn open_pinned_sandbox_dir(cache_root: &Path, sandbox_id: &str) -> Result<std::f
     Ok(sandbox_dir)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn open_pinned_subdir(
     parent: &std::fs::File,
     sandbox_id: &str,
@@ -622,13 +565,6 @@ fn open_pinned_subdir(
         })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn entry_present_at(dir: &std::fs::File, name: &str) -> Result<bool, nix::errno::Errno> {
     use nix::fcntl::AtFlags;
     use nix::sys::stat::fstatat;
@@ -640,13 +576,6 @@ fn entry_present_at(dir: &std::fs::File, name: &str) -> Result<bool, nix::errno:
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn read_optional_regular_file_at(
     dir: &std::fs::File,
     name: &str,
@@ -691,13 +620,6 @@ fn read_optional_regular_file_at(
     Ok(Some(buf))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 fn open_selected_plaintext_disk_in(
     instance_dir: &std::fs::File,
     sandbox_id: &str,
@@ -765,13 +687,6 @@ fn open_selected_plaintext_disk_in(
 /// search-only `instance/` directories succeed), verifying a single-link
 /// regular file within rootfs size bounds without a LUKS magic header, and
 /// returning its `(dev, ino, len)` identity.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
 pub(super) fn open_selected_plaintext_disk(
     cache_root: &Path,
     sandbox_id: &str,
@@ -779,6 +694,30 @@ pub(super) fn open_selected_plaintext_disk(
     let sandbox_dir = open_pinned_sandbox_dir(cache_root, sandbox_id)?;
     let instance_dir = open_pinned_subdir(&sandbox_dir, sandbox_id, "instance")?;
     open_selected_plaintext_disk_in(&instance_dir, sandbox_id)
+}
+
+fn pinned_dir_is_btrfs_subvolume(dir: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        // `open_pinned_subdir` opens `instance/` with `O_PATH` so search-only
+        // (`02710`) subvolumes remain traversable. `fstat(2)` works on `O_PATH`
+        // descriptors, whereas `fstatfs(2)` returns EBADF; `statfs("/proc/self/fd/<fd>")`
+        // queries the pinned dentry directly without re-walking the path.
+        if dir.metadata()?.ino() != 256 {
+            return Ok(false);
+        }
+        let fd_path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let stat = nix::sys::statfs::statfs(fd_path.as_str()).map_err(std::io::Error::from)?;
+        Ok(stat.filesystem_type() == nix::sys::statfs::BTRFS_SUPER_MAGIC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
 }
 
 /// One unified read-only post-staging skip gate (C4) invoked after ordinary
@@ -789,474 +728,351 @@ pub(super) fn open_selected_plaintext_disk(
 /// 1. Plaintext disk with no conflicting encryption signals (a legacy omitted
 ///    `encrypted` flag in `snapshot.json` is allowed when non-conflicting).
 /// 2. Non-composite standalone disk verified through pinned no-follow directory
-///    descriptors (`instance/` and `snapshot/`), plus single-link regular
-///    `instance/rootfs.ext4` within rootfs size bounds and free of LUKS magic.
+///    descriptors (`instance/` verified as a btrfs subvolume and `snapshot/`),
+///    plus single-link regular `instance/rootfs.ext4` within rootfs size bounds,
+///    matching declared `rootfs_size_mib` / `rootfs_size_bytes` capacities, and
+///    free of LUKS magic.
 /// 3. Registered full suspend checkpoint pin (`current_local_artifact_id`,
 ///    `ArtifactKind::Full`, `ArtifactOrigin::Suspend`) matching `snapshot.json`,
 ///    unanimous source execution and runtime family across the sandbox row,
 ///    `snapshot/snapshot.json`, and optional `snapshot/runtime.json` and
 ///    `metadata.json` when present, plus compiled-environment validation.
-/// 4. Durable copy evidence (`selected_uri`, `backup_completed_at`, or C2 local
-///    backup protection).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "cold-boot restore activation adopts it in a later change"
-    )
-)]
+/// 4. Durable copy evidence (`staged_remote_uri`, `backup_completed_at`, or C2
+///    local backup protection).
 pub(super) fn assess_plaintext_upgrade_eligibility(
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
     durable_copy: DurableCopyEvidence<'_>,
 ) -> PlaintextUpgradeEligibility {
+    assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+        cache_root,
+        sandbox,
+        mapper_present,
+        durable_copy,
+        pinned_dir_is_btrfs_subvolume,
+    )
+}
+
+fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+    cache_root: &Path,
+    sandbox: &SandboxRow,
+    mapper_present: bool,
+    durable_copy: DurableCopyEvidence<'_>,
+    is_btrfs_subvolume: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
+) -> PlaintextUpgradeEligibility {
+    match check_plaintext_upgrade_eligibility(
+        cache_root,
+        sandbox,
+        mapper_present,
+        durable_copy,
+        is_btrfs_subvolume,
+    ) {
+        Ok((source_execution, selected_disk)) => PlaintextUpgradeEligibility::Eligible {
+            source_execution,
+            selected_disk,
+        },
+        Err(reason) => PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
+    }
+}
+
+fn check_plaintext_upgrade_eligibility(
+    cache_root: &Path,
+    sandbox: &SandboxRow,
+    mapper_present: bool,
+    durable_copy: DurableCopyEvidence<'_>,
+    mut is_btrfs_subvolume: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
+) -> Result<(ExecutionMetadata, SelectedPlaintextDisk), String> {
+    let id = &sandbox.id;
     if sandbox.volume_encryption {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} is volume-encrypted; skipping plaintext cold-boot upgrade",
-                sandbox.id
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} is volume-encrypted; skipping plaintext cold-boot upgrade"
+        ));
     }
     if mapper_present {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} has conflicting active dm-mapper or loop device despite volume_encryption=false",
-                sandbox.id
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} has conflicting active dm-mapper or loop device despite volume_encryption=false"
+        ));
     }
 
-    let sandbox_dir = match open_pinned_sandbox_dir(cache_root, &sandbox.id) {
-        Ok(dir) => dir,
-        Err(reason) => return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
-    };
-    let instance_dir = match open_pinned_subdir(&sandbox_dir, &sandbox.id, "instance") {
-        Ok(dir) => dir,
-        Err(reason) => return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
-    };
-    let snapshot_dir = match open_pinned_subdir(&sandbox_dir, &sandbox.id, "snapshot") {
-        Ok(dir) => dir,
-        Err(reason) => return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
-    };
-
-    for name in CONFLICTING_INSTANCE_FILES {
-        match entry_present_at(&instance_dir, name) {
-            Ok(false) => {}
-            Ok(true) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} has conflicting encrypted or composite COW artifact instance/{name} despite volume_encryption=false",
-                        sandbox.id
-                    ),
-                };
-            }
-            Err(error) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} could not verify absence of instance/{name}: {error}",
-                        sandbox.id
-                    ),
-                };
-            }
+    let sandbox_dir = open_pinned_sandbox_dir(cache_root, id)?;
+    let instance_dir = open_pinned_subdir(&sandbox_dir, id, "instance")?;
+    match is_btrfs_subvolume(&instance_dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "sandbox {id} instance/ is not a btrfs subvolume; skipping cold-boot upgrade"
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "sandbox {id} could not verify instance/ btrfs subvolume status: {error}"
+            ));
         }
     }
-    for name in CONFLICTING_SNAPSHOT_FILES {
-        match entry_present_at(&snapshot_dir, name) {
-            Ok(false) => {}
-            Ok(true) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} has conflicting encrypted or composite COW artifact snapshot/{name}",
-                        sandbox.id
-                    ),
-                };
-            }
-            Err(error) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} could not verify absence of snapshot/{name}: {error}",
-                        sandbox.id
-                    ),
-                };
+    let snapshot_dir = open_pinned_subdir(&sandbox_dir, id, "snapshot")?;
+
+    for (dir, label, files) in [
+        (&instance_dir, "instance", CONFLICTING_INSTANCE_FILES),
+        (&snapshot_dir, "snapshot", CONFLICTING_SNAPSHOT_FILES),
+    ] {
+        for name in files {
+            match entry_present_at(dir, name) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(format!(
+                        "sandbox {id} has conflicting encrypted or composite COW artifact {label}/{name}"
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "sandbox {id} could not verify absence of {label}/{name}: {error}"
+                    ));
+                }
             }
         }
     }
 
     // 1. Require known source execution, matching runtime family, and a
     // registered full suspend checkpoint pin on the sandbox row.
-    let Some(row_execution) = sandbox.execution_metadata.as_ref() else {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} has no persisted execution metadata; refusing unknown disk",
-                sandbox.id
-            ),
-        };
-    };
+    let row_execution = sandbox.execution_metadata.as_ref().ok_or_else(|| {
+        format!("sandbox {id} has no persisted execution metadata; refusing unknown disk")
+    })?;
     if row_execution.environment().is_none() {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} row execution metadata omits environment; refusing unknown disk",
-                sandbox.id
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} row execution metadata omits environment; refusing unknown disk"
+        ));
     }
     if RuntimeKind::parse(&sandbox.runtime).ok() != Some(row_execution.runtime().kind) {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} row runtime {:?} disagrees with execution runtime {:?}",
-                sandbox.id,
-                sandbox.runtime,
-                row_execution.runtime().kind
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} row runtime {:?} disagrees with execution runtime {:?}",
+            sandbox.runtime,
+            row_execution.runtime().kind
+        ));
     }
-    let Some(pinned_artifact_id) = sandbox.current_local_artifact_id else {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} lacks a registered current_local_artifact_id checkpoint pin",
-                sandbox.id
-            ),
-        };
-    };
+    let pinned_artifact_id = sandbox.current_local_artifact_id.ok_or_else(|| {
+        format!("sandbox {id} lacks a registered current_local_artifact_id checkpoint pin")
+    })?;
     if sandbox.current_local_artifact_kind != Some(ArtifactKind::Full)
         || sandbox.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
     {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} row artifact pin ({:?}/{:?}) is not a full suspend checkpoint",
-                sandbox.id,
-                sandbox.current_local_artifact_kind,
-                sandbox.current_local_artifact_origin
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} row artifact pin ({:?}/{:?}) is not a full suspend checkpoint",
+            sandbox.current_local_artifact_kind, sandbox.current_local_artifact_origin
+        ));
     }
 
     // 2. Inspect `snapshot/snapshot.json` through the pinned `snapshot/`
     // descriptor for encryption conflicts, snapshot identity, and source
     // execution agreement.
-    let snapshot_raw = match read_optional_regular_file_at(
+    let snapshot_raw = read_optional_regular_file_at(
         &snapshot_dir,
         "snapshot.json",
-        &format!("sandbox {} snapshot/snapshot.json", sandbox.id),
-    ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                reason: format!("sandbox {} snapshot/snapshot.json missing", sandbox.id),
-            };
-        }
-        Err(reason) => return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
-    };
-    let snapshot_value: serde_json::Value = match serde_json::from_slice(&snapshot_raw) {
-        Ok(value) => value,
-        Err(error) => {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                reason: format!("sandbox {} snapshot.json invalid: {error}", sandbox.id),
-            };
-        }
-    };
+        &format!("sandbox {id} snapshot/snapshot.json"),
+    )?
+    .ok_or_else(|| format!("sandbox {id} snapshot/snapshot.json missing"))?;
+    let snapshot_value: serde_json::Value = serde_json::from_slice(&snapshot_raw)
+        .map_err(|error| format!("sandbox {id} snapshot.json invalid: {error}"))?;
     if let Some(enc) = snapshot_value.get("encrypted") {
         match enc.as_bool() {
-            Some(true) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} snapshot.json marks encrypted=true (LUKS-pair)",
-                        sandbox.id
-                    ),
-                };
-            }
             Some(false) => {}
+            Some(true) => {
+                return Err(format!(
+                    "sandbox {id} snapshot.json marks encrypted=true (LUKS-pair)"
+                ));
+            }
             None => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} snapshot.json has non-boolean encrypted field",
-                        sandbox.id
-                    ),
-                };
+                return Err(format!(
+                    "sandbox {id} snapshot.json has non-boolean encrypted field"
+                ));
             }
         }
     }
     if let Some(sbx_val) = snapshot_value.get("sandbox")
         && !sbx_val.is_null()
     {
-        let Some(sbx_obj) = sbx_val.as_object() else {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                reason: format!(
-                    "sandbox {} snapshot.json has malformed non-object sandbox field",
-                    sandbox.id
-                ),
-            };
-        };
+        let sbx_obj = sbx_val.as_object().ok_or_else(|| {
+            format!("sandbox {id} snapshot.json has malformed non-object sandbox field")
+        })?;
         if let Some(vol_enc) = sbx_obj.get("volume_encryption") {
             match vol_enc.as_bool() {
                 Some(false) => {}
                 Some(true) => {
-                    return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                        reason: format!(
-                            "sandbox {} snapshot.json sandbox.volume_encryption=true conflicts with plaintext upgrade",
-                            sandbox.id
-                        ),
-                    };
+                    return Err(format!(
+                        "sandbox {id} snapshot.json sandbox.volume_encryption=true conflicts with plaintext upgrade"
+                    ));
                 }
                 None => {
-                    return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                        reason: format!(
-                            "sandbox {} snapshot.json has non-boolean sandbox.volume_encryption field",
-                            sandbox.id
-                        ),
-                    };
+                    return Err(format!(
+                        "sandbox {id} snapshot.json has non-boolean sandbox.volume_encryption field"
+                    ));
                 }
             }
         }
     }
-    let snapshot_meta: crate::snapshot_upload::SnapshotMeta =
-        match serde_json::from_slice(&snapshot_raw) {
-            Ok(meta) => meta,
-            Err(error) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} snapshot.json missing versioned SnapshotMeta: {error}",
-                        sandbox.id
-                    ),
-                };
-            }
-        };
+    let snapshot_meta: crate::snapshot_upload::SnapshotMeta = serde_json::from_slice(&snapshot_raw)
+        .map_err(|error| {
+            format!("sandbox {id} snapshot.json missing versioned SnapshotMeta: {error}")
+        })?;
     if snapshot_meta.rootfs_encryption_source.is_some() {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} snapshot.json declares rootfs_encryption_source; refusing plaintext upgrade",
-                sandbox.id
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} snapshot.json declares rootfs_encryption_source; refusing plaintext upgrade"
+        ));
     }
     let is_btrfs_send = match snapshot_meta.rootfs_diff_format.as_deref() {
         None => false,
         Some(crate::snapshot_upload::ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1) => true,
         Some(other) => {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                reason: format!(
-                    "sandbox {} snapshot.json has unsupported rootfs_diff_format {other:?}",
-                    sandbox.id
-                ),
-            };
+            return Err(format!(
+                "sandbox {id} snapshot.json has unsupported rootfs_diff_format {other:?}"
+            ));
         }
     };
-    if snapshot_meta.sandbox_id != sandbox.id {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} snapshot.json belongs to {}",
-                sandbox.id, snapshot_meta.sandbox_id
-            ),
-        };
+    if snapshot_meta.sandbox_id != *id {
+        return Err(format!(
+            "sandbox {id} snapshot.json belongs to {}",
+            snapshot_meta.sandbox_id
+        ));
     }
     if snapshot_meta.artifact_kind != Some(ArtifactKind::Full) {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} snapshot.json has non-full or missing artifact_kind {:?}",
-                sandbox.id, snapshot_meta.artifact_kind
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} snapshot.json has non-full or missing artifact_kind {:?}",
+            snapshot_meta.artifact_kind
+        ));
     }
     if snapshot_meta.artifact_origin != Some(ArtifactOrigin::Suspend) {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} snapshot.json has non-suspend or missing artifact_origin {:?}",
-                sandbox.id, snapshot_meta.artifact_origin
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} snapshot.json has non-suspend or missing artifact_origin {:?}",
+            snapshot_meta.artifact_origin
+        ));
     }
     if snapshot_meta.local_artifact_id != Some(pinned_artifact_id) {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} snapshot.json local_artifact_id {:?} disagrees with pinned row artifact {}",
-                sandbox.id, snapshot_meta.local_artifact_id, pinned_artifact_id
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} snapshot.json local_artifact_id {:?} disagrees with pinned row artifact {pinned_artifact_id}",
+            snapshot_meta.local_artifact_id
+        ));
     }
     if RuntimeKind::parse(&snapshot_meta.source.runtime).ok() != Some(row_execution.runtime().kind)
     {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} snapshot.json source.runtime {:?} disagrees with row execution runtime {:?}",
-                sandbox.id,
-                snapshot_meta.source.runtime,
-                row_execution.runtime().kind
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} snapshot.json source.runtime {:?} disagrees with row execution runtime {:?}",
+            snapshot_meta.source.runtime,
+            row_execution.runtime().kind
+        ));
     }
-    let host_arch = match super::tail_support::host_architecture() {
-        Ok(arch) => arch,
-        Err(error) => {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                reason: format!("host architecture unavailable: {error}"),
-            };
-        }
-    };
-    let snapshot_execution = match snapshot_meta.execution_metadata(host_arch) {
-        Ok(meta) => meta.into_execution(),
-        Err(error) => {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                reason: format!(
-                    "sandbox {} snapshot.json execution metadata invalid: {error}",
-                    sandbox.id
-                ),
-            };
-        }
-    };
+    let host_arch = super::tail_support::host_architecture()
+        .map_err(|error| format!("host architecture unavailable: {error}"))?;
+    let snapshot_execution = snapshot_meta
+        .execution_metadata(host_arch)
+        .map_err(|error| format!("sandbox {id} snapshot.json execution metadata invalid: {error}"))?
+        .into_execution();
     if snapshot_execution.environment().is_none() || row_execution != &snapshot_execution {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} row execution ({:?}) disagrees with snapshot.json ({:?})",
-                sandbox.id,
-                row_execution.environment(),
-                snapshot_execution.environment(),
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} row execution ({:?}) disagrees with snapshot.json ({:?})",
+            row_execution.environment(),
+            snapshot_execution.environment()
+        ));
     }
 
     // 3. Inspect optional `snapshot/runtime.json` when present (clean remote
     // staging and ordinary suspend checkpoints omit it and rely on versioned
     // `snapshot.json`); reject symlinks, special files, unreadable, malformed,
     // or disagreeing overrides.
-    match read_optional_regular_file_at(
+    if let Some(runtime_raw) = read_optional_regular_file_at(
         &snapshot_dir,
         "runtime.json",
-        &format!("sandbox {} snapshot/runtime.json", sandbox.id),
-    ) {
-        Ok(Some(runtime_raw)) => {
-            let runtime_execution = match serde_json::from_slice::<
-                pplx_space_execution_spec::SnapshotExecutionMetadata,
-            >(&runtime_raw)
-            {
-                Ok(meta) => meta.into_execution(),
-                Err(error) => {
-                    return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                        reason: format!(
-                            "sandbox {} snapshot/runtime.json invalid: {error}",
-                            sandbox.id
-                        ),
-                    };
-                }
-            };
-            if runtime_execution.environment().is_none() || row_execution != &runtime_execution {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} row execution ({:?}) disagrees with snapshot/runtime.json ({:?})",
-                        sandbox.id,
-                        row_execution.environment(),
-                        runtime_execution.environment(),
-                    ),
-                };
-            }
+        &format!("sandbox {id} snapshot/runtime.json"),
+    )? {
+        let runtime_execution = serde_json::from_slice::<
+            pplx_space_execution_spec::SnapshotExecutionMetadata,
+        >(&runtime_raw)
+        .map_err(|error| format!("sandbox {id} snapshot/runtime.json invalid: {error}"))?
+        .into_execution();
+        if runtime_execution.environment().is_none() || row_execution != &runtime_execution {
+            return Err(format!(
+                "sandbox {id} row execution ({:?}) disagrees with snapshot/runtime.json ({:?})",
+                row_execution.environment(),
+                runtime_execution.environment()
+            ));
         }
-        Ok(None) => {}
-        Err(reason) => return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
     }
 
     // 4. Verify `metadata.json` when present through the pinned sandbox
     // descriptor so symlinks, special files, or conflicting metadata fail closed.
-    match read_optional_regular_file_at(
+    if let Some(raw) = read_optional_regular_file_at(
         &sandbox_dir,
         "metadata.json",
-        &format!("sandbox {} metadata.json", sandbox.id),
-    ) {
-        Ok(None) => {}
-        Err(reason) => return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason },
-        Ok(Some(raw)) => {
-            let artifact: SandboxArtifactMetadata = match serde_json::from_slice(&raw) {
-                Ok(artifact) => artifact,
-                Err(error) => {
-                    return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                        reason: format!(
-                            "sandbox {} source metadata.json invalid: {error}",
-                            sandbox.id
-                        ),
-                    };
-                }
-            };
-            if artifact.sandbox_id.to_string() != sandbox.id {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} source metadata belongs to {}",
-                        sandbox.id, artifact.sandbox_id
-                    ),
-                };
-            }
-            if artifact.execution.environment().is_none() || row_execution != &artifact.execution {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!(
-                        "sandbox {} row execution disagrees with disk metadata.json",
-                        sandbox.id
-                    ),
-                };
-            }
+        &format!("sandbox {id} metadata.json"),
+    )? {
+        let artifact: SandboxArtifactMetadata = serde_json::from_slice(&raw)
+            .map_err(|error| format!("sandbox {id} source metadata.json invalid: {error}"))?;
+        if artifact.sandbox_id.to_string() != *id {
+            return Err(format!(
+                "sandbox {id} source metadata belongs to {}",
+                artifact.sandbox_id
+            ));
+        }
+        if artifact.execution.environment().is_none() || row_execution != &artifact.execution {
+            return Err(format!(
+                "sandbox {id} row execution disagrees with disk metadata.json"
+            ));
         }
     }
 
-    let catalog =
-        match CompiledEnvironment::cached_for_architecture(row_execution.guest().architecture) {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-                    reason: format!("compiled catalog unavailable: {error}"),
-                };
-            }
-        };
-    let Some(compiled) = CompiledEnvironment::of_execution(catalog, row_execution) else {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} source execution does not match a known compiled environment",
-                sandbox.id
-            ),
-        };
-    };
-    if let Err(error) = compiled.definition().check_execution(row_execution) {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} source execution violates compiled environment contract: {error}",
-                sandbox.id
-            ),
-        };
-    }
+    let catalog = CompiledEnvironment::cached_for_architecture(row_execution.guest().architecture)
+        .map_err(|error| format!("compiled catalog unavailable: {error}"))?;
+    let compiled = CompiledEnvironment::of_execution(catalog, row_execution).ok_or_else(|| {
+        format!("sandbox {id} source execution does not match a known compiled environment")
+    })?;
+    compiled
+        .definition()
+        .check_execution(row_execution)
+        .map_err(|error| {
+            format!("sandbox {id} source execution violates compiled environment contract: {error}")
+        })?;
 
     // 5. Require durable copy evidence bound to the pinned checkpoint before
     //    any upgrade mutation.
     if !durable_copy.is_satisfied_for(pinned_artifact_id) {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} lacks durable copy evidence for pinned artifact {} (no matching staged_remote_uri, backup_completed_at, or C2 local backup)",
-                sandbox.id, pinned_artifact_id
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} lacks durable copy evidence for pinned artifact {pinned_artifact_id} (no matching staged_remote_uri, backup_completed_at, or C2 local backup)"
+        ));
     }
 
     // 6. Verify the canonical standalone regular plaintext disk file through
     //    the already-pinned `instance/` descriptor (rejecting symlinks,
-    //    hard-links, oversized/empty disks, and LUKS magic headers).
-    let selected_disk = match open_selected_plaintext_disk_in(&instance_dir, &sandbox.id) {
-        Ok(disk) => disk,
-        Err(reason) => {
-            return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { reason };
-        }
-    };
+    //    hard-links, oversized/empty disks, capacity mismatches, and LUKS magic).
+    let selected_disk = open_selected_plaintext_disk_in(&instance_dir, id)?;
     if !is_btrfs_send
         && let Some(expected_len) = snapshot_meta.rootfs_size_bytes
         && selected_disk.len != expected_len
     {
-        return PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore {
-            reason: format!(
-                "sandbox {} instance/rootfs.ext4 length ({}) disagrees with full snapshot.json rootfs_size_bytes ({expected_len})",
-                sandbox.id, selected_disk.len
-            ),
-        };
+        return Err(format!(
+            "sandbox {id} instance/rootfs.ext4 length ({}) disagrees with full snapshot.json rootfs_size_bytes ({expected_len})",
+            selected_disk.len
+        ));
+    }
+    for (label, mib) in [
+        (
+            "snapshot.json source.rootfs_size_mib",
+            snapshot_meta.source.rootfs_size_mib,
+        ),
+        ("sandbox row rootfs_size_mb", sandbox.rootfs_size_mb),
+    ] {
+        if let Some(mib) = mib {
+            let expected = pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(mib)
+                .map_err(|error| format!("sandbox {id} {label} ({mib} MiB) is invalid: {error}"))?
+                .as_bytes();
+            if selected_disk.len != expected {
+                return Err(format!(
+                    "sandbox {id} instance/rootfs.ext4 length ({}) disagrees with {label} ({mib} MiB = {expected} bytes)",
+                    selected_disk.len
+                ));
+            }
+        }
     }
 
-    PlaintextUpgradeEligibility::Eligible {
-        source_execution: row_execution.clone(),
-        selected_disk,
-    }
+    Ok((row_execution.clone(), selected_disk))
 }
 
 #[cfg(test)]
