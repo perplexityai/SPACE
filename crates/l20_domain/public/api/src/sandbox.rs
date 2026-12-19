@@ -3,24 +3,30 @@ use pplx_space_durations::SimpleDuration;
 use crate::PublicApiParseError;
 
 #[cfg(feature = "serde")]
-pub(crate) fn deserialize_timeout<'de, Deserializer>(
+pub(crate) fn deserialize_required_idle_timeout<'de, Deserializer>(
     deserializer: Deserializer,
 ) -> Result<SimpleDuration, Deserializer::Error>
 where
     Deserializer: serde::Deserializer<'de>,
 {
     deserialize_idle_timeout(deserializer)?
-        .ok_or_else(|| serde::de::Error::custom("timeout must be a duration string"))
+        .ok_or_else(|| serde::de::Error::custom("idle_timeout must be a duration string"))
 }
 
-pub(crate) fn idle_timeout_secs(timeout: SimpleDuration) -> Result<u64, PublicApiParseError> {
+pub(crate) fn idle_timeout_secs(timeout: SimpleDuration) -> Result<u32, PublicApiParseError> {
     let duration = timeout.as_duration();
-    if duration.subsec_nanos() != 0 || duration.as_secs() > i64::MAX as u64 {
+    // u32 is the range of the node API's seconds field, a wire bound rather
+    // than a product limit: idle timeouts have no maximum.
+    if duration.subsec_nanos() != 0 {
         return Err(PublicApiParseError(
-            "idle_timeout must resolve to whole seconds within the supported deadline range",
+            "idle_timeout must resolve to whole seconds, at most 4294967295 seconds",
         ));
     }
-    Ok(duration.as_secs())
+    u32::try_from(duration.as_secs()).map_err(|_| {
+        PublicApiParseError(
+            "idle_timeout must resolve to whole seconds, at most 4294967295 seconds",
+        )
+    })
 }
 
 #[cfg(feature = "serde")]

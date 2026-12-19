@@ -4210,6 +4210,10 @@ async fn admission_claim_executes_and_runs_under_the_claimed_id(
     .await
     .expect("created sandbox is readable");
     assert_eq!(public.idle_timeout.as_deref(), Some(expected_timeout));
+    assert!(
+        !auto_lifecycle.wake_on_access(),
+        "neither idle action wakes on access"
+    );
     assert_eq!(public.idle_action, Some(expected_action));
     // `reserved_sandbox_id` is unique, so this is the slot's own row.
     let reserved = reserved_slot(&fixture.db.pool, slot.reserved_sandbox_id)

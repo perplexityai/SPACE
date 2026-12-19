@@ -7,6 +7,9 @@ type SchemaMutation = fn(&mut Value);
 // changes belong only in the generated document; a future API version should
 // establish its own baseline rather than replacing this one.
 const INITIAL_OPENAPI_BASELINE: &str = include_str!("initial_openapi_baseline.json");
+// The floor for the change that made `setSandboxTimeout` and the
+// create-time idle fields stable. Like the initial floor, it is never refreshed.
+const SET_TIMEOUT_OPENAPI_BASELINE: &str = include_str!("set_timeout_openapi_baseline.json");
 
 fn contract() -> Value {
     json!({
@@ -68,6 +71,28 @@ fn current_stable_contract_is_compatible_with_baseline() {
 
     check_openapi_compatibility(&baseline, &current)
         .expect("current stable OpenAPI contract must remain compatible with the baseline");
+}
+
+#[test]
+fn current_stable_contract_is_compatible_with_the_set_timeout_baseline() {
+    let baseline: Value = serde_json::from_str(SET_TIMEOUT_OPENAPI_BASELINE)
+        .expect("set_timeout OpenAPI compatibility baseline must be valid JSON");
+    assert_eq!(
+        baseline["paths"]["/sandboxes/{sandbox_id}:set_timeout"]["post"]["operationId"],
+        "setSandboxTimeout",
+        "the baseline freezes setSandboxTimeout"
+    );
+    for field in ["idle_timeout", "idle_action"] {
+        assert!(
+            baseline["components"]["schemas"]["CreateSandboxRequest"]["properties"][field]
+                .is_object(),
+            "the baseline freezes create-time {field}"
+        );
+    }
+    let current = super::super::stable_openapi_value();
+    check_openapi_compatibility(&baseline, &current).expect(
+        "current stable OpenAPI contract must remain compatible with the set_timeout baseline",
+    );
 }
 
 // The baseline gate above only walks the operations and schemas the baseline

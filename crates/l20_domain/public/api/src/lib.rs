@@ -1194,19 +1194,24 @@ pub type PublicSandboxMetadata = BTreeMap<String, PublicSandboxMetadataValue>;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetSandboxTimeoutRequest {
+    /// Positive compact idle duration, such as `600s` or `1.5m`, resolving to
+    /// whole seconds.
+    // `timeout` is the field's name before it matched create. Live callers
+    // still send it, so it stays an undocumented input alias.
     #[cfg_attr(
         feature = "serde",
-        serde(deserialize_with = "sandbox::deserialize_timeout")
+        serde(
+            alias = "timeout",
+            deserialize_with = "sandbox::deserialize_required_idle_timeout"
+        )
     )]
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
-    pub timeout: SimpleDuration,
+    #[cfg_attr(feature = "schema", schemars(schema_with = "schema::idle_timeout"))]
+    pub idle_timeout: SimpleDuration,
 }
 
 impl SetSandboxTimeoutRequest {
-    pub fn timeout_secs(&self) -> Result<u32, PublicApiParseError> {
-        let seconds = sandbox::idle_timeout_secs(self.timeout)?;
-        u32::try_from(seconds)
-            .map_err(|_| PublicApiParseError("timeout exceeds 4294967295 seconds"))
+    pub fn idle_timeout_secs(&self) -> Result<u32, PublicApiParseError> {
+        sandbox::idle_timeout_secs(self.idle_timeout)
     }
 }
 
@@ -1289,7 +1294,8 @@ pub struct CreateSandboxRequest {
     )]
     pub auto_lifecycle: Option<AutoLifecyclePolicy>,
     /// Positive compact idle duration, such as `600s` or `1.5m`, resolving to
-    /// whole seconds within the supported deadline range. Omit for the default.
+    /// whole seconds. After this long without access the sandbox takes its
+    /// idle_action. Omit for six hours.
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -1300,12 +1306,13 @@ pub struct CreateSandboxRequest {
     )]
     #[cfg_attr(
         feature = "schema",
-        schemars(schema_with = "schema::optional_incubating_string")
+        schemars(schema_with = "schema::optional_idle_timeout")
     )]
     pub idle_timeout: Option<SimpleDuration>,
-    /// Action after the idle duration: delete or suspend. Defaults to suspend
-    /// when idle_timeout is provided. Cannot be combined with auto_lifecycle.
-    /// Suspend allows waking on access; delete does not.
+    /// Action after the idle duration: suspend (the default) or delete. A
+    /// suspended sandbox stays suspended until wakeSandbox; other calls to it
+    /// are refused. Requires idle_timeout and cannot be combined with
+    /// auto_lifecycle.
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -1316,13 +1323,13 @@ pub struct CreateSandboxRequest {
     )]
     #[cfg_attr(
         feature = "schema",
-        schemars(schema_with = "schema::optional_incubating_idle_action_input")
+        schemars(schema_with = "schema::optional_idle_action_input")
     )]
     pub idle_action: Option<SandboxIdleAction>,
 }
 
 impl CreateSandboxRequest {
-    pub fn idle_timeout_secs(&self) -> Result<Option<u64>, PublicApiParseError> {
+    pub fn idle_timeout_secs(&self) -> Result<Option<u32>, PublicApiParseError> {
         if (self.idle_timeout.is_some() || self.idle_action.is_some())
             && self.auto_lifecycle.is_some()
         {
@@ -1422,22 +1429,18 @@ pub struct PublicSandbox {
     )]
     #[cfg_attr(
         feature = "schema",
-        schemars(schema_with = "schema::optional_incubating_date_time")
+        schemars(schema_with = "schema::optional_date_time")
     )]
     pub expires_at: Option<time::OffsetDateTime>,
     /// Idle duration in seconds, such as `600s`, for a single access-idle stage.
     /// Null when the policy cannot be represented by idle_timeout and idle_action.
     #[cfg_attr(feature = "serde", serde(default))]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(schema_with = "schema::optional_incubating_string")
-    )]
     pub idle_timeout: Option<String>,
     /// Action paired with idle_timeout; null for policies with other shapes.
     #[cfg_attr(feature = "serde", serde(default))]
     #[cfg_attr(
         feature = "schema",
-        schemars(schema_with = "schema::optional_incubating_idle_action")
+        schemars(schema_with = "schema::optional_idle_action")
     )]
     pub idle_action: Option<SandboxIdleAction>,
     #[cfg_attr(feature = "serde", serde(with = "time::serde::rfc3339"))]

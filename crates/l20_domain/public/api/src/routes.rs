@@ -246,7 +246,7 @@ native_operations! {
     STOP_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:stop", SANDBOX_ACTION_RUNTIME_PATH, Post, "stopSandbox", Incubating);
     SUSPEND_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:suspend", SANDBOX_ACTION_RUNTIME_PATH, Post, "suspendSandbox", Stable);
     WAKE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:wake", SANDBOX_ACTION_RUNTIME_PATH, Post, "wakeSandbox", Stable);
-    SET_SANDBOX_TIMEOUT = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:set_timeout", SANDBOX_ACTION_RUNTIME_PATH, Post, "setSandboxTimeout", Incubating);
+    SET_SANDBOX_TIMEOUT = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:set_timeout", SANDBOX_ACTION_RUNTIME_PATH, Post, "setSandboxTimeout", Stable);
     ATTACH_SESSION = NativeOperation::data_plane("/v1/sessions/{session_id}/attach", Get, "attachSession", Incubating);
     STREAM_SESSION_EVENTS = NativeOperation::data_plane("/v1/sessions/{session_id}/events", Get, "streamSessionEvents", Stable);
     PROXY_SESSION = NativeOperation::data_plane("/v1/sessions/{session_id}/proxy", Get, "proxySession", Incubating);
