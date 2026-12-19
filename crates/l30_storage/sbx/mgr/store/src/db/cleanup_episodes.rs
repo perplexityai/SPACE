@@ -1707,7 +1707,12 @@ fn quarantine_cleanup_episode_in(
     if !row.state.is_cleanup_owned() {
         return Ok(None);
     }
-    let reason = if suspend_evidence_requires_retention(Some(unsafe_evidence)) {
+    let reason = if unsafe_evidence == RESTORE_UPGRADE_RETAINED_BACKUP {
+        format!(
+            "{RESTORE_UPGRADE_RETAINED_BACKUP}: activation compensation cannot safely reach {}",
+            episode.completion,
+        )
+    } else if suspend_evidence_requires_retention(Some(unsafe_evidence)) {
         format!(
             "{unsafe_evidence}; activation compensation cannot safely reach {}",
             episode.completion,

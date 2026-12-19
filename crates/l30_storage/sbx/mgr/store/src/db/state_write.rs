@@ -744,6 +744,33 @@ pub fn update_state_from(
     write_state_from(conn, id, edge.from, edge.to)
 }
 
+/// Restage a full process-snapshot rollback's `stopped` row as `suspended` and
+/// optionally persist the rolled-back checkpoint's execution binding in the
+/// same `IMMEDIATE` transaction, so an interruption before
+/// `start_from_checkpoint` cannot leave a newer execution binding stranded on
+/// the row.
+pub fn restage_rolled_back_full_snapshot_with_execution(
+    conn: &Connection,
+    id: &str,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+) -> Result<StateWriteOutcome> {
+    let tx = immediate_transaction(conn)?;
+    let outcome = update_state_from(&tx, id, &edges::PROCESS_SNAPSHOT_ROLLBACK_RESTAGE)?;
+    let should_bind = match outcome {
+        StateWriteOutcome::Applied { .. } => true,
+        StateWriteOutcome::Refused {
+            found,
+            refusal: StateWriteRefusal::FromState,
+        } if found.is_unowned(edges::PROCESS_SNAPSHOT_ROLLBACK_RESTAGE.to()) => true,
+        _ => false,
+    };
+    if should_bind && let Some(execution) = execution {
+        upsert_sandbox_execution_metadata_in_transaction(&tx, id, execution)?;
+    }
+    tx.commit()?;
+    Ok(outcome)
+}
+
 /// [`update_state_from`] over an arbitrary from-set, for tests that sweep
 /// from-sets no edge has.
 #[cfg(any(test, feature = "test-support"))]

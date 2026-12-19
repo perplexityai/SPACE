@@ -787,12 +787,10 @@ impl SandboxManagerService {
         let cpu_budget = restore_cpu_budget(vcpu, snapshot_execution.cpu_budget())?;
         let captured_memory = snapshot_execution.guest_memory();
         let producer_execution = snapshot_execution.into_execution();
-        if !allow_execution_rollback
-            && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-                saved.runtime().kind != producer_execution.runtime().kind
-                    || saved.guest() != producer_execution.guest()
-            })
-        {
+        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+            saved.runtime().kind != producer_execution.runtime().kind
+                || saved.guest() != producer_execution.guest()
+        }) {
             return Err(Status::failed_precondition(
                 "checkpoint runtime, guest, or environment differs from the sandbox binding",
             ));
@@ -809,9 +807,14 @@ impl SandboxManagerService {
         )
         .await?;
         if !allow_execution_rollback
+            && restored_snapshot.storage_uri.is_none()
             && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
                 saved.environment() != producer_execution.environment()
                     && saved.environment() != requested_execution.environment()
+                    && !super::runtime_upgrade::node_effects::is_restore_compatible_consumer(
+                        &producer_execution,
+                        saved,
+                    )
                     && (super::validation::is_non_default_execution(saved)
                         || super::validation::is_non_default_execution(&producer_execution))
             })

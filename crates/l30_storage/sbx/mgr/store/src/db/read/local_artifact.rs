@@ -48,22 +48,6 @@ pub fn local_artifact(
     }
 }
 
-/// The `backup_completed_at` timestamp on a local artifact row, if stamped.
-pub fn local_artifact_backup_completed_at(
-    conn: &Connection,
-    local_artifact_id: LocalArtifactId,
-) -> Result<Option<String>> {
-    use crate::db::handle::OptionalExtension;
-    Ok(conn
-        .query_row(
-            "SELECT backup_completed_at FROM local_artifacts WHERE local_artifact_id = ?1",
-            rusqlite::params![local_artifact_id.to_string()],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
-}
-
 /// The identities of `sandbox_id`'s artifact rows whose bytes are at
 /// `local_path`; more than one is a catalog conflict over those bytes.
 pub fn local_artifacts_at_path(

@@ -209,7 +209,9 @@ pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool
     ) || failure_reason.is_some_and(|reason| {
         reason
             .strip_prefix(RESTORE_UPGRADE_RETAINED_BACKUP)
-            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(' '))
+            .is_some_and(|rest| {
+                rest.starts_with(':') || rest.starts_with(';') || rest.starts_with(' ')
+            })
     })
 }
 pub const PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE: &str =

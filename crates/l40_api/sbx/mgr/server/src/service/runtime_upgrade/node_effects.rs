@@ -665,11 +665,69 @@ pub(in crate::service) fn backup_snapshot_name(
     format!("d-operation-restore-upgrade-{attempt_id}")
 }
 
+/// Whether `consumer` is a restore-compatible execution environment for a
+/// checkpoint produced by `producer`, matching `selection::select` for
+/// `CompatibleSelection::Restore` (same Firecracker runtime family, host,
+/// guest, backend, isolation, boot profile, memory-state support, and snapshot
+/// compatibility profile). This prevents false positives when a prior restore
+/// failed after binding a compatible consumer, while still refusing genuine
+/// cross-environment mismatches such as E0 vs E1.
+pub(in crate::service) fn is_restore_compatible_consumer(
+    producer: &pplx_space_execution_spec::ExecutionMetadata,
+    consumer: &pplx_space_execution_spec::ExecutionMetadata,
+) -> bool {
+    if consumer.runtime().kind != producer.runtime().kind || consumer.guest() != producer.guest() {
+        return false;
+    }
+    if consumer.environment() == producer.environment() {
+        return true;
+    }
+    let Ok(catalog) =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
+            producer.guest().architecture,
+        )
+    else {
+        return false;
+    };
+    let (Some(source_entry), Some(consumer_entry)) = (
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, producer),
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, consumer),
+    ) else {
+        return false;
+    };
+    if source_entry.definition().reference() == consumer_entry.definition().reference() {
+        return true;
+    }
+    if consumer_entry.release().release.kind != pplx_space_execution_spec::RuntimeKind::Firecracker
+        || !source_entry.supports_memory_state()
+        || !consumer_entry.supports_memory_state()
+    {
+        return false;
+    }
+    if source_entry.definition().check_execution(producer).is_err()
+        || consumer_entry
+            .definition()
+            .check_execution(consumer)
+            .is_err()
+    {
+        return false;
+    }
+    let src = source_entry.definition().descriptor().spec();
+    let cand = consumer_entry.definition().descriptor().spec();
+    src.host == cand.host
+        && src.guest == cand.guest
+        && src.backend == cand.backend
+        && src.isolation == cand.isolation
+        && src.boot == cand.boot
+        && src.compatibility == cand.compatibility
+}
+
 /// Refuse any checkpoint adoption or backup path when the sandbox row already
-/// records a different execution environment than the checkpoint's producer
-/// sidecar (stale E0 `snapshot/` left behind after a crash between E1 commit
-/// and retirement). Legacy unbound and default E0 bindings stay interoperable
-/// so pre-binding rows and sidecarless E0 checkpoints still work.
+/// records a restore-incompatible execution environment compared to the
+/// checkpoint's producer sidecar (stale E0 `snapshot/` left behind after a
+/// crash between E1 commit and retirement). Legacy unbound, default E0, and
+/// restore-compatible consumer bindings stay interoperable so pre-binding rows,
+/// sidecarless E0 checkpoints, and compatible-consumer retries still work.
 pub(in crate::service) fn refuse_superseded_checkpoint(
     sandbox: &crate::db::SandboxRow,
     snapshot_dir: &Path,
@@ -687,6 +745,7 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
         })?
         .into_execution();
     let environment_superseded = saved.environment() != producer.environment()
+        && !is_restore_compatible_consumer(&producer, saved)
         && (crate::service::validation::is_non_default_execution(saved)
             || crate::service::validation::is_non_default_execution(&producer));
     if saved.runtime().kind != producer.runtime().kind

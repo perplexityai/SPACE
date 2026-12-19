@@ -1333,15 +1333,29 @@ impl SandboxManagerService {
             )?;
         }
 
-        if crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+        if let Some(episode) = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
             .cleanup_episode()
             .strict()
             .map_err(|e| Status::internal(format!("read cleanup ownership: {e}")))?
-            .is_some_and(|episode| episode.completion == CleanupCompletion::DeletePoolClone)
         {
-            return Err(
-                Status::failed_precondition("prepared clone disposal owns this sandbox").into(),
-            );
+            if episode.completion == CleanupCompletion::DeletePoolClone {
+                return Err(Status::failed_precondition(
+                    "prepared clone disposal owns this sandbox",
+                )
+                .into());
+            }
+            if episode.is_restore_upgrade_armed() {
+                if target_state == SandboxState::Deleting
+                    && completion.deletes_row()
+                    && !discard_retained_filesystem
+                {
+                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                }
+                return Err(Status::failed_precondition(
+                    "restore-upgrade retention episode owns this sandbox",
+                )
+                .into());
+            }
         }
         if let Some(observed_state) = mode.observed_state() {
             let current_state = crate::db::read::sandbox(&transaction, &sandbox_id_string)
@@ -1588,6 +1602,18 @@ impl SandboxManagerService {
             Ok(()) => {}
             Err(crate::db::SupersedeActivationError::QuarantineRecoveryInProgress) => {
                 return Err(CleanupAdmissionError::QuarantineRecoveryInProgress { sandbox_id });
+            }
+            Err(crate::db::SupersedeActivationError::RestoreUpgradeRetentionArmed) => {
+                if target_state == SandboxState::Deleting
+                    && completion.deletes_row()
+                    && !discard_retained_filesystem
+                {
+                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                }
+                return Err(Status::failed_precondition(
+                    "restore-upgrade retention episode owns this sandbox",
+                )
+                .into());
             }
             Err(crate::db::SupersedeActivationError::StateWriteNotApplied(
                 crate::db::SandboxStateWriteNotApplied::Missing,
