@@ -1180,6 +1180,7 @@ pub(super) async fn configure_process_env_for_activation(
     cleanup_id: Option<SandboxCleanupEpisodeId>,
 ) -> Result<(), Status> {
     if process_env.is_empty() {
+        crate::guest_config::apply_persisted_guest_config_if_present(db, sandbox_id).await;
         return Ok(());
     }
     let read = || {
@@ -1229,6 +1230,8 @@ pub(super) async fn configure_process_env_for_activation(
     .map_err(|status| activation_env_failure_status(phase, status));
     if let Err(error) = &result {
         tracing::warn!(sandbox_id, phase, %error, "failed to configure sandbox process env after guest activation");
+    } else {
+        crate::guest_config::apply_persisted_guest_config_if_present(db, sandbox_id).await;
     }
     result
 }
