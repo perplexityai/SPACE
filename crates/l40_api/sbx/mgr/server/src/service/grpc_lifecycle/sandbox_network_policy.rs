@@ -172,12 +172,13 @@ impl SandboxManagerService {
     /// An inheriting sandbox keeps its override until the template default
     /// this Manager serves meets the one the caller expects, so it can't take
     /// an older default Template Manager has already replaced. The check reads
-    /// the cached default, as Create and pool adoption do. A cached default
-    /// older than the expected one is dropped, and a fetch a change
-    /// notification ended was for a superseded default, so either answer gets
-    /// one more check against a new fetch. Refusals carry the template-policy
-    /// dependency marker; a malformed hint is invalid. Returns the served
-    /// default the hint was checked against, or `None` without a hint.
+    /// the default Template Manager serves now, as Create and pool adoption
+    /// do, or the cached default from a Template Manager without that read.
+    /// A default older than the expected one, or a fetch a change
+    /// notification ended, gets one more check. Refusals carry the
+    /// template-policy dependency marker; a malformed hint is invalid. Returns
+    /// the served default the hint was checked against, or `None` without a
+    /// hint.
     async fn require_expected_template_default(
         &self,
         template: &str,
@@ -259,14 +260,16 @@ impl SandboxManagerService {
         }
         // The template check can wait on Template Manager, so it runs before
         // the wake lock instead of holding back a wake. Only the checked
-        // default crosses into the locked section, which decides the update
-        // from the row it reads there.
+        // default, and the change notifications since the check began, cross
+        // into the locked section, which decides the update from the row it
+        // reads there.
         let template_default_check =
             if update_checks_template_default(&sandbox, req, requested_authority) {
+                let changes = self.template_network_policies.watch_changes();
                 let checked = self
                     .require_expected_template_default(&sandbox.template, req)
                     .await?;
-                Some((sandbox.template.clone(), checked))
+                Some((sandbox.template.clone(), checked, changes))
             } else {
                 None
             };
@@ -296,30 +299,47 @@ impl SandboxManagerService {
         // update waited.
         refuse_synchronous_update_of_pool_member(&sandbox, req)?;
         let publish_node_state = !should_skip_node_publish(&request);
-        let checked_template_default =
-            if update_checks_template_default(&sandbox, req, requested_authority) {
-                match template_default_check {
-                    Some((template, checked)) if template == sandbox.template => checked,
-                    // Without an expected default there is nothing to check.
-                    _ if req.template_network_policy.is_none() => None,
-                    // The row changed while the update waited for the lock,
-                    // and now needs a check the update didn't make. The next
-                    // send makes it. Aborted, not Unavailable: only this
-                    // sandbox is held back, not its template's other
-                    // inheritors.
-                    _ => {
+        let checked_template_default = if update_checks_template_default(
+            &sandbox,
+            req,
+            requested_authority,
+        ) {
+            match template_default_check {
+                Some((template, checked, mut changes)) if template == sandbox.template => {
+                    // The default changed while the update waited, so the
+                    // one it checked may be gone. As with a changed row, the
+                    // next send checks the new one.
+                    if checked.is_some() && changes.changed(&template) {
                         return Err(
                             pplx_space_sbx_mgr_client::template_policy_dependency_status(
                                 Status::aborted(
-                                    "the sandbox changed while the update waited; send it again",
+                                    "the template's default changed while the update waited; send it again",
                                 ),
                             ),
                         );
                     }
+                    checked
                 }
-            } else {
-                None
-            };
+                // Without an expected default there is nothing to check.
+                _ if req.template_network_policy.is_none() => None,
+                // The row changed while the update waited for the lock,
+                // and now needs a check the update didn't make. The next
+                // send makes it. Aborted, not Unavailable: only this
+                // sandbox is held back, not its template's other
+                // inheritors.
+                _ => {
+                    return Err(
+                        pplx_space_sbx_mgr_client::template_policy_dependency_status(
+                            Status::aborted(
+                                "the sandbox changed while the update waited; send it again",
+                            ),
+                        ),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let desired_generation = set_network_policy_desired_generation(
             &sandbox,
             &policy_override,
@@ -686,7 +706,9 @@ impl SandboxManagerService {
             .and_then(network_policy_from_proto)?;
         crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        self.template_network_policies.invalidate(template).await;
+        self.template_network_policies
+            .template_changed(template)
+            .await;
 
         let sandboxes = {
             let db = self.db_conn()?;

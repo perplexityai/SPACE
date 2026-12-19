@@ -127,9 +127,12 @@ pub enum NetworkPolicyWaitPath {
     Admission,
     Cached,
     Fetch,
+    /// A hint check's read of the policy Template Manager serves now.
+    Read,
 }
 
-/// One foreground cache resolution, including admission and cache hits.
+/// One foreground cache resolution, including admission and cache hits, or
+/// one hint check's policy read.
 /// Dropping an unfinished observation records caller cancellation, not timeout.
 #[derive(Debug)]
 #[must_use]
@@ -172,6 +175,7 @@ impl Drop for NetworkPolicyWait {
             NetworkPolicyWaitPath::Admission => "admission",
             NetworkPolicyWaitPath::Cached => "cached",
             NetworkPolicyWaitPath::Fetch => "fetch",
+            NetworkPolicyWaitPath::Read => "read",
         };
         let tags = [tag("result", result), tag("path", path)];
         counter("reconcile.network_policy.wait", 1, &tags);

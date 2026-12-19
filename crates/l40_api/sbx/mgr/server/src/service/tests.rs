@@ -805,12 +805,31 @@ pub(crate) mod service_tests {
         );
     }
 
+    /// A service whose Template Manager predates the policy read, so a hint
+    /// check is answered through the template-policy cache.
+    fn service_checking_hints_through_the_cache(
+        conn: crate::db::Connection,
+    ) -> SandboxManagerService {
+        SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                template_resolver: Arc::new(
+                    crate::template_resolver::fake::FakeTemplateResolver::refusing(
+                        Status::unavailable("template-manager is outside this test"),
+                    )
+                    .refusing_policy_reads(Status::unimplemented("predates the policy read")),
+                ),
+                ..SandboxManagerServiceOptions::for_test()
+            },
+        )
+    }
+
     #[tokio::test]
     async fn pool_adoption_template_policy_failure_leaves_donor_unclaimed() {
         let conn = crate::db::test_conn();
         let id = SandboxId::new();
         insert_pool_donor(&conn, id);
-        let service = service_for_teardown_test(conn);
+        let service = service_checking_hints_through_the_cache(conn);
         let cache = service.template_network_policies.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (fail, failure) = tokio::sync::oneshot::channel();
@@ -1001,7 +1020,7 @@ pub(crate) mod service_tests {
         let conn = crate::db::test_conn();
         let id = SandboxId::new();
         insert_pool_donor(&conn, id);
-        let service = service_for_teardown_test(conn);
+        let service = service_checking_hints_through_the_cache(conn);
         let policy = pplx_space_net_common::proto::NetworkPolicyV1::from(
             &pplx_space_net_common::NetworkPolicyV1::deny_all(),
         );
