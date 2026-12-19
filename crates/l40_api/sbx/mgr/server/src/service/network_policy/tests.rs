@@ -15,19 +15,21 @@ fn refusing_cache() -> (TemplateNetworkPolicyCache, Arc<FakeTemplateResolver>) {
     (cache, templates)
 }
 
-/// A cache whose Template Manager serves `policy` as the template's default.
-fn cache_serving(
-    policy: &EffectiveNetworkPolicy,
-) -> (TemplateNetworkPolicyCache, Arc<FakeTemplateResolver>) {
+/// A Template Manager that serves `policy` as the template's default.
+fn template_manager_serving(policy: &EffectiveNetworkPolicy) -> FakeTemplateResolver {
     let served = pplx_space_template_mgr_client::proto::GetTemplateResponse {
         network_policy: Some(network_policy_to_proto(&policy.policy)),
         network_policy_generation: policy.generation,
         network_policy_authority: policy.authority.as_proto_i32(),
         ..Default::default()
     };
-    cache_with(FakeTemplateResolver::new(move || {
-        Ok(tonic::Response::new(served.clone()))
-    }))
+    FakeTemplateResolver::new(move || Ok(tonic::Response::new(served.clone())))
+}
+
+fn cache_serving(
+    policy: &EffectiveNetworkPolicy,
+) -> (TemplateNetworkPolicyCache, Arc<FakeTemplateResolver>) {
+    cache_with(template_manager_serving(policy))
 }
 
 fn cache_with(
@@ -119,10 +121,12 @@ async fn template_policy_refresh_uses_current_owner_across_local_changes_and_rec
     }
 }
 
+/// Each row runs against a Template Manager that answers the policy read and
+/// one that predates it, whose check is answered through the cache.
 #[tokio::test(start_paused = true)]
 async fn template_policy_hints_are_admission_requirements_not_cache_authority() {
     use crate::db::PolicyAuthority::{Cluster, Local};
-    for (source_authority, generation, hint_authority, hint_generation, matching, expected) in [
+    let rows = [
         (Cluster, 4, Cluster, 5, true, Some(tonic::Code::Unavailable)),
         (
             Cluster,
@@ -152,14 +156,26 @@ async fn template_policy_hints_are_admission_requirements_not_cache_authority() 
             true,
             Some(tonic::Code::FailedPrecondition),
         ),
-    ] {
+    ];
+    for (
+        reads,
+        (source_authority, generation, hint_authority, hint_generation, matching, expected),
+    ) in [true, false]
+        .into_iter()
+        .flat_map(|reads| rows.map(|row| (reads, row)))
+    {
         let source = EffectiveNetworkPolicy::new(
             NetworkPolicyV1::deny_all(),
             generation,
             source_authority,
             true,
         );
-        let (cache, templates) = cache_serving(&source);
+        let mut template_manager = template_manager_serving(&source);
+        if !reads {
+            template_manager = template_manager
+                .refusing_policy_reads(Status::unimplemented("predates the policy read"));
+        }
+        let (cache, templates) = cache_with(template_manager);
         cache
             .get_or_fetch_with("seed", move |_| async move { Ok(source) })
             .await
@@ -186,8 +202,8 @@ async fn template_policy_hints_are_admission_requirements_not_cache_authority() 
             );
         }
         let admission_error = admission.err();
-        // The hint is checked against one read of the owner's policy, never a
-        // build lookup.
+        // The hint is checked against one read of the owner's policy, or the
+        // cached one, never a build lookup.
         assert_eq!(
             templates
                 .lookups()
@@ -202,9 +218,10 @@ async fn template_policy_hints_are_admission_requirements_not_cache_authority() 
                 error
             ));
         }
-        if expected.is_some() {
+        if expected.is_some() && !reads {
             // Failed admission invalidates the lagging cache, so the next caller
-            // can observe reconciliation instead of waiting for the TTL.
+            // can observe reconciliation instead of waiting for the TTL. A
+            // fresh read is already what the cache holds.
             let fresh = cache
                 .get_or_fetch_with("seed", |_| async {
                     Ok(EffectiveNetworkPolicy::new(
@@ -293,18 +310,15 @@ async fn a_failed_policy_read_refuses_the_hint_check_without_the_cache() {
         crate::db::PolicyAuthority::Cluster,
         true,
     );
-    let slow = cache_serving(&hint).1;
     for (templates, code) in [
         (
             FakeTemplateResolver::refusing(Status::unavailable("template-manager is restarting")),
             tonic::Code::Internal,
         ),
         (
-            Arc::into_inner(slow)
-                .expect("the only reference")
-                .delaying_policy_reads(
-                    TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT + Duration::from_secs(1),
-                ),
+            template_manager_serving(&hint).delaying_policy_reads(
+                TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT + Duration::from_secs(1),
+            ),
             tonic::Code::DeadlineExceeded,
         ),
     ] {
@@ -351,6 +365,112 @@ async fn a_change_watcher_counts_its_templates_notifications_and_any_it_missed()
 
     assert!(behind.changed("seed"));
     assert!(!cache.watch_changes().changed("seed"));
+}
+
+/// A fresh read becomes the cached default, unless a change notification
+/// arrived while it ran: the read may predate that change.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    for overtaken in [false, true] {
+        let templates =
+            template_manager_serving(&served).delaying_policy_reads(Duration::from_secs(2));
+        let (cache, _templates) = cache_with(templates);
+        let check = tokio::spawn({
+            let cache = cache.clone();
+            let hint = served.clone();
+            async move { cache.require_hint("seed", &hint, true).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if overtaken {
+            cache.template_changed("seed").await;
+        }
+
+        check.await.unwrap().expect("the read meets the hint");
+
+        let cached = cache
+            .inner
+            .lock()
+            .await
+            .cached
+            .get("seed")
+            .map(|cached| cached.policy.generation);
+        assert_eq!(cached, (!overtaken).then_some(5), "overtaken: {overtaken}");
+    }
+}
+
+/// A fresh read that refuses a hint doesn't end another caller's lookup of
+/// the template: nothing about the template changed.
+#[tokio::test(start_paused = true)]
+async fn a_refused_fresh_hint_leaves_another_callers_lookup_running() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let (cache, _templates) = cache_serving(&served);
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let lookup = tokio::spawn({
+        let cache = cache.clone();
+        let answer = served.clone();
+        async move {
+            cache
+                .get_or_fetch_with("seed", move |_| async move {
+                    released.await.unwrap();
+                    Ok(answer)
+                })
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    let ahead = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        6,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+
+    let error = cache
+        .require_hint("seed", &ahead, true)
+        .await
+        .expect_err("Template Manager hasn't reached the hint");
+    release.send(()).unwrap();
+
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(lookup.await.unwrap().unwrap().generation, 5);
+}
+
+/// A check that falls back to GetTemplate shares the five-second wait the
+/// policy read began; the fallback doesn't start a wait of its own.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_to_get_template_shares_the_checks_wait() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates = template_manager_serving(&served)
+        .delayed(Duration::from_secs(6))
+        .delaying_policy_reads(Duration::from_secs(4))
+        .refusing_policy_reads(Status::not_found("no settings"));
+    let (cache, _templates) = cache_with(templates);
+    let started = tokio::time::Instant::now();
+
+    let error = cache
+        .require_hint("seed", &served, true)
+        .await
+        .expect_err("GetTemplate outlasts what is left of the wait");
+
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert_eq!(started.elapsed(), TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT);
+    cache.task_tracker.close();
 }
 
 #[tokio::test(start_paused = true)]

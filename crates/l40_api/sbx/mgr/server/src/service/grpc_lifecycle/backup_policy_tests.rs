@@ -1908,9 +1908,10 @@ async fn an_inheriting_sandbox_answers_with_the_default_template_manager_serves_
 }
 
 /// The check reads the template's policy alone, which Template Manager
-/// answers from its settings, so a clear doesn't wait for the template's
-/// build to resolve. With node-controller's sends a minute apart, a slow
-/// build no longer keeps it from completing.
+/// answers from its settings, so clearing an allow override to inherit a
+/// deny default doesn't wait for the template's build to resolve. With
+/// node-controller's sends a minute apart, a slow build no longer keeps it
+/// from completing.
 #[rstest::rstest]
 #[tokio::test(start_paused = true)]
 async fn a_clear_completes_on_its_first_send_however_long_the_build_takes_to_resolve(
@@ -1918,13 +1919,21 @@ async fn a_clear_completes_on_its_first_send_however_long_the_build_takes_to_res
 ) {
     use crate::template_resolver::fake::LookupChannel;
     let template_manager = Arc::new(
-        fake_template_manager_serving(Egress::Allow, 5)
+        fake_template_manager_serving(Egress::Deny, 5)
             .delayed(std::time::Duration::from_secs(build_seconds)),
     );
     let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        Some(&stored_policy(Egress::Allow)),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
 
     let response = service
-        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .set_network_policy(inherit_expecting(&id, Egress::Deny, 5))
         .await
         .expect("the first send completes")
         .into_inner();
@@ -1943,6 +1952,40 @@ async fn a_clear_completes_on_its_first_send_however_long_the_build_takes_to_res
             .iter()
             .all(|lookup| lookup.channel == LookupChannel::PolicyRead)
     );
+    drain_service_tasks(&service).await;
+}
+
+/// The default a clear was checked against is the one the gateway is then
+/// given, though Sandbox Manager had cached an older, more permissive one
+/// and the change notification hasn't arrived.
+#[tokio::test]
+async fn the_gateway_is_given_the_default_a_clear_was_checked_against() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Deny, 5)).await;
+    service.template_network_policies.invalidate("seed").await;
+    let cached_allow = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Allow),
+        4,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached_allow) })
+        .await
+        .unwrap();
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Deny, 5))
+        .await
+        .expect("Template Manager serves the expected default");
+
+    let enforced = service
+        .effective_network_policy(&service.lookup_sandbox(&id).unwrap())
+        .await
+        .expect("the inherited default resolves");
+    assert_eq!(enforced.policy, stored_policy(Egress::Deny));
+    assert_eq!(enforced.generation, 5);
     drain_service_tasks(&service).await;
 }
 
