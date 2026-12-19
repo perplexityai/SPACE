@@ -47,7 +47,7 @@ pub enum SpaceApiError {
     UnreadableResponse {
         status: u16,
         #[source]
-        source: Option<reqwest::Error>,
+        source: Option<serde_json::Error>,
     },
 }
 
@@ -210,17 +210,21 @@ impl HttpSpaceApi {
             .await
             .map_err(|error| SpaceApiError::Transport(error.without_url()))?;
         let status = response.status();
-        let unreadable = |error: reqwest::Error| SpaceApiError::UnreadableResponse {
+        // A body that stops arriving is a failed exchange, like one that fails
+        // before the status line. Only a body that arrived and is not what
+        // SPACE sends is unreadable.
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| SpaceApiError::Transport(error.without_url()))?;
+        let unreadable = |error: serde_json::Error| SpaceApiError::UnreadableResponse {
             status: status.as_u16(),
-            source: Some(error.without_url()),
+            source: Some(error),
         };
         if status.is_success() {
-            return response.json::<T>().await.map_err(unreadable);
+            return serde_json::from_slice(&body).map_err(unreadable);
         }
-        let envelope = response
-            .json::<PublicErrorEnvelope>()
-            .await
-            .map_err(unreadable)?;
+        let envelope: PublicErrorEnvelope = serde_json::from_slice(&body).map_err(unreadable)?;
         Err(SpaceApiError::Refused {
             status: status.as_u16(),
             code: envelope.code,
@@ -274,8 +278,16 @@ impl SpaceApi for HttpSpaceApi {
         cursor: Option<&PageCursor>,
     ) -> Result<PublicPage<PublicSandbox>, SpaceApiError> {
         let mut url = self.url(&["v1", "sandboxes"]);
+        // The endpoint may carry query parameters of its own; its paging
+        // parameters would repeat or override the driver's.
+        let inherited: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(name, _)| name != "limit" && name != "cursor")
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
         {
             let mut query = url.query_pairs_mut();
+            query.clear().extend_pairs(inherited);
             query.append_pair("limit", LIST_PAGE_LIMIT);
             if let Some(cursor) = cursor {
                 query.append_pair("cursor", cursor.as_str());

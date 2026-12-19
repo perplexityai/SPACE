@@ -254,3 +254,51 @@ fn an_answer_without_spaces_envelope_is_retryable_by_its_status() {
         assert!(!retryable(status), "{status}");
     }
 }
+
+#[tokio::test]
+async fn list_drops_paging_parameters_the_endpoint_carries() {
+    let (served, recorder) = control_plane().await;
+    let endpoint = format!("{}?limit=1&cursor=stale&tenant=a", served.endpoint.as_url());
+    let api = HttpSpaceApi::new(
+        endpoint.parse().unwrap(),
+        &SpaceApiToken::parse(TOKEN).unwrap(),
+    )
+    .unwrap();
+
+    api.list_sandboxes(None).await.unwrap();
+
+    let query = recorder.lock().unwrap().query.clone().unwrap();
+    assert_eq!(query, "tenant=a&limit=1000");
+}
+
+#[tokio::test]
+async fn a_body_that_stops_arriving_is_retryable() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request).await;
+        // Promise more of the body than is sent, then hang up.
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"id\":",
+            )
+            .await;
+    });
+    let api = HttpSpaceApi::new(
+        endpoint.parse().unwrap(),
+        &SpaceApiToken::parse(TOKEN).unwrap(),
+    )
+    .unwrap();
+
+    let interrupted = api.get_sandbox(sandbox_id("001")).await.unwrap_err();
+
+    assert!(
+        matches!(interrupted, SpaceApiError::Transport(_)),
+        "{interrupted:?}"
+    );
+    assert!(interrupted.is_retryable());
+}

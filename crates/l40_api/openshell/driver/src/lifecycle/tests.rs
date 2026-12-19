@@ -410,7 +410,12 @@ async fn a_read_that_never_answers_does_not_outlast_the_deadline() {
     space.stall_reads();
     let started = Instant::now();
 
-    let timed_out = lifecycle.create(request("sb-1", "user-1")).await;
+    let timed_out = tokio::time::timeout(
+        Duration::from_secs(3600),
+        lifecycle.create(request("sb-1", "user-1")),
+    )
+    .await
+    .expect("the create should end");
 
     assert!(
         matches!(timed_out, Err(CreateError::TimedOut { .. })),
@@ -466,4 +471,81 @@ async fn only_delete_lists_space_again_for_an_id_the_cache_does_not_know() {
         DeleteOutcome::Released
     );
     assert!(space.sandboxes().is_empty());
+}
+
+#[tokio::test]
+async fn a_listing_that_answers_late_does_not_replace_what_a_newer_one_showed() {
+    let space = FakeSpace::new();
+    let lifecycle = Arc::new(driver(&space));
+    let late = space.delay_next_listing();
+    let stale = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.list().await }
+    });
+    while space.listings() == 0 {
+        tokio::task::yield_now().await;
+    }
+    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    assert_eq!(lifecycle.list().await.unwrap().len(), 1);
+
+    late.release();
+
+    assert!(stale.await.unwrap().unwrap().is_empty());
+    assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_never_answers_fails_at_its_deadline() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    space.stall_reads();
+    let started = Instant::now();
+
+    // Bounded here too, so a listing without a deadline fails this test
+    // instead of hanging it.
+    let listed = tokio::time::timeout(Duration::from_secs(3600), lifecycle.list())
+        .await
+        .expect("the listing should end");
+
+    assert!(
+        matches!(listed, Err(InventoryError::TimedOut { .. })),
+        "{listed:?}"
+    );
+    assert_eq!(started.elapsed(), LifecycleTiming::default().list_deadline);
+}
+
+#[tokio::test]
+async fn delete_releases_a_sandbox_that_replaced_one_deleted_under_the_same_id() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+
+    // SPACE remembers a delete's key after it has forgotten the create's, so
+    // the same OpenShell ID can be bound to a new SPACE sandbox by then.
+    for _ in 0..2 {
+        space.insert(binding("sb-1", "user-1").to_metadata());
+        assert_eq!(
+            lifecycle.delete(&id("sb-1")).await.unwrap(),
+            DeleteOutcome::Released
+        );
+    }
+    assert!(space.sandboxes().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_stops_retrying_once_the_binding_is_removed_in_space() {
+    let space = FakeSpace::new();
+    let lifecycle = Arc::new(driver(&space));
+    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    space.fail_deletes(1);
+    let deleting = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.delete(&id("sb-1")).await }
+    });
+    // Between the delete operation that fails and the one that would follow.
+    tokio::time::sleep(LifecycleTiming::default().poll_interval / 2).await;
+    space.set_metadata(created.sandbox.id, PublicSandboxMetadata::new());
+
+    assert_eq!(deleting.await.unwrap().unwrap(), DeleteOutcome::NotBound);
+    assert_eq!(space.delete_keys().len(), 1);
+    assert_eq!(space.sandboxes().len(), 1);
 }
