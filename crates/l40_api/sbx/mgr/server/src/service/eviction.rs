@@ -839,22 +839,29 @@ impl SandboxManagerService {
         );
         let row_retains_filesystem =
             row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy;
-        // Walk `snapshots/` on the blocking artifact pool while holding the
-        // cleanup fence, staging lock, and artifact lock inside the task so
-        // Tokio workers never block on filesystem I/O and cancellation cannot
-        // release the guards before the scan finishes. The guards are returned
-        // still held through the SQLite claim below.
+        // Walk `snapshots/` on Tokio's blocking pool directly (without waiting
+        // behind bulk `artifact_io` artifact copies) while carrying the drain
+        // state writer, cleanup fence, staging lock, and artifact lock inside
+        // the task so Tokio workers never block on filesystem I/O and
+        // cancellation cannot release the guards before the scan finishes. The
+        // guards are returned still held through the SQLite claim below.
+        let writer = super::drain::inherited_state_writer(&self.drain_state);
+        let service = self.clone();
+        let span = tracing::Span::current();
         let sandbox_id_owned = sandbox_id.to_owned();
-        let (fence, staging_guard, artifact_guard) = self
-            .blocking_artifact_io(move |service| {
+        let (fence, staging_guard, artifact_guard) = tokio::task::spawn_blocking(move || {
+            span.in_scope(move || {
+                let _writer = writer;
                 service.refuse_eviction_snapshot_blockers(
                     &sandbox_id_owned,
                     check_unrecorded,
                     row_retains_filesystem,
                 )?;
-                Ok((fence, staging_guard, artifact_guard))
+                Ok::<_, Status>((fence, staging_guard, artifact_guard))
             })
-            .await?;
+        })
+        .await
+        .map_err(|error| Status::internal(format!("eviction snapshot scan task: {error}")))??;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(

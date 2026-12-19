@@ -253,6 +253,25 @@ fn direct_delete_preserves_suspend_publication_refusal() {
         old_reader_err,
         SubstrateError::SuspendInFlight { .. }
     ));
+    // Mixed-version rollback-claim slot check: updated Direct treats
+    // `delete_not_admitted_status` as pre-admission (`clear_unconfirmed_dispatch`),
+    // preserving an existing `in_flight_ambiguous` claim hold across retries; a
+    // rollback-target Direct reader treats the embedded legacy marker as a
+    // fence-serialized refusal (`clear_fence_serialized_uncertain_dispatch`),
+    // which holds until `uncertain_until` elapses and is safe because the worker
+    // serializes through the per-sandbox cleanup fence before emitting it.
+    let updated_slot = pplx_space_sandbox_store::create::CreateRollbackClaimSlot::default();
+    updated_slot.mark_in_flight_uncertain_dispatch(Duration::from_secs(60));
+    updated_slot.clear_unconfirmed_dispatch();
+    assert!(updated_slot.blocks_claim_release());
+    let rollback_reader_slot = pplx_space_sandbox_store::create::CreateRollbackClaimSlot::default();
+    rollback_reader_slot.mark_in_flight_uncertain_dispatch(Duration::from_secs(60));
+    rollback_reader_slot.clear_fence_serialized_uncertain_dispatch();
+    assert!(rollback_reader_slot.blocks_claim_release());
+    let expired_reader_slot = pplx_space_sandbox_store::create::CreateRollbackClaimSlot::default();
+    expired_reader_slot.mark_in_flight_uncertain_dispatch(Duration::ZERO);
+    expired_reader_slot.clear_fence_serialized_uncertain_dispatch();
+    assert!(!expired_reader_slot.blocks_claim_release());
     assert!(matches!(
         direct_delete_error(sandbox_id, tonic::Status::aborted("other conflict")),
         SubstrateError::Failed { .. }

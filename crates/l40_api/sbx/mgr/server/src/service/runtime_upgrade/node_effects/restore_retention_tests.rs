@@ -612,64 +612,63 @@ async fn orphan_recovery_reclaim_guard_and_refused_unpersisted_delete_preserve_b
     let err = rg.reclaim_guard(rsnaps).await.unwrap_err().to_string();
     assert!(err.contains("inspect restore-upgrade backup"), "{err}");
 
-    // Refused unpersisted Delete fallback enforces DB retention holds (and SuspendPublicationPending
-    // precedence) without dispatching node cleanup or dropping monitoring registrations.
+    // Refused unpersisted Delete fallback enforces DB retention holds, SuspendPublicationPending
+    // precedence, and undecodable-row fail-closed refusal without dispatching node cleanup or
+    // dropping monitoring registrations.
+    async fn run_fallback(h: &H, mutate_during_barrier: impl FnOnce(&H)) -> Status {
+        let wait = Duration::from_secs(5);
+        h.exec(
+            "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
+            &h.id,
+        );
+        h.svc
+            .db_conn()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_delete_claim BEFORE UPDATE OF state ON main.sandboxes \
+             WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(ABORT, 'scripted refusal'); END;",
+            )
+            .unwrap();
+        let barrier = Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        *h.svc.cleanup_executor.admission_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+        let mut req = h.del_req(None);
+        req.extensions_mut()
+            .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+        let svc = h.svc.clone();
+        let task = tokio::spawn(async move { svc.delete(req).await });
+        tokio::time::timeout(wait, barrier.entered.notified())
+            .await
+            .unwrap();
+        mutate_during_barrier(h);
+        barrier.release.add_permits(1);
+        tokio::time::timeout(wait, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+    }
+
     let live = H::new();
-    live.exec(
-        "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-        &live.id,
-    );
-    live.svc
-        .db_conn()
-        .unwrap()
-        .execute_batch(
-            "CREATE TEMP TRIGGER refuse_delete_claim BEFORE UPDATE OF state ON main.sandboxes \
-         WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(ABORT, 'scripted refusal'); END;",
-        )
-        .unwrap();
     live.svc.watchdog.rearm_sandbox_from_db(&live.id).await;
     live.svc
         .snapshot_scheduler
         .add_sandbox(live.id.clone(), "default".into())
         .await;
-    assert!(
-        live.svc
-            .watchdog
-            .sidecar_info_for_test(&live.id)
-            .await
-            .is_some()
-    );
-    assert!(live.svc.snapshot_scheduler.is_active(&live.id).await);
-
-    let barrier = Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Semaphore::new(0),
-    });
-    *live.svc.cleanup_executor.admission_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
-    let mut del_req = live.del_req(None);
-    del_req
-        .extensions_mut()
-        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
-    let svc = live.svc.clone();
-    let del_task = tokio::spawn(async move { svc.delete(del_req).await });
-    let wait = Duration::from_secs(5);
-    tokio::time::timeout(wait, barrier.entered.notified())
-        .await
-        .unwrap();
-    let (_, fallback_backup) = live.backup(AttemptId::new());
-    live.exec(
-        &format!(
-            "UPDATE sandboxes SET state = 'quarantined', failure_reason = '{}' WHERE id = ?1",
-            client::RESTORE_UPGRADE_RETAINED_BACKUP
-        ),
-        &live.id,
-    );
-    barrier.release.add_permits(1);
-    let err = tokio::time::timeout(wait, del_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
+    let mut fallback_backup = PathBuf::new();
+    let err = run_fallback(&live, |h| {
+        fallback_backup = h.backup(AttemptId::new()).1;
+        h.exec(
+            &format!(
+                "UPDATE sandboxes SET state = 'quarantined', failure_reason = '{}' WHERE id = ?1",
+                client::RESTORE_UPGRADE_RETAINED_BACKUP
+            ),
+            &h.id,
+        );
+    })
+    .await;
     assert!(
         client::is_retained_filesystem_only_copy_status(&err),
         "{err}"
@@ -685,41 +684,118 @@ async fn orphan_recovery_reclaim_guard_and_refused_unpersisted_delete_preserve_b
     );
     assert!(live.svc.snapshot_scheduler.is_active(&live.id).await);
 
-    // SuspendPublicationPending takes precedence in unpersisted fallback as well.
     let susp = H::new();
-    susp.exec(
-        "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
-        &susp.id,
-    );
-    susp.svc
-        .db_conn()
-        .unwrap()
-        .execute_batch(
-            "CREATE TEMP TRIGGER refuse_delete_claim BEFORE UPDATE OF state ON main.sandboxes \
-         WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(ABORT, 'scripted refusal'); END;",
-        )
-        .unwrap();
-    let susp_barrier = Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Semaphore::new(0),
-    });
-    *susp.svc.cleanup_executor.admission_barrier.lock().unwrap() = Some(Arc::clone(&susp_barrier));
-    let mut susp_req = susp.del_req(None);
-    susp_req
-        .extensions_mut()
-        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
-    let susp_svc = susp.svc.clone();
-    let susp_task = tokio::spawn(async move { susp_svc.delete(susp_req).await });
-    tokio::time::timeout(wait, susp_barrier.entered.notified())
-        .await
-        .unwrap();
-    susp.set_suspending();
-    susp_barrier.release.add_permits(1);
-    let err = tokio::time::timeout(wait, susp_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
+    let err = run_fallback(&susp, H::set_suspending).await;
     assert!(client::is_suspend_publication_pending_status(&err), "{err}");
     assert!(susp.cleanups.lock().unwrap().is_empty());
+
+    let bad_fb = H::new();
+    let err = run_fallback(&bad_fb, |h| {
+        db::test_fixtures::other_release::newer_worker_state_under_cleanup(
+            &h.svc.db_conn().unwrap(),
+            &h.id,
+        );
+    })
+    .await;
+    assert!(client::is_delete_not_admitted(&err), "{err}");
+    assert!(bad_fb.cleanups.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_refusals_serialize_under_fence_and_eviction_skips_artifact_io() {
+    let wait = Duration::from_secs(5);
+
+    // Pre-admission Delete decode errors wait behind an in-flight Delete's cleanup fence before
+    // returning `delete_not_admitted_status`, and observe deletion if D1 removed the row.
+    for (sql, d1_deletes) in [
+        (
+            "UPDATE sandbox_cleanup_episodes SET cleanup_id = 'not-a-uuid' WHERE sandbox_id = ?1",
+            false,
+        ),
+        (
+            "UPDATE sandbox_cleanup_episodes SET cleanup_id = 'not-a-uuid' WHERE sandbox_id = ?1",
+            true,
+        ),
+        (
+            "UPDATE sandboxes SET uuid8 = 'BAD!LABEL' WHERE id = ?1",
+            false,
+        ),
+    ] {
+        let h = H::new();
+        if sql.contains("sandbox_cleanup_episodes") {
+            let _ = h.begin(ActivationKind::ColdStart, AttemptId::new(), true);
+        }
+        h.exec(sql, &h.id);
+        let d1 = crate::service::cleanup_support::CleanupLockGuard::new(
+            Arc::clone(&h.svc.cleanup_locks),
+            h.id.clone(),
+            h.svc.cleanup_lock(&h.id),
+        )
+        .lock_owned()
+        .await;
+        let mut req = h.del_req(None);
+        req.extensions_mut()
+            .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+        let svc = h.svc.clone();
+        let mut d2 = tokio::spawn(async move { svc.delete(req).await });
+        tokio::time::timeout(Duration::from_millis(80), &mut d2)
+            .await
+            .unwrap_err();
+        if d1_deletes {
+            h.exec(
+                "DELETE FROM sandbox_cleanup_episodes WHERE sandbox_id = ?1",
+                &h.id,
+            );
+            h.exec("DELETE FROM sandboxes WHERE id = ?1", &h.id);
+        }
+        drop(d1);
+        let res = tokio::time::timeout(wait, d2).await.unwrap().unwrap();
+        if d1_deletes {
+            assert!(res.is_ok(), "{res:?}");
+        } else {
+            let err = res.unwrap_err();
+            assert!(
+                client::is_delete_not_admitted(&err)
+                    && client::is_suspend_publication_pending_status(&err),
+                "{err}"
+            );
+        }
+        assert!(h.cleanups.lock().unwrap().is_empty());
+    }
+
+    // Pending delete-receipt read error inside fenced admission returns delete_not_admitted_status.
+    let rcpt = H::new();
+    rcpt.svc
+        .db_conn()
+        .unwrap()
+        .execute_batch("DROP TABLE auto_lifecycle_delete_outbox;")
+        .unwrap();
+    rcpt.del_not_admitted().await;
+    assert!(rcpt.cleanups.lock().unwrap().is_empty());
+
+    // Eviction's snapshot scan does not queue behind saturated bulk `artifact_io` permits.
+    let ev = H::new();
+    ev.backed_up();
+    let _sat = Arc::clone(&ev.svc.artifact_io)
+        .acquire_many_owned(ev.svc.artifact_io.available_permits() as u32)
+        .await
+        .unwrap();
+    let (_, bdir) = ev.backup(AttemptId::new());
+    let claim = || EvictionClaim::SuspendedPinned(Some(ev.artifact));
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        ev.svc.evict_local_sandbox(&ev.id, claim(), None),
+    )
+    .await
+    .expect("eviction snapshot scan must not stall on artifact_io")
+    .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    std::fs::remove_dir_all(&bdir).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        ev.svc.evict_local_sandbox(&ev.id, claim(), None),
+    )
+    .await
+    .expect("eviction claim must not stall on artifact_io")
+    .unwrap();
 }

@@ -170,6 +170,11 @@ pub const DELETE_NOT_ADMITTED_METADATA: &str = "x-space-delete-not-admitted";
 /// Retryable pre-admission `Delete` refusal understood by both updated readers
 /// (`is_delete_not_admitted`) and rollback-target readers
 /// (`is_suspend_publication_pending_status`).
+///
+/// Callers must hold (or serialize through) the sandbox's per-sandbox cleanup
+/// fence before returning this status: the embedded legacy
+/// `suspend_publication_pending` marker tells rollback-target Direct readers
+/// that any earlier timed-out `Delete` on the sandbox has already finished.
 pub fn delete_not_admitted_status(message: impl Into<String>) -> tonic::Status {
     let mut status = suspend_publication_pending_status(message);
     status.metadata_mut().insert(

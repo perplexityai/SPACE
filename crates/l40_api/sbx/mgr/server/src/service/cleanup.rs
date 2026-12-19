@@ -1569,7 +1569,7 @@ impl SandboxManagerService {
                 .delete_receipts()
                 .pending()
                 .map_err(|error| {
-                    Status::unavailable(format!(
+                    pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
                         "inspect pending auto-lifecycle delete receipt: {error}"
                     ))
                 })?
@@ -3121,17 +3121,27 @@ impl SandboxManagerService {
         // failed/unknown ownership read or any retained only-copy guard must
         // never become permission to delete; reuse a single PK read of the
         // sandbox row for both erase safety and row presence.
+        let is_delete =
+            request.completion == CleanupCompletion::DeleteRow || !request.keep_filesystem;
+        let pre_dispatch_unavailable = |message: String| {
+            if is_delete {
+                pplx_space_sbx_mgr_client::delete_not_admitted_status(message)
+            } else {
+                Status::unavailable(message)
+            }
+        };
         let row_missing = {
-            let db = self
-                .db
-                .lock()
-                .map_err(|_| Status::unavailable("cleanup ownership is unavailable"))?;
+            let db = self.db.lock().map_err(|_| {
+                pre_dispatch_unavailable("cleanup ownership is unavailable".to_string())
+            })?;
 
             let episode = crate::db::read::sandbox_view(&db, sandbox_id)
                 .cleanup_episode()
                 .strict()
                 .map_err(|_| {
-                    Status::unavailable("cleanup ownership cannot be decoded; retain resources")
+                    pre_dispatch_unavailable(
+                        "cleanup ownership cannot be decoded; retain resources".to_string(),
+                    )
                 })?;
             if episode
                 .as_ref()
@@ -3147,9 +3157,9 @@ impl SandboxManagerService {
                     )
                 });
             }
-            if request.completion == CleanupCompletion::DeleteRow || !request.keep_filesystem {
+            if is_delete {
                 let row = crate::db::read::sandbox(&db, sandbox_id).map_err(|error| {
-                    Status::unavailable(format!(
+                    pre_dispatch_unavailable(format!(
                         "inspect sandbox during unpersisted cleanup failed: {error}"
                     ))
                 })?;
