@@ -175,7 +175,8 @@ impl SandboxManagerService {
     /// the default Template Manager serves now, as Create and pool adoption
     /// do, or the cached default from a Template Manager without that read.
     /// A default older than the expected one, or a fetch a change
-    /// notification ended, gets one more check. Refusals carry the
+    /// notification ended, gets one more check in what is left of the same
+    /// five seconds. Refusals carry the
     /// template-policy dependency marker; a malformed hint is invalid. Returns
     /// the served default the hint was checked against, with the change
     /// notifications since the check that passed asked for it, or `None`
@@ -200,9 +201,12 @@ impl SandboxManagerService {
             return Ok(None);
         };
         let policies = &self.template_network_policies;
-        match policies.check_hint(template, &expected).await {
+        // Both checks share one wait, so a slow Template Manager can't double it.
+        let deadline = tokio::time::Instant::now()
+            + crate::service::network_policy::TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
+        match policies.check_hint(template, &expected, deadline).await {
             Err(status) if status.code() == tonic::Code::Unavailable => {
-                policies.check_hint(template, &expected).await
+                policies.check_hint(template, &expected, deadline).await
             }
             checked => checked,
         }

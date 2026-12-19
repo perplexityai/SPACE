@@ -14,7 +14,7 @@ use tonic::Status;
 
 pub(super) const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY: usize = 32;
-const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 // A read ends before an entry written after it asked can expire.
 const _: () = assert!(
     TEMPLATE_NETWORK_POLICY_CACHE_TTL.as_nanos() > TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT.as_nanos()
@@ -348,21 +348,22 @@ impl TemplateNetworkPolicyCache {
         if !inherits_template {
             return Ok(None);
         }
-        let (policy, _changes) = self.check_hint(template, hint).await?;
+        let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
+        let (policy, _changes) = self.check_hint(template, hint, deadline).await?;
         Ok(Some(policy))
     }
 
     /// Check `hint` against the policy Template Manager serves now, read
     /// without a build, which becomes the cached default. A Template Manager
     /// without that read is asked through the cache, in what is left of the
-    /// same five seconds. Returns the policy the hint was checked against,
+    /// wait until `deadline`. Returns the policy the hint was checked against,
     /// with the change notifications since it was asked for.
     pub(crate) async fn check_hint(
         &self,
         template: &str,
         hint: &EffectiveNetworkPolicy,
+        deadline: tokio::time::Instant,
     ) -> Result<(EffectiveNetworkPolicy, TemplatePolicyChanges), Status> {
-        let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
         let (policy, changes, cached) = match self.read_current(template, deadline).await? {
             Some((policy, changes)) => (policy, changes, false),
             None => {
@@ -420,13 +421,17 @@ impl TemplateNetworkPolicyCache {
                     (state.writes, self.watch_changes())
                 };
                 let read =
-                    match read_template_default_network_policy(self.templates.as_ref(), template)
-                        .await
-                    {
-                        Ok(Some(read)) => read,
-                        Ok(None) => return Some(Ok(None)),
-                        Err(error) => return Some(Err(error)),
-                    };
+                    read_template_default_network_policy(self.templates.as_ref(), template).await;
+                // An answer as the wait ends is dropped, so a refusal leaves
+                // no fallback to answer from the cache after the wait.
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                let read = match read {
+                    Ok(Some(read)) => read,
+                    Ok(None) => return Some(Ok(None)),
+                    Err(error) => return Some(Err(error)),
+                };
                 let mut state = self.inner.lock().await;
                 if tokio::time::Instant::now() >= deadline {
                     return None;

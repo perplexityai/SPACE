@@ -730,6 +730,35 @@ async fn a_slow_refusal_leaves_get_template_the_rest_of_the_wait() {
     cache.task_tracker.close();
 }
 
+/// A refusal that arrives as the wait ends leaves no time for the cache, so
+/// a cached default doesn't answer after the wait.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_as_the_wait_ends_doesnt_let_the_cache_answer() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates = template_manager_serving(&served)
+        .delaying_policy_reads(TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT)
+        .refusing_policy_reads(Status::unimplemented("no such method"));
+    let (cache, _templates) = cache_with(templates);
+    let cached = served.clone();
+    cache
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached) })
+        .await
+        .expect("the default is cached");
+
+    let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
+    let Err(error) = cache.check_hint("seed", &served, deadline).await else {
+        panic!("the wait ended with the refusal");
+    };
+
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error}");
+    cache.task_tracker.close();
+}
+
 /// A check answered through the cache watches for changes from the lookup
 /// that answered it, so a notification before that lookup asked isn't
 /// reported as one the check missed.
@@ -765,7 +794,15 @@ async fn a_cache_checked_hint_watches_changes_from_the_lookup_that_answered_it()
     let check = tokio::spawn({
         let cache = cache.clone();
         let served = served.clone();
-        async move { cache.check_hint("seed", &served).await }
+        async move {
+            cache
+                .check_hint(
+                    "seed",
+                    &served,
+                    tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
+                )
+                .await
+        }
     });
     tokio::task::yield_now().await;
 

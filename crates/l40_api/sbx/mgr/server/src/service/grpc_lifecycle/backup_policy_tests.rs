@@ -2189,6 +2189,40 @@ async fn an_update_that_waits_past_its_checked_defaults_lifetime_is_refused() {
     drain_service_tasks(&service).await;
 }
 
+/// A second check after an older default gets only what is left of the
+/// first check's wait, so a slow Template Manager can't double it.
+#[tokio::test(start_paused = true)]
+async fn a_recheck_after_an_older_default_shares_the_first_checks_wait() {
+    use std::time::Duration;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 4)
+            .delaying_policy_reads(Duration::from_secs(4)),
+    );
+    let (service, id) = override_with_cached_default(template_manager).await;
+    let started = tokio::time::Instant::now();
+
+    let error = service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect_err("the default stays older than the expected one");
+
+    assert!(
+        started.elapsed() <= Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
 /// A change notification that arrives while an update checks the default,
 /// and that the check reads past, doesn't refuse the update: the default it
 /// was checked against is the one after the change.
