@@ -8,7 +8,7 @@ networkPolicy:
 # to its tag only, so a digest reference would send the kubelet to the
 # registry anyway. Bump the tag with the pin in values.yaml.
 images:
-  collector: otel/opentelemetry-collector-contrib:0.161.0
+  collector: otel/opentelemetry-collector-contrib:0.167.0
   prometheus: prom/prometheus:v3.14.0
 collector:
   debug: true
