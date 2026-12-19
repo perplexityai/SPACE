@@ -243,6 +243,53 @@ pub(in crate::service) fn unrecorded_snapshots(
     Ok(unrecorded)
 }
 
+/// Snapshot name prefix for an unretired restore-upgrade backup created before
+/// cold-booting E1 on the sandbox's disk. Unlike disposable `d-operation-*`
+/// scratch, an unretired restore-upgrade backup is protected from eviction until
+/// E1 reaches `Started` and retires it or an operator discards the sandbox.
+pub(in crate::service) const RESTORE_UPGRADE_BACKUP_PREFIX: &str = "d-operation-restore-upgrade-";
+
+pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
+    name.starts_with(RESTORE_UPGRADE_BACKUP_PREFIX) && !name.contains(".gc-pending-")
+}
+
+/// Unretired restore-upgrade backup directories present under `snapshots_dir`,
+/// sorted by name. Does not follow a symlinked `snapshots_dir`.
+pub(in crate::service) fn unretired_restore_upgrade_backups(
+    snapshots_dir: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    use super::grpc_spaced_process_snapshots::snapshot_entry_metadata;
+    match std::fs::symlink_metadata(snapshots_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(Vec::new()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+    let entries = match std::fs::read_dir(snapshots_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if !is_restore_upgrade_backup_name(&name) {
+            continue;
+        }
+        match snapshot_entry_metadata(&entry.path()) {
+            Ok(metadata) if metadata.is_dir() => found.push(name),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Whether `name`, an entry of the sandbox's `snapshots_dir`, is a user
 /// snapshot that no name in `recorded` (the snapshot names of the sandbox's
 /// named local artifacts) records.
@@ -273,47 +320,6 @@ pub(in crate::service) fn unrecorded_snapshots(
 /// An entry that's gone, or a VM state file that's missing or empty, is an
 /// answer; any other error reading them is returned rather than taken for one,
 /// since the eviction deletes whatever this doesn't keep.
-/// Snapshot name prefix for an unretired restore-upgrade backup created before
-/// cold-booting E1 on the sandbox's disk. Unlike disposable `d-operation-*`
-/// scratch, an unretired restore-upgrade backup is protected from eviction until
-/// E1 reaches `Started` and retires it or an operator discards the sandbox.
-pub(in crate::service) const RESTORE_UPGRADE_BACKUP_PREFIX: &str = "d-operation-restore-upgrade-";
-
-pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
-    name.starts_with(RESTORE_UPGRADE_BACKUP_PREFIX) && !name.contains(".gc-pending-")
-}
-
-/// Unretired restore-upgrade backup directories present under `snapshots_dir`,
-/// sorted by name.
-pub(in crate::service) fn unretired_restore_upgrade_backups(
-    snapshots_dir: &std::path::Path,
-) -> std::io::Result<Vec<String>> {
-    use super::grpc_spaced_process_snapshots::snapshot_entry_metadata;
-    let entries = match std::fs::read_dir(snapshots_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if !is_restore_upgrade_backup_name(&name) {
-            continue;
-        }
-        match snapshot_entry_metadata(&entry.path()) {
-            Ok(metadata) if metadata.is_dir() => found.push(name),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
 pub(in crate::service) fn is_unrecorded_user_snapshot(
     snapshots_dir: &std::path::Path,
     name: &str,

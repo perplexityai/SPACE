@@ -164,9 +164,14 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
         Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
         Some("restore_upgrade_retained_backup: cold boot failed"),
     ] {
-        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held)).unwrap();
-        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held)).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held), false).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held), false).unwrap();
     }
+    // A server-proven disk-only restore-upgrade backup header allows discard
+    // on a Suspended row (older servers never emit the header, so mixed-version
+    // precheck safety still holds when the flag is false).
+    discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).unwrap();
+    assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), false).is_err());
     for (case, info) in [
         (
             "a stopped sandbox",
@@ -181,7 +186,7 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
             sandbox(SandboxLifecycleState::Quarantined, None),
         ),
     ] {
-        assert!(discard_precheck(&info).is_err(), "{case}");
+        assert!(discard_precheck(&info, false).is_err(), "{case}");
     }
 }
 
@@ -220,7 +225,7 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
             report(Some(SandboxLifecycleState::Quarantined as i32), None),
         ),
     ] {
-        assert!(discard_precheck(&info).is_err(), "{case}");
+        assert!(discard_precheck(&info, false).is_err(), "{case}");
     }
     for (lifecycle, reason) in [
         (SandboxLifecycleState::Quarantined, stranded.clone()),
@@ -230,7 +235,7 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
         ),
     ] {
         let held = report(Some(lifecycle as i32), reason);
-        discard_precheck(&held).unwrap();
+        discard_precheck(&held, false).unwrap();
         assert!(
             pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
                 held.failure_reason.as_deref()

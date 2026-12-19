@@ -567,7 +567,40 @@ impl SandboxManagerService {
             response.sandboxes.extend(batch.sandboxes);
             response.missing_ids.extend(batch.missing_ids);
         }
-        crate::inventory_budget::response(response)
+        let mut grpc_response = crate::inventory_budget::response(response)?;
+        if let [single_id] = sandbox_ids.as_slice()
+            && grpc_response.get_ref().sandboxes.len() == 1
+        {
+            let sandbox_id = single_id.clone();
+            let snapshots_dir = self.cache_root().join(&sandbox_id).join("snapshots");
+            let has_backup = tokio::task::spawn_blocking(move || {
+                super::eviction::unretired_restore_upgrade_backups(&snapshots_dir)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|backups| !backups.is_empty());
+            if has_backup {
+                let publish_pending = self
+                    .storage(move |db| {
+                        Ok(crate::db::read::sandbox(db, &sandbox_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| {
+                                row.erase_safety()
+                                    == crate::db::SandboxEraseSafety::SuspendPublicationPending
+                            }))
+                    })
+                    .await
+                    .unwrap_or(true);
+                if !publish_pending {
+                    pplx_space_sbx_mgr_client::mark_retained_restore_upgrade_backup(
+                        &mut grpc_response,
+                    );
+                }
+            }
+        }
+        Ok(grpc_response)
     }
 
     async fn state_batch(

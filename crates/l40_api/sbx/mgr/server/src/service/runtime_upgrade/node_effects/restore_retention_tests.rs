@@ -298,6 +298,124 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
     let suspended = RetentionHarness::new();
     suspended.mark_backup_completed();
     suspended.create_backup(attempt_id);
+    // Single-sandbox State advertises the server-proven disk-only backup header
+    // so the CLI discard precheck admits it without loosening mixed-version safety.
+    let state_resp = suspended
+        .service
+        .state(internal_request(crate::proto::StateRequest {
+            sandbox_ids: vec![suspended.sandbox_id.clone()],
+        }))
+        .await
+        .unwrap();
+    assert!(
+        pplx_space_sbx_mgr_client::has_retained_restore_upgrade_backup(state_resp.metadata()),
+        "single-sandbox State should mark an unretired restore-upgrade backup"
+    );
+    // Persistence-failure cleanup paths must also refuse to erase the
+    // filesystem when an unretired backup is on disk: (a) a SQLite BEGIN
+    // failure during delete admission must fail closed rather than return
+    // Unpersisted, and (b) an already-unpersisted cleanup fallback must recheck
+    // before dispatching node cleanup.
+    {
+        let parsed_id: pplx_space_sandbox_model::SandboxId = suspended.sandbox_id.parse().unwrap();
+        // (a) Simulate SQLite BEGIN failure by holding an open transaction on
+        // the shared connection so `Transaction::deferred` errors out.
+        suspended
+            .service
+            .db_conn()
+            .unwrap()
+            .execute_batch("BEGIN")
+            .unwrap();
+        let begin_res = suspended
+            .service
+            .admit_selected_cleanup(
+                parsed_id,
+                db::CleanupCompletion::DeleteRow,
+                false,
+                true,
+                None,
+                false,
+            )
+            .await;
+        suspended
+            .service
+            .db_conn()
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        assert!(
+            matches!(
+                begin_res,
+                Err(
+                    crate::service::cleanup::CleanupAdmissionError::RetainedFilesystemOnlyCopy { .. }
+                )
+            ),
+            "SQLite BEGIN failure must still refuse delete when backup is retained"
+        );
+
+        // (b) Obtain a real Unpersisted admission on a clean row, then place a
+        // backup on disk before the persistence-failure fallback runs.
+        let fallback = RetentionHarness::new();
+        fallback.mark_backup_completed();
+        let fb_id: pplx_space_sandbox_model::SandboxId = fallback.sandbox_id.parse().unwrap();
+        fallback
+            .service
+            .db_conn()
+            .unwrap()
+            .execute_batch("BEGIN")
+            .unwrap();
+        let admission = fallback
+            .service
+            .admit_selected_cleanup(
+                fb_id,
+                db::CleanupCompletion::DeleteRow,
+                false,
+                true,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        fallback
+            .service
+            .db_conn()
+            .unwrap()
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        assert!(admission.is_unpersisted_for_sandbox(fb_id).unwrap());
+        fallback.create_backup(attempt_id);
+        let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dispatched_flag = std::sync::Arc::clone(&dispatched);
+        let err = fallback
+            .service
+            .run_cleanup_after_persistence_failure_with_node_dispatch(
+                crate::service::cleanup::SynchronousCleanupRequest {
+                    sandbox_id: &fallback.sandbox_id,
+                    uuid8: &fallback.sandbox_id,
+                    keep_filesystem: false,
+                    context: "unpersisted delete retention test",
+                    completion: db::CleanupCompletion::DeleteRow,
+                    published_artifact: None,
+                    immediate_kill: false,
+                    guest_flush: db::cleanup_jobs::GuestFlush::Unrequested,
+                },
+                &admission,
+                move || async move {
+                    dispatched_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err),
+            "expected retained-filesystem refusal on unpersisted fallback, got: {err}"
+        );
+        assert!(
+            !dispatched.load(std::sync::atomic::Ordering::SeqCst),
+            "unpersisted fallback must not dispatch node cleanup when backup is retained"
+        );
+    }
     let claim = EvictionClaim::SuspendedPinned(Some(suspended.local_artifact_id));
     assert_eq!(
         suspended.evict(claim).await.unwrap_err().code(),
@@ -363,6 +481,14 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
     assert_eq!(
         unretired_restore_upgrade_backups(&snapshots_dir).unwrap(),
         vec![backup.clone()]
+    );
+    // A symlinked `snapshots` directory must not be followed.
+    let symlink_dir = harness.cache.join("symlink-snapshots");
+    std::os::unix::fs::symlink(&snapshots_dir, &symlink_dir).unwrap();
+    assert!(
+        unretired_restore_upgrade_backups(&symlink_dir)
+            .unwrap()
+            .is_empty()
     );
     let mut scan = db::snapshot_gc::ArtifactScan::default();
     let page = db::scan::local_artifacts(&harness.service.db_conn().unwrap(), &mut scan).unwrap();

@@ -329,20 +329,24 @@ async fn handle_discard_delete(
     let sandbox_id = discard_target(id).unwrap_or_else(|error| exit_error(error));
     // Checked here as well as by sandbox-manager: one that predates the
     // discard ignores the field and would run an ordinary delete.
-    let sandbox = client
+    let state_response = client
         .state(StateRequest {
             sandbox_ids: vec![sandbox_id.to_string()],
         })
         .await
         .unwrap_or_else(|status| {
             exit_error(format!("read sandbox {sandbox_id}: {}", status.message()))
-        })
+        });
+    let has_disk_only_restore_upgrade_backup =
+        pplx_space_sbx_mgr_client::has_retained_restore_upgrade_backup(state_response.metadata());
+    let sandbox = state_response
         .into_inner()
         .sandboxes
         .into_iter()
         .next()
         .unwrap_or_else(|| exit_error(format!("no sandbox {sandbox_id} on this node")));
-    discard_precheck(&sandbox).unwrap_or_else(|error| exit_error(error));
+    discard_precheck(&sandbox, has_disk_only_restore_upgrade_backup)
+        .unwrap_or_else(|error| exit_error(error));
     let deleted = client
         .delete(DeleteRequest {
             sandbox_id: sandbox_id.to_string(),
@@ -371,24 +375,32 @@ async fn handle_discard_delete(
 
 /// A discard applies only to a sandbox quarantined, or failed, with the
 /// failure reason that marks its retained filesystem as possibly its only
-/// copy.
-fn discard_precheck(sandbox: &SandboxInfo) -> Result<(), String> {
+/// copy, or to a sandbox whose single-sandbox `State` response carries the
+/// server-proven `x-space-retained-restore-upgrade-backup` header (which older
+/// servers that predate discard never emit).
+fn discard_precheck(
+    sandbox: &SandboxInfo,
+    has_disk_only_restore_upgrade_backup: bool,
+) -> Result<(), String> {
     use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
     let lifecycle = sandbox
         .lifecycle
         .and_then(|value| SandboxLifecycleState::try_from(value).ok());
-    let held = matches!(
+    let held_by_reason = matches!(
         lifecycle,
         Some(SandboxLifecycleState::Quarantined | SandboxLifecycleState::Failed)
     ) && pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
         sandbox.failure_reason.as_deref(),
     );
-    if held {
+    let held_by_disk_backup = has_disk_only_restore_upgrade_backup
+        && lifecycle.is_some_and(|state| state != SandboxLifecycleState::Unspecified);
+    if held_by_reason || held_by_disk_backup {
         return Ok(());
     }
     Err(format!(
         "sandbox {} is {} with failure reason {}; --discard-retained-filesystem applies only to a \
-         sandbox quarantined or failed with {}, {}, or {}",
+         sandbox quarantined or failed with {}, {}, or {}, or a sandbox holding an unretired \
+         restore-upgrade backup on disk",
         sandbox.sandbox_id,
         lifecycle.map_or("in an unknown lifecycle", |state| state.as_str_name()),
         sandbox.failure_reason.as_deref().unwrap_or("none"),
