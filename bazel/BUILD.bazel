@@ -335,6 +335,18 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# Bazel enables `test-hooks` for Kind only on the targets `bazel/rust.bzl`
+# lists; this fails when a crate checks the feature without being listed.
+space_py_test(
+    name = "kind_test_hooks_wiring_test",
+    size = "small",
+    srcs = ["kind_test_hooks_wiring_test.py"],
+    data = [
+        "rust.bzl",
+        "//:workspace_crate_sources",
+    ],
+)
+
 py_test(
     name = "postgres_migrations_policy_test",
     size = "small",

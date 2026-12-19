@@ -305,6 +305,8 @@ def _with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes):
 # comments in Gazelle-managed `crates/*/BUILD.bazel` files while ensuring
 # default/release builds never enable `test-hooks` and `--config=kind-test-hooks`
 # enables the full Kind test-hook surface.
+# `//bazel:kind_test_hooks_wiring_test` fails when a crate checks the feature
+# without an entry here, or keeps an entry after it stops checking.
 _KIND_TEST_HOOKS_EXTRA_FEATURES = {
     ("crates/l40_api/credmgr/server", "lib"): ["test-hooks"],
     ("crates/l40_api/node/ctl/server", "lib"): ["test-hooks"],
