@@ -124,6 +124,7 @@ impl NodeManagerService {
                     vcpu_count: req.vcpu_count,
                     memory_mib,
                     pids_max: req.pids_max,
+                    cpu_weight: self.sandbox_cgroup_config.cpu_weight(req.vcpu_count),
                 }),
             })
             .await

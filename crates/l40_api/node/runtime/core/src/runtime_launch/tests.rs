@@ -9,6 +9,7 @@ fn launch_conversion_preserves_verified_identity_isolation_and_limits() {
         vcpu_count: Some(2),
         memory_mib: Some(512),
         pids_max: Some(64),
+        ..Default::default()
     };
     let request = LaunchRuntimeRequest {
         sandbox_id: id.into(),

@@ -610,6 +610,7 @@ async fn cpu_updates_require_execution_launch_evidence() {
             vcpu_count: cpu,
             memory_mib: Some(512),
             pids_max: Some(64),
+            ..Default::default()
         }),
     };
     assert_eq!(

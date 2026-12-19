@@ -30,6 +30,7 @@ message CgroupLimits {
   optional uint32 vcpu_count = 1;
   optional uint64 memory_mib = 2; // Host cgroup memory.max in MiB
   optional uint32 pids_max = 3;
+  optional uint32 cpu_weight = 4; // Opt-in cpu.weight, 1..=10000; unset keeps the kernel default
 }
 
 // Host-neutral integrity contract. The environment determines immutable sources

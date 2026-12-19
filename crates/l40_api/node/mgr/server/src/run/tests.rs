@@ -495,3 +495,20 @@ fn guard_dropped_without_a_panic_releases_the_lock() {
     drop(ExitOnPanic(std::sync::Arc::new(acquire().unwrap())));
     acquire().expect("a normal drop releases the lock");
 }
+
+/// An out-of-range weight must fail startup rather than writing a value
+/// cgroupfs refuses at every launch.
+#[rstest::rstest]
+#[case(0)]
+#[case(10_001)]
+fn sandbox_cgroup_cpu_weight_rejects_out_of_range_settings(#[case] cpu_weight_per_vcpu: u32) {
+    let file = SandboxCgroupFileConfig {
+        cpu_weight_per_vcpu: Some(cpu_weight_per_vcpu),
+        ..Default::default()
+    };
+    assert!(matches!(
+        resolve_sandbox_cgroup_config(&memory_cli_config(None), &file),
+        Err(RunNodeMgrError::SandboxCgroupCpuWeightOutOfRange(value))
+            if value == cpu_weight_per_vcpu
+    ));
+}
