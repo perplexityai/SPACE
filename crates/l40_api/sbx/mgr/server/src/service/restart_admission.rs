@@ -245,6 +245,7 @@ restart_rpcs! {
     SandboxTouchAutoLifecycle => ("/space.sandbox.manager.v1.SandboxManager/TouchAutoLifecycle", StateWriter),
     SandboxGetNetworkPolicy => ("/space.sandbox.manager.v1.SandboxManager/GetNetworkPolicy", ReadOnly),
     SandboxSetNetworkPolicy => ("/space.sandbox.manager.v1.SandboxManager/SetNetworkPolicy", StateWriter),
+    SandboxSetGuestConfig => ("/space.sandbox.manager.v1.SandboxManager/SetGuestConfig", StateWriter),
     SandboxTemplateNetworkPolicyUpdated => ("/space.sandbox.manager.v1.SandboxManager/TemplateNetworkPolicyUpdated", StateWriter),
     SandboxCycleNetGateway => ("/space.sandbox.manager.v1.SandboxManager/CycleNetGateway", StateWriter),
     SandboxSpacedPingGuest => ("/space.sandbox.manager.v1.SandboxManager/SpacedPingGuest", ReadOnly),
