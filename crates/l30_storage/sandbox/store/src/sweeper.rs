@@ -62,8 +62,6 @@ use pplx_space_sandbox_routability::{
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 
-use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
-
 /// SQL expression naming the lifecycle write a sweep just made.
 ///
 /// A trigger bumps `lifecycle_changed_at` on every lifecycle change, so the
@@ -176,9 +174,7 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
 /// immediately reapable.
 ///
 /// With `episode_deadline`, an overdue episode ([`restoring_episode_overdue`])
-/// passes the lease and activation-attempt guards, while an unsettled
-/// `sandbox_runtime_upgrade_dispatches` row still spares the sandbox so an
-/// in-flight restore-upgrade cannot be reverted or failed before settlement.
+/// passes them anyway.
 ///
 /// It renders a conjunct that starts with a newline and `AND`, on the row
 /// named `sandboxes`, so the calling statement must not alias that table.
@@ -187,19 +183,13 @@ fn restoring_ownership_guards(
     episode_deadline: Option<EpisodeDeadlineBinds>,
 ) -> String {
     let owned = restoring_unowned(age_param);
-    let ownership = match episode_deadline {
-        None => owned,
-        Some(binds) => format!("(({owned}) OR {})", restoring_episode_overdue(binds)),
-    };
-    format!(
-        "\n                AND {ownership}
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandboxes.id
-                       AND d.settled_at IS NULL
-                ) IS NULL"
-    )
+    match episode_deadline {
+        None => format!("\n                AND {owned}"),
+        Some(binds) => {
+            let overdue = restoring_episode_overdue(binds);
+            format!("\n                AND (({owned}) OR {overdue})")
+        }
+    }
 }
 
 /// Whether no restore may still own a `restoring` row: the condition
@@ -330,21 +320,10 @@ fn evacuation_guards(
     };
     let ownership_guards = if lifecycle == SandboxLifecycle::Restoring {
         restoring_ownership_guards("$3", episode_deadline)
+    } else if is_activation_owned(lifecycle) {
+        activation_owner_guard("$3")
     } else {
-        let owner_guard = if is_activation_owned(lifecycle) {
-            activation_owner_guard("$3")
-        } else {
-            String::new()
-        };
-        format!(
-            "{owner_guard}
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandboxes.id
-                       AND d.settled_at IS NULL
-                ) IS NULL"
-        )
+        String::new()
     };
     format!(
         "AND (sandboxes.evacuation_restore_target IS NULL OR sandboxes.lifecycle = 'suspending')
@@ -874,67 +853,23 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
 /// holds the sandbox row lock, so the owner guard sees any attempt claimed
 /// while it waited; for the others it runs on the pool.
 pub async fn fail_aged_candidate(
-    executor: impl GuardedWriteHandle,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     managed_by: &str,
     lifecycle: SandboxLifecycle,
     age: PositiveDuration,
     guard: FailGuard,
 ) -> Result<Option<String>, DbError> {
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = if lifecycle == SandboxLifecycle::Restoring {
-        sqlx::query_scalar(sql!(
-            "SELECT 1
-               FROM sandboxes
-              WHERE managed_by = $1
-                AND lifecycle = $2
-                AND evacuation_restore_target IS NULL
-                AND lifecycle_changed_at < NOW() - make_interval(secs => $3::BIGINT)
-                AND (
-                    restore_lease_expires_at IS NULL
-                    OR restore_lease_expires_at < NOW() - make_interval(secs => $3::BIGINT)
-                )
-                AND id = $4
-                FOR NO KEY UPDATE"
-        ))
-        .bind(managed_by)
-        .bind(lifecycle.to_string())
-        .bind(secs_bind(age))
-        .bind(sandbox_id)
-        .fetch_optional(tx.as_sqlx())
-        .await?
-    } else {
-        sqlx::query_scalar(sql!(
-            "SELECT 1
-               FROM sandboxes
-              WHERE managed_by = $1
-                AND lifecycle = $2
-                AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
-                AND lifecycle_changed_at < NOW() - make_interval(secs => $3::BIGINT)
-                AND id = $4
-                FOR NO KEY UPDATE"
-        ))
-        .bind(managed_by)
-        .bind(lifecycle.to_string())
-        .bind(secs_bind(age))
-        .bind(sandbox_id)
-        .fetch_optional(tx.as_sqlx())
-        .await?
-    };
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(None);
-    }
     let query = fail_candidate_query(lifecycle, guard);
-    let token = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(query.as_str())))
-        .bind(managed_by)
-        .bind(lifecycle.to_string())
-        .bind(secs_bind(age))
-        .bind(sandbox_id)
-        .fetch_optional(tx.as_sqlx())
-        .await?;
-    tx.finish().await?;
-    Ok(token)
+    Ok(
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(query.as_str())))
+            .bind(managed_by)
+            .bind(lifecycle.to_string())
+            .bind(secs_bind(age))
+            .bind(sandbox_id)
+            .fetch_optional(executor.into_sqlx())
+            .await?,
+    )
 }
 
 /// Put an aged-out row back, bound to the fail CAS's own write.
@@ -1026,12 +961,6 @@ pub(crate) fn converge_restoring_query() -> String {
         AND (restore_lease_expires_at IS NULL
              OR restore_lease_expires_at < NOW() - make_interval(secs => $2::BIGINT))
         AND {routable_execution}{owner_guard}
-        AND (
-            SELECT 1
-              FROM sandbox_runtime_upgrade_dispatches d
-             WHERE d.sandbox_id = sandboxes.id
-               AND d.settled_at IS NULL
-        ) IS NULL
         AND id = $3
       RETURNING id"
     )
@@ -1379,12 +1308,6 @@ fn unrestorable_restoring_guards() -> String {
             AND NOT {pinnable_pre_claim}
             AND NOT (sandboxes.managed_by = $4 AND {k8s_source})
             AND NOT {inflight_upload}
-            AND (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            ) IS NULL
             AND sandboxes.placement_changed_at IS NOT NULL
             AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)"
     )
@@ -1464,43 +1387,19 @@ pub fn fail_unrestorable_restoring_query() -> String {
 /// restore source, that the row is unrestorable. It has no restore-lease
 /// guard, on purpose (`unrestorable_restoring_guards`).
 pub async fn fail_unrestorable_restoring(
-    executor: impl GuardedWriteHandle,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     managed_by: &str,
     min_placement_age: PositiveDuration,
 ) -> Result<bool, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| sql!(fail_unrestorable_restoring_query()));
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes
-          WHERE managed_by = $1
-            AND lifecycle = 'restoring'
-            AND evacuation_restore_target IS NULL
-            AND active_node_id IS NULL
-            AND target_node_id IS NULL
-            AND placement_changed_at IS NOT NULL
-            AND placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)
-            AND id = $3
-            FOR NO KEY UPDATE"
-    ))
-    .bind(managed_by)
-    .bind(secs_bind(min_placement_age))
-    .bind(sandbox_id)
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(false);
-    }
     let claimed = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(managed_by)
         .bind(secs_bind(min_placement_age))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
-        .fetch_optional(tx.as_sqlx())
+        .fetch_optional(executor.into_sqlx())
         .await?;
-    tx.finish().await?;
     Ok(claimed.is_some())
 }
 

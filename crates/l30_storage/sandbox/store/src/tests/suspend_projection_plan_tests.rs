@@ -119,16 +119,14 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     let ready_sql = format!("PREPARE ready(uuid) AS {ready_query}");
     let ready_args = format!("EXECUTE ready('{}')", snapshot.as_uuid());
     let publish_sql =
-        format!("PREPARE publish(uuid, jsonb, text, text, text, text, uuid[]) AS {publish_query}");
+        format!("PREPARE publish(uuid, jsonb, text, text, text, text) AS {publish_query}");
     let publish_args = format!(
-        "EXECUTE publish('{}', '{input}', '{}', '{}', '{}', '{}', ARRAY['{}', '{}']::uuid[])",
+        "EXECUTE publish('{}', '{input}', '{}', '{}', '{}', '{}')",
         node.as_uuid(),
         BINDS.recovery_receipt_kind.as_str(),
         BINDS.quarantine_source.as_str(),
         BINDS.exact_policy.as_str(),
-        BINDS.exact_or_pre_quarantine_policy.as_str(),
-        first.as_uuid(),
-        second.as_uuid(),
+        BINDS.exact_or_pre_quarantine_policy.as_str()
     );
     let mut plans = Vec::new();
     for mode in PLAN_CACHE_MODES {

@@ -13,10 +13,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{LOCK_UNRECOVERABLE_CANDIDATES, lock_unrecoverable_candidates};
-use crate::drain::{
-    LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE, PRELOCK_FAILABLE_RESIDENTS_ON_GONE_NODE,
-    lock_failable_residents_on_gone_node,
-};
+use crate::drain::{LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE, lock_failable_residents_on_gone_node};
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 
@@ -223,20 +220,6 @@ async fn the_claim_keeps_its_durability_check_fenced() -> TestResult {
     tx.rollback().await?;
     assert_eq!(claimed, res_casualty);
 
-    let prelock_stmt = format!(
-        "EXPLAIN (FORMAT JSON) {}",
-        *PRELOCK_FAILABLE_RESIDENTS_ON_GONE_NODE
-    );
-    let prelock_raw: serde_json::Value =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(&*prelock_stmt)))
-            .bind(res_node)
-            .bind(&res_lcs[..])
-            .bind(SubstrateKind::Kubernetes)
-            .fetch_one(pool)
-            .await?;
-    let mut prelock_exp: Vec<Explained> = serde_json::from_value(prelock_raw)?;
-    assert!(prelock_exp.pop().unwrap().plan.durability_probe_is_fenced());
-
     let res_stmt = format!(
         "EXPLAIN (FORMAT JSON) {}",
         *LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE
@@ -245,7 +228,6 @@ async fn the_claim_keeps_its_durability_check_fenced() -> TestResult {
         .bind(res_node)
         .bind(&res_lcs[..])
         .bind(SubstrateKind::Kubernetes)
-        .bind(&res_casualty)
         .fetch_one(pool)
         .await?;
     let mut res_exp: Vec<Explained> = serde_json::from_value(res_raw)?;

@@ -94,12 +94,6 @@ where
                      WHERE ssl.snapshot_id = sn.id
                 )
                 AND {eligible}
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = s.id
-                       AND d.settled_at IS NULL
-                ) IS NULL
                 AND (cap_pin.pins OR NOT ({clear_marker} OR s.current_local_artifact_id IS NULL) OR {k8s_current})
               FOR UPDATE OF s",
             clear_marker = eligibility.clear_marker,

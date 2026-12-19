@@ -502,12 +502,22 @@ pub(crate) mod guard_tx {
     pub trait Sealed: Send + Sized {
         type Guard: GuardTxOps;
         fn begin_guard_tx(self) -> impl Future<Output = Result<Self::Guard, DbError>> + Send;
+        fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> impl Future<Output = Result<sqlx::postgres::PgQueryResult, DbError>> + Send;
     }
 
     impl<'a> Sealed for &'a Db {
         type Guard = OwnedPoolTx<'a>;
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(OwnedPoolTx(self.begin().await?))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
         }
     }
 
@@ -516,12 +526,24 @@ pub(crate) mod guard_tx {
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(BorrowedPoolTx(self))
         }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
+        }
     }
 
     impl<'a> Sealed for &'a sqlx::PgPool {
         type Guard = OwnedSqlxTx<'a>;
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(OwnedSqlxTx(self.begin().await?))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
         }
     }
 
@@ -530,12 +552,24 @@ pub(crate) mod guard_tx {
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(BorrowedSqlxTx(self))
         }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(&mut **self).await?)
+        }
     }
 
     impl<'a> Sealed for &'a mut sqlx::PgConnection {
         type Guard = OwnedSqlxTx<'a>;
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(OwnedSqlxTx(self.begin().await?))
+        }
+        async fn execute_single(
+            self,
+            query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+        ) -> Result<sqlx::postgres::PgQueryResult, DbError> {
+            Ok(query.execute(Executor::into_sqlx(self)).await?)
         }
     }
 }

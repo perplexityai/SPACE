@@ -144,31 +144,14 @@ fn fenced_completion_cas() -> String {
 /// in `restoring`. Every precondition is re-checked in the `WHERE`; the caller
 /// holds no lock.
 pub async fn complete_redriven_wake(
-    executor: impl GuardedWriteHandle,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, DbError> {
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes
-          WHERE id = $1
-            AND lifecycle = 'restoring'
-            AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-            FOR NO KEY UPDATE"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(false);
-    }
     let claimed = sqlx::query(sqlx::AssertSqlSafe(sql!(fenced_completion_cas())))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
-        .execute(tx.as_sqlx())
+        .execute(executor.into_sqlx())
         .await?;
-    tx.finish().await?;
     Ok(claimed.rows_affected() > 0)
 }
 

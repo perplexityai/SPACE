@@ -16,8 +16,6 @@ use pplx_space_sandbox_model::{
 use pplx_space_sql_locator::sql;
 use sqlx::types::{Json, JsonValue};
 
-use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
-
 /// One receipt [`lock_activation_rollback_candidates`] selected, with the
 /// stored text the caller parses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,20 +76,13 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
         AND execution.active
         AND execution.generation = input.transition_receipt_execution_generation
         AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-      WHERE s.id = ANY($5::uuid[])
-        AND s.active_node_id = $1
+      WHERE s.active_node_id = $1
         AND input.transition_receipt_kind = $3
         AND input.published_lifecycle = input.transition_receipt_target_state
         AND input.transition_receipt_target_state IN ('created', 'stopped', 'suspended')
         AND LOWER(TRIM(s.lifecycle)) NOT IN (
             'quarantined', 'deleted', 'deleting'
         )
-        AND (
-            SELECT 1
-              FROM sandbox_runtime_upgrade_dispatches d
-             WHERE d.sandbox_id = s.id
-               AND d.settled_at IS NULL
-        ) IS NULL
       FOR UPDATE OF s, execution"
 );
 
@@ -128,47 +119,11 @@ where
         Option<String>,
         bool,
     );
-    // Acquire `FOR UPDATE OF s, execution` in a separate statement before checking
-    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
-    let locked: Vec<SandboxId> = sqlx::query_scalar(sql!(
-        "SELECT s.id
-           FROM sandboxes s
-           JOIN jsonb_to_recordset($2::jsonb) AS input(
-                sandbox_id UUID,
-                published_lifecycle TEXT,
-                transition_receipt_kind TEXT,
-                transition_receipt_target_state TEXT,
-                transition_receipt_execution_generation BIGINT,
-                transition_receipt_activation_attempt_id UUID
-           )
-             ON input.sandbox_id = s.id
-           JOIN sandbox_k8s_executions execution
-             ON execution.sandbox_id = s.id
-            AND execution.active
-            AND execution.generation = input.transition_receipt_execution_generation
-            AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-          WHERE s.active_node_id = $1
-            AND input.transition_receipt_kind = $3
-            AND input.published_lifecycle = input.transition_receipt_target_state
-            AND input.transition_receipt_target_state IN ('created', 'stopped', 'suspended')
-            AND LOWER(TRIM(s.lifecycle)) NOT IN ('quarantined', 'deleted', 'deleting')
-          ORDER BY s.id
-            FOR UPDATE OF s, execution"
-    ))
-    .bind(node_id)
-    .bind(Json(&rows))
-    .bind(receipt_kind.as_str())
-    .fetch_all((&mut *conn).into_sqlx())
-    .await?;
-    if locked.is_empty() {
-        return Ok(Vec::new());
-    }
     let rows: Vec<CandidateRow> = sqlx::query_as(LOCK_ACTIVATION_ROLLBACK_CANDIDATES)
         .bind(node_id)
         .bind(Json(rows))
         .bind(receipt_kind.as_str())
         .bind(stay_stopped_target_state)
-        .bind(&locked)
         .fetch_all(conn.into_sqlx())
         .await?;
     Ok(rows
@@ -205,33 +160,13 @@ where
 /// `false` when the active execution is no longer that generation and
 /// attempt, and nothing changes.
 pub async fn retire_rolled_back_execution(
-    executor: impl GuardedWriteHandle,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: i64,
     execution_state: &str,
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<bool, DbError> {
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1
-            AND e.generation = $2
-            AND e.activation_attempt_id = $3
-            AND e.active
-            FOR NO KEY UPDATE OF s"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(activation_attempt_id)
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(false);
-    }
-    let retired = sqlx::query(sql!(
+    Ok(sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
                 SET active = FALSE,
                     state = $3,
@@ -241,24 +176,16 @@ pub async fn retire_rolled_back_execution(
               WHERE sandbox_id = $1
                 AND generation = $2
                 AND activation_attempt_id = $4
-                AND active
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandbox_k8s_executions.sandbox_id
-                       AND d.settled_at IS NULL
-                ) IS NULL"
+                AND active"
     ))
     .bind(sandbox_id)
     .bind(generation)
     .bind(execution_state)
     .bind(activation_attempt_id)
-    .execute(tx.as_sqlx())
+    .execute(executor.into_sqlx())
     .await?
     .rows_affected()
-        > 0;
-    tx.finish().await?;
-    Ok(retired)
+        > 0)
 }
 
 #[cfg(test)]

@@ -235,6 +235,35 @@ pub async fn stamp_action_lifecycle(
     id: SandboxId,
     stamp: ActionStamp,
 ) -> Result<bool, DbError> {
+    let query = sql!(
+        "UPDATE sandboxes
+            SET lifecycle = $1
+          WHERE id = $2
+            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    );
+    // Stamps that exclude `restoring` (`Resume`, `Pause`, `Suspend`) are
+    // rejected via PostgreSQL EPQ once a concurrent runtime-upgrade producer
+    // commits `lifecycle = 'restoring'`, so they need no extra prelock round
+    // trip. `Start(_)` and `Stop` admit `restoring`, so they lock in a
+    // separate statement before checking unsettled dispatches under a fresh
+    // `READ COMMITTED` snapshot.
+    if !stamp.admits(SandboxLifecycle::Restoring) {
+        let result = executor
+            .execute_single(
+                sqlx::query(query)
+                    .bind(stamp.lifecycle().as_str())
+                    .bind(id)
+                    .bind(stamp.admitted_values()),
+            )
+            .await?;
+        return Ok(result.rows_affected() > 0);
+    }
     let mut tx = executor.begin_guard_tx().await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
@@ -251,23 +280,12 @@ pub async fn stamp_action_lifecycle(
         tx.finish().await?;
         return Ok(false);
     }
-    let result = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = $1
-          WHERE id = $2
-            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
-            AND (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            ) IS NULL"
-    ))
-    .bind(stamp.lifecycle().as_str())
-    .bind(id)
-    .bind(stamp.admitted_values())
-    .execute(tx.as_sqlx())
-    .await?;
+    let result = sqlx::query(query)
+        .bind(stamp.lifecycle().as_str())
+        .bind(id)
+        .bind(stamp.admitted_values())
+        .execute(tx.as_sqlx())
+        .await?;
     tx.finish().await?;
     Ok(result.rows_affected() > 0)
 }
