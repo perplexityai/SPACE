@@ -328,7 +328,14 @@ impl TemplateNetworkPolicyCache {
         self.get_or_fetch_with_until(
             template,
             |template| async move {
-                fetch_template_default_network_policy(templates.as_ref(), &template).await
+                // The read needs no build. Only a Template Manager without it,
+                // or without settings for the template, is asked to resolve one.
+                match read_template_default_network_policy(templates.as_ref(), &template).await? {
+                    Some(policy) => Ok(policy),
+                    None => {
+                        fetch_template_default_network_policy(templates.as_ref(), &template).await
+                    }
+                }
             },
             deadline,
         )
@@ -337,11 +344,8 @@ impl TemplateNetworkPolicyCache {
 
     /// Create/Adopt may lead the owner's independently reconciled Cluster policy.
     /// Refuse admission until the owner meets the hint instead of installing it.
-    /// The hint is checked against the policy Template Manager serves now,
-    /// read without a build, which becomes the cached default. A Template
-    /// Manager without that read is asked through the cache, in what is left
-    /// of the same five seconds. An inheriting caller gets the owner's policy
-    /// it was checked against, which may be newer than the hint.
+    /// An inheriting caller gets the owner's policy it was checked against,
+    /// which may be newer than the hint. See [`Self::check_hint`].
     pub(crate) async fn require_hint(
         &self,
         template: &str,
@@ -351,10 +355,30 @@ impl TemplateNetworkPolicyCache {
         if !inherits_template {
             return Ok(None);
         }
+        let (policy, _changes) = self.check_hint(template, hint).await?;
+        Ok(Some(policy))
+    }
+
+    /// Check `hint` against the policy Template Manager serves now, read
+    /// without a build, which becomes the cached default. A Template Manager
+    /// without that read is asked through the cache, in what is left of the
+    /// same five seconds. Returns the policy the hint was checked against,
+    /// with the change notifications since it was asked for.
+    pub(crate) async fn check_hint(
+        &self,
+        template: &str,
+        hint: &EffectiveNetworkPolicy,
+    ) -> Result<(EffectiveNetworkPolicy, TemplatePolicyChanges), Status> {
         let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
-        let (policy, cached) = match self.read_current(template, deadline).await? {
-            Some(policy) => (policy, false),
-            None => (self.get_or_fetch_until(template, deadline).await?, true),
+        let (policy, changes, cached) = match self.read_current(template, deadline).await? {
+            Some((policy, changes)) => (policy, changes, false),
+            None => {
+                // A notification before this invalidated what the cache
+                // holds, and one after it is in `changes`.
+                let changes = self.watch_changes();
+                let policy = self.get_or_fetch_until(template, deadline).await?;
+                (policy, changes, true)
+            }
         };
         let result = require_template_policy_hint(&policy, hint);
         if cached && result.is_err() {
@@ -363,39 +387,48 @@ impl TemplateNetworkPolicyCache {
             self.invalidate(template).await;
         }
         result
-            .map(|()| Some(policy))
+            .map(|()| (policy, changes))
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
     }
 
     /// [`read_template_default_network_policy`] until `deadline`, kept as the
-    /// cached default as [`TemplateNetworkPolicyCacheState::publish`] allows.
-    /// Errors carry the template-policy dependency marker.
+    /// cached default as [`TemplateNetworkPolicyCacheState::publish`] allows,
+    /// with the change notifications since it was asked for. Errors carry the
+    /// template-policy dependency marker.
     async fn read_current(
         &self,
         template: &str,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
+    ) -> Result<Option<(EffectiveNetworkPolicy, TemplatePolicyChanges)>, Status> {
         use crate::metrics::reconcile::{NetworkPolicyWaitOutcome, NetworkPolicyWaitPath};
         let mut observation = crate::metrics::reconcile::network_policy_wait();
         observation.set_path(NetworkPolicyWaitPath::Read);
         // A read is kept or dropped before the deadline, which `write` relies
         // on to order it; `timeout_at` alone still accepts an answer ready as
         // the deadline passes. One the cache can't keep may predate a change,
-        // so it is read again rather than answered.
+        // so it is read again rather than answered. Each read watches for
+        // changes from the write it asks after, so a notification it was read
+        // past isn't reported as one it missed.
         let result = tokio::time::timeout_at(deadline, async {
             loop {
-                let asked_after = self.inner.lock().await.writes;
-                let policy =
-                    read_template_default_network_policy(self.templates.as_ref(), template).await;
-                let Ok(Some(read)) = &policy else {
-                    return Some(policy);
+                let (asked_after, changes) = {
+                    let state = self.inner.lock().await;
+                    (state.writes, self.watch_changes())
                 };
+                let read =
+                    match read_template_default_network_policy(self.templates.as_ref(), template)
+                        .await
+                    {
+                        Ok(Some(read)) => read,
+                        Ok(None) => return Some(Ok(None)),
+                        Err(error) => return Some(Err(error)),
+                    };
                 let mut state = self.inner.lock().await;
                 if tokio::time::Instant::now() >= deadline {
                     return None;
                 }
                 if state.publish(template, asked_after, read.clone()) {
-                    return Some(policy);
+                    return Some(Ok(Some((read, changes))));
                 }
             }
         })
@@ -417,7 +450,7 @@ impl TemplateNetworkPolicyCache {
 
     /// Change notifications from now on, so an update can tell whether the
     /// default it checked was replaced while it waited.
-    pub(crate) fn watch_changes(&self) -> TemplatePolicyChanges {
+    fn watch_changes(&self) -> TemplatePolicyChanges {
         TemplatePolicyChanges(self.changes.subscribe())
     }
 
@@ -624,7 +657,9 @@ impl TemplateNetworkPolicyCache {
             ));
         }
         let policy = result?;
-        if !state.publish(&template, claim.asked_after, policy.clone()) {
+        // `write` keeps this template's entries written since the fetch
+        // asked, so a missing one wasn't: unrelated evictions don't order it.
+        if !state.publish_since(&template, claim.asked_after, 0, policy.clone()) {
             return Err(Status::unavailable(
                 "template policy changed during fetch; retry",
             ));
@@ -643,19 +678,33 @@ impl TemplateNetworkPolicyCacheState {
         }
     }
 
-    /// Keep `policy`, which Template Manager gave a lookup that asked after
+    /// Keep `policy`, which Template Manager gave a read that asked after
     /// write `asked_after`, unless `template` was written since. Lookups that
     /// overlapped can be answered in either order, so a matching answer stands
     /// and a differing one leaves nothing cached until a lookup asks again.
-    /// Returns whether `policy` is still the newest default known.
+    /// Returns whether `policy` is still the newest default known. A read
+    /// isn't tracked, so its template's entry may have been evicted since it
+    /// asked, as `evicted_through` records.
     fn publish(
         &mut self,
         template: &str,
         asked_after: u64,
         policy: EffectiveNetworkPolicy,
     ) -> bool {
+        self.publish_since(template, asked_after, self.evicted_through, policy)
+    }
+
+    /// [`Self::publish`] for a lookup whose template may have been written
+    /// as late as `written_if_absent` when it has no entry.
+    fn publish_since(
+        &mut self,
+        template: &str,
+        asked_after: u64,
+        written_if_absent: u64,
+        policy: EffectiveNetworkPolicy,
+    ) -> bool {
         let current = self.cached.get(template);
-        let written = current.map_or(self.evicted_through, |cached| cached.written);
+        let written = current.map_or(written_if_absent, |cached| cached.written);
         if written <= asked_after {
             self.write(template, Some(policy));
             return true;
@@ -680,7 +729,7 @@ impl TemplateNetworkPolicyCacheState {
     /// written is pending, so [`Self::publish`] can order the fetch's answer.
     /// A read is kept or dropped within the read wait, which is shorter than
     /// the TTL. Eviction prefers entries older than that wait; evicting a
-    /// younger one raises `evicted_through`, which then orders lookups for
+    /// younger one raises `evicted_through`, which then orders reads of
     /// templates without an entry.
     fn write(&mut self, template: &str, policy: Option<EffectiveNetworkPolicy>) {
         let now = tokio::time::Instant::now();
@@ -707,8 +756,8 @@ impl TemplateNetworkPolicyCacheState {
                 })
         {
             // ponytail: a burst of more distinct templates than the capacity
-            // within the read wait makes lookups for templates without an
-            // entry that asked before it retry once.
+            // within the read wait makes reads of templates without an entry
+            // that asked before it read again.
             self.cached.remove(&oldest);
             if let Some(written) = young {
                 self.evicted_through = self.evicted_through.max(written);
