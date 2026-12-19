@@ -469,11 +469,18 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
             v["source"]["rootfs_size_mib"] = json!(2);
         });
     });
-    skip("rootfs_size_mb", &|fx| {
-        fx.set_len(ONE_MIB_BYTES);
-        fx.row.rootfs_size_mb = Some(2);
-        fx.snap(|v| v["rootfs_diff_format"] = json!(btrfs));
-    });
+    for src_mib in [None, Some(1)] {
+        skip("rootfs_size_mb", &|fx| {
+            fx.set_len(ONE_MIB_BYTES);
+            fx.row.rootfs_size_mb = Some(2);
+            fx.snap(|v| {
+                v["rootfs_diff_format"] = json!(btrfs);
+                if let Some(m) = src_mib {
+                    v["source"]["rootfs_size_mib"] = json!(m);
+                }
+            });
+        });
+    }
     skip("authoritative logical rootfs capacity", &|fx| {
         fx.set_len(ONE_MIB_BYTES);
         fx.row.rootfs_size_mb = Some(1);
@@ -681,6 +688,13 @@ fn c4_cross_node_materialization_stays_eligible_without_mutating_row_execution_m
             expect_ok,
             "{out:?}"
         );
+        let conn = fx.db.lock().unwrap();
+        let view = crate::db::read::sandbox_view(&conn, &sbx_id);
+        assert!(view.exists().unwrap());
+        assert!(matches!(
+            view.execution_metadata().unwrap(),
+            crate::db::read::Decoded::Absent
+        ));
     }
 }
 
