@@ -388,12 +388,13 @@ fn discard_precheck(sandbox: &SandboxInfo) -> Result<(), String> {
     }
     Err(format!(
         "sandbox {} is {} with failure reason {}; --discard-retained-filesystem applies only to a \
-         sandbox quarantined or failed with {} or {}",
+         sandbox quarantined or failed with {}, {}, or {}",
         sandbox.sandbox_id,
         lifecycle.map_or("in an unknown lifecycle", |state| state.as_str_name()),
         sandbox.failure_reason.as_deref().unwrap_or("none"),
         pplx_space_sbx_mgr_client::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-        pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED
+        pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED,
+        pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP
     ))
 }
 

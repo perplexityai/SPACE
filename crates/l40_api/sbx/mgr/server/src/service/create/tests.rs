@@ -286,7 +286,6 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
                 open_activation_claim_eligible: false,
                 restored_snapshot: RestoredSnapshotProvenance::default(),
                 expected_node_execution: None,
-                allow_execution_rollback: false,
             }),
         )
         .await
@@ -457,7 +456,6 @@ async fn a_runtime_upgrade_fence_refuses_a_concurrent_restore_before_allocation(
             open_activation_claim_eligible: false,
             restored_snapshot: RestoredSnapshotProvenance::default(),
             expected_node_execution: None,
-            allow_execution_rollback: false,
         }),
     )
     .await

@@ -1396,30 +1396,6 @@ pub(super) async fn wait_ready_and_mark_started(
     apply_network_policy: bool,
     cleanup_id: Option<SandboxCleanupEpisodeId>,
 ) -> Result<(), Status> {
-    wait_ready_and_mark_started_with_execution(
-        db,
-        sandbox_id,
-        process_env,
-        ready_timeout_secs,
-        phase,
-        apply_network_policy,
-        cleanup_id,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn wait_ready_and_mark_started_with_execution(
-    db: crate::db::SharedConnection,
-    sandbox_id: &str,
-    process_env: &BTreeMap<String, String>,
-    ready_timeout_secs: u32,
-    phase: &'static str,
-    apply_network_policy: bool,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
-    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
-) -> Result<(), Status> {
     let policy = apply_network_policy.then(|| {
         let db = db.clone();
         let sandbox_id = sandbox_id.to_owned();
@@ -1475,44 +1451,14 @@ pub(super) async fn wait_ready_and_mark_started_with_execution(
             }
         }
     });
-    complete_start_after_readiness_with_execution(
+    complete_start_after_readiness(
         db.clone(),
         sandbox_id,
         process_env,
         ready_timeout_secs,
         phase,
         cleanup_id,
-        execution,
         StartReadiness { guest, policy },
-    )
-    .await
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn wait_ready_and_mark_started_with_probe(
-    db: crate::db::SharedConnection,
-    sandbox_id: &str,
-    process_env: &BTreeMap<String, String>,
-    ready_timeout_secs: u32,
-    phase: &'static str,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
-    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
-    probe: &(dyn Fn(&str) -> Result<(), Status> + Send + Sync),
-) -> Result<(), Status> {
-    let result = probe(sandbox_id);
-    complete_start_after_readiness_with_execution(
-        db,
-        sandbox_id,
-        process_env,
-        ready_timeout_secs,
-        phase,
-        cleanup_id,
-        execution,
-        StartReadiness {
-            guest: async move { result.map(|()| GuestReadyEvidence::Service) },
-            policy: Option::<std::future::Ready<Result<(), Status>>>::None,
-        },
     )
     .await
 }
@@ -1533,7 +1479,6 @@ struct StartReadiness<G, P> {
     policy: Option<P>,
 }
 
-#[cfg(test)]
 async fn complete_start_after_readiness<G, P>(
     db: crate::db::SharedConnection,
     sandbox_id: &str,
@@ -1541,34 +1486,6 @@ async fn complete_start_after_readiness<G, P>(
     ready_timeout_secs: u32,
     phase: &'static str,
     cleanup_id: Option<SandboxCleanupEpisodeId>,
-    readiness: StartReadiness<G, P>,
-) -> Result<(), Status>
-where
-    G: std::future::Future<Output = Result<GuestReadyEvidence, Status>>,
-    P: std::future::Future<Output = Result<(), Status>> + Send + 'static,
-{
-    complete_start_after_readiness_with_execution(
-        db,
-        sandbox_id,
-        process_env,
-        ready_timeout_secs,
-        phase,
-        cleanup_id,
-        None,
-        readiness,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn complete_start_after_readiness_with_execution<G, P>(
-    db: crate::db::SharedConnection,
-    sandbox_id: &str,
-    process_env: &BTreeMap<String, String>,
-    ready_timeout_secs: u32,
-    phase: &'static str,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
-    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
     readiness: StartReadiness<G, P>,
 ) -> Result<(), Status>
 where
@@ -1657,13 +1574,8 @@ where
             {
                 let db = crate::node_state_sync::connection_or_signal_failure(&db)
                     .map_err(|error| Status::internal(error.to_string()))?;
-                let changed = match execution {
-                    Some(execution) => crate::db::mark_start_succeeded_with_execution(
-                        &db, sandbox_id, cleanup_id, execution,
-                    ),
-                    None => crate::db::mark_start_succeeded(&db, sandbox_id, cleanup_id),
-                }
-                .map_err(|e| Status::internal(format!("db error: {e}")))?;
+                let changed = crate::db::mark_start_succeeded(&db, sandbox_id, cleanup_id)
+                    .map_err(|e| Status::internal(format!("db error: {e}")))?;
                 if !changed {
                     tracing::warn!(
                         sandbox_id,

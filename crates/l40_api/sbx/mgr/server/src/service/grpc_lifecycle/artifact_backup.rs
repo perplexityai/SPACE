@@ -563,7 +563,7 @@ impl SandboxManagerService {
         Ok(current_id)
     }
 
-    async fn lookup_ready_artifact_backup_response(
+    pub(super) async fn existing_ready_artifact_backup_response(
         &self,
         artifact: &crate::db::LocalArtifactRow,
     ) -> Result<Option<EnqueueArtifactBackupResponse>, Status> {
@@ -597,6 +597,17 @@ impl SandboxManagerService {
 
         match client.get_artifact_backup_location(request).await {
             Ok(response) => {
+                if let Err(error) = self
+                    .local_artifacts
+                    .mark_backup_completed(artifact.local_artifact_id)
+                {
+                    tracing::warn!(
+                        sandbox_id = %artifact.sandbox_id,
+                        local_artifact_id = %artifact.local_artifact_id,
+                        %error,
+                        "failed to stamp local artifact backup-completed marker after cluster proof"
+                    );
+                }
                 let response = response.into_inner();
                 Ok(Some(EnqueueArtifactBackupResponse {
                     local_artifact_id: artifact.local_artifact_id.to_string(),
@@ -615,31 +626,6 @@ impl SandboxManagerService {
                 Err(status)
             }
         }
-    }
-
-    fn stamp_local_artifact_backup_completed(&self, artifact: &crate::db::LocalArtifactRow) {
-        if let Err(error) = self
-            .local_artifacts
-            .mark_backup_completed(artifact.local_artifact_id)
-        {
-            tracing::warn!(
-                sandbox_id = %artifact.sandbox_id,
-                local_artifact_id = %artifact.local_artifact_id,
-                %error,
-                "failed to stamp local artifact backup-completed marker after cluster proof"
-            );
-        }
-    }
-
-    pub(super) async fn existing_ready_artifact_backup_response(
-        &self,
-        artifact: &crate::db::LocalArtifactRow,
-    ) -> Result<Option<EnqueueArtifactBackupResponse>, Status> {
-        let existing = self.lookup_ready_artifact_backup_response(artifact).await?;
-        if existing.is_some() {
-            self.stamp_local_artifact_backup_completed(artifact);
-        }
-        Ok(existing)
     }
 
     pub(super) fn reusable_artifact_backup_attempt(
@@ -853,9 +839,11 @@ impl SandboxManagerService {
                 {
                     (Some(SandboxState::Suspended), None) => {
                         admit_producer(&mut guard)?;
-                        let sandbox_dir = self.cache_root().join(&sandbox.id);
-                        let canonical_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-                        let local_path = canonical_snapshot_dir.to_string_lossy().into_owned();
+                        let sandbox_dir =
+                            std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+                        let local_path = canonical_suspend_snapshot_dir(&sandbox_dir)
+                            .to_string_lossy()
+                            .into_owned();
                         require_artifact_backup_files(
                             self.retained_source_inspector.as_ref(),
                             &sandbox.id,
@@ -865,12 +853,6 @@ impl SandboxManagerService {
                             BackupFilesPolicy::Backup {
                                 full_current_instance,
                             },
-                        )
-                        .await?;
-                        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-                            &self.node_manager,
-                            &sandbox,
-                            &canonical_snapshot_dir,
                         )
                         .await?;
                         pre_adoption_upload_config = Some(reupload_resolution_to_config(
@@ -988,50 +970,13 @@ impl SandboxManagerService {
         {
             return Err(Status::failed_precondition(hold.reason()));
         }
-        let is_suspend_checkpoint = artifact.artifact_kind
-            == pplx_space_snapshot_model::ArtifactKind::Full
-            && artifact.artifact_origin == pplx_space_snapshot_model::ArtifactOrigin::Suspend;
-        let suspend_backup_files = if is_suspend_checkpoint {
-            let format = artifact_backup_format(&artifact)?;
-            let files_result = require_artifact_backup_files(
-                self.retained_source_inspector.as_ref(),
-                &artifact.sandbox_id,
-                &artifact.local_path,
-                artifact.artifact_kind,
-                format,
-                BackupFilesPolicy::Backup {
-                    full_current_instance,
-                },
-            )
-            .await;
-            if files_result.is_ok() {
-                super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-                    &self.node_manager,
-                    &sandbox,
-                    std::path::Path::new(&artifact.local_path),
-                )
-                .await?;
-            }
-            Some((format, files_result))
-        } else {
-            None
-        };
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
-            self.lookup_ready_artifact_backup_response(&artifact)
+            self.existing_ready_artifact_backup_response(&artifact)
                 .await?
         };
         if let Some(response) = existing_ready_backup {
-            if is_suspend_checkpoint {
-                super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-                    &self.node_manager,
-                    &sandbox,
-                    std::path::Path::new(&artifact.local_path),
-                )
-                .await?;
-            }
-            self.stamp_local_artifact_backup_completed(&artifact);
             tracing::info!(
                 sandbox_id = %artifact.sandbox_id,
                 local_artifact_id = %artifact.local_artifact_id,
@@ -1066,40 +1011,6 @@ impl SandboxManagerService {
                     artifact.local_artifact_id
                 ))
             })? {
-                if is_suspend_checkpoint {
-                    super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-                        &self.node_manager,
-                        &sandbox,
-                        std::path::Path::new(&artifact.local_path),
-                    )
-                    .await?;
-                    #[derive(serde::Deserialize)]
-                    struct PersistedJobMeta {
-                        #[serde(default)]
-                        meta: Option<crate::snapshot_upload::SnapshotMeta>,
-                    }
-                    if let Ok(PersistedJobMeta { meta: Some(meta) }) =
-                        serde_json::from_str::<PersistedJobMeta>(&job.payload)
-                    {
-                        let arch = crate::service::tail_support::host_architecture()
-                            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-                        let producer = meta
-                            .execution_metadata(arch)
-                            .map_err(|error| {
-                                Status::failed_precondition(format!(
-                                    "persisted artifact backup metadata is invalid for {}: {error}",
-                                    artifact.local_artifact_id
-                                ))
-                            })?
-                            .into_execution();
-                        super::super::runtime_upgrade::node_effects::refuse_superseded_execution_with_node(
-                            &self.node_manager,
-                            &sandbox,
-                            &producer,
-                        )
-                        .await?;
-                    }
-                }
                 if caller == BackupCaller::Rpc
                     && let Err(error) = self.snapshot_upload_worker.promote_pending_job(
                         crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
@@ -1146,27 +1057,18 @@ impl SandboxManagerService {
             }
         }
 
-        let format = match suspend_backup_files {
-            Some((format, files_result)) => {
-                files_result?;
-                format
-            }
-            None => {
-                let format = artifact_backup_format(&artifact)?;
-                require_artifact_backup_files(
-                    self.retained_source_inspector.as_ref(),
-                    &artifact.sandbox_id,
-                    &artifact.local_path,
-                    artifact.artifact_kind,
-                    format,
-                    BackupFilesPolicy::Backup {
-                        full_current_instance,
-                    },
-                )
-                .await?;
-                format
-            }
-        };
+        let format = artifact_backup_format(&artifact)?;
+        require_artifact_backup_files(
+            self.retained_source_inspector.as_ref(),
+            &artifact.sandbox_id,
+            &artifact.local_path,
+            artifact.artifact_kind,
+            format,
+            BackupFilesPolicy::Backup {
+                full_current_instance,
+            },
+        )
+        .await?;
 
         let parsed_upload_config = match pre_adoption_upload_config {
             Some(config) => config,
@@ -1351,8 +1253,9 @@ impl SandboxManagerService {
         }
 
         let sandbox_dir = self.cache_root().join(&sandbox.id);
-        let canonical_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-        let snapshot_dir = canonical_snapshot_dir.to_string_lossy().into_owned();
+        let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir)
+            .to_string_lossy()
+            .into_owned();
         // The reupload codec must match what the original suspend wrote.
         // Sniff the on-disk sidecar to learn it; absence of the file
         // (older snapshots that pre-date the sidecar) is treated as
@@ -1369,12 +1272,6 @@ impl SandboxManagerService {
             pplx_space_snapshot_model::ArtifactKind::Full,
             reupload_format,
             BackupFilesPolicy::Reupload,
-        )
-        .await?;
-        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-            &self.node_manager,
-            &sandbox,
-            &canonical_snapshot_dir,
         )
         .await?;
 

@@ -23,9 +23,7 @@ use pplx_space_events::{
 use pplx_space_network_roles::GuestPort;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
-#[cfg(test)]
 use rollback_state::restage_rolled_back_full_snapshot;
-use rollback_state::restage_rolled_back_full_snapshot_with_execution;
 use std::str::FromStr;
 use tracing::Instrument;
 
@@ -1359,7 +1357,6 @@ impl SandboxManagerService {
         if is_full {
             self.ensure_snapshot_restore_supported("rollback_full_snapshot")?;
         }
-        let saved_execution = sandbox.execution_metadata.clone();
         let (artifact_guard, snapshot_lease) = self
             .blocking_artifact_io(move |_| {
                 let ownership = (artifact_guard, snapshot_lease);
@@ -1375,28 +1372,6 @@ impl SandboxManagerService {
                                 "cannot rollback snapshot: {error}"
                             ))
                         })?;
-                    // Full snapshot rollback permits environment rollback (for
-                    // example E1 -> E0) but never swaps runtime family or guest
-                    // platform; verify before stopping the VM or rewriting the
-                    // sandbox binding.
-                    if let Some(saved) = saved_execution.as_ref() {
-                        let rolled_back =
-                            super::runtime_upgrade::node_effects::checkpoint_producer_execution(
-                                path,
-                            )
-                            .map_err(|error| {
-                                Status::failed_precondition(format!(
-                                    "cannot rollback snapshot: {error}"
-                                ))
-                            })?;
-                        if saved.runtime().kind != rolled_back.runtime().kind
-                            || saved.guest() != rolled_back.guest()
-                        {
-                            return Err(Status::failed_precondition(
-                                "cannot rollback snapshot: snapshot runtime or guest differs from the sandbox binding",
-                            ));
-                        }
-                    }
                 }
                 Ok(ownership)
             })
@@ -1615,15 +1590,7 @@ impl SandboxManagerService {
                             "snapshot.json",
                         )?;
 
-                        let rolled_back_execution =
-                            super::tail_support::checkpoint_execution_metadata(&snapshot_dir)
-                                .map_err(|error| Status::failed_precondition(error.to_string()))?
-                                .into_execution();
-                        restage_rolled_back_full_snapshot_with_execution(
-                            &*service.db_conn()?,
-                            &copy_id,
-                            Some(&rolled_back_execution),
-                        )?;
+                        restage_rolled_back_full_snapshot(&*service.db_conn()?, &copy_id)?;
                         Ok(artifact_guard)
                     })
                     .await?;
@@ -1645,7 +1612,6 @@ impl SandboxManagerService {
                     open_activation_claim_eligible: false,
                     restored_snapshot: RestoredSnapshotProvenance::default(),
                     expected_node_execution: None,
-                    allow_execution_rollback: true,
                 })
                 .await
                 .map_err(|status| {

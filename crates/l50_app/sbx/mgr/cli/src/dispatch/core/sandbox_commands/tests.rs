@@ -161,6 +161,8 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
     for held in [
         stranded,
         Some(pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED),
+        Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+        Some("restore_upgrade_retained_backup: cold boot failed"),
     ] {
         discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held)).unwrap();
         discard_precheck(&sandbox(SandboxLifecycleState::Failed, held)).unwrap();

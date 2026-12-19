@@ -42,10 +42,6 @@ pub(super) struct StartFromCheckpointLaunch<'a> {
     /// See [`super::start::StartAdmission::expected_node_execution`].
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
-    /// Explicit full-snapshot rollback intentionally restores an older
-    /// checkpoint that may predate a runtime upgrade; ordinary restore and warm
-    /// start refuse superseded checkpoints.
-    pub(super) allow_execution_rollback: bool,
 }
 
 /// BYOK restore: rebuild the encrypted rootfs from the suspended `cow.luks` and
@@ -707,7 +703,6 @@ impl SandboxManagerService {
             open_activation_claim_eligible,
             restored_snapshot,
             expected_node_execution,
-            allow_execution_rollback,
         } = launch;
         // A stopped target is a data placement that must end before
         // Firecracker. The `Start` boundaries answer it before reaching here;
@@ -792,7 +787,7 @@ impl SandboxManagerService {
                 || saved.guest() != producer_execution.guest()
         }) {
             return Err(Status::failed_precondition(
-                "checkpoint runtime, guest, or environment differs from the sandbox binding",
+                "checkpoint runtime or guest differs from the sandbox binding",
             ));
         }
         let requested_execution = start_stage_timeout(
@@ -806,23 +801,6 @@ impl SandboxManagerService {
             ),
         )
         .await?;
-        if !allow_execution_rollback
-            && restored_snapshot.storage_uri.is_none()
-            && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-                saved.environment() != producer_execution.environment()
-                    && saved.environment() != requested_execution.environment()
-                    && !super::runtime_upgrade::node_effects::is_restore_compatible_consumer(
-                        &producer_execution,
-                        saved,
-                    )
-                    && (super::validation::is_non_default_execution(saved)
-                        || super::validation::is_non_default_execution(&producer_execution))
-            })
-        {
-            return Err(Status::failed_precondition(
-                "checkpoint runtime, guest, or environment differs from the sandbox binding",
-            ));
-        }
         let snapshot_memory_mib = ensure_snapshot_memory_allowed(
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
             node_memory_policy.guest_memory_max_mib,
