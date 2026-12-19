@@ -306,6 +306,55 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     ));
     assert_eq!(fs::read(orphan_dir.join("rootfs.ext4")).unwrap(), DISK);
     assert!(orphan.cleanups.lock().unwrap().is_empty());
+
+    // Pending quarantine cleanup with marker refuses Delete/Stop and rejects non-terminal discard.
+    let pend = H::new();
+    let q = db::CleanupCompletion::Quarantine;
+    {
+        let conn = pend.svc.db_conn().unwrap();
+        db::mark_cleanup_required(&conn, &pend.id, true, q, MARKER).unwrap();
+    }
+    let prow = pend.svc.lookup_sandbox(&pend.id).unwrap();
+    assert_eq!(prow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
+    assert!(is_retained(&pend.del(None).await.unwrap_err()));
+    assert!(is_retained(&pend.stop().await.unwrap_err()));
+    let disc = pend.del(Some("operator")).await.unwrap_err();
+    assert_eq!(
+        (disc.code(), is_retained(&disc)),
+        (Code::FailedPrecondition, false)
+    );
+    assert_eq!(
+        pend.svc
+            .lookup_sandbox(&pend.id)
+            .unwrap()
+            .failure_reason
+            .as_deref(),
+        Some(MARKER)
+    );
+    assert!(pend.cleanups.lock().unwrap().is_empty());
+
+    // Open BEGIN (failed transaction start) refuses unfenced Delete/Stop on marked & corrupt rows.
+    let open = H::new();
+    open.seed("quarantined", Some(MARKER));
+    open.svc.db_conn().unwrap().execute_batch("BEGIN").unwrap();
+    assert!(is_retained(&open.del(None).await.unwrap_err()));
+    assert!(is_retained(&open.stop().await.unwrap_err()));
+    assert_eq!(
+        open.svc
+            .lookup_sandbox(&open.id)
+            .unwrap()
+            .failure_reason
+            .as_deref(),
+        Some(MARKER)
+    );
+    open.exec("UPDATE sandboxes SET failure_reason=CAST(X'FF' AS TEXT) WHERE id=?1");
+    assert_eq!(open.del(None).await.unwrap_err().code(), Code::Unavailable);
+    open.svc
+        .db_conn()
+        .unwrap()
+        .execute_batch("ROLLBACK")
+        .unwrap();
+    assert!(open.cleanups.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -1313,10 +1313,11 @@ db_private_outside_tests! {
                 && cleanup_completion == Some(CleanupCompletion::MarkSuspended))
         {
             SandboxEraseSafety::SuspendPublicationPending
-        } else if matches!(
+        } else if (matches!(
             state.unowned(),
             Some(SandboxState::Failed | SandboxState::Quarantined)
-        )
+        ) || (state.is_cleanup_owned()
+            && cleanup_completion == Some(CleanupCompletion::Quarantine)))
             && suspend_evidence_requires_retention(failure_reason)
         {
             SandboxEraseSafety::RetainedFilesystemOnlyCopy

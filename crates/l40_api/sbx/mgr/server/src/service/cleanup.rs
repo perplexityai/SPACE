@@ -1325,6 +1325,21 @@ impl SandboxManagerService {
                     ))
                     .into());
                 }
+                if ((target_state == SandboxState::Deleting && completion.deletes_row())
+                    || target_state == SandboxState::Stopping)
+                    && let Some(reason) = crate::db::read::sandbox_view(&db, &sandbox_id_string)
+                        .retained_filesystem_failure_reason()
+                        .map_err(|read_error| {
+                            Status::unavailable(format!(
+                                "inspect retained filesystem before unpersisted cleanup failed: {read_error}"
+                            ))
+                        })?
+                {
+                    return Err(CleanupAdmissionError::retained_row(
+                        sandbox_id,
+                        reason.as_deref(),
+                    ));
+                }
                 return Ok(CleanupAdmission::unpersisted(
                     sandbox_id,
                     None,
@@ -1397,14 +1412,18 @@ impl SandboxManagerService {
                 .map(|row| (row.state, row.erase_safety(), row.failure_reason));
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
-                // copy, and it erases nothing else.
+                // copy, and it erases nothing else. Keep it restricted to
+                // terminal rows while pending quarantine cleanup settles.
                 if !matches!(
                     erase_safety,
                     Some((
-                        _,
+                        state,
                         crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
                         _
-                    ))
+                    )) if matches!(
+                        state.unowned(),
+                        Some(SandboxState::Failed | SandboxState::Quarantined)
+                    )
                 ) {
                     return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
                 }
@@ -1466,7 +1485,7 @@ impl SandboxManagerService {
                 matches!(
                     status.unowned(),
                     Some(SandboxState::Failed | SandboxState::Quarantined)
-                )
+                ) || status.is_cleanup_owned()
             }) && let Some(reason) =
                 crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                     .retained_filesystem_failure_reason()

@@ -419,39 +419,35 @@ async fn restore_rootfs_policy_failure_is_permanent_not_a_retry_response() {
 }
 
 #[tokio::test]
-async fn restore_retained_filesystem_copy_is_permanent_and_inspection_io_is_retryable() {
-    use crate::snapshot_restore::RestoreError;
-    let sid = SandboxId::new();
+async fn cross_node_restore_backup_retention_is_permanent_and_inspection_io_is_retryable() {
+    let (sid, dir) = (SandboxId::new(), tempfile::tempdir().unwrap());
     let svc = SandboxManagerService::for_test(crate::db::test_conn());
-    let run = |err: RestoreError| {
-        let (s, svc) = (sid.to_string(), svc.clone());
-        async move {
-            let mut prov = RestoredSnapshotProvenance::default();
-            stage_remote_suspend_restore_if_needed(
-                &s,
-                &svc,
-                SuspendRestorePlacement::RemoteOnly,
-                Some("s3://test/selected-snapshot?region=us-east-1"),
-                &mut prov,
-                |_, _| async move { Err(err) },
-            )
-            .await
-            .unwrap_err()
-        }
-    };
-    let st1 = run(RestoreError::RetainedFilesystemOnlyCopy {
-        sandbox_id: sid,
-        context: "cleanup",
-    })
-    .await;
+    let snaps = dir.path().join("snapshots");
+    let backup = snaps.join(format!(
+        "{}{}",
+        crate::service::eviction::RESTORE_UPGRADE_BACKUP_PREFIX,
+        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+    ));
+    std::fs::create_dir_all(&backup).unwrap();
+    let e1 = svc
+        .refuse_if_unretired_restore_upgrade_backup(sid, snaps.clone(), "reclaim")
+        .await
+        .unwrap_err();
+    let st1 = SandboxManagerService::map_cross_node_restore_error(
+        e1,
+        "cross-node restore stage-in failed",
+    );
     assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&st1));
-    let st2 = run(RestoreError::InspectRestoreUpgradeBackup {
-        sandbox_id: sid,
-        context: "cleanup",
-        path: std::path::PathBuf::from("/tmp/snapshots"),
-        source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
-    })
-    .await;
+    std::fs::remove_dir_all(&snaps).unwrap();
+    std::fs::write(&snaps, b"not-a-dir").unwrap();
+    let e2 = svc
+        .refuse_if_unretired_restore_upgrade_backup(sid, snaps, "reclaim")
+        .await
+        .unwrap_err();
+    let st2 = SandboxManagerService::map_cross_node_restore_error(
+        e2,
+        "cross-node restore stage-in failed",
+    );
     assert_eq!(st2.code(), tonic::Code::Unavailable);
 }
 

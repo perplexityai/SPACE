@@ -339,13 +339,6 @@ where
                 )));
             }
             Err(RestoreError::AdmissionRejected(status)) => return Err(status),
-            Err(error @ RestoreError::RetainedFilesystemOnlyCopy { .. }) => {
-                return Err(
-                    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
-                        error.to_string(),
-                    ),
-                );
-            }
             Err(error @ RestoreError::RestoreSourceUnordered(..)) => {
                 return Err(pplx_space_sbx_mgr_client::restore_source_unordered_status(
                     error.to_string(),
