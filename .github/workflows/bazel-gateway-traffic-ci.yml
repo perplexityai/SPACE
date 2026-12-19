@@ -1,0 +1,143 @@
+name: Bazel Gateway Traffic CI
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The event is in the group so that a manual run never queues behind, or
+# displaces, the call a required check is waiting on for the same commit.
+concurrency:
+  group: bazel-gateway-traffic-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_READ_ONLY: "1"
+
+jobs:
+  # Pull requests run the suites only when the change reaches the gateway
+  # binaries or the traffic harness. The merge queue and main always run them.
+  diff-gate:
+    name: Bazel diff gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            should_run=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//ci/scripts:ensure-uv.sh
+
+  gateway-traffic:
+    name: Gateway traffic (Bazel)
+    needs: [diff-gate]
+    # A gate that did not succeed, or did not run, runs the suites.
+    if: >-
+      always() && !cancelled() &&
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+      - name: Build Gateway traffic binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          PROFILE_FLAGS=(
+            --experimental_profile_additional_tasks=remote_queue
+            --experimental_profile_additional_tasks=remote_process_time
+            --experimental_profile_additional_tasks=remote_download
+            --experimental_profile_additional_tasks=remote_cache_check
+          )
+          bep_json="$(mktemp)"
+          trap 'rm -f "${bep_json}"' EXIT
+          # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here so gateway-traffic only builds runtime binaries.
+          bazel build \
+            "${PROFILE_FLAGS[@]}" \
+            --profile=bazel-profiles/gateway-traffic-build.profile.gz \
+            --config=ci \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --remote_download_outputs=toplevel \
+            --build_event_json_file="${bep_json}" \
+            //bazel:gateway_traffic_bins
+          mapfile -t GATEWAY_TRAFFIC_BINS < <(
+            jq -rs '
+              (map(select(.namedSetOfFiles != null) | {(.id.namedSet.id): .namedSetOfFiles}) | add // {}) as $sets |
+              def expand:
+                . as $id | ($sets[$id] // {}) |
+                ((.files[]? | ((.pathPrefix // []) + [.name] | join("/"))), (.fileSets[]?.id | expand));
+              .[] | select(.completed != null) | .completed.outputGroup[]? | select(.name == "default") | .fileSets[]?.id | expand
+            ' "${bep_json}" | sort -u
+          )
+          if (( ${#GATEWAY_TRAFFIC_BINS[@]} == 0 )); then
+            echo "::error::missing gateway_traffic_bins outputs"
+            exit 1
+          fi
+          mkdir -p gateway-traffic-bins
+          for exe in "${GATEWAY_TRAFFIC_BINS[@]}"; do
+            cp "$exe" "gateway-traffic-bins/$(basename "$exe")"
+          done
+          chmod +x gateway-traffic-bins/space-netgtw-svc gateway-traffic-bins/netgtw-traffic-control
+      - name: Install Gateway traffic host dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v nft >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nftables
+          fi
+          UV_BIN="$(bash ci/scripts/ensure-uv.sh)"
+          echo "$(dirname "${UV_BIN}")" >> "${GITHUB_PATH}"
+          sudo mkdir -p /space
+          if [[ ! -r /etc/space-runner-fingerprint ]]; then
+            runner_fp="$(PATH="$(dirname "${UV_BIN}"):${PATH}" bash ci/scripts/runner-fingerprint.sh read)"
+            echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
+          fi
+      - name: Run Gateway traffic suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash bazel/gateway_traffic_runner.sh \
+            --gateway "${PWD}/gateway-traffic-bins/space-netgtw-svc" \
+            --control "${PWD}/gateway-traffic-bins/netgtw-traffic-control"
+      - name: Prepare Gateway traffic logs for upload
+        if: failure()
+        shell: bash
+        run: |
+          [[ -d target/gateway-traffic ]] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" target/gateway-traffic
+      - name: Upload Gateway traffic logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/gateway-traffic/run.*/
+            !target/gateway-traffic/run.*/runtime/**
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Upload Bazel profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bazel-profiles-gateway-traffic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bazel-profiles/*.profile.gz
+          retention-days: 7
+          if-no-files-found: ignore

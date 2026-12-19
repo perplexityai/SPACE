@@ -98,6 +98,15 @@ jobs:
       contents: read
       packages: read
 
+  # Reusable: Pull CI gates these suites on the same target diff a passing
+  # record's trees would produce here.
+  bazel_gateway_traffic:
+    needs: reuse
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
+    uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
+    permissions:
+      contents: read
+
   common:
     needs: reuse
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' && needs.reuse.outputs.reused != 'true' }}
@@ -120,6 +129,7 @@ jobs:
       - rust_static
       - bazel_dependency_vetting
       - bazel_guest_kernel
+      - bazel_gateway_traffic
       - common
     steps:
       - name: Require every merge-group check
@@ -129,6 +139,7 @@ jobs:
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
+          BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           COMMON_RESULT: ${{ needs.common.result }}
         run: |
           set -euo pipefail
@@ -138,6 +149,7 @@ jobs:
             test "${RUST_STATIC_RESULT}" = skipped
             test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = skipped
             test "${BAZEL_GUEST_KERNEL_RESULT}" = success
+            test "${BAZEL_GATEWAY_TRAFFIC_RESULT}" = skipped
             test "${COMMON_RESULT}" = skipped
             exit 0
           fi
@@ -145,4 +157,5 @@ jobs:
           test "${RUST_STATIC_RESULT}" = success
           test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = success
           test "${BAZEL_GUEST_KERNEL_RESULT}" = success
+          test "${BAZEL_GATEWAY_TRAFFIC_RESULT}" = success
           test "${COMMON_RESULT}" = success
