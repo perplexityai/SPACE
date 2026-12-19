@@ -25,6 +25,7 @@ mod insert_unplaced_tests;
 mod read_modules_tests;
 mod row_locks_tests;
 mod sibling_tables_tests;
+mod started_stranded_tests;
 mod suspend_projection_plan_tests;
 mod uuid_codec_tests;
 mod widened_reads_tests;

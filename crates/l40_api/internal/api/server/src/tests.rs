@@ -8527,6 +8527,7 @@ mod execution_currency;
 mod firewall_rules;
 mod publication;
 mod restoring_routes;
+mod stranded_routes;
 
 #[tokio::test(flavor = "current_thread")]
 async fn ecw_route_resolve_enforces_key_surface_and_organization() -> TestResult {

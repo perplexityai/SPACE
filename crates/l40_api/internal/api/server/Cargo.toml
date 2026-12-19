@@ -96,6 +96,7 @@ pplx-space-node-status-store = { workspace = true }
 pplx-space-observability = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-rpc-auth = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sandbox-portability = { workspace = true }
 pplx-space-sandbox-quarantine-store = { workspace = true }
 pplx-space-sandbox-teardown = { workspace = true }

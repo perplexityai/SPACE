@@ -237,7 +237,41 @@ pub(crate) async fn resolve_session_route(
                         sandbox_id,
                     ));
                 }
-                RouteWait::AtRest(_) | RouteWait::Coming => {}
+                RouteWait::Stranded if !activated => {
+                    if let Some(owner) = activation {
+                        tracing::info!(
+                            %sandbox_id,
+                            %session_id,
+                            "session route asks for started recovery: the sandbox is started with no node and nothing is about to place it"
+                        );
+                        // The access path runs started recovery, which joins
+                        // one already running; if it fails, the caller still
+                        // gets the retryable refusal. `activated` lives for
+                        // this resolve only: the data plane's next resolve
+                        // asks again unless a claimed recovery's lease now
+                        // holds the row.
+                        if let Err(prepare_error) = owner
+                            .prepare(
+                                sandbox_id,
+                                deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .saturating_sub(STRANDED_PREPARE_MARGIN),
+                            )
+                            .await
+                        {
+                            tracing::info!(
+                                %sandbox_id,
+                                %session_id,
+                                error = %prepare_error,
+                                "started recovery for a session route did not finish"
+                            );
+                            return Err(error);
+                        }
+                        activated = true;
+                        continue;
+                    }
+                }
+                RouteWait::AtRest(_) | RouteWait::Coming | RouteWait::Stranded => {}
             }
         }
         let Some(owner) = activation
@@ -282,7 +316,26 @@ pub(super) enum RouteWait {
     /// the unrestorable-`restoring` sweep fails such a row on. Queueing a
     /// wake would only start another restore with nothing to restore.
     Unrestorable,
+    /// It is `started` with no node, and nothing is about to place it: no
+    /// start, resume, restore or wake queued or running, no activation
+    /// attempt, no started recovery inside its lease, and its placement has
+    /// stood still for [`ROUTE_STRANDED_AFTER`]. A suspend that tore down
+    /// the pod without moving the lifecycle leaves this shape; started
+    /// recovery, which the activation owner's access path runs, reverts it.
+    Stranded,
 }
+
+/// How long a `started` sandbox with no node must have stood still before a
+/// session route asks for its started recovery. Recovery is the guard (it
+/// refuses while a suspend upload settles); this only lets the pod teardown
+/// that unplaced the row finish its own writes first, the same seconds
+/// [`ROUTE_UNRESTORABLE_AFTER`] outlasts.
+pub(super) const ROUTE_STRANDED_AFTER: Duration = ROUTE_UNRESTORABLE_AFTER;
+
+/// How much sooner than the resolve's own deadline a started recovery asked
+/// for by a session route must give up, so that its retryable refusal, not
+/// the RPC's deadline, answers an owner that uses its whole budget.
+pub(super) const STRANDED_PREPARE_MARGIN: Duration = Duration::from_millis(50);
 
 /// What is about to give the session's sandbox a node. A failed read
 /// answers [`RouteWait::Coming`], which keeps the attach retryable as it
@@ -297,6 +350,11 @@ pub(super) enum RouteWait {
 /// execution the first read did not see, keeps the route waiting. Like the
 /// unrestorable sweep, it ignores the restore lease, which a wedged row can
 /// hold with no source behind it.
+///
+/// A `started` row with no node and nothing about to place it is
+/// [`RouteWait::Stranded`]: no periodic loop runs started recovery, so the
+/// route asks the activation owner for it rather than wait for the next
+/// access or wake to happen by.
 ///
 /// Anything else heading to running keeps the route waiting, however long
 /// it has stood still: the owners that can still finish it (the lifecycle
@@ -340,6 +398,30 @@ pub(super) async fn route_wait(db: &Db, org_id: OrgId, sandbox_id: SandboxId) ->
             RouteWait::Coming
         } else {
             RouteWait::AtRest(lifecycle)
+        };
+    }
+    if lifecycle == SandboxLifecycle::Started
+        && !observed.activation_pending
+        && !observed.activation_attempt_active
+    {
+        return match pplx_space_sandbox_store::started_stranded(
+            db,
+            org_id,
+            sandbox_id,
+            &target_id,
+            pplx_space_durations::PositiveDuration::new_panic(ROUTE_STRANDED_AFTER),
+            pplx_space_durations::PositiveDuration::new_panic(
+                pplx_space_rpc_contracts::restore_ownership::NODE_RPC_TIMEOUT,
+            ),
+        )
+        .await
+        {
+            Ok(true) => RouteWait::Stranded,
+            Ok(false) => RouteWait::Coming,
+            Err(error) => {
+                tracing::warn!(%sandbox_id, %error, "could not read whether a session route's started sandbox is stranded");
+                RouteWait::Coming
+            }
         };
     }
     if lifecycle != SandboxLifecycle::Restoring

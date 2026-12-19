@@ -868,6 +868,69 @@ pub async fn activation_observation(
     .await?)
 }
 
+/// Observe whether the org's sandbox is a `started` row with no node that
+/// nothing is about to place: its placement has stood still for at least
+/// `min_placement_age`, no start, resume, restore or wake is queued or running
+/// for it (by its operation `target_id`), its active execution holds no
+/// activation attempt whose lease is live, and no started recovery is inside
+/// its `recovery_lease` (an active `recovering` execution updated less than
+/// that long ago). A row with no placement clock is never stranded. One
+/// statement, read with the same facts as [`activation_observation`].
+/// Observation only: it never claims the work.
+pub async fn started_stranded(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    sandbox_id: SandboxId,
+    target_id: &str,
+    min_placement_age: pplx_space_durations::PositiveDuration,
+    recovery_lease: pplx_space_durations::PositiveDuration,
+) -> Result<bool, SandboxStoreError> {
+    let secs = |age: pplx_space_durations::PositiveDuration| {
+        i64::try_from(age.get().as_secs()).unwrap_or(i64::MAX)
+    };
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes s
+              WHERE s.id = $1
+                AND s.org_id = $2
+                AND s.lifecycle = 'started'
+                AND s.active_node_id IS NULL
+                AND s.placement_changed_at IS NOT NULL
+                AND s.placement_changed_at < NOW() - make_interval(secs => $4::BIGINT)
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM public_operations
+                     WHERE org_id = s.org_id
+                       AND target_type = 'sandbox'
+                       AND target_id = $3
+                       AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
+                       AND state IN ('queued', 'running')
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_k8s_executions e
+                     WHERE e.sandbox_id = s.id
+                       AND e.active
+                       AND (
+                           e.activation_attempt_expires_at > NOW()
+                           OR (
+                               e.state = 'recovering'
+                               AND e.updated_at > NOW() - make_interval(secs => $5::BIGINT)
+                           )
+                       )
+                )
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(org_id)
+    .bind(target_id)
+    .bind(secs(min_placement_age))
+    .bind(secs(recovery_lease))
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// Replace desired lifecycle policy and clear its stale published observation.
 pub async fn set_auto_lifecycle_policy(
     executor: impl Executor<'_>,
