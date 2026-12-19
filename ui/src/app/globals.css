@@ -684,6 +684,8 @@ samp,
 }
 
 .space-panel {
+  min-width: 0;
+  max-width: 100%;
   background-color: var(--bg-raised);
   border: 1px solid var(--border-base);
   border-radius: var(--radius-lg);
@@ -919,6 +921,25 @@ samp,
   margin-bottom: 20px;
 }
 
+.space-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.space-policy-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .space-policy-split-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ==========================================================================
    Ant Design v6 Overrides
    ========================================================================== */
@@ -1074,7 +1095,8 @@ samp,
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .space-command-grid {
+  .space-command-grid,
+  .space-split-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1142,10 +1164,6 @@ samp,
 }
 
 @media (max-width: 480px) {
-  .space-metric-strip {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .space-page-title {
     font-size: 20px;
   }
@@ -1220,6 +1238,12 @@ samp,
   }
 }
 
+@media (max-width: 360px) {
+  .space-metric-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .space-mobile-list {
   display: flex;
   flex-direction: column;
@@ -1244,6 +1268,7 @@ samp,
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

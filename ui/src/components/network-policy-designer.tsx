@@ -691,7 +691,7 @@ export default function NetworkPolicyDesigner({
               />
             ) : null}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: 12 }}>
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                   <Text strong><IconShieldCheck size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Default decision</Text>
@@ -748,7 +748,7 @@ export default function NetworkPolicyDesigner({
               </Space>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 12 }}>
+            <div className="space-policy-split-grid">
               <div style={{ minWidth: 0 }}>
                 <Space style={{ justifyContent: 'space-between', width: '100%', marginBottom: 8 }}>
                   <Text strong>Ordered rules</Text>
@@ -843,7 +843,7 @@ export default function NetworkPolicyDesigner({
 
             <Divider style={{ margin: 0 }} />
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 320px', gap: 12 }}>
+            <div className="space-policy-split-grid">
               <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 12 }}>
                 <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                   <Text strong><IconCode size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> WASM decision script</Text>

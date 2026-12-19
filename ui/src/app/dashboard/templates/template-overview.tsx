@@ -111,7 +111,7 @@ export default function TemplateOverview({ template, current, newest, releaseCou
       <Descriptions.Item label="Disk">{renderDiskCell(template)}</Descriptions.Item>
       <Descriptions.Item label="Created">{template.created_at ? formatShortDateTime(template.created_at) : '—'}</Descriptions.Item>
       <Descriptions.Item label="Default auto lifecycle" span={2}>
-        <Space size={4}>
+        <Space size={4} wrap>
           <Tooltip title={summarizeAutoLifecycle(template.default_auto_lifecycle)}>
             <Tag color={customLifecycle ? 'blue' : undefined} style={{ marginRight: 0 }}>
               {customLifecycle ? 'custom' : 'disabled'}
@@ -139,7 +139,7 @@ export default function TemplateOverview({ template, current, newest, releaseCou
         </Space>
       </Descriptions.Item>
       <Descriptions.Item label="Base snapshot" span={2}>
-        <Space size={8}>
+        <Space size={8} wrap>
           <Tooltip title={baseSnapshotTooltip(template, desired)}>
             <Switch
               size="small"
