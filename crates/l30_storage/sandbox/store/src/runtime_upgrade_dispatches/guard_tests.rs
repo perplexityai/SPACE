@@ -34,19 +34,19 @@ use crate::{
     restore_lease as rl, wake,
 };
 
-const LOCK_WAIT: Duration = Duration::from_secs(5);
-const K8S: &str = "k8s";
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(super) const K8S: &str = "k8s";
 
-#[derive(Clone, Copy)]
-enum Disp {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Disp {
     Absent,
     Unsettled,
     Settled,
 }
 
 impl Disp {
-    const ALL: [Self; 3] = [Self::Absent, Self::Unsettled, Self::Settled];
-    fn allows(self) -> bool {
+    pub(super) const ALL: [Self; 3] = [Self::Absent, Self::Unsettled, Self::Settled];
+    pub(super) fn allows(self) -> bool {
         !matches!(self, Self::Unsettled)
     }
 }
@@ -63,13 +63,17 @@ enum ProducerMode {
     W1W2,
 }
 
-fn env_ref(ch: char) -> EnvironmentReference {
+pub(super) fn env_ref(ch: char) -> EnvironmentReference {
     format!("sha256:{}", ch.to_string().repeat(64))
         .parse()
         .unwrap()
 }
 
-fn new_disp(id: SandboxId, node: NodeId, gen_num: i64) -> (Uuid, AttemptId, NewDispatch) {
+pub(super) fn new_disp(
+    id: SandboxId,
+    node: NodeId,
+    gen_num: i64,
+) -> (Uuid, AttemptId, NewDispatch) {
     let (op, pre) = (Uuid::now_v7(), AttemptId::pre_create(Uuid::now_v7()));
     let d = NewDispatch::pod(
         (id, op, pre.clone()),
@@ -80,7 +84,7 @@ fn new_disp(id: SandboxId, node: NodeId, gen_num: i64) -> (Uuid, AttemptId, NewD
     (op, pre, d)
 }
 
-async fn apply_disp(p: &PgPool, id: SandboxId, node: NodeId, st: Disp) -> TestResult {
+pub(super) async fn apply_disp(p: &PgPool, id: SandboxId, node: NodeId, st: Disp) -> TestResult {
     if matches!(st, Disp::Absent) {
         return Ok(());
     }
@@ -100,7 +104,12 @@ async fn apply_disp(p: &PgPool, id: SandboxId, node: NodeId, st: Disp) -> TestRe
     Ok(())
 }
 
-async fn seed_sbx(p: &PgPool, sub: Sub, lc: &str, node: Option<NodeId>) -> TestResult<SandboxId> {
+pub(super) async fn seed_sbx(
+    p: &PgPool,
+    sub: Sub,
+    lc: &str,
+    node: Option<NodeId>,
+) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     let pl = if node.is_some() {
         "on_node"
@@ -146,7 +155,7 @@ async fn set_age(
     Ok(())
 }
 
-async fn seed_k8s(
+pub(super) async fn seed_k8s(
     p: &PgPool,
     lc: &str,
     node: Option<NodeId>,
@@ -158,7 +167,7 @@ async fn seed_k8s(
     Ok(id)
 }
 
-async fn seed_snap(
+pub(super) async fn seed_snap(
     p: &PgPool,
     id: SandboxId,
     node: NodeId,
@@ -244,7 +253,7 @@ async fn seed_fence(p: &PgPool, id: SandboxId, lease_tok: Option<Uuid>, mins: i3
     Ok(())
 }
 
-async fn seed_unrelated(p: &PgPool, node: NodeId, count: i32) -> TestResult {
+pub(super) async fn seed_unrelated(p: &PgPool, node: NodeId, count: i32) -> TestResult {
     sqlx::query(sql!(
         "WITH ins AS (
              INSERT INTO sandboxes (id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
@@ -1049,7 +1058,7 @@ fn collect_scans<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-async fn capture_guarded(
+pub(super) async fn capture_guarded(
     conn: &mut PgConnection,
     label: &str,
 ) -> TestResult<Vec<(String, Vec<String>)>> {
@@ -1067,7 +1076,7 @@ async fn capture_guarded(
     Ok(rows)
 }
 
-async fn verify_pk_plan(
+pub(super) async fn verify_pk_plan(
     pool: &PgPool,
     label: &str,
     stmt: &str,

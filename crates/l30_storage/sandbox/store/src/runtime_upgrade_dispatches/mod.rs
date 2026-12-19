@@ -20,9 +20,9 @@ use time::OffsetDateTime as Dt;
 use uuid::Uuid;
 
 #[cfg(test)]
-mod guard_tests;
+mod bg_guard_tests;
 #[cfg(test)]
-mod guard_tests_bg;
+mod guard_tests;
 #[cfg(test)]
 mod tests;
 
