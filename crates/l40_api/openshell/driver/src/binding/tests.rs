@@ -64,6 +64,12 @@ fn binding_survives_a_round_trip_through_sandbox_metadata() {
         metadata.get(OWNER_KEY),
         Some(&PublicSandboxMetadataValue::String("user-1".to_owned()))
     );
+    assert_eq!(
+        metadata.get(TEMPLATE_KEY),
+        Some(&PublicSandboxMetadataValue::String(
+            "seed:latest".to_owned()
+        ))
+    );
     assert_eq!(Binding::from_metadata(&metadata), Ok(Some(binding)));
 }
 
