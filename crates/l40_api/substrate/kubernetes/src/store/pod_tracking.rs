@@ -24,7 +24,9 @@ pub(crate) enum StalePodCreateErrorCleanup {
     FenceMismatch,
 }
 
+use super::{CreatedPodCleanupOwnership, lower_rem_lt};
 type Ts = time::OffsetDateTime;
+type AttId = pplx_space_sandbox_model::SandboxActivationAttemptId;
 type SubRes<T> = Result<T, SubstrateError>;
 type RevOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
 type PrepRev<'a> = ((SandboxId, i64), (Option<&'a str>, Ts), RevOwn);
@@ -130,6 +132,7 @@ impl K8sStore {
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::MissingPodObservation,
             PlacementClock::Bump,
+            None,
         )
         .await
     }
@@ -490,6 +493,7 @@ impl K8sStore {
         sandbox_id: SandboxId,
         generation: i64,
         activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        lock_timeout: Option<std::time::Duration>,
     ) -> Result<bool, SubstrateError> {
         self.finish_execution_and_clear_pod_tracking_if_generation(
             sandbox_id,
@@ -500,6 +504,7 @@ impl K8sStore {
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,
             PlacementClock::Bump,
+            lock_timeout,
         )
         .await
         .map(PodTrackingCleanup::retired)
@@ -650,6 +655,7 @@ impl K8sStore {
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             cause,
             PlacementClock::Bump,
+            None,
         )
         .await
         .map(PodTrackingCleanup::retired)
@@ -949,6 +955,63 @@ impl K8sStore {
         Ok(allow)
     }
 
+    #[expect(
+        dead_code,
+        reason = "staged K8sStore cleanup primitive consumed by the stacked failed-create cleanup PR"
+    )]
+    pub(crate) async fn check_created_pod_cleanup_ownership(
+        &self,
+        (id, g, att): (SandboxId, i64, AttId),
+        (uid, ft): (&PodUid, Ts),
+        (lt, ml): (std::time::Duration, std::time::Duration),
+    ) -> SubRes<CreatedPodCleanupOwnership> {
+        use CreatedPodCleanupOwnership as Own;
+        use pplx_space_sandbox_store::k8s_executions::activation_fence as af;
+        let dl = Some(std::time::Instant::now() + lt);
+        let mut tx = self.pool.begin().await.db_context("begin")?;
+        lower_rem_lt(&mut tx, dl).await?;
+        let Some((lc, ..)) = Self::lock_sandbox_for_pod_teardown_in(&mut tx, id).await? else {
+            let _ = tx.rollback().await;
+            return Ok(Own::Unmatched);
+        };
+        let mut own = self
+            .evaluate_created_pod_guard_in(&mut tx, (id, g, &lc), (uid, ft, dl))
+            .await?;
+        if matches!(own, Own::Owned(_)) {
+            lower_rem_lt(&mut tx, dl).await?;
+            let t0 = tokio::time::Instant::now();
+            if let Some(o) = af::lock_attempt_owner(&mut tx, id, g)
+                .await
+                .db_context("own")?
+                .filter(|o| {
+                    o.activation_attempt_id == Some(att.as_uuid())
+                        && o.lease_remaining_secs > ml.as_secs_f64()
+                })
+            {
+                let bf = (
+                    Some(g),
+                    Some(att),
+                    uid.as_str(),
+                    o.route_activation_id.map(AttId::from_uuid),
+                    is_non_terminal_lc(&lc).then_some(ft),
+                );
+                k8s_execution_pod_tracking::backfill_missing_pod_uid_if_updated_at(&mut tx, id, bf)
+                    .await
+                    .db_context("bf")?;
+                af::disarm_attempt_completion(&mut tx, id, g, att)
+                    .await
+                    .db_context("d")?;
+                tx.commit().await.db_context("commit")?;
+                return Ok(Own::Owned(
+                    t0 + std::time::Duration::from_secs_f64(o.lease_remaining_secs),
+                ));
+            }
+            own = Own::Unmatched;
+        }
+        let _ = tx.rollback().await;
+        Ok(own)
+    }
+
     pub(crate) async fn forget_created_pod_tracking(
         &self,
         sandbox_id: SandboxId,
@@ -956,6 +1019,7 @@ impl K8sStore {
         activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
         expected_pod_uid: &PodUid,
         claim_updated_at: Ts,
+        lock_timeout: Option<std::time::Duration>,
     ) -> CleanRes {
         self.finish_execution_and_clear_pod_tracking_if_generation(
             sandbox_id,
@@ -966,6 +1030,7 @@ impl K8sStore {
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,
             PlacementClock::Bump,
+            lock_timeout,
         )
         .await
     }
@@ -982,6 +1047,7 @@ impl K8sStore {
             StartedSuspendRecoveryOperation::TerminalPodCleanup,
             PodTrackingCleanupCause::ExplicitTeardown,
             PlacementClock::Bump,
+            None,
         )
         .await
     }
@@ -1029,6 +1095,34 @@ impl K8sStore {
             .ok_or(C::ExecutionChanged))
     }
 
+    async fn evaluate_created_pod_guard_in(
+        &self,
+        tx: &mut Tx<'_>,
+        (id, g, lc): (SandboxId, i64, &str),
+        (uid, ts, dl): (&PodUid, Ts, Option<std::time::Instant>),
+    ) -> SubRes<CreatedPodCleanupOwnership> {
+        use CreatedPodCleanupOwnership as Own;
+        lower_rem_lt(tx, dl).await?;
+        let Some(p) = self.lock_tracked_pod_in(tx, id, g).await? else {
+            return Ok(Own::Unmatched);
+        };
+        let non_term = is_non_terminal_lc(lc);
+        if non_term {
+            lower_rem_lt(tx, dl).await?;
+            let st = Self::lock_active_execution_state_in(tx, id, g).await?;
+            if !super::pod_placement::sandbox_allows_fenced_node_placement(lc)
+                || st.is_some_and(|s| keeps_revoked_execution_state(lc, s))
+            {
+                return Ok(Own::Unmatched);
+            }
+        }
+        Ok(match normalize_pod_uid(p.pod_uid.as_deref()) {
+            Some(cur) if cur != uid.as_str() => Own::ExecutionChanged,
+            None if !(p.pod_ip.is_none() && (!non_term || p.updated_at == ts)) => Own::Unmatched,
+            _ => Own::Owned(tokio::time::Instant::now()),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finish_execution_and_clear_pod_tracking_if_generation(
         &self,
@@ -1040,12 +1134,15 @@ impl K8sStore {
         recovery_operation: StartedSuspendRecoveryOperation,
         cause: PodTrackingCleanupCause,
         placement_clock: PlacementClock,
+        lock_timeout: Option<std::time::Duration>,
     ) -> Result<PodTrackingCleanup, SubstrateError> {
+        let dl = lock_timeout.map(|lt| std::time::Instant::now() + lt);
         let mut tx = self
             .pool
             .begin()
             .await
             .db_context("failed to start pod tracking cleanup transaction")?;
+        lower_rem_lt(&mut tx, dl).await?;
 
         let Some((lifecycle, active_node_id, drain)) =
             Self::lock_sandbox_for_pod_teardown_in(&mut tx, sandbox_id).await?
@@ -1093,37 +1190,20 @@ impl K8sStore {
         )> = None;
 
         let mut activation_attempt_id = activation_attempt_id;
-        if let GenerationCleanupGuard::CreatedPod((expected_uid, claim_ts)) = cleanup_guard {
-            let Some(locked_pod) = self
-                .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
+        if let GenerationCleanupGuard::CreatedPod((uid, ts)) = cleanup_guard {
+            use {CreatedPodCleanupOwnership as Own, PodTrackingCleanup as C};
+            let k = (sandbox_id, generation, lifecycle.as_str());
+            let skip = match self
+                .evaluate_created_pod_guard_in(&mut tx, k, (uid, ts, dl))
                 .await?
-            else {
-                let _ = tx.rollback().await;
-                return Ok(PodTrackingCleanup::Unmatched);
+            {
+                Own::Owned(_) => None,
+                Own::ExecutionChanged => Some(C::ExecutionChanged),
+                Own::Unmatched => Some(C::Unmatched),
             };
-            let non_term = is_non_terminal_lc(&lifecycle);
-            if non_term {
-                let exec_state =
-                    Self::lock_active_execution_state_in(&mut tx, sandbox_id, generation).await?;
-                if !super::pod_placement::sandbox_allows_fenced_node_placement(&lifecycle)
-                    || exec_state.is_some_and(|s| keeps_revoked_execution_state(&lifecycle, s))
-                {
-                    let _ = tx.rollback().await;
-                    return Ok(PodTrackingCleanup::Unmatched);
-                }
-            }
-            match normalize_pod_uid(locked_pod.pod_uid.as_deref()) {
-                Some(cur_uid) if cur_uid != expected_uid.as_str() => {
-                    let _ = tx.rollback().await;
-                    return Ok(PodTrackingCleanup::ExecutionChanged);
-                }
-                None if !(locked_pod.pod_ip.is_none()
-                    && (!non_term || locked_pod.updated_at == claim_ts)) =>
-                {
-                    let _ = tx.rollback().await;
-                    return Ok(PodTrackingCleanup::Unmatched);
-                }
-                _ => {}
+            if let Some(skip) = skip {
+                let _ = tx.rollback().await;
+                return Ok(skip);
             }
         }
         if let GenerationCleanupGuard::Revoked(rev, tok) = cleanup_guard {
@@ -1141,10 +1221,7 @@ impl K8sStore {
         }
 
         if let GenerationCleanupGuard::MissingPod(observed_row, expected_pod_uid) = cleanup_guard {
-            // Lock the active execution row after `sandboxes` so missing-pod
-            // retirement serializes behind any concurrent pod-tracking write
-            // (`persist_pod_metadata`, `backfill_missing_pod_uid`) that holds
-            // only the execution-row `FOR UPDATE` lock.
+            lower_rem_lt(&mut tx, dl).await?;
             let locked_pod = self
                 .lock_tracked_pod_in(&mut tx, sandbox_id, generation)
                 .await?;
@@ -1200,6 +1277,7 @@ impl K8sStore {
             guarded_identity = Some((observed_row.activation_attempt_id, locked_pod.pod_uid));
         }
 
+        lower_rem_lt(&mut tx, dl).await?;
         let finished = if let Some(activation_attempt_id) = activation_attempt_id {
             self.finish_active_execution_generation_attempt_in(
                 &mut tx,

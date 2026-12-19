@@ -161,6 +161,39 @@ pub async fn give_up_attempt(
     Ok(changed.rows_affected())
 }
 
+/// Clear `activation_attempt_target_state` and routability (`pod_ip = NULL`,
+/// demoting `running` -> `created`) while keeping `activation_attempt_id` and
+/// `activation_attempt_expires_at` intact.
+///
+/// Used before a failed-create UID-fenced pod delete: late completion receipts
+/// can't converge `creating` to `started`, base and new writers alike respect
+/// the live attempt lease, post-expiry writers reject the disarmed marker, and
+/// `routable_k8s_execution_exists` stays false so the sweeper can retire it if
+/// the delete fails or crashes. Leaves `updated_at` untouched.
+pub async fn disarm_attempt_completion(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    activation_attempt_id: SandboxActivationAttemptId,
+) -> Result<u64, DbError> {
+    let changed = sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_target_state = NULL,
+                pod_ip = NULL,
+                state = CASE WHEN state = 'running' THEN 'created' ELSE state END
+          WHERE sandbox_id = $1
+            AND generation = $2
+            AND active
+            AND activation_attempt_id = $3"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(activation_attempt_id)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(changed.rows_affected())
+}
+
 /// Clear the fence `activation_attempt_id` holds on the active execution at
 /// `generation` while its sandbox is `suspended` or `restoring`: a suspend
 /// overtook the activation. Writes an **operation step** (the attempt's
@@ -320,6 +353,7 @@ where
                         AND generation = $2
                         AND active
                         AND route_activation_id IS NOT NULL
+                        AND NOT (activation_attempt_id IS NOT NULL AND activation_attempt_expires_at IS NOT NULL AND activation_attempt_target_state IS NULL)
                       RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)
@@ -368,6 +402,7 @@ where
                         AND state IN ('creating', 'recovering')
                         AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
                         AND route_activation_id IS NULL
+                        AND NOT (activation_attempt_id IS NOT NULL AND activation_attempt_expires_at IS NOT NULL AND activation_attempt_target_state IS NULL)
                       RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)
@@ -413,6 +448,7 @@ where
                         AND active
                         AND route_activation_id IS NULL
                         AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
+                        AND NOT (activation_attempt_id IS NOT NULL AND activation_attempt_expires_at IS NOT NULL AND activation_attempt_target_state IS NULL)
                       RETURNING activation_attempt_id, updated_at"
     ))
     .bind(sandbox_id)

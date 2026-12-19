@@ -441,7 +441,7 @@ impl SweepSink for SubstrateSweepSink {
                                 None
                             }
                         });
-                let activation_attempt_held = row.activation_attempt_id.is_some();
+                let activation_attempt_held = row.activation_attempt_held;
                 let pod_fence = candidate_pod_fence_with_observation(
                     row.id,
                     row.pod_name,
