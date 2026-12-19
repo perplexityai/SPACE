@@ -12,11 +12,14 @@ output directory:
   traces first) and the traces they name, fetched by ID;
 - each sandbox's Loki lines that mention it;
 - a Prometheus snapshot of the `space_*` series over the run, summed by
-  service.
+  service;
+- the metrics pipeline's own account of the run: the Collector's and
+  Prometheus's newest log entries, and the counters each keeps of the points
+  it received, sent, refused and dropped.
 
 With no failed scenario to name a sandbox (a step that failed before or
-between scenarios), it saves the window's error traces and the Prometheus
-snapshot instead. Every read is bounded in count, bytes and time, a
+between scenarios), it saves the window's error traces, the Prometheus
+snapshot and the pipeline's account instead. Every read is bounded in count, bytes and time, a
 backend that does not answer is recorded and skipped, and the script exits 0
 whatever happens: it gathers evidence and never decides a verdict.
 
@@ -32,11 +35,14 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
+from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 
@@ -62,6 +68,36 @@ BACKENDS = {
     "tempo": ("http://127.0.0.1:13200", "space-traces", "svc/tempo", 3200, "/ready"),
     "loki": ("http://127.0.0.1:13101", "space-logs", "svc/loki", 3100, "/ready"),
     "prometheus": ("http://127.0.0.1:19090", "space-metrics", "svc/prometheus", 9090, "/-/ready"),
+}
+
+# What stands between a service's export and a query's answer. A sample a
+# service sent and a scenario never read was lost in one of them, and only
+# their own logs and counters say which and why.
+PIPELINE_NAMESPACE = "space-metrics"
+# Each workload, and what begins one of its own log entries after kubectl's
+# timestamp, where it prints more than entries. The Kind profile turns on the
+# Collector's debug exporter, which prints sampled batches in full, thousands
+# of lines each: the newest lines of its raw log are one batch's data points
+# and say nothing of an export it failed. At that rate the kubelet rotates the
+# log every few seconds and kubectl reads only the newest file, so the
+# Collector's entries reach back seconds, not the run; PIPELINE_SERIES, which
+# Prometheus keeps for the whole run, is the account to read first.
+PIPELINE_WORKLOADS: dict[str, re.Pattern[bytes] | None] = {
+    "collector": re.compile(rb"^\S+ (?:\d{4}-\d{2}-\d{2}T|\{)"),
+    "prometheus": None,
+}
+PIPELINE_LOG_TAIL_LINES = 2000
+# How kubectl says a container never restarted.
+NO_PREVIOUS_CONTAINER = "previous terminated container"
+# Read as Prometheus scraped them, a series each, never summed: a refusal
+# shows in one label value (a response code, an exporter) and nowhere else.
+# `le=""` leaves out the classic histograms' buckets.
+PIPELINE_SERIES = {
+    "collector": '{job="collector", __name__=~"otelcol_.+", le=""}',
+    "prometheus-samples": '{job="prometheus", __name__=~"prometheus_tsdb_.*samples.*_total"}',
+    "prometheus-otlp-requests": (
+        '{job="prometheus", __name__="prometheus_http_requests_total", handler=~".*otlp.*"}'
+    ),
 }
 
 MAX_SANDBOXES = 8
@@ -334,6 +370,89 @@ class Collector:
             self.error("prometheus", f"{len(names)} metrics; kept the first {MAX_METRICS}")
         self.write("prometheus/space-series.json", json.dumps(snapshot).encode())
 
+    def pipeline_logs(self) -> None:
+        """Save the Collector's and Prometheus's logs, and those of a container that restarted.
+
+        A restart is evidence of its own: the Collector's delta-to-cumulative
+        state and its queue are memory only.
+        """
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.since))
+        for workload, entry in PIPELINE_WORKLOADS.items():
+            for suffix, previous in (("", False), ("-previous", True)):
+                timeout = min(REQUEST_TIMEOUT_SECONDS, self.remaining())
+                if timeout <= 1:
+                    self.error(f"{workload} logs", "time budget exhausted")
+                    return
+                command = [
+                    "kubectl", "--context", KIND_CONTEXT, "-n", PIPELINE_NAMESPACE, "logs",
+                    f"deploy/{workload}", "--all-containers", "--timestamps",
+                    f"--since-time={since}",
+                ]
+                if previous:
+                    command.append("--previous")
+                what = f"{workload}{suffix} logs"
+                # Through a file, read a line at a time: the log is as large
+                # as the kubelet lets it grow, and only its newest entries
+                # are held.
+                try:
+                    with tempfile.TemporaryFile() as output:
+                        done = subprocess.run(
+                            command, stdout=output, stderr=subprocess.PIPE, timeout=timeout, check=False
+                        )
+                        output.seek(0)
+                        kept, cut = newest_entries(output, entry)
+                    stderr = done.stderr.decode(errors="replace")
+                    if done.returncode == 0:
+                        if cut:
+                            self.error(what, f"older entries dropped to keep {MAX_FILE_BYTES} bytes")
+                        self.write(f"pipeline/{workload}{suffix}.log", kept)
+                    elif not (previous and NO_PREVIOUS_CONTAINER in stderr):
+                        # No earlier container is the usual case, and no error.
+                        self.error(what, stderr)
+                except (OSError, subprocess.SubprocessError) as error:
+                    self.error(what, error)
+
+    def pipeline_metrics(self) -> None:
+        """Save the Collector's and Prometheus's own counters over the run."""
+        step = max(15, (self.until - self.since) // PROMETHEUS_POINTS)
+        snapshot: dict[str, object] = {"step": step, "series": {}}
+        for name, selector in PIPELINE_SERIES.items():
+            result = self.get_json(
+                "prometheus",
+                "/api/v1/query_range",
+                {"query": selector, "start": str(self.since), "end": str(self.until), "step": str(step)},
+            )
+            data = result.get("data") if isinstance(result, dict) else None
+            if isinstance(data, dict):
+                snapshot["series"][name] = data.get("result") or []
+        if snapshot["series"]:
+            try:
+                self.write("pipeline/series.json", json.dumps(snapshot).encode())
+            except OSError as error:
+                self.error("pipeline/series.json", error)
+
+
+def newest_entries(lines: Iterable[bytes], entry: re.Pattern[bytes] | None) -> tuple[bytes, bool]:
+    """A log's newest lines, and whether the byte bound cost it older ones.
+
+    With `entry`, only the lines that begin a log entry. A log in which no
+    line does has changed its form, and keeps its raw tail: better that than
+    nothing. Both bounds drop from the old end, at a line.
+    """
+    raw: deque[bytes] = deque(maxlen=PIPELINE_LOG_TAIL_LINES)
+    entries: deque[bytes] = deque(maxlen=PIPELINE_LOG_TAIL_LINES)
+    for line in lines:
+        raw.append(line)
+        if entry is not None and entry.match(line):
+            entries.append(line)
+    kept = entries or raw
+    size = sum(map(len, kept))
+    cut = False
+    while len(kept) > 1 and size > MAX_FILE_BYTES:
+        size -= len(kept.popleft())
+        cut = True
+    return b"".join(kept), cut
+
 
 def _free_port() -> int:
     with socket.socket() as probe:
@@ -377,6 +496,8 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
 
     try:
         collector.connect()
+        # First, and cheap: the sandbox exports below may spend the budget.
+        collector.pipeline_logs()
         sandboxes = export_order(scenarios)
         if len(sandboxes) > MAX_SANDBOXES:
             collector.error("sandboxes", f"{len(sandboxes)} found; kept the first {MAX_SANDBOXES}")
@@ -406,6 +527,7 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
                 MAX_ERROR_TRACES,
             )
         collector.metrics()
+        collector.pipeline_metrics()
     finally:
         collector.close()
 
