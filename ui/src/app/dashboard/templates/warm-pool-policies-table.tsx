@@ -29,7 +29,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     ...(templateName ? [] : [{
       title: 'Template',
       dataIndex: 'template_name',
-      width: 240,
+      width: 152,
       render: (value: string, record: WarmPoolPolicy) => (
         <Space orientation="vertical" size={0} style={{ width: '100%' }}>
           <Link
@@ -44,7 +44,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     }]),
     {
       title: 'Shape',
-      width: 140,
+      width: 124,
       render: (_, record) => (
         <Space orientation="vertical" size={0}>
           <span className="space-tabular">{record.vcpu}c / {record.memory_mib} MiB</span>
@@ -58,7 +58,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     },
     ...(warmPoolPolicyCapabilities.disk_io ? [{
       title: 'Disk I/O',
-      width: 200,
+      width: 162,
       render: (_: unknown, record: WarmPoolPolicy) => {
         const diskIo = warmPoolPolicyCapabilities.disk_io!;
         if (record.disk_io_max_operations_per_sec !== undefined
@@ -78,43 +78,43 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
     }] : []),
     {
       title: 'Ready / release',
-      width: 135,
+      width: 96,
       render: (_, record) => <span className="space-tabular">{record.min_ready_slots} - {record.max_ready_slots}</span>,
     },
     {
       title: 'Refill / tick',
       dataIndex: 'refill_per_tick',
-      width: 105,
+      width: 82,
       render: (value: number) => <span className="space-tabular">{value}</span>,
     },
     {
       title: 'Warming slots',
       dataIndex: 'max_warming_slots',
-      width: 120,
+      width: 94,
       render: (value: number) => <span className="space-tabular">{value}</span>,
     },
     {
       title: 'Retained releases',
       dataIndex: 'retain_releases',
-      width: 135,
+      width: 100,
       render: (value: number) => <span className="space-tabular">{value}</span>,
     },
     {
       title: 'Baseline slots',
-      width: 125,
+      width: 92,
       render: (_, record) => <span className="space-tabular">{record.min_ready_slots * record.retain_releases}</span>,
     },
     {
       title: 'Status',
       dataIndex: 'enabled',
-      width: 105,
+      width: 84,
       render: (enabled: boolean) => (
         <StatusPill tone={enabled ? 'positive' : 'neutral'}>{enabled ? 'Enabled' : 'Disabled'}</StatusPill>
       ),
     },
     {
       title: 'Actions',
-      width: 75,
+      width: 60,
       render: (_, record) => (
         canAdminTemplates ? (
           <Button type="text" size="small" onClick={() => openWarmPoolPolicyModal(record)}>
@@ -162,7 +162,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
         size="small"
         tableLayout="fixed"
         pagination={false}
-        scroll={{ x: 1080 }}
+        scroll={{ x: 1020 }}
         locale={templateName ? { emptyText: 'No rolling policy for this template' } : undefined}
       />
     </Space>

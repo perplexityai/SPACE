@@ -180,13 +180,19 @@ const notRead = (pending: boolean) => <Text type="secondary">{pending ? 'loading
 
 function Group({ title, extra, lead, children }: { title: string; extra?: ReactNode; lead?: ReactNode; children: ReactNode }) {
   return (
-    <section aria-label={title} style={{ minWidth: 0 }}>
+    <section aria-label={title} style={{ minWidth: 0, overflow: 'hidden' }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', marginBottom: 6 }}>
         <span style={{ fontSize: 13, fontWeight: 'var(--fw-semibold)', color: 'var(--fg-primary)' }}>{title}</span>
         {extra}
       </div>
       {lead ? <div style={{ marginBottom: 8 }}>{lead}</div> : null}
-      <Descriptions size="small" column={1}>{children}</Descriptions>
+      <Descriptions
+        size="small"
+        column={1}
+        styles={{ content: { minWidth: 0, overflow: 'hidden' } }}
+      >
+        {children}
+      </Descriptions>
     </section>
   );
 }

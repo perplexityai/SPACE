@@ -187,11 +187,11 @@ export function SectionPanel({
     <section className="space-panel" data-console-section={dataSection} style={style}>
       {(title || extra) && (
         <div className="space-panel-header">
-          <div style={{ minWidth: 0 }}>
+          <div style={{ flex: '1 1 200px', minWidth: 0 }}>
             {title && <h2 className="space-panel-title">{title}</h2>}
             {subtitle && <p className="space-panel-subtitle">{subtitle}</p>}
           </div>
-          {extra && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>{extra}</div>}
+          {extra && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0 }}>{extra}</div>}
         </div>
       )}
       {noPadding ? children : <div className="space-panel-body">{children}</div>}
@@ -210,8 +210,8 @@ export function StatusPill({
 }) {
   return (
     <span className="space-status-pill" data-tone={tone}>
-      {icon && <span style={{ display: 'inline-flex', alignItems: 'center' }} aria-hidden="true">{icon}</span>}
-      <span>{children}</span>
+      {icon && <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }} aria-hidden="true">{icon}</span>}
+      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{children}</span>
     </span>
   );
 }

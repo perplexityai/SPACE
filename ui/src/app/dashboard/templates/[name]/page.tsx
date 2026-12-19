@@ -230,8 +230,10 @@ function TemplateDetailPage() {
               <Tooltip title={row.current.content_hash}>
                 <span style={{ display: 'inline-flex' }}>
                   <StatusPill tone="positive">
-                    <span>current</span>
-                    <code style={{ fontSize: 11.5 }}>{shortHash(row.current.content_hash)}</code>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span>current</span>
+                      <code style={{ fontSize: 11.5 }}>{shortHash(row.current.content_hash)}</code>
+                    </span>
                   </StatusPill>
                 </span>
               </Tooltip>

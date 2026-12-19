@@ -801,6 +801,8 @@ samp,
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   height: 24px;
   padding-left: 9px;
   padding-right: 9px;
