@@ -1,4 +1,5 @@
 mod digest_original;
+mod policy_refs;
 mod prefetch_catalog;
 pub(crate) mod queued_ref;
 mod reconcile_claim_origins;
@@ -8907,6 +8908,7 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
                     templates: templates.clone(),
                     sandbox_ids: vec![sandbox_id.to_string()],
                     role,
+                    guarded_read: false,
                 },
                 node_ip,
             ))
