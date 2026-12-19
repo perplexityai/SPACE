@@ -974,6 +974,11 @@ fn translate_detail_sandbox_state(native: &SandboxResponse) -> Option<SandboxSta
 
 pub(super) fn terminal_sandbox_error(native: &SandboxResponse) -> E2bApiError {
     match terminal_sandbox_state(native) {
+        Some(TerminalSandboxState::Failed)
+            if native.state_input.normalized_lifecycle() == "quarantined" =>
+        {
+            E2bApiError::sandbox_quarantined()
+        }
         Some(TerminalSandboxState::Failed) => E2bApiError::failed_to_place_sandbox(),
         Some(TerminalSandboxState::Stopped) | None => E2bApiError::not_found("Sandbox"),
     }
@@ -1100,6 +1105,9 @@ pub(super) fn controller_error(err: ControllerError) -> E2bApiError {
             .with_classification(ResponseOrigin::Node, ResponseKind::Timeout);
     }
     let raw_message = err.to_string();
+    if is_quarantined_terminal_conflict(status, &raw_message) {
+        return E2bApiError::sandbox_quarantined();
+    }
     if is_sandbox_not_running_error(status, &raw_message) {
         return E2bApiError::sandbox_timeout()
             .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady);
@@ -1158,6 +1166,27 @@ pub(super) fn restore_controller_error(err: ControllerError) -> E2bApiError {
 fn is_failed_terminal_restore_conflict(status: StatusCode, message: &str) -> bool {
     status == StatusCode::CONFLICT
         && message.eq_ignore_ascii_case("sandbox cannot be restored while lifecycle is failed")
+}
+
+fn is_quarantined_terminal_conflict(status: StatusCode, message: &str) -> bool {
+    if status != StatusCode::CONFLICT {
+        return false;
+    }
+    let normalized = message.trim().to_ascii_lowercase();
+    if !normalized.starts_with("sandbox ") {
+        return false;
+    }
+    let trailing_lifecycle = [
+        " while lifecycle is ",
+        " cannot begin direct restore from lifecycle ",
+    ]
+    .into_iter()
+    .find_map(|marker| {
+        normalized
+            .rsplit_once(marker)
+            .map(|(_, lifecycle)| lifecycle)
+    });
+    trailing_lifecycle.is_some_and(|lifecycle| lifecycle.trim() == "quarantined")
 }
 
 fn is_sandbox_not_running_error(status: StatusCode, message: &str) -> bool {

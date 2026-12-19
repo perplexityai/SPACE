@@ -816,6 +816,18 @@ pub(super) async fn resume_sandbox_e2b(
     .await
 }
 
+fn terminal_restore_lifecycle_error(lifecycle: &str) -> Option<E2bApiError> {
+    match lifecycle
+        .trim()
+        .to_ascii_lowercase()
+        .parse::<SandboxLifecycle>()
+    {
+        Ok(SandboxLifecycle::Quarantined) => Some(E2bApiError::sandbox_quarantined()),
+        Ok(SandboxLifecycle::Failed) => Some(E2bApiError::failed_to_place_sandbox()),
+        _ => None,
+    }
+}
+
 async fn update_resuming_sandbox_policy(
     state: &AppState,
     scope: &SandboxAccessScope,
@@ -823,8 +835,8 @@ async fn update_resuming_sandbox_policy(
     request: SandboxResumeRequestE2b,
 ) -> Result<(), E2bApiError> {
     let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
-    if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
-        return Err(E2bApiError::failed_to_place_sandbox());
+    if let Some(err) = terminal_restore_lifecycle_error(&sandbox.lifecycle) {
+        return Err(err);
     }
     if let Some(policy) =
         e2b_policy_for_resume_update(&sandbox.auto_lifecycle, request.timeout, request.auto_pause)
@@ -860,8 +872,10 @@ pub(super) async fn action_sandbox_e2b(
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
-    if action == SandboxAction::Restore && sandbox.lifecycle.eq_ignore_ascii_case("failed") {
-        return Err(E2bApiError::failed_to_place_sandbox());
+    if action == SandboxAction::Restore
+        && let Some(err) = terminal_restore_lifecycle_error(&sandbox.lifecycle)
+    {
+        return Err(err);
     }
 
     if matches!(
@@ -1002,7 +1016,7 @@ pub(super) async fn timeout_sandbox(
     }
     let observed_at = touch_observed_at_now()?;
     let deadline = tokio::time::Instant::now() + crate::controllers::substrate::NODE_RPC_TIMEOUT;
-    state
+    if let Err(err) = state
         .sandbox_controller
         .set_access_idle_timeout(
             &state.pool,
@@ -1013,7 +1027,25 @@ pub(super) async fn timeout_sandbox(
             None,
         )
         .await
-        .map_err(controller_error)?;
+    {
+        if err.status() == StatusCode::NOT_FOUND
+            && err.to_string().eq_ignore_ascii_case("sandbox is terminal")
+        {
+            let fresh_sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+            let fresh_native = state
+                .sandbox_controller
+                .tracked_response(&state.pool, fresh_sandbox.clone())
+                .await
+                .map_err(controller_error)?;
+            if translate_sandbox_state(&fresh_native).is_none() {
+                return Err(terminal_sandbox_error(&fresh_native));
+            }
+            if let Some(teardown_err) = teardown_lifecycle_connect_error(&fresh_sandbox) {
+                return Err(teardown_err);
+            }
+        }
+        return Err(controller_error(err));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

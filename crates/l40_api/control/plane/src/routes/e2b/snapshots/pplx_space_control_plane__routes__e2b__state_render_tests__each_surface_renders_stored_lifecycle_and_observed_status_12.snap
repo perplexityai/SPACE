@@ -1,5 +1,6 @@
 ---
-source: crates/l40_api/api/src/routes/e2b/state_render_tests.rs
+source: crates/l40_api/control/plane/src/routes/e2b/state_render_tests.rs
+assertion_line: 309
 expression: table
 ---
 stored=created          observed="resuming"           admin="resuming"/"resuming"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
@@ -18,7 +19,7 @@ stored=stopping         observed="failed"             admin="failed"/"failed"   
 stored=stopped          observed="restoring"          admin="restoring"/"restoring"                  ecw list=hidden  get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=stopped ready=false
 stored=deleting         observed="resuming"           admin="resuming"/"resuming"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Timeout unreachable=Retry spent=Timeout native=deleting ready=false
 stored=checkpointing    observed="stopped"            admin="stopped"/"stopped"                      ecw list=running get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=suspending ready=false
-stored=quarantined      observed="created"            admin="created"/"created"                      ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
+stored=quarantined      observed="created"            admin="created"/"created"                      ecw list=hidden  get=failed  gate=409  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=failed           observed=absent               admin="failed"/"failed"                        ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=failed           observed="lost"               admin="lost"/"lost"                            ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=deleted          observed="failed"             admin="failed"/"failed"                        ecw list=hidden  get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=404

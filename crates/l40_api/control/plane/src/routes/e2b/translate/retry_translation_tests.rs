@@ -111,6 +111,36 @@ fn failed_terminal_restore_conflict_becomes_failed_to_place() {
     assert_eq!(mapped.message, "Failed to place sandbox");
     assert_eq!(mapped.origin, ResponseOrigin::Cluster);
     assert_eq!(mapped.kind, ResponseKind::Admission);
+    assert_eq!(mapped.retry_after(), None);
+}
+
+#[test]
+fn quarantined_terminal_restore_conflict_becomes_sandbox_quarantined() {
+    for message in [
+        "sandbox cannot be restored while lifecycle is quarantined",
+        "sandbox cannot be woken while lifecycle is quarantined",
+        "sandbox cannot be started while lifecycle is quarantined",
+        "sandbox cannot materialize a started execution while lifecycle is quarantined",
+        "sandbox cannot materialize a paused execution while lifecycle is quarantined",
+        "sandbox 019f8b57-c1a5-7923-ae02-72019d0f65ca cannot begin Direct restore from lifecycle quarantined",
+        "sandbox cannot be woken while lifecycle is  Quarantined ",
+    ] {
+        for translate in [controller_error, restore_controller_error] {
+            let err = ControllerError::conflict(message);
+
+            let mapped = translate(err);
+
+            assert_eq!(mapped.status, StatusCode::CONFLICT, "{message}");
+            assert_eq!(mapped.message, "Sandbox is unavailable", "{message}");
+            assert!(
+                !mapped.message.to_ascii_lowercase().contains("quarantin"),
+                "{message}: external wire message must not expose quarantine vocabulary"
+            );
+            assert_eq!(mapped.origin, ResponseOrigin::Cluster, "{message}");
+            assert_eq!(mapped.kind, ResponseKind::RouteUnavailable, "{message}");
+            assert_eq!(mapped.retry_after(), None, "{message}");
+        }
+    }
 }
 
 #[test]
