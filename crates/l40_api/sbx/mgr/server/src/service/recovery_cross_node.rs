@@ -1152,7 +1152,7 @@ pub(super) fn codec_from_local_sidecar(sandbox: &crate::db::SandboxRow) -> &'sta
 }
 
 impl SandboxManagerService {
-    /// Check `snapshots_dir` on the dedicated artifact I/O budget while keeping
+    /// Check `snapshots_dir` on the dedicated snapshot-probe budget while keeping
     /// `guard` alive across cancellation; fail closed on either a retained
     /// restore-upgrade backup or an unreadable snapshot directory.
     pub(super) async fn refuse_if_unretired_restore_upgrade_backup<G: Send + 'static>(
@@ -1163,7 +1163,7 @@ impl SandboxManagerService {
         context: &str,
     ) -> Result<G, crate::snapshot_restore::RestoreError> {
         let (guard, backup_probe) = self
-            .blocking_artifact_io(move |_| {
+            .blocking_snapshot_probe_io(move |_| {
                 let res = super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir);
                 Ok((guard, res))
             })

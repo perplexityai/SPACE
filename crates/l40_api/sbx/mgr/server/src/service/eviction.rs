@@ -838,7 +838,7 @@ impl SandboxManagerService {
         );
         let sandbox_id_for_scan = sandbox_id.to_owned();
         let (fence, staging_guard, artifact_guard) = self
-            .blocking_artifact_io(move |service| {
+            .blocking_snapshot_probe_io(move |service| {
                 service
                     .refuse_eviction_snapshot_blockers(&sandbox_id_for_scan, check_unrecorded)?;
                 Ok((fence, staging_guard, artifact_guard))

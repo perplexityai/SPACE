@@ -579,7 +579,8 @@ impl SandboxManagerService {
             enum DiscardSupport {
                 Ineligible,
                 ByReason,
-                CheckDisk { fail_on_error: bool },
+                CheckDiskBestEffort,
+                CheckDiskRequired,
             }
             let sandbox_id = single_id.clone();
             let support = self
@@ -600,16 +601,12 @@ impl SandboxManagerService {
                                 Ok(DiscardSupport::ByReason)
                             } else {
                                 // Legacy holds already pass CLI precheck via
-                                // failure_reason; report any readable backup
-                                // without failing State if snapshots/ is bad.
-                                Ok(DiscardSupport::CheckDisk {
-                                    fail_on_error: false,
-                                })
+                                // failure_reason; only probe when a permit is
+                                // immediately free and never fail State.
+                                Ok(DiscardSupport::CheckDiskBestEffort)
                             }
                         }
-                        crate::db::SandboxEraseSafety::Safe => Ok(DiscardSupport::CheckDisk {
-                            fail_on_error: true,
-                        }),
+                        crate::db::SandboxEraseSafety::Safe => Ok(DiscardSupport::CheckDiskRequired),
                     }
                 })
                 .await
@@ -622,27 +619,23 @@ impl SandboxManagerService {
             let mark_retained = match support {
                 DiscardSupport::Ineligible => false,
                 DiscardSupport::ByReason => true,
-                DiscardSupport::CheckDisk { fail_on_error } => {
-                    let snapshots_dir = self.cache_root().join(single_id).join("snapshots");
+                DiscardSupport::CheckDiskBestEffort => {
+                    self.probe_restore_upgrade_backup_best_effort(single_id)
+                        .await
+                }
+                DiscardSupport::CheckDiskRequired => {
                     let probe = self
-                        .blocking_artifact_io(move |_| {
-                            Ok(super::eviction::has_unretired_restore_upgrade_backup(
-                                &snapshots_dir,
-                            ))
-                        })
+                        .probe_restore_upgrade_backup_bounded(single_id, ())
                         .await
                         .map_err(|error| error.message().to_string())
-                        .and_then(|res| res.map_err(|error| error.to_string()));
+                        .and_then(|((), res)| res);
                     match probe {
                         Ok(has_backup) => has_backup,
                         Err(error) => {
                             tracing::warn!(sandbox_id = %single_id, %error, "restore-upgrade backup inspection failed during state read");
-                            if fail_on_error {
-                                return Err(Status::unavailable(format!(
-                                    "cannot verify restore-upgrade backup retention for {single_id}"
-                                )));
-                            }
-                            false
+                            return Err(Status::unavailable(format!(
+                                "cannot verify restore-upgrade backup retention for {single_id}"
+                            )));
                         }
                     }
                 }

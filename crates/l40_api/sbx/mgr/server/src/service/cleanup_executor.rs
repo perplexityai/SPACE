@@ -38,7 +38,7 @@ fn caller_result(outcome: CleanupOutcome) -> AttemptResult {
 const CLEANUP_REQUEST_ADMISSION_CAP: usize = 128;
 /// Maximum Delete RPCs that may hold shared cleanup admission permits at once,
 /// reserving at least half of `CLEANUP_REQUEST_ADMISSION_CAP` for Stop and
-/// fatal Kill even when Delete snapshot scans queue behind `artifact_io`.
+/// fatal Kill even when Delete snapshot probes queue behind `snapshot_probe_io`.
 pub(super) const DELETE_REQUEST_ADMISSION_CAP: usize = CLEANUP_REQUEST_ADMISSION_CAP / 2;
 
 pub(super) struct CleanupExecutor {
@@ -410,8 +410,8 @@ impl SandboxManagerService {
     }
 
     /// Acquire Delete's bounded share of cleanup admission before the shared
-    /// permit so a burst of Delete requests queued behind `artifact_io` cannot
-    /// starve Stop or fatal Kill admission.
+    /// permit so a burst of Delete requests queued behind `snapshot_probe_io`
+    /// cannot starve Stop or fatal Kill admission.
     pub(super) async fn delete_cleanup_request_permit(
         &self,
     ) -> Result<

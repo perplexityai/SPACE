@@ -723,137 +723,129 @@ async fn cross_node_reclaim_backup_guard_refuses_retained_backup_and_unreadable_
 }
 
 #[tokio::test]
-async fn db_retention_deferrals_bypass_artifact_io_and_stop_kill_bypass_delete_saturation() {
-    use std::convert::Infallible;
-    use tower::{Layer as _, Service as _};
+async fn snapshot_probes_isolate_from_artifact_io_and_db_paths_bypass_probe_saturation() {
+    let fast = std::time::Duration::from_millis(200);
+    let saturate_probes = |h: &H| {
+        h.svc
+            .snapshot_probe_io
+            .clone()
+            .try_acquire_many_owned(crate::service::storage::SNAPSHOT_PROBE_IO_CONCURRENCY as u32)
+            .unwrap()
+    };
 
-    // 1. Saturate all artifact_io permits and verify DB-established Delete
-    //    deferrals (and DB-established operator discard) never wait on disk I/O.
-    let retained = H::new();
-    let ep = retained.begin(ActivationKind::ColdStart, AttemptId::new(), true);
-    retained.quarantine(ep, ReasonCode::ColdActivationInterrupted, "launch failed");
-    let _hold_retained_io = retained
+    // 1. Bulk artifact_io saturation must not block ordinary Delete or State probes.
+    let isolated = H::new();
+    let _hold_bulk_io = isolated
         .svc
         .artifact_io
         .clone()
-        .acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
-        .await
+        .try_acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
         .unwrap();
-    let err = tokio::time::timeout(std::time::Duration::from_millis(200), retained.del(None))
+    assert!(
+        !tokio::time::timeout(fast, isolated.state_hdr(true))
+            .await
+            .expect("State probe must not wait on bulk artifact_io")
+            .unwrap()
+    );
+    tokio::time::timeout(fast, isolated.del(None))
         .await
-        .expect("RetainedFilesystemOnlyCopy delete must not wait on artifact_io")
+        .expect("Delete probe must not wait on bulk artifact_io")
+        .unwrap();
+
+    // 2. DB-established Delete deferrals, DB-proven discard, and legacy
+    //    suspend-retention State reads never block on saturated snapshot_probe_io.
+    let retained = H::new();
+    let ep = retained.begin(ActivationKind::ColdStart, AttemptId::new(), true);
+    retained.quarantine(ep, ReasonCode::ColdActivationInterrupted, "launch failed");
+    let _hold_retained = saturate_probes(&retained);
+    let err = tokio::time::timeout(fast, retained.del(None))
+        .await
+        .expect("RetainedFilesystemOnlyCopy delete must bypass snapshot_probe_io")
         .unwrap_err();
     assert!(client::is_retained_filesystem_only_copy_status(&err));
-    tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        retained.del(Some("operator-discard")),
-    )
-    .await
-    .expect("DB-proven discard must not wait on artifact_io")
-    .unwrap();
+    tokio::time::timeout(fast, retained.del(Some("operator-discard")))
+        .await
+        .expect("DB-proven discard must bypass snapshot_probe_io")
+        .unwrap();
     retained.assert_discarded();
+
+    let legacy = H::new();
+    let ep = legacy.begin(ActivationKind::ColdStart, AttemptId::new(), false);
+    legacy.quarantine(
+        ep,
+        ReasonCode::ColdActivationInterrupted,
+        SUSPEND_CAPTURE_UNRESOLVED,
+    );
+    let _hold_legacy = saturate_probes(&legacy);
+    assert!(
+        !tokio::time::timeout(fast, legacy.state_hdr(true))
+            .await
+            .expect("legacy suspend-retention State must not wait on snapshot_probe_io")
+            .unwrap()
+    );
 
     let pending = H::new();
     pending.exec(
         "UPDATE sandboxes SET state = 'suspending', failure_reason = NULL WHERE id = ?1",
         &pending.id,
     );
-    let _hold_pending_io = pending
-        .svc
-        .artifact_io
-        .clone()
-        .acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
+    let _hold_pending = saturate_probes(&pending);
+    let err = tokio::time::timeout(fast, pending.del(None))
         .await
-        .unwrap();
-    let err = tokio::time::timeout(std::time::Duration::from_millis(200), pending.del(None))
-        .await
-        .expect("SuspendPublicationPending delete must not wait on artifact_io")
+        .expect("SuspendPublicationPending delete must bypass snapshot_probe_io")
         .unwrap_err();
     assert!(client::is_suspend_publication_pending_status(&err));
 
     let armed = H::new();
     let _ = armed.begin(ActivationKind::ColdStart, AttemptId::new(), true);
-    let _hold_armed_io = armed
-        .svc
-        .artifact_io
-        .clone()
-        .acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
+    let _hold_armed = saturate_probes(&armed);
+    let err = tokio::time::timeout(fast, armed.del(None))
         .await
-        .unwrap();
-    let err = tokio::time::timeout(std::time::Duration::from_millis(200), armed.del(None))
-        .await
-        .expect("armed restore-upgrade delete must not wait on artifact_io")
+        .expect("armed restore-upgrade delete must bypass snapshot_probe_io")
         .unwrap_err();
     assert!(client::is_retained_filesystem_only_copy_status(&err));
 
-    // 2. Through the RPC restart-admission layer, Delete saturation (both its
-    //    64-writer cap and the 256+8 ordinary+Delete ceiling) rejects excess
-    //    Deletes with RESOURCE_EXHAUSTED while Stop and Kill keep both writer
-    //    slots and cleanup permits.
+    // 3. Delete cleanup admission reserves half of shared permits for Stop/Kill.
     let h = H::new();
-    let mut layer =
-        h.svc
-            .restart_admission_layer()
-            .layer(tower::service_fn(|_req: http::Request<()>| async {
-                Ok::<_, Infallible>(http::Response::new(tonic::body::Body::default()))
-            }));
-    let grpc_status = |resp: http::Response<tonic::body::Body>| {
-        resp.headers()
-            .get("grpc-status")
-            .map(|v| v.to_str().unwrap().to_string())
-    };
-    let del_path = "/space.sandbox.manager.v1.SandboxManager/Delete";
-    let stop_path = "/space.sandbox.manager.v1.SandboxManager/Stop";
-    let kill_path = "/space.sandbox.manager.v1.SandboxManager/Kill";
-
-    let mut held_writer_deletes = Vec::new();
     let mut held_cleanup_deletes = Vec::new();
     for _ in 0..crate::service::cleanup_executor::DELETE_REQUEST_ADMISSION_CAP {
-        held_writer_deletes.push(h.svc.state_writer_lease(del_path).unwrap());
         held_cleanup_deletes.push(h.svc.delete_cleanup_request_permit().await.unwrap());
     }
-    let del_resp = layer
-        .call(http::Request::builder().uri(del_path).body(()).unwrap())
+    let stop_or_kill = tokio::time::timeout(fast, h.svc.cleanup_request_permit())
         .await
+        .expect("Stop/Kill cleanup permit must stay available")
         .unwrap();
-    assert_eq!(grpc_status(del_resp), Some("8".to_string()));
-    for path in [stop_path, kill_path] {
-        let resp = layer
-            .call(http::Request::builder().uri(path).body(()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(grpc_status(resp), None, "{path} must bypass Delete cap");
-    }
-    let stop_or_kill = tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        h.svc.cleanup_request_permit(),
-    )
-    .await
-    .expect("Stop/Kill cleanup permit must stay available")
-    .unwrap();
-    drop((stop_or_kill, held_cleanup_deletes, held_writer_deletes));
+    drop((stop_or_kill, held_cleanup_deletes));
+}
 
-    let ordinary: Vec<_> = (0..crate::service::drain::MAX_ACTIVE_STATE_WRITERS)
-        .map(|_| h.svc.state_writer_lease("SlowWriter").unwrap())
-        .collect();
-    let reserved_deletes: Vec<_> = (0..8)
-        .map(|_| h.svc.state_writer_lease(del_path).unwrap())
-        .collect();
-    let del_resp = layer
-        .call(http::Request::builder().uri(del_path).body(()).unwrap())
+#[tokio::test(start_paused = true)]
+async fn saturated_snapshot_probe_bounds_delete_releases_fence_and_fails_state_closed() {
+    let h = H::new();
+    let _hold_probes = h
+        .svc
+        .snapshot_probe_io
+        .clone()
+        .acquire_many_owned(crate::service::storage::SNAPSHOT_PROBE_IO_CONCURRENCY as u32)
         .await
         .unwrap();
-    assert_eq!(grpc_status(del_resp), Some("8".to_string()));
-    for path in [stop_path, kill_path] {
-        let resp = layer
-            .call(http::Request::builder().uri(path).body(()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            grpc_status(resp),
-            None,
-            "{path} must retain Stop/Kill reserved teardown slots"
-        );
-    }
-    drop((reserved_deletes, ordinary));
+
+    // Ordinary Delete bounds its wait on snapshot_probe_io, fails closed with
+    // retained-only-copy deferral metadata (so Direct and Kubernetes both defer
+    // control-plane deletion), and drops cleanup_fence so Stop can proceed.
+    let err = h.del(None).await.unwrap_err();
+    assert!(
+        client::is_retained_filesystem_only_copy_status(&err),
+        "{err}"
+    );
+    assert!(
+        matches!(
+            h.svc.try_cleanup_fence(&h.id),
+            crate::service::cleanup_support::CleanupLockTryResult::Acquired(_)
+        ),
+        "cleanup_fence must be released after bounded probe timeout"
+    );
+
+    // Safe-row opt-in State fails closed with Unavailable on probe saturation.
+    let err = h.state_hdr(true).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
 }

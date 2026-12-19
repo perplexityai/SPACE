@@ -1332,19 +1332,10 @@ impl SandboxManagerService {
                 DeleteProbePlan::Refuse(error) => return Err(error),
                 DeleteProbePlan::SkipProbe => (fence, artifact_guard, Ok(false)),
                 DeleteProbePlan::ProbeDisk => {
-                    let snapshots_dir = self.cache_root().join(&id).join("snapshots");
-                    self.blocking_artifact_io(move |_| {
-                        let probe =
-                            super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
-                                .map_err(|error| {
-                                    format!(
-                                        "inspect {} for restore-upgrade backups during delete admission failed: {error}",
-                                        snapshots_dir.display()
-                                    )
-                                });
-                        Ok((fence, artifact_guard, probe))
-                    })
-                    .await?
+                    let ((fence, artifact_guard), probe) = self
+                        .probe_restore_upgrade_backup_bounded(&id, (fence, artifact_guard))
+                        .await?;
+                    (fence, artifact_guard, probe)
                 }
             }
         } else {
@@ -3284,19 +3275,11 @@ impl SandboxManagerService {
         // the DB lock, then apply row precedence (`SuspendPublicationPending`
         // before `RetainedFilesystemOnlyCopy`) inside the lock.
         let restore_upgrade_backup_probe: Result<bool, String> = if !request.keep_filesystem {
-            let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
             match self
-                .blocking_artifact_io(move |_| {
-                    Ok(super::eviction::has_unretired_restore_upgrade_backup(
-                        &snapshots_dir,
-                    ))
-                })
+                .probe_restore_upgrade_backup_bounded(sandbox_id, ())
                 .await
             {
-                Ok(Ok(has_backup)) => Ok(has_backup),
-                Ok(Err(error)) => Err(format!(
-                    "inspect snapshots for restore-upgrade backups during unpersisted cleanup failed: {error}"
-                )),
+                Ok(((), probe)) => probe,
                 Err(error) => Err(format!(
                     "schedule restore-upgrade backup scan during unpersisted cleanup failed: {}",
                     error.message()
