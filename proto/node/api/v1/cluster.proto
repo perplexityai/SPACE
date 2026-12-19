@@ -1234,6 +1234,10 @@ message PublishedSandboxState {
   // the idle suspend; absent when none is scheduled. It moves as the sandbox
   // is used.
   optional google.protobuf.Timestamp next_auto_event_at = 42;
+  // The reference, in its text form, to the policy the sandbox's gateway
+  // verifiably installed at `observed_network_policy_generation`. Empty when
+  // Sandbox Manager reports none, as when the gateway doesn't verify digests.
+  string observed_network_policy_ref = 43;
 }
 
 message PublishedTemplateState {

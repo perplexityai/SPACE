@@ -6,9 +6,11 @@
 //! ([`EffectiveNetworkPolicyRef`]). node-controller passes it to Sandbox
 //! Manager, which checks the policy against it before the write.
 
+use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_net_common::{
     EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
 };
+use pplx_space_policy_authority::PolicyAuthority;
 use tonic::Status;
 
 use crate::metadata::SandboxPolicyRow;
@@ -76,6 +78,54 @@ pub(crate) fn expected_sandbox_policy_ref(
         return None;
     }
     EffectiveNetworkPolicyRef::cluster(scope, owner, generation, network_policy_hash(policy)).ok()
+}
+
+/// Whether a node's report of the policy a sandbox's gateway applied may be
+/// recorded as observed. Once references are emitted, a cluster-authority
+/// report naming the reference its gateway installed is recorded when that
+/// is the expected reference, or when the reference names the reported
+/// `generation` and the status would show the report stale: another
+/// generation or another `source` than the expected one. Otherwise it
+/// contradicts the expected reference: other content at the expected
+/// generation, the expected source and generation under another reference,
+/// a reference at another generation than the report, a local policy the
+/// gateway still holds, or an unreadable reference. Recorded, such a report
+/// would show the cluster's policy as applied. A report without a reference
+/// (an older node-controller or Sandbox Manager, or a gateway that doesn't
+/// verify digests), a sandbox the cluster names none for, and a report under
+/// any other authority are recorded as before references.
+pub(crate) fn applied_report_is_recordable(
+    writes: GuardedClusterPolicyWrites,
+    authority: Option<PolicyAuthority>,
+    source: NetworkPolicySource,
+    generation: u64,
+    published_ref: &str,
+    expected: Option<&EffectiveNetworkPolicyRef>,
+) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    if writes == GuardedClusterPolicyWrites::Off
+        || authority != Some(PolicyAuthority::Cluster)
+        || published_ref.is_empty()
+    {
+        return true;
+    }
+    let Ok(published) = published_ref.parse::<EffectiveNetworkPolicyRef>() else {
+        return false;
+    };
+    if published.generation() != Some(generation) {
+        return false;
+    }
+    if &published == expected {
+        return true;
+    }
+    let expected_source = match expected.scope() {
+        Some(EffectiveNetworkPolicyRefScope::Template) => NetworkPolicySource::Template,
+        Some(EffectiveNetworkPolicyRefScope::Sandbox) => NetworkPolicySource::Override,
+        None => NetworkPolicySource::Unspecified,
+    };
+    expected.generation() != Some(generation) || source != expected_source
 }
 
 /// Refuse a batch holding a policy with forward rules to a reader that

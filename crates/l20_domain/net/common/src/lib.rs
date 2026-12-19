@@ -1205,6 +1205,15 @@ impl EffectiveNetworkPolicyRef {
         }
     }
 
+    /// Whose policy this names, unless it names none.
+    pub fn scope(&self) -> Option<EffectiveNetworkPolicyRefScope> {
+        match &self.kind {
+            EffectiveNetworkPolicyRefKind::Cluster { scope, .. }
+            | EffectiveNetworkPolicyRefKind::Local { scope, .. } => Some(*scope),
+            EffectiveNetworkPolicyRefKind::NoIdentity => None,
+        }
+    }
+
     /// The cluster-authority generation embedded in the ref, if any. Local and
     /// no-identity refs carry no generation.
     pub fn generation(&self) -> Option<u64> {

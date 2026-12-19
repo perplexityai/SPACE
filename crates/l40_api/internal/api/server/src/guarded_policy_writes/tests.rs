@@ -1,4 +1,5 @@
 use super::*;
+use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_net_common::{
     CredentialHeaderBindingV1, EffectiveNetworkPolicyRefScope, EgressForwardRuleV1,
     EgressForwardTargetV1, NetworkCredentialDestinationV1,
@@ -160,4 +161,151 @@ fn a_rule_bearing_policy_is_refused_to_a_reader_that_cant_carry_references() {
     let refused = refuse_forward_rules_without_guarded_read(false, [&rule_free, &rule_bearing])
         .expect_err("an unguarded reader can't be given forward rules");
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+}
+
+/// Once references are emitted, a cluster-authority report naming a
+/// reference is recorded when the reference is the expected one, or when it
+/// names the reported generation and the status would show the report stale.
+/// Any other report contradicts the expected reference and isn't recorded:
+/// other content at the expected generation, the expected source and
+/// generation under another reference, or a reference at another generation
+/// than the report. A report without a reference, a sandbox the cluster
+/// names none for and a report under another authority are recorded as before
+/// references.
+#[test]
+fn an_applied_report_is_recorded_unless_it_contradicts_the_expected_reference() {
+    use GuardedClusterPolicyWrites::{Emit, Off};
+    use NetworkPolicySource::{Override, Template};
+    use PolicyAuthority::{Cluster, Local};
+    let reference = |generation, policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            "00000000-0000-0000-0000-000000000007",
+            generation,
+            network_policy_hash(policy),
+        )
+        .unwrap()
+    };
+    let expected = reference(3, &NetworkPolicyV1::allow_all());
+    let template_expected = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        "refs-base",
+        3,
+        network_policy_hash(&NetworkPolicyV1::deny_all()),
+    )
+    .unwrap();
+    let same = expected.to_string();
+    let other_content = reference(3, &NetworkPolicyV1::deny_all()).to_string();
+    let other_generation = reference(2, &NetworkPolicyV1::allow_all()).to_string();
+    let local_template = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Template,
+        "refs-base",
+        network_policy_hash(&NetworkPolicyV1::allow_all()),
+    )
+    .unwrap()
+    .to_string();
+    let reported =
+        |authority, source, generation, published| (authority, source, generation, published);
+    let cases = [
+        (
+            "the expected reference",
+            Emit,
+            reported(Some(Cluster), Override, 3, same.as_str()),
+            Some(&expected),
+            true,
+        ),
+        (
+            "other content at that generation",
+            Emit,
+            reported(Some(Cluster), Override, 3, &other_content),
+            Some(&expected),
+            false,
+        ),
+        (
+            "another generation",
+            Emit,
+            reported(Some(Cluster), Override, 2, &other_generation),
+            Some(&expected),
+            true,
+        ),
+        (
+            "a reference at another generation than the report",
+            Emit,
+            reported(Some(Cluster), Override, 3, &other_generation),
+            Some(&expected),
+            false,
+        ),
+        (
+            "an override at the expected template generation",
+            Emit,
+            reported(Some(Cluster), Override, 3, same.as_str()),
+            Some(&template_expected),
+            true,
+        ),
+        (
+            "the expected source and generation under another reference",
+            Emit,
+            reported(Some(Cluster), Template, 3, same.as_str()),
+            Some(&template_expected),
+            false,
+        ),
+        (
+            "a local reference under cluster authority",
+            Emit,
+            reported(Some(Cluster), Override, 3, &local_template),
+            Some(&expected),
+            false,
+        ),
+        (
+            "an unparsable reference",
+            Emit,
+            reported(Some(Cluster), Override, 3, "not a reference"),
+            Some(&expected),
+            false,
+        ),
+        (
+            "no reference",
+            Emit,
+            reported(Some(Cluster), Override, 3, ""),
+            Some(&expected),
+            true,
+        ),
+        (
+            "none expected",
+            Emit,
+            reported(Some(Cluster), Override, 3, &other_content),
+            None,
+            true,
+        ),
+        (
+            "a local-authority report",
+            Emit,
+            reported(Some(Local), Override, 3, &other_content),
+            Some(&expected),
+            true,
+        ),
+        (
+            "a report without an authority",
+            Emit,
+            reported(None, Override, 3, &other_content),
+            Some(&expected),
+            true,
+        ),
+        (
+            "the setting off",
+            Off,
+            reported(Some(Cluster), Override, 3, &other_content),
+            Some(&expected),
+            true,
+        ),
+    ];
+    for (case, writes, (authority, source, generation, published), expected, recordable) in cases {
+        assert_eq!(
+            applied_report_is_recordable(
+                writes, authority, source, generation, published, expected
+            ),
+            recordable,
+            "{case}"
+        );
+    }
 }
