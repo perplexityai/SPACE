@@ -60,6 +60,18 @@ struct State {
     /// Listings started, counted by their first page.
     listings: usize,
     stalled: bool,
+    /// Keeps the next listing's answer back until it is released.
+    late_listing: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// A listing answer [`FakeSpace`] is keeping back.
+pub(crate) struct LateListing(Arc<tokio::sync::Notify>);
+
+impl LateListing {
+    /// Lets the answer through, as it was when the listing was read.
+    pub(crate) fn release(self) {
+        self.0.notify_one();
+    }
 }
 
 /// Behaves like the SPACE control plane for the calls the driver makes:
@@ -88,6 +100,7 @@ impl FakeSpace {
             list_pages_before_failure: None,
             listings: 0,
             stalled: false,
+            late_listing: None,
         })))
     }
 
@@ -138,6 +151,14 @@ impl FakeSpace {
     /// and goes quiet does.
     pub(crate) fn stall_reads(&self) {
         self.state().stalled = true;
+    }
+
+    /// Reads the next listing at once and keeps its answer back until the
+    /// returned handle releases it, as a slow response does.
+    pub(crate) fn delay_next_listing(&self) -> LateListing {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.state().late_listing = Some(gate.clone());
+        LateListing(gate)
     }
 
     async fn stall_if_asked(&self) {
@@ -410,23 +431,30 @@ impl SpaceApi for FakeSpace {
         cursor: Option<&PageCursor>,
     ) -> Result<PublicPage<PublicSandbox>, SpaceApiError> {
         self.stall_if_asked().await;
-        let mut state = self.state();
-        if cursor.is_none() {
-            state.listings += 1;
+        let (page, late) = {
+            let mut state = self.state();
+            if cursor.is_none() {
+                state.listings += 1;
+            }
+            state.check_available()?;
+            match state.list_pages_before_failure.as_mut() {
+                Some(0) => return Err(refused(503, PublicErrorCode::ServiceUnavailable, true)),
+                Some(pages) => *pages -= 1,
+                None => {}
+            }
+            let start = cursor.map_or(0, |cursor| cursor.as_str().parse::<usize>().unwrap());
+            let end = (start + state.page_size).min(state.sandboxes.len());
+            let page = PublicPage {
+                data: state.sandboxes.get(start..end).unwrap_or_default().to_vec(),
+                next_cursor: (end < state.sandboxes.len())
+                    .then(|| PageCursor::parse(end.to_string()).unwrap()),
+            };
+            (page, state.late_listing.take())
+        };
+        if let Some(late) = late {
+            late.notified().await;
         }
-        state.check_available()?;
-        match state.list_pages_before_failure.as_mut() {
-            Some(0) => return Err(refused(503, PublicErrorCode::ServiceUnavailable, true)),
-            Some(pages) => *pages -= 1,
-            None => {}
-        }
-        let start = cursor.map_or(0, |cursor| cursor.as_str().parse::<usize>().unwrap());
-        let end = (start + state.page_size).min(state.sandboxes.len());
-        Ok(PublicPage {
-            data: state.sandboxes.get(start..end).unwrap_or_default().to_vec(),
-            next_cursor: (end < state.sandboxes.len())
-                .then(|| PageCursor::parse(end.to_string()).unwrap()),
-        })
+        Ok(page)
     }
 
     async fn delete_sandbox(
