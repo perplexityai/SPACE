@@ -1047,7 +1047,7 @@ pub async fn delete_sandbox(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     headers: HeaderMap,
     Path(sandbox_id): Path<String>,
-) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
+) -> Result<LifecycleResponse, PublicApiError> {
     enqueue_lifecycle_operation(
         &state.pool,
         None,
@@ -1137,7 +1137,7 @@ async fn enqueue_lifecycle_operation(
     sandbox_id: &str,
     action: SandboxLifecycleAction,
     rollback: Option<RollbackSandboxRequest>,
-) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
+) -> Result<LifecycleResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
     let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, rollback.as_ref())?;
@@ -1165,7 +1165,7 @@ async fn enqueue_lifecycle_operation(
                 );
             }
             let response = sandbox_operation_response(&store, org_id, operation_id).await?;
-            return Ok((StatusCode::ACCEPTED, Json(response)));
+            return Ok(replayed_lifecycle(action, response));
         }
         ObservePublicOperationIdempotency::Conflict { .. } => {
             return Err(PublicApiError::idempotency_conflict(
@@ -1250,7 +1250,8 @@ async fn enqueue_lifecycle_operation(
             operation: None,
         },
         CreatePublicOperationResult::Existing(operation_id) => {
-            sandbox_operation_response(&store, org_id, operation_id).await?
+            let response = sandbox_operation_response(&store, org_id, operation_id).await?;
+            return Ok(replayed_lifecycle(action, response));
         }
         CreatePublicOperationResult::IdempotencyConflict { .. } => {
             return Err(PublicApiError::idempotency_conflict(
@@ -1262,7 +1263,25 @@ async fn enqueue_lifecycle_operation(
         }
     };
 
-    Ok((StatusCode::ACCEPTED, Json(response)))
+    Ok((StatusCode::ACCEPTED, HeaderMap::new(), Json(response)))
+}
+
+type LifecycleResponse = (StatusCode, HeaderMap, Json<SandboxOperationResponse>);
+
+// A retrying client can distinguish an old delete from a new attempt even
+// after losing its local state. The operation body and status stay unchanged.
+fn replayed_lifecycle(
+    action: SandboxLifecycleAction,
+    response: SandboxOperationResponse,
+) -> LifecycleResponse {
+    let mut headers = HeaderMap::new();
+    if action == SandboxLifecycleAction::Delete {
+        headers.insert(
+            "idempotency-replayed",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    (StatusCode::ACCEPTED, headers, Json(response))
 }
 
 /// `visible` decides whether the caller may use an action's operation; a

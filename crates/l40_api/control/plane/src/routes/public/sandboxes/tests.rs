@@ -1319,8 +1319,9 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
         )
         .await;
         match result {
-            Ok((status, Json(response))) => {
+            Ok((status, headers, Json(response))) => {
                 assert_eq!(status, expected);
+                assert_eq!(headers["idempotency-replayed"], "true");
                 assert_eq!(response.operation_id, operation.id);
                 assert_eq!(response.sandbox_id, sandbox_id);
             }
@@ -1383,8 +1384,9 @@ async fn a_delete_admitted_while_its_create_records_the_row_is_not_lost() -> Tes
         },
     )
     .await?;
-    let (status, Json(deleted)) = result
+    let (status, headers, Json(deleted)) = result
         .map_err(|error| format!("the delete was refused: {}", error.into_response().status()))?;
+    assert!(!headers.contains_key("idempotency-replayed"));
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(deleted.sandbox_id, created.sandbox_id);
     assert_ne!(deleted.operation_id, created.operation_id);
@@ -1408,7 +1410,10 @@ async fn a_delete_never_sees_another_orgs_create_in_flight() -> TestDbResult<()>
         None,
     )
     .await;
-    let status = result.map_or_else(|error| error.into_response().status(), |(status, _)| status);
+    let status = result.map_or_else(
+        |error| error.into_response().status(),
+        |(status, _, _)| status,
+    );
     assert_eq!(status, StatusCode::NOT_FOUND);
     let state = operations::fetch_admin(&db.pool, created.operation_id)
         .await?
