@@ -3,12 +3,13 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use pplx_space_openshell_protocol::COMPUTE_CONTRACT_CAPABILITY;
 use pplx_space_openshell_protocol::openshell::compute::v1::{
-    WatchSandboxesDeletedEvent, watch_sandboxes_event::Payload,
+    DriverSandboxSpec, DriverSandboxTemplate,
 };
 use pplx_space_openshell_protocol::openshell::extension::v1::{PeerMetadata, ProtocolVersion};
 use tokio::time::timeout;
 
 use super::*;
+use crate::test_support::FakeSpace;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -24,7 +25,8 @@ async fn get_capabilities_advertises_gateway_lifecycle_only_when_enabled() {
     let mut enabled = config();
     enabled.gateway_manages_lifecycle = true;
     for (config, expected) in [(config(), false), (enabled, true)] {
-        let driver = SpaceComputeDriver::new(config, CancellationToken::new());
+        let driver =
+            SpaceComputeDriver::new(config, FakeSpace::new().api(), CancellationToken::new());
         let request = Request::new(GetCapabilitiesRequest {
             gateway: Some(PeerMetadata {
                 protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
@@ -45,7 +47,8 @@ async fn get_capabilities_advertises_gateway_lifecycle_only_when_enabled() {
 
 #[tokio::test]
 async fn workspace_rpcs_report_unimplemented() {
-    let driver = SpaceComputeDriver::new(config(), CancellationToken::new());
+    let driver =
+        SpaceComputeDriver::new(config(), FakeSpace::new().api(), CancellationToken::new());
     let ensure = driver.ensure_workspace(Request::new(EnsureWorkspaceRequest {
         workspace: "test".into(),
     }));
@@ -74,7 +77,8 @@ async fn watch(
 
 #[tokio::test]
 async fn dropping_idle_watches_releases_subscriptions_immediately() {
-    let driver = SpaceComputeDriver::new(config(), CancellationToken::new());
+    let driver =
+        SpaceComputeDriver::new(config(), FakeSpace::new().api(), CancellationToken::new());
     let baseline = driver.events.receiver_count();
     for _ in 0..100 {
         drop(watch(&driver).await);
@@ -85,7 +89,7 @@ async fn dropping_idle_watches_releases_subscriptions_immediately() {
 #[tokio::test]
 async fn idle_watch_ends_on_shutdown() {
     let shutdown_token = CancellationToken::new();
-    let driver = SpaceComputeDriver::new(config(), shutdown_token.clone());
+    let driver = SpaceComputeDriver::new(config(), FakeSpace::new().api(), shutdown_token.clone());
     let mut stream = watch(&driver).await;
     assert!(stream.next().now_or_never().is_none());
     shutdown_token.cancel();
@@ -99,7 +103,8 @@ async fn idle_watch_ends_on_shutdown() {
 
 #[tokio::test]
 async fn watch_delivers_sandbox_events() {
-    let driver = SpaceComputeDriver::new(config(), CancellationToken::new());
+    let driver =
+        SpaceComputeDriver::new(config(), FakeSpace::new().api(), CancellationToken::new());
     let mut stream = watch(&driver).await;
     let event = WatchSandboxesEvent {
         payload: Some(Payload::Deleted(WatchSandboxesDeletedEvent {
@@ -111,4 +116,223 @@ async fn watch_delivers_sandbox_events() {
         .await
         .expect("event not delivered");
     assert_eq!(received.unwrap().unwrap(), event);
+}
+
+fn driver(space: &FakeSpace) -> SpaceComputeDriver {
+    SpaceComputeDriver::new(config(), space.api(), CancellationToken::new())
+}
+
+/// The sandbox a Gateway sends for a create whose caller put `driver_config`
+/// in the driver's block of the sandbox template.
+fn gateway_sandbox(id: &str, driver_config: &[(&str, &str)]) -> DriverSandbox {
+    let fields = driver_config
+        .iter()
+        .map(|(key, value)| {
+            let value = prost_types::Value {
+                kind: Some(prost_types::value::Kind::StringValue((*value).to_owned())),
+            };
+            ((*key).to_owned(), value)
+        })
+        .collect();
+    DriverSandbox {
+        id: id.to_owned(),
+        name: "agent-box".to_owned(),
+        workspace: "team-a".to_owned(),
+        spec: Some(DriverSandboxSpec {
+            template: Some(DriverSandboxTemplate {
+                driver_config: Some(prost_types::Struct { fields }),
+                ..DriverSandboxTemplate::default()
+            }),
+            ..DriverSandboxSpec::default()
+        }),
+        ..DriverSandbox::default()
+    }
+}
+
+async fn create(
+    driver: &SpaceComputeDriver,
+    sandbox: DriverSandbox,
+) -> Result<CreateSandboxResponse, Status> {
+    driver
+        .create_sandbox(Request::new(CreateSandboxRequest {
+            sandbox: Some(sandbox),
+        }))
+        .await
+        .map(Response::into_inner)
+}
+
+async fn delete(driver: &SpaceComputeDriver, sandbox_id: &str) -> bool {
+    driver
+        .delete_sandbox(Request::new(DeleteSandboxRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            name: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .deleted
+}
+
+async fn get(driver: &SpaceComputeDriver, sandbox_id: &str) -> Result<DriverSandbox, Status> {
+    driver
+        .get_sandbox(Request::new(GetSandboxRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            name: String::new(),
+        }))
+        .await
+        .map(|response| response.into_inner().sandbox.unwrap())
+}
+
+async fn next_event(
+    stream: &mut <SpaceComputeDriver as ComputeDriver>::WatchSandboxesStream,
+) -> Payload {
+    timeout(TIMEOUT, stream.next())
+        .await
+        .expect("event not delivered")
+        .unwrap()
+        .unwrap()
+        .payload
+        .unwrap()
+}
+
+#[tokio::test]
+async fn created_sandbox_is_visible_to_the_gateway_until_deleted() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    let mut events = watch(&driver).await;
+
+    let created = create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
+        .await
+        .unwrap();
+
+    let space_id = space.sandboxes()[0].id.to_string();
+    assert_eq!(created.runtime_identity, space_id);
+    // The Gateway requires the ID it asked for and matches on it.
+    let fetched = get(&driver, "sb-1").await.unwrap();
+    assert_eq!(fetched.id, "sb-1");
+    assert_eq!(fetched.status.as_ref().unwrap().instance_id, space_id);
+    let listed = driver
+        .list_sandboxes(Request::new(ListSandboxesRequest {}))
+        .await
+        .unwrap()
+        .into_inner()
+        .sandboxes;
+    assert_eq!(listed, std::slice::from_ref(&fetched));
+    assert_eq!(
+        next_event(&mut events).await,
+        Payload::Sandbox(WatchSandboxesSandboxEvent {
+            sandbox: Some(fetched)
+        })
+    );
+
+    assert!(delete(&driver, "sb-1").await);
+    assert_eq!(
+        next_event(&mut events).await,
+        Payload::Deleted(WatchSandboxesDeletedEvent {
+            sandbox_id: "sb-1".to_owned()
+        })
+    );
+    assert_eq!(
+        get(&driver, "sb-1").await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    // The Gateway reads `false` as "nothing was there".
+    assert!(!delete(&driver, "sb-1").await);
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn create_without_an_owner_is_rejected_before_reaching_space() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+
+    for driver_config in [&[][..], &[("owner", "  ")], &[("team", "a")]] {
+        let status = create(&driver, gateway_sandbox("sb-1", driver_config))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+    }
+    assert!(space.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn create_uses_the_requested_template_or_the_default() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    let mut with_image = gateway_sandbox("sb-2", &[("owner", "user-1")]);
+    with_image
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .image = "python:3".to_owned();
+    let mut bad_image = gateway_sandbox("sb-3", &[("owner", "user-1")]);
+    bad_image
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .image = "ghcr.io/example/sandbox:latest".to_owned();
+
+    create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
+        .await
+        .unwrap();
+    create(&driver, with_image).await.unwrap();
+    let rejected = create(&driver, bad_image).await.unwrap_err();
+
+    let templates: Vec<_> = space
+        .create_requests()
+        .iter()
+        .map(|request| request.template.to_string())
+        .collect();
+    assert_eq!(templates, ["seed:latest", "python:3"]);
+    assert_eq!(rejected.code(), tonic::Code::InvalidArgument, "{rejected}");
+}
+
+// The Gateway hands these three codes to its caller unchanged; any other
+// create failure makes it delete the sandbox it just recorded.
+#[tokio::test]
+async fn create_failures_use_the_codes_the_gateway_passes_through() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
+        .await
+        .unwrap();
+
+    let other_owner = create(&driver, gateway_sandbox("sb-1", &[("owner", "user-2")])).await;
+    assert_eq!(other_owner.unwrap_err().code(), tonic::Code::AlreadyExists);
+
+    space.remove(space.sandboxes()[0].id);
+    let gone = create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")])).await;
+    assert_eq!(gone.unwrap_err().code(), tonic::Code::FailedPrecondition);
+
+    space.exhaust_capacity();
+    let no_capacity = create(&driver, gateway_sandbox("sb-2", &[("owner", "user-1")])).await;
+    assert_eq!(
+        no_capacity.unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+}
+
+#[tokio::test]
+async fn inventory_reads_are_unavailable_while_space_is() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
+        .await
+        .unwrap();
+    space.set_unavailable(true);
+
+    let listed = driver
+        .list_sandboxes(Request::new(ListSandboxesRequest {}))
+        .await;
+    assert_eq!(listed.unwrap_err().code(), tonic::Code::Unavailable);
+    assert_eq!(
+        get(&driver, "sb-1").await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
 }
