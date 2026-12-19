@@ -723,28 +723,137 @@ async fn cross_node_reclaim_backup_guard_refuses_retained_backup_and_unreadable_
 }
 
 #[tokio::test]
-async fn delete_admission_cap_reserves_cleanup_permits_for_stop_and_kill() {
-    let h = H::new();
-    let mut held_deletes = Vec::new();
-    for _ in 0..64 {
-        held_deletes.push(h.svc.delete_cleanup_request_permit().await.unwrap());
-    }
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            h.svc.delete_cleanup_request_permit(),
-        )
+async fn db_retention_deferrals_bypass_artifact_io_and_stop_kill_bypass_delete_saturation() {
+    use std::convert::Infallible;
+    use tower::{Layer as _, Service as _};
+
+    // 1. Saturate all artifact_io permits and verify DB-established Delete
+    //    deferrals (and DB-established operator discard) never wait on disk I/O.
+    let retained = H::new();
+    let ep = retained.begin(ActivationKind::ColdStart, AttemptId::new(), true);
+    retained.quarantine(ep, ReasonCode::ColdActivationInterrupted, "launch failed");
+    let _hold_retained_io = retained
+        .svc
+        .artifact_io
+        .clone()
+        .acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
         .await
-        .is_err(),
-        "65th concurrent Delete must wait on delete_admission instead of consuming Stop/Kill slots"
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_millis(200), retained.del(None))
+        .await
+        .expect("RetainedFilesystemOnlyCopy delete must not wait on artifact_io")
+        .unwrap_err();
+    assert!(client::is_retained_filesystem_only_copy_status(&err));
+    tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        retained.del(Some("operator-discard")),
+    )
+    .await
+    .expect("DB-proven discard must not wait on artifact_io")
+    .unwrap();
+    retained.assert_discarded();
+
+    let pending = H::new();
+    pending.exec(
+        "UPDATE sandboxes SET state = 'suspending', failure_reason = NULL WHERE id = ?1",
+        &pending.id,
     );
+    let _hold_pending_io = pending
+        .svc
+        .artifact_io
+        .clone()
+        .acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_millis(200), pending.del(None))
+        .await
+        .expect("SuspendPublicationPending delete must not wait on artifact_io")
+        .unwrap_err();
+    assert!(client::is_suspend_publication_pending_status(&err));
+
+    let armed = H::new();
+    let _ = armed.begin(ActivationKind::ColdStart, AttemptId::new(), true);
+    let _hold_armed_io = armed
+        .svc
+        .artifact_io
+        .clone()
+        .acquire_many_owned(crate::service::storage::ARTIFACT_IO_CONCURRENCY as u32)
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_millis(200), armed.del(None))
+        .await
+        .expect("armed restore-upgrade delete must not wait on artifact_io")
+        .unwrap_err();
+    assert!(client::is_retained_filesystem_only_copy_status(&err));
+
+    // 2. Through the RPC restart-admission layer, Delete saturation (both its
+    //    64-writer cap and the 256+8 ordinary+Delete ceiling) rejects excess
+    //    Deletes with RESOURCE_EXHAUSTED while Stop and Kill keep both writer
+    //    slots and cleanup permits.
+    let h = H::new();
+    let mut layer =
+        h.svc
+            .restart_admission_layer()
+            .layer(tower::service_fn(|_req: http::Request<()>| async {
+                Ok::<_, Infallible>(http::Response::new(tonic::body::Body::default()))
+            }));
+    let grpc_status = |resp: http::Response<tonic::body::Body>| {
+        resp.headers()
+            .get("grpc-status")
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    let del_path = "/space.sandbox.manager.v1.SandboxManager/Delete";
+    let stop_path = "/space.sandbox.manager.v1.SandboxManager/Stop";
+    let kill_path = "/space.sandbox.manager.v1.SandboxManager/Kill";
+
+    let mut held_writer_deletes = Vec::new();
+    let mut held_cleanup_deletes = Vec::new();
+    for _ in 0..crate::service::cleanup_executor::DELETE_REQUEST_ADMISSION_CAP {
+        held_writer_deletes.push(h.svc.state_writer_lease(del_path).unwrap());
+        held_cleanup_deletes.push(h.svc.delete_cleanup_request_permit().await.unwrap());
+    }
+    let del_resp = layer
+        .call(http::Request::builder().uri(del_path).body(()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(grpc_status(del_resp), Some("8".to_string()));
+    for path in [stop_path, kill_path] {
+        let resp = layer
+            .call(http::Request::builder().uri(path).body(()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(grpc_status(resp), None, "{path} must bypass Delete cap");
+    }
     let stop_or_kill = tokio::time::timeout(
         std::time::Duration::from_millis(200),
         h.svc.cleanup_request_permit(),
     )
     .await
-    .expect("Stop/Kill admission must stay available while Delete admission is saturated")
+    .expect("Stop/Kill cleanup permit must stay available")
     .unwrap();
-    drop(stop_or_kill);
-    drop(held_deletes);
+    drop((stop_or_kill, held_cleanup_deletes, held_writer_deletes));
+
+    let ordinary: Vec<_> = (0..crate::service::drain::MAX_ACTIVE_STATE_WRITERS)
+        .map(|_| h.svc.state_writer_lease("SlowWriter").unwrap())
+        .collect();
+    let reserved_deletes: Vec<_> = (0..8)
+        .map(|_| h.svc.state_writer_lease(del_path).unwrap())
+        .collect();
+    let del_resp = layer
+        .call(http::Request::builder().uri(del_path).body(()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(grpc_status(del_resp), Some("8".to_string()));
+    for path in [stop_path, kill_path] {
+        let resp = layer
+            .call(http::Request::builder().uri(path).body(()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            grpc_status(resp),
+            None,
+            "{path} must retain Stop/Kill reserved teardown slots"
+        );
+    }
+    drop((reserved_deletes, ordinary));
 }

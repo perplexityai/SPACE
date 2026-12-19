@@ -39,7 +39,7 @@ const CLEANUP_REQUEST_ADMISSION_CAP: usize = 128;
 /// Maximum Delete RPCs that may hold shared cleanup admission permits at once,
 /// reserving at least half of `CLEANUP_REQUEST_ADMISSION_CAP` for Stop and
 /// fatal Kill even when Delete snapshot scans queue behind `artifact_io`.
-const DELETE_REQUEST_ADMISSION_CAP: usize = CLEANUP_REQUEST_ADMISSION_CAP / 2;
+pub(super) const DELETE_REQUEST_ADMISSION_CAP: usize = CLEANUP_REQUEST_ADMISSION_CAP / 2;
 
 pub(super) struct CleanupExecutor {
     started: AtomicBool,

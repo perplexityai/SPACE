@@ -22,6 +22,8 @@ use super::SandboxManagerService;
 // make progress when foreground requests are waiting for their completion.
 pub(super) const MAX_ACTIVE_STATE_WRITERS: usize = 256;
 const RESERVED_TEARDOWN_WRITERS: usize = 16;
+const RESERVED_DELETE_WRITERS: usize = RESERVED_TEARDOWN_WRITERS / 2;
+const DELETE_STATE_WRITER_METHOD: &str = "/space.sandbox.manager.v1.SandboxManager/Delete";
 
 pub(crate) struct CriticalTaskGuard {
     name: &'static str,
@@ -530,15 +532,31 @@ fn try_acquire_state_writer(
     // restart handoff still refuses it, and waits for it: it counts in
     // `active`.
     let seal_row_write = method == "DrainNode";
-    let teardown = matches!(
+    let stop_or_kill = matches!(
         method,
-        "/space.sandbox.manager.v1.SandboxManager/Delete"
-            | "/space.sandbox.manager.v1.SandboxManager/Stop"
+        "/space.sandbox.manager.v1.SandboxManager/Stop"
             | "/space.sandbox.manager.v1.SandboxManager/Kill"
     );
+    let delete = method == DELETE_STATE_WRITER_METHOD;
+    // Cap concurrent Delete writers to match Delete's cleanup-admission share
+    // and reserve half of `RESERVED_TEARDOWN_WRITERS` exclusively for Stop and
+    // Kill, so stalled Delete backup scans cannot starve Stop/Kill at the outer
+    // RPC writer gate.
+    if delete
+        && state_writers
+            .active_by_method
+            .get(DELETE_STATE_WRITER_METHOD)
+            .copied()
+            .unwrap_or(0)
+            >= super::cleanup_executor::DELETE_REQUEST_ADMISSION_CAP
+    {
+        return Err(StateWriterAdmissionError::CapacityExhausted);
+    }
     let capacity = MAX_ACTIVE_STATE_WRITERS
-        + if teardown {
+        + if stop_or_kill {
             RESERVED_TEARDOWN_WRITERS
+        } else if delete {
+            RESERVED_DELETE_WRITERS
         } else {
             0
         };

@@ -1238,33 +1238,115 @@ impl SandboxManagerService {
         } else {
             None
         };
-        // Scan for unretired restore-upgrade backups under the per-sandbox
-        // cleanup fence (and discard artifact guard) on the dedicated artifact
-        // I/O budget before acquiring `cleanup_io` or the SQLite mutex, so slow
-        // snapshot directories never starve Stop/Kill admission or cleanup
-        // completion. Move the guards into the blocking task so cancellation
-        // cannot release them mid-scan. Keep any scan I/O error until after
-        // `row.erase_safety()` is inspected inside the transaction so
-        // `SuspendPublicationPending` and `RetainedFilesystemOnlyCopy` preserve
-        // their typed deferrals, and an unreadable snapshot directory on an
-        // ordinary delete still returns the typed retained-copy refusal.
+        // Return DB-established refusals under the per-sandbox cleanup fence
+        // before waiting on `artifact_io` for a disk backup probe, so slow
+        // unrelated artifact copies cannot delay typed deferrals past caller
+        // RPC deadlines. Every condition is still re-checked inside the
+        // admission transaction below. Move the guards into the blocking tasks
+        // so caller cancellation cannot release them mid-read or mid-scan.
+        enum DeleteProbePlan {
+            ProbeDisk,
+            SkipProbe,
+            Refuse(CleanupAdmissionError),
+        }
         let (fence, artifact_guard, restore_upgrade_backup_probe) = if spec.target_state
             == SandboxState::Deleting
             && spec.completion.deletes_row()
         {
-            let snapshots_dir = self.cache_root().join(&id).join("snapshots");
-            self.blocking_artifact_io(move |_| {
-                    let probe =
-                        super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
-                            .map_err(|error| {
-                                format!(
-                                    "inspect {} for restore-upgrade backups during delete admission failed: {error}",
-                                    snapshots_dir.display()
+            let precheck_id = id.clone();
+            let precheck_template = spec.template_filter.clone();
+            let precheck_require_owner = spec.require_template_owner;
+            let precheck_discard = spec.discard_retained_filesystem;
+            let check_erase_safety =
+                spec.mode.observed_state().is_none() && spec.mode.observed_activation().is_none();
+            let (fence, artifact_guard, plan) = self
+                .storage(move |db| {
+                    let plan = match crate::db::read::sandbox_view(db, &precheck_id)
+                        .cleanup_episode()
+                        .strict()
+                    {
+                        Ok(Some(episode)) if episode.is_restore_upgrade_armed() => {
+                            let err = if !precheck_discard {
+                                CleanupAdmissionError::retained_episode(sandbox_id)
+                            } else {
+                                Status::failed_precondition(
+                                    "restore-upgrade retention episode owns this sandbox",
                                 )
-                            });
-                    Ok((fence, artifact_guard, probe))
+                                .into()
+                            };
+                            DeleteProbePlan::Refuse(err)
+                        }
+                        Ok(_) => {
+                            if (precheck_template.is_some() || precheck_require_owner)
+                                && let Err(status) = Self::check_cleanup_selection(
+                                    db,
+                                    &precheck_id,
+                                    precheck_template.as_ref().map(|t| t.as_str()),
+                                    precheck_require_owner,
+                                )
+                            {
+                                DeleteProbePlan::Refuse(status.into())
+                            } else if !check_erase_safety {
+                                DeleteProbePlan::ProbeDisk
+                            } else {
+                                match crate::db::read::sandbox(db, &precheck_id) {
+                                    Ok(Some(row)) => match (precheck_discard, row.erase_safety()) {
+                                        (
+                                            false,
+                                            crate::db::SandboxEraseSafety::SuspendPublicationPending,
+                                        ) => DeleteProbePlan::Refuse(
+                                            CleanupAdmissionError::SuspendPublicationPending {
+                                                sandbox_id,
+                                                state: row.state,
+                                            },
+                                        ),
+                                        (
+                                            false,
+                                            crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
+                                        ) => DeleteProbePlan::Refuse(
+                                            CleanupAdmissionError::retained_row(
+                                                sandbox_id,
+                                                row.failure_reason.as_deref(),
+                                            ),
+                                        ),
+                                        (
+                                            true,
+                                            crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+                                            | crate::db::SandboxEraseSafety::SuspendPublicationPending,
+                                        ) => DeleteProbePlan::SkipProbe,
+                                        (_, crate::db::SandboxEraseSafety::Safe) => {
+                                            DeleteProbePlan::ProbeDisk
+                                        }
+                                    },
+                                    Ok(None) if precheck_discard => DeleteProbePlan::SkipProbe,
+                                    Ok(None) | Err(_) => DeleteProbePlan::ProbeDisk,
+                                }
+                            }
+                        }
+                        Err(_) => DeleteProbePlan::ProbeDisk,
+                    };
+                    Ok((fence, artifact_guard, plan))
                 })
-                .await?
+                .await?;
+            match plan {
+                DeleteProbePlan::Refuse(error) => return Err(error),
+                DeleteProbePlan::SkipProbe => (fence, artifact_guard, Ok(false)),
+                DeleteProbePlan::ProbeDisk => {
+                    let snapshots_dir = self.cache_root().join(&id).join("snapshots");
+                    self.blocking_artifact_io(move |_| {
+                        let probe =
+                            super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
+                                .map_err(|error| {
+                                    format!(
+                                        "inspect {} for restore-upgrade backups during delete admission failed: {error}",
+                                        snapshots_dir.display()
+                                    )
+                                });
+                        Ok((fence, artifact_guard, probe))
+                    })
+                    .await?
+                }
+            }
         } else {
             (fence, artifact_guard, Ok(false))
         };
