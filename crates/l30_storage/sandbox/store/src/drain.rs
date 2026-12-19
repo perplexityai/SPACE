@@ -41,6 +41,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use uuid::Uuid;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::{
     any_durable_snapshot_exists, current_disk_artifact_backup_ready,
@@ -588,26 +589,53 @@ pub async fn commit_evacuation_suspend(
 /// `on_node`, and the evacuation marker cleared, so the sandbox stops blocking
 /// the source node's drain and leaves the restore-pending scan. Returns
 /// whether the row moved; `false` means something moved it out of
-/// `restoring` after the restore returned.
+/// `restoring` after the restore returned or an unsettled runtime-upgrade
+/// dispatch owns the row.
 ///
-/// Writes an **operation step**: it ends the evacuation. The guard is the
-/// `restoring` lifecycle alone; the marker is not re-checked.
+/// Writes an **operation step**: it ends the evacuation. The guard checks
+/// `restoring` and the absence of an unsettled runtime-upgrade dispatch; the
+/// marker is not re-checked. Locks the row in a separate statement before the
+/// guarded `UPDATE` so `READ COMMITTED` takes a fresh snapshot for the
+/// unsettled-dispatch check.
 pub async fn finalize_evacuation_restore(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     target_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND lifecycle = 'restoring'
+            FOR NO KEY UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let finalized = sqlx::query(sql!(
         "UPDATE sandboxes
                 SET lifecycle = $2,
                     placement = 'on_node',
                     evacuation_restore_target = NULL
-              WHERE id = $1 AND lifecycle = 'restoring'"
+              WHERE id = $1
+                AND lifecycle = 'restoring'
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
     ))
     .bind(sandbox_id)
     .bind(target_lifecycle.as_str())
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(finalized.rows_affected() == 1)
 }
 

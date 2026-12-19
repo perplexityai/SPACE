@@ -94,6 +94,12 @@ pub async fn claim_restore_lease_checked(
                   WHERE id = $1
                     AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
                     AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
+                    AND (
+                        SELECT 1
+                          FROM sandbox_runtime_upgrade_dispatches d
+                         WHERE d.sandbox_id = sandboxes.id
+                           AND d.settled_at IS NULL
+                    ) IS NULL
                   FOR UPDATE
              )
              UPDATE sandboxes s
@@ -343,7 +349,13 @@ where
                 AND active_node_id IS NULL
                 AND LOWER(TRIM(lifecycle)) = $3
                 AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-                AND (restore_lease_token IS NULL OR $4)"
+                AND (restore_lease_token IS NULL OR $4)
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL"
     ))
     .bind(sandbox_id)
     .bind(node_id)

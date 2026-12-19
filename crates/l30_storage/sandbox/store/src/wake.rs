@@ -21,6 +21,8 @@ use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 /// Flip a woken sandbox to `started`/`on_node`. Returns whether the row
 /// flipped.
 ///
@@ -32,14 +34,43 @@ use uuid::Uuid;
 /// substrate whose restore-shaped wakes claim `restoring` before the node call
 /// and leave `restoring -> started` to this write; without it a `suspended`
 /// row flips, as a Direct wake that leaves its pre-wake lifecycle in place
-/// expects. Nothing else is re-checked: no lease, generation or activation
-/// owner. No locking read precedes it; the `UPDATE` itself locks the row, so
-/// it can wait on a concurrent holder of that lock.
+/// expects. It also refuses rows with an unsettled runtime-upgrade dispatch,
+/// locking the row in a separate statement before the guarded `UPDATE` so
+/// `READ COMMITTED` takes a fresh snapshot for the unsettled-dispatch check;
+/// no lease, generation or activation owner is re-checked.
 pub async fn complete_wake(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     enforce_published_suspend_fence: bool,
 ) -> Result<bool, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) NOT IN (
+                'failed',
+                'quarantined',
+                'stopped',
+                'stopping',
+                'suspending',
+                'deleting',
+                'deleted'
+            )
+            AND (
+                LOWER(TRIM(lifecycle)) <> 'suspended'
+                OR $2 = FALSE
+            )
+            FOR NO KEY UPDATE"
+    ))
+    .bind(sandbox_id)
+    .bind(enforce_published_suspend_fence)
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let completed = sqlx::query_scalar::<_, bool>(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'started', placement = 'on_node'
@@ -57,12 +88,19 @@ pub async fn complete_wake(
                 LOWER(TRIM(lifecycle)) <> 'suspended'
                 OR $2 = FALSE
             )
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
         RETURNING TRUE"
     ))
     .bind(sandbox_id)
     .bind(enforce_published_suspend_fence)
-    .fetch_optional(executor.into_sqlx())
+    .fetch_optional(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(completed.is_some())
 }
 
@@ -88,7 +126,13 @@ fn fenced_completion_cas() -> String {
           WHERE id = $1
             AND lifecycle = 'restoring'
             AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-            AND {routable}"
+            AND {routable}
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
     )
 }
 

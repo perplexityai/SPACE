@@ -223,10 +223,16 @@ pub async fn claim_evacuation_restore_checked(
                           LOWER(TRIM(lifecycle)) = 'suspended'
                           AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
                         )
-                        AND NOT (
-                          LOWER(TRIM(lifecycle)) = 'suspended'
-                          AND COALESCE(restore_lease_expires_at > NOW(), FALSE)
+                        AND (
+                          restore_lease_expires_at IS NULL
+                          OR restore_lease_expires_at <= NOW()
                         )
+                        AND (
+                          SELECT 1
+                            FROM sandbox_runtime_upgrade_dispatches d
+                           WHERE d.sandbox_id = sandboxes.id
+                             AND d.settled_at IS NULL
+                        ) IS NULL
                       FOR UPDATE
                  ),
                  updated AS (
@@ -354,6 +360,12 @@ pub async fn claim_user_restore_checked(
                           LOWER(TRIM(lifecycle)) = 'suspended'
                           AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
                         )
+                        AND (
+                          SELECT 1
+                            FROM sandbox_runtime_upgrade_dispatches d
+                           WHERE d.sandbox_id = sandboxes.id
+                             AND d.settled_at IS NULL
+                        ) IS NULL
                       FOR UPDATE
                  ),
                  updated AS (
@@ -429,6 +441,12 @@ pub async fn claim_markerless_restoring_lease(
                          AND e.state IN ('creating', 'created', 'recovering', 'running')
                          AND e.updated_at > NOW() - make_interval(secs => $4)
                     )
+                    AND (
+                      SELECT 1
+                        FROM sandbox_runtime_upgrade_dispatches d
+                       WHERE d.sandbox_id = sandboxes.id
+                         AND d.settled_at IS NULL
+                    ) IS NULL
                   FOR UPDATE
              ),
              updated AS (
@@ -613,10 +631,13 @@ where
 /// Lock the sandbox row `FOR UPDATE` while it is still `restoring` under the
 /// claim being reverted, until the caller's transaction ends. With
 /// `restore_lease_token` the row must still carry that token; `None` skips
-/// the token check. Returns whether the row matched. A row that already
-/// fails the guard when the statement reads it is not locked; under READ
-/// COMMITTED, one that a concurrent writer moves off the guard while the
-/// statement waits for its lock can stay locked until the transaction ends.
+/// the token check. Returns whether the row matched and has no unsettled
+/// runtime-upgrade dispatch. A row that already fails the guard when the
+/// statement reads it is not locked; under READ COMMITTED, one that a
+/// concurrent writer moves off the guard while the statement waits for its
+/// lock — or, for `None`, a `restoring` row that already carries an unsettled
+/// runtime-upgrade dispatch — can stay locked until the transaction ends even
+/// though this function returns `false`.
 ///
 /// The revert takes it in its own statement first, so its later statements
 /// read the snapshots and executions as of after the lock. The caller must
@@ -629,19 +650,58 @@ pub async fn lock_restore_claim<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    // A token-scoped lock is rejected via EPQ once a concurrent runtime-upgrade
+    // producer rotates `restore_lease_token`, so it needs only one round trip.
+    // A tokenless lock (`None`) admits any `restoring` row, so it locks first
+    // and re-checks unsettled dispatches under a fresh `READ COMMITTED` snapshot.
+    if let Some(token) = restore_lease_token {
+        let locked: Option<bool> = sqlx::query_scalar(sql!(
+            "SELECT TRUE
+               FROM sandboxes
+              WHERE id = $1
+                AND lifecycle = 'restoring'
+                AND restore_lease_token = $2
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL
+                FOR UPDATE"
+        ))
+        .bind(sandbox_id)
+        .bind(token)
+        .fetch_optional(tx.into_sqlx())
+        .await?;
+        return Ok(locked.is_some());
+    }
     let locked: Option<bool> = sqlx::query_scalar(sql!(
         "SELECT TRUE
                FROM sandboxes
               WHERE id = $1
                 AND lifecycle = 'restoring'
-                AND ($2::uuid IS NULL OR restore_lease_token = $2)
                 FOR UPDATE"
     ))
     .bind(sandbox_id)
-    .bind(restore_lease_token)
-    .fetch_optional(tx.into_sqlx())
+    .fetch_optional((&mut *tx).into_sqlx())
     .await?;
-    Ok(locked.is_some())
+    if locked.is_none() {
+        return Ok(false);
+    }
+    // Re-check unsettled dispatches in a separate statement after the row lock
+    // so READ COMMITTED takes a fresh snapshot and cannot bypass via EPQ.
+    let no_dispatch: bool = sqlx::query_scalar(sql!(
+        "SELECT (
+             SELECT 1
+               FROM sandbox_runtime_upgrade_dispatches d
+              WHERE d.sandbox_id = $1
+                AND d.settled_at IS NULL
+         ) IS NULL"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(tx.into_sqlx())
+    .await?;
+    Ok(no_dispatch)
 }
 
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends and
