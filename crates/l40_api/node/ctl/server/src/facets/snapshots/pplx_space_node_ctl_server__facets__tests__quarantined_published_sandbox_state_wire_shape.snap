@@ -58,4 +58,5 @@ PublishedSandboxState {
     quarantine_recovery: None,
     activation_attempt_id: None,
     next_auto_event_at: None,
+    observed_network_policy_ref: "",
 }

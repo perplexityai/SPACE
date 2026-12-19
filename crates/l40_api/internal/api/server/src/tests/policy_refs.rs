@@ -1,6 +1,7 @@
 //! The policy reference `GetNodeNetworkPolicyState` sends with each sandbox's
 //! policy: what the sandbox's gateway is expected to install, named by the
-//! owner whose generation it carries.
+//! owner whose generation it carries. A node's published applied reference is
+//! compared with it.
 
 use super::*;
 use crate::guarded_policy_writes::GuardedClusterPolicyWrites;
@@ -105,5 +106,114 @@ async fn each_sandbox_policy_names_the_reference_it_installs_while_emitting() ->
             .all(|state| state.expected_policy_ref.is_empty()),
         "with the setting off, no policy names a reference: {states:?}"
     );
+    Ok(())
+}
+
+/// A cluster-authority report from `host` that `sandbox`'s gateway installed
+/// `policy` at the sandbox's `generation`, naming its reference.
+async fn publish_applied(
+    service: &ClusterApiService,
+    host: NodeId,
+    sandbox: SandboxId,
+    generation: u64,
+    policy: &NetworkPolicyV1,
+) -> TestResult {
+    let report = PublishedSandboxState {
+        template: Some("refs-base".to_string()),
+        observed_network_policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(policy)),
+        observed_network_policy_generation: generation,
+        observed_network_policy_source: pplx_space_net_common::proto::NetworkPolicySource::Override
+            as i32,
+        observed_network_policy_authority: pplx_space_policy_authority::PolicyAuthority::Cluster
+            .as_proto_i32(),
+        observed_network_policy_ref: EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            sandbox.to_string(),
+            generation,
+            network_policy_hash(policy),
+        )?
+        .to_string(),
+        ..published_sandbox_state(sandbox, "started")
+    };
+    service
+        .publish_node_state(request_from_node(
+            PublishNodeStateRequest {
+                node_id: host.to_string(),
+                role: Some(ProtoNodeRole::Worker as i32),
+                sandboxes: vec![report],
+                ..PublishNodeStateRequest::default()
+            },
+            std::net::IpAddr::V4(HOST_IP),
+        ))
+        .await?;
+    Ok(())
+}
+
+/// While the cluster emits guarded writes, a node's report of the policy a
+/// sandbox's gateway installed is recorded only when the reference it names
+/// is the one the cluster expects; another leaves the earlier observation.
+/// With the setting off the same report is recorded.
+#[tokio::test(flavor = "current_thread")]
+async fn an_applied_policy_is_observed_only_under_the_expected_reference() -> TestResult {
+    let Some(mut fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    fixture.service.guarded_cluster_policy_writes = GuardedClusterPolicyWrites::Emit;
+    let pool = fixture.db.pool.clone();
+    register_template(&fixture.service, "refs-base").await?;
+    let host = NodeId::from_uuid(insert_k8s_node(&pool, HOST_IP, "worker").await?);
+    let sandbox = SandboxId::new();
+    let stored = NetworkPolicyV1::deny_all();
+    create_sandbox(
+        &pool,
+        sandbox,
+        seeded_owner(),
+        "k8s",
+        "refs-base",
+        Some(&serde_json::to_value(&stored)?),
+    )
+    .await?;
+    start_created_sandbox_on(&pool, sandbox, host, false).await?;
+    let generation =
+        sandbox_states(&fixture, host, &[sandbox]).await?[&sandbox.to_string()].generation;
+    let element = format!("sandbox:{}", sandbox.as_uuid());
+    let observed = || {
+        pplx_space_sandbox_teardown::test_support::facet_status(
+            &pool,
+            host,
+            pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+            &element,
+        )
+    };
+
+    publish_applied(&fixture.service, host, sandbox, generation, &stored).await?;
+    let matching = observed().await?.ok_or("the matching report is observed")?;
+    assert_eq!(
+        matching.observed_generation,
+        Some(i64::try_from(generation)?)
+    );
+
+    publish_applied(
+        &fixture.service,
+        host,
+        sandbox,
+        generation,
+        &NetworkPolicyV1::allow_all(),
+    )
+    .await?;
+    let after_other = observed().await?.ok_or("the earlier observation stays")?;
+    assert_eq!(after_other.observed_payload, matching.observed_payload);
+
+    fixture.service.guarded_cluster_policy_writes = GuardedClusterPolicyWrites::Off;
+    publish_applied(
+        &fixture.service,
+        host,
+        sandbox,
+        generation,
+        &NetworkPolicyV1::allow_all(),
+    )
+    .await?;
+    let unchecked = observed().await?.ok_or("the report is observed")?;
+    assert_ne!(unchecked.observed_payload, matching.observed_payload);
     Ok(())
 }

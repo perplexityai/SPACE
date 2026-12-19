@@ -8,7 +8,10 @@ use time::format_description::well_known::Rfc3339;
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::metadata::artifact_kind_from_proto;
+use crate::guarded_policy_writes::{
+    GuardedClusterPolicyWrites, applied_report_is_recordable, expected_sandbox_policy_ref,
+};
+use crate::metadata::{SandboxPolicyRow, artifact_kind_from_proto};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_cluster_trigger_queue::{
     QueuedRefConflict, enqueue_triggers_tx, queue_node_reconcile_refs,
@@ -19,6 +22,7 @@ use pplx_space_events::{
 };
 use pplx_space_execution_spec::{ExecutionMetadata, RuntimeKind};
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_net_common::EffectiveNetworkPolicyRef;
 use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_node_model::NodeRole;
 use pplx_space_policy_authority::PolicyAuthority;
@@ -1109,18 +1113,29 @@ pub async fn publish_sandbox_states_with_retirement(
     states: &[PublishedSandboxState],
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
 ) -> Result<SandboxPublicationOutcome, Status> {
-    publish_sandbox_states_with_census(conn, node_id, states, retirement, &[]).await
+    publish_sandbox_states_with_census(
+        conn,
+        node_id,
+        states,
+        retirement,
+        &[],
+        GuardedClusterPolicyWrites::Off,
+    )
+    .await
 }
 
 /// Publish explicit reports and lock the candidates that the caller will
 /// prune later in the same transaction. Take one sorted lock batch before
 /// writing either set, including when there are no explicit reports.
+/// `writes` decides whether a report's applied policy reference is compared
+/// with the cluster's (see [`applied_report_is_recordable`]).
 pub(super) async fn publish_sandbox_states_with_census(
     conn: &mut Tx<'_>,
     node_id: NodeId,
     states: &[PublishedSandboxState],
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
     census_prune_ids: &[SandboxId],
+    writes: GuardedClusterPolicyWrites,
 ) -> Result<SandboxPublicationOutcome, Status> {
     let mut states_by_id = BTreeMap::new();
     for state in states {
@@ -1145,6 +1160,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         };
         states_by_id.insert(sandbox_id, state);
     }
+    let expected_policy_refs = expected_policy_refs(conn, node_id, writes, &states_by_id).await?;
 
     let mut absent_ids = Vec::new();
     let mut observation_lock_ids = census_prune_ids.to_vec();
@@ -1300,6 +1316,25 @@ pub(super) async fn publish_sandbox_states_with_census(
                 state.observed_network_policy_generation,
                 "observed_network_policy_generation",
             )?;
+            // A report naming content other than what the cluster expects
+            // leaves this node's earlier observation as it is.
+            let (observed_network_policy, observed_network_policy_generation) =
+                if observed_network_policy_generation.is_none()
+                    || applied_report_is_recordable(
+                        writes,
+                        PolicyAuthority::from_optional_proto(
+                            state.observed_network_policy_authority,
+                        )
+                        .ok()
+                        .flatten(),
+                        &state.observed_network_policy_ref,
+                        expected_policy_refs.get(&sandbox_id),
+                    )
+                {
+                    (observed_network_policy, observed_network_policy_generation)
+                } else {
+                    (None, None)
+                };
             row_publishes_network_policy = observed_network_policy_generation.is_some();
             let execution = execution_projection(state.execution.as_ref())?;
             let spaced_version =
@@ -2001,6 +2036,37 @@ pub(super) async fn publish_sandbox_states_with_census(
         post_commit_state_convergence,
         state_only_sandbox_ids: state_only.into_keys().collect(),
     })
+}
+
+/// The reference the cluster expects for each sandbox whose report names the
+/// one its gateway installed, read only while references are emitted. A
+/// sandbox whose stored policy doesn't decode gets none and is recorded as
+/// before references; the policy read for the node reports that row's error.
+async fn expected_policy_refs(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    writes: GuardedClusterPolicyWrites,
+    states: &BTreeMap<SandboxId, &PublishedSandboxState>,
+) -> Result<BTreeMap<SandboxId, EffectiveNetworkPolicyRef>, Status> {
+    let reporting = states
+        .iter()
+        .filter(|(_, state)| !state.observed_network_policy_ref.is_empty())
+        .map(|(sandbox_id, _)| *sandbox_id)
+        .collect::<Vec<_>>();
+    if writes == GuardedClusterPolicyWrites::Off || reporting.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows =
+        pplx_space_sandbox_store::network_policy_inputs_placed_on(&mut *conn, node_id, &reporting)
+            .await
+            .map_err(|err| Status::internal(format!("query sandbox policies: {err}")))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| SandboxPolicyRow::try_from(row).ok())
+        .filter_map(|row| {
+            expected_sandbox_policy_ref(&row, writes).map(|reference| (row.sandbox_id, reference))
+        })
+        .collect())
 }
 
 /// Moves the reporting node's `k8s` rows that it published `failed` to
