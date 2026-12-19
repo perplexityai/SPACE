@@ -676,3 +676,48 @@ async fn orphan_recovery_and_refused_unpersisted_delete_preserve_backups_and_mon
         "snapshot scheduler registration must stay intact when unpersisted delete is refused"
     );
 }
+
+#[tokio::test]
+async fn cross_node_reclaim_backup_guard_refuses_retained_backup_and_unreadable_snapshots() {
+    let h = H::new();
+    let snaps = h.cache.join(&h.id).join("snapshots");
+    assert_eq!(
+        h.svc
+            .refuse_if_unretired_restore_upgrade_backup(
+                &h.id,
+                snaps.clone(),
+                42_u32,
+                "canonical-root reclamation",
+            )
+            .await
+            .unwrap(),
+        42
+    );
+    let (_, backup_path) = h.backup(AttemptId::new());
+    let err = h
+        .svc
+        .refuse_if_unretired_restore_upgrade_backup(
+            &h.id,
+            snaps.clone(),
+            (),
+            "canonical-root reclamation",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unretired restore-upgrade backup"),
+        "{err}"
+    );
+    H::disk_intact(&backup_path);
+    std::fs::remove_dir_all(&snaps).unwrap();
+    std::fs::write(&snaps, b"not-a-dir").unwrap();
+    let err = h
+        .svc
+        .refuse_if_unretired_restore_upgrade_backup(&h.id, snaps, (), "canonical-root reclamation")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("inspect restore-upgrade backup"),
+        "{err}"
+    );
+}

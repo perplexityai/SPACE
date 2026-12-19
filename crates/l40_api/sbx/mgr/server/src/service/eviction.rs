@@ -761,6 +761,12 @@ impl SandboxManagerService {
                 "sandbox cleanup is active; retry eviction",
             ));
         };
+        let row = {
+            let db = self.db_conn()?;
+            crate::db::read::sandbox(&db, sandbox_id)
+                .map_err(|e| Status::internal(format!("db sandbox lookup failed: {e}")))?
+                .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?
+        };
 
         // Exclude live staging for failed-restoring and quarantined rows.
         // For the failed-restoring shape: the marker only says
@@ -819,6 +825,25 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
+        // Run the snapshot-directory scan on the dedicated artifact I/O budget
+        // so unbounded manual snapshot directories never occupy shared
+        // `cleanup_io` slots or stall a Tokio worker, moving the cleanup fence,
+        // staging guard, and artifact guard through the blocking task so
+        // cancellation cannot release them mid-scan. A cluster-deleted
+        // sandbox's snapshots went with its cluster row, so only pinned and
+        // stale-copy claims check unrecorded user snapshots.
+        let check_unrecorded = matches!(
+            claim,
+            EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
+        );
+        let sandbox_id_for_scan = sandbox_id.to_owned();
+        let (fence, staging_guard, artifact_guard) = self
+            .blocking_artifact_io(move |service| {
+                service
+                    .refuse_eviction_snapshot_blockers(&sandbox_id_for_scan, check_unrecorded)?;
+                Ok((fence, staging_guard, artifact_guard))
+            })
+            .await?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(
@@ -826,195 +851,153 @@ impl SandboxManagerService {
             )
             .await;
         }
-        // Run the row lookup, snapshot-directory scan, and SQLite claim
-        // together on the blocking I/O pool while retaining the cleanup fence,
-        // staging guard, and artifact guard across the whole closure so slow
-        // filesystem scans never stall a Tokio worker and cancellation cannot
-        // release locks while the claim is in flight.
-        let sandbox_id_owned = sandbox_id.to_owned();
-        let expected_updated_at_owned = expected_updated_at.map(str::to_owned);
-        let (row, fence) = self
-            .blocking_io(move |service| {
-                let _staging_guard = staging_guard;
-                let _artifact_guard = artifact_guard;
-                let sandbox_id = sandbox_id_owned.as_str();
-                let expected_updated_at = expected_updated_at_owned.as_deref();
-                let row = {
-                    let db = service.db_conn()?;
-                    crate::db::read::sandbox(&db, sandbox_id)
-                        .map_err(|e| Status::internal(format!("db sandbox lookup failed: {e}")))?
-                        .ok_or_else(|| {
-                            Status::not_found(format!("sandbox {sandbox_id} not found"))
-                        })?
-                };
-                // Under the cleanup fence and (for pinned/stale-copy claims)
-                // the artifact lock, check for an unretired restore-upgrade
-                // backup and any unrecorded user snapshot in a single pass off
-                // the DB lock. A cluster-deleted sandbox's snapshots went with
-                // its cluster row, so only pinned and stale-copy claims check
-                // unrecorded snapshots.
-                let check_unrecorded = matches!(
-                    claim,
-                    EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
-                );
-                service.refuse_eviction_snapshot_blockers(sandbox_id, check_unrecorded)?;
-                let claimed = {
-                    let db = service.db_conn()?;
-                    match &claim {
-                        EvictionClaim::SuspendedPinned(proven_pin) => {
-                            let pin = proven_pin.map(|id| id.to_string());
-                            crate::db::claim_suspended_sandbox_for_eviction(
-                                &db,
-                                sandbox_id,
-                                pin.as_deref(),
-                                expected_updated_at,
-                            )
-                        }
-                        EvictionClaim::DeletedSuspended(pin) => {
-                            let pin = pin.map(|id| id.to_string());
-                            crate::db::claim_deleted_suspended_sandbox_for_eviction(
-                                &db,
-                                sandbox_id,
-                                pin.as_deref(),
-                                expected_updated_at,
-                            )
-                        }
-                        EvictionClaim::StaleUpgradeCopy { pin, generations } => {
-                            crate::db::claim_stale_upgrade_copy_for_eviction(
-                                &db,
-                                sandbox_id,
-                                &pin.to_string(),
-                                generations,
-                            )
-                        }
-                        EvictionClaim::Stopped => crate::db::claim_stopped_sandbox_for_eviction(
-                            &db,
-                            sandbox_id,
-                            expected_updated_at.ok_or_else(|| {
-                                Status::internal(
-                                    "stopped eviction requires the observed row version",
-                                )
-                            })?,
-                        ),
-                        EvictionClaim::FailedRestoring => {
-                            let expected_updated_at = expected_updated_at.ok_or_else(|| {
-                                Status::internal(
-                                    "a failed-restoring eviction claim requires the row version it \
-                                     was decided against",
-                                )
-                            })?;
-                            crate::db::claim_failed_restoring_sandbox_for_eviction(
-                                &db,
-                                sandbox_id,
-                                expected_updated_at,
-                            )
-                        }
-                        EvictionClaim::Quarantined => {
-                            let expected_updated_at = expected_updated_at.ok_or_else(|| {
-                                Status::internal(
-                                    "a quarantined eviction claim requires the row version",
-                                )
-                            })?;
-                            match crate::db::claim_quarantined_sandbox_for_eviction(
-                                &db,
-                                sandbox_id,
-                                expected_updated_at,
-                            ) {
-                                Ok(crate::db::QuarantinedEvictionClaim::Claimed) => Ok(true),
-                                Ok(crate::db::QuarantinedEvictionClaim::Moved) => Ok(false),
-                                // The node-local delete's refusal: a cluster delete
-                                // that skipped that delete still can't erase what may
-                                // be the only copy. The row stays for an operator's
-                                // discard; node-ctl defers and retries the eviction.
-                                Ok(
-                                    crate::db::QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy,
-                                ) => {
-                                    tracing::warn!(
-                                        sandbox_id,
-                                        "refusing cluster-deleted eviction: the retained filesystem may \
-                                         be the sandbox's only copy; discard it explicitly to release it"
-                                    );
-                                    return Err(
-                                        pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
-                                            format!(
-                                                "sandbox {sandbox_id}'s retained filesystem may be its \
-                                                 only copy; only a discard delete erases it"
-                                            ),
-                                        ),
-                                    );
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        EvictionClaim::TeardownSuspendPermanentlyFailed {
-                            staged_artifact,
-                            state_changed_at,
-                        } => crate::db::claim_teardown_suspend_failed_sandbox_for_eviction(
-                            &db,
-                            sandbox_id,
-                            *staged_artifact,
-                            state_changed_at,
-                        ),
-                        EvictionClaim::TeardownExecutionRetired {
-                            execution_generation,
-                            staged_artifact,
-                        } => crate::db::claim_retired_teardown_execution_for_release(
-                            &db,
-                            sandbox_id,
-                            *execution_generation,
-                            *staged_artifact,
-                        ),
-                    }
-                    .map_err(|e| Status::internal(format!("eviction claim failed: {e}")))?
-                };
-                if !claimed {
-                    return Err(Status::failed_precondition(match &claim {
-                        EvictionClaim::Stopped => {
-                            format!(
-                                "sandbox {sandbox_id} is no longer stopped at the observed row version"
-                            )
-                        }
-                        EvictionClaim::SuspendedPinned(_) => format!(
-                            "sandbox {sandbox_id} is no longer suspended with the proven artifact \
-                             pinned, a runtime upgrade or an artifact upload still holds it, or another \
-                             of its local artifacts isn't backed up"
-                        ),
-                        EvictionClaim::DeletedSuspended(_) => format!(
-                            "sandbox {sandbox_id} is no longer suspended with the artifact it pinned, \
-                             or a runtime upgrade or an artifact upload still holds it"
-                        ),
-                        EvictionClaim::StaleUpgradeCopy { .. } => format!(
-                            "sandbox {sandbox_id} is no longer suspended with the proven artifact \
-                             pinned at the activation generations checked, a runtime upgrade or an \
-                             artifact upload still holds it, or another of its local artifacts isn't \
-                             backed up"
-                        ),
-                        EvictionClaim::FailedRestoring => format!(
-                            "sandbox {sandbox_id} is no longer a failed cross-node restore at the \
-                             version the eviction was decided against"
-                        ),
-                        EvictionClaim::Quarantined => format!(
-                            "sandbox {sandbox_id} is no longer quarantined at the version the eviction was decided against"
-                        ),
-                        EvictionClaim::TeardownSuspendPermanentlyFailed { .. } => format!(
-                            "sandbox {sandbox_id} is no longer a terminally failed teardown suspend \
-                             with the staged artifact the eviction was decided against"
-                        ),
-                        EvictionClaim::TeardownExecutionRetired {
-                            execution_generation,
-                            ..
-                        } => format!(
-                            "sandbox {sandbox_id} is no longer suspending generation \
-                             {execution_generation} with the artifact the cluster refused"
-                        ),
-                    }));
+        let claimed = {
+            let db = self.db_conn()?;
+            match &claim {
+                EvictionClaim::SuspendedPinned(proven_pin) => {
+                    let pin = proven_pin.map(|id| id.to_string());
+                    crate::db::claim_suspended_sandbox_for_eviction(
+                        &db,
+                        sandbox_id,
+                        pin.as_deref(),
+                        expected_updated_at,
+                    )
                 }
-                // The row is `deleting` now; dropping `_staging_guard` and
-                // `_artifact_guard` releases them before cleanup re-acquires
-                // them while returning `fence` to the admitted cleanup.
-                Ok((row, fence))
-            })
-            .await?;
+                EvictionClaim::DeletedSuspended(pin) => {
+                    let pin = pin.map(|id| id.to_string());
+                    crate::db::claim_deleted_suspended_sandbox_for_eviction(
+                        &db,
+                        sandbox_id,
+                        pin.as_deref(),
+                        expected_updated_at,
+                    )
+                }
+                EvictionClaim::StaleUpgradeCopy { pin, generations } => {
+                    crate::db::claim_stale_upgrade_copy_for_eviction(
+                        &db,
+                        sandbox_id,
+                        &pin.to_string(),
+                        generations,
+                    )
+                }
+                EvictionClaim::Stopped => crate::db::claim_stopped_sandbox_for_eviction(
+                    &db,
+                    sandbox_id,
+                    expected_updated_at.ok_or_else(|| {
+                        Status::internal("stopped eviction requires the observed row version")
+                    })?,
+                ),
+                EvictionClaim::FailedRestoring => {
+                    let expected_updated_at = expected_updated_at.ok_or_else(|| {
+                        Status::internal(
+                            "a failed-restoring eviction claim requires the row version it \
+                             was decided against",
+                        )
+                    })?;
+                    crate::db::claim_failed_restoring_sandbox_for_eviction(
+                        &db,
+                        sandbox_id,
+                        expected_updated_at,
+                    )
+                }
+                EvictionClaim::Quarantined => {
+                    let expected_updated_at = expected_updated_at.ok_or_else(|| {
+                        Status::internal("a quarantined eviction claim requires the row version")
+                    })?;
+                    match crate::db::claim_quarantined_sandbox_for_eviction(
+                        &db,
+                        sandbox_id,
+                        expected_updated_at,
+                    ) {
+                        Ok(crate::db::QuarantinedEvictionClaim::Claimed) => Ok(true),
+                        Ok(crate::db::QuarantinedEvictionClaim::Moved) => Ok(false),
+                        // The node-local delete's refusal: a cluster delete
+                        // that skipped that delete still can't erase what may
+                        // be the only copy. The row stays for an operator's
+                        // discard; node-ctl defers and retries the eviction.
+                        Ok(crate::db::QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy) => {
+                            tracing::warn!(
+                                sandbox_id,
+                                "refusing cluster-deleted eviction: the retained filesystem may \
+                                 be the sandbox's only copy; discard it explicitly to release it"
+                            );
+                            return Err(
+                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                                    format!(
+                                        "sandbox {sandbox_id}'s retained filesystem may be its \
+                                         only copy; only a discard delete erases it"
+                                    ),
+                                ),
+                            );
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                EvictionClaim::TeardownSuspendPermanentlyFailed {
+                    staged_artifact,
+                    state_changed_at,
+                } => crate::db::claim_teardown_suspend_failed_sandbox_for_eviction(
+                    &db,
+                    sandbox_id,
+                    *staged_artifact,
+                    state_changed_at,
+                ),
+                EvictionClaim::TeardownExecutionRetired {
+                    execution_generation,
+                    staged_artifact,
+                } => crate::db::claim_retired_teardown_execution_for_release(
+                    &db,
+                    sandbox_id,
+                    *execution_generation,
+                    *staged_artifact,
+                ),
+            }
+            .map_err(|e| Status::internal(format!("eviction claim failed: {e}")))?
+        };
+        if !claimed {
+            return Err(Status::failed_precondition(match &claim {
+                EvictionClaim::Stopped => {
+                    format!("sandbox {sandbox_id} is no longer stopped at the observed row version")
+                }
+                EvictionClaim::SuspendedPinned(_) => format!(
+                    "sandbox {sandbox_id} is no longer suspended with the proven artifact \
+                     pinned, a runtime upgrade or an artifact upload still holds it, or another \
+                     of its local artifacts isn't backed up"
+                ),
+                EvictionClaim::DeletedSuspended(_) => format!(
+                    "sandbox {sandbox_id} is no longer suspended with the artifact it pinned, \
+                     or a runtime upgrade or an artifact upload still holds it"
+                ),
+                EvictionClaim::StaleUpgradeCopy { .. } => format!(
+                    "sandbox {sandbox_id} is no longer suspended with the proven artifact \
+                     pinned at the activation generations checked, a runtime upgrade or an \
+                     artifact upload still holds it, or another of its local artifacts isn't \
+                     backed up"
+                ),
+                EvictionClaim::FailedRestoring => format!(
+                    "sandbox {sandbox_id} is no longer a failed cross-node restore at the \
+                     version the eviction was decided against"
+                ),
+                EvictionClaim::Quarantined => format!(
+                    "sandbox {sandbox_id} is no longer quarantined at the version the eviction was decided against"
+                ),
+                EvictionClaim::TeardownSuspendPermanentlyFailed { .. } => format!(
+                    "sandbox {sandbox_id} is no longer a terminally failed teardown suspend \
+                     with the staged artifact the eviction was decided against"
+                ),
+                EvictionClaim::TeardownExecutionRetired {
+                    execution_generation,
+                    ..
+                } => format!(
+                    "sandbox {sandbox_id} is no longer suspending generation \
+                     {execution_generation} with the artifact the cluster refused"
+                ),
+            }));
+        }
+        // The row is `deleting` now; release the staging and artifact locks
+        // before the cleanup re-acquires them.
+        drop(staging_guard);
+        drop(artifact_guard);
 
         self.watchdog.remove_sandbox(sandbox_id).await;
         self.snapshot_scheduler.remove_sandbox(sandbox_id).await;

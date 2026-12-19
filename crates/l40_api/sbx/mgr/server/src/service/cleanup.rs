@@ -1238,6 +1238,36 @@ impl SandboxManagerService {
         } else {
             None
         };
+        // Scan for unretired restore-upgrade backups under the per-sandbox
+        // cleanup fence (and discard artifact guard) on the dedicated artifact
+        // I/O budget before acquiring `cleanup_io` or the SQLite mutex, so slow
+        // snapshot directories never starve Stop/Kill admission or cleanup
+        // completion. Move the guards into the blocking task so cancellation
+        // cannot release them mid-scan. Keep any scan I/O error until after
+        // `row.erase_safety()` is inspected inside the transaction so
+        // `SuspendPublicationPending` and `RetainedFilesystemOnlyCopy` preserve
+        // their typed deferrals, and an unreadable snapshot directory on an
+        // ordinary delete still returns the typed retained-copy refusal.
+        let (fence, artifact_guard, restore_upgrade_backup_probe) = if spec.target_state
+            == SandboxState::Deleting
+            && spec.completion.deletes_row()
+        {
+            let snapshots_dir = self.cache_root().join(&id).join("snapshots");
+            self.blocking_artifact_io(move |_| {
+                    let probe =
+                        super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
+                            .map_err(|error| {
+                                format!(
+                                    "inspect {} for restore-upgrade backups during delete admission failed: {error}",
+                                    snapshots_dir.display()
+                                )
+                            });
+                    Ok((fence, artifact_guard, probe))
+                })
+                .await?
+        } else {
+            (fence, artifact_guard, Ok(false))
+        };
         let permit = Arc::clone(&self.cleanup_io)
             .acquire_owned()
             .await
@@ -1252,7 +1282,12 @@ impl SandboxManagerService {
             let _artifact = artifact_guard;
             let _writer = service.state_writer_lease("CleanupAdmission")?;
             // Ownership travels with the transaction if its caller disappears.
-            let result = service.admit_lifecycle_cleanup_fenced(sandbox_id, spec, fence);
+            let result = service.admit_lifecycle_cleanup_fenced_with_probe(
+                sandbox_id,
+                spec,
+                fence,
+                restore_upgrade_backup_probe,
+            );
             service.ensure_cleanup_executor();
             result
         })
@@ -1279,6 +1314,16 @@ impl SandboxManagerService {
         sandbox_id: SandboxId,
         spec: CleanupAdmissionSpec,
         fence: OwnedCleanupFenceGuard,
+    ) -> Result<CleanupAdmission, CleanupAdmissionError> {
+        self.admit_lifecycle_cleanup_fenced_with_probe(sandbox_id, spec, fence, Ok(false))
+    }
+
+    fn admit_lifecycle_cleanup_fenced_with_probe(
+        &self,
+        sandbox_id: SandboxId,
+        spec: CleanupAdmissionSpec,
+        fence: OwnedCleanupFenceGuard,
+        restore_upgrade_backup_probe: Result<bool, String>,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let CleanupAdmissionSpec {
             mode,
@@ -1307,32 +1352,6 @@ impl SandboxManagerService {
             || require_selection_check
             || discard_retained_filesystem;
         let sandbox_id_string = sandbox_id.to_string();
-        // Scan for unretired restore-upgrade backups under the per-sandbox
-        // cleanup fence before taking the shared SQLite mutex so a slow
-        // snapshot directory cannot stall unrelated database traffic and a
-        // SQLite transaction-begin failure cannot fall back to unpersisted
-        // deletion while a backup is retained on disk. Keep any scan I/O error
-        // until after `row.erase_safety()` is inspected inside the transaction
-        // so `SuspendPublicationPending` and `RetainedFilesystemOnlyCopy`
-        // preserve their typed deferrals, and an unreadable snapshot directory
-        // on an ordinary delete still returns the typed retained-copy refusal
-        // that defers control-plane deletion.
-        let restore_upgrade_backup_probe: Result<bool, String> = if target_state
-            == SandboxState::Deleting
-            && completion.deletes_row()
-        {
-            let snapshots_dir = self.cache_root().join(&sandbox_id_string).join("snapshots");
-            super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir).map_err(
-                    |error| {
-                        format!(
-                            "inspect {} for restore-upgrade backups during delete admission failed: {error}",
-                            snapshots_dir.display()
-                        )
-                    },
-                )
-        } else {
-            Ok(false)
-        };
         let db = self
             .db
             .lock()

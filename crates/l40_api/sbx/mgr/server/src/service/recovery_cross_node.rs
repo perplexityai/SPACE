@@ -1152,6 +1152,40 @@ pub(super) fn codec_from_local_sidecar(sandbox: &crate::db::SandboxRow) -> &'sta
 }
 
 impl SandboxManagerService {
+    /// Check `snapshots_dir` on the dedicated artifact I/O budget while keeping
+    /// `guard` alive across cancellation; fail closed on either a retained
+    /// restore-upgrade backup or an unreadable snapshot directory.
+    pub(super) async fn refuse_if_unretired_restore_upgrade_backup<G: Send + 'static>(
+        &self,
+        canonical_id: &str,
+        snapshots_dir: std::path::PathBuf,
+        guard: G,
+        context: &str,
+    ) -> Result<G, crate::snapshot_restore::RestoreError> {
+        let (guard, backup_probe) = self
+            .blocking_artifact_io(move |_| {
+                let res = super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir);
+                Ok((guard, res))
+            })
+            .await
+            .map_err(|error| {
+                crate::snapshot_restore::RestoreError::Other(format!(
+                    "inspect restore-upgrade backup before {context} for sandbox {canonical_id}: {}",
+                    error.message()
+                ))
+            })?;
+        if backup_probe.map_err(|error| {
+            crate::snapshot_restore::RestoreError::Other(format!(
+                "inspect restore-upgrade backup before {context} for sandbox {canonical_id}: {error}"
+            ))
+        })? {
+            return Err(crate::snapshot_restore::RestoreError::Other(format!(
+                "refusing {context} for sandbox {canonical_id} while an unretired restore-upgrade backup exists"
+            )));
+        }
+        Ok(guard)
+    }
+
     fn ensure_quarantine_recovery_claim_current(
         &self,
         claimed: Option<&crate::db::ClaimedQuarantineRecoveryCandidate>,
@@ -1479,30 +1513,14 @@ impl SandboxManagerService {
                 let snapshots_dir = self.cache_root().join(&canonical_id).join("snapshots");
                 // Keep the staging lock alive across the blocking scan even if
                 // this recovery task is cancelled mid-walk.
-                let staging_guard = _staging_guard.take();
-                let (staging_guard, backup_probe) = self
-                    .blocking_artifact_io(move |_| {
-                        let res =
-                            super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir);
-                        Ok((staging_guard, res))
-                    })
-                    .await
-                    .map_err(|error| {
-                        RestoreError::Other(format!(
-                            "inspect restore-upgrade backup for orphan sandbox {canonical_id}: {}",
-                            error.message()
-                        ))
-                    })?;
-                _staging_guard = staging_guard;
-                if backup_probe.map_err(|error| {
-                    RestoreError::Other(format!(
-                        "inspect restore-upgrade backup for orphan sandbox {canonical_id}: {error}"
-                    ))
-                })? {
-                    return Err(RestoreError::Other(format!(
-                        "refusing to remove orphan residue for sandbox {canonical_id} while an unretired restore-upgrade backup exists"
-                    )));
-                }
+                _staging_guard = self
+                    .refuse_if_unretired_restore_upgrade_backup(
+                        &canonical_id,
+                        snapshots_dir,
+                        _staging_guard.take(),
+                        "orphan residue removal",
+                    )
+                    .await?;
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
                     // This is intentionally whole-sandbox disposal, not partial
@@ -2144,7 +2162,7 @@ impl SandboxManagerService {
                 canonical_id.clone(),
                 cleanup_lock,
             );
-            let (cleanup_fence, staging_guard) =
+            let (mut cleanup_fence, staging_guard) =
                 acquire_canonical_reclamation_fences(cleanup_owner, Arc::clone(&staging_lock))
                     .await;
             _staging_guard = Some(staging_guard);
@@ -2196,6 +2214,21 @@ impl SandboxManagerService {
                 std::path::Path::new(&canonical_dir).exists(),
             )? {
                 CanonicalRootReclaimDecision::Reclaim => {
+                    // Interrupted restore reclamation moves the entire canonical
+                    // root into disposable staging and recursively deletes it.
+                    // Refuse before exchanging if an unretired restore-upgrade
+                    // backup exists or `snapshots/` cannot be read.
+                    let snapshots_dir = std::path::PathBuf::from(&canonical_dir).join("snapshots");
+                    let (returned_cleanup_fence, returned_staging_guard) = self
+                        .refuse_if_unretired_restore_upgrade_backup(
+                            &canonical_id,
+                            snapshots_dir,
+                            (cleanup_fence, _staging_guard.take()),
+                            "canonical-root reclamation",
+                        )
+                        .await?;
+                    cleanup_fence = returned_cleanup_fence;
+                    _staging_guard = returned_staging_guard;
                     write_canonical_restore_exchange_receipt(
                         &staged.sandbox_dir,
                         sandbox_id,
