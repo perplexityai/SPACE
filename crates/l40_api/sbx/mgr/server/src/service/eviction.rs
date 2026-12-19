@@ -213,15 +213,12 @@ fn unrecorded_snapshot_status(sandbox_id: &str, names: &[String]) -> Status {
     )
 }
 
-/// Snapshot name prefix for an unretired restore-upgrade backup created before
-/// cold-booting E1 on the sandbox's disk. Unlike disposable `d-operation-*`
-/// scratch, an unretired restore-upgrade backup is protected from eviction until
-/// E1 reaches `Started` and retires it or the sandbox is deleted.
+/// Snapshot name prefix for an unretired restore-upgrade backup protected from
+/// eviction until E1 reaches `Started` and retires it or the sandbox is deleted.
 pub(in crate::service) const RESTORE_UPGRADE_BACKUP_PREFIX: &str = "d-operation-restore-upgrade-";
 
-/// Matches the canonical attempt-disk backup name format used by node-manager
-/// (`d-operation-restore-upgrade-<lowercase hyphenated UUID>`), rejecting
-/// arbitrary user suffixes, uppercase UUIDs, and `.gc-pending-*` renames.
+/// Matches `d-operation-restore-upgrade-<lowercase hyphenated UUID>`, rejecting
+/// uppercase UUIDs, arbitrary suffixes, and `.gc-pending-*` renames.
 pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(RESTORE_UPGRADE_BACKUP_PREFIX) else {
         return false;
@@ -231,26 +228,17 @@ pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
         && uuid::Uuid::parse_str(rest).is_ok()
 }
 
-/// Fast existence check for at least one unretired restore-upgrade backup
-/// directory under `snapshots_dir`, stopping at the first match. Does not
-/// follow a symlinked `snapshots_dir`.
+/// Fast existence check for an unretired restore-upgrade backup under
+/// `snapshots_dir` without following a symlinked `snapshots_dir`.
 pub(in crate::service) fn has_unretired_restore_upgrade_backup(
     snapshots_dir: &std::path::Path,
 ) -> std::io::Result<bool> {
     inspect_eviction_snapshots(snapshots_dir, None).map(|(backup, _)| backup.is_some())
 }
 
-/// Single-pass eviction directory check: looks for an unretired
-/// restore-upgrade backup and, when `recorded` is supplied, also collects
-/// sorted user snapshots no local artifact records (see
-/// [`is_unrecorded_user_snapshot`]) in the same `read_dir` walk. Stops
-/// immediately on the first backup match when `recorded` is `None`.
-///
-/// A missing directory, or one replaced by a symlink whose target cleanup
-/// doesn't delete, holds nothing to keep. Neither does an entry whose name
-/// isn't UTF-8: snapshot RPCs carry names as strings, so none can address it.
-/// Node-manager's snapshot listing skips it, and the full-snapshot scan shows
-/// it only under a lossily decoded name, which is another path.
+/// Single-pass eviction directory check: looks for an unretired restore-upgrade
+/// backup and, when `recorded` is supplied, also collects sorted user snapshots
+/// missing from `recorded`. Ignores missing/symlinked roots and non-UTF-8 names.
 pub(in crate::service) fn inspect_eviction_snapshots(
     snapshots_dir: &std::path::Path,
     recorded: Option<&std::collections::HashSet<String>>,
@@ -295,9 +283,7 @@ pub(in crate::service) fn inspect_eviction_snapshots(
     Ok((None, unrecorded))
 }
 
-/// What on-disk snapshot state holds a node drain back from considering a
-/// sandbox finished. Kept distinct so drain reports never misdiagnose an
-/// internal unretired restore-upgrade backup as a user snapshot.
+/// On-disk snapshot state that holds a node drain back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::service) enum SnapshotDrainHold {
     RetainedRestoreUpgradeBackup,
@@ -731,10 +717,7 @@ impl SandboxManagerService {
         Ok(())
     }
 
-    /// Snapshot-directory hold checked under the artifact lock by node drain
-    /// preview and live drain confirmation (both already running on blocking
-    /// threads), keeping an internal unretired restore-upgrade backup distinct
-    /// from unrecorded user snapshots.
+    /// Snapshot-directory hold checked under the artifact lock by node drain.
     pub(super) fn snapshot_drain_hold(
         &self,
         sandbox_id: &str,
@@ -832,13 +815,10 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
-        // Under the artifact lock, which every writer of a named snapshot
-        // holds, a user snapshot without a row can't appear before the claim.
-        // Every eviction claim also checks the sandbox's canonical `snapshots/`
-        // directory for an unretired restore-upgrade backup on Tokio's blocking
-        // pool, carrying the drain state writer and locks so Tokio workers
-        // never block on filesystem I/O and cancellation cannot drop guards
-        // mid-scan.
+        // Check `snapshots/` on Tokio's blocking pool (carrying locks and the
+        // drain writer so cancellation can't drop guards mid-scan): every claim
+        // checks for an unretired restore-upgrade backup, and pinned/stale
+        // claims also check for unrecorded user snapshots.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }

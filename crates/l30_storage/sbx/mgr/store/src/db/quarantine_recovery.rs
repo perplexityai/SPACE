@@ -428,14 +428,23 @@ pub(super) fn decode_quarantine_recovery_row(
     // diagnostic text with no validation, so a value it cannot parse only
     // means no stop is recorded, never a malformed row.
     let stopped = automatic_recovery_stopped(&row.get::<_, rusqlite::types::Value>(14)?);
-    let Some(failure_reason) = nullable_stored_text(row.get::<_, rusqlite::types::Value>(15)?)
-    else {
-        tracing::warn!(
-            "skipping quarantine recovery row whose failure_reason has unexpected storage class"
-        );
-        return Ok(QuarantineRecoveryRow::Malformed);
+    let failure_reason = match row.get_ref(15)? {
+        rusqlite::types::ValueRef::Null => None,
+        rusqlite::types::ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(_) => {
+                tracing::warn!("skipping quarantine recovery row with non-UTF-8 failure_reason");
+                return Ok(QuarantineRecoveryRow::Malformed);
+            }
+        },
+        _ => {
+            tracing::warn!(
+                "skipping quarantine recovery row whose failure_reason has unexpected storage class"
+            );
+            return Ok(QuarantineRecoveryRow::Malformed);
+        }
     };
-    if super::suspend_evidence_requires_retention(failure_reason.as_deref()) {
+    if super::suspend_evidence_requires_retention(failure_reason) {
         return Ok(QuarantineRecoveryRow::Ineligible);
     }
     // Read the stored values without converting. These tables are not

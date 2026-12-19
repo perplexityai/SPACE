@@ -780,6 +780,13 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
         params![malformed_sandbox_id.to_string()],
     )
     .unwrap();
+    let bad_utf8_sandbox_id =
+        setup_quarantine_recovery_episode(&conn, SandboxQuarantineReasonCode::RestorePrepareFailed);
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1",
+        params![bad_utf8_sandbox_id.to_string()],
+    )
+    .unwrap();
 
     let scan = scan_quarantine_recovery_candidates(&conn).unwrap();
     assert_eq!(
@@ -793,7 +800,7 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
     // malformed row cannot be counted as a healthy pending one.
     assert_eq!(scan.pending_count, 1);
     assert_eq!(scan.pending_oldest_age, std::time::Duration::ZERO);
-    assert_eq!(scan.malformed_count, 1);
+    assert_eq!(scan.malformed_count, 2);
 }
 
 #[test]

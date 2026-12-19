@@ -3709,11 +3709,10 @@ async fn a_restart_allows_a_stopped_hold_one_more_rejection_and_a_plan_answer_re
 async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
     use crate::db::{
         self, PlanRejectionRunEffect::Leaves, QuarantineAdoptionOutcome::FenceChanged,
-        QuarantineRecoveryBranch::AdoptLocalArtifact,
-        QuarantineRecoveryNoProgressReason as NoProgress,
+        QuarantineRecoveryBranch::AdoptLocalArtifact, QuarantineRecoveryNoProgressReason as NoProg,
         SandboxEraseSafety::RetainedFilesystemOnlyCopy,
     };
-    use crate::metrics::snapshot::RestoreStageErrorKind;
+    use crate::metrics::snapshot::RestoreStageErrorKind::Filesystem;
     use crate::service::eviction::RESTORE_UPGRADE_BACKUP_PREFIX as PREFIX;
     use crate::snapshot_restore::{QuarantineRecoveryPlanResolution::Available, RestoreError};
     use pplx_space_cpu_arch::Arch;
@@ -3723,10 +3722,8 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
         SandboxCleanupEpisodeId as EpId, SandboxQuarantineReasonCode as Reason,
     };
     use pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP as MARKER;
-    let (reason, cache) = (
-        Reason::RestoreFirecrackerLaunchFailed,
-        tempfile::tempdir().unwrap(),
-    );
+    let reason = Reason::RestoreFirecrackerLaunchFailed;
+    let cache = tempfile::tempdir().unwrap();
     let seed = |r| {
         let conn = db::test_conn();
         let sid = db::test_fixtures::setup_quarantine_recovery_episode(&conn, r);
@@ -3743,12 +3740,13 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
         db::claim_quarantine_recovery_candidate(db, c, Leaves).unwrap()
     };
     let avail = |aid, r| stub_plan(Available(plan_for(aid, r)));
-    let (no_prog, set_marker) = (
-        quarantine_recovery_no_progress_reason,
-        "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
-    );
+    let no_prog = quarantine_recovery_no_progress_reason;
+    let set_m = |db: &db::Connection, id: &str, v: Option<&str>| {
+        let q = "UPDATE sandboxes SET failure_reason=?2 WHERE id=?1";
+        db.execute(q, (id, v)).unwrap();
+    };
 
-    // 1. Local-artifact episode + marker: excluded at scan/claim, refused inside adoption tx, Delete blocked.
+    // 1. Local-artifact episode + marker: excluded while unclaimed, refused in tx, Delete blocked.
     let (sid, svc) = seed(reason);
     let (id, aid) = (sid.to_string(), candidate_artifact_id(&svc));
     write_recoverable_suspend_snapshot(cache.path(), sid, aid);
@@ -3758,15 +3756,16 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
         let AdoptLocalArtifact(adoptable) = cand.recovery else {
             panic!("expected AdoptLocalArtifact")
         };
-        let claimed = claim(&db, &cand).unwrap();
-        db.execute(set_marker, [&id, MARKER]).unwrap();
+        set_m(&db, &id, Some(MARKER));
         assert!(scan(&db).is_empty() && claim(&db, &cand).is_none());
-        let snap = cache
-            .path()
-            .join(&id)
-            .join("snapshot")
-            .to_string_lossy()
-            .into_owned();
+        let q = "SELECT attempt_count FROM sandbox_quarantine_state WHERE sandbox_id=?1";
+        let att: i64 = db.query_row(q, [&id], |r| r.get(0)).unwrap();
+        assert_eq!(att, 0);
+        set_m(&db, &id, None);
+        let claimed = claim(&db, &cand).unwrap();
+        set_m(&db, &id, Some(MARKER));
+        let snap = cache.path().join(&id).join("snapshot");
+        let snap = snap.to_string_lossy();
         let exec = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
         let g = ExecutionGeneration::new(7).unwrap();
         let out = db::adopt_quarantine_cleanup_episode(
@@ -3780,27 +3779,23 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
         );
         assert_eq!(out.unwrap(), FenceChanged);
         let row = db::get_sandbox(&db, &id).unwrap().unwrap();
-        assert_eq!(
-            row.state,
-            crate::state::SandboxStatus::Unowned(crate::state::SandboxState::Quarantined)
-        );
-        assert_eq!(
-            (row.failure_reason.as_deref(), row.erase_safety()),
-            (Some(MARKER), RetainedFilesystemOnlyCopy)
-        );
+        let qstate = crate::state::SandboxStatus::Unowned(crate::state::SandboxState::Quarantined);
+        assert_eq!(row.state, qstate);
+        let got = (row.failure_reason.as_deref(), row.erase_safety());
+        assert_eq!(got, (Some(MARKER), RetainedFilesystemOnlyCopy));
     }
     svc.adopt_quarantine_recovery_episodes_with(cache.path(), avail(Some(aid), reason))
         .await;
-    let req = crate::service::activation_support::internal_request(crate::proto::DeleteRequest {
+    let del = crate::proto::DeleteRequest {
         sandbox_id: id,
         blocking: true,
         ..Default::default()
-    });
-    assert!(
-        pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(
-            &svc.delete(req).await.unwrap_err()
-        )
-    );
+    };
+    let err = svc
+        .delete(crate::service::activation_support::internal_request(del))
+        .await
+        .unwrap_err();
+    assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err));
 
     // 2. Local-artifact episode + unretired backup on disk refuses adoption.
     let (sid2, svc2) = seed(reason);
@@ -3814,10 +3809,8 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
     std::fs::create_dir_all(&backup).unwrap();
     svc2.adopt_quarantine_recovery_episodes_with(cache.path(), avail(Some(aid2), reason))
         .await;
-    assert_eq!(
-        retry_state(&svc2, sid2).1.as_deref(),
-        Some("local_artifact_inspection_failed")
-    );
+    let r2 = retry_state(&svc2, sid2).1;
+    assert_eq!(r2.as_deref(), Some("local_artifact_inspection_failed"));
     assert!(backup.exists());
 
     // 3. Orphan-restore episode: backup, unreadable snapshots/, and marker all fail closed.
@@ -3839,7 +3832,7 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
         e1,
         RestoreError::RetainedFilesystemOnlyCopy { .. }
     ));
-    assert_eq!(no_prog(&e1), NoProgress::RestoreEvidenceMismatch);
+    assert_eq!(no_prog(&e1), NoProg::RestoreEvidenceMismatch);
     std::fs::remove_dir_all(&snaps).unwrap();
     std::fs::write(&snaps, b"not-a-dir").unwrap();
     let e2 = run().await.unwrap_err();
@@ -3849,19 +3842,13 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
     ));
     assert_eq!(
         (e2.stage_error_kind(), no_prog(&e2)),
-        (
-            RestoreStageErrorKind::Filesystem,
-            NoProgress::NodeFilesystemFailure
-        )
+        (Filesystem, NoProg::NodeFilesystemFailure)
     );
     std::fs::remove_file(&snaps).unwrap();
-    osvc.db
-        .lock()
-        .unwrap()
-        .execute(set_marker, [&os, MARKER])
-        .unwrap();
+    set_m(&osvc.db.lock().unwrap(), &os, Some(MARKER));
+    let e3 = run().await.unwrap_err();
     assert!(matches!(
-        run().await.unwrap_err(),
+        e3,
         RestoreError::RetainedFilesystemOnlyCopy { .. }
     ));
 }

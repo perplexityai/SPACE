@@ -1665,11 +1665,8 @@ impl SandboxManagerService {
                                 ))
                             })?,
                     );
-                    // Refuse before pulling a replacement rootfs if the
-                    // conflicting canonical root already retains an unretired
-                    // restore-upgrade backup (or unreadable `snapshots/`);
-                    // canonical reclamation still re-checks under both fences
-                    // before exchanging.
+                    // Refuse before pulling if canonical `snapshots/` holds a
+                    // retained backup or can't be read; reclamation re-checks under fences.
                     self.refuse_if_unretired_restore_upgrade_backup(
                         sandbox_id,
                         self.cache_root().join(&canonical_id).join("snapshots"),

@@ -1,6 +1,4 @@
-//! Reader-only restore-upgrade retention tests: old-vs-new reader parity,
-//! eviction/drain/delete/stop guards, narrow Stop decode, and
-//! single-connection CLI discard redial refusal.
+//! Reader-only restore-upgrade retention tests.
 
 use std::collections::HashSet;
 use std::fs;
@@ -38,10 +36,11 @@ use crate::state::SandboxState;
 
 const DISK: &[u8] = b"e0-plaintext-rootfs-contents-v0";
 fn del_req(id: &str, blocking: bool, reason: Option<&str>) -> DeleteRequest {
+    let discard_retained_filesystem_reason = reason.map(str::to_string);
     DeleteRequest {
         sandbox_id: id.into(),
         blocking,
-        discard_retained_filesystem_reason: reason.map(str::to_string),
+        discard_retained_filesystem_reason,
         ..Default::default()
     }
 }
@@ -106,11 +105,16 @@ impl H {
             .execute(q, (state, reason, &self.id))
             .unwrap();
     }
-    async fn del(&self, reason: Option<&str>) -> Result<(), Status> {
+    fn exec(&self, sql: &str) {
         self.svc
-            .delete(internal_request(del_req(&self.id, true, reason)))
-            .await
-            .map(|_| ())
+            .db_conn()
+            .unwrap()
+            .execute(sql, [&self.id])
+            .unwrap();
+    }
+    async fn del(&self, reason: Option<&str>) -> Result<(), Status> {
+        let req = internal_request(del_req(&self.id, true, reason));
+        self.svc.delete(req).await.map(|_| ())
     }
     async fn stop(&self) -> Result<(), Status> {
         let (id, m) = (self.id.parse().unwrap(), db::CleanupCompletion::MarkStopped);
@@ -122,8 +126,10 @@ impl H {
             .map_err(CleanupAdmissionError::into_status)
     }
     async fn evict_err(&self, claim: EvictionClaim, u: Option<&str>) -> Status {
-        let r = self.svc.evict_local_sandbox(&self.id, claim, u).await;
-        r.unwrap_err()
+        self.svc
+            .evict_local_sandbox(&self.id, claim, u)
+            .await
+            .unwrap_err()
     }
 }
 
@@ -211,30 +217,36 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &HashSet::new()).unwrap());
     assert!(has_backup(&snaps).unwrap());
-    assert_eq!(
-        h.svc.snapshot_drain_hold(&h.id).unwrap(),
-        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
-    );
-    let upper = format!("{PREFIX}0193D1F4-6A2B-7C3D-8E4F-000000000001");
-    let lower = format!("{PREFIX}019a0000-0000-7000-8000-000000000001");
-    for (name, entry, ok) in [
+    let hold = h.svc.snapshot_drain_hold(&h.id).unwrap();
+    assert_eq!(hold, Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup));
+    let cases = [
         ("b1", PREFIX, false),
         ("b2", "d-operation-restore-upgrade-manual", false),
-        ("b3", upper.as_str(), false),
-        ("g1", lower.as_str(), true),
-    ] {
-        let root = h.cache.join(name);
-        fs::create_dir_all(root.join(entry)).unwrap();
-        assert_eq!(has_backup(&root).unwrap(), ok);
+        (
+            "b3",
+            "d-operation-restore-upgrade-0193D1F4-6A2B-7C3D-8E4F-000000000001",
+            false,
+        ),
+        (
+            "g1",
+            "d-operation-restore-upgrade-019a0000-0000-7000-8000-000000000001",
+            true,
+        ),
+    ];
+    for (n, e, ok) in cases {
+        fs::create_dir_all(h.cache.join(n).join(e)).unwrap();
+        assert_eq!(has_backup(&h.cache.join(n)).unwrap(), ok);
     }
-    let link = h.cache.join("symlink-snapshots");
-    symlink(&snaps, &link).unwrap();
-    assert!(!has_backup(&link).unwrap());
+    symlink(&snaps, h.cache.join("symlink-snapshots")).unwrap();
+    assert!(!has_backup(&h.cache.join("symlink-snapshots")).unwrap());
 
-    let st_req = internal_request(StateRequest {
-        sandbox_ids: vec![h.id.clone()],
-    });
-    let state = h.svc.state(st_req).await.unwrap();
+    let state = h
+        .svc
+        .state(internal_request(StateRequest {
+            sandbox_ids: vec![h.id.clone()],
+        }))
+        .await
+        .unwrap();
     assert!(client::response_supports_restore_upgrade_retention(
         state.metadata()
     ));
@@ -242,28 +254,22 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(fs::read(backup_dir.join("rootfs.ext4")).unwrap(), DISK);
     h.del(Some("operator verified recovery")).await.unwrap();
     assert!(h.svc.lookup_sandbox(&h.id).is_err());
-    let has_del = h
-        .cleanups
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.sandbox_id == h.id && !r.keep_filesystem);
-    assert!(has_del);
+    assert!(
+        h.cleanups
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.sandbox_id == h.id && !r.keep_filesystem)
+    );
 
     // Retained Failed row refuses Stop and ordinary Delete; malformed row still decodes narrowly.
     let (failed, failed_reason) = (H::new(), format!("{MARKER}: interrupted"));
     failed.seed("failed", Some(&failed_reason));
     fs::create_dir_all(failed.snaps().join("d-manual-unrecorded")).unwrap();
-    let uhold = failed.svc.snapshot_drain_hold(&failed.id).unwrap();
-    assert_eq!(uhold, Some(SnapshotDrainHold::UnrecordedUserSnapshots));
+    let hold = failed.svc.snapshot_drain_hold(&failed.id).unwrap();
+    assert_eq!(hold, Some(SnapshotDrainHold::UnrecordedUserSnapshots));
     assert!(is_retained(&failed.del(None).await.unwrap_err()));
-    let bad = "UPDATE sandboxes SET process_env_json='{\"bad\":1}', space_api_route_execution_generation=0 WHERE id=?1";
-    failed
-        .svc
-        .db_conn()
-        .unwrap()
-        .execute(bad, [&failed.id])
-        .unwrap();
+    failed.exec("UPDATE sandboxes SET process_env_json='{\"bad\":1}', space_api_route_execution_generation=0 WHERE id=?1");
     assert!(is_retained(&failed.stop().await.unwrap_err()));
     let q = "SELECT failure_reason FROM sandboxes WHERE id = ?1";
     let stored: Option<String> = failed
@@ -275,13 +281,7 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(stored.as_deref(), Some(failed_reason.as_str()));
     failed.seed("failed", Some("ordinary failure"));
     failed.stop().await.unwrap();
-    let fix = "UPDATE sandboxes SET process_env_json='{}', space_api_route_execution_generation=1 WHERE id=?1";
-    failed
-        .svc
-        .db_conn()
-        .unwrap()
-        .execute(fix, [&failed.id])
-        .unwrap();
+    failed.exec("UPDATE sandboxes SET process_env_json='{}', space_api_route_execution_generation=1 WHERE id=?1");
     failed.seed("failed", Some(&failed_reason));
     failed.del(Some("operator-discard")).await.unwrap();
 
@@ -290,9 +290,8 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     fs::create_dir_all(pending.snaps().parent().unwrap()).unwrap();
     fs::write(pending.snaps(), b"not-a-dir").unwrap();
     pending.seed("suspending", None);
-    assert!(client::is_suspend_publication_pending_status(
-        &pending.del(None).await.unwrap_err()
-    ));
+    let p_err = pending.del(None).await.unwrap_err();
+    assert!(client::is_suspend_publication_pending_status(&p_err));
     assert_eq!(
         pending.del(Some("op")).await.unwrap_err().code(),
         Code::FailedPrecondition
@@ -317,13 +316,13 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
 #[tokio::test]
 async fn single_connection_discard_refuses_redial_after_server_swap() {
     use tonic::service::interceptor::InterceptedService;
-    let spawn = |svc, sock: &Path, accepts: Arc<AtomicUsize>| {
+    let spawn = |svc, sock: &Path, acc: Arc<AtomicUsize>| {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let lis = UnixListenerStream::new(tokio::net::UnixListener::bind(sock).unwrap());
-        let inc = lis.map(move |c| {
-            accepts.fetch_add(1, SeqCst);
-            c
-        });
+        let inc =
+            UnixListenerStream::new(tokio::net::UnixListener::bind(sock).unwrap()).map(move |c| {
+                acc.fetch_add(1, SeqCst);
+                c
+            });
         let peer = pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None);
         let isvc = InterceptedService::new(
             SandboxManagerServer::new(svc),
@@ -355,13 +354,13 @@ async fn single_connection_discard_refuses_redial_after_server_swap() {
     let _ = stop_a.send(());
     task_a.await.unwrap().unwrap();
     let _ = fs::remove_file(&sock);
-    let (b, b_accepts) = (H::new(), Arc::new(AtomicUsize::new(0)));
-    let (stop_b, task_b) = spawn(b.svc.clone(), &sock, Arc::clone(&b_accepts));
+    let (b, b_acc) = (H::new(), Arc::new(AtomicUsize::new(0)));
+    let (stop_b, task_b) = spawn(b.svc.clone(), &sock, Arc::clone(&b_acc));
     let err = pinned
         .delete(del_req(&a.id, false, Some("op")))
         .await
         .unwrap_err();
-    assert_eq!((err.code(), b_accepts.load(SeqCst)), (Code::Unavailable, 0));
+    assert_eq!((err.code(), b_acc.load(SeqCst)), (Code::Unavailable, 0));
     b.seed("failed", Some(LEGACY_PUBLISH));
     let mut live = client::connect_single_connection_at(&sock).await.unwrap();
     let sbxs = live.state(st(&b.id)).await.unwrap().into_inner().sandboxes;
