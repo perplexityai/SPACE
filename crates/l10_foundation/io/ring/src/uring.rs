@@ -1,0 +1,171 @@
+// Ported from AgentENV storage/util/src/io_ring/uring.rs L1-14, L83-250, L502-509
+// at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
+// see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
+
+use io_uring::{IoUring, squeue::EntryMarker as SQEMarker};
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::os::fd::RawFd;
+use std::rc::Rc;
+
+use crate::error::Error;
+
+pub trait AsyncIoRingSQE: SQEMarker + Send + Sync + Sized + 'static {
+    fn user_data(self, user_data: u64) -> Self;
+}
+
+impl AsyncIoRingSQE for io_uring::squeue::Entry {
+    fn user_data(self, user_data: u64) -> Self {
+        self.user_data(user_data)
+    }
+}
+
+impl AsyncIoRingSQE for io_uring::squeue::Entry128 {
+    fn user_data(self, user_data: u64) -> Self {
+        self.user_data(user_data)
+    }
+}
+
+/// generic type `S`: [io_uring::squeue::Entry] or [io_uring::squeue::Entry128].
+pub struct AsyncIoRingBuilder<'a, S> {
+    nr_sparse_buffer: Option<usize>,
+    nr_sparse_file: Option<usize>,
+    fds: Option<&'a [RawFd]>,
+    sqe_entries: usize,
+    cqe_entries: usize,
+    _marker: PhantomData<S>,
+}
+
+impl<'a, S: AsyncIoRingSQE> Default for AsyncIoRingBuilder<'a, S> {
+    fn default() -> Self {
+        Self {
+            nr_sparse_buffer: None,
+            nr_sparse_file: None,
+            fds: None,
+            sqe_entries: 128,
+            cqe_entries: 128,
+            _marker: Default::default(),
+        }
+    }
+}
+
+impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    /// Register a sparse buffer (i.e., IORING_REGISTER_BUFFERS2)
+    /// during [build()](Self::build).
+    /// - `nr`: The number of the empty sparse buffer.
+    pub fn nr_sparse_buffer(mut self, nr: usize) -> Self {
+        self.nr_sparse_buffer = Some(nr);
+        self
+    }
+
+    /// Register these number of sparse file during [build()](Self::build).
+    /// - `nr`: The number of the empty sparse files.
+    ///
+    /// [build()](Self::build) accepts at most 8192. The kernel has a bound of
+    /// its own, which no test of this crate holds: Linux 6.12 refuses a table
+    /// larger than the soft open-files limit of the process with EMFILE.
+    pub fn nr_sparse_file(mut self, nr: usize) -> Self {
+        self.nr_sparse_file = Some(nr);
+        self
+    }
+
+    /// The `fds` will be register to io uring (i.e., IORING_REGISTER_FILES)
+    /// during [build()](Self::build).
+    ///
+    /// This is conflict with [nr_sparse_file](Self::nr_sparse_file). If you
+    /// set both, during build, it will failed.
+    pub fn set_fds(mut self, fds: &'a [RawFd]) -> Self {
+        self.fds = Some(fds);
+        self
+    }
+
+    /// [build()](Self::build) accepts at most 4096. Linux v6.12 has a bound of
+    /// its own, 32768 (IORING_MAX_ENTRIES, io_uring/io_uring.c:107).
+    pub fn sqe_entries(mut self, num: usize) -> Self {
+        self.sqe_entries = num;
+        self
+    }
+
+    /// [build()](Self::build) accepts at most 8192. Linux v6.12 has a bound of
+    /// its own, 65536 (IORING_MAX_CQ_ENTRIES, io_uring/io_uring.c:108).
+    pub fn cqe_entries(mut self, num: usize) -> Self {
+        self.cqe_entries = num;
+        self
+    }
+
+    /// Checks each value against its limit. It asks the kernel for nothing.
+    fn check(&self) -> Result<(), Error> {
+        let refused = if self.sqe_entries > 4096 {
+            "too much sqe entries"
+        } else if self.cqe_entries > 8192 {
+            "too much cqe entries"
+        } else if self.fds.is_some_and(|fds| fds.len() > 64) {
+            "try to register too much fds"
+        } else if self.nr_sparse_buffer.is_some_and(|nr| nr > 4096) {
+            "too large nr_sparse_buffer"
+        } else if self.nr_sparse_file.is_some_and(|nr| nr > 8192) {
+            "too large nr_sparse_file"
+        } else if self.nr_sparse_file.is_some() && self.fds.is_some() {
+            "cannot set both fds and nr_sparse_file"
+        } else {
+            return Ok(());
+        };
+        Err(Error::InvalidConfig(refused))
+    }
+
+    /// Create the io uring.
+    pub fn build(self) -> Result<AsyncIoRing<S>, Error> {
+        self.check()?;
+        // `check` has bounded each value, so no cast below loses a bit.
+        let ring = IoUring::builder()
+            .setup_coop_taskrun()
+            .setup_single_issuer()
+            .setup_cqsize(self.cqe_entries as u32)
+            .build(self.sqe_entries as u32)
+            .map_err(Error::kernel("create io uring"))?;
+        let submitter = ring.submitter();
+        if let Some(fds) = self.fds {
+            submitter
+                .register_files(fds)
+                .map_err(Error::kernel("register_files"))?;
+        }
+        if let Some(nr) = self.nr_sparse_buffer {
+            let registered = submitter.register_buffers_sparse(nr as u32);
+            registered.map_err(Error::kernel("register_buffers_sparse"))?;
+        }
+        if let Some(nr) = self.nr_sparse_file {
+            let registered = submitter.register_files_sparse(nr as u32);
+            registered.map_err(Error::kernel("register_files_sparse"))?;
+        }
+        Ok(AsyncIoRing {
+            ring: Rc::new(RefCell::new(ring)),
+        })
+    }
+}
+
+/// A wrapper for io uring, to be used in tokio async runtime.
+/// Currently, only one thread can hold this io uring.
+///
+/// It implements `Deref<Target=RefCell<IoUring>>`, so you can use it like
+/// a refcell-based IoUring.
+#[derive(Clone)]
+pub struct AsyncIoRing<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
+    pub ring: Rc<RefCell<IoUring<S>>>,
+}
+
+impl<S: AsyncIoRingSQE> Deref for AsyncIoRing<S> {
+    type Target = RefCell<IoUring<S>>;
+
+    fn deref(&self) -> &Self::Target {
+        self.ring.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests;

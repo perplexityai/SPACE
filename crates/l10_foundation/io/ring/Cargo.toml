@@ -4,11 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license.workspace = true
+license = "Apache-2.0 AND MIT"
 publish.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 # The carried upstream tests shuffle and draw ids from a seeded generator.

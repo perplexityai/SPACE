@@ -1,26 +1,43 @@
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/error.rs",
         "src/id_allocator.rs",
         "src/lib.rs",
+        "src/uring.rs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_io_ring",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
+    deps = select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring-0.7.17",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/error.rs",
         "src/id_allocator.rs",
         "src/id_allocator/tests.rs",
         "src/id_allocator/tests/carried.rs",
         "src/id_allocator/tests/port.rs",
         "src/lib.rs",
+        "src/uring.rs",
+        "src/uring/tests.rs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_io_ring",
@@ -29,5 +46,28 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:rand-0.10.2",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring-0.7.17",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "integration_real_ring",
+    srcs = ["tests/real_ring.rs"],
+    aliases = {
+        ":lib": "pplx_space_io_ring",
+    },
+    crate_features = ["default"],
+    crate_name = "real_ring",
+    crate_root = "tests/real_ring.rs",
+    edition = "2024",
+    tags = ["privileged-rbe"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
     ],
 )
