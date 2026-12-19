@@ -405,6 +405,7 @@ impl FacetKind {
                 node_id,
                 node_role,
                 scope,
+                progress,
                 sync_interval,
                 pass.sandbox_listing,
             )

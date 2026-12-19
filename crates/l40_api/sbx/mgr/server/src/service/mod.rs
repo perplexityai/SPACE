@@ -1,4 +1,5 @@
 mod environment_selection;
+mod guest_config;
 use pplx_space_accounts::NodeId;
 
 use std::collections::{BTreeMap, BTreeSet};

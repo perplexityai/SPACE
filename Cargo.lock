@@ -9272,6 +9272,7 @@ dependencies = [
  "pplx-space-grpc-rate-limiter",
  "pplx-space-grpc-server",
  "pplx-space-guest-capability",
+ "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-host-linux",
