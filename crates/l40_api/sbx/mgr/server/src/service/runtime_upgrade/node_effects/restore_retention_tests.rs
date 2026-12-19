@@ -61,13 +61,15 @@ impl H {
                 Ok(CleanupSandboxResponse::default())
             })
             .serve();
-        let opts = SandboxManagerServiceOptions {
-            node_manager: node.connector(),
-            create_cache_dir: Some(cache.clone()),
-            sandbox_runtime_live: Arc::new(|_| false),
-            ..SandboxManagerServiceOptions::for_test_in(tmp.path())
-        };
-        let svc = SandboxManagerService::new_with_options(conn, opts);
+        let svc = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node.connector(),
+                create_cache_dir: Some(cache.clone()),
+                sandbox_runtime_live: Arc::new(|_| false),
+                ..SandboxManagerServiceOptions::for_test_in(tmp.path())
+            },
+        );
         Self {
             _tmp: tmp,
             cache,
@@ -103,30 +105,22 @@ impl H {
     }
     fn begin(&self, kind: ActivationKind, attempt: AttemptId, armed: bool) -> EpisodeId {
         let db = self.svc.db_conn().unwrap();
-        let g = Some(ExecutionGeneration::new(1).unwrap());
+        let g = ExecutionGeneration::new(1).ok();
         let a = ActivationRouteAdmission {
             restore_upgrade: armed,
             ..Default::default()
         };
-        db::begin_activation_with_route_evidence(
-            &db,
-            &self.id,
-            SandboxState::Suspended,
-            kind,
-            g,
-            Some(attempt),
-            a,
-        )
-        .unwrap()
-        .unwrap()
-        .id
+        let s = SandboxState::Suspended;
+        db::begin_activation_with_route_evidence(&db, &self.id, s, kind, g, Some(attempt), a)
+            .unwrap()
+            .unwrap()
+            .id
     }
     fn quarantine(&self, ep: EpisodeId, code: ReasonCode, msg: &str) {
         let db = self.svc.db_conn().unwrap();
-        assert!(
-            db::request_and_quarantine_cleanup_episode_for_job(&db, &self.id, ep, code, msg, None)
-                .unwrap()
-        );
+        let ok =
+            db::request_and_quarantine_cleanup_episode_for_job(&db, &self.id, ep, code, msg, None);
+        assert!(ok.unwrap());
     }
     async fn state_hdr(&self, opt_in: bool) -> Result<bool, Status> {
         let mut req = internal_request(StateRequest {
@@ -135,17 +129,17 @@ impl H {
         if opt_in {
             client::request_retained_restore_upgrade_backup_inspection(&mut req);
         }
-        Ok(client::has_retained_restore_upgrade_backup(
-            self.svc.state(req).await?.metadata(),
-        ))
+        let resp = self.svc.state(req).await?;
+        Ok(client::has_retained_restore_upgrade_backup(resp.metadata()))
     }
     fn assert_retained(&self) {
         let r = self.row();
         assert_eq!(r.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
+        let p = client::RESTORE_UPGRADE_RETAINED_BACKUP;
         assert!(
             r.failure_reason
                 .as_deref()
-                .is_some_and(|s| s.starts_with(client::RESTORE_UPGRADE_RETAINED_BACKUP))
+                .is_some_and(|s| s.starts_with(p))
         );
     }
     fn disk_intact(dir: &Path) {
@@ -164,11 +158,8 @@ impl H {
         self.svc.delete(internal_request(req)).await.map(|_| ())
     }
     async fn evict_code(&self, claim: EvictionClaim) -> Code {
-        self.svc
-            .evict_local_sandbox(&self.id, claim, None)
-            .await
-            .unwrap_err()
-            .code()
+        let r = self.svc.evict_local_sandbox(&self.id, claim, None).await;
+        r.unwrap_err().code()
     }
     async fn admit_open_tx(&self) -> Result<CleanupAdmission, CleanupAdmissionError> {
         self.svc.db_conn().unwrap().execute_batch("BEGIN").unwrap();
@@ -195,15 +186,12 @@ impl H {
             immediate_kill: false,
             guest_flush: db::cleanup_jobs::GuestFlush::Unrequested,
         };
+        let disp = move || async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        };
         self.svc
-            .run_cleanup_after_persistence_failure_with_node_dispatch(
-                req,
-                adm,
-                move || async move {
-                    flag.store(true, Ordering::SeqCst);
-                    Ok(())
-                },
-            )
+            .run_cleanup_after_persistence_failure_with_node_dispatch(req, adm, disp)
             .await
             .unwrap_err()
     }
@@ -259,9 +247,8 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     let ran = Arc::new(AtomicBool::new(false));
     let err = fb.unpersisted_err(&adm, Arc::clone(&ran)).await;
     assert!(client::is_retained_filesystem_only_copy_status(&err) && !ran.load(Ordering::SeqCst));
-    let set_suspending =
-        "UPDATE sandboxes SET state = 'suspending', failure_reason = NULL WHERE id = ?1";
-    fb.exec(set_suspending, &fb.id);
+    let set_sus = "UPDATE sandboxes SET state = 'suspending', failure_reason = NULL WHERE id = ?1";
+    fb.exec(set_sus, &fb.id);
     let err = fb
         .unpersisted_err(&adm, Arc::new(AtomicBool::new(false)))
         .await;
@@ -345,7 +332,6 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     let marker = client::RESTORE_UPGRADE_RETAINED_BACKUP;
     let code = ReasonCode::ColdActivationInterrupted;
 
-    // Startup crash recovery retains backup and blocks eviction.
     let (h, attempt) = (H::new(), AttemptId::new());
     let (_, backup_dir) = h.backup(attempt);
     let ep = h.begin(ActivationKind::ColdStart, attempt, true);
@@ -356,11 +342,12 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
             .iter()
             .any(|t| t.sandbox_id.to_string() == h.id && t.cleanup_id == Some(ep))
     );
-    let db = h.svc.db_conn().unwrap();
-    db::complete_cleanup_episode_for_job(&db, &h.id, ep, None)
-        .unwrap()
-        .unwrap();
-    drop(db);
+    {
+        let db = h.svc.db_conn().unwrap();
+        db::complete_cleanup_episode_for_job(&db, &h.id, ep, None)
+            .unwrap()
+            .unwrap();
+    }
     assert_eq!(
         h.row().state,
         SandboxStatus::from(SandboxState::Quarantined)
@@ -386,6 +373,11 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     }
     h2.assert_retained();
 
+    let corrupt = |h: &H| {
+        let _ = std::fs::remove_dir_all(h.snaps());
+        std::fs::create_dir_all(h.snaps().parent().unwrap()).unwrap();
+        std::fs::write(h.snaps(), b"not-a-directory").unwrap();
+    };
     for (armed, expect_prefix) in [(true, true), (false, false)] {
         let h = H::new();
         let ep = h.begin(ActivationKind::ColdStart, AttemptId::new(), armed);
@@ -393,6 +385,13 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
         let reason = h.row().failure_reason.unwrap();
         assert_eq!(reason.starts_with(marker), expect_prefix, "{reason}");
         assert!(reason.contains(SUSPEND_CAPTURE_UNRESOLVED), "{reason}");
+        if !armed {
+            h.backup(AttemptId::new());
+            assert!(h.state_hdr(true).await.unwrap());
+        }
+        corrupt(&h);
+        assert_eq!(h.state_hdr(true).await.unwrap(), expect_prefix);
+        h.del(Some("operator-discard")).await.unwrap();
     }
     for s in ["", "; detail", ": detail"] {
         assert!(client::suspend_evidence_requires_retention(Some(&format!(
@@ -400,18 +399,13 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
         ))));
     }
 
-    // Unreadable snapshots dir: preserves SuspendPublicationPending, surfaces diagnostic on Safe
-    // ordinary delete, blocks Safe discard, and fails opt-in State inspection as Unavailable.
-    let corrupt = |h: &H| {
-        std::fs::create_dir_all(h.snaps().parent().unwrap()).unwrap();
-        std::fs::write(h.snaps(), b"not-a-directory").unwrap();
-    };
     let pending = H::new();
     corrupt(&pending);
     let q = "UPDATE sandboxes SET state = 'suspending', failure_reason = NULL WHERE id = ?1";
     pending.exec(q, &pending.id);
-    let perr = pending.del(None).await.unwrap_err();
-    assert!(client::is_suspend_publication_pending_status(&perr));
+    assert!(client::is_suspend_publication_pending_status(
+        &pending.del(None).await.unwrap_err()
+    ));
     assert_eq!(pending.del_code(Some("operator-discard")).await, fp);
 
     let safe = H::new();
@@ -419,11 +413,12 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     corrupt(&safe);
     let err = safe.del(None).await.unwrap_err();
     assert!(client::is_retained_filesystem_only_copy_status(&err));
+    let msg = err.message();
     assert!(
-        err.message()
-            .contains("cannot verify whether a restore-upgrade backup"),
+        msg.contains("cannot verify whether a restore-upgrade backup"),
         "{err}"
     );
+    assert!(!msg.contains(&safe.snaps().display().to_string()), "{err}");
     assert_eq!(safe.del_code(Some("operator-discard")).await, unav);
     assert_eq!(safe.state_hdr(true).await.unwrap_err().code(), unav);
 }

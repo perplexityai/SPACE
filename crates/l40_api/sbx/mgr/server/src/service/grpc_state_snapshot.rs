@@ -579,7 +579,7 @@ impl SandboxManagerService {
             enum DiscardSupport {
                 Ineligible,
                 ByReason,
-                CheckDisk,
+                CheckDisk { fail_on_error: bool },
             }
             let sandbox_id = single_id.clone();
             let support = self
@@ -587,22 +587,27 @@ impl SandboxManagerService {
                     let Ok(Some(row)) = crate::db::read::sandbox(db, &sandbox_id) else {
                         return Ok(DiscardSupport::Ineligible);
                     };
-                    if row.erase_safety()
-                        == crate::db::SandboxEraseSafety::SuspendPublicationPending
-                    {
-                        return Ok(DiscardSupport::Ineligible);
-                    }
-                    let held_by_restore_upgrade_reason = matches!(
-                        row.state.unowned(),
-                        Some(SandboxState::Quarantined | SandboxState::Failed)
-                    )
-                        && pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(
-                            row.failure_reason.as_deref(),
-                        );
-                    if held_by_restore_upgrade_reason {
-                        Ok(DiscardSupport::ByReason)
-                    } else {
-                        Ok(DiscardSupport::CheckDisk)
+                    match row.erase_safety() {
+                        crate::db::SandboxEraseSafety::SuspendPublicationPending => {
+                            Ok(DiscardSupport::Ineligible)
+                        }
+                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                            if pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(
+                                row.failure_reason.as_deref(),
+                            ) {
+                                Ok(DiscardSupport::ByReason)
+                            } else {
+                                // Legacy holds already pass CLI precheck via
+                                // failure_reason; report any readable backup
+                                // without failing State if snapshots/ is bad.
+                                Ok(DiscardSupport::CheckDisk {
+                                    fail_on_error: false,
+                                })
+                            }
+                        }
+                        crate::db::SandboxEraseSafety::Safe => Ok(DiscardSupport::CheckDisk {
+                            fail_on_error: true,
+                        }),
                     }
                 })
                 .await
@@ -610,22 +615,26 @@ impl SandboxManagerService {
             let mark_retained = match support {
                 DiscardSupport::Ineligible => false,
                 DiscardSupport::ByReason => true,
-                DiscardSupport::CheckDisk => {
+                DiscardSupport::CheckDisk { fail_on_error } => {
                     let snapshots_dir = self.cache_root().join(single_id).join("snapshots");
-                    tokio::task::spawn_blocking(move || {
+                    let probe = tokio::task::spawn_blocking(move || {
                         super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
                     })
                     .await
-                    .map_err(|error| {
-                        Status::unavailable(format!(
-                            "join restore-upgrade backup inspection for {single_id} failed: {error}"
-                        ))
-                    })?
-                    .map_err(|error| {
-                        Status::unavailable(format!(
-                            "inspect restore-upgrade backup for {single_id} failed: {error}"
-                        ))
-                    })?
+                    .map_err(|error| format!("join failed: {error}"))
+                    .and_then(|res| res.map_err(|error| error.to_string()));
+                    match probe {
+                        Ok(has_backup) => has_backup,
+                        Err(error) => {
+                            tracing::warn!(sandbox_id = %single_id, %error, "restore-upgrade backup inspection failed during state read");
+                            if fail_on_error {
+                                return Err(Status::unavailable(format!(
+                                    "cannot verify restore-upgrade backup retention for {single_id}"
+                                )));
+                            }
+                            false
+                        }
+                    }
                 }
             };
             if mark_retained {

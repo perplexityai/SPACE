@@ -127,31 +127,25 @@ pub(super) enum CleanupAdmissionError {
 
 impl CleanupAdmissionError {
     fn retained_episode(sandbox_id: SandboxId) -> Self {
-        let msg = format!(
-            "sandbox {sandbox_id} has an active restore-upgrade retention episode; recover or discard it"
-        );
-        Self::RetainedFilesystemOnlyCopy {
-            sandbox_id,
-            detail: Some(msg),
-        }
+        let detail = Some(format!(
+            "sandbox {sandbox_id} has an active restore-upgrade retention episode; wait for it to finish or recover before retrying"
+        ));
+        Self::RetainedFilesystemOnlyCopy { sandbox_id, detail }
     }
     fn retained_probe(sandbox_id: SandboxId, probe: &Result<bool, String>) -> Self {
-        let msg = match probe {
-            Err(e) => format!(
-                "sandbox {sandbox_id} cannot verify whether a restore-upgrade backup is retained on disk ({e}); refusing delete"
+        let detail = Some(match probe {
+            Err(_) => format!(
+                "sandbox {sandbox_id} cannot verify whether a restore-upgrade backup is retained on disk; refusing delete"
             ),
             Ok(_) => format!(
-                "sandbox {sandbox_id} has an unretired restore-upgrade backup on disk; recover or discard it"
+                "sandbox {sandbox_id} has an unretired restore-upgrade backup on disk; recover it or use an operator discard delete to erase the sandbox and its filesystem"
             ),
-        };
-        Self::RetainedFilesystemOnlyCopy {
-            sandbox_id,
-            detail: Some(msg),
-        }
+        });
+        Self::RetainedFilesystemOnlyCopy { sandbox_id, detail }
     }
     fn retained_row(sandbox_id: SandboxId, reason: Option<&str>) -> Self {
         let detail = pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(reason)
-            .then(|| format!("sandbox {sandbox_id} holds a retained restore-upgrade backup; recover or discard it"));
+            .then(|| format!("sandbox {sandbox_id} is marked with a restore-upgrade retention hold; inspect or recover its filesystem, or use an operator discard delete to erase the sandbox and its filesystem"));
         Self::RetainedFilesystemOnlyCopy { sandbox_id, detail }
     }
 
@@ -1524,8 +1518,11 @@ impl SandboxManagerService {
                         match &restore_upgrade_backup_probe {
                             Ok(has_backup) => *has_backup,
                             Err(detail) => {
+                                tracing::warn!(sandbox_id = %sandbox_id, %detail, "restore-upgrade backup probe failed during discard admission");
                                 return Err(CleanupAdmissionError::Status(Status::unavailable(
-                                    detail.clone(),
+                                    format!(
+                                        "sandbox {sandbox_id} cannot verify whether a restore-upgrade backup is retained on disk"
+                                    ),
                                 )));
                             }
                         }
@@ -3260,9 +3257,12 @@ impl SandboxManagerService {
                 }
                 if !matches!(restore_upgrade_backup_probe, Ok(false)) {
                     let msg = match &restore_upgrade_backup_probe {
-                        Err(detail) => format!(
-                            "sandbox {sandbox_id} cannot inspect restore-upgrade backups ({detail}); retain resources"
-                        ),
+                        Err(detail) => {
+                            tracing::warn!(sandbox_id, %detail, "restore-upgrade backup probe failed during unpersisted cleanup");
+                            format!(
+                                "sandbox {sandbox_id} cannot inspect restore-upgrade backups; retain resources"
+                            )
+                        }
                         _ => format!(
                             "sandbox {sandbox_id} has unretired restore-upgrade backup; retain resources"
                         ),
