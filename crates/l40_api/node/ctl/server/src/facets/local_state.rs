@@ -403,6 +403,9 @@ pub(super) fn published_sandbox_state(
         observed_network_policy_generation: policy.map_or(0, |policy| policy.applied_generation),
         observed_network_policy_source: policy.map_or(0, |policy| policy.applied_source),
         observed_network_policy_authority: policy.map_or(0, |policy| policy.authority),
+        observed_network_policy_ref: policy
+            .map(|policy| policy.applied_policy_ref.clone())
+            .unwrap_or_default(),
         auto_lifecycle_authority: sandbox.auto_lifecycle_authority,
         network_tx_bytes: sandbox.network_tx_bytes,
         network_rx_bytes: sandbox.network_rx_bytes,

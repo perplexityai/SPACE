@@ -161,3 +161,124 @@ fn a_rule_bearing_policy_is_refused_to_a_reader_that_cant_carry_references() {
         .expect_err("an unguarded reader can't be given forward rules");
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
 }
+
+/// Once references are emitted, a cluster-authority report naming other
+/// content at the expected generation isn't recorded: it would show the
+/// cluster's policy as applied. A report naming another generation is, so
+/// the status shows it stale. A report without a reference, a sandbox the
+/// cluster names none for and a local-authority report are recorded as
+/// before references.
+#[test]
+fn an_applied_report_is_recorded_unless_it_names_other_content_at_the_expected_generation() {
+    use GuardedClusterPolicyWrites::{Emit, Off};
+    use PolicyAuthority::{Cluster, Local};
+    let reference = |generation, policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Sandbox,
+            "00000000-0000-0000-0000-000000000007",
+            generation,
+            network_policy_hash(policy),
+        )
+        .unwrap()
+    };
+    let expected = reference(3, &NetworkPolicyV1::allow_all());
+    let same = expected.to_string();
+    let other_content = reference(3, &NetworkPolicyV1::deny_all()).to_string();
+    let other_generation = reference(2, &NetworkPolicyV1::allow_all()).to_string();
+    let local_template = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Template,
+        "refs-base",
+        network_policy_hash(&NetworkPolicyV1::allow_all()),
+    )
+    .unwrap()
+    .to_string();
+    let cases = [
+        (
+            "the expected reference",
+            Emit,
+            Some(Cluster),
+            same.as_str(),
+            Some(&expected),
+            true,
+        ),
+        (
+            "other content at that generation",
+            Emit,
+            Some(Cluster),
+            &other_content,
+            Some(&expected),
+            false,
+        ),
+        (
+            "another generation",
+            Emit,
+            Some(Cluster),
+            &other_generation,
+            Some(&expected),
+            true,
+        ),
+        (
+            "a local reference under cluster authority",
+            Emit,
+            Some(Cluster),
+            &local_template,
+            Some(&expected),
+            false,
+        ),
+        (
+            "an unparsable reference",
+            Emit,
+            Some(Cluster),
+            "not a reference",
+            Some(&expected),
+            false,
+        ),
+        (
+            "no reference",
+            Emit,
+            Some(Cluster),
+            "",
+            Some(&expected),
+            true,
+        ),
+        (
+            "none expected",
+            Emit,
+            Some(Cluster),
+            &other_content,
+            None,
+            true,
+        ),
+        (
+            "a local-authority report",
+            Emit,
+            Some(Local),
+            &other_content,
+            Some(&expected),
+            true,
+        ),
+        (
+            "a report without an authority",
+            Emit,
+            None,
+            &other_content,
+            Some(&expected),
+            true,
+        ),
+        (
+            "the setting off",
+            Off,
+            Some(Cluster),
+            &other_content,
+            Some(&expected),
+            true,
+        ),
+    ];
+    for (case, writes, authority, published, expected, recordable) in cases {
+        assert_eq!(
+            applied_report_is_recordable(writes, authority, published, expected),
+            recordable,
+            "{case}"
+        );
+    }
+}
