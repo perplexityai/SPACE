@@ -53,22 +53,30 @@ fn bound_sandbox(state: SandboxLifecycleState) -> BoundSandbox {
 }
 
 #[test]
-fn space_states_reach_the_gateway_as_the_matching_phase() {
+fn every_space_state_reaches_the_gateway_as_the_matching_phase() {
     use SandboxLifecycleState as State;
-    for (state, expected) in [
-        (State::Creating, Phase::Provisioning),
-        (State::Starting, Phase::Provisioning),
-        (State::Restoring, Phase::Provisioning),
-        // A running VM is not Ready: nothing has confirmed its policy.
-        (State::Running, Phase::Provisioning),
-        (State::Other("warming".to_owned()), Phase::Provisioning),
-        (State::Failed, Phase::Error),
-        (State::Stopped, Phase::Error),
-        (State::Paused, Phase::Error),
-        (State::Suspending, Phase::Error),
-        (State::Suspended, Phase::Error),
-        (State::Deleting, Phase::Deleting),
-    ] {
+    let states = State::ALL
+        .iter()
+        .cloned()
+        .chain([State::Other("warming".to_owned())]);
+    for state in states {
+        let expected = match &state {
+            State::Creating
+            | State::Starting
+            | State::Resuming
+            | State::Restoring
+            | State::Migrating => Phase::Provisioning,
+            // A running VM is not Ready: nothing has confirmed its policy.
+            State::Running | State::Other(_) => Phase::Provisioning,
+            State::Failed
+            | State::Stopping
+            | State::Stopped
+            | State::Pausing
+            | State::Paused
+            | State::Suspending
+            | State::Suspended => Phase::Error,
+            State::Deleting | State::Deleted => Phase::Deleting,
+        };
         let status = driver_sandbox(&bound_sandbox(state.clone()))
             .status
             .unwrap();

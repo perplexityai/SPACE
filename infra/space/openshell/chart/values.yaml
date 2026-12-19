@@ -29,11 +29,15 @@ driver:
     repository: space-openshell-driver
     tag: local
     pullPolicy: IfNotPresent
-  # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required.
+  # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required. The
+  # driver sends the token on every request: use an https:// URL unless the
+  # API is reached over the cluster network.
   spaceApiEndpoint: ""
   # Secret key holding the SPACE API bearer token (SPACE_API_TOKEN). Required.
   # The driver creates, lists and deletes sandboxes as this token's
-  # organization, and recognizes its own sandboxes by their metadata.
+  # organization, and recognizes its own sandboxes by their metadata. Give
+  # the driver an organization of its own: anyone who can create sandboxes
+  # there can write that metadata.
   spaceApiToken:
     existingSecret:
       name: ""

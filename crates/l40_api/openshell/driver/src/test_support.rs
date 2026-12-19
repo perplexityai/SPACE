@@ -13,13 +13,15 @@ use time::OffsetDateTime;
 use crate::binding::{Binding, OpenShellSandboxId, SandboxOwner};
 use crate::space_api::{SpaceApi, SpaceApiError};
 
-/// A binding for `sandbox_id` named `agent-box` in workspace `team-a`.
+/// A binding for `sandbox_id` named `agent-box` in workspace `team-a`,
+/// created from the template `seed`.
 pub(crate) fn binding(sandbox_id: &str, owner: &str) -> Binding {
     Binding::new(
         OpenShellSandboxId::parse(sandbox_id).unwrap(),
         "agent-box",
         "team-a",
         SandboxOwner::parse(owner).unwrap(),
+        "seed".parse().unwrap(),
     )
     .unwrap()
 }
@@ -55,11 +57,15 @@ struct State {
     held_deletes: Vec<(OperationId, PublicSandboxId)>,
     /// Pages a listing may still return before it fails.
     list_pages_before_failure: Option<usize>,
+    /// Listings started, counted by their first page.
+    listings: usize,
+    stalled: bool,
 }
 
 /// Behaves like the SPACE control plane for the calls the driver makes:
 /// idempotency-key replay, create operations that settle after acceptance,
-/// cursor paging and deletes that leave nothing readable.
+/// cursor paging, deletes that leave nothing readable and deletes that cancel
+/// an accepted create.
 #[derive(Debug, Clone)]
 pub(crate) struct FakeSpace(Arc<Mutex<State>>);
 
@@ -80,6 +86,8 @@ impl FakeSpace {
             hold_deletes: false,
             held_deletes: Vec::new(),
             list_pages_before_failure: None,
+            listings: 0,
+            stalled: false,
         })))
     }
 
@@ -119,6 +127,35 @@ impl FakeSpace {
                 Mutation::Delete { .. } => None,
             })
             .collect()
+    }
+
+    /// How many listings the driver has started.
+    pub(crate) fn listings(&self) -> usize {
+        self.state().listings
+    }
+
+    /// Makes reads never answer, as a control plane that accepts the request
+    /// and goes quiet does.
+    pub(crate) fn stall_reads(&self) {
+        self.state().stalled = true;
+    }
+
+    async fn stall_if_asked(&self) {
+        let stalled = self.state().stalled;
+        if stalled {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Replaces a sandbox's metadata without going through the driver.
+    pub(crate) fn set_metadata(&self, id: PublicSandboxId, metadata: PublicSandboxMetadata) {
+        let mut state = self.state();
+        let sandbox = state
+            .sandboxes
+            .iter_mut()
+            .find(|sandbox| sandbox.id == id)
+            .expect("sandbox exists");
+        sandbox.metadata = metadata;
     }
 
     /// Makes every call fail the way an unreachable control plane does.
@@ -358,6 +395,7 @@ impl SpaceApi for FakeSpace {
         &self,
         id: PublicSandboxId,
     ) -> Result<Option<PublicSandbox>, SpaceApiError> {
+        self.stall_if_asked().await;
         let state = self.state();
         state.check_available()?;
         Ok(state
@@ -371,7 +409,11 @@ impl SpaceApi for FakeSpace {
         &self,
         cursor: Option<&PageCursor>,
     ) -> Result<PublicPage<PublicSandbox>, SpaceApiError> {
+        self.stall_if_asked().await;
         let mut state = self.state();
+        if cursor.is_none() {
+            state.listings += 1;
+        }
         state.check_available()?;
         match state.list_pages_before_failure.as_mut() {
             Some(0) => return Err(refused(503, PublicErrorCode::ServiceUnavailable, true)),
@@ -402,10 +444,26 @@ impl SpaceApi for FakeSpace {
         if let Some(replayed) = state.replay(key, &fingerprint) {
             return replayed.map(Some);
         }
-        if !state.sandboxes.iter().any(|sandbox| sandbox.id == id) {
+        let held_create = state
+            .held_creates
+            .iter()
+            .position(|(_, sandbox)| sandbox.id == id);
+        if held_create.is_none() && !state.sandboxes.iter().any(|sandbox| sandbox.id == id) {
             return Ok(None);
         }
-        let operation_id = if state.failing_deletes > 0 {
+        let operation_id = if let Some(held_create) = held_create {
+            // A SPACE delete cancels, or waits for, an accepted create that has
+            // not finished. This one cancels.
+            let (create_operation, _) = state.held_creates.remove(held_create);
+            if let Some(operation) = state.operations.get_mut(&create_operation) {
+                operation.state = OperationState::Canceled;
+            }
+            state.new_operation(
+                OperationKind::DeleteSandbox,
+                OperationState::Succeeded,
+                None,
+            )
+        } else if state.failing_deletes > 0 {
             state.failing_deletes -= 1;
             state.new_operation(
                 OperationKind::DeleteSandbox,
@@ -440,6 +498,7 @@ impl SpaceApi for FakeSpace {
     }
 
     async fn get_operation(&self, id: OperationId) -> Result<PublicOperationRecord, SpaceApiError> {
+        self.stall_if_asked().await;
         let state = self.state();
         state.check_available()?;
         state

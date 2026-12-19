@@ -67,7 +67,14 @@ impl SpaceApiError {
         match self {
             Self::Transport(_) => true,
             Self::Refused { retryable, .. } => *retryable,
-            Self::UnreadableResponse { status, .. } => *status >= 500,
+            // Without SPACE's envelope the status is all there is: a server
+            // error, or an intermediary asking the caller to slow down or try
+            // again.
+            Self::UnreadableResponse { status, .. } => {
+                *status >= 500
+                    || *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
+                    || *status == StatusCode::REQUEST_TIMEOUT.as_u16()
+            }
         }
     }
 }

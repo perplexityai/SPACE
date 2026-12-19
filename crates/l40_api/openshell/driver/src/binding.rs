@@ -10,6 +10,7 @@ use std::fmt;
 use pplx_space_public_api::{
     PublicSandbox, PublicSandboxId, PublicSandboxMetadata, PublicSandboxMetadataValue,
 };
+use pplx_space_template_model::TemplateReference;
 
 /// Metadata key holding the OpenShell sandbox ID. Its presence marks a SPACE
 /// sandbox as created by this driver.
@@ -20,6 +21,8 @@ pub const SANDBOX_NAME_KEY: &str = "openshell.sandbox_name";
 pub const WORKSPACE_KEY: &str = "openshell.workspace";
 /// Metadata key holding the user the sandbox was created for.
 pub const OWNER_KEY: &str = "openshell.owner";
+/// Metadata key holding the SPACE template the sandbox was requested from.
+pub const TEMPLATE_KEY: &str = "openshell.template";
 
 /// Longest accepted OpenShell sandbox ID. Keeps the ID inside one SPACE
 /// metadata value and inside an idempotency key.
@@ -42,6 +45,8 @@ pub enum BindingError {
     InvalidText { field: &'static str },
     #[error("SPACE sandbox metadata has no string value for {key}")]
     MissingMetadata { key: &'static str },
+    #[error("SPACE sandbox metadata {TEMPLATE_KEY} is not a SPACE template reference")]
+    InvalidTemplateMetadata,
 }
 
 /// The ID the OpenShell Gateway assigned to a sandbox.
@@ -102,7 +107,9 @@ fn bounded_text(raw: &str) -> Option<String> {
     (raw.len() <= MAX_TEXT_BYTES && !raw.contains(char::is_control)).then(|| raw.to_owned())
 }
 
-/// What OpenShell knows a sandbox by, recorded on the SPACE sandbox.
+/// What OpenShell asked for under one sandbox ID, recorded on the SPACE
+/// sandbox. Two requests for the same ID are the same request only when their
+/// bindings are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub sandbox_id: OpenShellSandboxId,
@@ -110,6 +117,8 @@ pub struct Binding {
     pub name: String,
     pub workspace: String,
     pub owner: SandboxOwner,
+    /// The SPACE template the sandbox is created from.
+    pub template: TemplateReference,
 }
 
 impl Binding {
@@ -118,6 +127,7 @@ impl Binding {
         name: &str,
         workspace: &str,
         owner: SandboxOwner,
+        template: TemplateReference,
     ) -> Result<Self, BindingError> {
         Ok(Self {
             sandbox_id,
@@ -125,6 +135,7 @@ impl Binding {
             workspace: bounded_text(workspace)
                 .ok_or(BindingError::InvalidText { field: "workspace" })?,
             owner,
+            template,
         })
     }
 
@@ -132,18 +143,14 @@ impl Binding {
     #[must_use]
     pub fn to_metadata(&self) -> PublicSandboxMetadata {
         [
-            (SANDBOX_ID_KEY, self.sandbox_id.as_str()),
-            (SANDBOX_NAME_KEY, self.name.as_str()),
-            (WORKSPACE_KEY, self.workspace.as_str()),
-            (OWNER_KEY, self.owner.as_str()),
+            (SANDBOX_ID_KEY, self.sandbox_id.as_str().to_owned()),
+            (SANDBOX_NAME_KEY, self.name.clone()),
+            (WORKSPACE_KEY, self.workspace.clone()),
+            (OWNER_KEY, self.owner.as_str().to_owned()),
+            (TEMPLATE_KEY, self.template.to_string()),
         ]
         .into_iter()
-        .map(|(key, value)| {
-            (
-                key.to_owned(),
-                PublicSandboxMetadataValue::String(value.to_owned()),
-            )
-        })
+        .map(|(key, value)| (key.to_owned(), PublicSandboxMetadataValue::String(value)))
         .collect()
     }
 
@@ -162,6 +169,9 @@ impl Binding {
             text(SANDBOX_NAME_KEY)?,
             text(WORKSPACE_KEY)?,
             SandboxOwner::parse(text(OWNER_KEY)?)?,
+            text(TEMPLATE_KEY)?
+                .parse()
+                .map_err(|_| BindingError::InvalidTemplateMetadata)?,
         )
         .map(Some)
     }
