@@ -25,7 +25,7 @@ fn snapshot_artifacts_materialized(
         .all(|artifact| dir.join(artifact.local_name).exists())
 }
 
-pub(super) fn local_suspend_snapshot_materialized(
+pub(in crate::service) fn local_suspend_snapshot_materialized(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
 ) -> bool {
