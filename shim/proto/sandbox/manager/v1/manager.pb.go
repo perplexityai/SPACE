@@ -5532,7 +5532,7 @@ func (x *MissingDiskUsageId) GetReason() MissingDiskUsageReason {
 
 type GetDiskUsageResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	UsageBytes    map[string]uint64      `protobuf:"bytes,1,rep,name=usage_bytes,json=usageBytes,proto3" json:"usage_bytes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // sandbox_id -> instance referenced bytes
+	UsageBytes    map[string]uint64      `protobuf:"bytes,1,rep,name=usage_bytes,json=usageBytes,proto3" json:"usage_bytes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // sandbox_id -> estimated bytes the sandbox wrote since its cache root was created, held by its instance
 	MissingIds    []*MissingDiskUsageId  `protobuf:"bytes,2,rep,name=missing_ids,json=missingIds,proto3" json:"missing_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -203,6 +203,25 @@ fn classify_disk_metric_targets_enumerates_nodes_past_4096_targets() {
 }
 
 #[test]
+fn written_since_uses_the_sandbox_root_only_under_the_sandbox_cache() {
+    let sandbox_cache = Path::new("/cache/sandboxes");
+    let sandbox_root = sandbox_cache.join("018f6d8d-0000-7000-8000-000000000001");
+    for artifact in ["instance", "snapshot"] {
+        let path = sandbox_root.join(artifact);
+        assert!(matches!(
+            written_since(&path, sandbox_cache),
+            WrittenSince::OwnerCreation(owner) if owner == sandbox_root
+        ));
+        // Template names are free-form, so a template can be called `instance`.
+        let template = Path::new("/cache/templates").join(artifact);
+        assert!(matches!(
+            written_since(&template, sandbox_cache),
+            WrittenSince::Always
+        ));
+    }
+}
+
+#[test]
 fn build_snapshot_sums_successful_measurements_only() {
     let targets = DiskMetricTargets {
         templates: vec!["/space/cache/t1".to_string(), "/space/cache/t2".to_string()],
@@ -217,17 +236,12 @@ fn build_snapshot_sums_successful_measurements_only() {
     measurement.record_usage("/space/cache/t1".to_string(), 10);
     measurement.record_usage("/space/cache/s1/snapshot".to_string(), 20);
     measurement.record_usage("/space/cache/s2/instance".to_string(), 30);
-    measurement.record_usage(
-        "/space/cache/s1/snapshots/d-1m-20260615T010203Z".to_string(),
-        40,
-    );
 
     let snapshot = build_snapshot(&targets, &measurement);
 
     assert_eq!(snapshot.templates_bytes, 10);
     assert_eq!(snapshot.snapshotted_sandbox_bytes, 20);
     assert_eq!(snapshot.active_sandbox_bytes, 30);
-    assert_eq!(snapshot.btrfs_snapshot_bytes, 40);
     assert_eq!(snapshot.template_count, 2);
     assert_eq!(snapshot.snapshotted_sandbox_count, 1);
     assert_eq!(snapshot.active_sandbox_count, 1);
@@ -235,14 +249,13 @@ fn build_snapshot_sums_successful_measurements_only() {
     assert_eq!(
         snapshot.measurement_counts,
         MeasurementCounts {
-            success_count: 4,
+            success_count: 3,
             missing_count: 0,
             error_count: 0,
             ..Default::default()
         }
     );
     assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::Template));
-    assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::BtrfsSnapshot));
 }
 
 #[test]
@@ -258,18 +271,16 @@ fn build_snapshot_tracks_failed_and_missing_measurements() {
     measurement.record_error("/space/cache/t2".to_string());
     measurement.record_missing("/space/cache/s1/snapshot".to_string());
     measurement.record_usage("/space/cache/s2/instance".to_string(), 30);
-    measurement.record_usage("/space/cache/s1/snapshots/snap-1".to_string(), 40);
 
     let snapshot = build_snapshot(&targets, &measurement);
 
     assert_eq!(snapshot.templates_bytes, 10);
     assert_eq!(snapshot.snapshotted_sandbox_bytes, 0);
     assert_eq!(snapshot.active_sandbox_bytes, 30);
-    assert_eq!(snapshot.btrfs_snapshot_bytes, 40);
     assert_eq!(
         snapshot.measurement_counts,
         MeasurementCounts {
-            success_count: 3,
+            success_count: 2,
             missing_count: 1,
             error_count: 1,
             ..Default::default()
@@ -300,7 +311,6 @@ fn build_snapshot_tracks_failed_and_missing_measurements() {
     assert!(!snapshot.should_emit_byte_gauge(DiskUsageCategory::Template));
     assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::SuspendCheckpoint));
     assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::ActiveInstance));
-    assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::BtrfsSnapshot));
 }
 
 #[test]
@@ -319,14 +329,13 @@ fn build_snapshot_counts_deadline_skips_apart_from_probe_errors() {
         DiskMeasurementOutcome::Unmeasured,
     );
     measurement.record_usage("/space/cache/s2/instance".to_string(), 30);
-    measurement.record_usage("/space/cache/s1/snapshots/snap-1".to_string(), 40);
 
     let snapshot = build_snapshot(&targets, &measurement);
 
     assert_eq!(
         snapshot.measurement_counts,
         MeasurementCounts {
-            success_count: 3,
+            success_count: 2,
             missing_count: 0,
             error_count: 1,
             unmeasured_count: 1,
@@ -357,7 +366,6 @@ fn build_snapshot_counts_deadline_skips_apart_from_probe_errors() {
     assert!(!snapshot.should_emit_byte_gauge(DiskUsageCategory::Template));
     assert!(!snapshot.should_emit_byte_gauge(DiskUsageCategory::SuspendCheckpoint));
     assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::ActiveInstance));
-    assert!(snapshot.should_emit_byte_gauge(DiskUsageCategory::BtrfsSnapshot));
 }
 
 #[tokio::test(start_paused = true)]
@@ -413,8 +421,8 @@ async fn measurement_budget_continues_past_slow_prefix_across_ticks() {
                 Err("slow failed probe".into())
             } else {
                 Ok(Some(super::super::disk::BtrfsDiskUsage {
-                    exclusive_bytes: 1,
-                    total_bytes: 1,
+                    written_bytes: Some(1),
+                    allocated_bytes: 1,
                 }))
             }
         })
@@ -475,15 +483,13 @@ fn build_disk_usage_diagnostic_selects_bounded_top_consumers() {
         (format!("/space/cache/{sandbox_c}/snapshot"), 80),
         (format!("/space/cache/{sandbox_a}/instance"), 95),
         (format!("/space/cache/{sandbox_d}/instance"), 60),
-        (format!("/space/cache/{sandbox_b}/snapshots/snap-1"), 90),
-        (format!("/space/cache/{sandbox_a}/snapshots/snap-2"), 70),
     ];
     let mut measurement = DiskMeasurementReport::default();
-    for (path, exclusive_bytes) in usage_bytes {
-        measurement.record_usage(path, exclusive_bytes);
+    for (path, written_bytes) in usage_bytes {
+        measurement.record_usage(path, written_bytes);
     }
 
-    let diagnostic = build_disk_usage_diagnostic(&targets, &measurement, 7, 1);
+    let diagnostic = build_disk_usage_diagnostic(&targets, &measurement, 5, 1);
 
     assert_eq!(
         diagnostic.top_consumers,
@@ -491,37 +497,27 @@ fn build_disk_usage_diagnostic_selects_bounded_top_consumers() {
             DiskUsageDiagnosticEntry {
                 category: DiskUsageCategory::Template,
                 identifier: "template-b".to_string(),
-                exclusive_bytes: 100,
+                written_bytes: 100,
             },
             DiskUsageDiagnosticEntry {
                 category: DiskUsageCategory::ActiveInstance,
                 identifier: sandbox_a.to_string(),
-                exclusive_bytes: 95,
-            },
-            DiskUsageDiagnosticEntry {
-                category: DiskUsageCategory::BtrfsSnapshot,
-                identifier: format!("{sandbox_b}/snap-1"),
-                exclusive_bytes: 90,
+                written_bytes: 95,
             },
             DiskUsageDiagnosticEntry {
                 category: DiskUsageCategory::SuspendCheckpoint,
                 identifier: sandbox_a.to_string(),
-                exclusive_bytes: 80,
+                written_bytes: 80,
             },
             DiskUsageDiagnosticEntry {
                 category: DiskUsageCategory::SuspendCheckpoint,
                 identifier: sandbox_c.to_string(),
-                exclusive_bytes: 80,
+                written_bytes: 80,
             },
             DiskUsageDiagnosticEntry {
                 category: DiskUsageCategory::Template,
                 identifier: "template-a".to_string(),
-                exclusive_bytes: 70,
-            },
-            DiskUsageDiagnosticEntry {
-                category: DiskUsageCategory::BtrfsSnapshot,
-                identifier: format!("{sandbox_a}/snap-2"),
-                exclusive_bytes: 70,
+                written_bytes: 70,
             },
         ]
     );
@@ -532,7 +528,7 @@ fn build_disk_usage_diagnostic_selects_bounded_top_consumers() {
         Some(&vec![DiskUsageDiagnosticEntry {
             category: DiskUsageCategory::Template,
             identifier: "template-b".to_string(),
-            exclusive_bytes: 100,
+            written_bytes: 100,
         }])
     );
     assert_eq!(
@@ -542,17 +538,7 @@ fn build_disk_usage_diagnostic_selects_bounded_top_consumers() {
         Some(&vec![DiskUsageDiagnosticEntry {
             category: DiskUsageCategory::SuspendCheckpoint,
             identifier: sandbox_a.to_string(),
-            exclusive_bytes: 80,
-        }])
-    );
-    assert_eq!(
-        diagnostic
-            .top_consumers_by_category
-            .get(&DiskUsageCategory::BtrfsSnapshot),
-        Some(&vec![DiskUsageDiagnosticEntry {
-            category: DiskUsageCategory::BtrfsSnapshot,
-            identifier: format!("{sandbox_b}/snap-1"),
-            exclusive_bytes: 90,
+            written_bytes: 80,
         }])
     );
     assert_eq!(
@@ -562,7 +548,7 @@ fn build_disk_usage_diagnostic_selects_bounded_top_consumers() {
         Some(&vec![DiskUsageDiagnosticEntry {
             category: DiskUsageCategory::ActiveInstance,
             identifier: sandbox_a.to_string(),
-            exclusive_bytes: 95,
+            written_bytes: 95,
         }])
     );
 }

@@ -202,8 +202,10 @@ fn measure_snapshots(
             name: name.to_owned(),
             tier: tier.to_owned(),
             timestamp: timestamp.to_owned(),
-            exclusive_bytes: usage.as_ref().map(|usage| usage.exclusive_bytes),
-            referenced_bytes: usage.map(|usage| usage.total_bytes),
+            // Exclusivity needs the back-reference walk this measurement
+            // avoids.
+            exclusive_bytes: None,
+            referenced_bytes: usage.map(|usage| usage.allocated_bytes),
         });
     }
     snapshots.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1290,7 +1292,7 @@ impl NodeManagerService {
                     snapshots: measure_snapshots(
                         paths,
                         measurement_budget.saturating_sub(elapsed),
-                        btrfs_du_exclusive,
+                        |path, budget| btrfs_extent_usage(path, WrittenSince::Unmeasured, budget),
                     ),
                     next_page_token,
                 })
