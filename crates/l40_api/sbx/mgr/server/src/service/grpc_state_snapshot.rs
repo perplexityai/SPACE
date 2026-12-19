@@ -584,7 +584,9 @@ impl SandboxManagerService {
             let sandbox_id = single_id.clone();
             let support = self
                 .storage(move |db| {
-                    let Ok(Some(row)) = crate::db::read::sandbox(db, &sandbox_id) else {
+                    let Some(row) = crate::db::read::sandbox(db, &sandbox_id)
+                        .map_err(|error| Status::internal(error.to_string()))?
+                    else {
                         return Ok(DiscardSupport::Ineligible);
                     };
                     match row.erase_safety() {
@@ -611,7 +613,12 @@ impl SandboxManagerService {
                     }
                 })
                 .await
-                .unwrap_or(DiscardSupport::Ineligible);
+                .map_err(|error| {
+                    tracing::warn!(sandbox_id = %single_id, %error, "restore-upgrade retention state read failed");
+                    Status::unavailable(format!(
+                        "cannot verify restore-upgrade backup retention for {single_id}"
+                    ))
+                })?;
             let mark_retained = match support {
                 DiscardSupport::Ineligible => false,
                 DiscardSupport::ByReason => true,
