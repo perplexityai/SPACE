@@ -3,9 +3,7 @@
 //! ordinary vs operator discard delete.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,25 +24,17 @@ use crate::db::{
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::proto::{DeleteRequest, StateRequest};
 use crate::service::activation_support::internal_request;
-use crate::service::cleanup::{CleanupAdmission, CleanupAdmissionError, SynchronousCleanupRequest};
-use crate::service::drain;
+use crate::service::cleanup::{CleanupAdmission, CleanupAdmissionError};
 use crate::service::eviction::{
     EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX, SnapshotDrainHold,
     has_unretired_restore_upgrade_backup, is_unrecorded_user_snapshot,
 };
 use crate::service::recovery::CleanupRecoveryAuthority;
 use crate::service::start_support::ActivationCleanupGuard;
-use crate::service::storage;
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
 use crate::state::{SandboxState, SandboxStatus};
 
 const DISK_BYTES: &[u8] = b"e0-plaintext-rootfs-contents-v0";
-
-async fn fast<T>(f: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_millis(200), f)
-        .await
-        .unwrap()
-}
 
 fn assert_msg(err: &Status, sub: &str) {
     assert!(err.message().contains(sub), "{err}");
@@ -245,15 +235,6 @@ impl H {
             .unwrap();
         r
     }
-    fn take_all(sem: &Arc<tokio::sync::Semaphore>, n: usize) -> tokio::sync::OwnedSemaphorePermit {
-        sem.clone().try_acquire_many_owned(n as u32).unwrap()
-    }
-    fn saturate_probes(&self) -> tokio::sync::OwnedSemaphorePermit {
-        Self::take_all(
-            &self.svc.snapshot_probe_io,
-            storage::SNAPSHOT_PROBE_IO_CONCURRENCY,
-        )
-    }
     async fn reclaim_guard(
         &self,
         snaps: PathBuf,
@@ -274,29 +255,6 @@ impl H {
                 .iter()
                 .any(|r| r.sandbox_id == self.id && !r.keep_filesystem)
         );
-    }
-    fn lock_writer(&self, method: &'static str) -> Result<drain::StateWriterLease, Status> {
-        drain::acquire_state_writer(&self.svc.drain_state, method)
-    }
-    async fn unpersisted_err(&self, adm: &CleanupAdmission, flag: Arc<AtomicBool>) -> Status {
-        let req = SynchronousCleanupRequest {
-            sandbox_id: &self.id,
-            uuid8: &self.id,
-            keep_filesystem: false,
-            context: "unpersisted delete test",
-            completion: CleanupCompletion::DeleteRow,
-            published_artifact: None,
-            immediate_kill: false,
-            guest_flush: db::cleanup_jobs::GuestFlush::Unrequested,
-        };
-        let disp = move || async move {
-            flag.store(true, Ordering::SeqCst);
-            Ok(())
-        };
-        self.svc
-            .run_cleanup_after_persistence_failure_with_node_dispatch(req, adm, disp)
-            .await
-            .unwrap_err()
     }
 }
 
@@ -340,46 +298,29 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     h.del_retained().await;
     H::disk_intact(&backup_dir);
 
-    // 3. Suspended row with backup: opt-in State header, BEGIN failure (ordinary + discard),
-    //    unpersisted fallback (+ SuspendPublicationPending precedence), eviction, delete, discard.
+    // 3. Suspended row with backup: eviction refuses via the existing snapshot scan,
+    //    while State and ordinary Delete perform no snapshots/ I/O; BEGIN failure fails
+    //    retryable for both ordinary and discard Delete without an extra SQLite read.
     let sus = H::new();
     sus.backed_up();
     sus.backup(attempt);
-    assert!(!sus.state_hdr(false).await.unwrap() && sus.state_hdr(true).await.unwrap());
-    assert!(matches!(
-        sus.admit_open_tx(false).await,
-        Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { .. })
-    ));
+    assert!(!sus.state_hdr(false).await.unwrap() && !sus.state_hdr(true).await.unwrap());
+    sus.evict_retained(EvictionClaim::SuspendedPinned(Some(sus.artifact)), None)
+        .await;
+    sus.del(None).await.unwrap();
+    sus.assert_discarded();
 
     let fb = H::new();
     fb.backed_up();
-    // Discard must never fall back to unpersisted cleanup on BEGIN failure, even with no backup.
-    assert!(matches!(
-        fb.admit_open_tx(true).await,
-        Err(CleanupAdmissionError::Status(s)) if s.code() == Code::Unavailable
-    ));
-    let adm = fb.admit_open_tx(false).await.unwrap();
-    assert!(adm.is_unpersisted_for_sandbox(fb.pid()).unwrap());
-    fb.backup(attempt);
-    let ran = Arc::new(AtomicBool::new(false));
-    let err = fb.unpersisted_err(&adm, Arc::clone(&ran)).await;
-    assert!(client::is_retained_filesystem_only_copy_status(&err) && !ran.load(Ordering::SeqCst));
-    fb.set_suspending();
-    let err = fb
-        .unpersisted_err(&adm, Arc::new(AtomicBool::new(false)))
-        .await;
-    assert!(client::is_suspend_publication_pending_status(&err));
+    for discard in [false, true] {
+        assert!(matches!(
+            fb.admit_open_tx(discard).await,
+            Err(CleanupAdmissionError::Status(s)) if s.code() == Code::Unavailable
+        ));
+    }
 
-    sus.evict_retained(EvictionClaim::SuspendedPinned(Some(sus.artifact)), None)
-        .await;
-    assert_msg(
-        &sus.del_retained().await,
-        "unretired restore-upgrade backup",
-    );
-    sus.del(Some("operator-discard-test")).await.unwrap();
-    sus.assert_discarded();
-
-    // 4. Quarantined row: store + service eviction (row-only and with backup), UUID/symlink/GC, discard.
+    // 4. Quarantined row: DB-backed State header, store + service eviction (row-only and with
+    //    backup), UUID/symlink/GC, ordinary Delete refusal, and operator discard.
     h.quarantine(
         ep,
         ReasonCode::ColdActivationFirecrackerLaunchFailed,
@@ -387,6 +328,7 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     );
     h.assert_quarantined();
     h.assert_retained();
+    assert!(!h.state_hdr(false).await.unwrap() && h.state_hdr(true).await.unwrap());
     let db = h.svc.db_conn().unwrap();
     let claim = db::claim_quarantined_sandbox_for_eviction(&db, &h.id, "t").unwrap();
     let page = db::scan::local_artifacts(&db, &mut Default::default()).unwrap();
@@ -491,10 +433,6 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
         let reason = h.row().failure_reason.unwrap();
         assert_eq!(reason.starts_with(marker), expect_prefix, "{reason}");
         assert!(reason.contains(SUSPEND_CAPTURE_UNRESOLVED), "{reason}");
-        if !armed {
-            h.backup(AttemptId::new());
-            assert!(h.state_hdr(true).await.unwrap());
-        }
         h.corrupt_snaps();
         assert_eq!(h.state_hdr(true).await.unwrap(), expect_prefix);
         h.del(Some("operator-discard")).await.unwrap();
@@ -511,17 +449,24 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     pending.del_pending().await;
     assert_eq!(pending.del_code(Some("operator-discard")).await, fp);
 
+    // Ordinary Delete and State do no snapshots/ I/O on a safe row, while eviction fails closed on
+    // an unreadable snapshots directory.
     let safe = H::new();
     safe.backed_up();
     safe.corrupt_snaps();
-    let err = safe.del_retained().await;
-    assert_msg(&err, "cannot verify whether a restore-upgrade backup");
-    assert!(
-        !err.message().contains(&safe.snaps().display().to_string()),
-        "{err}"
-    );
-    assert_eq!(safe.del_code(Some("operator-discard")).await, unav);
-    assert_eq!(safe.state_hdr(true).await.unwrap_err().code(), unav);
+    assert!(!safe.state_hdr(true).await.unwrap());
+    let evict_err = safe
+        .svc
+        .evict_local_sandbox(
+            &safe.id,
+            EvictionClaim::SuspendedPinned(Some(safe.artifact)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(evict_err.code(), unav);
+    safe.del(None).await.unwrap();
+    safe.assert_discarded();
 
     // Mixed-version undecodable row: ordinary State degrades, opt-in retention check fails closed.
     let newer = H::new();
@@ -620,7 +565,8 @@ async fn orphan_recovery_reclaim_guard_and_refused_unpersisted_delete_preserve_b
     let err = rg.reclaim_guard(rsnaps).await.unwrap_err().to_string();
     assert!(err.contains("inspect restore-upgrade backup"), "{err}");
 
-    // Refused unpersisted Delete fallback preserves watchdog & snapshot scheduler registrations.
+    // Refused unpersisted Delete fallback enforces DB retention holds (and SuspendPublicationPending
+    // precedence) without dispatching node cleanup or dropping monitoring registrations.
     let live = H::new();
     live.exec(
         "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
@@ -664,6 +610,13 @@ async fn orphan_recovery_reclaim_guard_and_refused_unpersisted_delete_preserve_b
         .await
         .unwrap();
     let (_, fallback_backup) = live.backup(AttemptId::new());
+    live.exec(
+        &format!(
+            "UPDATE sandboxes SET state = 'quarantined', failure_reason = '{}' WHERE id = ?1",
+            client::RESTORE_UPGRADE_RETAINED_BACKUP
+        ),
+        &live.id,
+    );
     barrier.release.add_permits(1);
     let err = tokio::time::timeout(wait, del_task)
         .await
@@ -684,99 +637,42 @@ async fn orphan_recovery_reclaim_guard_and_refused_unpersisted_delete_preserve_b
             .is_some()
     );
     assert!(live.svc.snapshot_scheduler.is_active(&live.id).await);
-}
 
-#[tokio::test]
-async fn snapshot_probes_isolate_from_artifact_io_and_db_paths_bypass_probe_saturation() {
-    let code = ReasonCode::ColdActivationInterrupted;
-    // 1. Bulk artifact_io saturation never blocks ordinary Delete or State probes.
-    let iso = H::new();
-    let _bulk = H::take_all(&iso.svc.artifact_io, storage::ARTIFACT_IO_CONCURRENCY);
-    assert!(!fast(iso.state_hdr(true)).await.unwrap());
-    fast(iso.del(None)).await.unwrap();
-
-    // 2. DB-proven Delete deferrals, discard, and legacy State bypass saturated snapshot_probe_io.
-    let ret = H::new();
-    let ep = ret.begin(ActivationKind::ColdStart, AttemptId::new(), true);
-    ret.quarantine(ep, code, "launch failed");
-    let _p1 = ret.saturate_probes();
-    fast(ret.del_retained()).await;
-    fast(ret.del(Some("operator-discard"))).await.unwrap();
-    ret.assert_discarded();
-
-    let leg = H::new();
-    let ep = leg.begin(ActivationKind::ColdStart, AttemptId::new(), false);
-    leg.quarantine(ep, code, SUSPEND_CAPTURE_UNRESOLVED);
-    let _p2 = leg.saturate_probes();
-    assert!(!fast(leg.state_hdr(true)).await.unwrap());
-
-    let pend = H::new();
-    pend.set_suspending();
-    let _p3 = pend.saturate_probes();
-    fast(pend.del_pending()).await;
-
-    let armed = H::new();
-    let _ = armed.begin(ActivationKind::ColdStart, AttemptId::new(), true);
-    let _p4 = armed.saturate_probes();
-    fast(armed.del_retained()).await;
-
-    // 3. Delete cleanup + state-writer saturation leaves Stop/Kill capacity open.
-    let h = H::new();
-    let mut del_permits = Vec::new();
-    for _ in 0..crate::service::cleanup_executor::DELETE_REQUEST_ADMISSION_CAP {
-        del_permits.push(h.svc.delete_cleanup_request_permit().await.unwrap());
-    }
-    let _sk_permit = fast(h.svc.cleanup_request_permit()).await.unwrap();
-    let cap = drain::MAX_ACTIVE_STATE_WRITERS + drain::RESERVED_TEARDOWN_WRITERS;
-    let del_m = "/space.sandbox.manager.v1.SandboxManager/Delete";
-    let stop_m = "/space.sandbox.manager.v1.SandboxManager/Stop";
-    let kill_m = "/space.sandbox.manager.v1.SandboxManager/Kill";
-    let writers: Vec<_> = (0..cap).map(|_| h.lock_writer(del_m).unwrap()).collect();
-    assert_eq!(
-        h.lock_writer(del_m).err().unwrap().code(),
-        Code::ResourceExhausted
+    // SuspendPublicationPending takes precedence in unpersisted fallback as well.
+    let susp = H::new();
+    susp.exec(
+        "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
+        &susp.id,
     );
-    let (_stop, _kill) = (
-        h.lock_writer(stop_m).unwrap(),
-        h.lock_writer(kill_m).unwrap(),
-    );
-    drop((del_permits, writers));
-}
-
-#[tokio::test]
-async fn saturated_and_stalled_snapshot_probes_bound_delete_cancel_cleanly_and_release_fences() {
-    let h = H::new();
-    let hold_probes = h.saturate_probes();
-
-    // 1. Caller cancellation aborts a queued Delete before admission commits.
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let del_fut =
-        crate::service::restart_admission::with_caller_cancelled(cancel.clone(), h.del(None));
-    tokio::pin!(del_fut);
-    let _ = tokio::time::timeout(Duration::from_millis(50), &mut del_fut)
+    susp.svc
+        .db_conn()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_delete_claim BEFORE UPDATE OF state ON main.sandboxes \
+         WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(ABORT, 'scripted refusal'); END;",
+        )
+        .unwrap();
+    let susp_barrier = Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *susp.svc.cleanup_executor.admission_barrier.lock().unwrap() = Some(Arc::clone(&susp_barrier));
+    let mut susp_req = susp.del_req(None);
+    susp_req
+        .extensions_mut()
+        .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+    let susp_svc = susp.svc.clone();
+    let susp_task = tokio::spawn(async move { susp_svc.delete(susp_req).await });
+    tokio::time::timeout(wait, susp_barrier.entered.notified())
         .await
+        .unwrap();
+    susp.set_suspending();
+    susp_barrier.release.add_permits(1);
+    let err = tokio::time::timeout(wait, susp_task)
+        .await
+        .unwrap()
+        .unwrap()
         .unwrap_err();
-    cancel.cancel();
-    assert_eq!(del_fut.await.unwrap_err().code(), Code::Cancelled);
-    drop(hold_probes);
-    assert_eq!(h.row().state, SandboxStatus::from(SandboxState::Suspended));
-
-    // 2. A stalled blocking scan bounds Delete, State, best-effort State, and reclaim within 1s
-    //    and releases cleanup_fence immediately.
-    let release = tokio_util::sync::CancellationToken::new();
-    *h.svc.snapshot_probe_stall.lock().unwrap() = Some(release.clone());
-    h.del_retained().await;
-    assert!(matches!(
-        h.svc.try_cleanup_fence(&h.id),
-        crate::service::cleanup_support::CleanupLockTryResult::Acquired(_)
-    ));
-    assert_eq!(
-        h.state_hdr(true).await.unwrap_err().code(),
-        Code::Unavailable
-    );
-    assert!(!h.svc.probe_restore_upgrade_backup_best_effort(&h.id).await);
-    let err = h.reclaim_guard(h.snaps()).await.unwrap_err().to_string();
-    assert!(err.contains("timed out"), "{err}");
-    release.cancel();
-    *h.svc.snapshot_probe_stall.lock().unwrap() = None;
+    assert!(client::is_suspend_publication_pending_status(&err), "{err}");
+    assert!(susp.cleanups.lock().unwrap().is_empty());
 }

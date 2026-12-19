@@ -891,11 +891,7 @@ impl SandboxManagerService {
         expectation: Option<crate::auto_lifecycle_delete_receipts::AutoLifecycleDeleteExpectation>,
     ) -> Result<Response<DeleteResponse>, Status> {
         let peer = self.authorize_peer(&request, "Delete", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
-        let _request_permit = super::restart_admission::observe_unless_caller_cancelled(
-            request.get_ref().sandbox_id.as_str(),
-            self.delete_cleanup_request_permit(),
-        )
-        .await??;
+        let _request_permit = self.cleanup_request_permit().await?;
         let publish_node_state = !should_skip_node_publish(&request);
         let req = request.get_ref();
         let requested_id = req.sandbox_id.parse::<SandboxId>().map_err(|error| {

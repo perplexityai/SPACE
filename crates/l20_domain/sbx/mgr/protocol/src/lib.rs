@@ -160,14 +160,12 @@ pub fn is_stop_not_admitted(status: &tonic::Status) -> bool {
 pub const CLEANUP_REFUSAL_REASON_METADATA: &str = "x-space-cleanup-refusal-reason";
 /// Request metadata key set to `"true"` by callers (specifically the CLI's
 /// `--discard-retained-filesystem` precheck) that opt into server-side
-/// restore-upgrade retention inspection on a single-sandbox `State` request.
-/// Ordinary `State` callers omit this header and incur no filesystem scan.
+/// restore-upgrade retention confirmation on a single-sandbox `State` request.
 pub const INSPECT_RETAINED_RESTORE_UPGRADE_BACKUP_METADATA: &str =
     "x-space-inspect-retained-restore-upgrade-backup";
 /// Response metadata key set to `"true"` on an opt-in single-sandbox `State`
-/// response when the server positively confirms the sandbox holds either a
-/// `restore_upgrade_retained_backup` failure reason or an unretired
-/// restore-upgrade backup on disk (and is not `SuspendPublicationPending`).
+/// response when the server positively confirms the sandbox row is held with
+/// `restore_upgrade_retained_backup` (and is not `SuspendPublicationPending`).
 /// Older servers that predate discard or restore-upgrade retention never emit
 /// this header, so the CLI requires it before discarding restore-upgrade rows.
 pub const RETAINED_RESTORE_UPGRADE_BACKUP_METADATA: &str =

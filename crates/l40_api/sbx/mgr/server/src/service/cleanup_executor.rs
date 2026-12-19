@@ -34,13 +34,6 @@ fn caller_result(outcome: CleanupOutcome) -> AttemptResult {
     }
 }
 
-/// Total concurrent Stop, fatal Kill, and Delete RPCs admitted at once.
-const CLEANUP_REQUEST_ADMISSION_CAP: usize = 128;
-/// Maximum Delete RPCs that may hold shared cleanup admission permits at once,
-/// reserving at least half of `CLEANUP_REQUEST_ADMISSION_CAP` for Stop and
-/// fatal Kill even when Delete snapshot probes queue behind `snapshot_probe_io`.
-pub(super) const DELETE_REQUEST_ADMISSION_CAP: usize = CLEANUP_REQUEST_ADMISSION_CAP / 2;
-
 pub(super) struct CleanupExecutor {
     started: AtomicBool,
     #[cfg(test)]
@@ -59,7 +52,6 @@ pub(super) struct CleanupExecutor {
     awaiting: Mutex<BTreeMap<JobId, String>>,
     subscriptions: Arc<tokio::sync::Semaphore>,
     admission: Arc<tokio::sync::Semaphore>,
-    delete_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl CleanupExecutor {
@@ -84,9 +76,8 @@ impl Default for CleanupExecutor {
             active: dashmap::DashMap::new(),
             waiters: Mutex::new(BTreeMap::new()),
             awaiting: Mutex::new(BTreeMap::new()),
-            subscriptions: Arc::new(tokio::sync::Semaphore::new(CLEANUP_REQUEST_ADMISSION_CAP)),
-            admission: Arc::new(tokio::sync::Semaphore::new(CLEANUP_REQUEST_ADMISSION_CAP)),
-            delete_admission: Arc::new(tokio::sync::Semaphore::new(DELETE_REQUEST_ADMISSION_CAP)),
+            subscriptions: Arc::new(tokio::sync::Semaphore::new(128)),
+            admission: Arc::new(tokio::sync::Semaphore::new(128)),
         }
     }
 }
@@ -386,9 +377,8 @@ impl SandboxManagerService {
         }
     }
 
-    async fn acquire_cleanup_admission_permit(
+    pub(super) async fn cleanup_request_permit(
         &self,
-        semaphore: &Arc<tokio::sync::Semaphore>,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
         if self.shutdown_token.is_cancelled() {
             return Err(Status::unavailable("cleanup admission closed"));
@@ -397,35 +387,9 @@ impl SandboxManagerService {
         tokio::select! {
             biased;
             _ = self.shutdown_token.cancelled() => Err(Status::unavailable("cleanup admission closed")),
-            permit = Arc::clone(semaphore).acquire_owned() =>
+            permit = Arc::clone(&self.cleanup_executor.admission).acquire_owned() =>
                 permit.map_err(|_| Status::unavailable("cleanup admission closed")),
         }
-    }
-
-    pub(super) async fn cleanup_request_permit(
-        &self,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
-        self.acquire_cleanup_admission_permit(&self.cleanup_executor.admission)
-            .await
-    }
-
-    /// Acquire Delete's bounded share of cleanup admission before the shared
-    /// permit so a burst of Delete requests queued behind `snapshot_probe_io`
-    /// cannot starve Stop or fatal Kill admission.
-    pub(super) async fn delete_cleanup_request_permit(
-        &self,
-    ) -> Result<
-        (
-            tokio::sync::OwnedSemaphorePermit,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-        Status,
-    > {
-        let delete_permit = self
-            .acquire_cleanup_admission_permit(&self.cleanup_executor.delete_admission)
-            .await?;
-        let shared_permit = self.cleanup_request_permit().await?;
-        Ok((delete_permit, shared_permit))
     }
 
     pub(super) fn ensure_cleanup_executor(&self) {

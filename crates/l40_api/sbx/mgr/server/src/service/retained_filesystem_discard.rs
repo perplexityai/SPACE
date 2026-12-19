@@ -3,18 +3,17 @@
 //!
 //! An interrupted suspend that leaves no usable capture of its own quarantines
 //! its row with `suspend_publish_failed_no_artifact_runtime_gone` (or
-//! `suspend_capture_unresolved`), and a restore-upgrade backup hold retains a
-//! checkpoint backup on disk or marks the row with
-//! `restore_upgrade_retained_backup`. Nothing recovers such a row automatically,
-//! and an ordinary delete refuses it (`SandboxEraseSafety::RetainedFilesystemOnlyCopy`
-//! or the backup probe), so on a Kubernetes node its pod's teardown is refused
-//! and the pod stays Terminating. A discard delete is the operator's way out: an
-//! operator on the node accepts losing that retained filesystem/backup, says why,
-//! and the delete proceeds once any active restore-upgrade cleanup episode
-//! owning the sandbox finishes or is recovered and the capture checks pass (while
-//! such an episode is active, cleanup admission rejects discard with
-//! `FailedPrecondition` before backup eligibility is checked). It applies to no
-//! other row. A cluster-deleted
+//! `suspend_capture_unresolved`), and a restore-upgrade retention hold marks
+//! the row with `restore_upgrade_retained_backup`. Nothing recovers such a row
+//! automatically, and an ordinary delete refuses it
+//! (`SandboxEraseSafety::RetainedFilesystemOnlyCopy`), so on a Kubernetes node
+//! its pod's teardown is refused and the pod stays Terminating. A discard
+//! delete is the operator's way out: an operator on the node accepts losing
+//! that retained filesystem/backup, says why, and the delete proceeds once any
+//! active restore-upgrade cleanup episode owning the sandbox finishes or is
+//! recovered and the capture checks pass (while such an episode is active,
+//! cleanup admission rejects discard with `FailedPrecondition` before retention
+//! eligibility is checked). It applies to no other row. A cluster-deleted
 //! report's eviction refuses such a row too, so it stays for the discard even
 //! after the control plane has deleted the sandbox.
 

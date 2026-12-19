@@ -825,18 +825,16 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
-        // Run the read-only snapshot directory walk on the bounded
-        // `snapshot_probe_io` pool so it neither occupies `cleanup_io` slots nor
-        // stalls a Tokio worker; keeping guards in the caller releases them
-        // immediately if the probe times out. A cluster-deleted sandbox's
-        // snapshots went with its cluster row, so only pinned and stale-copy
-        // claims check unrecorded user snapshots.
+        // Run the read-only snapshot directory walk on `artifact_io` so it
+        // stays off Tokio workers. A cluster-deleted sandbox's snapshots went
+        // with its cluster row, so only pinned and stale-copy claims check
+        // unrecorded user snapshots.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
         let sandbox_id_for_scan = sandbox_id.to_owned();
-        self.blocking_snapshot_probe_io(move |service| {
+        self.blocking_artifact_io(move |service| {
             service.refuse_eviction_snapshot_blockers(&sandbox_id_for_scan, check_unrecorded)
         })
         .await?;

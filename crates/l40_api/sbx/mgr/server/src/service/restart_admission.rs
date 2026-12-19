@@ -19,14 +19,6 @@ tokio::task_local! {
     static CALLER_CANCELLED: CancellationToken;
 }
 
-#[cfg(test)]
-pub(super) async fn with_caller_cancelled<F: Future>(
-    token: CancellationToken,
-    fut: F,
-) -> F::Output {
-    CALLER_CANCELLED.scope(token, fut).await
-}
-
 /// Wait at a cancellation-safe activation admission boundary for at most five
 /// seconds. A disconnected caller loses its queue position immediately; a live
 /// caller gets a retryable contention error. Internal callers have the same cap.

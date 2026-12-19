@@ -390,8 +390,8 @@ async fn handle_discard_delete(id: Option<SandboxSelector>, blocking: bool, reas
 /// two legacy suspend retention sentinels (which every older server's ordinary
 /// delete also refuses), or to a sandbox whose single-sandbox `State` response
 /// carries the server-proven `x-space-retained-restore-upgrade-backup` header
-/// (covering both reason-only `restore_upgrade_retained_backup` rows and
-/// disk-only retained backups; older servers never emit this header).
+/// (proving the connected server enforces `restore_upgrade_retained_backup`;
+/// older servers never emit this header).
 fn discard_precheck(
     sandbox: &SandboxInfo,
     server_confirms_restore_upgrade_retention: bool,
