@@ -1316,7 +1316,7 @@ pub(super) async fn publish_sandbox_states_with_census(
                 state.observed_network_policy_generation,
                 "observed_network_policy_generation",
             )?;
-            // A report naming content other than what the cluster expects
+            // A report naming other content at the expected generation
             // leaves this node's earlier observation as it is.
             let (observed_network_policy, observed_network_policy_generation) =
                 if observed_network_policy_generation.is_none()

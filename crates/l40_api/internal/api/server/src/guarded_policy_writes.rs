@@ -81,11 +81,15 @@ pub(crate) fn expected_sandbox_policy_ref(
 
 /// Whether a node's report of the policy a sandbox's gateway applied may be
 /// recorded as observed. Once references are emitted, a cluster-authority
-/// report naming the reference its gateway installed is recorded only when
-/// that's the reference the cluster expects. A report without one (an older
-/// node-controller or Sandbox Manager, or a gateway that doesn't verify
-/// digests), a sandbox the cluster names none for, and a report under any
-/// other authority are recorded as before references.
+/// report naming the reference its gateway installed isn't recorded when it
+/// names the expected generation with other content, names no generation
+/// (a local policy the gateway still holds), or can't be read: the status
+/// would show the cluster's policy as applied. A report naming another
+/// generation is recorded, so the status shows it stale. A report
+/// without a reference (an older node-controller or Sandbox Manager, or a
+/// gateway that doesn't verify digests), a sandbox the cluster names none
+/// for, and a report under any other authority are recorded as before
+/// references.
 pub(crate) fn applied_report_is_recordable(
     writes: GuardedClusterPolicyWrites,
     authority: Option<PolicyAuthority>,
@@ -103,7 +107,12 @@ pub(crate) fn applied_report_is_recordable(
     }
     published_ref
         .parse::<EffectiveNetworkPolicyRef>()
-        .is_ok_and(|published| &published == expected)
+        .is_ok_and(|published| {
+            &published == expected
+                || published
+                    .generation()
+                    .is_some_and(|generation| expected.generation() != Some(generation))
+        })
 }
 
 /// Refuse a batch holding a policy with forward rules to a reader that

@@ -150,8 +150,9 @@ async fn publish_applied(
 }
 
 /// While the cluster emits guarded writes, a node's report of the policy a
-/// sandbox's gateway installed is recorded only when the reference it names
-/// is the one the cluster expects; another leaves the earlier observation.
+/// sandbox's gateway installed at the expected generation is recorded only
+/// when the reference it names is the expected one; other content leaves the
+/// earlier observation. A report at another generation is recorded.
 /// With the setting off the same report is recorded.
 #[tokio::test(flavor = "current_thread")]
 async fn an_applied_policy_is_observed_only_under_the_expected_reference() -> TestResult {
@@ -203,6 +204,16 @@ async fn an_applied_policy_is_observed_only_under_the_expected_reference() -> Te
     .await?;
     let after_other = observed().await?.ok_or("the earlier observation stays")?;
     assert_eq!(after_other.observed_payload, matching.observed_payload);
+
+    // Another generation is recorded, so the status shows it stale.
+    publish_applied(&fixture.service, host, sandbox, generation + 1, &stored).await?;
+    let elsewhere = observed()
+        .await?
+        .ok_or("the other generation is observed")?;
+    assert_eq!(
+        elsewhere.observed_generation,
+        Some(i64::try_from(generation + 1)?)
+    );
 
     fixture.service.guarded_cluster_policy_writes = GuardedClusterPolicyWrites::Off;
     publish_applied(
