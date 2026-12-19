@@ -91,21 +91,31 @@ pub async fn serve(
     );
 
     let service = SpaceComputeDriver::new(config, space_api, shutdown_token.clone());
-    // Learn which sandboxes exist before the Gateway asks. The driver still
-    // serves when SPACE is unreachable: it then reads SPACE again on the first
-    // request that needs the answer, and fails that request if it cannot.
-    match service.reconcile().await {
-        Ok(sandboxes) => tracing::info!(sandboxes, "reconciled sandboxes from SPACE"),
-        Err(error) => tracing::warn!(
-            error = &error as &dyn std::error::Error,
-            "could not reconcile sandboxes from SPACE at startup; retrying on demand"
-        ),
-    }
-    let result = Server::builder()
+    // Learn which sandboxes exist without making the Gateway wait: the socket
+    // already accepts connections, so the read runs beside the server, and
+    // shutdown ends it. A request that needs the answer first reads SPACE
+    // itself, and fails if it cannot.
+    let reconcile = {
+        let service = service.clone();
+        let shutdown_token = shutdown_token.clone();
+        async move {
+            tokio::select! {
+                () = shutdown_token.cancelled() => {}
+                reconciled = service.reconcile() => match reconciled {
+                    Ok(sandboxes) => tracing::info!(sandboxes, "reconciled sandboxes from SPACE"),
+                    Err(error) => tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "could not reconcile sandboxes from SPACE at startup; retrying on demand"
+                    ),
+                },
+            }
+        }
+    };
+    let server = Server::builder()
         .add_service(ComputeDriverServer::new(service))
-        .serve_with_incoming_shutdown(incoming, shutdown_token.cancelled_owned())
-        .await
-        .map_err(ServeError::Transport);
+        .serve_with_incoming_shutdown(incoming, shutdown_token.cancelled_owned());
+    let (result, ()) = tokio::join!(server, reconcile);
+    let result = result.map_err(ServeError::Transport);
 
     match tokio::task::spawn_blocking(move || ownership.release()).await {
         Ok(Ok(())) => {}

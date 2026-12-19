@@ -7,6 +7,8 @@
 //! first one produced. The driver keeps only a cache of the pairings and
 //! rebuilds it by listing SPACE; rebuilding never creates or deletes anything.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -18,25 +20,26 @@ use pplx_space_public_api::{
     PublicOperationRecord, PublicSandbox, PublicSandboxId, SandboxLifecycleState,
     SandboxOperationResponse,
 };
-use pplx_space_template_model::TemplateReference;
 use tokio::time::Instant;
 
-use crate::binding::{
-    Binding, BindingIndex, BoundSandbox, IndexedBinding, OpenShellSandboxId, bound_sandboxes,
-};
+use crate::binding::{Binding, BindingIndex, BoundSandbox, OpenShellSandboxId, bound_sandboxes};
 use crate::space_api::{SpaceApi, SpaceApiError};
 
 /// Upper bound on pages read for one listing, so a cursor that never ends
 /// cannot hold a request open.
 const MAX_LIST_PAGES: usize = 1_000;
-/// How many failed delete operations one `DeleteSandbox` call follows before
-/// giving up.
+/// How many delete operations one `DeleteSandbox` call follows before giving
+/// up. The next call starts after the last one that failed.
 const MAX_DELETE_OPERATIONS: usize = 5;
 
 /// How long lifecycle calls wait on SPACE operations.
+///
+/// A deadline covers the pauses and the reads between them: no read starts
+/// after it, and one still running when it passes is abandoned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LifecycleTiming {
-    /// Pause between two reads of an operation or sandbox that is not settled.
+    /// Pause between two reads of an operation or sandbox that is not settled,
+    /// and between a failed delete operation and the next.
     pub poll_interval: Duration,
     /// Longest wait for an accepted create to produce a readable sandbox.
     pub create_deadline: Duration,
@@ -52,13 +55,6 @@ impl Default for LifecycleTiming {
             delete_deadline: Duration::from_secs(120),
         }
     }
-}
-
-/// A validated request to create the SPACE sandbox for an OpenShell sandbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateSandbox {
-    pub binding: Binding,
-    pub template: TemplateReference,
 }
 
 /// SPACE's sandbox inventory could not be read in full.
@@ -134,14 +130,124 @@ pub enum DeleteOutcome {
     NotBound,
 }
 
+/// One pairing as the cache holds it.
+#[derive(Debug, Clone)]
+struct Paired {
+    binding: Binding,
+    space_id: PublicSandboxId,
+    /// SPACE accepted the create in this process and the sandbox has not been
+    /// readable since, so "not readable" means "not created yet", not "gone".
+    awaiting_create: bool,
+}
+
+/// A pairing learned from a create SPACE accepted in this process.
+#[derive(Debug)]
+struct Accepted {
+    binding: Binding,
+    space_id: PublicSandboxId,
+    /// Whether the sandbox has been readable since.
+    readable: bool,
+}
+
+/// The pairings this process knows.
+#[derive(Debug, Default)]
+struct Pairings {
+    /// What the last listing of SPACE showed.
+    listed: BindingIndex,
+    /// Accepted creates whose sandbox no listing has shown yet. A listing does
+    /// not drop them: SPACE accepts a create before the sandbox is listed, and
+    /// a delete has to reach that sandbox all the same. An entry stays until a
+    /// listing shows its sandbox or a call finds the sandbox gone.
+    accepted: HashMap<OpenShellSandboxId, Accepted>,
+    /// The last delete operation that failed for a sandbox. SPACE answers a
+    /// repeated key with the operation it first started, so the next delete
+    /// has to start after this one to make a new attempt.
+    failed_deletes: HashMap<PublicSandboxId, OperationId>,
+}
+
+impl Pairings {
+    fn get(&self, sandbox_id: &OpenShellSandboxId) -> Option<Paired> {
+        if let Some(listed) = self.listed.by_openshell_id(sandbox_id) {
+            return Some(Paired {
+                binding: listed.binding.clone(),
+                space_id: listed.space_id,
+                awaiting_create: false,
+            });
+        }
+        let accepted = self.accepted.get(sandbox_id)?;
+        Some(Paired {
+            binding: accepted.binding.clone(),
+            space_id: accepted.space_id,
+            awaiting_create: !accepted.readable,
+        })
+    }
+
+    fn relist(&mut self, listed: BindingIndex) {
+        self.accepted
+            .retain(|_, accepted| listed.by_space_id(accepted.space_id).is_none());
+        self.listed = listed;
+    }
+
+    fn accept(&mut self, binding: Binding, space_id: PublicSandboxId) {
+        self.accepted.insert(
+            binding.sandbox_id.clone(),
+            Accepted {
+                binding,
+                space_id,
+                readable: false,
+            },
+        );
+    }
+
+    fn mark_readable(&mut self, sandbox_id: &OpenShellSandboxId, space_id: PublicSandboxId) {
+        if let Some(accepted) = self.accepted.get_mut(sandbox_id)
+            && accepted.space_id == space_id
+        {
+            accepted.readable = true;
+        }
+    }
+
+    /// Drops the pairing of `sandbox_id` with `space_id`, unless the ID has
+    /// been paired with another SPACE sandbox since.
+    fn forget(&mut self, sandbox_id: &OpenShellSandboxId, space_id: PublicSandboxId) {
+        if self
+            .listed
+            .by_openshell_id(sandbox_id)
+            .is_some_and(|listed| listed.space_id == space_id)
+        {
+            self.listed.remove(sandbox_id);
+        }
+        if self
+            .accepted
+            .get(sandbox_id)
+            .is_some_and(|accepted| accepted.space_id == space_id)
+        {
+            self.accepted.remove(sandbox_id);
+        }
+        self.failed_deletes.remove(&space_id);
+    }
+}
+
+/// What SPACE holds for a cached pairing.
+#[derive(Debug)]
+enum Held {
+    /// The sandbox, still carrying the pairing's binding.
+    Bound(Box<PublicSandbox>),
+    /// The sandbox, without the binding: its metadata was changed in SPACE.
+    /// It is no longer the driver's to return or delete.
+    Unbound,
+    /// Nothing readable.
+    Absent,
+}
+
 /// Sandbox lifecycle operations and the cache of ID pairings they share.
 #[derive(Debug)]
 pub struct SandboxLifecycle {
     api: Arc<dyn SpaceApi>,
     timing: LifecycleTiming,
-    index: Mutex<BindingIndex>,
-    /// Whether the index has been rebuilt from SPACE since this process
-    /// started. Until then a missing entry says nothing.
+    pairings: Mutex<Pairings>,
+    /// Whether SPACE has been listed since this process started. Until then a
+    /// missing pairing says nothing.
     reconciled: AtomicBool,
 }
 
@@ -151,13 +257,13 @@ impl SandboxLifecycle {
         Self {
             api,
             timing,
-            index: Mutex::new(BindingIndex::default()),
+            pairings: Mutex::new(Pairings::default()),
             reconciled: AtomicBool::new(false),
         }
     }
 
-    /// Lists every sandbox this driver created, and rebuilds the ID index
-    /// from the result.
+    /// Lists every sandbox this driver created, and rebuilds the cached
+    /// pairings from the result.
     ///
     /// Reads SPACE only. Fails rather than return part of the inventory: the
     /// Gateway treats a sandbox missing from this list as gone.
@@ -179,51 +285,90 @@ impl SandboxLifecycle {
         }
         listing.retain(|sandbox| sandbox.state != SandboxLifecycleState::Deleted);
         let bound = bound_sandboxes(listing);
-        *self.index() = BindingIndex::from_bound(&bound);
+        self.pairings().relist(BindingIndex::from_bound(&bound));
         self.reconciled.store(true, Ordering::Release);
         Ok(bound)
     }
 
     /// Reads the SPACE sandbox bound to an OpenShell sandbox, or `None` when
     /// there is none.
+    ///
+    /// Answers from the cached pairings once SPACE has been listed. Every
+    /// create this process sends is cached, so an ID the cache does not know
+    /// is not listed again for each read; [`Self::delete`] does look again.
     pub async fn get(
         &self,
         sandbox_id: &OpenShellSandboxId,
     ) -> Result<Option<BoundSandbox>, InventoryError> {
-        let Some(indexed) = self.resolve(sandbox_id).await? else {
+        self.list_once().await?;
+        let Some(paired) = self.paired(sandbox_id) else {
             return Ok(None);
         };
-        match self.api.get_sandbox(indexed.space_id).await? {
-            Some(sandbox) if sandbox.state != SandboxLifecycleState::Deleted => {
+        match self.held(sandbox_id, &paired).await? {
+            Held::Bound(sandbox) if sandbox.state != SandboxLifecycleState::Deleted => {
                 Ok(Some(BoundSandbox {
-                    binding: indexed.binding,
-                    sandbox,
+                    binding: paired.binding,
+                    sandbox: *sandbox,
                 }))
             }
-            _ => {
-                self.forget(sandbox_id, indexed.space_id);
+            Held::Absent if paired.awaiting_create => Ok(None),
+            Held::Bound(_) | Held::Unbound | Held::Absent => {
+                self.forget(sandbox_id, paired.space_id);
                 Ok(None)
             }
         }
     }
 
     /// Creates the SPACE sandbox for an OpenShell sandbox, or returns the one
-    /// an earlier call for the same ID created.
+    /// an earlier call for the same ID and the same binding created.
     ///
     /// Returns once the sandbox is readable in SPACE; it may still be
     /// starting.
-    pub async fn create(&self, request: CreateSandbox) -> Result<BoundSandbox, CreateError> {
-        let CreateSandbox { binding, template } = request;
-        if !self.reconciled.load(Ordering::Acquire) {
-            self.list().await?;
-        }
-        if let Some(indexed) = self.indexed(&binding.sandbox_id) {
-            return self.existing(binding, indexed).await;
+    pub async fn create(&self, binding: Binding) -> Result<BoundSandbox, CreateError> {
+        self.list_once().await?;
+        if let Some(paired) = self.paired(&binding.sandbox_id) {
+            if paired.binding != binding {
+                return Err(CreateError::Conflict {
+                    sandbox_id: binding.sandbox_id,
+                });
+            }
+            let space_id = paired.space_id;
+            let held = self
+                .held(&binding.sandbox_id, &paired)
+                .await
+                .map_err(|error| CreateError::Inventory(error.into()))?;
+            match held {
+                Held::Bound(sandbox) if !is_leaving(&sandbox) => {
+                    return Ok(BoundSandbox {
+                        binding,
+                        sandbox: *sandbox,
+                    });
+                }
+                // Accepted and not created yet: SPACE's answer to the same
+                // key, below, says how that create is going.
+                Held::Absent if paired.awaiting_create => {}
+                Held::Bound(_) => {
+                    return Err(CreateError::BoundSandboxGone {
+                        sandbox_id: binding.sandbox_id,
+                        space_id,
+                    });
+                }
+                Held::Unbound | Held::Absent => {
+                    self.forget(&binding.sandbox_id, space_id);
+                    return Err(CreateError::BoundSandboxGone {
+                        sandbox_id: binding.sandbox_id,
+                        space_id,
+                    });
+                }
+            }
         }
 
-        let space_request = space_request(&binding, template);
         let key = create_key(&binding.sandbox_id);
-        let accepted = match self.api.create_sandbox(&key, &space_request).await {
+        let accepted = match self
+            .api
+            .create_sandbox(&key, &space_request(&binding))
+            .await
+        {
             Ok(accepted) => accepted,
             // The key was first used with a different request body.
             Err(error) if error.code() == Some(&PublicErrorCode::IdempotencyConflict) => {
@@ -233,46 +378,31 @@ impl SandboxLifecycle {
             }
             Err(error) => return Err(CreateError::Space(error)),
         };
-        let sandbox = self.await_created(&binding, accepted).await?;
-        self.index().insert(binding.clone(), sandbox.id);
-        tracing::info!(
-            openshell_sandbox_id = %binding.sandbox_id,
-            space_sandbox_id = %sandbox.id,
-            "bound OpenShell sandbox to SPACE sandbox"
-        );
-        Ok(BoundSandbox { binding, sandbox })
-    }
-
-    /// Answers a create for an ID that is already bound.
-    async fn existing(
-        &self,
-        binding: Binding,
-        indexed: IndexedBinding,
-    ) -> Result<BoundSandbox, CreateError> {
-        if indexed.binding != binding {
-            return Err(CreateError::Conflict {
-                sandbox_id: binding.sandbox_id,
-            });
-        }
-        let space_id = indexed.space_id;
-        let sandbox = self
-            .api
-            .get_sandbox(space_id)
-            .await
-            .map_err(|error| CreateError::Inventory(error.into()))?;
-        match sandbox {
-            Some(sandbox) if !is_leaving(&sandbox) => Ok(BoundSandbox { binding, sandbox }),
-            Some(_) => Err(CreateError::BoundSandboxGone {
-                sandbox_id: binding.sandbox_id,
-                space_id,
-            }),
-            None => {
-                self.forget(&binding.sandbox_id, space_id);
-                Err(CreateError::BoundSandboxGone {
-                    sandbox_id: binding.sandbox_id,
-                    space_id,
-                })
+        let space_id = accepted.sandbox_id;
+        // Paired before waiting, so a delete reaches the sandbox even if this
+        // call times out or is dropped before the sandbox is readable.
+        self.pairings().accept(binding.clone(), space_id);
+        match self.await_created(&binding, accepted).await {
+            Ok(sandbox) => {
+                self.pairings().mark_readable(&binding.sandbox_id, space_id);
+                tracing::info!(
+                    openshell_sandbox_id = %binding.sandbox_id,
+                    space_sandbox_id = %space_id,
+                    "bound OpenShell sandbox to SPACE sandbox"
+                );
+                Ok(BoundSandbox { binding, sandbox })
             }
+            // SPACE has nothing, or nothing of the driver's, for this create.
+            Err(
+                error @ (CreateError::OperationFailed { .. }
+                | CreateError::BoundSandboxGone { .. }
+                | CreateError::BindingNotRecorded { .. }),
+            ) => {
+                self.forget(&binding.sandbox_id, space_id);
+                Err(error)
+            }
+            // The create may still be under way.
+            Err(error) => Err(error),
         }
     }
 
@@ -288,11 +418,24 @@ impl SandboxLifecycle {
     ) -> Result<PublicSandbox, CreateError> {
         let space_id = accepted.sandbox_id;
         let wait = Wait::start(self.timing.poll_interval, self.timing.create_deadline);
+        let stopped = |error| match error {
+            WaitError::Expired => CreateError::TimedOut {
+                space_id,
+                waited: self.timing.create_deadline,
+            },
+            WaitError::Space(error) => CreateError::Space(error),
+        };
+        let gone = || CreateError::BoundSandboxGone {
+            sandbox_id: binding.sandbox_id.clone(),
+            space_id,
+        };
         let mut operation = accepted.operation;
         loop {
             if settled(operation.as_ref()).is_none()
-                && let Some(current) = tolerate(self.api.get_operation(accepted.operation_id).await)
-                    .map_err(CreateError::Space)?
+                && let Some(current) = wait
+                    .read(self.api.get_operation(accepted.operation_id))
+                    .await
+                    .map_err(stopped)?
             {
                 operation = Some(current);
             }
@@ -304,33 +447,23 @@ impl SandboxLifecycle {
                     code: operation.terminal_error_code.clone(),
                 });
             }
-            match tolerate(self.api.get_sandbox(space_id).await).map_err(CreateError::Space)? {
-                Some(Some(sandbox)) => {
-                    if Binding::from_metadata(&sandbox.metadata)
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        != Some(binding)
-                    {
-                        return Err(CreateError::BindingNotRecorded { space_id });
-                    }
-                    return Ok(sandbox);
+            match wait
+                .read(self.api.get_sandbox(space_id))
+                .await
+                .map_err(stopped)?
+            {
+                Some(Some(sandbox)) if !carries(&sandbox, binding) => {
+                    return Err(CreateError::BindingNotRecorded { space_id });
                 }
+                // The key replayed a create whose sandbox has been deleted
+                // since.
+                Some(Some(sandbox)) if is_leaving(&sandbox) => return Err(gone()),
+                Some(Some(sandbox)) => return Ok(sandbox),
                 // Created and already removed again.
-                Some(None) if outcome == Some(Settled::Succeeded) => {
-                    return Err(CreateError::BoundSandboxGone {
-                        sandbox_id: binding.sandbox_id.clone(),
-                        space_id,
-                    });
-                }
+                Some(None) if outcome == Some(Settled::Succeeded) => return Err(gone()),
                 Some(None) | None => {}
             }
-            if !wait.pause().await {
-                return Err(CreateError::TimedOut {
-                    space_id,
-                    waited: self.timing.create_deadline,
-                });
-            }
+            wait.pause().await.map_err(stopped)?;
         }
     }
 
@@ -343,27 +476,54 @@ impl SandboxLifecycle {
         &self,
         sandbox_id: &OpenShellSandboxId,
     ) -> Result<DeleteOutcome, DeleteError> {
-        let Some(indexed) = self.resolve(sandbox_id).await? else {
-            return Ok(DeleteOutcome::NotBound);
+        let paired = match self.paired(sandbox_id) {
+            Some(paired) => paired,
+            // The Gateway drops its record when told nothing is bound, so this
+            // is the last chance to release a sandbox the cache does not know,
+            // such as one whose create outlived the process that sent it.
+            // Unlike `get`, look in SPACE again before saying so.
+            None => {
+                self.list().await?;
+                let Some(paired) = self.paired(sandbox_id) else {
+                    return Ok(DeleteOutcome::NotBound);
+                };
+                paired
+            }
         };
-        let space_id = indexed.space_id;
+        let space_id = paired.space_id;
+        // A sandbox that is not readable is still deleted by ID: a SPACE
+        // delete cancels, or waits for, a create SPACE has accepted and not
+        // finished.
+        let held = self
+            .held(sandbox_id, &paired)
+            .await
+            .map_err(|error| DeleteError::Inventory(error.into()))?;
+        if matches!(held, Held::Unbound) {
+            self.forget(sandbox_id, space_id);
+            return Ok(DeleteOutcome::NotBound);
+        }
+
         let wait = Wait::start(self.timing.poll_interval, self.timing.delete_deadline);
-        let timed_out = || DeleteError::TimedOut {
-            space_id,
-            waited: self.timing.delete_deadline,
+        let stopped = |error| match error {
+            WaitError::Expired => DeleteError::TimedOut {
+                space_id,
+                waited: self.timing.delete_deadline,
+            },
+            WaitError::Space(error) => DeleteError::Space(error),
         };
 
         // SPACE answers a repeated key with the operation that key first
         // started, even after that operation failed. Following a failed
         // operation with a key derived from it lets a retry start a new
         // delete, while repeats of the same retry still share one operation.
-        let mut key = delete_key(sandbox_id, None);
+        // After a restart the chain is walked again from its first key.
+        let last_failed = self.pairings().failed_deletes.get(&space_id).copied();
+        let mut key = delete_key(sandbox_id, last_failed);
         for attempt in 1..=MAX_DELETE_OPERATIONS {
-            let Some(accepted) = self
-                .api
-                .delete_sandbox(&key, space_id)
+            let Some(accepted) = wait
+                .call(self.api.delete_sandbox(&key, space_id))
                 .await
-                .map_err(DeleteError::Space)?
+                .map_err(stopped)?
             else {
                 self.forget(sandbox_id, space_id);
                 return Ok(DeleteOutcome::AlreadyGone);
@@ -371,11 +531,13 @@ impl SandboxLifecycle {
             let operation = self
                 .await_operation(accepted, &wait)
                 .await
-                .map_err(DeleteError::Space)?
-                .ok_or_else(timed_out)?;
+                .map_err(stopped)?;
             if settled(Some(&operation)) == Some(Settled::Succeeded) {
                 break;
             }
+            self.pairings()
+                .failed_deletes
+                .insert(space_id, operation.id);
             tracing::warn!(
                 openshell_sandbox_id = %sandbox_id,
                 space_sandbox_id = %space_id,
@@ -392,19 +554,22 @@ impl SandboxLifecycle {
                 });
             }
             key = delete_key(sandbox_id, Some(operation.id));
+            wait.pause().await.map_err(stopped)?;
         }
 
         // The operation reports success before the sandbox stops being
         // readable; the VM is released once it is gone.
         loop {
-            match tolerate(self.api.get_sandbox(space_id).await).map_err(DeleteError::Space)? {
+            match wait
+                .read(self.api.get_sandbox(space_id))
+                .await
+                .map_err(stopped)?
+            {
                 Some(None) => break,
                 Some(Some(sandbox)) if sandbox.state == SandboxLifecycleState::Deleted => break,
                 Some(Some(_)) | None => {}
             }
-            if !wait.pause().await {
-                return Err(timed_out());
-            }
+            wait.pause().await.map_err(stopped)?;
         }
         self.forget(sandbox_id, space_id);
         tracing::info!(
@@ -415,73 +580,82 @@ impl SandboxLifecycle {
         Ok(DeleteOutcome::Released)
     }
 
-    /// Polls an accepted operation until it settles; `None` when the wait ran
-    /// out first.
+    /// Polls an accepted operation until it settles.
     async fn await_operation(
         &self,
         accepted: SandboxOperationResponse,
         wait: &Wait,
-    ) -> Result<Option<PublicOperationRecord>, SpaceApiError> {
+    ) -> Result<PublicOperationRecord, WaitError> {
         if let Some(operation) = accepted.operation
             && settled(Some(&operation)).is_some()
         {
-            return Ok(Some(operation));
+            return Ok(operation);
         }
         loop {
-            if let Some(current) = tolerate(self.api.get_operation(accepted.operation_id).await)?
+            if let Some(current) = wait
+                .read(self.api.get_operation(accepted.operation_id))
+                .await?
                 && settled(Some(&current)).is_some()
             {
-                return Ok(Some(current));
+                return Ok(current);
             }
-            if !wait.pause().await {
-                return Ok(None);
-            }
+            wait.pause().await?;
         }
     }
 
-    /// Finds the pairing for an OpenShell sandbox, rebuilding the index from
-    /// SPACE when the cache does not have it.
-    async fn resolve(
+    /// Lists SPACE if this process has not done so yet.
+    async fn list_once(&self) -> Result<(), InventoryError> {
+        if !self.reconciled.load(Ordering::Acquire) {
+            self.list().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the SPACE sandbox of a cached pairing and checks that it still
+    /// carries the binding. SPACE metadata can be changed after the pairing
+    /// was cached.
+    async fn held(
         &self,
         sandbox_id: &OpenShellSandboxId,
-    ) -> Result<Option<IndexedBinding>, InventoryError> {
-        if let Some(indexed) = self.indexed(sandbox_id) {
-            return Ok(Some(indexed));
-        }
-        self.list().await?;
-        Ok(self.indexed(sandbox_id))
+        paired: &Paired,
+    ) -> Result<Held, SpaceApiError> {
+        Ok(match self.api.get_sandbox(paired.space_id).await? {
+            None => Held::Absent,
+            Some(sandbox) if carries(&sandbox, &paired.binding) => Held::Bound(Box::new(sandbox)),
+            Some(_) => {
+                tracing::warn!(
+                    openshell_sandbox_id = %sandbox_id,
+                    space_sandbox_id = %paired.space_id,
+                    "SPACE sandbox no longer carries its OpenShell binding"
+                );
+                Held::Unbound
+            }
+        })
     }
 
-    fn indexed(&self, sandbox_id: &OpenShellSandboxId) -> Option<IndexedBinding> {
-        self.index().by_openshell_id(sandbox_id).cloned()
+    fn paired(&self, sandbox_id: &OpenShellSandboxId) -> Option<Paired> {
+        self.pairings().get(sandbox_id)
     }
 
-    /// Drops a pairing whose SPACE sandbox is gone, unless the ID has been
-    /// bound to another SPACE sandbox since.
     fn forget(&self, sandbox_id: &OpenShellSandboxId, space_id: PublicSandboxId) {
-        let mut index = self.index();
-        if index
-            .by_openshell_id(sandbox_id)
-            .is_some_and(|indexed| indexed.space_id == space_id)
-        {
-            index.remove(sandbox_id);
-        }
+        self.pairings().forget(sandbox_id, space_id);
     }
 
-    /// The index holds no invariant that a panic mid-update can break in a
-    /// way worse than a stale cache, which every read path already repairs.
-    fn index(&self) -> MutexGuard<'_, BindingIndex> {
-        self.index.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The pairings hold no invariant that a panic mid-update can break in a
+    /// way worse than a stale cache, which every call already checks against
+    /// SPACE.
+    fn pairings(&self) -> MutexGuard<'_, Pairings> {
+        self.pairings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// The SPACE sandbox to create for `binding`.
 ///
-/// Built from the binding and template alone, so repeating a create sends an
-/// identical request and SPACE answers it as a repeat.
-fn space_request(binding: &Binding, template: TemplateReference) -> CreateSandboxRequest {
+/// Built from the binding alone, so repeating a create sends an identical
+/// request and SPACE answers it as a repeat.
+fn space_request(binding: &Binding) -> CreateSandboxRequest {
     CreateSandboxRequest {
-        template,
+        template: binding.template.clone(),
         runtime: Some(RuntimeKind::Firecracker),
         name: None,
         env: Default::default(),
@@ -493,6 +667,15 @@ fn space_request(binding: &Binding, template: TemplateReference) -> CreateSandbo
         idle_timeout: None,
         idle_action: None,
     }
+}
+
+/// Whether the SPACE sandbox carries exactly `binding` in its metadata.
+fn carries(sandbox: &PublicSandbox, binding: &Binding) -> bool {
+    Binding::from_metadata(&sandbox.metadata)
+        .ok()
+        .flatten()
+        .as_ref()
+        == Some(binding)
 }
 
 /// Whether SPACE is deleting, or has deleted, the sandbox.
@@ -521,19 +704,16 @@ fn settled(operation: Option<&PublicOperationRecord>) -> Option<Settled> {
     }
 }
 
-/// Lets a wait continue past a read that may succeed if repeated.
-fn tolerate<T>(read: Result<T, SpaceApiError>) -> Result<Option<T>, SpaceApiError> {
-    match read {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_retryable() => {
-            tracing::warn!(%error, "SPACE API read failed while waiting; retrying");
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+/// Why a wait stopped before SPACE gave the answer it was waiting for.
+#[derive(Debug)]
+enum WaitError {
+    /// The deadline passed.
+    Expired,
+    Space(SpaceApiError),
 }
 
-/// A bounded wait made of fixed pauses.
+/// A bounded wait: SPACE calls separated by fixed pauses, all inside one
+/// deadline.
 struct Wait {
     interval: Duration,
     deadline: Instant,
@@ -547,34 +727,67 @@ impl Wait {
         }
     }
 
-    /// Pauses for one interval. Returns `false`, without pausing, once the
-    /// deadline has passed.
-    async fn pause(&self) -> bool {
+    /// Runs one SPACE call. The call is not started once the deadline has
+    /// passed, and is abandoned if it is still running when the deadline
+    /// passes.
+    async fn call<T>(
+        &self,
+        call: impl Future<Output = Result<T, SpaceApiError>>,
+    ) -> Result<T, WaitError> {
+        if Instant::now() >= self.deadline {
+            return Err(WaitError::Expired);
+        }
+        match tokio::time::timeout_at(self.deadline, call).await {
+            Ok(answer) => answer.map_err(WaitError::Space),
+            Err(_) => Err(WaitError::Expired),
+        }
+    }
+
+    /// Runs one read like [`Self::call`]; `None` when it failed in a way that
+    /// may not repeat, so the wait goes on.
+    async fn read<T>(
+        &self,
+        read: impl Future<Output = Result<T, SpaceApiError>>,
+    ) -> Result<Option<T>, WaitError> {
+        match self.call(read).await {
+            Ok(value) => Ok(Some(value)),
+            Err(WaitError::Space(error)) if error.is_retryable() => {
+                tracing::warn!(%error, "SPACE API read failed while waiting; retrying");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pauses for one interval, or until the deadline if that comes first.
+    async fn pause(&self) -> Result<(), WaitError> {
         let now = Instant::now();
         if now >= self.deadline {
-            return false;
+            return Err(WaitError::Expired);
         }
         tokio::time::sleep_until((now + self.interval).min(self.deadline)).await;
-        true
+        Ok(())
     }
 }
 
 fn create_key(sandbox_id: &OpenShellSandboxId) -> IdempotencyKey {
-    idempotency_key(format!("openshell-create-{sandbox_id}"))
+    idempotency_key(&format!("openshell-create-{sandbox_id}"))
 }
 
 /// The key for the first delete of a sandbox, or for the delete that follows
 /// the failed operation `after`.
 fn delete_key(sandbox_id: &OpenShellSandboxId, after: Option<OperationId>) -> IdempotencyKey {
-    idempotency_key(match after {
+    idempotency_key(&match after {
         None => format!("openshell-delete-{sandbox_id}"),
         Some(failed) => format!("openshell-delete-{sandbox_id}-after-{failed}"),
     })
 }
 
-fn idempotency_key(value: String) -> IdempotencyKey {
-    IdempotencyKey::parse(value)
-        .expect("a short prefix, an OpenShell sandbox ID and an operation ID are printable ASCII within the key length limit")
+/// Checks the key against the limit SPACE applies to the `Idempotency-Key`
+/// header.
+fn idempotency_key(value: &str) -> IdempotencyKey {
+    IdempotencyKey::parse_header(value.as_bytes())
+        .expect("a short prefix, an OpenShell sandbox ID and an operation ID are printable ASCII within the header's length limit")
 }
 
 #[cfg(test)]
