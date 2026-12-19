@@ -10860,6 +10860,10 @@ fn pending_quarantine_cleanup_retains_erase_safety_and_preserves_failure_markers
                 SandboxStatus::owned(Teardown::Stopping, CleanupState::Required),
                 None,
             ),
+            (
+                SandboxStatus::owned(Teardown::Stopping, CleanupState::Failed),
+                None,
+            ),
         ] {
             assert_eq!(
                 sandbox_erase_safety(status, completion, Some(marker)),
@@ -10976,6 +10980,10 @@ fn adopt_quarantine_cleanup_episode_refuses_mid_flight_retention_and_non_text_re
         (
             "non_text_blob",
             "UPDATE sandboxes SET failure_reason = X'01' WHERE id = ?1".to_owned(),
+        ),
+        (
+            "invalid_utf8_text",
+            "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1".to_owned(),
         ),
     ] {
         let conn = test_conn();

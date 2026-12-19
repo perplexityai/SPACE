@@ -685,16 +685,33 @@ async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
     symlink(cache.path(), run_dir.path().join(&id).join("fc.pid")).unwrap();
     service.cleanup_run_dir = Some(run_dir.path().to_path_buf());
 
-    // Pending quarantine cleanup (both explicit and legacy NULL completion) must
-    // refuse Stop, ordinary Delete, and non-terminal discard Delete.
-    for completion_sql in ["'mark_failed'", "NULL"] {
+    // Keep background cleanup recovery disabled so admission assertions cannot
+    // race the executor settling a discoverable pending-quarantine row into
+    // terminal quarantine between RPCs.
+    assert!(
+        service.cleanup_executor.disable_for_test(),
+        "cleanup executor must not already be running in admission test"
+    );
+    *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(|_, _| {
+        Box::pin(async { panic!("cleanup dispatch must not run when admission refuses") })
+    }));
+
+    // Pending quarantine cleanup (both required and failed, with both explicit
+    // and legacy NULL completion) must refuse Stop, ordinary Delete, and
+    // non-terminal discard Delete.
+    for (cleanup_state, completion_sql) in [
+        ("required", "'mark_failed'"),
+        ("required", "NULL"),
+        ("failed", "'mark_failed'"),
+        ("failed", "NULL"),
+    ] {
         {
             let db = service.db.lock().unwrap();
             db.execute(
                 &format!(
                     "UPDATE sandboxes
                         SET state = 'stopping',
-                            cleanup_state = 'required',
+                            cleanup_state = '{cleanup_state}',
                             cleanup_completion = {completion_sql},
                             failure_reason = ?1
                       WHERE id = ?2"
@@ -717,7 +734,11 @@ async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
             .expect_err("stop must refuse pending quarantine retained row");
         assert!(
             pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&stop_err),
-            "completion={completion_sql}: {stop_err:?}"
+            "cleanup_state={cleanup_state} completion={completion_sql}: {stop_err:?}"
+        );
+        assert!(
+            stop_err.message().contains("retrying the stop"),
+            "stop refusal must name stop, not delete: {stop_err:?}"
         );
         let delete_err = service
             .delete(internal_request(DeleteRequest {
@@ -730,7 +751,11 @@ async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
             .expect_err("ordinary delete must refuse pending quarantine retained row");
         assert!(
             pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&delete_err),
-            "completion={completion_sql}: {delete_err:?}"
+            "cleanup_state={cleanup_state} completion={completion_sql}: {delete_err:?}"
+        );
+        assert!(
+            delete_err.message().contains("retrying the delete"),
+            "delete refusal must name delete: {delete_err:?}"
         );
         let discard_err = service
             .delete(internal_request(discard_request(&id, REASON)))
@@ -739,11 +764,11 @@ async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
         assert_eq!(
             discard_err.code(),
             tonic::Code::FailedPrecondition,
-            "completion={completion_sql}: {discard_err:?}"
+            "cleanup_state={cleanup_state} completion={completion_sql}: {discard_err:?}"
         );
         assert!(
             !pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&discard_err),
-            "completion={completion_sql}: {discard_err:?}"
+            "cleanup_state={cleanup_state} completion={completion_sql}: {discard_err:?}"
         );
     }
 

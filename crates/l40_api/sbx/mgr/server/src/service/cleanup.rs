@@ -112,6 +112,7 @@ pub(super) enum CleanupAdmissionError {
     RetainedFilesystemOnlyCopy {
         sandbox_id: SandboxId,
         detail: Option<String>,
+        operation: &'static str,
     },
     DiscardNotApplicable {
         sandbox_id: SandboxId,
@@ -172,10 +173,14 @@ impl CleanupAdmissionError {
                 );
                 status
             }
-            Self::RetainedFilesystemOnlyCopy { sandbox_id, detail } => {
+            Self::RetainedFilesystemOnlyCopy {
+                sandbox_id,
+                detail,
+                operation,
+            } => {
                 let message = detail.unwrap_or_else(|| {
                     format!(
-                        "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the delete"
+                        "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the {operation}"
                     )
                 });
                 pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(message)
@@ -1336,7 +1341,14 @@ impl SandboxManagerService {
                         })?
                         .is_some()
                 {
-                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                        sandbox_id,
+                        operation: if target_state == SandboxState::Stopping {
+                            "stop"
+                        } else {
+                            "delete"
+                        },
+                    });
                 }
                 return Ok(CleanupAdmission::unpersisted(
                     sandbox_id,
@@ -1489,7 +1501,10 @@ impl SandboxManagerService {
                     sandbox_id = %sandbox_id,
                     "refusing stop: retained filesystem may be the only copy"
                 );
-                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                    sandbox_id,
+                    operation: "stop",
+                });
             }
         }
         let current_execution_generation =

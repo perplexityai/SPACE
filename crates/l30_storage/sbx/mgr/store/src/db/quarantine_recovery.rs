@@ -1487,19 +1487,40 @@ pub fn adopt_quarantine_cleanup_episode(
     let local_artifact_id = adoptable.local_artifact_id();
     let timestamp = now_epoch_i64()?;
     let message = "automatic recovery adopted validated suspend evidence";
+    let timestamp_text = timestamp.to_string();
+    let local_artifact_id_text = local_artifact_id.to_string();
+    let generation = execution_generation.get();
+    let tx = immediate_transaction(conn)?;
+    // SQLite `typeof(failure_reason) = 'text'` still admits invalid UTF-8
+    // stored as TEXT (e.g. `CAST(X'FF' AS TEXT)`). Validate the stored value
+    // inside the adoption transaction before overwriting it so unreadable or
+    // retention-bearing evidence fails closed without mutating the row.
+    let failure_reason_adoptable = tx
+        .query_row(
+            "SELECT failure_reason FROM sandboxes WHERE id = ?1",
+            [&sandbox_id],
+            |row| match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Null => Ok(true),
+                rusqlite::types::ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes)
+                    .is_ok_and(|reason| !super::suspend_evidence_requires_retention(Some(reason)))),
+                _ => Ok(false),
+            },
+        )
+        .optional()?;
+    if failure_reason_adoptable != Some(true) {
+        tx.commit()?;
+        return Ok(QuarantineAdoptionOutcome::FenceChanged);
+    }
     // `state = 'quarantined'` is stricter than the fence's activatable check, so
     // the fence does not repeat it.
     let fence = ExactClaimFence::new(
-        conn,
+        &tx,
         claimed,
         timestamp,
         LeaseRequirement::MustBeLive,
         SandboxStateRequirement::AnyState,
         CleanupRequirement::MustBeAbsent,
     )?;
-    let timestamp_text = timestamp.to_string();
-    let local_artifact_id_text = local_artifact_id.to_string();
-    let generation = execution_generation.get();
     let adopt_sql = format!(
         "UPDATE sandboxes
             SET state = 'stopping',
@@ -1530,7 +1551,6 @@ pub fn adopt_quarantine_cleanup_episode(
         fence.quarantine_row_predicate("qs."),
         fence.sandbox_guards("sandboxes.id"),
     );
-    let tx = immediate_transaction(conn)?;
     let changed = {
         let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
             (":generation", &generation),
@@ -1555,26 +1575,18 @@ pub fn adopt_quarantine_cleanup_episode(
     }
     upsert_sandbox_execution_metadata_in_transaction(&tx, &sandbox_id, execution)?;
     upsert_suspend_local_artifact(&tx, &sandbox_id, local_artifact_id, local_path)?;
-    // Runs inside the transaction that just committed the sandbox to cleanup, so
-    // it deliberately does not re-check the environment it releases into: the
-    // cleanup episode this function inserts below is expected to exist.
-    let release_fence = ExactClaimFence::new(
-        &tx,
-        claimed,
-        timestamp,
-        LeaseRequirement::MustBeLive,
-        SandboxStateRequirement::AnyState,
-        CleanupRequirement::MayExist,
-    )?;
+    // Runs inside the same `IMMEDIATE` transaction before the cleanup episode is
+    // inserted, so `fence` holds the exact live claim predicate without a second
+    // read of `sandbox_quarantine_state`.
     let release_sql = format!(
         "UPDATE sandbox_quarantine_state
             SET claim_token = NULL, claim_expires_at = NULL, updated_at = :timestamp
           WHERE {}",
-        release_fence.quarantine_row_predicate(""),
+        fence.quarantine_row_predicate(""),
     );
     {
         let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":timestamp", &timestamp_text)];
-        binds.extend(release_fence.binds());
+        binds.extend(fence.binds());
         // The count matters here as much as it does in the publisher, and for the
         // same reason: this release is fenced, so zero rows means the fence no
         // longer holds. Discarding it would leave the lease behind while the

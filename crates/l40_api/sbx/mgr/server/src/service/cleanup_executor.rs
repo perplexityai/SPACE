@@ -58,6 +58,11 @@ impl CleanupExecutor {
     pub(super) fn notify(&self) {
         self.wake.notify_one();
     }
+
+    #[cfg(test)]
+    pub(super) fn disable_for_test(&self) -> bool {
+        !self.started.swap(true, Ordering::AcqRel)
+    }
 }
 
 impl Default for CleanupExecutor {
