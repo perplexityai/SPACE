@@ -311,7 +311,7 @@ async fn validation_and_create_reject_driver_overrides_without_mutating_space() 
 }
 
 #[tokio::test]
-async fn create_uses_the_requested_template_or_the_default() {
+async fn create_accepts_only_the_configured_template_explicit_or_default() {
     let space = FakeSpace::new();
     let driver = driver(&space);
     let mut with_image = gateway_sandbox("sb-2", &[]);
@@ -322,7 +322,20 @@ async fn create_uses_the_requested_template_or_the_default() {
         .template
         .as_mut()
         .unwrap()
+        .image = "seed:latest".to_owned();
+    let mut private = gateway_sandbox("sb-4", &[]);
+    private
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
         .image = "python:3".to_owned();
+    assert_eq!(
+        create(&driver, private).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
     let mut bad_image = gateway_sandbox("sb-3", &[]);
     bad_image
         .spec
@@ -342,7 +355,7 @@ async fn create_uses_the_requested_template_or_the_default() {
         .iter()
         .map(|request| request.template.to_string())
         .collect();
-    assert_eq!(templates, ["seed:latest", "python:3"]);
+    assert_eq!(templates, ["seed:latest", "seed:latest"]);
     assert_eq!(rejected.code(), tonic::Code::InvalidArgument, "{rejected}");
 }
 

@@ -78,6 +78,8 @@ spec:
               value: {{ $socketPath | quote }}
             - name: SPACE_API_ENDPOINT
               value: {{ .Values.driver.spaceApiEndpoint | quote }}
+            - name: SPACE_ALLOW_INSECURE_HTTP
+              value: {{ .Values.driver.allowInsecureHttp | quote }}
             - name: SPACE_API_TOKEN
               valueFrom:
                 secretKeyRef:
