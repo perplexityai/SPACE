@@ -329,6 +329,19 @@ async fn an_override_at_the_templates_generation_replaces_its_observation() -> T
     )
     .await?;
     let template = observed().await?.ok_or("the template report is observed")?;
+    let observed_source = || async {
+        let [state] = <[_; 1]>::try_from(
+            pplx_space_sandbox_teardown::direct::observed_reads::observed_states(
+                &pool,
+                &[inheritor],
+                pplx_space_state_reconciliation::FACET_NETWORK_POLICY,
+            )
+            .await?,
+        )
+        .map_err(|rows| format!("{} observed states of {inheritor}", rows.len()))?;
+        TestResult::<_>::Ok(state.observed_network_policy_source)
+    };
+    assert_eq!(observed_source().await?.as_deref(), Some("template"));
 
     let held = NetworkPolicyV1::deny_all();
     publish_applied(
@@ -346,5 +359,7 @@ async fn an_override_at_the_templates_generation_replaces_its_observation() -> T
         after.observed_generation,
         Some(i64::try_from(template_generation)?)
     );
+    // The status compares this source with the desired one, so it reads stale.
+    assert_eq!(observed_source().await?.as_deref(), Some("override"));
     Ok(())
 }
