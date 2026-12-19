@@ -1160,36 +1160,28 @@ impl SandboxManagerService {
         snapshots_dir: std::path::PathBuf,
         context: &'static str,
     ) -> Result<(), crate::snapshot_restore::RestoreError> {
+        use crate::snapshot_restore::RestoreError;
+        let io_err = |source| RestoreError::InspectRestoreUpgradeBackup {
+            sandbox_id,
+            context,
+            path: snapshots_dir.clone(),
+            source,
+        };
         let probe_dir = snapshots_dir.clone();
-        let backup_probe = self
+        let has = self
             .blocking_artifact_io(move |_| {
                 Ok(super::eviction::has_unretired_restore_upgrade_backup(
                     &probe_dir,
                 ))
             })
             .await
-            .map_err(|error| {
-                crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
-                    sandbox_id,
-                    context,
-                    path: snapshots_dir.clone(),
-                    source: std::io::Error::other(error.message().to_owned()),
-                }
-            })?;
-        if backup_probe.map_err(|source| {
-            crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
+            .map_err(|e| io_err(std::io::Error::other(e.message().to_owned())))?
+            .map_err(io_err)?;
+        if has {
+            return Err(RestoreError::RetainedFilesystemOnlyCopy {
                 sandbox_id,
                 context,
-                path: snapshots_dir,
-                source,
-            }
-        })? {
-            return Err(
-                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
-                    sandbox_id,
-                    context,
-                },
-            );
+            });
         }
         Ok(())
     }

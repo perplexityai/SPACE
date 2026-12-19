@@ -420,50 +420,39 @@ async fn restore_rootfs_policy_failure_is_permanent_not_a_retry_response() {
 
 #[tokio::test]
 async fn restore_retained_filesystem_copy_is_permanent_and_inspection_io_is_retryable() {
-    let sandbox_id = SandboxId::new();
-    let sandbox_id_str = sandbox_id.to_string();
-    let mut provenance = RestoredSnapshotProvenance::default();
-    let retained = stage_remote_suspend_restore_if_needed(
-        &sandbox_id_str,
-        &SandboxManagerService::for_test(crate::db::test_conn()),
-        SuspendRestorePlacement::RemoteOnly,
-        Some("s3://test/selected-snapshot?region=us-east-1"),
-        &mut provenance,
-        |_, _| async move {
-            Err(
-                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
-                    sandbox_id,
-                    context: "in-place restore-scope cleanup",
-                },
-            )
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&retained),
-        "{retained:?}"
+    use crate::snapshot_restore::RestoreError;
+    let (sid, svc) = (
+        SandboxId::new(),
+        SandboxManagerService::for_test(crate::db::test_conn()),
     );
-    let io_error = stage_remote_suspend_restore_if_needed(
-        &sandbox_id_str,
-        &SandboxManagerService::for_test(crate::db::test_conn()),
-        SuspendRestorePlacement::RemoteOnly,
-        Some("s3://test/selected-snapshot?region=us-east-1"),
-        &mut provenance,
-        |_, _| async move {
-            Err(
-                crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
-                    sandbox_id,
-                    context: "in-place restore-scope cleanup",
-                    path: std::path::PathBuf::from("/tmp/snapshots"),
-                    source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
-                },
+    let run = |err: RestoreError| {
+        let (s, svc) = (sid.to_string(), svc.clone());
+        async move {
+            let mut prov = RestoredSnapshotProvenance::default();
+            stage_remote_suspend_restore_if_needed(
+                &s,
+                &svc,
+                SuspendRestorePlacement::RemoteOnly,
+                Some("s3://test/selected-snapshot?region=us-east-1"),
+                &mut prov,
+                |_, _| async move { Err(err) },
             )
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(io_error.code(), tonic::Code::Unavailable);
+            .await
+            .unwrap_err()
+        }
+    };
+    let e1 = RestoreError::RetainedFilesystemOnlyCopy {
+        sandbox_id: sid,
+        context: "cleanup",
+    };
+    assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&run(e1).await));
+    let e2 = RestoreError::InspectRestoreUpgradeBackup {
+        sandbox_id: sid,
+        context: "cleanup",
+        path: std::path::PathBuf::from("/tmp/snapshots"),
+        source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+    };
+    assert_eq!(run(e2).await.code(), tonic::Code::Unavailable);
 }
 
 async fn run_selected_remote_stage_for_test(

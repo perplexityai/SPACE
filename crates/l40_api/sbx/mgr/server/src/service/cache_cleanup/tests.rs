@@ -940,24 +940,19 @@ fn inventory_keeps_a_quarantined_row_without_local_evidence() {
 
 #[test]
 fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
-    let conn = crate::db::test_conn();
-    let (retained, stale) = (SandboxId::new(), SandboxId::new());
+    use crate::db::{
+        self, InventoryOwnershipReason::LifecycleOwned, InventoryStaleRowMutation::Deferred,
+    };
+    let (conn, retained, stale) = (db::test_conn(), SandboxId::new(), SandboxId::new());
     let retained_id = retained.to_string();
     for id in [&retained_id, &stale.to_string()] {
         crate::service::tests::service_tests::insert_test_sandbox(&conn, id, SandboxState::Failed);
     }
-    conn.execute(
-        "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-        crate::db::fixture::params![
-            pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP,
-            &retained_id
-        ],
-    )
-    .unwrap();
-    let row = crate::db::get_sandbox(&conn, &retained_id)
-        .unwrap()
-        .unwrap();
-    let (cache_dir, run_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
+    let sql = "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2";
+    conn.execute(sql, [marker, &retained_id]).unwrap();
+    let row = db::get_sandbox(&conn, &retained_id).unwrap().unwrap();
+    let (cache, run) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let fenced = std::sync::Mutex::new(Vec::new());
     let guards = InventoryOwnershipGuards::new(
         |id: &str| {
@@ -967,7 +962,7 @@ fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
         |_: SandboxId| Some(()),
         &inventory_execution_for_test,
     );
-    let paths = SandboxInventoryPaths::new(cache_dir.path(), run_dir.path());
+    let paths = SandboxInventoryPaths::new(cache.path(), run.path());
     let report = reconcile_sandbox_inventory_ids(
         &conn,
         paths,
@@ -978,18 +973,14 @@ fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
         guards,
     )
     .unwrap();
-    assert_eq!(report.changed_ids(), vec![stale]);
-    assert_eq!(*fenced.lock().unwrap(), vec![stale.to_string()]);
-    assert!(
-        crate::db::get_sandbox(&conn, &retained_id)
-            .unwrap()
-            .is_some()
-    );
     assert_eq!(
-        crate::db::delete_sandbox_if_inventory_witness_matches(&conn, &row).unwrap(),
-        crate::db::InventoryStaleRowMutation::Deferred(
-            crate::db::InventoryOwnershipReason::LifecycleOwned
-        )
+        (report.changed_ids(), fenced.into_inner().unwrap()),
+        (vec![stale], vec![stale.to_string()])
+    );
+    assert!(db::get_sandbox(&conn, &retained_id).unwrap().is_some());
+    assert_eq!(
+        db::delete_sandbox_if_inventory_witness_matches(&conn, &row).unwrap(),
+        Deferred(LifecycleOwned)
     );
 }
 

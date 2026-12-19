@@ -564,10 +564,7 @@ impl SandboxManagerService {
         cache_dir: std::path::PathBuf,
         sandbox_id: SandboxId,
     ) -> Result<
-        Result<
-            suspend_snapshot_publication::ValidatedSuspendSnapshotArtifact,
-            suspend_snapshot_publication::CanonicalSuspendSnapshotRecoveryError,
-        >,
+        Result<suspend_snapshot_publication::ValidatedSuspendSnapshotArtifact, String>,
         tokio::task::JoinError,
     > {
         // Only the canonical artifact is validated here; staging directories
@@ -588,9 +585,22 @@ impl SandboxManagerService {
             .inspect_retained_sources(sources, &mut Default::default())
             .await;
         tokio::task::spawn_blocking(move || {
+            let snapshots_dir = cache_dir.join(sandbox_id.to_string()).join("snapshots");
+            match super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err("unretired restore-upgrade backup retains quarantine".to_string());
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "failed to inspect restore-upgrade backups: {error}"
+                    ));
+                }
+            }
             suspend_snapshot_publication::validate_canonical_suspend_snapshot_for_recovery(
                 &cache_dir, sandbox_id, &verdicts,
             )
+            .map_err(|error| error.to_string())
         })
         .await
     }

@@ -271,36 +271,31 @@ async fn an_unrecorded_snapshot_holds_off_the_replacement() {
 }
 
 /// An unretired restore-upgrade backup beside a backed-up stale copy holds off
-/// the replacement with `FailedPrecondition` and retention metadata intact
-/// rather than converting it to a retryable `Aborted`.
+/// replacement with `FailedPrecondition` and retention metadata intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unretired_restore_upgrade_backup_holds_off_the_replacement_with_retention_metadata() {
-    let backup = format!(
-        "{}{}",
-        crate::service::eviction::RESTORE_UPGRADE_BACKUP_PREFIX,
-        uuid::Uuid::now_v7()
-    );
+    let prefix = crate::service::eviction::RESTORE_UPGRADE_BACKUP_PREFIX;
+    let backup = format!("{prefix}{}", uuid::Uuid::now_v7());
     with_cluster_api(BackupReadiness::backs(STALE), async move || {
         let (f, cleanups) = stale_copy(false, Some(STALE));
         let backup_dir = f.add_snapshot_dir(&backup);
 
         let refused = f.pod_upgrade_error(operation()).await;
-
         assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
-        assert!(
-            pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&refused),
-            "{refused:?}"
-        );
+        assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&refused));
+        let skip = crate::sandbox_eviction::claim_refusal_skip_reason(&refused, true);
         assert_eq!(
-            crate::sandbox_eviction::claim_refusal_skip_reason(&refused, true),
+            skip,
             crate::sandbox_eviction::SkipReason::RetainedFilesystemOnlyCopy
         );
         assert!(refused.message().contains(&backup), "{refused}");
         f.assert_copy_untouched(Some(STALE), &cleanups);
         assert!(backup_dir.exists());
 
-        let (evicted, skipped) = crate::sandbox_eviction::evict_tick_for_test(&f.service).await;
-        assert_eq!((evicted, skipped), (0, 1));
+        assert_eq!(
+            crate::sandbox_eviction::evict_tick_for_test(&f.service).await,
+            (0, 1)
+        );
         f.assert_copy_untouched(Some(STALE), &cleanups);
         assert!(backup_dir.exists());
     })

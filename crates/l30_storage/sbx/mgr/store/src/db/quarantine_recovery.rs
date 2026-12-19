@@ -428,6 +428,16 @@ pub(super) fn decode_quarantine_recovery_row(
     // diagnostic text with no validation, so a value it cannot parse only
     // means no stop is recorded, never a malformed row.
     let stopped = automatic_recovery_stopped(&row.get::<_, rusqlite::types::Value>(14)?);
+    let Some(failure_reason) = nullable_stored_text(row.get::<_, rusqlite::types::Value>(15)?)
+    else {
+        tracing::warn!(
+            "skipping quarantine recovery row whose failure_reason has unexpected storage class"
+        );
+        return Ok(QuarantineRecoveryRow::Malformed);
+    };
+    if super::suspend_evidence_requires_retention(failure_reason.as_deref()) {
+        return Ok(QuarantineRecoveryRow::Ineligible);
+    }
     // Read the stored values without converting. These tables are not
     // `STRICT`, so any column can hold any storage class, and asking
     // rusqlite to convert would turn one mistyped value into a query
@@ -964,7 +974,13 @@ pub fn claim_quarantine_recovery_candidate(
     };
     // A stopped episode has no retry time, which reads as due. Refusing it here
     // keeps the claim authoritative rather than trusting the scan.
-    if automatic_recovery_stopped(&last_error) {
+    if automatic_recovery_stopped(&last_error)
+        || super::sandboxes::retained_filesystem_failure_reason(
+            conn,
+            &candidate.sandbox_id.to_string(),
+        )?
+        .is_some()
+    {
         return Ok(None);
     }
     // Only the run is cleared; `attempt_count` and the backoff advance as for
@@ -1493,6 +1509,10 @@ pub fn adopt_quarantine_cleanup_episode(
         fence.sandbox_guards("sandboxes.id"),
     );
     let tx = immediate_transaction(conn)?;
+    if super::sandboxes::retained_filesystem_failure_reason(&tx, &sandbox_id)?.is_some() {
+        tx.commit()?;
+        return Ok(QuarantineAdoptionOutcome::FenceChanged);
+    }
     let changed = {
         let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
             (":generation", &generation),
