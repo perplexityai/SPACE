@@ -1551,14 +1551,9 @@ impl SandboxManagerService {
                             crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
                         })?;
                         let view = crate::db::read::sandbox_view(&db, &canonical_id);
-                        if let Some(claimed) = recovery.map(|context| context.claim)
-                            && !view
-                                .quarantine()
-                                .claim_is_current(claimed)
-                                .map_err(|source| RestoreError::ReadQuarantineRecoveryClaim {
-                                    source,
-                                })?
-                        {
+                        if !view.quarantine().claim_is_current(recovery.claim).map_err(
+                            |source| RestoreError::ReadQuarantineRecoveryClaim { source },
+                        )? {
                             return Err(RestoreError::QuarantineRecoveryClaimSuperseded {
                                 sandbox_id,
                             });
