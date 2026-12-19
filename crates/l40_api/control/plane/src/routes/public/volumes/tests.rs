@@ -765,7 +765,7 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
 }
 
 #[tokio::test]
-async fn get_volume_exposes_mount_state_and_keeps_the_latest_operation_after_cleanup()
+async fn get_volume_exposes_mount_state_and_applies_original_expiry_after_cleanup()
 -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
@@ -806,67 +806,136 @@ async fn get_volume_exposes_mount_state_and_keeps_the_latest_operation_after_cle
         access: VolumeAccess::Write,
         operation_id: operation,
     }];
-    let mut expected = created.clone();
-    expected["latest_operation_id"] = json!(operation);
-    expected["attachments"] = json!([{
-        "sandbox_id": sandbox, "path": "/data", "subpath": null, "access": "write", "operation_id": operation,
-    }]);
-    for (state, name, failure) in [
-        (
-            VolumeState::Attaching {
-                latest_operation_id: operation,
-                attachments: attachments.clone(),
-            },
-            "attaching",
-            Value::Null,
-        ),
-        (
-            VolumeState::Attached {
-                latest_operation_id: operation,
-                attachments: attachments.clone(),
-            },
-            "attached",
-            Value::Null,
-        ),
-        (
-            VolumeState::FailedBound {
-                latest_operation_id: operation,
-                attachments,
-                failure_reason: VolumeFailureReason::MountFailed,
-            },
-            "failed_bound",
-            json!("mount_failed"),
-        ),
-    ] {
-        // Bound volumes do not expire, even while the first mount is in flight.
+    for age in [29, 31] {
+        let created_at = OffsetDateTime::now_utc() - time::Duration::days(age);
+        let mut expected = created.clone();
+        expected["created_at"] = json!(created_at.format(&Rfc3339)?);
+        store
+            .volumes
+            .lock()
+            .unwrap()
+            .get_mut(&(org_id, id))
+            .unwrap()
+            .record
+            .created_at = created_at;
+        expected["latest_operation_id"] = json!(operation);
+        expected["attachments"] = json!([{
+            "sandbox_id": sandbox, "path": "/data", "subpath": null, "access": "write", "operation_id": operation,
+        }]);
+        for (state, name, failure) in [
+            (
+                VolumeState::Attaching {
+                    latest_operation_id: operation,
+                    attachments: attachments.clone(),
+                },
+                "attaching",
+                Value::Null,
+            ),
+            (
+                VolumeState::Attached {
+                    latest_operation_id: operation,
+                    attachments: attachments.clone(),
+                },
+                "attached",
+                Value::Null,
+            ),
+            (
+                VolumeState::FailedBound {
+                    latest_operation_id: operation,
+                    attachments: attachments.clone(),
+                    failure_reason: VolumeFailureReason::MountFailed,
+                },
+                "failed_bound",
+                json!("mount_failed"),
+            ),
+        ] {
+            // Bound volumes do not expire, even while the first mount is in flight.
+            {
+                let mut volumes = store.volumes.lock().unwrap();
+                let volume = volumes.get_mut(&(org_id, id)).unwrap();
+                volume.state = state;
+            }
+            expected["state"] = json!(name);
+            expected["failure_reason"] = failure;
+            let (status, _, actual) = read().await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(actual, expected);
+        }
+
         {
             let mut volumes = store.volumes.lock().unwrap();
             let volume = volumes.get_mut(&(org_id, id)).unwrap();
-            volume.record.created_at = OffsetDateTime::UNIX_EPOCH;
-            volume.state = state;
+            volume.state = VolumeState::Available {
+                latest_operation_id: Some(operation),
+            };
         }
-        expected["created_at"] = json!("1970-01-01T00:00:00Z");
-        expected["state"] = json!(name);
-        expected["failure_reason"] = failure;
         let (status, _, actual) = read().await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(actual, expected);
+        if age == 29 {
+            let mut cleaned = created.clone();
+            cleaned["created_at"] = expected["created_at"].clone();
+            cleaned["latest_operation_id"] = json!(operation);
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(actual, cleaned);
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(actual["code"], "not_found");
+        }
+        assert_eq!(
+            store.volumes.lock().unwrap()[&(org_id, id)]
+                .record
+                .created_at,
+            created_at
+        );
     }
+    Ok(())
+}
 
-    {
-        let mut volumes = store.volumes.lock().unwrap();
-        let volume = volumes.get_mut(&(org_id, id)).unwrap();
-        volume.state = VolumeState::Available {
-            latest_operation_id: Some(operation),
-        };
-        volume.record.created_at =
-            OffsetDateTime::parse(created["created_at"].as_str().unwrap(), &Rfc3339).unwrap();
+#[tokio::test]
+async fn unsupported_volume_methods_reject_before_owner_lookup() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    seed_key(&db, org, "owner", false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    // Keep the item GET-only even when another method shares its path.
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.native_hidden_operations = HiddenOperationsGate::all_orgs();
+    state.volume_store = Some(store.clone());
+    let mut mounts = crate::routes::public::mounted_operations();
+    mounts
+        .retain(|(operation, _)| matches!(*operation, native::CREATE_VOLUME | native::GET_VOLUME));
+    let routes = crate::routes::public::native_router(state.clone(), mounts);
+    let app = Router::new().nest("/v1", routes).with_state(state);
+    let (status, _, created) = post(&app, Some("owner"), "method-check", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/volumes/{}", created["id"].as_str().unwrap());
+    let missing = format!("/v1/volumes/{}", PublicVolumeId::new());
+    let mut results = Vec::new();
+    for (method, target, fail) in [
+        (Method::PUT, &path, false),
+        (Method::DELETE, &missing, false),
+        (Method::PATCH, &path, true),
+    ] {
+        let before = store.get_calls.load(Ordering::SeqCst);
+        store.fail_next.store(usize::from(fail), Ordering::SeqCst);
+        let (status, headers, _) =
+            send_raw(&app, method, target, Some("owner"), None, &[], None).await;
+        results.push((
+            status,
+            headers.get(header::ALLOW).cloned(),
+            store.get_calls.load(Ordering::SeqCst) - before,
+        ));
     }
-    let mut cleaned = created;
-    cleaned["latest_operation_id"] = json!(operation);
-    let (status, _, actual) = read().await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(actual, cleaned);
+    assert_eq!(
+        results,
+        vec![
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some(header::HeaderValue::from_static("GET,HEAD")),
+                0
+            );
+            3
+        ]
+    );
     Ok(())
 }
 
@@ -905,6 +974,14 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
         send(&app, Method::GET, &path, Some("other"), None, &rid, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(foreign, missing);
+    for (bearer, expected) in [("owner", StatusCode::OK), ("other", StatusCode::NOT_FOUND)] {
+        let before = store.get_calls.load(Ordering::SeqCst);
+        let (status, _, body) =
+            send_raw(&app, Method::HEAD, &path, Some(bearer), None, &rid, None).await;
+        assert_eq!(status, expected);
+        assert!(body.is_empty());
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), before + 1);
+    }
     for invalid in [
         "invalid".to_owned(),
         OperationId::new().to_string(),
@@ -931,7 +1008,8 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
     )
     .await?;
     let absent = build_app(&db, EnabledOrgs::All, None, false).await?;
-    for method in [Method::GET, Method::PUT] {
+    let before = store.get_calls.load(Ordering::SeqCst);
+    for method in [Method::GET, Method::HEAD, Method::PUT] {
         let (_, _, unknown) = send(
             &app,
             method.clone(),
@@ -958,6 +1036,7 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
             assert_eq!(body, unknown);
         }
     }
+    assert_eq!(store.get_calls.load(Ordering::SeqCst), before);
     {
         let mut volumes = store.volumes.lock().unwrap();
         let volume = volumes.get_mut(&(org, id)).unwrap();
