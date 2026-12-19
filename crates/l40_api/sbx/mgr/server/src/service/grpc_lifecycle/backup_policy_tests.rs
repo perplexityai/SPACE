@@ -2021,8 +2021,9 @@ async fn a_template_manager_without_the_policy_read_is_asked_with_get_template(
         .map(|lookup| lookup.channel)
         .collect::<Vec<_>>();
     // The cached default is older than the expected one, so the check is
-    // made once more, against a new GetTemplate.
-    assert_eq!(channels, [PolicyRead, PolicyRead, Shared]);
+    // made once more, against a new lookup, which tries the read before
+    // GetTemplate.
+    assert_eq!(channels, [PolicyRead, PolicyRead, PolicyRead, Shared]);
     drain_service_tasks(&service).await;
 }
 
@@ -2081,6 +2082,45 @@ async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
         result.expect("another template's change doesn't concern this sandbox");
         assert_eq!(row.network_policy_override, None);
     }
+    drain_service_tasks(&service).await;
+}
+
+/// A change notification that arrives while an update checks the default,
+/// and that the check reads past, doesn't refuse the update: the default it
+/// was checked against is the one after the change.
+#[tokio::test(start_paused = true)]
+async fn a_change_notification_the_check_read_past_doesnt_refuse_the_update() {
+    use std::time::Duration;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5)
+            .delaying_policy_reads(Duration::from_secs(2)),
+    );
+    let (service, id) = override_with_cached_default(template_manager).await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the check still reads: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    service
+        .template_network_policy_updated(internal_request(
+            crate::proto::TemplateNetworkPolicyUpdatedRequest {
+                template: "seed".into(),
+                policy: Some(wire_policy(Egress::Allow)),
+                authority: wire_authority(PolicyAuthority::Cluster),
+                generation: 5,
+            },
+        ))
+        .await
+        .expect("the notification is accepted");
+
+    clear
+        .await
+        .expect("the check read the default after the change");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_override, None);
     drain_service_tasks(&service).await;
 }
 

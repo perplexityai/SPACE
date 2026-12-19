@@ -411,6 +411,28 @@ async fn a_fresh_read_a_notification_overtook_is_read_again() {
     }
 }
 
+/// The gateway's lookups read the default without the build too, so the
+/// default a check accepted is there for the gateway however long the build
+/// takes to resolve.
+#[tokio::test(start_paused = true)]
+async fn the_gateway_resolves_a_default_without_waiting_for_the_build() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates = template_manager_serving(&served).delayed(Duration::from_secs(150));
+    let (cache, _templates) = cache_with(templates);
+
+    let policy = cache
+        .get_or_fetch("seed")
+        .await
+        .expect("the read answers within the wait");
+
+    assert_eq!(policy.generation, 5);
+}
+
 /// A lookup that asked Template Manager before a fresh read, and answers
 /// after it, neither replaces the read's default nor answers its callers:
 /// nothing orders the two answers, so they ask again. That includes a caller
@@ -1098,10 +1120,8 @@ async fn template_policy_cache_bounds_churn_without_retiring_pending_claims() {
     }));
     assert!(futures_util::poll!(&mut waiting).is_pending());
     let claim = Arc::clone(&cache.inner.lock().await.pending_fetches["pending"].claim);
+    // All within the read wait: eviction has to take entries a read may need.
     for i in 0..TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY + 2 {
-        if i == TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY {
-            tokio::time::advance(TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT).await;
-        }
         cache
             .get_or_fetch_with(&format!("template-{i}"), |_| async {
                 Ok(EffectiveNetworkPolicy::new(

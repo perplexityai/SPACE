@@ -177,13 +177,20 @@ impl SandboxManagerService {
     /// A default older than the expected one, or a fetch a change
     /// notification ended, gets one more check. Refusals carry the
     /// template-policy dependency marker; a malformed hint is invalid. Returns
-    /// the served default the hint was checked against, or `None` without a
-    /// hint.
+    /// the served default the hint was checked against, with the change
+    /// notifications since the check that passed asked for it, or `None`
+    /// without a hint.
     async fn require_expected_template_default(
         &self,
         template: &str,
         req: &SetNetworkPolicyRequest,
-    ) -> Result<Option<crate::service::network_policy::EffectiveNetworkPolicy>, Status> {
+    ) -> Result<
+        Option<(
+            crate::service::network_policy::EffectiveNetworkPolicy,
+            crate::service::network_policy::TemplatePolicyChanges,
+        )>,
+        Status,
+    > {
         let Some(expected) = crate::service::network_policy::template_network_policy_from_proto(
             req.template_network_policy.as_ref(),
             req.template_network_policy_generation,
@@ -193,12 +200,13 @@ impl SandboxManagerService {
             return Ok(None);
         };
         let policies = &self.template_network_policies;
-        match policies.require_hint(template, &expected, true).await {
+        match policies.check_hint(template, &expected).await {
             Err(status) if status.code() == tonic::Code::Unavailable => {
-                policies.require_hint(template, &expected, true).await
+                policies.check_hint(template, &expected).await
             }
             checked => checked,
         }
+        .map(Some)
     }
 
     pub(in crate::service) async fn get_network_policy(
@@ -260,16 +268,15 @@ impl SandboxManagerService {
         }
         // The template check can wait on Template Manager, so it runs before
         // the wake lock instead of holding back a wake. Only the checked
-        // default, and the change notifications since the check began, cross
+        // default, and the change notifications since it was asked for, cross
         // into the locked section, which decides the update from the row it
         // reads there.
         let template_default_check =
             if update_checks_template_default(&sandbox, req, requested_authority) {
-                let changes = self.template_network_policies.watch_changes();
                 let checked = self
                     .require_expected_template_default(&sandbox.template, req)
                     .await?;
-                Some((sandbox.template.clone(), checked, changes))
+                Some((sandbox.template.clone(), checked))
             } else {
                 None
             };
@@ -305,21 +312,24 @@ impl SandboxManagerService {
             requested_authority,
         ) {
             match template_default_check {
-                Some((template, checked, mut changes)) if template == sandbox.template => {
-                    // The default changed while the update waited, so the
-                    // one it checked may be gone. As with a changed row, the
-                    // next send checks the new one.
-                    if checked.is_some() && changes.changed(&template) {
-                        return Err(
-                            pplx_space_sbx_mgr_client::template_policy_dependency_status(
-                                Status::aborted(
-                                    "the template's default changed while the update waited; send it again",
+                Some((template, checked)) if template == sandbox.template => match checked {
+                    Some((policy, mut changes)) => {
+                        // The default changed while the update waited, so
+                        // the one it checked may be gone. As with a changed
+                        // row, the next send checks the new one.
+                        if changes.changed(&template) {
+                            return Err(
+                                pplx_space_sbx_mgr_client::template_policy_dependency_status(
+                                    Status::aborted(
+                                        "the template's default changed while the update waited; send it again",
+                                    ),
                                 ),
-                            ),
-                        );
+                            );
+                        }
+                        Some(policy)
                     }
-                    checked
-                }
+                    None => None,
+                },
                 // Without an expected default there is nothing to check.
                 _ if req.template_network_policy.is_none() => None,
                 // The row changed while the update waited for the lock,
