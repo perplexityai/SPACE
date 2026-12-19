@@ -40,9 +40,14 @@ fn parse_uuid_field(value: &str, field: &'static str) -> Result<Uuid, Status> {
 
 fn project_sandbox_network_policy_states(
     rows: Vec<SandboxPolicyRow>,
+    writes: super::guarded_policy_writes::GuardedClusterPolicyWrites,
 ) -> Vec<SandboxNetworkPolicyState> {
     let mut states = Vec::with_capacity(rows.len());
     for row in rows {
+        let expected_policy_ref =
+            super::guarded_policy_writes::expected_sandbox_policy_ref(&row, writes)
+                .map(|reference| reference.to_string())
+                .unwrap_or_default();
         // The node fences the sandbox's apply on the sandbox's own generation
         // lineage, whether the effective policy is an override or inherited.
         // Using the template generation on the inherited path wedged a clear
@@ -64,6 +69,7 @@ fn project_sandbox_network_policy_states(
             policy: Some(common_network_policy_to_proto(&effective_policy)),
             generation: db_generation_to_proto(generation),
             template: row.template_id.unwrap_or_default(),
+            expected_policy_ref,
         });
     }
     states
@@ -823,6 +829,7 @@ impl ClusterApi for ClusterApiService {
         let request = request.into_inner();
         let templates = dedupe_optional_strings(request.templates);
         let sandbox_ids = parse_sandbox_ids(request.sandbox_ids)?;
+        let guarded_read = request.guarded_read;
 
         let template_rows = if templates.is_empty() {
             Vec::new()
@@ -862,10 +869,10 @@ impl ClusterApi for ClusterApiService {
             })
             .collect();
 
-        let sandbox_states = if sandbox_ids.is_empty() {
+        let sandbox_rows = if sandbox_ids.is_empty() {
             Vec::new()
         } else {
-            let rows = pplx_space_sandbox_store::network_policy_inputs_placed_on(
+            pplx_space_sandbox_store::network_policy_inputs_placed_on(
                 &self.db,
                 origin.id,
                 &sandbox_ids,
@@ -874,10 +881,21 @@ impl ClusterApi for ClusterApiService {
             .map_err(|err| Status::internal(format!("query sandbox policies: {err}")))?
             .into_iter()
             .map(SandboxPolicyRow::try_from)
-            .collect::<Result<Vec<_>, Status>>()?;
-
-            project_sandbox_network_policy_states(rows)
+            .collect::<Result<Vec<_>, Status>>()?
         };
+        super::guarded_policy_writes::refuse_forward_rules_without_guarded_read(
+            guarded_read,
+            template_by_name
+                .values()
+                .map(|row| &row.network_policy_json)
+                .chain(sandbox_rows.iter().filter_map(|row| {
+                    row.network_policy_json
+                        .as_ref()
+                        .or(row.template_network_policy_json.as_ref())
+                })),
+        )?;
+        let sandbox_states =
+            project_sandbox_network_policy_states(sandbox_rows, self.guarded_cluster_policy_writes);
 
         Ok(Response::new(GetNodeNetworkPolicyStateResponse {
             templates: template_states,
