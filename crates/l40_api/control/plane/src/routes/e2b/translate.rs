@@ -1173,16 +1173,17 @@ fn is_quarantined_terminal_conflict(status: StatusCode, message: &str) -> bool {
         return false;
     }
     let normalized = message.trim().to_ascii_lowercase();
+    if !normalized.starts_with("sandbox ") {
+        return false;
+    }
     let trailing_lifecycle = [
-        "sandbox cannot be restored while lifecycle is ",
-        "sandbox cannot be woken while lifecycle is ",
+        " while lifecycle is ",
+        " cannot begin direct restore from lifecycle ",
     ]
     .into_iter()
-    .find_map(|prefix| normalized.strip_prefix(prefix))
-    .or_else(|| {
+    .find_map(|marker| {
         normalized
-            .strip_prefix("sandbox ")
-            .and_then(|rest| rest.split_once(" cannot begin direct restore from lifecycle "))
+            .rsplit_once(marker)
             .map(|(_, lifecycle)| lifecycle)
     });
     trailing_lifecycle.is_some_and(|lifecycle| lifecycle.trim() == "quarantined")

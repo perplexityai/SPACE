@@ -4013,7 +4013,7 @@ fn connect_teardown_check_answers_tombstones_not_found() {
         (
             "quarantined",
             StatusCode::CONFLICT,
-            "Sandbox is quarantined",
+            "Sandbox is unavailable",
             ResponseKind::RouteUnavailable,
         ),
     ] {
@@ -4293,7 +4293,7 @@ async fn failed_terminal_state_detail_serializes_failed_and_recover_mapper_fails
         response,
         StatusCode::CONFLICT,
         409,
-        "Sandbox is quarantined",
+        "Sandbox is unavailable",
         "quarantined terminal read with resident observed started status",
     )
     .await;
@@ -6903,7 +6903,7 @@ async fn quarantined_terminal_state_control_plane_routes_return_sandbox_quaranti
             response,
             StatusCode::CONFLICT,
             409,
-            "Sandbox is quarantined",
+            "Sandbox is unavailable",
             label,
         )
         .await;

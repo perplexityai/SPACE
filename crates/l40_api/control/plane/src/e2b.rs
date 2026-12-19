@@ -679,12 +679,14 @@ pub mod errors {
                 .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
         }
 
-        /// The sandbox is held in quarantine and cannot be reconnected until
-        /// cleared. Returns 409 Conflict (not 404, which triggers SDK
+        /// The sandbox is held in an internal non-connectable state (such as
+        /// quarantine) and cannot be reconnected right now. Returns 409
+        /// Conflict with an external-facing message that does not expose
+        /// internal lifecycle vocabulary (not 404, which triggers SDK
         /// replacement, and not 500 "Failed to place sandbox", which misdirects
-        /// triage toward placement capacity) with no `Retry-After` hint.
+        /// triage toward placement capacity) and no `Retry-After` hint.
         pub fn sandbox_quarantined() -> Self {
-            Self::new(StatusCode::CONFLICT, "Sandbox is quarantined")
+            Self::new(StatusCode::CONFLICT, "Sandbox is unavailable")
                 .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteUnavailable)
         }
 

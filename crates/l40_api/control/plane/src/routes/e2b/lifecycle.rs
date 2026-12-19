@@ -1016,7 +1016,7 @@ pub(super) async fn timeout_sandbox(
     }
     let observed_at = touch_observed_at_now()?;
     let deadline = tokio::time::Instant::now() + crate::controllers::substrate::NODE_RPC_TIMEOUT;
-    state
+    if let Err(err) = state
         .sandbox_controller
         .set_access_idle_timeout(
             &state.pool,
@@ -1027,7 +1027,25 @@ pub(super) async fn timeout_sandbox(
             None,
         )
         .await
-        .map_err(controller_error)?;
+    {
+        if err.status() == StatusCode::NOT_FOUND
+            && err.to_string().eq_ignore_ascii_case("sandbox is terminal")
+        {
+            let fresh_sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+            let fresh_native = state
+                .sandbox_controller
+                .tracked_response(&state.pool, fresh_sandbox.clone())
+                .await
+                .map_err(controller_error)?;
+            if translate_sandbox_state(&fresh_native).is_none() {
+                return Err(terminal_sandbox_error(&fresh_native));
+            }
+            if let Some(teardown_err) = teardown_lifecycle_connect_error(&fresh_sandbox) {
+                return Err(teardown_err);
+            }
+        }
+        return Err(controller_error(err));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

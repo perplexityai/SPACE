@@ -119,6 +119,9 @@ fn quarantined_terminal_restore_conflict_becomes_sandbox_quarantined() {
     for message in [
         "sandbox cannot be restored while lifecycle is quarantined",
         "sandbox cannot be woken while lifecycle is quarantined",
+        "sandbox cannot be started while lifecycle is quarantined",
+        "sandbox cannot materialize a started execution while lifecycle is quarantined",
+        "sandbox cannot materialize a paused execution while lifecycle is quarantined",
         "sandbox 019f8b57-c1a5-7923-ae02-72019d0f65ca cannot begin Direct restore from lifecycle quarantined",
         "sandbox cannot be woken while lifecycle is  Quarantined ",
     ] {
@@ -128,7 +131,11 @@ fn quarantined_terminal_restore_conflict_becomes_sandbox_quarantined() {
             let mapped = translate(err);
 
             assert_eq!(mapped.status, StatusCode::CONFLICT, "{message}");
-            assert_eq!(mapped.message, "Sandbox is quarantined", "{message}");
+            assert_eq!(mapped.message, "Sandbox is unavailable", "{message}");
+            assert!(
+                !mapped.message.to_ascii_lowercase().contains("quarantin"),
+                "{message}: external wire message must not expose quarantine vocabulary"
+            );
             assert_eq!(mapped.origin, ResponseOrigin::Cluster, "{message}");
             assert_eq!(mapped.kind, ResponseKind::RouteUnavailable, "{message}");
             assert_eq!(mapped.retry_after(), None, "{message}");
