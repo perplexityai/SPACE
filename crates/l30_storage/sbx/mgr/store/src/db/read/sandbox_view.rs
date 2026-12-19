@@ -176,6 +176,32 @@ impl SandboxView<'_> {
         crate::db::sandbox_suspended_with_pinned_artifact(self.conn, self.id, local_artifact_id)
     }
 
+    /// The sandbox's persisted execution metadata, distinguishing `NULL`
+    /// (`Absent`) from malformed JSON (`Undecodable`).
+    pub fn execution_metadata(
+        &self,
+    ) -> Result<Decoded<pplx_space_execution_spec::ExecutionMetadata>> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT execution_metadata_json FROM sandboxes WHERE id = ?1",
+                params![self.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw.flatten() {
+            None => Ok(Decoded::Absent),
+            Some(json) => match serde_json::from_str(&json) {
+                Ok(metadata) => Ok(Decoded::Present(metadata)),
+                Err(error) => Ok(Decoded::Undecodable(Error::decode(
+                    0,
+                    rusqlite::types::Type::Text,
+                    error,
+                ))),
+            },
+        }
+    }
+
     /// The sandbox's cleanup episode.
     pub fn cleanup_episode(&self) -> CleanupEpisodeFacet<'_> {
         CleanupEpisodeFacet(self.key())

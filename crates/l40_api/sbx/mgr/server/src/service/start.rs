@@ -82,7 +82,7 @@ use tracing::Instrument;
 
 use crate::metrics::sandbox::memory_clamp::{MemoryClampCap, MemoryClampOperation};
 
-mod restore_staging;
+pub(super) mod restore_staging;
 mod restore_upgrade_failure;
 
 #[cfg(test)]
