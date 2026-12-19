@@ -289,11 +289,7 @@ async fn install_rls_midscan_gate(
     gate_key: i64,
 ) -> TestResult<PgPool> {
     let grant_sql = format!(
-        "DO $$ BEGIN
-             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role_name}') THEN
-                 CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOBYPASSRLS;
-             END IF;
-         END $$;
+        "CREATE ROLE {role_name} NOLOGIN NOSUPERUSER NOBYPASSRLS;
          GRANT USAGE ON SCHEMA public TO {role_name};
          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role_name};
          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role_name};
@@ -338,7 +334,7 @@ async fn clear_rls_midscan_gate(p: &PgPool, role_pool: PgPool, role_name: &str) 
          REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role_name};
          REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {role_name};
          REVOKE USAGE ON SCHEMA public FROM {role_name};
-         DROP ROLE IF EXISTS {role_name};"
+         DROP ROLE {role_name};"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(cleanup.as_str()))
         .execute(p)
@@ -1159,8 +1155,9 @@ async fn r1b_mid_scan_skip_locked_epq_race_on_drain_and_gone_node() -> TestResul
     let gate_ab = seed_sbx(p, Sub::Kubernetes, "starting", Some(node)).await?;
     let target_ab = seed_sbx(p, Sub::Kubernetes, "starting", Some(node)).await?;
     let key_ab: i64 = 0x5231_4201;
-    let role_ab = "r1b_midscan_role_ab";
-    let role_pool = install_rls_midscan_gate(p, &db.database_url, role_ab, gate_ab, key_ab).await?;
+    let role_ab = format!("r1b_ab_{}", Uuid::now_v7().simple());
+    let role_pool =
+        install_rls_midscan_gate(p, &db.database_url, &role_ab, gate_ab, key_ab).await?;
 
     let mut gate_conn = p.acquire().await?;
     sqlx::query(sql!("SELECT pg_advisory_lock($1)"))
@@ -1191,15 +1188,15 @@ async fn r1b_mid_scan_skip_locked_epq_race_on_drain_and_gone_node() -> TestResul
         crate::get(p, target_ab).await?.unwrap().lifecycle,
         "starting"
     );
-    clear_rls_midscan_gate(p, role_pool, role_ab).await?;
+    clear_rls_midscan_gate(p, role_pool, &role_ab).await?;
 
     // (b) `drain::lock_failable_residents_on_gone_node`
     let gate_gn = seed_sbx(p, Sub::Kubernetes, "started", Some(node)).await?;
     let target_gn = seed_sbx(p, Sub::Kubernetes, "started", Some(node)).await?;
     let key_gn: i64 = 0x5231_4202;
-    let role_gn = "r1b_midscan_role_gn";
+    let role_gn = format!("r1b_gn_{}", Uuid::now_v7().simple());
     let role_pool2 =
-        install_rls_midscan_gate(p, &db.database_url, role_gn, gate_gn, key_gn).await?;
+        install_rls_midscan_gate(p, &db.database_url, &role_gn, gate_gn, key_gn).await?;
     sqlx::query(sql!("SELECT pg_advisory_lock($1)"))
         .bind(key_gn)
         .execute(&mut *gate_conn)
@@ -1221,7 +1218,7 @@ async fn r1b_mid_scan_skip_locked_epq_race_on_drain_and_gone_node() -> TestResul
     let locked_gn = tokio::time::timeout(LOCK_WAIT, reader_gn).await???;
     assert!(locked_gn.contains(&gate_gn));
     assert!(!locked_gn.contains(&target_gn));
-    clear_rls_midscan_gate(p, role_pool2, role_gn).await?;
+    clear_rls_midscan_gate(p, role_pool2, &role_gn).await?;
     Ok(())
 }
 
@@ -1443,16 +1440,21 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
     let sample_exec = seed_sbx(p, Sub::Kubernetes, "started", Some(node)).await?;
     let sample_att = SandboxActivationAttemptId::new();
     seed_exec(p, sample, node, None, None).await?;
+    seed_exec(p, sample_start, node, None, None).await?;
     seed_exec(p, sample_exec, node, Some(sample_att), Some("started")).await?;
     let (_, sample_art) = seed_full_suspend_snapshot(p, sample_exec, node, -1).await?;
     let sample_unrest = seed_sbx(p, Sub::Kubernetes, "restoring", None).await?;
+    let e = sample_exec.as_uuid();
+    let stp = sample_stop.as_uuid();
+    let a = sample_art.as_uuid();
+    let att = sample_att.as_uuid();
 
     let mut conn = p.acquire().await?;
     let mut seen: Vec<String> = Vec::new();
     let _ = take_new_dispatch_sqls(&mut conn, &mut seen).await?;
     let mut live: Vec<(&str, String, &[&str], String)> = Vec::new();
 
-    // 1. Live `drain::abandon_stale_resident_sandboxes` (EXISTS + UPDATE)
+    // 1. Live `drain::abandon_stale_resident_sandboxes` (EXISTS + UPDATE; EXPLAIN against untouched `sample_stop`)
     let _ =
         drain::abandon_stale_resident_sandboxes(&mut *conn, node, secs(60), &["starting"]).await?;
     let ab = take_new_dispatch_sqls(&mut conn, &mut seen).await?;
@@ -1465,32 +1467,26 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
         "drain::abandon_stale_resident_sandboxes[EXISTS]",
         ab[0].clone(),
         &["uuid", "bigint", "text[]"],
-        format!("'{n}', 60, ARRAY['starting']"),
+        format!("'{n}', 60, ARRAY['stopping']"),
     ));
     live.push((
         "drain::abandon_stale_resident_sandboxes[UPDATE]",
         ab[1].clone(),
         &["uuid", "bigint", "text[]", "uuid[]"],
-        format!(
-            "'{n}', 60, ARRAY['starting'], ARRAY['{}'::uuid]",
-            sample_start.as_uuid()
-        ),
+        format!("'{n}', 60, ARRAY['stopping'], ARRAY['{stp}'::uuid]"),
     ));
 
-    // 2. Live `sweeper::fail_unrestorable_restoring` pool EXISTS pre-check
+    // 2. Live `sweeper::fail_unrestorable_restoring` pool EXISTS pre-check (EXPLAIN against untouched `sample`)
     let _ = sweeper::fail_unrestorable_restoring(&mut *conn, sample_unrest, K8S, secs(60)).await?;
     let un = take_new_dispatch_sqls(&mut conn, &mut seen).await?;
     live.push((
         "sweeper::fail_unrestorable_restoring[EXISTS]",
         un[0].clone(),
         &["text", "bigint", "uuid", "text"],
-        format!("'k8s', 60, '{}', 'k8s'", sample_unrest.as_uuid()),
+        format!("'k8s', 60, '{s}', 'k8s'"),
     ));
 
-    // 3..11. Live transactional R1b writers/readers (all rolled back after preparing)
-    let e = sample_exec.as_uuid();
-    let stp = sample_stop.as_uuid();
-    let a = sample_art.as_uuid();
+    // 3..15. Live transactional R1b writers/readers (all rolled back after preparing)
     macro_rules! cap {
         ($label:expr, $types:expr, $args:expr, |$tx:ident| $call:expr) => {{
             let mut $tx = conn.begin().await?;
@@ -1504,6 +1500,21 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
             live.push(($label, sql, $types, $args));
         }};
     }
+    let (j_fail, j_stop, j_susp) = (
+        json!([{"sandbox_id": stp, "published_lifecycle": "failed"}]),
+        json!([{"sandbox_id": stp, "published_lifecycle": "stopped"}]),
+        json!([{"sandbox_id": e, "published_lifecycle": "suspended"}]),
+    );
+    let j_r2s = json!([{"sandbox_id": s, "published_lifecycle": "started", "transition_receipt_kind": null}]);
+    let j_rel = json!([{"sandbox_id": e, "published_lifecycle": "started", "transition_receipt_kind": "activation_completed", "transition_receipt_target_state": "started", "transition_receipt_execution_generation": 1, "transition_receipt_activation_attempt_id": att}]);
+    let j_rb = json!([{"sandbox_id": e, "published_lifecycle": "stopped", "transition_receipt_id": a, "transition_receipt_kind": "quarantine_recovery", "transition_receipt_target_state": "stopped", "transition_receipt_execution_generation": 1, "transition_receipt_reason_code": "activation_failed", "transition_receipt_activation_attempt_id": att}]);
+    let cand = [SuspendedCaptureFinalizationCandidate {
+        sandbox_id: sample_exec,
+        clear_marker: true,
+        published_artifact: None,
+        published_execution_identity: None,
+        captured_artifact: Some(sample_art),
+    }];
     cap!(
         "drain::lock_failable_residents_on_gone_node",
         &["uuid", "text[]", "text", "uuid[]"],
@@ -1513,38 +1524,26 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
     cap!(
         "ingest::mark_published_failed",
         &["uuid", "jsonb", "text", "uuid[]"],
-        format!(
-            "'{n}', '[{{\"sandbox_id\":\"{stp}\",\"published_lifecycle\":\"failed\"}}]'::jsonb, 'k8s', ARRAY['{stp}'::uuid]"
-        ),
-        |tx| ingest::mark_published_failed(
-            &mut tx,
-            node,
-            json!([{"sandbox_id": stp, "published_lifecycle": "failed"}])
-        )
+        format!("'{n}', '{j_fail}'::jsonb, 'k8s', ARRAY['{stp}'::uuid]"),
+        |tx| ingest::mark_published_failed(&mut tx, node, j_fail.clone())
     );
     cap!(
         "ingest::converge_published_stopped",
         &["uuid", "jsonb", "uuid[]"],
-        format!(
-            "'{n}', '[{{\"sandbox_id\":\"{stp}\",\"published_lifecycle\":\"stopped\"}}]'::jsonb, ARRAY['{stp}'::uuid]"
-        ),
-        |tx| ingest::converge_published_stopped(
-            &mut tx,
-            node,
-            json!([{"sandbox_id": stp, "published_lifecycle": "stopped"}])
-        )
+        format!("'{n}', '{j_stop}'::jsonb, ARRAY['{stp}'::uuid]"),
+        |tx| ingest::converge_published_stopped(&mut tx, node, j_stop.clone())
     );
     cap!(
         "ingest::converge_published_restoring_to_started",
         &["uuid", "jsonb", "text", "text", "uuid[]"],
-        format!(
-            "'{n}', '[{{\"sandbox_id\":\"{s}\",\"published_lifecycle\":\"started\",\"transition_receipt_kind\":null}}]'::jsonb, 'activation_completed', 'k8s', ARRAY['{s}'::uuid]"
-        ),
-        |tx| ingest::converge_published_restoring_to_started(
-            &mut tx,
-            node,
-            json!([{"sandbox_id": s, "published_lifecycle": "started", "transition_receipt_kind": null}])
-        )
+        format!("'{n}', '{j_r2s}'::jsonb, 'activation_completed', 'k8s', ARRAY['{s}'::uuid]"),
+        |tx| ingest::converge_published_restoring_to_started(&mut tx, node, j_r2s.clone())
+    );
+    cap!(
+        "ingest::release_completed_activations",
+        &["uuid", "jsonb", "text", "uuid[]"],
+        format!("'{n}', '{j_rel}'::jsonb, 'activation_completed', ARRAY['{e}'::uuid]"),
+        |tx| ingest::release_completed_activations(&mut tx, node, j_rel.clone())
     );
     cap!(
         "ingest::finalize_suspended_with_captures",
@@ -1555,32 +1554,23 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
         format!(
             "ARRAY['{e}'::uuid], ARRAY[true], ARRAY[NULL::uuid], ARRAY[NULL::text], ARRAY[NULL::text], ARRAY[NULL::bigint], ARRAY[NULL::text], ARRAY[NULL::bool], ARRAY['{a}'::uuid]"
         ),
-        |tx| ingest::finalize_suspended_with_captures(
-            &mut *tx,
-            &[SuspendedCaptureFinalizationCandidate {
-                sandbox_id: sample_exec,
-                clear_marker: true,
-                published_artifact: None,
-                published_execution_identity: None,
-                captured_artifact: Some(sample_art)
-            }]
-        )
+        |tx| ingest::finalize_suspended_with_captures(&mut *tx, &cand)
     );
     cap!(
         "quarantine_publication::lock_suspended_projection_candidates",
         &["uuid", "jsonb", "text", "text", "text", "text", "uuid[]"],
         format!(
-            "'{n}', '[{{\"sandbox_id\":\"{e}\",\"published_lifecycle\":\"suspended\"}}]'::jsonb, 'quarantine_recovery', 'sbx_manager', 'exact_suspend_artifact', 'exact_or_pre_quarantine_suspend_artifact', ARRAY['{e}'::uuid]"
+            "'{n}', '{j_susp}'::jsonb, 'quarantine_recovery', 'sbx_manager', 'exact_suspend_artifact', 'exact_or_pre_quarantine_suspend_artifact', ARRAY['{e}'::uuid]"
         ),
         |tx| quarantine_publication::lock_suspended_projection_candidates(
             &mut *tx,
             node,
-            json!([{"sandbox_id": e, "published_lifecycle": "suspended"}]),
+            j_susp.clone(),
             default_proj_binds()
         )
     );
     cap!(
-        "quarantine::converge_activation_rollback",
+        "quarantine::converge_activation_rollback[UPDATE]",
         &["uuid", "uuid", "text", "bool", "bool"],
         format!("'{e}', '{n}', 'stopped', false, false"),
         |tx| quarantine::converge_activation_rollback(
@@ -1592,9 +1582,39 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
         )
     );
     cap!(
+        "quarantine::converge_activation_rollback[SELECT]",
+        &["uuid", "uuid"],
+        format!("'{e}', '{n}'"),
+        |tx| quarantine::converge_activation_rollback(
+            &mut *tx,
+            node,
+            sample_exec,
+            SandboxTransitionTargetState::Suspended,
+            false
+        )
+    );
+    cap!(
+        "quarantine_rollback::lock_activation_rollback_candidates",
+        &["uuid", "jsonb", "text", "text", "uuid[]"],
+        format!("'{n}', '{j_rb}'::jsonb, 'quarantine_recovery', 'stopped', ARRAY['{e}'::uuid]"),
+        |tx| quarantine_rollback::lock_activation_rollback_candidates(
+            &mut *tx,
+            node,
+            j_rb.clone(),
+            SandboxTransitionReceiptKind::QuarantineRecovery,
+            "stopped"
+        )
+    );
+    cap!(
+        "sweeper::repair_failed_active_execution",
+        &["uuid", "text"],
+        format!("'{}', 'k8s'", sample_start.as_uuid()),
+        |tx| sweeper::repair_failed_active_execution(&mut *tx, sample_start, Sub::Kubernetes)
+    );
+    cap!(
         "quarantine_rollback::retire_rolled_back_execution",
         &["uuid", "bigint", "text", "uuid"],
-        format!("'{e}', 1, 'terminated', '{}'", sample_att.as_uuid()),
+        format!("'{e}', 1, 'terminated', '{att}'"),
         |tx| quarantine_rollback::retire_rolled_back_execution(
             &mut tx,
             sample_exec,
