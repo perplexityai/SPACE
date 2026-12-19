@@ -1257,9 +1257,8 @@ impl NodeManagerService {
         sandbox_root: PathBuf,
     ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
         let instance_path = sandbox_root.join("instance");
-        let stream_path = rootfs_btrfs_send_path(&sandbox_root.join("snapshot"));
         let (template, stream_parent, stream_len) = {
-            let stream_path = stream_path.clone();
+            let sandbox_root = sandbox_root.clone();
             let cancel = self
                 .artifact_work
                 .as_ref()
@@ -1304,29 +1303,26 @@ impl NodeManagerService {
                     }
                     Ok(())
                 })?;
-                let stream_parent = match std::fs::File::open(&stream_path) {
-                    Ok(stream) => {
-                        super::btrfs_send_stream::received_stream_parent_uuid(&stream, &|| {
-                            cancel
-                                .as_ref()
-                                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                        })
-                        .map_err(|error| {
-                            Status::invalid_argument(format!(
-                                "staged btrfs send stream names no readable parent: {error}"
-                            ))
-                        })?
-                    }
-                    // The receive reports the missing stream.
-                    Err(_) => None,
-                };
+                // Open the staged stream as the receive does: relative to the
+                // pinned sandbox root, following no link, without blocking, and
+                // only if it is a regular file with one link.
+                let stream = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?.stream()?;
+                let stream_parent =
+                    super::btrfs_send_stream::received_stream_parent_uuid(&stream, &|| {
+                        cancel
+                            .as_ref()
+                            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                    })
+                    .map_err(|error| {
+                        Status::invalid_argument(format!(
+                            "staged btrfs send stream names no readable parent: {error}"
+                        ))
+                    })?;
                 let template = choose_stream_parent(passing, stream_parent)?;
                 Ok((
                     template,
                     stream_parent,
-                    std::fs::metadata(&stream_path)
-                        .ok()
-                        .map(|metadata| metadata.len()),
+                    stream.metadata().ok().map(|metadata| metadata.len()),
                 ))
             })
             .await?
