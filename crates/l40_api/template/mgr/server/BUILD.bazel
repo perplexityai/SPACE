@@ -230,6 +230,7 @@ space_rust_test(
         "src/service/tests/lookup_rpc.rs",
         "src/service/tests/manifest_write.rs",
         "src/service/tests/partitions.rs",
+        "src/service/tests/policy_read.rs",
         "src/service/tests/register_race.rs",
         "src/service/tests/schema_guards.rs",
         "src/service/transfer.rs",
