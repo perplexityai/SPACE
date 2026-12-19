@@ -702,50 +702,21 @@ impl SandboxManagerService {
             .await
     }
 
-    async fn refuse_staging_backup_before_removal_typed(
-        &self,
-        sandbox_id: &str,
-        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
-        context: &'static str,
-    ) -> Result<(), crate::snapshot_restore::RestoreError> {
-        let id = SandboxId::from_str(sandbox_id).map_err(|source| {
-            crate::snapshot_restore::RestoreError::InvalidSandboxId {
-                value: sandbox_id.to_owned(),
-                source,
-            }
-        })?;
-        self.refuse_if_unretired_restore_upgrade_backup(
-            id,
-            self.restore_staging_root(id, transfer_scope_id)
-                .join("snapshots"),
-            context,
-        )
-        .await
-    }
-
-    pub(super) async fn retire_rowless_restore_transfer_scope_typed(
+    pub(super) async fn retire_rowless_restore_transfer_scope(
         &self,
         sandbox_id: &str,
         scope: crate::db::RestoreTransferScopeRow,
-    ) -> Result<bool, crate::snapshot_restore::RestoreError> {
+    ) -> Result<bool, Status> {
         let still_rowless = {
-            let db = self
-                .db_conn()
-                .map_err(|_| crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned)?;
+            let db = self.db_conn()?;
             crate::db::read::sandbox(&db, sandbox_id)
-                .map_err(|error| {
-                    crate::snapshot_restore::RestoreError::Other(format!(
-                        "read sandbox row: {error}"
-                    ))
-                })?
+                .map_err(|error| Status::internal(format!("read sandbox row: {error}")))?
                 .is_none()
                 && crate::db::read::sandbox_view(&db, sandbox_id)
                     .restore_scope()
                     .scope()
                     .map_err(|error| {
-                        crate::snapshot_restore::RestoreError::Other(format!(
-                            "read restore transfer scope: {error}"
-                        ))
+                        Status::internal(format!("read restore transfer scope: {error}"))
                     })?
                     .is_some_and(|current| current.transfer_scope_id == scope.transfer_scope_id)
         };
@@ -753,33 +724,18 @@ impl SandboxManagerService {
             return Ok(false);
         }
 
-        self.refuse_staging_backup_before_removal_typed(
-            sandbox_id,
-            scope.transfer_scope_id,
-            "rowless restore-scope retirement",
-        )
-        .await?;
         self.cancel_restore_transfer_scope_and_remove_staging(sandbox_id, &scope)
-            .await
-            .map_err(|error| {
-                crate::snapshot_restore::RestoreError::Other(format!(
-                    "retire superseded restore transfer scope for {sandbox_id}: {error}"
-                ))
-            })?;
+            .await?;
 
         let retired = {
-            let db = self
-                .db_conn()
-                .map_err(|_| crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned)?;
+            let db = self.db_conn()?;
             crate::db::retire_rowless_restore_transfer_scope(
                 &db,
                 sandbox_id,
                 scope.transfer_scope_id,
             )
             .map_err(|error| {
-                crate::snapshot_restore::RestoreError::Other(format!(
-                    "retire rowless restore transfer scope: {error}"
-                ))
+                Status::internal(format!("retire rowless restore transfer scope: {error}"))
             })?
         };
         if retired {
@@ -792,59 +748,23 @@ impl SandboxManagerService {
         Ok(retired)
     }
 
-    pub(super) async fn retire_rowless_restore_transfer_scope(
-        &self,
-        sandbox_id: &str,
-        scope: crate::db::RestoreTransferScopeRow,
-    ) -> Result<bool, Status> {
-        self.retire_rowless_restore_transfer_scope_typed(sandbox_id, scope)
-            .await
-            .map_err(|error| match error {
-                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. } => {
-                    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
-                        error.to_string(),
-                    )
-                }
-                crate::snapshot_restore::RestoreError::InvalidSandboxId { .. } => {
-                    Status::failed_precondition(error.to_string())
-                }
-                crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup { .. } => {
-                    Status::unavailable(error.to_string())
-                }
-                other => Status::internal(other.to_string()),
-            })
-    }
-
     pub(super) async fn retire_orphan_quarantine_restore_transfer_scope(
         &self,
         sandbox_id: &str,
         scope: crate::db::RestoreTransferScopeRow,
-    ) -> Result<bool, crate::snapshot_restore::RestoreError> {
-        self.refuse_staging_backup_before_removal_typed(
-            sandbox_id,
-            scope.transfer_scope_id,
-            "orphan-quarantine restore-scope retirement",
-        )
-        .await?;
+    ) -> Result<bool, Status> {
         self.cancel_restore_transfer_scope_and_remove_staging(sandbox_id, &scope)
-            .await
-            .map_err(|error| {
-                crate::snapshot_restore::RestoreError::Other(format!(
-                    "retire superseded restore transfer scope for {sandbox_id}: {error}"
-                ))
-            })?;
+            .await?;
 
         let retired = {
-            let db = self
-                .db_conn()
-                .map_err(|_| crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned)?;
+            let db = self.db_conn()?;
             crate::db::retire_orphan_quarantine_restore_transfer_scope(
                 &db,
                 sandbox_id,
                 scope.transfer_scope_id,
             )
             .map_err(|error| {
-                crate::snapshot_restore::RestoreError::Other(format!(
+                Status::internal(format!(
                     "retire orphan quarantine restore transfer scope: {error}"
                 ))
             })?
@@ -1466,7 +1386,6 @@ impl SandboxManagerService {
                 .into());
             }
         }
-        let mut stop_superseded_status = None;
         if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
                 .map_err(|error| {
@@ -1530,38 +1449,6 @@ impl SandboxManagerService {
                         ));
                     }
                     Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {}
-                }
-            }
-        } else if target_state == SandboxState::Stopping {
-            let status = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .current_status()
-                .map_err(|e| Status::internal(format!("inspect stop lifecycle state: {e}")))?;
-            // An unknown lifecycle string written by a newer worker before a
-            // rollback decodes as `Err(_)`; it is neither `failed` nor
-            // `quarantined`. Leave `stop_superseded_status` as `None` so the
-            // admission write below still refuses to overwrite the row, while
-            // preserving the existing unfenced `CleanupAdmission::unpersisted`
-            // runtime-teardown escape hatch with `keep_filesystem = true`.
-            if let Some(Ok(status)) = status {
-                stop_superseded_status = Some(status);
-                if matches!(
-                    status.unowned(),
-                    Some(SandboxState::Failed | SandboxState::Quarantined)
-                ) && let Some((
-                    crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
-                    failure_reason,
-                )) = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                    .retention_hold()
-                    .map_err(|e| Status::internal(format!("inspect stop retention hold: {e}")))?
-                {
-                    tracing::warn!(
-                        %sandbox_id,
-                        "refusing stop: retained filesystem hold would be cleared"
-                    );
-                    return Err(CleanupAdmissionError::retained_row(
-                        sandbox_id,
-                        failure_reason.as_deref(),
-                    ));
                 }
             }
         }
@@ -1706,16 +1593,13 @@ impl SandboxManagerService {
         } else {
             None
         };
-        let superseded_status = if target_state == SandboxState::Stopping {
-            stop_superseded_status
-        } else {
+        let guest_flush = guest_flush.for_superseded_state(
             crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .current_status()
                 .ok()
                 .flatten()
-                .and_then(Result::ok)
-        };
-        let guest_flush = guest_flush.for_superseded_state(superseded_status);
+                .and_then(Result::ok),
+        );
         match crate::db::update_state_superseding_activation_in_transaction(
             &transaction,
             &sandbox_id_string,

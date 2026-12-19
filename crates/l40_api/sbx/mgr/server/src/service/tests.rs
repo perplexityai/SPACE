@@ -12314,34 +12314,6 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
-    async fn failed_stop_admission_ignores_unrelated_malformed_metadata() {
-        for immediate_kill in [false, true] {
-            let conn = crate::db::test_conn();
-            let id = SandboxId::new();
-            let id_str = id.to_string();
-            insert_test_sandbox(&conn, &id_str, SandboxState::Failed);
-            crate::db::test_fixtures::corrupt::process_env_values_not_strings(&conn, &id_str);
-            assert!(crate::db::get_sandbox(&conn, &id_str).is_err());
-            let service = SandboxManagerService::for_test(conn);
-            let admission = service
-                .admit_lifecycle_cleanup(
-                    id,
-                    SandboxState::Stopping,
-                    true,
-                    CleanupCompletion::MarkStopped,
-                    immediate_kill,
-                )
-                .await
-                .expect("non-retained failed stop reads only lifecycle and retention columns");
-            drop(admission);
-            let state = crate::db::read::sandbox_view(&service.db.lock().unwrap(), &id_str)
-                .current_status()
-                .unwrap();
-            assert_eq!(state, Some(Ok(SandboxStatus::from(SandboxState::Stopping))));
-        }
-    }
-
-    #[tokio::test]
     async fn lifecycle_cleanup_rejects_bulk_and_prefix_selectors_without_mutation() {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new().to_string();

@@ -303,61 +303,6 @@ pub(crate) fn current_status_or_text(conn: &Connection, id: &str) -> Result<Opti
         }))
 }
 
-/// The row's erase safety and failure reason without decoding unrelated
-/// columns; `None` without a row. Malformed status or cleanup-completion
-/// columns still fail the read so callers fail closed.
-pub(crate) fn sandbox_retention_hold(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<(SandboxEraseSafety, Option<String>)>> {
-    let row = conn
-        .query_row(
-            "SELECT state, cleanup_state, cleanup_completion, failure_reason
-             FROM sandboxes WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((state, cleanup_state, cleanup_completion, failure_reason)) = row else {
-        return Ok(None);
-    };
-    let status =
-        SandboxStatus::from_columns(&state, cleanup_state.as_deref()).ok_or_else(|| {
-            Error::from(rusqlite::Error::FromSqlConversionFailure(
-                0,
-                Type::Text,
-                format!(
-                    "unknown sandbox status '{}'",
-                    UnknownStatus {
-                        state,
-                        cleanup_state,
-                    }
-                )
-                .into(),
-            ))
-        })?;
-    let cleanup_completion = cleanup_completion
-        .map(|value| {
-            value.parse::<CleanupCompletion>().map_err(|error| {
-                Error::from(rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    Type::Text,
-                    Box::new(error),
-                ))
-            })
-        })
-        .transpose()?;
-    let safety = sandbox_erase_safety(status, cleanup_completion, failure_reason.as_deref());
-    Ok(Some((safety, failure_reason)))
-}
-
 /// The row's status, `None` without a row or when its columns name no
 /// status this binary knows. A query failure is still an error.
 pub(crate) fn current_status_if_known(

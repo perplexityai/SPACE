@@ -3756,10 +3756,9 @@ type DeleteRequest struct {
 	TemplateFilter *string `protobuf:"bytes,2,opt,name=template_filter,json=templateFilter,proto3,oneof" json:"template_filter,omitempty"`
 	Blocking       bool    `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"` // If true, wait until the sandbox row is deleted
 	// Present only for an operator's discard delete, carrying the operator's
-	// reason. It deletes the entire sandbox and its filesystem when ordinary
-	// delete refuses it as a retained only copy — a row quarantined or failed
-	// with a retained suspend or `restore_upgrade_retained_backup` failure
-	// reason — and is refused for every other row.
+	// reason. It deletes a sandbox whose retained filesystem may be its only
+	// copy (a row an interrupted suspend quarantined with no usable capture),
+	// which an ordinary delete refuses, and it is refused for every other row.
 	// Only root or the local operator role may send it; it can't be combined
 	// with template_filter.
 	DiscardRetainedFilesystemReason *string `protobuf:"bytes,4,opt,name=discard_retained_filesystem_reason,json=discardRetainedFilesystemReason,proto3,oneof" json:"discard_retained_filesystem_reason,omitempty"`

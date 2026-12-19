@@ -177,21 +177,6 @@ fn artifact_lock_held_status(sandbox_id: &str) -> Status {
     )
 }
 
-/// Marks an eviction refused before any claim because another operation held
-/// the sandbox's staging lock: it keeps `FailedPrecondition`, which callers
-/// that treat pre-claim holds as skips ignore quietly, while cluster-deleted
-/// eviction maps it to `Aborted` so node-ctl retries on the next sync.
-const STAGING_LOCK_HELD_METADATA: &str = "x-space-eviction-staging-lock-held";
-
-/// The refusal of an eviction of `sandbox_id` while a restore staging pull
-/// holds its per-sandbox staging lock.
-fn staging_lock_held_status(sandbox_id: &str) -> Status {
-    marked_refusal(
-        format!("sandbox {sandbox_id} has a restore staging pull in flight; retry eviction"),
-        STAGING_LOCK_HELD_METADATA,
-    )
-}
-
 /// A suspended eviction's `FailedPrecondition` refusal carrying `marker`, so
 /// a caller can tell this refusal from the others with that code.
 fn marked_refusal(message: String, marker: &'static str) -> Status {
@@ -231,7 +216,7 @@ fn unrecorded_snapshot_status(sandbox_id: &str, names: &[String]) -> Status {
 /// Snapshot name prefix for an unretired restore-upgrade backup created before
 /// cold-booting E1 on the sandbox's disk. Unlike disposable `d-operation-*`
 /// scratch, an unretired restore-upgrade backup is protected from eviction until
-/// E1 reaches `Started` and retires it or an operator discards the sandbox.
+/// E1 reaches `Started` and retires it or the sandbox is deleted.
 pub(in crate::service) const RESTORE_UPGRADE_BACKUP_PREFIX: &str = "d-operation-restore-upgrade-";
 
 /// Matches the canonical attempt-disk backup name format used by node-manager
@@ -310,6 +295,15 @@ pub(in crate::service) fn inspect_eviction_snapshots(
     Ok((None, unrecorded))
 }
 
+/// What on-disk snapshot state holds a node drain back from considering a
+/// sandbox finished. Kept distinct so drain reports never misdiagnose an
+/// internal unretired restore-upgrade backup as a user snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::service) enum SnapshotDrainHold {
+    RetainedRestoreUpgradeBackup,
+    UnrecordedUserSnapshots,
+}
+
 /// Whether `name`, an entry of the sandbox's `snapshots_dir`, is a user
 /// snapshot that no name in `recorded` (the snapshot names of the sandbox's
 /// named local artifacts) records.
@@ -367,22 +361,6 @@ pub(in crate::service) fn is_unrecorded_user_snapshot(
     }
 }
 
-/// What on-disk snapshot state holds a node drain back from considering a
-/// sandbox finished. Kept distinct so drain reports never misdiagnose an
-/// internal unretired restore-upgrade backup as a user snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::service) enum SnapshotDrainHold {
-    RetainedRestoreUpgradeBackup,
-    UnrecordedUserSnapshots,
-}
-
-/// On-disk and rowless restore-staging backup findings for node drain preview
-/// and live drain confirmation.
-pub(super) struct RestoreStagingBackupScan {
-    pub(super) tracked_holds: Vec<String>,
-    pub(super) rowless_blockers: Vec<(Option<String>, String)>,
-}
-
 /// The refusal of a cluster-deleted eviction of `sandbox_id` while `hold`
 /// holds it: the hold ends on its own, so the caller retries on its next sync.
 fn held_status(sandbox_id: &str, hold: &str) -> Status {
@@ -425,22 +403,22 @@ impl SandboxManagerService {
     /// `PrepareTeardownSuspend` poller finally be answered `DELETED`.
     ///
     /// Errors:
-    /// - `FailedPrecondition` — the row could not be claimed: another
-    ///   operation held the sandbox's artifact lock or per-sandbox staging
-    ///   lock (marked with [`ARTIFACT_LOCK_HELD_METADATA`] or
-    ///   [`STAGING_LOCK_HELD_METADATA`]; [`Self::evict_cluster_deleted_sandbox`]
-    ///   maps these holds to `Aborted` so node-ctl retries on the next sync),
-    ///   the row no longer matched the claim at claim time (not `suspended`
-    ///   with the proven pin, not `restoring` with a persisted failure or
-    ///   `quarantined` at the version read, or not `suspending` with the
-    ///   terminal teardown-backup marker, the same staged artifact and the
-    ///   same `state_changed_at`), a `suspended` row a runtime upgrade or an
+    /// - `Aborted` — a failed-restoring or quarantined claim found a staging pull
+    ///   live on the row (the per-sandbox staging lock was held); nothing
+    ///   was changed and the caller should retry on its next pass rather
+    ///   than back off.
+    /// - `FailedPrecondition` — the row no longer matched the claim at
+    ///   claim time: not `suspended` with the proven pin, not `restoring`
+    ///   with a persisted failure or `quarantined` at the version read, or not `suspending`
+    ///   with the terminal teardown-backup marker, the same staged artifact
+    ///   and the same `state_changed_at` (a concurrent resume / re-suspend /
+    ///   retry won the race); a `suspended` row a runtime upgrade or an
     ///   artifact upload still holds, or, for a stale upgrade copy, whose
-    ///   activation generations moved since they were read, a user snapshot no
-    ///   local artifact records ([`is_unrecorded_snapshot_refusal`]), or a
-    ///   retained filesystem-only copy / unretired restore-upgrade backup;
-    ///   nothing was changed. A cleanup the claim handed off can fail with
-    ///   this code too, and then the row is `deleting`.
+    ///   activation generations moved since they were read; or, for a
+    ///   pinned-suspended or stale-upgrade-copy claim, a user snapshot no
+    ///   local artifact records ([`is_unrecorded_snapshot_refusal`]); nothing
+    ///   was changed. A cleanup the claim handed off can fail with this code
+    ///   too, and then the row is `deleting`.
     /// - `Unavailable` before the claim — a cleanup is already active, or the
     ///   snapshot inventory couldn't be read; nothing was changed.
     /// - other statuses — the claim succeeded but cleanup failed; the
@@ -687,30 +665,19 @@ impl SandboxManagerService {
         result
     }
 
-    /// Inspect a sandbox's canonical and restore-scope snapshot directories
-    /// (off the DB lock) for an unretired restore-upgrade backup and, when
-    /// `check_unrecorded` is `true`, user snapshots missing from the artifact
-    /// registry. Always reads the sandbox's `restore_transfer_scope` row so
-    /// displaced staging backups are checked alongside canonical `snapshots/`.
-    /// When `check_unrecorded` is `false`, this skips the named-artifact DB
-    /// query and `stat` on non-backup entries, and stops at the first matching
-    /// backup directory.
-    ///
-    /// The listing's size isn't fixed: retention aims to keep 22 scheduled
-    /// captures (the `KEEP_*` counts in `snapshot_scheduler/retention.rs`) and
-    /// may keep more, and manual snapshots have no count of their own. The
-    /// named-row read refuses a sandbox past 4096 rows (`MAX_ITEMS`) or 16 MiB
-    /// of row data (`MAX_RAW_BYTES`) as `Unavailable`.
+    /// Inspect `sandbox_id`'s canonical `snapshots/` directory for an unretired
+    /// restore-upgrade backup and, when `check_unrecorded` is `true`, user
+    /// snapshots missing from the artifact registry. Eviction lists inline so
+    /// the claim's SQLite write stays in the same poll.
     fn inspect_snapshot_blockers(
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
     ) -> Result<(Option<String>, Vec<String>), Status> {
-        let (recorded, restore_scope) = {
+        let recorded = if check_unrecorded {
             let db = self.db_conn()?;
-            let view = crate::db::read::sandbox_view(&db, sandbox_id);
-            let recorded = if check_unrecorded {
-                let names: std::collections::HashSet<String> = view
+            let names: std::collections::HashSet<String> =
+                crate::db::read::sandbox_view(&db, sandbox_id)
                     .artifacts()
                     .named()
                     .map_err(|error| {
@@ -721,59 +688,17 @@ impl SandboxManagerService {
                     .into_iter()
                     .map(|publication| publication.snapshot_name.to_string())
                     .collect();
-                Some(names)
-            } else {
-                None
-            };
-            let restore_scope = view.restore_scope().scope().map_err(|error| {
-                Status::unavailable(format!(
-                    "couldn't read sandbox {sandbox_id}'s restore transfer scope: {error}"
-                ))
-            })?;
-            (recorded, restore_scope)
+            Some(names)
+        } else {
+            None
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        let (mut backup, unrecorded) =
-            inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref()).map_err(|error| {
-                Status::unavailable(format!(
-                    "couldn't list {}: {error}",
-                    snapshots_dir.display()
-                ))
-            })?;
-        if backup.is_none()
-            && let Some(scope) = restore_scope
-        {
-            let id = sandbox_id.parse::<SandboxId>().map_err(|error| {
-                Status::unavailable(format!(
-                    "invalid sandbox id {sandbox_id} for restore transfer scope: {error}"
-                ))
-            })?;
-            let staged_snapshots = self
-                .restore_staging_root(id, scope.transfer_scope_id)
-                .join("snapshots");
-            let (staged_backup, _) =
-                inspect_eviction_snapshots(&staged_snapshots, None).map_err(|error| {
-                    Status::unavailable(format!(
-                        "couldn't list {}: {error}",
-                        staged_snapshots.display()
-                    ))
-                })?;
-            if staged_backup.is_some() {
-                backup = staged_backup;
-            } else {
-                let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
-                    &id.to_string(),
-                    scope.transfer_scope_id,
-                );
-                if scope.staging_dir != expected.to_string_lossy() {
-                    return Err(Status::unavailable(format!(
-                        "restore staging path for sandbox {sandbox_id} does not match its \
-                         transfer scope; preserving evidence"
-                    )));
-                }
-            }
-        }
-        Ok((backup, unrecorded))
+        inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref()).map_err(|error| {
+            Status::unavailable(format!(
+                "couldn't list {}: {error}",
+                snapshots_dir.display()
+            ))
+        })
     }
 
     fn refuse_eviction_snapshot_blockers(
@@ -826,177 +751,6 @@ impl SandboxManagerService {
         }
     }
 
-    /// Scan rowless `sandbox_restore_transfer_scopes` rows and hidden
-    /// `.{sandbox_id}.restore-{scope}` directories under `cache_root()` for
-    /// unretired restore-upgrade backups (including remnants left by older
-    /// binaries without a sandbox or scope row). Fails closed on malformed
-    /// rowless scope rows, mismatched staging paths, or directory read errors.
-    pub(super) fn scan_restore_staging_backups(
-        &self,
-        tracked_ids: &std::collections::BTreeSet<String>,
-        wanted: impl Fn() -> bool,
-    ) -> Result<Option<RestoreStagingBackupScan>, Status> {
-        if !wanted() {
-            return Ok(None);
-        }
-        let rowless_scopes = {
-            let db = self.db_conn()?;
-            crate::db::scan::rowless_restore_scopes(
-                &db,
-                crate::db::scan::RowlessRestoreScopes::AllStrict,
-            )
-            .map_err(|error| {
-                Status::unavailable(format!(
-                    "couldn't read rowless restore transfer scopes: {error}"
-                ))
-            })?
-        };
-        let mut checked_paths = std::collections::HashSet::new();
-        let mut tracked_holds = Vec::new();
-        let mut rowless_blockers = Vec::new();
-        for (sandbox_id, scope) in rowless_scopes {
-            if !wanted() {
-                return Ok(None);
-            }
-            let id = sandbox_id.parse::<SandboxId>().map_err(|error| {
-                Status::unavailable(format!(
-                    "invalid sandbox id {sandbox_id} in rowless restore transfer scope: {error}"
-                ))
-            })?;
-            let staged_root = self.restore_staging_root(id, scope.transfer_scope_id);
-            checked_paths.insert(staged_root.clone());
-            let staged_snapshots = staged_root.join("snapshots");
-            let (backup, _) =
-                inspect_eviction_snapshots(&staged_snapshots, None).map_err(|error| {
-                    Status::unavailable(format!(
-                        "couldn't list {}: {error}",
-                        staged_snapshots.display()
-                    ))
-                })?;
-            if let Some(backup) = backup {
-                if tracked_ids.contains(&sandbox_id) {
-                    tracked_holds.push(sandbox_id);
-                } else {
-                    rowless_blockers.push((
-                        Some(id.to_string()),
-                        format!(
-                            "retained restore-upgrade backup {backup} in restore staging \
-                             directory {}",
-                            staged_root.display()
-                        ),
-                    ));
-                }
-            } else {
-                let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
-                    &id.to_string(),
-                    scope.transfer_scope_id,
-                );
-                if scope.staging_dir != expected.to_string_lossy() {
-                    return Err(Status::unavailable(format!(
-                        "rowless restore scope for sandbox {sandbox_id} has mismatched staging \
-                         path; preserving evidence"
-                    )));
-                }
-            }
-        }
-        if !wanted() {
-            return Ok(None);
-        }
-        let entries = match std::fs::read_dir(self.cache_root()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                tracked_holds.sort();
-                tracked_holds.dedup();
-                rowless_blockers.sort_by(|left, right| left.1.cmp(&right.1));
-                return Ok(Some(RestoreStagingBackupScan {
-                    tracked_holds,
-                    rowless_blockers,
-                }));
-            }
-            Err(error) => {
-                return Err(Status::unavailable(format!(
-                    "couldn't list {}: {error}",
-                    self.cache_root().display()
-                )));
-            }
-        };
-        for entry in entries {
-            if !wanted() {
-                return Ok(None);
-            }
-            let entry = entry.map_err(|error| {
-                Status::unavailable(format!(
-                    "couldn't read entry in {}: {error}",
-                    self.cache_root().display()
-                ))
-            })?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let Some((raw_id, raw_scope)) = name
-                .strip_prefix('.')
-                .and_then(|rest| rest.split_once(".restore-"))
-            else {
-                continue;
-            };
-            if raw_id.is_empty() || raw_scope.is_empty() {
-                continue;
-            }
-            let path = entry.path();
-            if checked_paths.contains(&path) {
-                continue;
-            }
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(Status::unavailable(format!(
-                        "couldn't inspect {}: {error}",
-                        path.display()
-                    )));
-                }
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-            let snapshots_dir = path.join("snapshots");
-            let (backup, _) =
-                inspect_eviction_snapshots(&snapshots_dir, None).map_err(|error| {
-                    Status::unavailable(format!(
-                        "couldn't list {}: {error}",
-                        snapshots_dir.display()
-                    ))
-                })?;
-            if let Some(backup) = backup {
-                if tracked_ids.contains(raw_id) {
-                    tracked_holds.push(raw_id.to_owned());
-                } else {
-                    let parsed_id = raw_id
-                        .parse::<SandboxId>()
-                        .ok()
-                        .filter(|id| id.to_string() == raw_id)
-                        .map(|id| id.to_string());
-                    rowless_blockers.push((
-                        parsed_id,
-                        format!(
-                            "retained restore-upgrade backup {backup} in restore staging \
-                             directory {}",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-        }
-        tracked_holds.sort();
-        tracked_holds.dedup();
-        rowless_blockers.sort_by(|left, right| left.1.cmp(&right.1));
-        Ok(Some(RestoreStagingBackupScan {
-            tracked_holds,
-            rowless_blockers,
-        }))
-    }
-
     async fn evict_local_sandbox_owned(
         &self,
         sandbox_id: &str,
@@ -1015,15 +769,46 @@ impl SandboxManagerService {
                 .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?
         };
 
+        // Exclude live staging for failed-restoring and quarantined rows.
+        // For the failed-restoring shape: the marker only says
+        // a staging attempt failed once, and a retry reuses the row without
+        // clearing it. A retry holds the per-sandbox staging lock for its
+        // whole pull (`recovery_cross_node`), and nothing writes the row
+        // mid-pull, so the quiescence check alone can go stale under a
+        // multi-GB transfer. Taking the lock non-blocking here proves no
+        // pull is live at claim time. Refusal is `Aborted`, not
+        // `FailedPrecondition`: node-ctl retries it on its next sync rather
+        // than paying the flat cluster-deleted back-off, because a pull ends
+        // on its own timescale. The guard is released right after the claim
+        // commits — the `DeleteRow` cleanup below takes the same lock
+        // blocking — and a retry cannot restart in that gap because the row
+        // is already `deleting`.
+        let staging_guard = match claim {
+            EvictionClaim::Stopped
+            | EvictionClaim::FailedRestoring
+            | EvictionClaim::Quarantined => Some(
+                self.auto_lifecycle
+                    .try_staging_guard(sandbox_id)
+                    .ok_or_else(|| {
+                        Status::aborted(format!(
+                            "sandbox {sandbox_id} has a restore staging pull in flight; retry \
+                             the cluster-deleted eviction on the next sync"
+                        ))
+                    })?,
+            ),
+            EvictionClaim::SuspendedPinned(_)
+            | EvictionClaim::DeletedSuspended(_)
+            | EvictionClaim::StaleUpgradeCopy { .. }
+            | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
+            | EvictionClaim::TeardownExecutionRetired { .. } => None,
+        };
         // A suspended row's eviction deletes every local artifact of the
         // sandbox, and a backup being admitted (`enqueue_artifact_backup`
         // holds the artifact lock from reading the row until its upload job
         // is persisted) would lose its source; the claim's upload clause
-        // sees only a persisted job. Take the artifact lock first (matching
-        // in-place restore's `artifact -> staging` lock order) without waiting:
-        // a backup or in-place restore holding it refuses the eviction with
-        // `artifact_lock_held_status`, which skips cleanly without inflating
-        // eviction failure metrics, and an admission that waits for it finds
+        // sees only a persisted job. So the claim is taken under the artifact
+        // lock, taken without waiting: a backup holding it refuses the
+        // eviction, which retries, and an admission that waits for it finds
         // the row `deleting` and refuses itself. Never waiting is what keeps
         // the lock order free of cycles, and the guard is dropped before the
         // cleanup, whose finalization takes the same lock.
@@ -1041,47 +826,19 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
-        // Exclude live restore staging across all eviction claims. Taking the
-        // lock non-blocking here proves no staging pull is live while we scan
-        // both canonical and restore-scope `snapshots/` directories and commit
-        // the SQLite claim; `DeleteRow` cleanup takes the same lock blocking
-        // afterward. Refusal is a marked `FailedPrecondition`, so disk-pressure
-        // and stale-copy eviction report it as a pre-claim hold/skip rather
-        // than a post-claim failure, while cluster-deleted eviction maps the
-        // marker to `Aborted` for next-sync retry.
-        let staging_guard = self
-            .auto_lifecycle
-            .try_staging_guard(sandbox_id)
-            .ok_or_else(|| staging_lock_held_status(sandbox_id))?;
+        // Under the artifact lock, which every writer of a named snapshot
+        // holds, a user snapshot without a row can't appear before the claim.
+        // Every eviction claim also checks the sandbox's canonical `snapshots/`
+        // directory for an unretired restore-upgrade backup.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
-        let row_retains_filesystem =
-            row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy;
-        // Walk `snapshots/` on Tokio's blocking pool directly (without waiting
-        // behind bulk `artifact_io` artifact copies) while carrying the drain
-        // state writer, cleanup fence, staging lock, and artifact lock inside
-        // the task so Tokio workers never block on filesystem I/O and
-        // cancellation cannot release the guards before the scan finishes. The
-        // guards are returned still held through the SQLite claim below.
-        let writer = super::drain::inherited_state_writer(&self.drain_state);
-        let service = self.clone();
-        let span = tracing::Span::current();
-        let sandbox_id_owned = sandbox_id.to_owned();
-        let (fence, staging_guard, artifact_guard) = tokio::task::spawn_blocking(move || {
-            span.in_scope(move || {
-                let _writer = writer;
-                service.refuse_eviction_snapshot_blockers(
-                    &sandbox_id_owned,
-                    check_unrecorded,
-                    row_retains_filesystem,
-                )?;
-                Ok::<_, Status>((fence, staging_guard, artifact_guard))
-            })
-        })
-        .await
-        .map_err(|error| Status::internal(format!("eviction snapshot scan task: {error}")))??;
+        self.refuse_eviction_snapshot_blockers(
+            sandbox_id,
+            check_unrecorded,
+            row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
+        )?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(
@@ -1565,45 +1322,14 @@ impl SandboxManagerService {
                     Some(&checked_updated_at),
                 ) => result,
             };
-            if result.is_ok() {
-                crate::metrics::sandbox_eviction::logical_bytes_freed(reason.as_str(), bytes);
-                tracing::info!(
-                    sandbox_id = %sandbox_id,
-                    reason = reason.as_str(),
-                    state_before = %state_before,
-                    bytes,
-                    idle_secs,
-                    "cluster-deleted sandbox: local presence evicted",
-                );
-            }
-            // Report before translating pre-claim `FailedPrecondition` holds
-            // (artifact lock, staging lock, or suspended hold) into `Aborted`
-            // for node-ctl next-sync retry, so a pre-claim hold is never
-            // counted as a post-claim `LocalEvictionFailed`.
-            crate::sandbox_eviction::report_eviction_outcome(
-                &sandbox_id,
-                reason,
-                pplx_space_events::SandboxEventDetails::default()
-                    .with_from_status(state_before)
-                    .local_path(cache_dir),
-                &result,
-                "cluster-deleted eviction: local delete failed; row left in deleting for \
-                 cleanup retry",
-            );
             // A hold that appeared after the check above refused the claim
             // the same way; answer it as the check would have. So is another
-            // operation holding the sandbox's artifacts or staging lock, which
-            // ends on its own too.
-            match result {
+            // operation holding the sandbox's artifacts, which ends on its
+            // own too.
+            let result = match result {
                 Err(status) if status.metadata().contains_key(ARTIFACT_LOCK_HELD_METADATA) => Err(
                     held_status(&sandbox_id, "another operation on its artifacts"),
                 ),
-                Err(status) if status.metadata().contains_key(STAGING_LOCK_HELD_METADATA) => {
-                    Err(Status::aborted(format!(
-                        "sandbox {sandbox_id} has a restore staging pull in flight; retry the \
-                         cluster-deleted eviction on the next sync"
-                    )))
-                }
                 Err(status)
                     if suspended_claim && status.code() == tonic::Code::FailedPrecondition =>
                 {
@@ -1617,7 +1343,29 @@ impl SandboxManagerService {
                     Err(held.map_or(status, |hold| held_status(&sandbox_id, &hold)))
                 }
                 result => result,
+            };
+            if result.is_ok() {
+                crate::metrics::sandbox_eviction::logical_bytes_freed(reason.as_str(), bytes);
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    reason = reason.as_str(),
+                    state_before = %state_before,
+                    bytes,
+                    idle_secs,
+                    "cluster-deleted sandbox: local presence evicted",
+                );
             }
+            crate::sandbox_eviction::report_eviction_outcome(
+                &sandbox_id,
+                reason,
+                pplx_space_events::SandboxEventDetails::default()
+                    .with_from_status(state_before)
+                    .local_path(cache_dir),
+                &result,
+                "cluster-deleted eviction: local delete failed; row left in deleting for \
+                 cleanup retry",
+            );
+            result
         };
         let teardown = self.task_tracker.spawn(teardown.instrument(span));
         teardown.await.map_err(|join_error| {

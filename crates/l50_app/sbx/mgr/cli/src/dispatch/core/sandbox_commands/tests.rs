@@ -188,44 +188,30 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
     for held in [
         stranded,
         Some(pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED),
-    ] {
-        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held), false).unwrap();
-        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held), false).unwrap();
-    }
-    // Pre-discard servers don't emit the capability header; confirmed responses
-    // accept only Quarantined/Failed rows carrying the restore-upgrade marker.
-    for reason in [
         Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
         Some("restore_upgrade_retained_backup: cold boot failed"),
     ] {
-        for (state, confirmed, ok) in [
-            (SandboxLifecycleState::Quarantined, false, false),
-            (SandboxLifecycleState::Failed, false, false),
-            (SandboxLifecycleState::Quarantined, true, true),
-            (SandboxLifecycleState::Failed, true, true),
-            (SandboxLifecycleState::Suspended, true, false),
-        ] {
-            assert_eq!(
-                discard_precheck(&sandbox(state, reason), confirmed).is_ok(),
-                ok
-            );
-        }
-    }
-    for (state, reason, confirmed) in [
-        (SandboxLifecycleState::Suspended, None, true),
-        (SandboxLifecycleState::Suspended, None, false),
-        (
-            SandboxLifecycleState::Quarantined,
-            Some("pause_failed"),
-            true,
-        ),
-    ] {
-        assert!(discard_precheck(&sandbox(state, reason), confirmed).is_err());
+        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held)).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held)).unwrap();
     }
     for (case, info) in [
         (
             "a stopped sandbox",
             sandbox(SandboxLifecycleState::Stopped, stranded),
+        ),
+        (
+            "a suspended sandbox with restore-upgrade marker",
+            sandbox(
+                SandboxLifecycleState::Suspended,
+                Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+            ),
+        ),
+        (
+            "a non-delimited restore-upgrade prefix",
+            sandbox(
+                SandboxLifecycleState::Quarantined,
+                Some("restore_upgrade_retained_backup_extra"),
+            ),
         ),
         (
             "another quarantine",
@@ -236,7 +222,7 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
             sandbox(SandboxLifecycleState::Quarantined, None),
         ),
     ] {
-        assert!(discard_precheck(&info, false).is_err(), "{case}");
+        assert!(discard_precheck(&info).is_err(), "{case}");
     }
 }
 
@@ -275,7 +261,7 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
             report(Some(SandboxLifecycleState::Quarantined as i32), None),
         ),
     ] {
-        assert!(discard_precheck(&info, false).is_err(), "{case}");
+        assert!(discard_precheck(&info).is_err(), "{case}");
     }
     for (lifecycle, reason) in [
         (SandboxLifecycleState::Quarantined, stranded.clone()),
@@ -285,7 +271,7 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
         ),
     ] {
         let held = report(Some(lifecycle as i32), reason);
-        discard_precheck(&held, false).unwrap();
+        discard_precheck(&held).unwrap();
         assert!(
             pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
                 held.failure_reason.as_deref()

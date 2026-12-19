@@ -158,18 +158,6 @@ pub fn is_stop_not_admitted(status: &tonic::Status) -> bool {
 }
 
 pub const CLEANUP_REFUSAL_REASON_METADATA: &str = "x-space-cleanup-refusal-reason";
-/// Request metadata key set to `"true"` by callers (specifically the CLI's
-/// `--discard-retained-filesystem` precheck) that opt into server-side
-/// restore-upgrade retention confirmation on a single-sandbox `State` request.
-pub const INSPECT_RETAINED_RESTORE_UPGRADE_BACKUP_METADATA: &str =
-    "x-space-inspect-retained-restore-upgrade-backup";
-/// Response metadata key set to `"true"` on an opt-in single-sandbox `State`
-/// response when the server positively confirms the sandbox row is held with
-/// `restore_upgrade_retained_backup` (and is not `SuspendPublicationPending`).
-/// Older servers that predate discard or restore-upgrade retention never emit
-/// this header, so the CLI requires it before discarding restore-upgrade rows.
-pub const RETAINED_RESTORE_UPGRADE_BACKUP_METADATA: &str =
-    "x-space-retained-restore-upgrade-backup";
 pub const AUTHORITATIVE_ROUTE_IDENTITY_REQUIRED_METADATA: &str =
     "x-space-authoritative-route-identity-required";
 pub const SUSPEND_PUBLICATION_PENDING_REASON: &str = "suspend_publication_pending";
@@ -204,12 +192,8 @@ pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
 pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_backup";
 
 /// Whether `failure_reason` matches one of the two legacy exact suspend
-/// sentinels recognized by older servers that predate restore-upgrade
-/// retention. Used by the CLI's headerless fallback precheck (so a discard
-/// targeting a rolled-back server never sends an ordinary delete for a
-/// `restore_upgrade_retained_backup` row that server does not recognize) and
-/// by store quarantine classification so only suspend-capture/publish failures
-/// receive `SuspendSnapshotPublicationFailed`.
+/// sentinels. Used by store quarantine classification so only suspend
+/// capture/publish failures receive `SuspendSnapshotPublicationFailed`.
 pub fn legacy_suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     matches!(
         failure_reason,
@@ -232,9 +216,9 @@ pub fn is_restore_upgrade_retained_backup_reason(failure_reason: Option<&str>) -
 /// The shared retention policy for erase safety: whether a quarantined or
 /// failed sandbox with this `failure_reason` keeps its retained filesystem
 /// (either suspend capture/publish evidence or a restore-upgrade retained
-/// backup). An ordinary delete or stop refuses such a row, and so does the
-/// eviction that follows a cluster-deleted report. Only an operator's discard
-/// delete (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
+/// backup). An ordinary delete refuses such a row, and so does the eviction
+/// that follows a cluster-deleted report. Only an operator's discard delete
+/// (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
 pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     legacy_suspend_evidence_requires_retention(failure_reason)
         || is_restore_upgrade_retained_backup_reason(failure_reason)
@@ -333,34 +317,6 @@ pub fn is_retained_filesystem_only_copy_status(status: &tonic::Status) -> bool {
             .metadata()
             .get(CLEANUP_REFUSAL_REASON_METADATA)
             .is_some_and(|value| value == RETAINED_FILESYSTEM_ONLY_COPY_REASON)
-}
-
-pub fn request_retained_restore_upgrade_backup_inspection<T>(request: &mut tonic::Request<T>) {
-    request.metadata_mut().insert(
-        INSPECT_RETAINED_RESTORE_UPGRADE_BACKUP_METADATA,
-        tonic::metadata::MetadataValue::from_static("true"),
-    );
-}
-
-pub fn requests_retained_restore_upgrade_backup_inspection(
-    metadata: &tonic::metadata::MetadataMap,
-) -> bool {
-    metadata
-        .get(INSPECT_RETAINED_RESTORE_UPGRADE_BACKUP_METADATA)
-        .is_some_and(|value| value == "true")
-}
-
-pub fn mark_retained_restore_upgrade_backup<T>(response: &mut tonic::Response<T>) {
-    response.metadata_mut().insert(
-        RETAINED_RESTORE_UPGRADE_BACKUP_METADATA,
-        tonic::metadata::MetadataValue::from_static("true"),
-    );
-}
-
-pub fn has_retained_restore_upgrade_backup(metadata: &tonic::metadata::MetadataMap) -> bool {
-    metadata
-        .get(RETAINED_RESTORE_UPGRADE_BACKUP_METADATA)
-        .is_some_and(|value| value == "true")
 }
 
 pub fn encode_optional_sandbox_id(id: Option<Uuid>) -> String {

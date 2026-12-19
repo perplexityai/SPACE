@@ -290,7 +290,7 @@ pub(crate) enum SkipReason {
     /// The sandbox holds a retained filesystem-only copy (such as an unretired
     /// restore-upgrade backup on disk) that eviction must not erase. Unlike
     /// the holds in [`Self::HeldAtExecute`] it doesn't end on its own: someone
-    /// has to retire the backup or discard the sandbox, so the row is backed
+    /// has to retire the backup or delete the sandbox, so the row is backed
     /// off.
     RetainedFilesystemOnlyCopy,
     /// The node-local SQLite read of the decision inputs failed.

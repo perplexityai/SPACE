@@ -164,9 +164,7 @@ target, the blast radius, the rollback and the verification plan first. Deploy a
 one ignores the flag and runs an ordinary delete, which refuses a sandbox
 carrying one of the legacy suspend retention reasons (and does not recognize
 `restore_upgrade_retained_backup`), makes none of the checks below, and records
-no reason. Against an older sandbox-manager that cannot confirm
-`restore_upgrade_retained_backup` retention, a newer `space-sbxmgr` CLI refuses
-before sending the delete.
+no reason.
 
 ```bash
 space-sbxmgr delete <sandbox-uuid> --discard-retained-filesystem \
@@ -180,10 +178,9 @@ with either one of those suspend retention failure reasons or
 `restore_upgrade_retained_backup`, and is refused for every other sandbox or
 for a sandbox that isn't on the node. Note that discarding removes the entire
 sandbox and its filesystem, not just the restore-upgrade backup.
-The command reads the sandbox's state and failure reason over a single
-non-redialing connection before it sends anything, and sandbox-manager checks
-them again under the sandbox's cleanup lock. It also refuses while a capture
-could still finish:
+The command reads the sandbox's state and failure reason before it sends
+anything, and sandbox-manager checks them again under the sandbox's cleanup
+lock. It also refuses while a capture could still finish:
 while the sandbox's suspend attempt is inside its six-hour window, while a
 backup of its artifacts is being admitted or its upload is pending, running
 or cancelling, and while its runtime is live or its liveness can't be read.

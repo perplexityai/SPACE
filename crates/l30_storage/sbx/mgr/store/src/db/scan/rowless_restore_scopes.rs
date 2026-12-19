@@ -12,13 +12,10 @@ pub enum RowlessRestoreScopes<'a> {
     Cursor(&'a mut RestoreTransferScopeScan),
     /// Every rowless scope in one unbounded read, for startup.
     All,
-    /// Every rowless scope in one unbounded read, failing closed on any
-    /// malformed row (for node drain preview and confirmation).
-    AllStrict,
 }
 
 /// `(sandbox_id, scope)` of rowless scopes. Malformed scopes are retained
-/// and skipped unless [`RowlessRestoreScopes::AllStrict`] is requested.
+/// and skipped.
 pub fn rowless_restore_scopes(
     conn: &Connection,
     read: RowlessRestoreScopes<'_>,
@@ -26,6 +23,5 @@ pub fn rowless_restore_scopes(
     match read {
         RowlessRestoreScopes::Cursor(scan) => scan.next_batch(conn),
         RowlessRestoreScopes::All => crate::db::rowless_restore_transfer_scopes(conn),
-        RowlessRestoreScopes::AllStrict => crate::db::rowless_restore_transfer_scopes_strict(conn),
     }
 }

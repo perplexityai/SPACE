@@ -12,26 +12,22 @@ pub use pplx_space_sbx_mgr_protocol::{
     ACCESS_IDLE_UPDATE_ACK_METADATA, ACTIVATION_POLICY_HEALTH_SERVICE,
     AUTHORITATIVE_ROUTE_IDENTITY_REQUIRED_METADATA, CLEANUP_REFUSAL_REASON_METADATA,
     CREATE_REQUIRED_ENVIRONMENT_HEALTH_SERVICE, EGRESS_FORWARD_RULES_HEALTH_SERVICE,
-    EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE, INSPECT_RETAINED_RESTORE_UPGRADE_BACKUP_METADATA,
-    OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE, PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE,
-    RESTART_RETRY_ON_SUCCESSOR_METADATA, RESTORE_UPGRADE_RETAINED_BACKUP,
-    RETAINED_FILESYSTEM_ONLY_COPY_REASON, RETAINED_RESTORE_UPGRADE_BACKUP_METADATA,
+    EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE, OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
+    PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE, RESTART_RETRY_ON_SUCCESSOR_METADATA,
+    RESTORE_UPGRADE_RETAINED_BACKUP, RETAINED_FILESYSTEM_ONLY_COPY_REASON,
     STOP_NOT_ADMITTED_METADATA, SUSPEND_CAPTURE_UNRESOLVED, SUSPEND_PUBLICATION_PENDING_REASON,
     SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
     TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON,
     authoritative_route_identity_required_status, auto_lifecycle, direct_restore_start_request,
-    encode_optional_sandbox_id, has_retained_restore_upgrade_backup,
-    is_authoritative_route_identity_required, is_memory_policy_refusal_message,
-    is_policy_ref_mismatch, is_restart_retry_on_successor,
+    encode_optional_sandbox_id, is_authoritative_route_identity_required,
+    is_memory_policy_refusal_message, is_policy_ref_mismatch, is_restart_retry_on_successor,
     is_restore_upgrade_retained_backup_reason, is_retained_filesystem_only_copy_status,
     is_stop_not_admitted, is_suspend_publication_pending_status, is_template_policy_dependency,
     legacy_suspend_evidence_requires_retention, lifecycle, mark_restart_retry_on_successor,
-    mark_retained_restore_upgrade_backup, memory_policy_refusal_status, operations,
-    policy_ref_mismatch_status, proto, request_retained_restore_upgrade_backup_inspection,
-    requests_retained_restore_upgrade_backup_inspection, restart_retry_on_successor_status,
-    retained_filesystem_only_copy_status, stop_not_admitted_status,
-    suspend_evidence_requires_retention, suspend_publication_pending_status,
-    template_policy_dependency_status,
+    memory_policy_refusal_status, operations, policy_ref_mismatch_status, proto,
+    restart_retry_on_successor_status, retained_filesystem_only_copy_status,
+    stop_not_admitted_status, suspend_evidence_requires_retention,
+    suspend_publication_pending_status, template_policy_dependency_status,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -129,29 +125,6 @@ pub async fn connect_with_retry_policy(
         Path::new(SOCKET_PATH),
         configured_endpoint()?,
         retry_policy,
-    )
-    .await?;
-    Ok(client_from_channel(channel))
-}
-
-/// Connect to the sbx-manager gRPC service over one pinned Unix-socket
-/// connection that never redials after a disconnect.
-///
-/// Use this for inspect-then-mutate flows (such as operator discard deletes)
-/// where a server restart or rollback between RPCs must fail closed rather
-/// than delivering the mutation to a replacement process.
-pub async fn connect_single_connection() -> Result<SandboxManagerGrpcClient, ConnectError> {
-    connect_single_connection_at(Path::new(SOCKET_PATH)).await
-}
-
-/// [`connect_single_connection`] targeting a caller-supplied Unix socket path.
-pub async fn connect_single_connection_at(
-    socket_path: &Path,
-) -> Result<SandboxManagerGrpcClient, ConnectError> {
-    let channel = pplx_space_common_grpc::connect_uds_single_connection_with_endpoint(
-        "sandbox-manager",
-        socket_path,
-        configured_endpoint()?,
     )
     .await?;
     Ok(client_from_channel(channel))

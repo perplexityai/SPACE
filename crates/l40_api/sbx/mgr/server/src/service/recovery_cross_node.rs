@@ -1310,7 +1310,7 @@ impl SandboxManagerService {
         Ok(scope)
     }
 
-    pub(super) async fn claim_and_clean_retryable_restore_transfer_scope(
+    async fn claim_and_clean_retryable_restore_transfer_scope(
         &self,
         sandbox_id: &str,
         existing: &crate::db::RestoreTransferScopeRow,
@@ -1326,19 +1326,6 @@ impl SandboxManagerService {
         if !existing.admits_attempt(Some(execution_generation), Some(activation_attempt_id)) {
             return Ok(None);
         }
-        let id = SandboxId::from_str(sandbox_id).map_err(|source| {
-            crate::snapshot_restore::RestoreError::InvalidSandboxId {
-                value: sandbox_id.to_owned(),
-                source,
-            }
-        })?;
-        self.refuse_if_unretired_restore_upgrade_backup(
-            id,
-            self.restore_staging_root(id, existing.transfer_scope_id)
-                .join("snapshots"),
-            "retryable restore-scope cleanup",
-        )
-        .await?;
 
         let claimed = {
             let db = self.db.lock().map_err(|_| {
@@ -1410,21 +1397,6 @@ impl SandboxManagerService {
                 "missing exchanged restore owner".into(),
             ));
         };
-        let staged = self.restore_staging_root(id, scope.transfer_scope_id);
-        let snapshots_dir = staged.join("snapshots");
-        if super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir).map_err(
-            |source| RestoreError::InspectRestoreUpgradeBackup {
-                sandbox_id: id,
-                context: "exchanged restore-remnant cleanup",
-                path: snapshots_dir,
-                source,
-            },
-        )? {
-            return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                sandbox_id: id,
-                context: "exchanged restore-remnant cleanup",
-            });
-        }
         let old = canonical_restore_exchange_old_source_at(
             &self.cache_root().join(id.to_string()),
             id,
@@ -1438,6 +1410,7 @@ impl SandboxManagerService {
                 "canonical restore root for {id} has no durable exchange receipt; retry"
             ))
         })?;
+        let staged = self.restore_staging_root(id, scope.transfer_scope_id);
         let actual = reclaimable_published_remote_restore_source_at(&staged, id)?;
         ensure_staged_restore_source(&old, actual.as_ref())
     }
@@ -1551,10 +1524,9 @@ impl SandboxManagerService {
                         context: "orphan residue removal",
                     });
                 }
-                let snapshots_dir = self.cache_root().join(&canonical_id).join("snapshots");
                 self.refuse_if_unretired_restore_upgrade_backup(
                     sandbox_id,
-                    snapshots_dir,
+                    self.cache_root().join(&canonical_id).join("snapshots"),
                     "orphan residue removal",
                 )
                 .await?;
@@ -1734,7 +1706,7 @@ impl SandboxManagerService {
                 Err(error) => return Err(error),
             };
             if let Some(published) = published {
-                let scope = {
+                let exchanged_scope = {
                     let db = self.db_conn().map_err(|_| {
                         crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
                     })?;
@@ -1742,33 +1714,7 @@ impl SandboxManagerService {
                         .restore_scope()
                         .scope()
                         .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
-                };
-                let exchanged_scope = if let Some(scope) = scope {
-                    let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
-                        &canonical_id,
-                        scope.transfer_scope_id,
-                    );
-                    if scope.staging_dir != expected.to_string_lossy() {
-                        return Err(RestoreError::Other(format!(
-                            "restore staging path for {canonical_id} does not match sandbox and \
-                             transfer scope; preserving evidence"
-                        )));
-                    }
-                    let staged = self.restore_staging_root(sandbox_id, scope.transfer_scope_id);
-                    let remnant_present = self
-                        .blocking_artifact_io(move |_| match std::fs::symlink_metadata(&staged) {
-                            Ok(_) => Ok(true),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                            Err(error) => Err(Status::unavailable(format!(
-                                "inspect exchanged restore remnant {}: {error}",
-                                staged.display()
-                            ))),
-                        })
-                        .await
-                        .map_err(|error| RestoreError::Other(error.message().to_owned()))?;
-                    remnant_present.then_some(scope)
-                } else {
-                    None
+                        .filter(|scope| std::path::Path::new(&scope.staging_dir).exists())
                 };
                 let exchanged_scope_to_clean = if let Some(scope) = exchanged_scope {
                     let Some(execution_generation) = execution_generation else {
@@ -1793,17 +1739,11 @@ impl SandboxManagerService {
                         execution_generation,
                         activation_attempt_id,
                     )?;
-                    let verify_scope = scope.clone();
-                    let verify_source = expected_restore_source.clone();
-                    self.blocking_artifact_io(move |service| {
-                        Ok(service.verify_exchanged_restore_remnant(
-                            sandbox_id,
-                            &verify_scope,
-                            &verify_source,
-                        ))
-                    })
-                    .await
-                    .map_err(|error| RestoreError::Other(error.message().to_owned()))??;
+                    self.verify_exchanged_restore_remnant(
+                        sandbox_id,
+                        &scope,
+                        expected_restore_source,
+                    )?;
                     Some(scope)
                 } else {
                     None
@@ -1899,11 +1839,16 @@ impl SandboxManagerService {
                             &canonical_id,
                             existing,
                         )
-                        .await?
+                        .await
                     } else {
-                        self.retire_rowless_restore_transfer_scope_typed(&canonical_id, existing)
-                            .await?
-                    };
+                        self.retire_rowless_restore_transfer_scope(&canonical_id, existing)
+                            .await
+                    }
+                    .map_err(|error| {
+                        RestoreError::Other(format!(
+                            "retire superseded restore transfer scope for {canonical_id}: {error}"
+                        ))
+                    })?;
                     if !retired {
                         return Err(RestoreError::Other(format!(
                             "restore transfer scope ownership changed for {canonical_id}; retry"
@@ -2242,12 +2187,6 @@ impl SandboxManagerService {
                     .await;
             _staging_guard = Some(staging_guard);
 
-            // Interrupted restore reclamation moves the entire canonical root
-            // into disposable staging and recursively deletes it. Probe under
-            // both reclamation fences before the final attempt, source, and
-            // cluster-binding checks so no async wait sits between authority
-            // verification and the destructive exchange; a missing directory
-            // yields `Ok(false)` and preserves `AlreadyVacant`.
             let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             self.refuse_if_unretired_restore_upgrade_backup(
                 sandbox_id,

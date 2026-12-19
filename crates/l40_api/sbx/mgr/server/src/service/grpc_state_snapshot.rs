@@ -548,43 +548,26 @@ impl SandboxManagerService {
         request: Request<StateRequest>,
     ) -> Result<Response<StateResponse>, Status> {
         self.authorize_peer(&request, "State", ALLOW_SANDBOX_OBSERVER)?;
-        let inspect_retained_restore_upgrade_backup =
-            pplx_space_sbx_mgr_client::requests_retained_restore_upgrade_backup_inspection(
-                request.metadata(),
-            );
         let sandbox_ids = canonical_batched_sandbox_ids(&request.get_ref().sandbox_ids)?;
         if sandbox_ids.is_empty() {
             return Err(Status::invalid_argument("sandbox_ids is required"));
         }
 
-        let inspect_single_retained_backup =
-            inspect_retained_restore_upgrade_backup && sandbox_ids.len() == 1;
         use pplx_space_rpc_contracts::inventory::{MAX_ITEMS, MAX_RAW_BYTES};
         // Release SQLite between batches without resetting the RPC's budgets.
         let mut raw_budget = InventoryBudget::new(MAX_ITEMS, MAX_RAW_BYTES);
         let mut metadata_budget = InventoryBudget::new(MAX_ITEMS, MAX_RAW_BYTES);
         let mut response = StateResponse::default();
-        let mut mark_retained_restore_upgrade_backup = false;
         for batch in sandbox_ids.chunks(pplx_space_rpc_contracts::inventory::READ_BATCH_ITEMS) {
-            let (batch, batch_retained_backup, remaining_raw, remaining_metadata) = self
-                .state_batch(
-                    batch.to_vec(),
-                    raw_budget,
-                    metadata_budget,
-                    inspect_single_retained_backup,
-                )
+            let (batch, remaining_raw, remaining_metadata) = self
+                .state_batch(batch.to_vec(), raw_budget, metadata_budget)
                 .await?;
             raw_budget = remaining_raw;
             metadata_budget = remaining_metadata;
-            mark_retained_restore_upgrade_backup |= batch_retained_backup;
             response.sandboxes.extend(batch.sandboxes);
             response.missing_ids.extend(batch.missing_ids);
         }
-        let mut grpc_response = crate::inventory_budget::response(response)?;
-        if mark_retained_restore_upgrade_backup {
-            pplx_space_sbx_mgr_client::mark_retained_restore_upgrade_backup(&mut grpc_response);
-        }
-        Ok(grpc_response)
+        crate::inventory_budget::response(response)
     }
 
     async fn state_batch(
@@ -592,8 +575,7 @@ impl SandboxManagerService {
         sandbox_ids: Vec<String>,
         raw_budget: InventoryBudget,
         metadata_budget: InventoryBudget,
-        inspect_retained_restore_upgrade_backup: bool,
-    ) -> Result<(StateResponse, bool, InventoryBudget, InventoryBudget), Status> {
+    ) -> Result<(StateResponse, InventoryBudget, InventoryBudget), Status> {
         let (
             rows,
             missing_ids,
@@ -603,7 +585,6 @@ impl SandboxManagerService {
             route_identity_provenance,
             mut state_changed_at,
             mut pinned_artifact_created_at,
-            retained_restore_upgrade_backup,
             raw_budget,
             metadata_budget,
         ) = self.storage(move |db| {
@@ -652,22 +633,12 @@ impl SandboxManagerService {
                 let mut state_changed_at = std::collections::HashMap::new();
                 let mut pinned_artifact_created_at = std::collections::HashMap::new();
                 let mut recovery_observations = std::collections::BTreeMap::new();
-                let mut retained_restore_upgrade_backup = false;
                 for entry in page {
                     match entry {
                         StatePageRow::Missing(sandbox_id) => missing_ids.push(sandbox_id),
                         StatePageRow::Decoded(decoded) => {
                             let decoded = *decoded;
                             let id = decoded.row.id.clone();
-                            if inspect_retained_restore_upgrade_backup
-                                && decoded.row.erase_safety()
-                                    == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
-                                && pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(
-                                    decoded.row.failure_reason.as_deref(),
-                                )
-                            {
-                                retained_restore_upgrade_backup = true;
-                            }
                             if let Some(provenance) = decoded.route_provenance {
                                 route_identity_provenance.insert(id.clone(), provenance);
                             }
@@ -686,12 +657,6 @@ impl SandboxManagerService {
                             rows.push((decoded.row, decoded.published_execution));
                         }
                         StatePageRow::StateOnly(row) => {
-                            if inspect_retained_restore_upgrade_backup {
-                                return Err(Status::unavailable(format!(
-                                    "cannot verify restore-upgrade backup retention for {}",
-                                    row.sandbox_id
-                                )));
-                            }
                             let crate::db::read::StateOnlyRow {
                                 sandbox_id,
                                 lifecycle,
@@ -763,7 +728,6 @@ impl SandboxManagerService {
                     route_identity_provenance,
                     state_changed_at,
                     pinned_artifact_created_at,
-                    retained_restore_upgrade_backup,
                     budgets.raw,
                     budgets.metadata,
                 ))
@@ -890,7 +854,6 @@ impl SandboxManagerService {
                 sandboxes,
                 missing_ids,
             },
-            retained_restore_upgrade_backup,
             raw_budget,
             metadata_budget,
         ))

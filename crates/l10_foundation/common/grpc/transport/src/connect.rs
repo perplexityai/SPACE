@@ -472,41 +472,6 @@ pub async fn connect_uds_endpoint(
         .await
 }
 
-/// Connect `endpoint` over `socket_path` once and refuse any later redial.
-///
-/// Use this when an inspect-then-mutate RPC sequence must stay bound to the
-/// exact server process that answered the inspection RPC and fail closed if
-/// the peer restarts or replaces the socket before the mutation is sent.
-pub async fn connect_uds_single_connection_with_endpoint(
-    service_name: &'static str,
-    socket_path: &Path,
-    endpoint: tonic::transport::Endpoint,
-) -> Result<tonic::transport::Channel, UdsConnectError> {
-    let path = socket_path.to_path_buf();
-    let dialed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    endpoint
-        .connect_with_connector(tower::service_fn(move |_| {
-            let socket_path = path.clone();
-            let dialed = std::sync::Arc::clone(&dialed);
-            async move {
-                if dialed.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionReset,
-                        "single-connection UDS channel refused to redial after disconnect",
-                    ));
-                }
-                let stream = tokio::net::UnixStream::connect(&socket_path).await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
-        .await
-        .map_err(|source| UdsConnectError::Transport {
-            service_name,
-            path: socket_path.to_path_buf(),
-            source,
-        })
-}
-
 /// Build a channel that opens the Unix socket when an RPC needs it.
 ///
 /// Tonic keeps reconnecting this channel after the server or socket is

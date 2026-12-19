@@ -223,23 +223,6 @@ impl SandboxManagerService {
         .await
     }
 
-    #[cfg(test)]
-    pub(in crate::service) async fn preview_drain_node_for_test(
-        &self,
-        request: Request<PreviewDrainNodeRequest>,
-    ) -> Result<Response<PreviewDrainNodeResponse>, Status> {
-        let work = DrainWork {
-            running: self.drain_actions.running(),
-            disk_headroom: Ok(None),
-        };
-        self.preview_drain_node_with_work(
-            request,
-            std::future::ready(work),
-            std::future::ready(Ok(None)),
-        )
-        .await
-    }
-
     /// A preview from `work`, read first. A full preview awaits
     /// `confirm_disk` only after the orphan inventory walk, and plans its
     /// receipt with that reading of the cache disk, not `work`'s; a cheap
@@ -359,95 +342,71 @@ impl SandboxManagerService {
         let _abandon_on_drop = abandoned.clone().drop_guard();
         let span = tracing::Span::current();
         let service = self.clone();
-        let (first, seal, work, snapshot_holds, rowless_blockers) =
-            tokio::task::spawn_blocking(move || {
-                let _span = span.entered();
-                let wanted = || !abandoned.is_cancelled();
-                let gone = || Status::cancelled("the drain preview's caller has gone");
-                if !wanted() {
-                    return Err(gone());
-                }
-                let guards = first
-                    .rows
-                    .iter()
-                    .map(|row| {
-                        if !wanted() {
-                            return Err(gone());
-                        }
-                        service
-                            .write_gate
-                            .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
-                            .ok_or_else(|| {
-                                EvidenceError::RecheckRequired.mark(Status::aborted(
-                                    "drain preview artifacts are busy; retry",
-                                ))
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                // The orphan walk accounts for a tracked cache directory by its
-                // sandbox id, not for snapshots written before publication failed
-                // or unretired restore-upgrade backups (including hidden staging
-                // directories for rowless scopes).
-                let mut snapshot_holds = Vec::new();
-                let mut held_ids = BTreeSet::new();
-                for row in &first.rows {
+        let (first, seal, work, snapshot_holds) = tokio::task::spawn_blocking(move || {
+            let _span = span.entered();
+            let wanted = || !abandoned.is_cancelled();
+            let gone = || Status::cancelled("the drain preview's caller has gone");
+            if !wanted() {
+                return Err(gone());
+            }
+            let guards = first
+                .rows
+                .iter()
+                .map(|row| {
                     if !wanted() {
                         return Err(gone());
                     }
-                    if let Some(hold) = service
-                        .snapshot_drain_hold(&row.sandbox_id)
-                        .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?
-                    {
-                        held_ids.insert(row.sandbox_id.clone());
-                        snapshot_holds
-                            .push((row.sandbox_id.clone(), snapshot_drain_hold_reason(hold)));
-                    }
-                }
-                let tracked_ids = row_ids(&first.rows);
-                let Some(staging_scan) = service
-                    .scan_restore_staging_backups(&tracked_ids, wanted)
-                    .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?
-                else {
-                    return Err(gone());
-                };
-                for id in staging_scan.tracked_holds {
-                    if held_ids.insert(id.clone()) {
-                        snapshot_holds.push((id, RETAINED_RESTORE_UPGRADE_BACKUP));
-                    }
-                }
-                let again = service
-                    .read_plan_reads_while(wanted)
-                    .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
+                    service
+                        .write_gate
+                        .try_lock_for_read(&row.sandbox_id, write_gate::Reader::DrainConfirm)
+                        .ok_or_else(|| {
+                            EvidenceError::RecheckRequired
+                                .mark(Status::aborted("drain preview artifacts are busy; retry"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            // The orphan walk accounts for a tracked cache directory by its
+            // sandbox id, not for snapshots written before publication failed
+            // or unretired restore-upgrade backups.
+            let mut snapshot_holds = Vec::new();
+            for row in &first.rows {
                 if !wanted() {
                     return Err(gone());
                 }
-                if first.rows != again.rows
-                    || first.entered != again.entered
-                    || first.inputs.local_only != again.inputs.local_only
-                    || first.inputs.pending_backups != again.inputs.pending_backups
-                    || first.inputs.active_uploads != again.inputs.active_uploads
-                    || seal != service.activation_seal.status()
-                    || work.running != service.drain_actions.running()
+                if let Some(hold) = service
+                    .snapshot_drain_hold(&row.sandbox_id)
+                    .map_err(|status| EvidenceError::NodeReadFailed.mark(status))?
                 {
-                    return Err(EvidenceError::RecheckRequired
-                        .mark(Status::aborted("drain preview evidence changed; retry")));
+                    snapshot_holds.push((row.sandbox_id.clone(), snapshot_drain_hold_reason(hold)));
                 }
-                service.refuse_preview_while_sealed()?;
-                drop(guards);
-                Ok((
-                    first,
-                    seal,
-                    work,
-                    snapshot_holds,
-                    staging_scan.rowless_blockers,
-                ))
-            })
-            .await
-            .map_err(|error| {
-                EvidenceError::NodeReadFailed.mark(Status::internal(format!(
-                    "the drain preview's confirm failed: {error}"
-                )))
-            })??;
+            }
+            let again = service
+                .read_plan_reads_while(wanted)
+                .map_err(|error| EvidenceError::NodeReadFailed.mark(Status::internal(error)))?;
+            if !wanted() {
+                return Err(gone());
+            }
+            if first.rows != again.rows
+                || first.entered != again.entered
+                || first.inputs.local_only != again.inputs.local_only
+                || first.inputs.pending_backups != again.inputs.pending_backups
+                || first.inputs.active_uploads != again.inputs.active_uploads
+                || seal != service.activation_seal.status()
+                || work.running != service.drain_actions.running()
+            {
+                return Err(EvidenceError::RecheckRequired
+                    .mark(Status::aborted("drain preview evidence changed; retry")));
+            }
+            service.refuse_preview_while_sealed()?;
+            drop(guards);
+            Ok((first, seal, work, snapshot_holds))
+        })
+        .await
+        .map_err(|error| {
+            EvidenceError::NodeReadFailed.mark(Status::internal(format!(
+                "the drain preview's confirm failed: {error}"
+            )))
+        })??;
         let ids = row_ids(&first.rows);
         let mut findings: Vec<_> = orphans
             .evidence
@@ -467,14 +426,6 @@ impl SandboxManagerService {
         let mut plan = plan_with_findings(&reads.rows, &reads.inputs, Some(&mut findings));
         for (id, why) in snapshot_holds {
             plan.recheck(&id, why);
-        }
-        for (sandbox_id, detail) in rowless_blockers {
-            findings.push(crate::proto::DrainFinding {
-                code: DrainFindingCode::OrphanCacheDir as i32,
-                sandbox_id,
-                detail: detail.clone(),
-            });
-            plan.blocked.push(detail);
         }
         let evidence = DrainPreviewEvidence {
             rows: reads.rows.iter().map(DrainRow::evidence).collect(),
@@ -718,7 +669,9 @@ impl SandboxManagerService {
             .map(|wait| wait.sandbox_id.clone())
             .collect();
         let finished = || rows.iter().filter(|row| !waiting.contains(&row.sandbox_id));
-        let tracked_ids = row_ids(rows);
+        if finished().next().is_none() {
+            return;
+        }
         let abandoned = tokio_util::sync::CancellationToken::new();
         let _abandon_on_drop = abandoned.clone().drop_guard();
         let span = tracing::Span::current();
@@ -726,59 +679,15 @@ impl SandboxManagerService {
         let candidates: Vec<DrainRow> = finished().cloned().collect();
         let (local_only, pending_backups) =
             (inputs.local_only.clone(), inputs.pending_backups.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
+        let rechecks = tokio::task::spawn_blocking(move || {
             let _span = span.entered();
-            let wanted = || !abandoned.is_cancelled();
-            let mut rechecks = if candidates.is_empty() {
-                Vec::new()
-            } else {
-                service.confirm_rows_while(&candidates, &local_only, &pending_backups, wanted)?
-            };
-            let mut blocked = Vec::new();
-            match service.scan_restore_staging_backups(&tracked_ids, wanted) {
-                Ok(Some(scan)) => {
-                    let already_rechecked: BTreeSet<&str> =
-                        rechecks.iter().map(|(id, _)| id.as_str()).collect();
-                    let finished_ids: BTreeSet<&str> = candidates
-                        .iter()
-                        .map(|row| row.sandbox_id.as_str())
-                        .collect();
-                    let extra_rechecks: Vec<(String, String)> = scan
-                        .tracked_holds
-                        .into_iter()
-                        .filter(|id| {
-                            finished_ids.contains(id.as_str())
-                                && !already_rechecked.contains(id.as_str())
-                        })
-                        .map(|id| (id, RETAINED_RESTORE_UPGRADE_BACKUP.to_owned()))
-                        .collect();
-                    rechecks.extend(extra_rechecks);
-                    blocked.extend(scan.rowless_blockers.into_iter().map(|(_, detail)| detail));
-                }
-                Ok(None) => return None,
-                Err(status) => {
-                    let why = status.message().to_owned();
-                    let already_rechecked: BTreeSet<&str> =
-                        rechecks.iter().map(|(id, _)| id.as_str()).collect();
-                    let unconfirmed: Vec<(String, String)> = candidates
-                        .iter()
-                        .filter(|row| !already_rechecked.contains(row.sandbox_id.as_str()))
-                        .map(|row| (row.sandbox_id.clone(), why.clone()))
-                        .collect();
-                    rechecks.extend(unconfirmed);
-                    blocked.push(why);
-                }
-            }
-            Some((rechecks, blocked))
+            service.confirm_rows_while(&candidates, &local_only, &pending_backups, || {
+                !abandoned.is_cancelled()
+            })
         })
         .await;
-        match outcome {
-            Ok(Some((rechecks, blocked))) => {
-                for (id, why) in rechecks {
-                    plan.recheck(&id, &why);
-                }
-                plan.blocked.extend(blocked);
-            }
+        let rechecks = match rechecks {
+            Ok(Some(rechecks)) => rechecks,
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
             // Given up, which only a caller that has gone leaves, or never run:
             // nothing is confirmed.
@@ -789,15 +698,13 @@ impl SandboxManagerService {
                     }
                     Ok(_) => "its confirm under its artifact lock was given up".to_owned(),
                 };
-                let mut marked_any = false;
-                for row in finished() {
-                    marked_any = true;
-                    plan.recheck(&row.sandbox_id, &why);
-                }
-                if !marked_any {
-                    plan.blocked.push(why);
-                }
+                finished()
+                    .map(|row| (row.sandbox_id.clone(), why.clone()))
+                    .collect()
             }
+        };
+        for (id, why) in rechecks {
+            plan.recheck(&id, &why);
         }
     }
 
