@@ -406,10 +406,11 @@ async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
 }
 
 /// A lookup that asked Template Manager before a fresh read, and answers
-/// after it, doesn't replace the read's default: nothing orders the two
-/// answers, so the next lookup asks again.
+/// after it, neither replaces the read's default nor answers its callers:
+/// nothing orders the two answers, so they ask again. That includes a caller
+/// that joined the lookup after overlapping reads left nothing cached.
 #[tokio::test(start_paused = true)]
-async fn an_older_lookup_answering_after_a_fresh_read_doesnt_replace_it() {
+async fn an_older_lookup_answering_after_a_fresh_read_is_neither_kept_nor_used() {
     let allow = EffectiveNetworkPolicy::new(
         NetworkPolicyV1::allow_all(),
         4,
@@ -442,8 +443,26 @@ async fn an_older_lookup_answering_after_a_fresh_read_doesnt_replace_it() {
         .require_hint("seed", &deny, true)
         .await
         .expect("the read meets the hint");
+    // An older read that answers now with the previous default.
+    assert!(!cache.inner.lock().await.publish("seed", 0, allow.clone()));
+    let late = tokio::spawn({
+        let cache = cache.clone();
+        let deny = deny.clone();
+        async move {
+            cache
+                .get_or_fetch_with("seed", move |_| async move { Ok(deny) })
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
     release.send(()).unwrap();
-    assert_eq!(lookup.await.unwrap().unwrap().generation, 4);
+    for caller in [lookup, late] {
+        let error = caller
+            .await
+            .unwrap()
+            .expect_err("the lookup can't be ordered");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
 
     let next = cache
         .get_or_fetch_with("seed", move |_| async move { Ok(deny) })
@@ -452,8 +471,8 @@ async fn an_older_lookup_answering_after_a_fresh_read_doesnt_replace_it() {
     assert_eq!(next.generation, 5);
 }
 
-/// Answers to lookups that overlapped are kept only in an order the cache
-/// can tell: an answer replaces one written before it asked, matching
+/// Answers to lookups that overlapped are kept and used only in an order the
+/// cache can tell: an answer replaces one written before it asked, matching
 /// answers stand, and differing ones leave nothing cached. An entry that
 /// expired since a lookup asked still orders it.
 #[tokio::test(start_paused = true)]
@@ -480,8 +499,8 @@ async fn overlapping_lookups_keep_a_default_only_in_an_order_the_cache_can_tell(
     for (first, second) in [(&deny, &allow), (&allow, &deny)] {
         let mut state = TemplateNetworkPolicyCacheState::default();
         let (earlier, later) = (state.writes, state.writes);
-        state.publish("seed", later, first.clone());
-        state.publish("seed", earlier, second.clone());
+        assert!(state.publish("seed", later, first.clone()));
+        assert!(!state.publish("seed", earlier, second.clone()));
         assert_eq!(
             cached(&state),
             None,
@@ -491,23 +510,23 @@ async fn overlapping_lookups_keep_a_default_only_in_an_order_the_cache_can_tell(
         );
 
         let after = state.writes;
-        state.publish("seed", after, second.clone());
+        assert!(state.publish("seed", after, second.clone()));
         assert_eq!(cached(&state), Some(second.generation));
     }
 
     let mut state = TemplateNetworkPolicyCacheState::default();
     let (earlier, later) = (state.writes, state.writes);
-    state.publish("seed", later, deny.clone());
-    state.publish("seed", earlier, deny.clone());
+    assert!(state.publish("seed", later, deny.clone()));
+    assert!(state.publish("seed", earlier, deny.clone()));
     assert_eq!(cached(&state), Some(5));
 
     let mut state = TemplateNetworkPolicyCacheState::default();
     let earlier = state.writes;
-    state.publish("seed", state.writes, deny.clone());
+    assert!(state.publish("seed", state.writes, deny.clone()));
     tokio::time::advance(TEMPLATE_NETWORK_POLICY_CACHE_TTL).await;
-    state.publish("other", state.writes, deny.clone());
+    assert!(state.publish("other", state.writes, deny.clone()));
     assert!(!state.cached.contains_key("seed"));
-    state.publish("seed", earlier, allow.clone());
+    assert!(!state.publish("seed", earlier, allow.clone()));
     assert_eq!(cached(&state), None);
 }
 

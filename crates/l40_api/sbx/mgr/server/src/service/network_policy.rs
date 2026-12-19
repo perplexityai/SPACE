@@ -391,7 +391,10 @@ impl TemplateNetworkPolicyCache {
             })
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)?;
         if let Some(policy) = &policy {
-            self.inner
+            // The read answers its own caller with what Template Manager
+            // serves now, whether or not it can be cached.
+            let _cached = self
+                .inner
                 .lock()
                 .await
                 .publish(template, asked_after, policy.clone());
@@ -611,7 +614,11 @@ impl TemplateNetworkPolicyCache {
             ));
         }
         let policy = result?;
-        state.publish(&template, claim.asked_after, policy.clone());
+        if !state.publish(&template, claim.asked_after, policy.clone()) {
+            return Err(Status::unavailable(
+                "template policy changed during fetch; retry",
+            ));
+        }
         Ok(policy)
     }
 }
@@ -621,21 +628,30 @@ impl TemplateNetworkPolicyCacheState {
     /// write `asked_after`, unless `template` was written since. Lookups that
     /// overlapped can be answered in either order, so a matching answer stands
     /// and a differing one leaves nothing cached until a lookup asks again.
-    fn publish(&mut self, template: &str, asked_after: u64, policy: EffectiveNetworkPolicy) {
+    /// Returns whether `policy` is still the newest default known.
+    fn publish(
+        &mut self,
+        template: &str,
+        asked_after: u64,
+        policy: EffectiveNetworkPolicy,
+    ) -> bool {
         let current = self.cached.get(template);
         let written = current.map_or(self.dropped_through, |cached| cached.written);
         if written <= asked_after {
             self.write(template, Some(policy));
-        } else if !current
+            return true;
+        }
+        let matches = current
             .and_then(|cached| cached.policy.as_ref())
             .is_some_and(|cached| {
                 cached.authority == policy.authority
                     && cached.generation == policy.generation
                     && cached.policy_hash == policy.policy_hash
-            })
-        {
+            });
+        if !matches {
             self.write(template, None);
         }
+        matches
     }
 
     /// Record `template`'s default, or that none is known, for the TTL,
