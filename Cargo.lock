@@ -5523,6 +5523,7 @@ dependencies = [
  "pplx-space-template-test-fixtures",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-volume-store",
  "prost-types",
  "rstest",
  "serde",

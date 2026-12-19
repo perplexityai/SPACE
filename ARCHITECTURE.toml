@@ -708,7 +708,10 @@ pplx-space-template-store = [
   "pplx-space-template-builds",
 ]
 pplx-space-volmgr-store = ["pplx-space-volmgr"]
-pplx-space-volume-store = ["pplx-space-control-plane"]
+pplx-space-volume-store = [
+  "pplx-space-control-plane",
+  "pplx-space-cluster-controller-server",
+]
 
 # Each coordinator's users: the l40_api crates that run its transaction
 # today. A coordinator (l30_storage, named *-coordinator) runs one transaction
