@@ -158,6 +158,13 @@ pub fn is_stop_not_admitted(status: &tonic::Status) -> bool {
 }
 
 pub const CLEANUP_REFUSAL_REASON_METADATA: &str = "x-space-cleanup-refusal-reason";
+/// Response metadata key set to `"true"` on a single-sandbox `State` response
+/// when the sandbox holds an unretired restore-upgrade backup on disk that
+/// blocks ordinary deletion and eviction. Older servers never emit this header,
+/// so the CLI uses its presence to allow `--discard-retained-filesystem` on a
+/// disk-only retained sandbox without risking an ordinary delete on older nodes.
+pub const RETAINED_RESTORE_UPGRADE_BACKUP_METADATA: &str =
+    "x-space-retained-restore-upgrade-backup";
 pub const AUTHORITATIVE_ROUTE_IDENTITY_REQUIRED_METADATA: &str =
     "x-space-authoritative-route-identity-required";
 pub const SUSPEND_PUBLICATION_PENDING_REASON: &str = "suspend_publication_pending";
@@ -308,6 +315,19 @@ pub fn is_retained_filesystem_only_copy_status(status: &tonic::Status) -> bool {
             .metadata()
             .get(CLEANUP_REFUSAL_REASON_METADATA)
             .is_some_and(|value| value == RETAINED_FILESYSTEM_ONLY_COPY_REASON)
+}
+
+pub fn mark_retained_restore_upgrade_backup<T>(response: &mut tonic::Response<T>) {
+    response.metadata_mut().insert(
+        RETAINED_RESTORE_UPGRADE_BACKUP_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+}
+
+pub fn has_retained_restore_upgrade_backup(metadata: &tonic::metadata::MetadataMap) -> bool {
+    metadata
+        .get(RETAINED_RESTORE_UPGRADE_BACKUP_METADATA)
+        .is_some_and(|value| value == "true")
 }
 
 pub fn encode_optional_sandbox_id(id: Option<Uuid>) -> String {

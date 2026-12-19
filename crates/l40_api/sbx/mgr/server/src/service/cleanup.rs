@@ -1278,6 +1278,27 @@ impl SandboxManagerService {
             || require_selection_check
             || discard_retained_filesystem;
         let sandbox_id_string = sandbox_id.to_string();
+        // Scan for unretired restore-upgrade backups under the per-sandbox
+        // cleanup fence before taking the shared SQLite mutex so a slow
+        // snapshot directory cannot stall unrelated database traffic and a
+        // SQLite transaction-begin failure cannot fall back to unpersisted
+        // deletion while a backup is retained on disk.
+        let unretired_restore_upgrade_backups = if target_state == SandboxState::Deleting
+            && completion.deletes_row()
+        {
+            let snapshots_dir = self.cache_root().join(&sandbox_id_string).join("snapshots");
+            super::eviction::unretired_restore_upgrade_backups(&snapshots_dir).map_err(
+                    |error| {
+                        Status::unavailable(format!(
+                            "inspect {} for restore-upgrade backups during delete admission failed: {error}",
+                            snapshots_dir.display()
+                        ))
+                    },
+                )?
+        } else {
+            Vec::new()
+        };
+        let has_unretired_restore_upgrade_backup = !unretired_restore_upgrade_backups.is_empty();
         let db = self
             .db
             .lock()
@@ -1285,12 +1306,27 @@ impl SandboxManagerService {
         // An unfamiliar durable intent is not a persistence failure that can
         // authorize best-effort pathname cleanup. Check before any admission
         // branch can return Unpersisted, including transaction-begin failure.
-        crate::db::read::sandbox_view(&db, &sandbox_id_string)
+        let pre_episode = crate::db::read::sandbox_view(&db, &sandbox_id_string)
             .cleanup_episode()
             .strict()
             .map_err(|_| {
                 Status::unavailable("cleanup ownership cannot be decoded; retain resources")
             })?;
+        if pre_episode
+            .as_ref()
+            .is_some_and(crate::db::CleanupEpisode::is_restore_upgrade_armed)
+        {
+            if target_state == SandboxState::Deleting
+                && completion.deletes_row()
+                && !discard_retained_filesystem
+            {
+                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+            }
+            return Err(Status::failed_precondition(
+                "restore-upgrade retention episode owns this sandbox",
+            )
+            .into());
+        }
         // Preserve an image-level exclusion before any persistence failure.
         // Unknown lookup evidence retains the existing best-effort flush path.
         let guest_flush_forbidden = guest_flush
@@ -1313,6 +1349,39 @@ impl SandboxManagerService {
                         "begin fenced cleanup admission failed: {error}"
                     ))
                     .into());
+                }
+                // Never fall back to best-effort filesystem deletion when the
+                // row's erase safety holds its retained filesystem or cannot be
+                // read.
+                if target_state == SandboxState::Deleting && completion.deletes_row() {
+                    let row = crate::db::read::sandbox(&db, &sandbox_id_string).map_err(
+                        |read_error| {
+                            Status::unavailable(format!(
+                                "begin cleanup admission failed ({error}) and erase safety could not be read: {read_error}"
+                            ))
+                        },
+                    )?;
+                    if let Some(row) = row {
+                        match row.erase_safety() {
+                            crate::db::SandboxEraseSafety::SuspendPublicationPending => {
+                                return Err(CleanupAdmissionError::SuspendPublicationPending {
+                                    sandbox_id,
+                                    state: row.state,
+                                });
+                            }
+                            crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                                    sandbox_id,
+                                });
+                            }
+                            crate::db::SandboxEraseSafety::Safe => {}
+                        }
+                    }
+                    if has_unretired_restore_upgrade_backup && !discard_retained_filesystem {
+                        return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                            sandbox_id,
+                        });
+                    }
                 }
                 return Ok(CleanupAdmission::unpersisted(
                     sandbox_id,
@@ -1397,18 +1466,6 @@ impl SandboxManagerService {
                     ))
                 })?
                 .map(|row| (row.state, row.erase_safety()));
-            let snapshots_dir = self.cache_root().join(&sandbox_id_string).join("snapshots");
-            let unretired_restore_upgrade_backups =
-                super::eviction::unretired_restore_upgrade_backups(&snapshots_dir).map_err(
-                    |error| {
-                        Status::unavailable(format!(
-                            "inspect {} for restore-upgrade backups during delete admission failed: {error}",
-                            snapshots_dir.display()
-                        ))
-                    },
-                )?;
-            let has_unretired_restore_upgrade_backup =
-                !unretired_restore_upgrade_backups.is_empty();
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
                 // copy (including an unretired restore-upgrade backup on disk
@@ -3061,19 +3118,88 @@ impl SandboxManagerService {
             ));
         }
         // Recheck immediately before the persistence-failure escape hatch. A
-        // failed/unknown ownership read must never become permission to delete.
+        // failed/unknown ownership read or any retained backup/only-copy guard
+        // must never become permission to delete.
+        if !request.keep_filesystem {
+            let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
+            let unretired = tokio::task::spawn_blocking(move || {
+                super::eviction::unretired_restore_upgrade_backups(&snapshots_dir)
+            })
+            .await
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "join restore-upgrade backup scan during unpersisted cleanup failed: {error}"
+                ))
+            })?
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "inspect snapshots for restore-upgrade backups during unpersisted cleanup failed: {error}"
+                ))
+            })?;
+            if !unretired.is_empty() {
+                return Err(
+                    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                        "sandbox {sandbox_id} has unretired restore-upgrade backup; retain resources"
+                    )),
+                );
+            }
+        }
         let row_missing = {
             let db = self
                 .db
                 .lock()
                 .map_err(|_| Status::unavailable("cleanup ownership is unavailable"))?;
 
-            crate::db::read::sandbox_view(&db, sandbox_id)
+            let episode = crate::db::read::sandbox_view(&db, sandbox_id)
                 .cleanup_episode()
                 .strict()
                 .map_err(|_| {
                     Status::unavailable("cleanup ownership cannot be decoded; retain resources")
                 })?;
+            if episode
+                .as_ref()
+                .is_some_and(crate::db::CleanupEpisode::is_restore_upgrade_armed)
+            {
+                return Err(if !request.keep_filesystem {
+                    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                        "sandbox {sandbox_id} holds an armed restore-upgrade retention episode"
+                    ))
+                } else {
+                    Status::failed_precondition(
+                        "restore-upgrade retention episode owns this sandbox",
+                    )
+                });
+            }
+            if !request.keep_filesystem {
+                let row = crate::db::read::sandbox(&db, sandbox_id).map_err(|error| {
+                    Status::unavailable(format!(
+                        "inspect erase safety during unpersisted cleanup failed: {error}"
+                    ))
+                })?;
+                if let Some(row) = row {
+                    match row.erase_safety() {
+                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                            return Err(
+                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                                    format!(
+                                        "sandbox {sandbox_id} retains its filesystem as its only copy"
+                                    ),
+                                ),
+                            );
+                        }
+                        crate::db::SandboxEraseSafety::SuspendPublicationPending => {
+                            return Err(
+                                pplx_space_sbx_mgr_client::suspend_publication_pending_status(
+                                    format!(
+                                        "sandbox {sandbox_id} suspend awaits publication to the cluster"
+                                    ),
+                                ),
+                            );
+                        }
+                        crate::db::SandboxEraseSafety::Safe => {}
+                    }
+                }
+            }
             request.completion == CleanupCompletion::DeleteRow
                 && crate::db::read::sandbox_view(&db, sandbox_id)
                     .current_status()

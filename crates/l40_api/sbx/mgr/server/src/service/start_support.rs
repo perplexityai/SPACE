@@ -71,7 +71,8 @@ impl ActivationCleanupGuard {
     }
 
     /// Mark this activation as holding an unretired restore-upgrade backup so
-    /// any failure or drop records [`RESTORE_UPGRADE_RETAINED_BACKUP`] on the
+    /// any failure or drop records
+    /// [`pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP`] on the
     /// quarantined row and classifies it as `RetainedFilesystemOnlyCopy`.
     #[cfg_attr(
         not(test),
