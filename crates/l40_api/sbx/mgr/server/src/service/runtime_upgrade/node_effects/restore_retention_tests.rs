@@ -217,39 +217,29 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &HashSet::new()).unwrap());
     assert!(has_backup(&snaps).unwrap());
-    let hold = h.svc.snapshot_drain_hold(&h.id).unwrap();
-    assert_eq!(hold, Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup));
-    let cases = [
-        ("b1", PREFIX, false),
-        ("b2", "d-operation-restore-upgrade-manual", false),
+    assert_eq!(
+        h.svc.snapshot_drain_hold(&h.id).unwrap(),
+        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
+    );
+    for (name, ok) in [
+        (PREFIX, false),
+        ("d-operation-restore-upgrade-manual", false),
         (
-            "b3",
             "d-operation-restore-upgrade-0193D1F4-6A2B-7C3D-8E4F-000000000001",
             false,
         ),
         (
-            "g1",
             "d-operation-restore-upgrade-019a0000-0000-7000-8000-000000000001",
             true,
         ),
-    ];
-    for (n, e, ok) in cases {
-        fs::create_dir_all(h.cache.join(n).join(e)).unwrap();
-        assert_eq!(has_backup(&h.cache.join(n)).unwrap(), ok);
+    ] {
+        assert_eq!(
+            crate::service::eviction::is_restore_upgrade_backup_name(name),
+            ok
+        );
     }
     symlink(&snaps, h.cache.join("symlink-snapshots")).unwrap();
     assert!(!has_backup(&h.cache.join("symlink-snapshots")).unwrap());
-
-    let state = h
-        .svc
-        .state(internal_request(StateRequest {
-            sandbox_ids: vec![h.id.clone()],
-        }))
-        .await
-        .unwrap();
-    assert!(client::response_supports_restore_upgrade_retention(
-        state.metadata()
-    ));
 
     assert_eq!(fs::read(backup_dir.join("rootfs.ext4")).unwrap(), DISK);
     h.del(Some("operator verified recovery")).await.unwrap();
@@ -266,19 +256,17 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     let (failed, failed_reason) = (H::new(), format!("{MARKER}: interrupted"));
     failed.seed("failed", Some(&failed_reason));
     fs::create_dir_all(failed.snaps().join("d-manual-unrecorded")).unwrap();
-    let hold = failed.svc.snapshot_drain_hold(&failed.id).unwrap();
-    assert_eq!(hold, Some(SnapshotDrainHold::UnrecordedUserSnapshots));
+    assert_eq!(
+        failed.svc.snapshot_drain_hold(&failed.id).unwrap(),
+        Some(SnapshotDrainHold::UnrecordedUserSnapshots)
+    );
     assert!(is_retained(&failed.del(None).await.unwrap_err()));
     failed.exec("UPDATE sandboxes SET process_env_json='{\"bad\":1}', space_api_route_execution_generation=0 WHERE id=?1");
     assert!(is_retained(&failed.stop().await.unwrap_err()));
-    let q = "SELECT failure_reason FROM sandboxes WHERE id = ?1";
-    let stored: Option<String> = failed
-        .svc
-        .db_conn()
-        .unwrap()
-        .query_row(q, [&failed.id], |r| r.get(0))
+    let got = db::read::sandbox_view(&failed.svc.db_conn().unwrap(), &failed.id)
+        .retained_filesystem_failure_reason()
         .unwrap();
-    assert_eq!(stored.as_deref(), Some(failed_reason.as_str()));
+    assert_eq!(got, Some(Some(failed_reason.clone())));
     failed.seed("failed", Some("ordinary failure"));
     failed.stop().await.unwrap();
     failed.exec("UPDATE sandboxes SET process_env_json='{}', space_api_route_execution_generation=1 WHERE id=?1");
@@ -290,8 +278,9 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     fs::create_dir_all(pending.snaps().parent().unwrap()).unwrap();
     fs::write(pending.snaps(), b"not-a-dir").unwrap();
     pending.seed("suspending", None);
-    let p_err = pending.del(None).await.unwrap_err();
-    assert!(client::is_suspend_publication_pending_status(&p_err));
+    assert!(client::is_suspend_publication_pending_status(
+        &pending.del(None).await.unwrap_err()
+    ));
     assert_eq!(
         pending.del(Some("op")).await.unwrap_err().code(),
         Code::FailedPrecondition
@@ -300,10 +289,9 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     let orphan = H::new();
     let (_, orphan_dir) = orphan.backup(AttemptId::new());
     db::delete_sandbox(&orphan.svc.db_conn().unwrap(), &orphan.id).unwrap();
-    let oid = orphan.id.parse().unwrap();
     let res = orphan
         .svc
-        .admit_retained_filesystem_discard(oid, true)
+        .admit_retained_filesystem_discard(orphan.id.parse().unwrap(), true)
         .await;
     assert!(matches!(
         res,

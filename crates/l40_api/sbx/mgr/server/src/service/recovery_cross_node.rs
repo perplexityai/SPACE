@@ -756,6 +756,20 @@ fn adopt_restoring_row_under_recovery_claim(
                 },
             );
         }
+        if crate::db::read::sandbox_view(&tx, canonical_id)
+            .retained_filesystem_failure_reason()
+            .map_err(
+                |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
+            )?
+            .is_some()
+        {
+            return Err(
+                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
+                    sandbox_id,
+                    context: "orphan quarantine recovery adoption",
+                },
+            );
+        }
     }
     if retrying_interrupted_restore {
         if meta.sandbox_id != canonical_id {
@@ -1532,6 +1546,34 @@ impl SandboxManagerService {
                             "connect node-manager for orphan cleanup {canonical_id}: {error}"
                         ))
                     })?;
+                    {
+                        let db = self.db_conn().map_err(|_| {
+                            crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
+                        })?;
+                        let view = crate::db::read::sandbox_view(&db, &canonical_id);
+                        if let Some(claimed) = recovery.map(|context| context.claim)
+                            && !view
+                                .quarantine()
+                                .claim_is_current(claimed)
+                                .map_err(|source| RestoreError::ReadQuarantineRecoveryClaim {
+                                    source,
+                                })?
+                        {
+                            return Err(RestoreError::QuarantineRecoveryClaimSuperseded {
+                                sandbox_id,
+                            });
+                        }
+                        if view
+                            .retained_filesystem_failure_reason()
+                            .map_err(|source| RestoreError::ReadSandboxRow { source })?
+                            .is_some()
+                        {
+                            return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                                sandbox_id,
+                                context: "orphan residue removal",
+                            });
+                        }
+                    }
                     super::cleanup_support::cleanup_sandbox_via_node(
                         &self.db,
                         &mut node,

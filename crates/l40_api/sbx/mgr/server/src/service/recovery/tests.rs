@@ -3810,7 +3810,7 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
     svc2.adopt_quarantine_recovery_episodes_with(cache.path(), avail(Some(aid2), reason))
         .await;
     let r2 = retry_state(&svc2, sid2).1;
-    assert_eq!(r2.as_deref(), Some("local_artifact_inspection_failed"));
+    assert_eq!(r2.as_deref(), Some("restore_evidence_mismatch"));
     assert!(backup.exists());
 
     // 3. Orphan-restore episode: backup, unreadable snapshots/, and marker all fail closed.
