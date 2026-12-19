@@ -13,9 +13,9 @@ spec = importlib.util.spec_from_file_location("kind_collect_failure_telemetry", 
 telemetry = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(telemetry)
 
-WORKER = "01a28b2e-fe75-747c-9d88-17e7605bf3c2"
-BUILD_VM = "01a28b2f-0c89-7653-9334-756dfb037833"
-BUILD_ID = "01a28b2f-0452-7725-810a-d28d2acbfd16"
+WORKER = "00000000-0000-7000-8000-00000000a001"
+BUILD_VM = "00000000-0000-7000-8000-00000000b001"
+BUILD_ID = "00000000-0000-7000-8000-00000000c001"
 SOCKET_FAILURE = (
     "sandbox start failed: code: 'Internal error', message: \"spaced-host launch failed: "
     "code: 'Deadline expired before operation could complete', message: \\\"unix socket "
@@ -30,8 +30,8 @@ def result(scenario, verdict, summary, evidence):
 
 
 def test_failed_build_vm_named_by_the_failure_comes_before_the_scenario_sandbox():
-    # Run 50397012842 shard 2: the scenario's own sandbox is in the evidence;
-    # the template build's VM, which failed, only in the summary.
+    # The scenario's own sandbox is in the evidence; the template build's VM,
+    # which failed, only in the summary.
     summary = (
         f"build smoke-base-private failed: {{'buildID': '{BUILD_ID}', 'reason': "
         f"{{'message': '{SOCKET_FAILURE.format(sandbox=BUILD_VM)}'}}}}"
@@ -48,9 +48,9 @@ def test_failed_build_vm_named_by_the_failure_comes_before_the_scenario_sandbox(
 
 
 def test_infra_error_with_no_evidence_sandbox_exports_the_one_its_failure_names():
-    # Run 50162079267 shard 6: the build failed before the scenario made a
-    # sandbox, so the evidence names none.
-    sandbox = "01a285f0-207f-74d6-a492-d22e8be06c5d"
+    # The build failed before the scenario made a sandbox, so the evidence
+    # names none.
+    sandbox = "00000000-0000-7000-8000-00000000b002"
     lines = [result("local.unanswered_template_deleted_after_wait", "infra_error",
                     "BuildException: " + SOCKET_FAILURE.format(sandbox=sandbox), {"phases": []})]
     assert telemetry.failed_sandboxes(lines) == {
@@ -60,7 +60,7 @@ def test_infra_error_with_no_evidence_sandbox_exports_the_one_its_failure_names(
 
 def test_named_forms_and_case_are_canonical():
     upper = BUILD_VM.upper()
-    prefixed = "01a285f0-207f-74d6-a492-d22e8be06c5d"
+    prefixed = "00000000-0000-7000-8000-00000000b003"
     lines = [result("s", "fail", f"sandbox {upper} gone; sandbox_id={WORKER}; sbx_{prefixed}", {})]
     assert telemetry.failed_sandboxes(lines) == {"s": [BUILD_VM, WORKER, prefixed]}
 
