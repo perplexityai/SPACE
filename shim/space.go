@@ -566,7 +566,11 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 				sandboxActivationAttemptID,
 			),
 		}
-		if err = applyColdBootRestoreRequest(startRequest, spec.sandboxRestoreTargetEnvironment()); err != nil {
+		if err = applyColdBootRestoreRequest(
+			startRequest,
+			spec.sandboxRestoreTargetEnvironment(),
+			spec.sandboxStoppedMaterializationArtifactID(),
+		); err != nil {
 			startSpanSbxmgr.End(err)
 			emitShimStepError("create", "cold_boot_restore", "cold_boot_restore", err)
 			redirect := <-redirectCh
@@ -2652,13 +2656,25 @@ func coldBootTargetWithoutCheckpoint() error {
 	)
 }
 
-func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) error {
+func applyColdBootRestoreRequest(
+	request *pb.StartRequest,
+	targetEnv *string,
+	stoppedMaterializationArtifactID string,
+) error {
 	isColdBoot := request.Checkpoint != nil && *request.Checkpoint == suspendColdBootCheckpoint
 	if !isColdBoot {
 		if targetEnv != nil {
 			return coldBootTargetWithoutCheckpoint()
 		}
 		return nil
+	}
+	if stoppedMaterializationArtifactID != "" {
+		return status.Errorf(
+			codes.InvalidArgument,
+			"%s conflicts with %s",
+			suspendColdBootCheckpoint,
+			sandboxStoppedMaterializationArtifactID,
+		)
 	}
 	if targetEnv == nil {
 		return status.Errorf(
@@ -2680,6 +2696,7 @@ func applyColdBootRestoreRequest(request *pb.StartRequest, targetEnv *string) er
 		)
 	}
 	request.ColdBootTargetEnvironment = targetEnv
+	request.Blocking = true
 	return nil
 }
 
