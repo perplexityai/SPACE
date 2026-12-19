@@ -19,15 +19,13 @@ pub const SANDBOX_ID_KEY: &str = "openshell.sandbox_id";
 pub const SANDBOX_NAME_KEY: &str = "openshell.sandbox_name";
 /// Metadata key holding the OpenShell workspace.
 pub const WORKSPACE_KEY: &str = "openshell.workspace";
-/// Metadata key holding the user the sandbox was created for.
-pub const OWNER_KEY: &str = "openshell.owner";
 /// Metadata key holding the SPACE template the sandbox was requested from.
 pub const TEMPLATE_KEY: &str = "openshell.template";
 
 /// Longest accepted OpenShell sandbox ID. Keeps the ID inside one SPACE
 /// metadata value and inside an idempotency key.
 const MAX_SANDBOX_ID_BYTES: usize = 128;
-/// Longest accepted name, workspace or owner; well inside SPACE's limit for
+/// Longest accepted name or workspace; well inside SPACE's limit for
 /// one metadata value.
 const MAX_TEXT_BYTES: usize = 256;
 
@@ -39,8 +37,6 @@ pub enum BindingError {
         "sandbox id must be 1 to {MAX_SANDBOX_ID_BYTES} printable ASCII characters without spaces"
     )]
     InvalidSandboxId,
-    #[error("sandbox owner must be 1 to {MAX_TEXT_BYTES} bytes without control characters")]
-    InvalidOwner,
     #[error("sandbox {field} must be at most {MAX_TEXT_BYTES} bytes without control characters")]
     InvalidText { field: &'static str },
     #[error("SPACE sandbox metadata has no string value for {key}")]
@@ -82,27 +78,6 @@ impl fmt::Display for OpenShellSandboxId {
     }
 }
 
-/// The user a sandbox was created for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SandboxOwner(String);
-
-impl SandboxOwner {
-    pub fn parse(raw: &str) -> Result<Self, BindingError> {
-        let owner = raw.trim();
-        if owner.is_empty() {
-            return Err(BindingError::InvalidOwner);
-        }
-        bounded_text(owner)
-            .map(Self)
-            .ok_or(BindingError::InvalidOwner)
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 fn bounded_text(raw: &str) -> Option<String> {
     (raw.len() <= MAX_TEXT_BYTES && !raw.contains(char::is_control)).then(|| raw.to_owned())
 }
@@ -116,7 +91,6 @@ pub struct Binding {
     /// OpenShell sandbox name; unique within a workspace on the Gateway.
     pub name: String,
     pub workspace: String,
-    pub owner: SandboxOwner,
     /// The SPACE template the sandbox is created from.
     pub template: TemplateReference,
 }
@@ -126,7 +100,6 @@ impl Binding {
         sandbox_id: OpenShellSandboxId,
         name: &str,
         workspace: &str,
-        owner: SandboxOwner,
         template: TemplateReference,
     ) -> Result<Self, BindingError> {
         Ok(Self {
@@ -134,7 +107,6 @@ impl Binding {
             name: bounded_text(name).ok_or(BindingError::InvalidText { field: "name" })?,
             workspace: bounded_text(workspace)
                 .ok_or(BindingError::InvalidText { field: "workspace" })?,
-            owner,
             template,
         })
     }
@@ -146,7 +118,6 @@ impl Binding {
             (SANDBOX_ID_KEY, self.sandbox_id.as_str().to_owned()),
             (SANDBOX_NAME_KEY, self.name.clone()),
             (WORKSPACE_KEY, self.workspace.clone()),
-            (OWNER_KEY, self.owner.as_str().to_owned()),
             (TEMPLATE_KEY, self.template.to_string()),
         ]
         .into_iter()
@@ -168,7 +139,6 @@ impl Binding {
             OpenShellSandboxId::parse(text(SANDBOX_ID_KEY)?)?,
             text(SANDBOX_NAME_KEY)?,
             text(WORKSPACE_KEY)?,
-            SandboxOwner::parse(text(OWNER_KEY)?)?,
             text(TEMPLATE_KEY)?
                 .parse()
                 .map_err(|_| BindingError::InvalidTemplateMetadata)?,

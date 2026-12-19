@@ -201,9 +201,7 @@ async fn created_sandbox_is_visible_to_the_gateway_until_deleted() {
     let driver = driver(&space);
     let mut events = watch(&driver).await;
 
-    let created = create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
-        .await
-        .unwrap();
+    let created = create(&driver, gateway_sandbox("sb-1", &[])).await.unwrap();
 
     let space_id = space.sandboxes()[0].id.to_string();
     assert_eq!(created.runtime_identity, space_id);
@@ -242,11 +240,68 @@ async fn created_sandbox_is_visible_to_the_gateway_until_deleted() {
 }
 
 #[tokio::test]
-async fn create_without_an_owner_is_rejected_before_reaching_space() {
+async fn validation_and_create_reject_driver_overrides_without_mutating_space() {
     let space = FakeSpace::new();
     let driver = driver(&space);
 
-    for driver_config in [&[][..], &[("owner", "  ")], &[("team", "a")]] {
+    let validate = |sandbox| {
+        driver.validate_sandbox_create(Request::new(ValidateSandboxCreateRequest {
+            sandbox: Some(sandbox),
+        }))
+    };
+    let mut default = gateway_sandbox("sb-1", &[]);
+    let spec = default.spec.as_mut().unwrap();
+    spec.tty = true;
+    let identity = spec.workload_identity.get_or_insert_default();
+    identity.user = "sandbox".into();
+    identity.group = "sandbox".into();
+    validate(default.clone()).await.unwrap();
+    let mut command = default.clone();
+    command.spec.as_mut().unwrap().command.push("id".into());
+    let mut labels = default.clone();
+    labels
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .labels
+        .insert("key".into(), "value".into());
+    default
+        .spec
+        .as_mut()
+        .unwrap()
+        .workload_identity
+        .as_mut()
+        .unwrap()
+        .user = "root".into();
+    let mut unnamed = gateway_sandbox("sb-1", &[]);
+    unnamed.name.clear();
+    let mut unscoped = gateway_sandbox("sb-1", &[]);
+    unscoped.workspace.clear();
+    for invalid in [
+        command,
+        labels,
+        default,
+        unnamed,
+        unscoped,
+        gateway_sandbox("", &[]),
+    ] {
+        assert_eq!(
+            validate(invalid.clone()).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            create(&driver, invalid).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    for driver_config in [&[("owner", "someone")], &[("team", "a")]] {
+        let error = validate(gateway_sandbox("sb-1", driver_config))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
         let status = create(&driver, gateway_sandbox("sb-1", driver_config))
             .await
             .unwrap_err();
@@ -259,7 +314,7 @@ async fn create_without_an_owner_is_rejected_before_reaching_space() {
 async fn create_uses_the_requested_template_or_the_default() {
     let space = FakeSpace::new();
     let driver = driver(&space);
-    let mut with_image = gateway_sandbox("sb-2", &[("owner", "user-1")]);
+    let mut with_image = gateway_sandbox("sb-2", &[]);
     with_image
         .spec
         .as_mut()
@@ -268,7 +323,7 @@ async fn create_uses_the_requested_template_or_the_default() {
         .as_mut()
         .unwrap()
         .image = "python:3".to_owned();
-    let mut bad_image = gateway_sandbox("sb-3", &[("owner", "user-1")]);
+    let mut bad_image = gateway_sandbox("sb-3", &[]);
     bad_image
         .spec
         .as_mut()
@@ -278,9 +333,7 @@ async fn create_uses_the_requested_template_or_the_default() {
         .unwrap()
         .image = "ghcr.io/example/sandbox:latest".to_owned();
 
-    create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
-        .await
-        .unwrap();
+    create(&driver, gateway_sandbox("sb-1", &[])).await.unwrap();
     create(&driver, with_image).await.unwrap();
     let rejected = create(&driver, bad_image).await.unwrap_err();
 
@@ -299,19 +352,19 @@ async fn create_uses_the_requested_template_or_the_default() {
 async fn create_failures_use_the_codes_the_gateway_passes_through() {
     let space = FakeSpace::new();
     let driver = driver(&space);
-    create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
-        .await
-        .unwrap();
+    create(&driver, gateway_sandbox("sb-1", &[])).await.unwrap();
 
-    let other_owner = create(&driver, gateway_sandbox("sb-1", &[("owner", "user-2")])).await;
-    assert_eq!(other_owner.unwrap_err().code(), tonic::Code::AlreadyExists);
+    let mut changed = gateway_sandbox("sb-1", &[]);
+    changed.name = "other".to_owned();
+    let conflict = create(&driver, changed).await;
+    assert_eq!(conflict.unwrap_err().code(), tonic::Code::AlreadyExists);
 
     space.remove(space.sandboxes()[0].id);
-    let gone = create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")])).await;
+    let gone = create(&driver, gateway_sandbox("sb-1", &[])).await;
     assert_eq!(gone.unwrap_err().code(), tonic::Code::FailedPrecondition);
 
     space.exhaust_capacity();
-    let no_capacity = create(&driver, gateway_sandbox("sb-2", &[("owner", "user-1")])).await;
+    let no_capacity = create(&driver, gateway_sandbox("sb-2", &[])).await;
     assert_eq!(
         no_capacity.unwrap_err().code(),
         tonic::Code::ResourceExhausted
@@ -322,9 +375,7 @@ async fn create_failures_use_the_codes_the_gateway_passes_through() {
 async fn inventory_reads_are_unavailable_while_space_is() {
     let space = FakeSpace::new();
     let driver = driver(&space);
-    create(&driver, gateway_sandbox("sb-1", &[("owner", "user-1")]))
-        .await
-        .unwrap();
+    create(&driver, gateway_sandbox("sb-1", &[])).await.unwrap();
     space.set_unavailable(true);
 
     let listed = driver

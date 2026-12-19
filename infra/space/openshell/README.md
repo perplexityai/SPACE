@@ -85,10 +85,18 @@ and pass their names; values never go in a values file.
 
 The driver keeps no state of its own. It records which OpenShell sandbox a
 SPACE sandbox serves in that sandbox's metadata (`openshell.sandbox_id`,
-`openshell.sandbox_name`, `openshell.workspace`, `openshell.owner` and
+`openshell.sandbox_name`, `openshell.workspace` and
 `openshell.template`) and treats every sandbox in the token's organization
 that carries those keys as its own. Give the driver an organization of its
 own: anyone who can create sandboxes there can write that metadata.
+
+Caller driver configuration stays disabled. Do not send an owner: the driver
+ignores legacy `openshell.owner` metadata. Validation and create accept a
+SPACE template image or use `driver.defaultImage` when omitted. Validation
+does not provision a sandbox. Custom commands, environment, resources and
+template labels are unsupported. The driver reports the SPACE sandbox ID as
+`instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
+denied and the driver does not report policy readiness.
 
 ### Gateway
 
@@ -155,3 +163,16 @@ openshell gateway info --gateway-endpoint http://127.0.0.1:18080
 
 The output names `space` as the compute driver and lists the capabilities it
 negotiated.
+
+With that port-forward running, the stock Kind chart defaults and a
+`SPACE_API_TOKEN` for the same local organization, run the manual SDK check
+from the repository root:
+
+```bash
+SPACE_SMOKE_API_SURFACE=native KIND_CLUSTER=space-local SKIP_BOOTSTRAP=1 \
+  uv run --frozen --with openshell==0.1.13 --exclude-newer-package openshell=2026-12-18 \
+  python -m space_smoke run native.openshell_lifecycle
+```
+
+This checks default and explicit creates, get, list, the native binding and
+deletion. It waits for native `running`, not OpenShell readiness.

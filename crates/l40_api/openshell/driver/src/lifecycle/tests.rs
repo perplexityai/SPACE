@@ -4,10 +4,6 @@ use pplx_space_public_api::PublicSandboxMetadata;
 use super::*;
 use crate::test_support::{FakeSpace, binding};
 
-fn request(sandbox_id: &str, owner: &str) -> Binding {
-    binding(sandbox_id, owner)
-}
-
 fn id(sandbox_id: &str) -> OpenShellSandboxId {
     OpenShellSandboxId::parse(sandbox_id).unwrap()
 }
@@ -22,12 +18,9 @@ async fn repeated_create_returns_the_same_space_sandbox() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
 
-    let first = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
-    let repeat = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
-    let after_restart = driver(&space)
-        .create(request("sb-1", "user-1"))
-        .await
-        .unwrap();
+    let first = lifecycle.create(binding("sb-1")).await.unwrap();
+    let repeat = lifecycle.create(binding("sb-1")).await.unwrap();
+    let after_restart = driver(&space).create(binding("sb-1")).await.unwrap();
 
     assert_eq!(repeat.sandbox.id, first.sandbox.id);
     assert_eq!(after_restart.sandbox.id, first.sandbox.id);
@@ -40,14 +33,14 @@ async fn create_retried_before_the_sandbox_is_readable_does_not_create_a_second_
     space.hold_creates();
     let lifecycle = driver(&space);
 
-    let timed_out = lifecycle.create(request("sb-1", "user-1")).await;
+    let timed_out = lifecycle.create(binding("sb-1")).await;
     assert!(
         matches!(timed_out, Err(CreateError::TimedOut { .. })),
         "{timed_out:?}"
     );
 
     space.finish_creates();
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
 
     assert_eq!(
         space.sandboxes().iter().map(|s| s.id).collect::<Vec<_>>(),
@@ -56,13 +49,10 @@ async fn create_retried_before_the_sandbox_is_readable_does_not_create_a_second_
 }
 
 #[tokio::test]
-async fn create_records_the_binding_and_owner_and_denies_egress() {
+async fn create_records_the_binding_and_denies_egress() {
     let space = FakeSpace::new();
 
-    let created = driver(&space)
-        .create(request("sb-1", "user-1"))
-        .await
-        .unwrap();
+    let created = driver(&space).create(binding("sb-1")).await.unwrap();
 
     let sent = space.create_requests().remove(0);
     assert_eq!(sent.network_policy, Some(NetworkPolicyV1::deny_all()));
@@ -71,7 +61,7 @@ async fn create_records_the_binding_and_owner_and_denies_egress() {
     assert_eq!(stored.id, created.sandbox.id);
     assert_eq!(
         Binding::from_metadata(&stored.metadata),
-        Ok(Some(binding("sb-1", "user-1")))
+        Ok(Some(binding("sb-1")))
     );
 }
 
@@ -79,14 +69,24 @@ async fn create_records_the_binding_and_owner_and_denies_egress() {
 async fn create_refuses_an_id_already_bound_with_another_definition() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
-    let mut other_template = request("sb-1", "user-1");
+    lifecycle.create(binding("sb-1")).await.unwrap();
+    let mut other_template = binding("sb-1");
     other_template.template = "python:3".parse().unwrap();
 
     // The binding SPACE holds decides, before and after a restart, without
     // sending SPACE another create.
     for lifecycle in [&lifecycle, &driver(&space)] {
-        for other in [request("sb-1", "user-2"), other_template.clone()] {
+        for other in [
+            Binding {
+                name: "other".into(),
+                ..binding("sb-1")
+            },
+            Binding {
+                workspace: "other".into(),
+                ..binding("sb-1")
+            },
+            other_template.clone(),
+        ] {
             let refused = lifecycle.create(other).await;
             assert!(
                 matches!(refused, Err(CreateError::Conflict { .. })),
@@ -102,23 +102,28 @@ async fn create_refuses_an_id_already_bound_with_another_definition() {
 async fn create_does_not_replace_a_sandbox_that_is_gone() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
     space.remove(created.sandbox.id);
 
     // Once while the driver still remembers the pairing, once after it has
     // dropped it, and once from a driver that never knew it.
     for lifecycle in [&lifecycle, &lifecycle, &driver(&space)] {
-        let gone = lifecycle.create(request("sb-1", "user-1")).await;
+        let gone = lifecycle.create(binding("sb-1")).await;
         assert!(
             matches!(gone, Err(CreateError::BoundSandboxGone { space_id, .. }) if space_id == created.sandbox.id),
             "{gone:?}"
         );
     }
     // The ID stays reserved for the definition it was first created with.
-    let other_owner = lifecycle.create(request("sb-1", "user-2")).await;
+    let other_workspace = lifecycle
+        .create(Binding {
+            workspace: "other".into(),
+            ..binding("sb-1")
+        })
+        .await;
     assert!(
-        matches!(other_owner, Err(CreateError::Conflict { .. })),
-        "{other_owner:?}"
+        matches!(other_workspace, Err(CreateError::Conflict { .. })),
+        "{other_workspace:?}"
     );
     assert!(space.sandboxes().is_empty());
 }
@@ -127,7 +132,7 @@ async fn create_does_not_replace_a_sandbox_that_is_gone() {
 async fn create_refuses_a_sandbox_that_is_being_or_has_been_deleted() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
 
     // A restarted driver does not list a deleted sandbox, so it learns of it
     // from SPACE's answer to the repeated create.
@@ -136,7 +141,7 @@ async fn create_refuses_a_sandbox_that_is_being_or_has_been_deleted() {
         (SandboxLifecycleState::Deleted, &driver(&space)),
     ] {
         space.set_state(created.sandbox.id, state);
-        let leaving = lifecycle.create(request("sb-1", "user-1")).await;
+        let leaving = lifecycle.create(binding("sb-1")).await;
         assert!(
             matches!(leaving, Err(CreateError::BoundSandboxGone { .. })),
             "{leaving:?}"
@@ -151,7 +156,7 @@ async fn create_reports_why_the_space_operation_failed_and_binds_nothing() {
     space.exhaust_capacity();
     let lifecycle = driver(&space);
 
-    let failed = lifecycle.create(request("sb-1", "user-1")).await;
+    let failed = lifecycle.create(binding("sb-1")).await;
 
     assert!(
         matches!(
@@ -172,10 +177,7 @@ async fn restart_rebuilds_bindings_from_space_without_changing_it() {
     let before_restart = driver(&space);
     let mut created = Vec::new();
     for sandbox_id in ["sb-1", "sb-2", "sb-3"] {
-        let bound = before_restart
-            .create(request(sandbox_id, "user-1"))
-            .await
-            .unwrap();
+        let bound = before_restart.create(binding(sandbox_id)).await.unwrap();
         created.push((sandbox_id, bound.sandbox.id));
     }
     // Another caller's sandbox in the same organization.
@@ -200,7 +202,7 @@ async fn restart_rebuilds_bindings_from_space_without_changing_it() {
     for (sandbox_id, space_id) in created {
         let bound = restarted.get(&id(sandbox_id)).await.unwrap().unwrap();
         assert_eq!(bound.sandbox.id, space_id);
-        assert_eq!(bound.binding, binding(sandbox_id, "user-1"));
+        assert_eq!(bound.binding, binding(sandbox_id));
     }
     assert_eq!(space.mutations(), mutations);
     assert_eq!(space.sandboxes(), sandboxes);
@@ -211,10 +213,7 @@ async fn list_fails_rather_than_return_part_of_the_inventory() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
     for sandbox_id in ["sb-1", "sb-2", "sb-3"] {
-        lifecycle
-            .create(request(sandbox_id, "user-1"))
-            .await
-            .unwrap();
+        lifecycle.create(binding(sandbox_id)).await.unwrap();
     }
     space.fail_listing_after(1);
 
@@ -230,7 +229,7 @@ async fn list_fails_rather_than_return_part_of_the_inventory() {
 async fn get_reports_a_sandbox_removed_from_space_as_absent() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
     space.remove(created.sandbox.id);
 
     assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_none());
@@ -240,8 +239,8 @@ async fn get_reports_a_sandbox_removed_from_space_as_absent() {
 async fn delete_releases_the_sandbox_and_repeats_find_nothing() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
-    lifecycle.create(request("sb-2", "user-1")).await.unwrap();
+    lifecycle.create(binding("sb-1")).await.unwrap();
+    lifecycle.create(binding("sb-2")).await.unwrap();
 
     assert_eq!(
         lifecycle.delete(&id("sb-1")).await.unwrap(),
@@ -263,7 +262,7 @@ async fn delete_releases_the_sandbox_and_repeats_find_nothing() {
 async fn delete_of_a_sandbox_space_already_removed_drops_the_binding() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
     space.remove(created.sandbox.id);
 
     assert_eq!(
@@ -280,7 +279,7 @@ async fn delete_of_a_sandbox_space_already_removed_drops_the_binding() {
 async fn delete_starts_a_new_operation_after_one_fails() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    lifecycle.create(binding("sb-1")).await.unwrap();
     space.fail_deletes(1);
     let started = Instant::now();
 
@@ -301,7 +300,7 @@ async fn delete_starts_a_new_operation_after_one_fails() {
 async fn delete_that_keeps_failing_reports_the_failure_and_the_next_delete_starts_after_it() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
     space.fail_deletes(MAX_DELETE_OPERATIONS);
 
     let failed = lifecycle.delete(&id("sb-1")).await;
@@ -329,7 +328,7 @@ async fn delete_that_keeps_failing_reports_the_failure_and_the_next_delete_start
 async fn delete_retried_while_space_is_still_deleting_joins_the_same_operation() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    lifecycle.create(binding("sb-1")).await.unwrap();
     space.hold_deletes();
 
     let timed_out = lifecycle.delete(&id("sb-1")).await;
@@ -354,7 +353,7 @@ async fn delete_retried_while_space_is_still_deleting_joins_the_same_operation()
 async fn delete_is_not_reported_until_space_no_longer_has_the_sandbox() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    lifecycle.create(binding("sb-1")).await.unwrap();
     space.hold_deletes();
     let poll_interval = LifecycleTiming::default().poll_interval;
 
@@ -373,7 +372,7 @@ async fn delete_is_not_reported_until_space_no_longer_has_the_sandbox() {
 async fn list_leaves_out_a_sandbox_space_reports_as_deleted() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
     space.set_state(created.sandbox.id, SandboxLifecycleState::Deleted);
 
     assert!(lifecycle.list().await.unwrap().is_empty());
@@ -384,7 +383,7 @@ async fn delete_cancels_a_create_that_timed_out_before_its_sandbox_was_readable(
     let space = FakeSpace::new();
     space.hold_creates();
     let lifecycle = driver(&space);
-    let timed_out = lifecycle.create(request("sb-1", "user-1")).await;
+    let timed_out = lifecycle.create(binding("sb-1")).await;
     assert!(
         matches!(timed_out, Err(CreateError::TimedOut { .. })),
         "{timed_out:?}"
@@ -410,12 +409,10 @@ async fn a_read_that_never_answers_does_not_outlast_the_deadline() {
     space.stall_reads();
     let started = Instant::now();
 
-    let timed_out = tokio::time::timeout(
-        Duration::from_secs(3600),
-        lifecycle.create(request("sb-1", "user-1")),
-    )
-    .await
-    .expect("the create should end");
+    let timed_out =
+        tokio::time::timeout(Duration::from_secs(3600), lifecycle.create(binding("sb-1")))
+            .await
+            .expect("the create should end");
 
     assert!(
         matches!(timed_out, Err(CreateError::TimedOut { .. })),
@@ -432,10 +429,7 @@ async fn a_sandbox_whose_binding_was_changed_in_space_is_no_longer_the_drivers()
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
     for sandbox_id in ["sb-1", "sb-2", "sb-3"] {
-        let created = lifecycle
-            .create(request(sandbox_id, "user-1"))
-            .await
-            .unwrap();
+        let created = lifecycle.create(binding(sandbox_id)).await.unwrap();
         // The driver still has the pairing cached.
         space.set_metadata(created.sandbox.id, PublicSandboxMetadata::new());
     }
@@ -445,7 +439,7 @@ async fn a_sandbox_whose_binding_was_changed_in_space_is_no_longer_the_drivers()
         DeleteOutcome::NotBound
     );
     assert!(lifecycle.get(&id("sb-2")).await.unwrap().is_none());
-    let recreated = lifecycle.create(request("sb-3", "user-1")).await;
+    let recreated = lifecycle.create(binding("sb-3")).await;
     assert!(
         matches!(recreated, Err(CreateError::BoundSandboxGone { .. })),
         "{recreated:?}"
@@ -460,7 +454,7 @@ async fn only_delete_lists_space_again_for_an_id_the_cache_does_not_know() {
     let lifecycle = driver(&space);
     lifecycle.list().await.unwrap();
     // A sandbox whose create outlived the driver process that sent it.
-    space.insert(binding("sb-1", "user-1").to_metadata());
+    space.insert(binding("sb-1").to_metadata());
 
     assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_none());
     assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_none());
@@ -485,7 +479,7 @@ async fn a_listing_that_answers_late_does_not_replace_what_a_newer_one_showed() 
     while space.listings() == 0 {
         tokio::task::yield_now().await;
     }
-    lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    lifecycle.create(binding("sb-1")).await.unwrap();
     assert_eq!(lifecycle.list().await.unwrap().len(), 1);
 
     late.release();
@@ -522,7 +516,7 @@ async fn delete_releases_a_sandbox_that_replaced_one_deleted_under_the_same_id()
     // SPACE remembers a delete's key after it has forgotten the create's, so
     // the same OpenShell ID can be bound to a new SPACE sandbox by then.
     for _ in 0..2 {
-        space.insert(binding("sb-1", "user-1").to_metadata());
+        space.insert(binding("sb-1").to_metadata());
         assert_eq!(
             lifecycle.delete(&id("sb-1")).await.unwrap(),
             DeleteOutcome::Released
@@ -535,7 +529,7 @@ async fn delete_releases_a_sandbox_that_replaced_one_deleted_under_the_same_id()
 async fn delete_stops_retrying_once_the_binding_is_removed_in_space() {
     let space = FakeSpace::new();
     let lifecycle = Arc::new(driver(&space));
-    let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
     space.fail_deletes(1);
     let deleting = tokio::spawn({
         let lifecycle = lifecycle.clone();
