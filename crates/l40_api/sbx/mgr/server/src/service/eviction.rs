@@ -199,16 +199,9 @@ const UNRECORDED_SNAPSHOT_METADATA: &str = "x-space-eviction-unrecorded-snapshot
 /// failure (`sandbox.evict.failed` / `LocalEvictionFailed`). Because tonic
 /// never serializes a `Status`'s Rust error source onto gRPC metadata, it
 /// cannot leak over any RPC boundary.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("pre-claim eviction inspection failed")]
 struct PreClaimEvictionInspectionFailure;
-
-impl std::fmt::Display for PreClaimEvictionInspectionFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("pre-claim eviction inspection failed")
-    }
-}
-
-impl std::error::Error for PreClaimEvictionInspectionFailure {}
 
 /// Whether `status` is a pre-claim snapshot-inspection error from
 /// `evict_local_sandbox` (the row was never claimed into `deleting`).
