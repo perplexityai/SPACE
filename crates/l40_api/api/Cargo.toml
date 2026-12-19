@@ -109,6 +109,7 @@ pplx-space-control-plane = { workspace = true }
 pplx-space-admin-audit-store = { workspace = true }
 pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true, features = ["serde"] }
+pplx-space-guest-config = { workspace = true, features = ["serde"] }
 pplx-space-bearer-token = { workspace = true }
 pplx-space-build-mgr = { workspace = true }
 pplx-space-build-mgr-client = { workspace = true }

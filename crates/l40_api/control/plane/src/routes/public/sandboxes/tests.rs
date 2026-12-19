@@ -2207,6 +2207,7 @@ fn update_request_rejects_requires_restart_disk_resize() {
         }),
         network_policy: None,
         auto_lifecycle: None,
+        guest_config: None,
     };
 
     assert!(validate_update_request(&request).is_err());
@@ -2225,6 +2226,7 @@ fn update_request_fingerprint_includes_sandbox_id() {
         }),
         network_policy: None,
         auto_lifecycle: None,
+        guest_config: None,
     };
 
     assert_ne!(
@@ -2766,6 +2768,7 @@ async fn create_and_update_name_the_field_outside_its_limit() {
         }),
         network_policy: None,
         auto_lifecycle: None,
+        guest_config: None,
     };
     let (status, envelope) = error_envelope(validate_update_request(&update).unwrap_err()).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
@@ -2991,6 +2994,7 @@ async fn ceiling_update(
             resources: Some(memory_resources(memory_mib)),
             network_policy: None,
             auto_lifecycle: None,
+            guest_config: None,
         }),
     )
     .await?;
@@ -3309,6 +3313,7 @@ async fn native_update_rejects_egress_forward_rules() {
             policy: crate::test_support::policy_with_egress_forward_rule(),
         }),
         auto_lifecycle: None,
+        guest_config: None,
     };
     let (status, envelope) = error_envelope(validate_update_request(&request).unwrap_err()).await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
