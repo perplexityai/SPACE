@@ -316,11 +316,15 @@ impl TemplateNetworkPolicyCache {
         self.get_or_fetch_with_until(
             template,
             |template| async move {
-                // The read needs no build. Only a Template Manager without it,
-                // or without settings for the template, is asked to resolve one.
-                match read_template_default_network_policy(templates.as_ref(), &template).await? {
-                    Some(policy) => Ok(policy),
-                    None => {
+                // The read needs no build. GetTemplate, which resolves one,
+                // answers when the read can't.
+                match read_template_default_network_policy(templates.as_ref(), &template).await {
+                    Ok(Some(policy)) => Ok(policy),
+                    Ok(None) => {
+                        fetch_template_default_network_policy(templates.as_ref(), &template).await
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, template, "template policy read failed; asking GetTemplate");
                         fetch_template_default_network_policy(templates.as_ref(), &template).await
                     }
                 }
