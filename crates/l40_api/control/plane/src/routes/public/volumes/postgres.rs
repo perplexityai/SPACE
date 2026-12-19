@@ -11,8 +11,8 @@
 //! under the method and path template of the create route. Its
 //! `response_json` is a [`Replay`], not a response body, so no other code
 //! may read or write records under that path template. A replay does not
-//! read `volumes`: a volume row does not change after its insert. That must
-//! change when volumes gain a state or a delete.
+//! read `volumes`: it returns the record of the first request, and it is
+//! the same when the volume row no longer exists.
 //!
 //! Nothing outside tests constructs this store yet.
 
