@@ -363,3 +363,259 @@ fn a_disk_file_copy_refuses_an_empty_source_and_keeps_the_destination() {
     stage_file_contained(&root, &empty, &out).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), b"");
 }
+
+/// `root/work/deep/disk` is the file inside; `outside` has a `disk` and a
+/// `deep/disk` that no open beneath `root` may reach.
+fn open_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (tmp, root) = setup();
+    let outside = tmp.path().join("outside");
+    for dir in [root.join("work/deep"), outside.join("deep")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("disk"), b"data").unwrap();
+    }
+    std::fs::write(outside.join("disk"), b"data").unwrap();
+    (tmp, root, outside)
+}
+
+fn inode(file: &File) -> (u64, u64) {
+    let meta = file.metadata().unwrap();
+    (meta.dev(), meta.ino())
+}
+
+fn inode_at(path: &Path) -> (u64, u64) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+#[test]
+fn open_returns_the_named_inode_read_only_and_close_on_exec() {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let (_tmp, root, _outside) = open_fixture();
+    let path = root.join("work/deep/disk");
+
+    let file = open_contained(&root, &path).unwrap();
+    assert_eq!(inode(&file), inode_at(&path));
+    file.write_at(b"x", 0).unwrap_err();
+    let flags = FdFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFD).unwrap());
+    assert!(flags.contains(FdFlag::FD_CLOEXEC));
+}
+
+/// `.` components and repeated or trailing slashes are dropped before the
+/// walk, as `Path::components` does; they name the same file.
+#[test]
+fn open_drops_dot_components_and_extra_slashes() {
+    let (_tmp, root, _outside) = open_fixture();
+    let mut spelled = root.clone().into_os_string();
+    spelled.push("/./work//deep/./disk/");
+
+    let file = open_contained(&root, Path::new(&spelled)).unwrap();
+    assert_eq!(inode(&file), inode_at(&root.join("work/deep/disk")));
+}
+
+#[test]
+fn open_rejects_a_symlinked_parent_at_depth_one() {
+    let (_tmp, root, outside) = open_fixture();
+    std::fs::remove_dir_all(root.join("work")).unwrap();
+    symlink(&outside, root.join("work")).unwrap();
+
+    assert_escape(
+        open_contained(&root, &root.join("work/deep/disk")),
+        "symlinked first directory",
+    );
+}
+
+#[test]
+fn open_rejects_a_symlinked_parent_at_a_deeper_level() {
+    let (_tmp, root, outside) = open_fixture();
+    std::fs::remove_dir_all(root.join("work/deep")).unwrap();
+    symlink(outside.join("deep"), root.join("work/deep")).unwrap();
+
+    assert_escape(
+        open_contained(&root, &root.join("work/deep/disk")),
+        "symlinked second directory",
+    );
+}
+
+/// Links above the root are followed; the root's own name is not.
+#[test]
+fn open_fails_on_a_root_that_is_a_symlink_but_follows_links_above_it() {
+    let (tmp, root, _outside) = open_fixture();
+    let link = tmp.path().join("link");
+    symlink(tmp.path(), &link).unwrap();
+    let above = link.join("root");
+    let file = open_contained(&above, &above.join("work/deep/disk")).unwrap();
+    assert_eq!(inode(&file), inode_at(&root.join("work/deep/disk")));
+
+    std::fs::remove_file(&link).unwrap();
+    symlink(&root, &link).unwrap();
+    match open_contained(&link, &link.join("work/deep/disk")) {
+        Err(ContainedCopyError::Io {
+            op: "open", source, ..
+        }) => {
+            // Linux 6.12 answers ENOTDIR to O_DIRECTORY | O_NOFOLLOW on a symlink.
+            let refused = matches!(source.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP));
+            assert!(refused || !cfg!(target_os = "linux"), "{source}");
+        }
+        other => panic!("a symlinked root must fail the open of the root, got {other:?}"),
+    }
+}
+
+#[test]
+fn open_rejects_a_symlink_as_the_last_component() {
+    let (_tmp, root, outside) = open_fixture();
+    symlink(outside.join("disk"), root.join("work/link")).unwrap();
+
+    assert_escape(
+        open_contained(&root, &root.join("work/link")),
+        "symlinked last component",
+    );
+}
+
+#[test]
+fn open_rejects_a_parent_dir_component() {
+    let (_tmp, root, _outside) = open_fixture();
+
+    assert_escape(
+        open_contained(&root, &root.join("work/../../outside/disk")),
+        "`..` that reaches a file outside the root",
+    );
+}
+
+#[test]
+fn open_rejects_a_path_outside_the_root() {
+    let (_tmp, root, outside) = open_fixture();
+
+    assert_escape(
+        open_contained(&root, &outside.join("disk")),
+        "absolute path elsewhere",
+    );
+    // `outside` shares the root's parent; `root` is a prefix of neither name.
+    assert_escape(
+        open_contained(&root.join("wor"), &root.join("work/deep/disk")),
+        "root that is a name prefix, not a parent",
+    );
+    assert_escape(open_contained(&root, &root), "the root itself");
+}
+
+#[test]
+fn open_rejects_a_relative_path() {
+    let (_tmp, root, _outside) = open_fixture();
+
+    assert_escape(
+        open_contained(&root, Path::new("work/deep/disk")),
+        "relative path",
+    );
+}
+
+#[test]
+fn open_reports_a_missing_file_or_directory_as_not_found() {
+    let (_tmp, root, _outside) = open_fixture();
+
+    for path in ["work/deep/absent", "absent/disk"] {
+        match open_contained(&root, &root.join(path)) {
+            Err(ContainedCopyError::Io { source, .. }) => {
+                assert_eq!(source.kind(), io::ErrorKind::NotFound, "{path}");
+            }
+            other => panic!("{path} must be an I/O error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn link_check_accepts_one_or_no_link_and_rejects_a_second() {
+    let (_tmp, root, _outside) = open_fixture();
+    let path = root.join("work/deep/disk");
+    let alias = root.join("work/alias");
+    let file = open_contained(&root, &path).unwrap();
+    let check = || require_single_link_regular_file(&root, &path, &file);
+
+    assert_eq!(check().unwrap().len(), 4);
+    std::fs::hard_link(&path, &alias).unwrap();
+    assert!(matches!(check(), Err(ContainedCopyError::Escape { .. })));
+    std::fs::remove_file(&alias).unwrap();
+    check().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(check().unwrap().nlink(), 0);
+}
+
+#[test]
+fn link_check_reads_the_descriptor_not_the_path() {
+    let (_tmp, root, _outside) = open_fixture();
+    let (one, two) = (root.join("work/deep/disk"), root.join("work/two"));
+    std::fs::write(&two, b"data").unwrap();
+    std::fs::hard_link(&two, root.join("work/alias")).unwrap();
+    let one_link = open_contained(&root, &one).unwrap();
+    let two_links = open_contained(&root, &two).unwrap();
+
+    require_single_link_regular_file(&root, &two, &one_link).unwrap();
+    assert_escape(
+        require_single_link_regular_file(&root, &one, &two_links).map(|_| two_links),
+        "descriptor with two links, labelled with a one-link path",
+    );
+}
+
+#[test]
+fn open_does_not_block_on_a_fifo_and_the_type_check_rejects_it() {
+    let (_tmp, root, _outside) = open_fixture();
+    let fifo = root.join("work/pipe");
+    nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o644)).unwrap();
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (thread_root, thread_fifo) = (root.clone(), fifo.clone());
+    std::thread::spawn(move || sender.send(open_contained(&thread_root, &thread_fifo)));
+    let file = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the open must return while the FIFO has no writer")
+        .unwrap();
+    assert_escape(
+        require_single_link_regular_file(&root, &fifo, &file).map(|_| file),
+        "FIFO",
+    );
+}
+
+#[test]
+fn open_does_not_follow_a_directory_replaced_by_a_symlink_between_opens() {
+    let (_tmp, root, outside) = open_fixture();
+    let path = root.join("work/deep/disk");
+    let inside = inode_at(&path);
+    assert_eq!(inode(&open_contained(&root, &path).unwrap()), inside);
+
+    std::fs::rename(root.join("work"), root.join("work.moved")).unwrap();
+    symlink(&outside, root.join("work")).unwrap();
+    assert_escape(open_contained(&root, &path), "replaced directory");
+
+    std::fs::remove_file(root.join("work")).unwrap();
+    std::fs::rename(root.join("work.moved"), root.join("work")).unwrap();
+    assert_eq!(inode(&open_contained(&root, &path).unwrap()), inside);
+}
+
+/// A check of the name followed by an open of the name would pass every test
+/// above. Here another thread exchanges the directory and a symlink to the
+/// outside all the time; an open may fail, but never reaches the outside file.
+#[cfg(target_os = "linux")]
+#[test]
+fn open_never_follows_a_directory_exchanged_with_a_symlink_during_the_walk() {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_tmp, root, outside) = open_fixture();
+    let (dir, link) = (root.join("work"), root.join("work.link"));
+    symlink(&outside, &link).unwrap();
+    let path = root.join("work/deep/disk");
+    let inside = inode_at(&path);
+
+    let stop = AtomicBool::new(false);
+    let followed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                renameat_with(CWD, &dir, CWD, &link, RenameFlags::EXCHANGE).unwrap();
+            }
+        });
+        let followed = (0..10_000)
+            .filter_map(|_| open_contained(&root, &path).ok())
+            .filter(|file| inode(file) != inside)
+            .count();
+        stop.store(true, Ordering::Relaxed);
+        followed
+    });
+    assert_eq!(followed, 0, "opens that reached the outside file");
+}
