@@ -254,6 +254,11 @@ struct TemplateNetworkPolicyCacheState {
     // and notifications invalidate; neither creates a retained authority floor.
     cached: BTreeMap<String, CachedTemplateNetworkPolicy>,
     pending_fetches: BTreeMap<String, PendingTemplateNetworkPolicy>,
+    /// Writes to `cached` so far. A lookup notes it before asking Template
+    /// Manager, to tell whether an entry was written after it asked.
+    writes: u64,
+    /// The latest write among entries since expired or evicted.
+    dropped_through: u64,
 }
 
 const TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY: usize = 1024;
@@ -264,13 +269,16 @@ struct PendingTemplateNetworkPolicy {
     claim: Arc<PolicyFetchClaim>,
 }
 
-#[derive(Default)]
 struct PolicyFetchClaim {
     invalidated: tokio_util::sync::CancellationToken,
+    asked_after: u64,
 }
 
 struct CachedTemplateNetworkPolicy {
-    policy: EffectiveNetworkPolicy,
+    /// `None` after a change notification, or after overlapping lookups
+    /// answered differently: a miss that still orders later answers.
+    policy: Option<EffectiveNetworkPolicy>,
+    written: u64,
     refresh_after: tokio::time::Instant,
 }
 
@@ -339,12 +347,8 @@ impl TemplateNetworkPolicyCache {
             return Ok(None);
         }
         let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
-        let mut changes = self.watch_changes();
         let (policy, cached) = match self.read_current(template, deadline).await? {
-            Some(policy) => {
-                self.remember_read(template, &policy, &mut changes).await;
-                (policy, false)
-            }
+            Some(policy) => (policy, false),
             None => (self.get_or_fetch_until(template, deadline).await?, true),
         };
         let result = require_template_policy_hint(&policy, hint);
@@ -358,14 +362,16 @@ impl TemplateNetworkPolicyCache {
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
     }
 
-    /// [`read_template_default_network_policy`] until `deadline`. Errors carry
-    /// the template-policy dependency marker.
+    /// [`read_template_default_network_policy`] until `deadline`, kept as the
+    /// cached default as [`TemplateNetworkPolicyCacheState::publish`] allows.
+    /// Errors carry the template-policy dependency marker.
     async fn read_current(
         &self,
         template: &str,
         deadline: tokio::time::Instant,
     ) -> Result<Option<EffectiveNetworkPolicy>, Status> {
         use crate::metrics::reconcile::{NetworkPolicyWaitOutcome, NetworkPolicyWaitPath};
+        let asked_after = self.inner.lock().await.writes;
         let mut observation = crate::metrics::reconcile::network_policy_wait();
         observation.set_path(NetworkPolicyWaitPath::Read);
         let result = tokio::time::timeout_at(
@@ -378,29 +384,19 @@ impl TemplateNetworkPolicyCache {
             Ok(Err(_)) => NetworkPolicyWaitOutcome::Error,
             Err(_) => NetworkPolicyWaitOutcome::Timeout,
         });
-        result
+        let policy = result
             .unwrap_or_else(|_| {
                 tracing::warn!(template, "template policy read timed out");
                 Err(Status::deadline_exceeded("template policy read timed out"))
             })
-            .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
-    }
-
-    /// Keep a policy read from Template Manager as the cached default, unless
-    /// a change notification arrived since `changes` was taken: the read may
-    /// predate that change. A fetch already running is left to finish.
-    async fn remember_read(
-        &self,
-        template: &str,
-        policy: &EffectiveNetworkPolicy,
-        changes: &mut TemplatePolicyChanges,
-    ) {
-        let mut state = self.inner.lock().await;
-        // `template_changed` sends before it takes this lock to invalidate, so
-        // a notification is either seen here or drops this entry after.
-        if !changes.changed(template) {
-            state.cache(template.to_string(), policy.clone());
+            .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)?;
+        if let Some(policy) = &policy {
+            self.inner
+                .lock()
+                .await
+                .publish(template, asked_after, policy.clone());
         }
+        Ok(policy)
     }
 
     /// Change notifications from now on, so an update can tell whether the
@@ -497,9 +493,10 @@ impl TemplateNetworkPolicyCache {
             }
             if let Some(cached) = state.cached.get(template)
                 && tokio::time::Instant::now() < cached.refresh_after
+                && let Some(policy) = &cached.policy
             {
                 observation.set_path(NetworkPolicyWaitPath::Cached);
-                return Ok(cached.policy.clone());
+                return Ok(policy.clone());
             }
             observation.set_path(NetworkPolicyWaitPath::Fetch);
             if let Some(pending) = state.pending_fetches.get(template)
@@ -522,7 +519,10 @@ impl TemplateNetworkPolicyCache {
                 });
                 continue;
             };
-            let claim = Arc::new(PolicyFetchClaim::default());
+            let claim = Arc::new(PolicyFetchClaim {
+                invalidated: tokio_util::sync::CancellationToken::new(),
+                asked_after: state.writes,
+            });
             let owner_claim = Arc::clone(&claim);
             let cache = self.clone();
             let shutdown = self.shutdown_token.clone();
@@ -582,7 +582,7 @@ impl TemplateNetworkPolicyCache {
 
     pub(crate) async fn invalidate(&self, template: &str) {
         let mut state = self.inner.lock().await;
-        state.cached.remove(template);
+        state.write(template, None);
         if let Some(pending) = state.pending_fetches.get(template) {
             // Keep identity until completion: eviction cannot mint a parallel
             // owner, and cancelled results cannot reach either cache or callers.
@@ -611,31 +611,63 @@ impl TemplateNetworkPolicyCache {
             ));
         }
         let policy = result?;
-        state.cache(template, policy.clone());
+        state.publish(&template, claim.asked_after, policy.clone());
         Ok(policy)
     }
 }
 
 impl TemplateNetworkPolicyCacheState {
-    /// Keep `policy` as `template`'s default for the TTL, making room by
-    /// evicting the entry closest to expiry.
-    fn cache(&mut self, template: String, policy: EffectiveNetworkPolicy) {
+    /// Keep `policy`, which Template Manager gave a lookup that asked after
+    /// write `asked_after`, unless `template` was written since. Lookups that
+    /// overlapped can be answered in either order, so a matching answer stands
+    /// and a differing one leaves nothing cached until a lookup asks again.
+    fn publish(&mut self, template: &str, asked_after: u64, policy: EffectiveNetworkPolicy) {
+        let current = self.cached.get(template);
+        let written = current.map_or(self.dropped_through, |cached| cached.written);
+        if written <= asked_after {
+            self.write(template, Some(policy));
+        } else if !current
+            .and_then(|cached| cached.policy.as_ref())
+            .is_some_and(|cached| {
+                cached.authority == policy.authority
+                    && cached.generation == policy.generation
+                    && cached.policy_hash == policy.policy_hash
+            })
+        {
+            self.write(template, None);
+        }
+    }
+
+    /// Record `template`'s default, or that none is known, for the TTL,
+    /// making room by evicting the entry closest to expiry.
+    fn write(&mut self, template: &str, policy: Option<EffectiveNetworkPolicy>) {
         let now = tokio::time::Instant::now();
-        self.cached.retain(|_, cached| cached.refresh_after > now);
+        let mut dropped_through = self.dropped_through;
+        self.cached.retain(|_, cached| {
+            let live = cached.refresh_after > now;
+            if !live {
+                dropped_through = dropped_through.max(cached.written);
+            }
+            live
+        });
         if self.cached.len() >= TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY
-            && !self.cached.contains_key(&template)
+            && !self.cached.contains_key(template)
             && let Some(oldest) = self
                 .cached
                 .iter()
                 .min_by_key(|(_, cached)| cached.refresh_after)
                 .map(|(name, _)| name.clone())
+            && let Some(evicted) = self.cached.remove(&oldest)
         {
-            self.cached.remove(&oldest);
+            dropped_through = dropped_through.max(evicted.written);
         }
+        self.dropped_through = dropped_through;
+        self.writes += 1;
         self.cached.insert(
-            template,
+            template.to_string(),
             CachedTemplateNetworkPolicy {
                 policy,
+                written: self.writes,
                 refresh_after: now + TEMPLATE_NETWORK_POLICY_CACHE_TTL,
             },
         );

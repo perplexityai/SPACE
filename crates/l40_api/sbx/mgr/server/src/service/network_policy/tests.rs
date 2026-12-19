@@ -399,9 +399,116 @@ async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
             .await
             .cached
             .get("seed")
-            .map(|cached| cached.policy.generation);
+            .and_then(|cached| cached.policy.as_ref())
+            .map(|policy| policy.generation);
         assert_eq!(cached, (!overtaken).then_some(5), "overtaken: {overtaken}");
     }
+}
+
+/// A lookup that asked Template Manager before a fresh read, and answers
+/// after it, doesn't replace the read's default: nothing orders the two
+/// answers, so the next lookup asks again.
+#[tokio::test(start_paused = true)]
+async fn an_older_lookup_answering_after_a_fresh_read_doesnt_replace_it() {
+    let allow = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::allow_all(),
+        4,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let deny = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let (cache, _templates) = cache_serving(&deny);
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let lookup = tokio::spawn({
+        let cache = cache.clone();
+        let answer = allow.clone();
+        async move {
+            cache
+                .get_or_fetch_with("seed", move |_| async move {
+                    released.await.unwrap();
+                    Ok(answer)
+                })
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+
+    cache
+        .require_hint("seed", &deny, true)
+        .await
+        .expect("the read meets the hint");
+    release.send(()).unwrap();
+    assert_eq!(lookup.await.unwrap().unwrap().generation, 4);
+
+    let next = cache
+        .get_or_fetch_with("seed", move |_| async move { Ok(deny) })
+        .await
+        .unwrap();
+    assert_eq!(next.generation, 5);
+}
+
+/// Answers to lookups that overlapped are kept only in an order the cache
+/// can tell: an answer replaces one written before it asked, matching
+/// answers stand, and differing ones leave nothing cached. An entry that
+/// expired since a lookup asked still orders it.
+#[tokio::test(start_paused = true)]
+async fn overlapping_lookups_keep_a_default_only_in_an_order_the_cache_can_tell() {
+    let allow = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::allow_all(),
+        4,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let deny = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let cached = |state: &TemplateNetworkPolicyCacheState| {
+        state
+            .cached
+            .get("seed")
+            .and_then(|cached| cached.policy.as_ref())
+            .map(|policy| policy.generation)
+    };
+    for (first, second) in [(&deny, &allow), (&allow, &deny)] {
+        let mut state = TemplateNetworkPolicyCacheState::default();
+        let (earlier, later) = (state.writes, state.writes);
+        state.publish("seed", later, first.clone());
+        state.publish("seed", earlier, second.clone());
+        assert_eq!(
+            cached(&state),
+            None,
+            "{} then {}",
+            first.generation,
+            second.generation
+        );
+
+        let after = state.writes;
+        state.publish("seed", after, second.clone());
+        assert_eq!(cached(&state), Some(second.generation));
+    }
+
+    let mut state = TemplateNetworkPolicyCacheState::default();
+    let (earlier, later) = (state.writes, state.writes);
+    state.publish("seed", later, deny.clone());
+    state.publish("seed", earlier, deny.clone());
+    assert_eq!(cached(&state), Some(5));
+
+    let mut state = TemplateNetworkPolicyCacheState::default();
+    let earlier = state.writes;
+    state.publish("seed", state.writes, deny.clone());
+    tokio::time::advance(TEMPLATE_NETWORK_POLICY_CACHE_TTL).await;
+    state.publish("other", state.writes, deny.clone());
+    assert!(!state.cached.contains_key("seed"));
+    state.publish("seed", earlier, allow.clone());
+    assert_eq!(cached(&state), None);
 }
 
 /// A fresh read that refuses a hint doesn't end another caller's lookup of
@@ -483,16 +590,23 @@ async fn custom_policy_override_does_not_require_template_owner_progress() {
         true,
     );
     // An unavailable template source cannot block an explicit sandbox override.
-    // Holding admission also proves the override path never starts a fetch.
-    let _guard = cache.inner.lock().await;
-    for inherits_template in [false, true] {
-        let result = cache.require_hint("seed", &hint, inherits_template).await;
-        assert_eq!(
-            result.err().map(|error| error.code()),
-            inherits_template.then_some(tonic::Code::Internal)
+    // Holding the cache also proves the override path never touches it.
+    {
+        let _guard = cache.inner.lock().await;
+        assert!(
+            cache
+                .require_hint("seed", &hint, false)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
-    // Only the inheriting check read the owner's policy.
+    let error = cache
+        .require_hint("seed", &hint, true)
+        .await
+        .expect_err("the owner's policy can't be read");
+    assert_eq!(error.code(), tonic::Code::Internal);
+    // Only the inheriting check read the owner's policy, and it didn't fetch.
     assert_eq!(templates.lookups().len(), 1);
 }
 
@@ -504,7 +618,15 @@ async fn template_policy_invalidation_fences_fetch_callers_and_successor_claims(
     let old_claim = Arc::clone(&cache.inner.lock().await.pending_fetches["seed"].claim);
     cache.invalidate("seed").await;
     assert_eq!(old.await.unwrap_err().code(), tonic::Code::Unavailable);
-    assert!(cache.inner.lock().await.cached.is_empty());
+    assert!(
+        cache
+            .inner
+            .lock()
+            .await
+            .cached
+            .values()
+            .all(|cached| cached.policy.is_none())
+    );
 
     let (release, released) = tokio::sync::oneshot::channel();
     let mut successor = Box::pin(cache.get_or_fetch_with("seed", |_| async move {
