@@ -383,9 +383,10 @@ const STREAM_HEADER: usize = 17;
 /// A send the kernel restarted mid-pipe leaves its partial output followed by a
 /// complete stream of the same read-only snapshot. Returns the offset of the
 /// earliest stream header from which every command passes its CRC and the
-/// stream ends with END exactly at the end of `file`. `Some(0)` means `file` is
-/// already one valid stream;
-/// `None` means no header starts a valid stream, so nothing can be salvaged.
+/// stream ends with END exactly at the length `file` had when the search
+/// began; bytes appended during the search are not read. `Some(0)` means
+/// `file` is already one valid stream; `None` means no header starts a valid
+/// stream, so nothing can be salvaged.
 /// The earliest valid header is the complete stream's own: a header-shaped run
 /// of bytes inside its payload cannot validate past the next real command.
 ///
@@ -398,8 +399,10 @@ pub fn last_complete_stream(
     file: &std::fs::File,
     stopped: &dyn Fn() -> bool,
 ) -> std::io::Result<Option<u64>> {
-    use std::os::unix::fs::FileExt;
-    let chunk = chunk_for(file)?.max(1);
+    let len = file.metadata()?.len();
+    let chunk = usize::try_from(len)
+        .map_or(SALVAGE_CHUNK, |len| len.min(SALVAGE_CHUNK))
+        .max(1);
     let (mut buf, mut validate_buf) = (vec![0; chunk], vec![0; chunk]);
     let (mut partial_streams, mut lookalikes) = (0, 0);
     // Unscanned tail of the previous read, then the new read; `base` is the
@@ -410,7 +413,7 @@ pub fn last_complete_stream(
         if stopped() {
             return Ok(None);
         }
-        let read = file.read_at(&mut buf, next)?;
+        let read = read_within(file, &mut buf, next, len)?;
         next += read as u64;
         window.extend_from_slice(buf.get(..read).unwrap_or_default());
         let mut at = 0;
@@ -424,7 +427,7 @@ pub fn last_complete_stream(
             };
             if is_stream_header(header) {
                 let offset = base + at as u64;
-                match stream_from(file, offset, &mut validate_buf, stopped)? {
+                match stream_from(file, offset, len, &mut validate_buf, stopped)? {
                     Candidate::Complete => return Ok(Some(offset)),
                     Candidate::Partial => {
                         partial_streams += 1;
@@ -464,9 +467,21 @@ enum Candidate {
 }
 
 /// Read size for a scan of `file`: whole small files, else [`SALVAGE_CHUNK`].
-fn chunk_for(file: &std::fs::File) -> std::io::Result<usize> {
-    let len = file.metadata()?.len();
-    Ok(usize::try_from(len).map_or(SALVAGE_CHUNK, |len| len.min(SALVAGE_CHUNK)))
+/// Read into `buf` at `offset`, but not past `len`.
+fn read_within(
+    file: &std::fs::File,
+    buf: &mut [u8],
+    offset: u64,
+    len: u64,
+) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let want = usize::try_from(len.saturating_sub(offset))
+        .unwrap_or(usize::MAX)
+        .min(buf.len());
+    if want == 0 {
+        return Ok(0);
+    }
+    file.read_at(buf.get_mut(..want).unwrap_or_default(), offset)
 }
 
 fn is_stream_header(header: &[u8]) -> bool {
@@ -480,10 +495,10 @@ fn is_stream_header(header: &[u8]) -> bool {
 fn stream_from(
     file: &std::fs::File,
     offset: u64,
+    len: u64,
     buf: &mut [u8],
     stopped: &dyn Fn() -> bool,
 ) -> std::io::Result<Candidate> {
-    use std::os::unix::fs::FileExt;
     let mut framing = SendStreamFraming::new();
     let mut at = offset;
     let failed = |framing: &SendStreamFraming| {
@@ -497,7 +512,7 @@ fn stream_from(
         if stopped() {
             return Ok(Candidate::NotAStream);
         }
-        let read = file.read_at(buf, at)?;
+        let read = read_within(file, buf, at, len)?;
         if read == 0 {
             return Ok(match framing.finish() {
                 Ok(()) => Candidate::Complete,

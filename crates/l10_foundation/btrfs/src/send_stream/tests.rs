@@ -142,6 +142,30 @@ fn a_valid_stream_needs_no_salvage() {
     assert_eq!(salvage(STREAM), Some(0));
 }
 
+/// Bytes appended while the search runs are not read: the file is searched
+/// to the length it had when the search began.
+#[test]
+fn the_search_reads_only_what_the_file_held_when_it_began() {
+    use std::io::Write;
+    let cut = 100;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[&STREAM[..cut], STREAM].concat()).unwrap();
+    let appender = file.try_clone().unwrap();
+    let grown = std::cell::Cell::new(false);
+    let grow = || {
+        if !grown.replace(true) {
+            (&appender)
+                .write_all(b"appended after the search began")
+                .unwrap();
+        }
+        false
+    };
+    assert_eq!(
+        last_complete_stream(&file, &grow).unwrap(),
+        Some(cut as u64)
+    );
+}
+
 /// Wherever the kernel interrupted the first send, the restart's complete
 /// stream is found where it begins: every cut through the stream header, the
 /// first commands and the tail, and a prime stride through the rest.
