@@ -1830,7 +1830,14 @@ async fn evict_tick(
                 );
             }
             Err(status) if crate::service::is_pre_claim_eviction_inspection_error(&status) => {
-                scan_state.complete_candidate(cursor);
+                record_continuing_candidate_skip(
+                    &mut report,
+                    scan_state,
+                    &sandbox_id,
+                    cursor,
+                    SkipReason::LocalReadError,
+                    scan_started,
+                );
                 warn!(
                     sandbox_id = %sandbox_id,
                     code = %status.code(),

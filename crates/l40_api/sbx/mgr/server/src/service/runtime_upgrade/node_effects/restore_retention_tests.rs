@@ -327,7 +327,7 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     bad.seed("quarantined", Some("ordinary failure"));
     let bu = bad.svc.lookup_sandbox(&bad.id).unwrap().updated_at;
     let pre = bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await;
-    assert!(is_pre_claim_eviction_inspection_error(&pre));
+    assert!(is_pre_claim_eviction_inspection_error(&pre) && pre.metadata().is_empty());
     assert_eq!(
         bad.svc.lookup_sandbox(&bad.id).unwrap().state.lifecycle(),
         SandboxState::Quarantined
@@ -405,6 +405,28 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     drop(_held);
     pend.del(Some("operator")).await.unwrap();
     assert!(pend.svc.lookup_sandbox(&pend.id).is_err());
+
+    // Legacy intent-less cleanup_state='required' + cleanup_completion=NULL owns Quarantine.
+    let legacy = H::new();
+    legacy.seed("stopping", Some(MARKER));
+    legacy.exec(
+        "UPDATE sandboxes SET cleanup_state='required', cleanup_completion=NULL, \
+         cleanup_keep_filesystem=NULL WHERE id=?1",
+    );
+    let lrow = legacy.svc.lookup_sandbox(&legacy.id).unwrap();
+    assert_eq!(lrow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
+    assert!(is_retained(&legacy.del(None).await.unwrap_err()));
+    assert!(is_retained(&legacy.stop().await.unwrap_err()));
+    assert_eq!(
+        legacy
+            .svc
+            .lookup_sandbox(&legacy.id)
+            .unwrap()
+            .failure_reason
+            .as_deref(),
+        Some(MARKER)
+    );
+    assert!(legacy.cleanups.lock().unwrap().is_empty());
 
     // Open BEGIN (failed transaction start) refuses unfenced Delete/Stop on marked & corrupt rows.
     let open = H::new();

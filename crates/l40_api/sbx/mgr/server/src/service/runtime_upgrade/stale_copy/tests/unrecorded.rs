@@ -489,6 +489,11 @@ async fn an_unreadable_unrecorded_snapshot_holds_off_both_evictions() {
                 tonic::Code::Unavailable,
                 "{fault:?}: {refused}"
             );
+            assert!(
+                refused.metadata().is_empty(),
+                "{fault:?}: {:?}",
+                refused.metadata()
+            );
             f.assert_copy_untouched(Some(STALE), &cleanups);
             assert!(snapshot.exists(), "{fault:?}");
         })
@@ -501,7 +506,7 @@ async fn an_unreadable_unrecorded_snapshot_holds_off_both_evictions() {
 
             let (evicted, skipped) = crate::sandbox_eviction::evict_tick_for_test(&f.service).await;
 
-            assert_eq!((evicted, skipped), (0, 0), "{fault:?}");
+            assert_eq!((evicted, skipped), (0, 1), "{fault:?}");
             f.assert_copy_untouched(Some(STALE), &cleanups);
             assert!(snapshot.exists(), "{fault:?}");
         })

@@ -193,27 +193,35 @@ fn marked_refusal(message: String, marker: &'static str) -> Status {
 /// reason, since unlike the other holds it doesn't end on its own.
 const UNRECORDED_SNAPSHOT_METADATA: &str = "x-space-eviction-unrecorded-snapshot";
 
-/// Process-local marker on a `Status::unavailable` returned by
+/// In-process error source on a `Status::unavailable` returned by
 /// `evict_local_sandbox` when pre-claim snapshot inspection fails before the
 /// row is claimed into `deleting`, so callers don't report a claimed cleanup
-/// failure (`sandbox.evict.failed` / `LocalEvictionFailed`).
-const PRE_CLAIM_INSPECTION_FAILURE_METADATA: &str = "x-space-eviction-pre-claim-inspection";
+/// failure (`sandbox.evict.failed` / `LocalEvictionFailed`). Because tonic
+/// never serializes a `Status`'s Rust error source onto gRPC metadata, it
+/// cannot leak over any RPC boundary.
+#[derive(Debug)]
+struct PreClaimEvictionInspectionFailure;
+
+impl std::fmt::Display for PreClaimEvictionInspectionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pre-claim eviction inspection failed")
+    }
+}
+
+impl std::error::Error for PreClaimEvictionInspectionFailure {}
 
 /// Whether `status` is a pre-claim snapshot-inspection error from
 /// `evict_local_sandbox` (the row was never claimed into `deleting`).
 pub(crate) fn is_pre_claim_eviction_inspection_error(status: &Status) -> bool {
     status.code() == tonic::Code::Unavailable
-        && status
-            .metadata()
-            .contains_key(PRE_CLAIM_INSPECTION_FAILURE_METADATA)
+        && std::error::Error::source(status)
+            .and_then(|source| source.downcast_ref::<PreClaimEvictionInspectionFailure>())
+            .is_some()
 }
 
 fn pre_claim_inspection_failure_status(message: String) -> Status {
     let mut status = Status::unavailable(message);
-    status.metadata_mut().insert(
-        PRE_CLAIM_INSPECTION_FAILURE_METADATA,
-        tonic::metadata::MetadataValue::from_static("true"),
-    );
+    status.set_source(std::sync::Arc::new(PreClaimEvictionInspectionFailure));
     status
 }
 
@@ -1400,12 +1408,7 @@ impl SandboxManagerService {
                 "cluster-deleted eviction: local delete failed; row left in deleting for \
                  cleanup retry",
             );
-            result.map_err(|mut status| {
-                status
-                    .metadata_mut()
-                    .remove(PRE_CLAIM_INSPECTION_FAILURE_METADATA);
-                status
-            })
+            result
         };
         let teardown = self.task_tracker.spawn(teardown.instrument(span));
         teardown.await.map_err(|join_error| {

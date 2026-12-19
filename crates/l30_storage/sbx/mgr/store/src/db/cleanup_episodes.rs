@@ -1317,8 +1317,7 @@ db_private_outside_tests! {
         } else if (matches!(
             state.unowned(),
             Some(SandboxState::Failed | SandboxState::Quarantined)
-        ) || (state.is_cleanup_owned()
-            && cleanup_completion == Some(CleanupCompletion::Quarantine)))
+        ) || CleanupCompletion::Quarantine.owns_intent(state, cleanup_completion))
             && suspend_evidence_requires_retention(failure_reason)
         {
             SandboxEraseSafety::RetainedFilesystemOnlyCopy
