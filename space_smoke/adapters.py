@@ -8927,7 +8927,18 @@ class KindHarness:
 
         return PausedCaptureRetention(enable, arm_refusal, arm_recovery, clear_fault, restore)
 
-    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
+    def set_suspend_handoff_fault(self, placement: SandboxPodPlacement, stage: str | None) -> None:
+        """Arm only the fixture's VM. Its cache directory also owns the marker's lifetime."""
+        path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(placement.sandbox_id)}/.smoke-suspend-handoff"
+        if stage is None:
+            script = f"rm -f -- {path}"
+        else:
+            if stage not in ("before", "after") or self.sandbox_pod_placement(placement.sandbox_id) != placement:
+                raise SmokeConfigurationError("refusing a handoff fault without the original pod")
+            script = f"set -C; printf %s {stage} > {path} && chmod 644 {path}"
+        _require_ok(self._node_shell_exec(placement.node_name, script, timeout=20), "set suspend handoff fault")
+
+    def suspend_pin(self, node_name: str, sandbox_id: str) -> str:
         path = f"{SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/snapshot.json"
         result = self._node_shell_exec(node_name, f"cat {path}", timeout=30)
         if result.returncode:
@@ -8935,16 +8946,22 @@ class KindHarness:
         metadata = json.loads(result.stdout)
         if metadata["sandbox_id"] != sandbox_id:
             raise RuntimeError("the published snapshot belongs to another resident")
+        if metadata["artifact_kind"] != "full" or metadata["artifact_origin"] != "suspend":
+            raise RuntimeError("expected a full suspend artifact")
+        return _sql_uuid(metadata["local_artifact_id"])
+
+    def published_suspend(self, node_name: str, sandbox_id: str) -> PublishedSuspend:
+        pin = self.suspend_pin(node_name, sandbox_id)
         record = self._node_shell_exec(node_name, f"cat {SANDBOX_CACHE_ROOT}/{_sql_uuid(sandbox_id)}/snapshot/capture.json", timeout=30)
         refusal = json.loads(_require_ok(record, "read the resident's capture record"))
-        if refusal["local_artifact_id"] != metadata["local_artifact_id"] or refusal.get("written_at_capture") is not True:
+        if refusal["local_artifact_id"] != pin or refusal.get("written_at_capture") is not True:
             raise RuntimeError("the published suspend lacks matching capture-time provenance")
         generation = refusal["execution_generation"]
         active = [row.generation for row in self.sandbox_executions(sandbox_id) if row.active]
         if type(generation) is not int or active != [generation]:
             raise RuntimeError("the capture does not belong to the active resident")
         return PublishedSuspend(
-            _sql_uuid(metadata["local_artifact_id"]), generation, refusal.get("registration_superseded") is True
+            pin, generation, refusal.get("registration_superseded") is True
         )
 
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:

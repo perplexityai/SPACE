@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from space_smoke.capabilities import (
+    SuspendHandoffControl,
     DrainV2Control,
     ConcurrentRestoreControl,
     ConsoleControl,
@@ -3448,6 +3449,31 @@ class KindEcw(Ecw, KindAdmin):
         if self._node_group_control is None:
             raise SmokeConfigurationError("admin org lookup is only available on the kind backend")
         return self._node_group_control.admin_org_id()
+
+    _handoff_control: SuspendHandoffControl | None = None
+
+    @property
+    def suspend_handoff(self) -> SuspendHandoffControl:
+        if self._handoff_control is None:
+            raise SmokeConfigurationError("suspend handoff faults require isolated Kind")
+        return self._handoff_control
+
+    @contextmanager
+    def fail_idle_handoff(self, placement: SandboxPodPlacement, stage: str) -> Iterator[None]:
+        if placement.sandbox_id != self.sandbox.sandbox_id:
+            raise SmokeConfigurationError("cannot fault another sandbox")
+        control = self.suspend_handoff
+        restore = self._context.scope.defer(
+            "clear idle suspend handoff fault",
+            lambda: control.set_suspend_handoff_fault(placement, None),
+            critical=True,
+        )
+        try:
+            control.set_suspend_handoff_fault(placement, stage)
+            yield
+        finally:
+            control.set_suspend_handoff_fault(placement, None)
+            restore.disarm()
 
     _pending_backup_control: PendingBackupControl | None = None
     _pending_backup_assertions: PendingBackupAssertions | None = None
