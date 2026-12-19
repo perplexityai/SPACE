@@ -160,6 +160,12 @@ _SH_TEST_DATA = {
         "//:infra/space/kind/kind-cluster.yaml.tmpl",
         "//:infra/space/kind/scripts/check-disk-headroom.sh",
     ],
+    "test-kind-download-checksums.sh": [
+        "//:infra/space/kind/scripts/install-fc-vendor.sh",
+        "//:infra/space/kind/scripts/install-prereqs.sh",
+        "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
+        "//scripts:lib/space-smoke-prereqs.sh",
+    ],
     "test-kind-host-udev.sh": _BOOTSTRAP_KIND_STACK_DATA,
     "test-kind-localhost-ports.sh": [
         "//:Tiltfile",
@@ -281,6 +287,7 @@ _ZSTD_SH_TESTS = {
 _PYTHON_SH_TESTS = {
     "test-check-postgres-migrations-squawk.sh": True,
     "test-check-sqlite-migrations-rollback.sh": True,
+    "test-kind-download-checksums.sh": True,
     "test-kind-localhost-ports.sh": True,
     "test-kind-rust-artifacts-mode.sh": True,
     "test-kind-rust-artifacts-prebuilt.sh": True,
