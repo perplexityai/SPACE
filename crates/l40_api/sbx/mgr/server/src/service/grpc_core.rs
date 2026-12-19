@@ -803,16 +803,11 @@ impl SandboxManagerService {
                 .await
                 .map_err(|error| not_admitted(error.into_status()))?;
 
-            let unpersisted = admission.is_unpersisted_for_sandbox(sandbox_id)?;
-            if !unpersisted {
-                // Stop sidecar monitoring and snapshot scheduling once cleanup
-                // owns the authoritative lifecycle row; unpersisted cleanup
-                // removes them only after its fallback safety checks pass.
-                self.watchdog.remove_sandbox(id).await;
-                self.snapshot_scheduler.remove_sandbox(id).await;
-            }
+            // Stop sidecar monitoring and snapshot scheduling
+            self.watchdog.remove_sandbox(id).await;
+            self.snapshot_scheduler.remove_sandbox(id).await;
 
-            if unpersisted {
+            if admission.is_unpersisted_for_sandbox(sandbox_id)? {
                 let persistence_error = self
                     .run_cleanup_after_persistence_failure(
                         SynchronousCleanupRequest {
@@ -929,45 +924,14 @@ impl SandboxManagerService {
             None => None,
         };
 
-        let is_template_manager = Self::is_template_manager_peer(&peer);
-        let to_delete = match self
-            .resolve_lifecycle_target(requested_id, template_filter, is_template_manager, false)
-            .await
-        {
-            Ok(resolved) => resolved,
-            Err(err) if err.code() == tonic::Code::PermissionDenied => return Err(err),
-            Err(_) => {
-                // Serialize through the per-sandbox cleanup fence and re-read
-                // before emitting `delete_not_admitted_status`, because its
-                // legacy `suspend_publication_pending` marker tells rollback-
-                // target Direct readers that any earlier Delete has finished.
-                let requested_id_str = requested_id.to_string();
-                let _fence = super::cleanup_support::CleanupLockGuard::new(
-                    Arc::clone(&self.cleanup_locks),
-                    requested_id_str.clone(),
-                    self.cleanup_lock(&requested_id_str),
-                )
-                .lock_owned()
-                .await;
-                match self
-                    .resolve_lifecycle_target(
-                        requested_id,
-                        template_filter,
-                        is_template_manager,
-                        false,
-                    )
-                    .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(err) if err.code() == tonic::Code::PermissionDenied => return Err(err),
-                    Err(err) => {
-                        return Err(pplx_space_sbx_mgr_client::delete_not_admitted_status(
-                            err.message(),
-                        ));
-                    }
-                }
-            }
-        };
+        let to_delete = self
+            .resolve_lifecycle_target(
+                requested_id,
+                template_filter,
+                Self::is_template_manager_peer(&peer),
+                false,
+            )
+            .await?;
 
         if discard.is_some() && to_delete.is_none() {
             // A discard names the row the operator inspected; one that isn't
@@ -980,38 +944,23 @@ impl SandboxManagerService {
 
         for (id, runtime_label) in to_delete.iter() {
             let (sandbox_id, uuid8) = Self::cleanup_identity(id, runtime_label.as_ref())?;
-            let read_clone_disposal =
-                || -> Result<(Option<crate::db::CleanupEpisode>, bool), String> {
-                    let db = self
-                        .db
-                        .lock()
-                        .map_err(|_| "sandbox database mutex poisoned".to_string())?;
-                    let episode = crate::db::read::sandbox_view(&db, id)
-                        .cleanup_episode()
-                        .strict()
-                        .map_err(|e| format!("read clone disposal: {e}"))?
-                        .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
-                    let quarantined = episode.is_some()
-                        && crate::db::read::sandbox_view(&db, id)
-                            .current_status()
-                            .map_err(|e| format!("read clone disposal state: {e}"))?
-                            .and_then(Result::ok)
-                            .is_some_and(|status| status.is_unowned(SandboxState::Quarantined));
-                    Ok((episode, quarantined))
-                };
-            let (clone_disposal, quarantined) = match read_clone_disposal() {
-                Ok(result) => result,
-                Err(_) => {
-                    let _fence = super::cleanup_support::CleanupLockGuard::new(
-                        Arc::clone(&self.cleanup_locks),
-                        id.clone(),
-                        self.cleanup_lock(id),
-                    )
-                    .lock_owned()
-                    .await;
-                    read_clone_disposal()
-                        .map_err(pplx_space_sbx_mgr_client::delete_not_admitted_status)?
-                }
+            let (clone_disposal, quarantined) = {
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| Status::internal("sandbox database mutex poisoned"))?;
+                let episode = crate::db::read::sandbox_view(&db, id)
+                    .cleanup_episode()
+                    .strict()
+                    .map_err(|e| Status::internal(format!("read clone disposal: {e}")))?
+                    .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
+                let quarantined = episode.is_some()
+                    && crate::db::read::sandbox_view(&db, id)
+                        .current_status()
+                        .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?
+                        .and_then(Result::ok)
+                        .is_some_and(|status| status.is_unowned(SandboxState::Quarantined));
+                (episode, quarantined)
             };
             if discard.is_some() && clone_disposal.is_some() {
                 return Err(
@@ -1128,15 +1077,10 @@ impl SandboxManagerService {
             // Admission owns the authoritative lifecycle row under the
             // per-sandbox cleanup lock. Monitoring is removed only after that
             // claim succeeds, so a deferred delete leaves the sandbox intact.
-            // Unpersisted deletes remove monitoring only after their fallback
-            // retention and ownership checks pass.
-            let unpersisted = admission.is_unpersisted_for_sandbox(sandbox_id)?;
-            if !unpersisted {
-                self.watchdog.remove_sandbox(id).await;
-                self.snapshot_scheduler.remove_sandbox(id).await;
-            }
+            self.watchdog.remove_sandbox(id).await;
+            self.snapshot_scheduler.remove_sandbox(id).await;
 
-            if unpersisted {
+            if admission.is_unpersisted_for_sandbox(sandbox_id)? {
                 let persistence_error = self
                     .run_cleanup_after_persistence_failure(
                         SynchronousCleanupRequest {

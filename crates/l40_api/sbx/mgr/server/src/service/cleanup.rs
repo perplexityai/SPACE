@@ -126,17 +126,6 @@ pub(super) enum CleanupAdmissionError {
 }
 
 impl CleanupAdmissionError {
-    fn retained_episode(sandbox_id: SandboxId) -> Self {
-        // An armed restore-upgrade episode can finish and clear without
-        // operator intervention, so return a retryable pre-admission refusal
-        // that preserves the control-plane row (for both updated and legacy
-        // readers) rather than the terminal `RetainedFilesystemOnlyCopy` 409.
-        Self::Status(pplx_space_sbx_mgr_client::delete_not_admitted_status(
-            format!(
-                "sandbox {sandbox_id} has an active restore-upgrade retention episode; wait for it to finish or recover before retrying"
-            ),
-        ))
-    }
     fn retained_row(sandbox_id: SandboxId, reason: Option<&str>) -> Self {
         let detail = pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(reason)
             .then(|| format!("sandbox {sandbox_id} is marked with a restore-upgrade retention hold; inspect or recover its filesystem, or use an operator discard delete to erase the sandbox and its filesystem"));
@@ -1299,42 +1288,20 @@ impl SandboxManagerService {
         let require_atomic_admission = mode.requires_atomic_admission()
             || require_selection_check
             || discard_retained_filesystem;
-        let is_delete_row = target_state == SandboxState::Deleting && completion.deletes_row();
         let sandbox_id_string = sandbox_id.to_string();
-        let db = self.db.lock().map_err(|_| {
-            let msg = "database mutex poisoned during cleanup admission";
-            if is_delete_row {
-                pplx_space_sbx_mgr_client::delete_not_admitted_status(msg)
-            } else {
-                Status::internal(msg)
-            }
-        })?;
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| Status::internal("database mutex poisoned during cleanup admission"))?;
         // An unfamiliar durable intent is not a persistence failure that can
         // authorize best-effort pathname cleanup. Check before any admission
         // branch can return Unpersisted, including transaction-begin failure.
-        let pre_episode = crate::db::read::sandbox_view(&db, &sandbox_id_string)
+        crate::db::read::sandbox_view(&db, &sandbox_id_string)
             .cleanup_episode()
             .strict()
             .map_err(|_| {
-                let msg = "cleanup ownership cannot be decoded; retain resources";
-                if is_delete_row {
-                    pplx_space_sbx_mgr_client::delete_not_admitted_status(msg)
-                } else {
-                    Status::unavailable(msg)
-                }
+                Status::unavailable("cleanup ownership cannot be decoded; retain resources")
             })?;
-        if pre_episode
-            .as_ref()
-            .is_some_and(crate::db::CleanupEpisode::is_restore_upgrade_armed)
-        {
-            if is_delete_row && !discard_retained_filesystem {
-                return Err(CleanupAdmissionError::retained_episode(sandbox_id));
-            }
-            return Err(Status::failed_precondition(
-                "restore-upgrade retention episode owns this sandbox",
-            )
-            .into());
-        }
         // Preserve an image-level exclusion before any persistence failure.
         // Unknown lookup evidence retains the existing best-effort flush path.
         let guest_flush_forbidden = guest_flush
@@ -1344,45 +1311,29 @@ impl SandboxManagerService {
                     !guest_flush_is_qualified(row.guest_image, row.execution_metadata.as_ref())
                 })
             });
-        let transaction =
-            match if mode.requires_immediate_transaction() || require_selection_check {
-                crate::db::Transaction::immediate(&db)
-            } else {
-                crate::db::Transaction::deferred(&db)
-            } {
-                Ok(transaction) => transaction,
-                Err(error) => {
-                    // Never fall back to unpersisted filesystem erasure when the
-                    // delete admission transaction cannot start; fail closed with
-                    // `delete_not_admitted_status` so both updated and legacy
-                    // Direct/Kubernetes controllers keep the control-plane row
-                    // alive for retry without an extra SQLite read.
-                    if is_delete_row {
-                        let context = if require_generation_inspection {
-                            "begin fenced cleanup admission failed"
-                        } else {
-                            "begin cleanup admission failed"
-                        };
-                        return Err(pplx_space_sbx_mgr_client::delete_not_admitted_status(
-                            format!("{context}: {error}"),
-                        )
-                        .into());
-                    }
-                    if require_generation_inspection {
-                        return Err(Status::unavailable(format!(
-                            "begin fenced cleanup admission failed: {error}"
-                        ))
-                        .into());
-                    }
-                    return Ok(CleanupAdmission::unpersisted(
-                        sandbox_id,
-                        None,
-                        Some(format!("begin cleanup admission failed: {error}")),
-                        guest_flush_forbidden,
-                        fence,
-                    ));
+        let transaction = match if mode.requires_immediate_transaction() || require_selection_check
+        {
+            crate::db::Transaction::immediate(&db)
+        } else {
+            crate::db::Transaction::deferred(&db)
+        } {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                if require_generation_inspection {
+                    return Err(Status::unavailable(format!(
+                        "begin fenced cleanup admission failed: {error}"
+                    ))
+                    .into());
                 }
-            };
+                return Ok(CleanupAdmission::unpersisted(
+                    sandbox_id,
+                    None,
+                    Some(format!("begin cleanup admission failed: {error}")),
+                    guest_flush_forbidden,
+                    fence,
+                ));
+            }
+        };
 
         if require_selection_check {
             Self::check_cleanup_selection(
@@ -1393,33 +1344,15 @@ impl SandboxManagerService {
             )?;
         }
 
-        if let Some(episode) = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+        if crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
             .cleanup_episode()
             .strict()
-            .map_err(|e| {
-                let msg = format!("read cleanup ownership: {e}");
-                if is_delete_row {
-                    pplx_space_sbx_mgr_client::delete_not_admitted_status(msg)
-                } else {
-                    Status::internal(msg)
-                }
-            })?
+            .map_err(|e| Status::internal(format!("read cleanup ownership: {e}")))?
+            .is_some_and(|episode| episode.completion == CleanupCompletion::DeletePoolClone)
         {
-            if episode.completion == CleanupCompletion::DeletePoolClone {
-                return Err(Status::failed_precondition(
-                    "prepared clone disposal owns this sandbox",
-                )
-                .into());
-            }
-            if episode.is_restore_upgrade_armed() {
-                if is_delete_row && !discard_retained_filesystem {
-                    return Err(CleanupAdmissionError::retained_episode(sandbox_id));
-                }
-                return Err(Status::failed_precondition(
-                    "restore-upgrade retention episode owns this sandbox",
-                )
-                .into());
-            }
+            return Err(
+                Status::failed_precondition("prepared clone disposal owns this sandbox").into(),
+            );
         }
         if let Some(observed_state) = mode.observed_state() {
             let current_state = crate::db::read::sandbox(&transaction, &sandbox_id_string)
@@ -1453,10 +1386,10 @@ impl SandboxManagerService {
                 .into());
             }
         }
-        if is_delete_row {
+        if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
                 .map_err(|error| {
-                    pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
+                    Status::internal(format!(
                         "inspect suspend publication during delete admission failed: {error}"
                     ))
                 })?
@@ -1524,19 +1457,6 @@ impl SandboxManagerService {
                 .runtime_execution_generation()
             {
                 Ok(generation) => generation,
-                Err(error) if is_delete_row => {
-                    let context = if require_generation_inspection {
-                        "inspect runtime generation during fenced cleanup admission failed"
-                    } else {
-                        "inspect runtime generation during cleanup admission failed"
-                    };
-                    return Err(
-                        pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
-                            "{context}: {error}"
-                        ))
-                        .into(),
-                    );
-                }
                 Err(error) if require_generation_inspection => {
                     return Err(Status::unavailable(format!(
                         "inspect runtime generation during fenced cleanup admission failed: {error}"
@@ -1569,7 +1489,7 @@ impl SandboxManagerService {
                 .delete_receipts()
                 .pending()
                 .map_err(|error| {
-                    pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
+                    Status::unavailable(format!(
                         "inspect pending auto-lifecycle delete receipt: {error}"
                     ))
                 })?
@@ -1688,18 +1608,6 @@ impl SandboxManagerService {
             Ok(()) => {}
             Err(crate::db::SupersedeActivationError::QuarantineRecoveryInProgress) => {
                 return Err(CleanupAdmissionError::QuarantineRecoveryInProgress { sandbox_id });
-            }
-            Err(crate::db::SupersedeActivationError::RestoreUpgradeRetentionArmed) => {
-                if target_state == SandboxState::Deleting
-                    && completion.deletes_row()
-                    && !discard_retained_filesystem
-                {
-                    return Err(CleanupAdmissionError::retained_episode(sandbox_id));
-                }
-                return Err(Status::failed_precondition(
-                    "restore-upgrade retention episode owns this sandbox",
-                )
-                .into());
             }
             Err(crate::db::SupersedeActivationError::StateWriteNotApplied(
                 crate::db::SandboxStateWriteNotApplied::Missing,
@@ -3118,88 +3026,33 @@ impl SandboxManagerService {
             ));
         }
         // Recheck immediately before the persistence-failure escape hatch. A
-        // failed/unknown ownership read or any retained only-copy guard must
-        // never become permission to delete; reuse a single PK read of the
-        // sandbox row for both erase safety and row presence.
-        let is_delete =
-            request.completion == CleanupCompletion::DeleteRow || !request.keep_filesystem;
-        let pre_dispatch_unavailable = |message: String| {
-            if is_delete {
-                pplx_space_sbx_mgr_client::delete_not_admitted_status(message)
-            } else {
-                Status::unavailable(message)
-            }
-        };
+        // failed/unknown ownership read must never become permission to delete.
         let row_missing = {
-            let db = self.db.lock().map_err(|_| {
-                pre_dispatch_unavailable("cleanup ownership is unavailable".to_string())
-            })?;
+            let db = self
+                .db
+                .lock()
+                .map_err(|_| Status::unavailable("cleanup ownership is unavailable"))?;
 
-            let episode = crate::db::read::sandbox_view(&db, sandbox_id)
+            crate::db::read::sandbox_view(&db, sandbox_id)
                 .cleanup_episode()
                 .strict()
                 .map_err(|_| {
-                    pre_dispatch_unavailable(
-                        "cleanup ownership cannot be decoded; retain resources".to_string(),
-                    )
+                    Status::unavailable("cleanup ownership cannot be decoded; retain resources")
                 })?;
-            if episode
-                .as_ref()
-                .is_some_and(crate::db::CleanupEpisode::is_restore_upgrade_armed)
-            {
-                return Err(if !request.keep_filesystem {
-                    pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
-                        "sandbox {sandbox_id} holds an armed restore-upgrade retention episode"
-                    ))
-                } else {
-                    Status::failed_precondition(
-                        "restore-upgrade retention episode owns this sandbox",
-                    )
-                });
-            }
-            if is_delete {
-                let row = crate::db::read::sandbox(&db, sandbox_id).map_err(|error| {
-                    pre_dispatch_unavailable(format!(
-                        "inspect sandbox during unpersisted cleanup failed: {error}"
-                    ))
-                })?;
-                if !request.keep_filesystem
-                    && let Some(row) = row.as_ref()
-                {
-                    match row.erase_safety() {
-                        crate::db::SandboxEraseSafety::SuspendPublicationPending => {
-                            return Err(
-                                pplx_space_sbx_mgr_client::suspend_publication_pending_status(
-                                    format!(
-                                        "sandbox {sandbox_id} suspend awaits publication to the cluster"
-                                    ),
-                                ),
-                            );
-                        }
-                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
-                            return Err(
-                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
-                                    format!(
-                                        "sandbox {sandbox_id} retains its filesystem as its only copy"
-                                    ),
-                                ),
-                            );
-                        }
-                        crate::db::SandboxEraseSafety::Safe => {}
-                    }
-                }
-                request.completion == CleanupCompletion::DeleteRow && row.is_none()
-            } else {
-                false
-            }
+            request.completion == CleanupCompletion::DeleteRow
+                && crate::db::read::sandbox_view(&db, sandbox_id)
+                    .current_status()
+                    .map_err(|error| {
+                        Status::unavailable(format!(
+                            "inspect sandbox after unpersisted delete: {error}"
+                        ))
+                    })?
+                    .is_none()
         };
-        let expected_execution_generation =
-            admission.expected_execution_generation(parsed_sandbox_id)?;
-        // Unpersisted cleanup may be refused by the ownership and retention
-        // checks above; remove monitoring only once cleanup is authorized to run.
-        self.watchdog.remove_sandbox(sandbox_id).await;
-        self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
-        self.cancel_route_streams_for_generation(parsed_sandbox_id, expected_execution_generation)?;
+        self.cancel_route_streams_for_generation(
+            parsed_sandbox_id,
+            admission.expected_execution_generation(parsed_sandbox_id)?,
+        )?;
         if row_missing {
             // A late legacy Delete can arrive after durable deletion removed
             // the row: not authority to send an unfenced node cleanup or

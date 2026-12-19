@@ -9,11 +9,8 @@
 //! (`SandboxEraseSafety::RetainedFilesystemOnlyCopy`), so on a Kubernetes node
 //! its pod's teardown is refused and the pod stays Terminating. A discard
 //! delete is the operator's way out: an operator on the node accepts losing
-//! that retained filesystem/backup, says why, and the delete proceeds once any
-//! active restore-upgrade cleanup episode owning the sandbox finishes or is
-//! recovered and the capture checks pass (while such an episode is active,
-//! cleanup admission rejects discard with `FailedPrecondition` before retention
-//! eligibility is checked). It applies to no other row. A cluster-deleted
+//! that retained filesystem/backup, says why, and the delete proceeds once
+//! the capture checks pass. It applies to no other row. A cluster-deleted
 //! report's eviction refuses such a row too, so it stays for the discard even
 //! after the control plane has deleted the sandbox.
 

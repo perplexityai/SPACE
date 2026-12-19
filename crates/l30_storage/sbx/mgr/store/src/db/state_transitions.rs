@@ -52,8 +52,6 @@ pub enum SupersedeActivationError {
     Db(#[from] Error),
     #[error("sandbox quarantine recovery is already in progress")]
     QuarantineRecoveryInProgress,
-    #[error("restore-upgrade retention episode owns this sandbox")]
-    RestoreUpgradeRetentionArmed,
     #[error(transparent)]
     StateWriteNotApplied(#[from] SandboxStateWriteNotApplied),
 }
@@ -170,9 +168,6 @@ pub fn update_state_superseding_activation_in_transaction(
         SandboxState::Stopping | SandboxState::Deleting
     ));
     if let Some(episode) = cleanup_episode(conn, id)? {
-        if episode.is_restore_upgrade_armed() {
-            return Err(SupersedeActivationError::RestoreUpgradeRetentionArmed);
-        }
         if state == SandboxState::Stopping
             && (episode.entered_from_state == Some(SandboxState::Quarantined)
                 || episode.quarantine_recovery.is_some())

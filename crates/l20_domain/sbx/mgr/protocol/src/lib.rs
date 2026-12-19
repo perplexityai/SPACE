@@ -157,40 +157,6 @@ pub fn is_stop_not_admitted(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
-/// Set on a `Delete` refusal that returned before admitting cleanup (for
-/// example, when the SQLite delete-admission transaction could not start,
-/// ownership could not be decoded, or an active restore-upgrade episode holds
-/// the sandbox). Updated substrates map this to `NodeDeleteNotAdmitted`; the
-/// wire status also carries the legacy `Aborted` +
-/// `suspend_publication_pending` deferral signal so older Direct and
-/// Kubernetes controllers still preserve the control-plane row and retry
-/// instead of deleting it and orphaning a live local sandbox.
-pub const DELETE_NOT_ADMITTED_METADATA: &str = "x-space-delete-not-admitted";
-
-/// Retryable pre-admission `Delete` refusal understood by both updated readers
-/// (`is_delete_not_admitted`) and rollback-target readers
-/// (`is_suspend_publication_pending_status`).
-///
-/// Callers must hold (or serialize through) the sandbox's per-sandbox cleanup
-/// fence before returning this status: the embedded legacy
-/// `suspend_publication_pending` marker tells rollback-target Direct readers
-/// that any earlier timed-out `Delete` on the sandbox has already finished.
-pub fn delete_not_admitted_status(message: impl Into<String>) -> tonic::Status {
-    let mut status = suspend_publication_pending_status(message);
-    status.metadata_mut().insert(
-        DELETE_NOT_ADMITTED_METADATA,
-        tonic::metadata::MetadataValue::from_static("true"),
-    );
-    status
-}
-
-pub fn is_delete_not_admitted(status: &tonic::Status) -> bool {
-    status
-        .metadata()
-        .get(DELETE_NOT_ADMITTED_METADATA)
-        .is_some_and(|value| value == "true")
-}
-
 pub const CLEANUP_REFUSAL_REASON_METADATA: &str = "x-space-cleanup-refusal-reason";
 /// Request metadata key set to `"true"` by callers (specifically the CLI's
 /// `--discard-retained-filesystem` precheck) that opt into server-side

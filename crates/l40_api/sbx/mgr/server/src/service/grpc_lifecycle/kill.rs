@@ -108,6 +108,10 @@ impl SandboxManagerService {
             }
         };
 
+        // Cleanup: stop sidecars, release resources, keep filesystem
+        self.watchdog.remove_sandbox(id).await;
+        self.snapshot_scheduler.remove_sandbox(id).await;
+
         if admission.is_unpersisted_for_sandbox(sandbox_id)? {
             let persistence_error = self
                 .run_cleanup_after_persistence_failure(
@@ -134,10 +138,6 @@ impl SandboxManagerService {
             }
             return Ok(Response::new(KillResponse {}));
         }
-
-        // Cleanup: stop sidecars, release resources, keep filesystem
-        self.watchdog.remove_sandbox(id).await;
-        self.snapshot_scheduler.remove_sandbox(id).await;
         if blocking {
             if let Err(error) = self
                 .run_admitted_cleanup_to_completion(
