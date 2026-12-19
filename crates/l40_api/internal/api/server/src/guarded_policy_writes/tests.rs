@@ -162,12 +162,14 @@ fn a_rule_bearing_policy_is_refused_to_a_reader_that_cant_carry_references() {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
 }
 
-/// Once references are emitted, a cluster-authority report naming the
-/// reference its gateway installed is recorded only when that's the one the
-/// cluster expects. A report without one, a sandbox the cluster names none
-/// for and a local-authority report are recorded as before references.
+/// Once references are emitted, a cluster-authority report naming other
+/// content at the expected generation isn't recorded: it would show the
+/// cluster's policy as applied. A report naming another generation is, so
+/// the status shows it stale. A report without a reference, a sandbox the
+/// cluster names none for and a local-authority report are recorded as
+/// before references.
 #[test]
-fn an_applied_report_is_recorded_only_when_its_reference_is_the_expected_one() {
+fn an_applied_report_is_recorded_unless_it_names_other_content_at_the_expected_generation() {
     use GuardedClusterPolicyWrites::{Emit, Off};
     use PolicyAuthority::{Cluster, Local};
     let reference = |generation, policy: &NetworkPolicyV1| {
@@ -183,6 +185,13 @@ fn an_applied_report_is_recorded_only_when_its_reference_is_the_expected_one() {
     let same = expected.to_string();
     let other_content = reference(3, &NetworkPolicyV1::deny_all()).to_string();
     let other_generation = reference(2, &NetworkPolicyV1::allow_all()).to_string();
+    let local_template = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Template,
+        "refs-base",
+        network_policy_hash(&NetworkPolicyV1::allow_all()),
+    )
+    .unwrap()
+    .to_string();
     let cases = [
         (
             "the expected reference",
@@ -205,6 +214,14 @@ fn an_applied_report_is_recorded_only_when_its_reference_is_the_expected_one() {
             Emit,
             Some(Cluster),
             &other_generation,
+            Some(&expected),
+            true,
+        ),
+        (
+            "a local reference under cluster authority",
+            Emit,
+            Some(Cluster),
+            &local_template,
             Some(&expected),
             false,
         ),
