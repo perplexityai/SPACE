@@ -1085,6 +1085,26 @@ impl SandboxManagerService {
                 );
                 Err(Status::failed_precondition(error.to_string()))
             }
+            Err(
+                error @ crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. },
+            ) => {
+                let observed_encrypted =
+                    super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
+                cross_node_start.emit(observed_encrypted);
+                crate::metrics::snapshot::restore_failed(
+                    "cross_node",
+                    cross_node_codec_at_start,
+                    observed_encrypted,
+                    "stage",
+                    error.kind_label(),
+                    cross_node_started_at,
+                );
+                Err(
+                    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                        error.to_string(),
+                    ),
+                )
+            }
             Err(error @ crate::snapshot_restore::RestoreError::RestoreSourceUnordered(..)) => {
                 tracing::warn!(sandbox_id, %error, "cross-node restore refused");
                 let observed_encrypted =
@@ -1301,6 +1321,9 @@ impl SandboxManagerService {
             }
             error @ crate::snapshot_restore::RestoreError::CanonicalRootConflict { .. } => {
                 Status::failed_precondition(error.to_string())
+            }
+            error @ crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. } => {
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(error.to_string())
             }
             // A caller that named the wrong artifact cannot be helped by
             // retrying: `UNAVAILABLE` would have it retry the same refused

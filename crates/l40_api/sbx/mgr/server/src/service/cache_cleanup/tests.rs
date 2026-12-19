@@ -941,9 +941,9 @@ fn inventory_keeps_a_quarantined_row_without_local_evidence() {
 #[test]
 fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
     let conn = crate::db::test_conn();
-    let (retained, stale_failed) = (SandboxId::new(), SandboxId::new());
+    let (retained, stale) = (SandboxId::new(), SandboxId::new());
     let retained_id = retained.to_string();
-    for id in [&retained_id, &stale_failed.to_string()] {
+    for id in [&retained_id, &stale.to_string()] {
         crate::service::tests::service_tests::insert_test_sandbox(&conn, id, SandboxState::Failed);
     }
     conn.execute(
@@ -967,9 +967,10 @@ fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
         |_: SandboxId| Some(()),
         &inventory_execution_for_test,
     );
+    let paths = SandboxInventoryPaths::new(cache_dir.path(), run_dir.path());
     let report = reconcile_sandbox_inventory_ids(
         &conn,
-        SandboxInventoryPaths::new(cache_dir.path(), run_dir.path()),
+        paths,
         vec![],
         vec![],
         vec![],
@@ -977,8 +978,8 @@ fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
         guards,
     )
     .unwrap();
-    assert_eq!(report.changed_ids(), vec![stale_failed]);
-    assert_eq!(*fenced.lock().unwrap(), vec![stale_failed.to_string()]);
+    assert_eq!(report.changed_ids(), vec![stale]);
+    assert_eq!(*fenced.lock().unwrap(), vec![stale.to_string()]);
     assert!(
         crate::db::get_sandbox(&conn, &retained_id)
             .unwrap()

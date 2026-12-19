@@ -87,7 +87,7 @@ fn emit_quarantine_recovery_claim_not_acquired(
 
 /// Classify a failed orphan restore so the two terminal outcomes this path can
 /// reach are distinguishable from an ordinary deferral on a dashboard.
-fn quarantine_recovery_no_progress_reason(
+pub(in crate::service) fn quarantine_recovery_no_progress_reason(
     error: &crate::snapshot_restore::RestoreError,
 ) -> crate::db::QuarantineRecoveryNoProgressReason {
     // Exhaustive on purpose. This was a four-arm match over a catch-all, so 24 of
@@ -128,7 +128,8 @@ fn quarantine_recovery_no_progress_reason(
         crate::snapshot_restore::RestoreError::CreateDirectory { .. }
         | crate::snapshot_restore::RestoreError::RemoveFile { .. }
         | crate::snapshot_restore::RestoreError::RemoveDirectory { .. }
-        | crate::snapshot_restore::RestoreError::RenamePath { .. } => {
+        | crate::snapshot_restore::RestoreError::RenamePath { .. }
+        | crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup { .. } => {
             crate::db::QuarantineRecoveryNoProgressReason::NodeFilesystemFailure
         }
         // The restore's own evidence disagreed with itself.
@@ -139,6 +140,7 @@ fn quarantine_recovery_no_progress_reason(
         | crate::snapshot_restore::RestoreError::ArtifactSourceUriMismatch { .. }
         | crate::snapshot_restore::RestoreError::InvalidRecoveredSandboxRow { .. }
         | crate::snapshot_restore::RestoreError::RootfsPolicy(..)
+        | crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. }
         // Orphan recovery always restores a suspended checkpoint, so this one
         // is unreachable from here. It is still evidence disagreeing with
         // itself — the staged sidecar does not describe the artifact the

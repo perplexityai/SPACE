@@ -1463,11 +1463,12 @@ impl SandboxManagerService {
                 if matches!(
                     status.unowned(),
                     Some(SandboxState::Failed | SandboxState::Quarantined)
-                ) && let Some(row) = crate::db::read::sandbox(&transaction, &sandbox_id_string)
-                    .map_err(|e| {
-                    Status::internal(format!("inspect stop retention hold: {e}"))
-                })? && row.erase_safety()
-                    == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+                ) && let Some((
+                    crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
+                    failure_reason,
+                )) = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                    .retention_hold()
+                    .map_err(|e| Status::internal(format!("inspect stop retention hold: {e}")))?
                 {
                     tracing::warn!(
                         %sandbox_id,
@@ -1475,7 +1476,7 @@ impl SandboxManagerService {
                     );
                     return Err(CleanupAdmissionError::retained_row(
                         sandbox_id,
-                        row.failure_reason.as_deref(),
+                        failure_reason.as_deref(),
                     ));
                 }
             }

@@ -115,6 +115,14 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
+    /// The row's erase safety and failure reason without decoding unrelated
+    /// columns; `None` without a row.
+    pub fn retention_hold(
+        &self,
+    ) -> Result<Option<(crate::db::SandboxEraseSafety, Option<String>)>> {
+        crate::db::sandbox_retention_hold(self.conn, self.id)
+    }
+
     /// The route's execution generation, `None` without a row or without a
     /// generation; a stored generation that is not positive fails the read.
     pub fn runtime_execution_generation(&self) -> Result<Option<ExecutionGeneration>> {

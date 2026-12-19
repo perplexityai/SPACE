@@ -1156,31 +1156,40 @@ impl SandboxManagerService {
     /// restore-upgrade backup or an unreadable directory.
     pub(super) async fn refuse_if_unretired_restore_upgrade_backup(
         &self,
-        canonical_id: &str,
+        sandbox_id: SandboxId,
         snapshots_dir: std::path::PathBuf,
-        context: &str,
+        context: &'static str,
     ) -> Result<(), crate::snapshot_restore::RestoreError> {
+        let probe_dir = snapshots_dir.clone();
         let backup_probe = self
             .blocking_artifact_io(move |_| {
                 Ok(super::eviction::has_unretired_restore_upgrade_backup(
-                    &snapshots_dir,
+                    &probe_dir,
                 ))
             })
             .await
             .map_err(|error| {
-                crate::snapshot_restore::RestoreError::Other(format!(
-                    "inspect restore-upgrade backup before {context} for sandbox {canonical_id}: {}",
-                    error.message()
-                ))
+                crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
+                    sandbox_id,
+                    context,
+                    path: snapshots_dir.clone(),
+                    source: std::io::Error::other(error.message().to_owned()),
+                }
             })?;
-        if backup_probe.map_err(|error| {
-            crate::snapshot_restore::RestoreError::Other(format!(
-                "inspect restore-upgrade backup before {context} for sandbox {canonical_id}: {error}"
-            ))
+        if backup_probe.map_err(|source| {
+            crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
+                sandbox_id,
+                context,
+                path: snapshots_dir,
+                source,
+            }
         })? {
-            return Err(crate::snapshot_restore::RestoreError::Other(format!(
-                "refusing {context} for sandbox {canonical_id} while an unretired restore-upgrade backup exists"
-            )));
+            return Err(
+                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
+                    sandbox_id,
+                    context,
+                },
+            );
         }
         Ok(())
     }
@@ -1510,13 +1519,14 @@ impl SandboxManagerService {
                     )));
                 }
                 if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
-                    return Err(RestoreError::Other(format!(
-                        "refusing orphan residue removal for {canonical_id}: row carries a retained-filesystem hold"
-                    )));
+                    return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                        sandbox_id,
+                        context: "orphan residue removal",
+                    });
                 }
                 let snapshots_dir = self.cache_root().join(&canonical_id).join("snapshots");
                 self.refuse_if_unretired_restore_upgrade_backup(
-                    &canonical_id,
+                    sandbox_id,
                     snapshots_dir,
                     "orphan residue removal",
                 )
@@ -1670,7 +1680,7 @@ impl SandboxManagerService {
                     // canonical reclamation still re-checks under both fences
                     // before exchanging.
                     self.refuse_if_unretired_restore_upgrade_backup(
-                        &canonical_id,
+                        sandbox_id,
                         self.cache_root().join(&canonical_id).join("snapshots"),
                         "canonical-root reclamation",
                     )
@@ -2186,7 +2196,7 @@ impl SandboxManagerService {
             // yields `Ok(false)` and preserves `AlreadyVacant`.
             let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             self.refuse_if_unretired_restore_upgrade_backup(
-                &canonical_id,
+                sandbox_id,
                 std::path::PathBuf::from(&canonical_dir).join("snapshots"),
                 "canonical-root reclamation",
             )

@@ -192,55 +192,36 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
         discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held), false).unwrap();
         discard_precheck(&sandbox(SandboxLifecycleState::Failed, held), false).unwrap();
     }
-    // Mixed-version rollback safety: a pre-discard server does not recognize
-    // `restore_upgrade_retained_backup` and never emits the capability header,
-    // so headerless precheck refuses those rows while server-confirmed responses
-    // accept only Quarantined/Failed rows carrying the marker.
-    for restore_upgrade_reason in [
+    // Pre-discard servers don't emit the capability header; confirmed responses
+    // accept only Quarantined/Failed rows carrying the restore-upgrade marker.
+    for reason in [
         Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
         Some("restore_upgrade_retained_backup: cold boot failed"),
     ] {
-        assert!(
-            discard_precheck(
-                &sandbox(SandboxLifecycleState::Quarantined, restore_upgrade_reason),
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            discard_precheck(
-                &sandbox(SandboxLifecycleState::Failed, restore_upgrade_reason),
-                false,
-            )
-            .is_err()
-        );
-        discard_precheck(
-            &sandbox(SandboxLifecycleState::Quarantined, restore_upgrade_reason),
-            true,
-        )
-        .unwrap();
-        discard_precheck(
-            &sandbox(SandboxLifecycleState::Failed, restore_upgrade_reason),
-            true,
-        )
-        .unwrap();
-        assert!(
-            discard_precheck(
-                &sandbox(SandboxLifecycleState::Suspended, restore_upgrade_reason),
-                true,
-            )
-            .is_err()
-        );
+        for (state, confirmed, ok) in [
+            (SandboxLifecycleState::Quarantined, false, false),
+            (SandboxLifecycleState::Failed, false, false),
+            (SandboxLifecycleState::Quarantined, true, true),
+            (SandboxLifecycleState::Failed, true, true),
+            (SandboxLifecycleState::Suspended, true, false),
+        ] {
+            assert_eq!(
+                discard_precheck(&sandbox(state, reason), confirmed).is_ok(),
+                ok
+            );
+        }
     }
-    assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).is_err());
-    assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), false).is_err());
-    assert!(
-        discard_precheck(
-            &sandbox(SandboxLifecycleState::Quarantined, Some("pause_failed")),
+    for (state, reason, confirmed) in [
+        (SandboxLifecycleState::Suspended, None, true),
+        (SandboxLifecycleState::Suspended, None, false),
+        (
+            SandboxLifecycleState::Quarantined,
+            Some("pause_failed"),
             true,
-        )
-        .is_err()
-    );
+        ),
+    ] {
+        assert!(discard_precheck(&sandbox(state, reason), confirmed).is_err());
+    }
     for (case, info) in [
         (
             "a stopped sandbox",
