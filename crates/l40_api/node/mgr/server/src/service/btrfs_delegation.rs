@@ -1307,17 +1307,23 @@ impl NodeManagerService {
                 // pinned sandbox root, following no link, without blocking, and
                 // only if it is a regular file with one link.
                 let stream = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?.stream()?;
+                let cancelled = || {
+                    cancel
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                };
                 let stream_parent =
-                    super::btrfs_send_stream::received_stream_parent_uuid(&stream, &|| {
-                        cancel
-                            .as_ref()
-                            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-                    })
-                    .map_err(|error| {
-                        Status::invalid_argument(format!(
-                            "staged btrfs send stream names no readable parent: {error}"
-                        ))
-                    })?;
+                    super::btrfs_send_stream::received_stream_parent_uuid(&stream, &cancelled)
+                        .map_err(|error| {
+                            if cancelled() {
+                                return Status::cancelled(
+                                    "btrfs receive cancelled while reading the stream's parent",
+                                );
+                            }
+                            Status::invalid_argument(format!(
+                                "staged btrfs send stream names no readable parent: {error}"
+                            ))
+                        })?;
                 let template = choose_stream_parent(passing, stream_parent)?;
                 Ok((
                     template,

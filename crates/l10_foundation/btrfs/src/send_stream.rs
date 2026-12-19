@@ -543,8 +543,8 @@ pub fn incremental_parent_uuid(file: &std::fs::File) -> std::io::Result<Option<u
 }
 
 /// The parent a receive of `file` is prepared for: that of its first stream
-/// ([`incremental_parent_uuid`]) or, when a restarted send left too little of
-/// that stream to read its first command, that of the complete stream the
+/// ([`incremental_parent_uuid`]) or, when a restarted send left its first
+/// command unreadable or failing its CRC, that of the complete stream the
 /// receive salvages ([`last_complete_stream`]). `None` for a full stream;
 /// the first stream's error when no complete stream follows it.
 pub fn received_stream_parent_uuid(
@@ -560,7 +560,8 @@ pub fn received_stream_parent_uuid(
     }
 }
 
-/// [`incremental_parent_uuid`] of the stream starting at `offset`.
+/// [`incremental_parent_uuid`] of the stream starting at `offset`. The first
+/// command must pass its CRC.
 fn incremental_parent_uuid_at(
     file: &std::fs::File,
     offset: u64,
@@ -574,14 +575,11 @@ fn incremental_parent_uuid_at(
     if !is_stream_header(stream) {
         return Err(invalid("not a btrfs send stream"));
     }
-    let [l0, l1, l2, l3, c0, c1, ..] = <[u8; COMMAND_HEADER]>::try_from(command)
+    let [l0, l1, l2, l3, c0, c1, s0, s1, s2, s3] = <[u8; COMMAND_HEADER]>::try_from(command)
         .map_err(|_| invalid("send stream's first command header is short"))?;
     let len = u32::from_le_bytes([l0, l1, l2, l3]);
     let cmd = u16::from_le_bytes([c0, c1]);
-    if cmd == SUBVOL_COMMAND {
-        return Ok(None);
-    }
-    if cmd != SNAPSHOT_COMMAND {
+    if cmd != SUBVOL_COMMAND && cmd != SNAPSHOT_COMMAND {
         return Err(invalid(
             "send stream starts with neither SUBVOL nor SNAPSHOT",
         ));
@@ -594,6 +592,17 @@ fn incremental_parent_uuid_at(
         &mut payload,
         offset.saturating_add((STREAM_HEADER + COMMAND_HEADER) as u64),
     )?;
+    // A send restarted inside this command leaves the next stream's bytes
+    // where its payload would be; only a command that passes its CRC is read.
+    let mut digest = CRC32C.digest();
+    digest.update(&[l0, l1, l2, l3, c0, c1, 0, 0, 0, 0]);
+    digest.update(&payload);
+    if digest.finalize() != u32::from_le_bytes([s0, s1, s2, s3]) {
+        return Err(invalid("send stream's first command fails its CRC"));
+    }
+    if cmd == SUBVOL_COMMAND {
+        return Ok(None);
+    }
     let attributes = attributes(&payload).ok_or_else(|| {
         invalid("send stream's first command carries a malformed or repeated attribute")
     })?;

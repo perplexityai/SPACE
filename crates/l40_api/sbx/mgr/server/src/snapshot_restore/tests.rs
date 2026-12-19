@@ -1876,7 +1876,7 @@ fn other_environment() -> pplx_space_execution_spec::EnvironmentReference {
 }
 
 /// Write a minimal `btrfs-send` v1 stream file that
-/// `pplx_space_btrfs::send_stream::incremental_parent_uuid` parses:
+/// `pplx_space_btrfs::send_stream::received_stream_parent_uuid` parses:
 /// `None` writes a full `SUBVOL` stream, `Some(uuid)` writes an incremental
 /// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`.
 fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTempFile {
@@ -1895,15 +1895,28 @@ fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTe
             (SNAPSHOT_COMMAND, attrs)
         }
     };
+    let mut header = [0u8; 10];
+    header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    header[4..6].copy_from_slice(&cmd.to_le_bytes());
+    let crc = btrfs_send_crc(&header, &payload);
+    header[6..].copy_from_slice(&crc.to_le_bytes());
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-    bytes.extend_from_slice(&cmd.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&header);
     bytes.extend_from_slice(&payload);
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     file
+}
+
+/// CRC-32C over a command header (CRC field zero) and payload, as `btrfs
+/// send` computes it: Castagnoli polynomial, reflected, seed and final XOR 0.
+fn btrfs_send_crc(header: &[u8], payload: &[u8]) -> u32 {
+    header.iter().chain(payload).fold(0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1))
+        })
+    })
 }
 
 fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {

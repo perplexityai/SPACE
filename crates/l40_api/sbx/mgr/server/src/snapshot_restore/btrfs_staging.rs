@@ -418,9 +418,18 @@ fn find_matching_cached_partition_dir(
 }
 
 fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
-    match std::fs::File::open(stream_path)
-        .and_then(|file| pplx_space_btrfs::send_stream::incremental_parent_uuid(&file))
-    {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(stream_path)
+        .and_then(|file| {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("staged stream is not a regular file"));
+            }
+            pplx_space_btrfs::send_stream::received_stream_parent_uuid(&file, &|| false)
+        });
+    match parent {
         Ok(parent) => parent,
         Err(error) => {
             tracing::warn!(

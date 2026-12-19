@@ -96,25 +96,27 @@ fn a_stream_without_the_header_fails() {
 #[test]
 fn only_v1_commands_are_accepted_even_under_a_v1_header() {
     // The receiver dispatches commands independently of the header version.
-    // In particular, a v1 label must not admit ENCODED_WRITE (25).
+    // In particular, a v1 label must not admit ENCODED_WRITE (25). Each
+    // command follows the stream's subvolume, so the command gate alone
+    // decides.
     for version in [1_u32, 2, 3] {
-        for cmd in [0_u16, 1, 22, 23, 24, 25, u16::MAX] {
-            let mut stream = MAGIC.to_vec();
-            stream.extend(version.to_le_bytes());
-            for command in [cmd, END_COMMAND] {
-                let mut header = [0_u8; 10];
-                header[4..6].copy_from_slice(&command.to_le_bytes());
-                let crc = CRC32C.checksum(&header);
-                header[6..10].copy_from_slice(&crc.to_le_bytes());
-                stream.extend(header);
+        for cmd in [0_u16, 22, 23, 24, 25, u16::MAX] {
+            let commands = stream_of(&[SUBVOL, (cmd, &[])]);
+            let stream = [
+                &MAGIC[..],
+                &version.to_le_bytes(),
+                &commands[STREAM_HEADER..],
+            ]
+            .concat();
+            let accepted = version == 1 && cmd == 22;
+            let result = check(&[&stream]);
+            assert_eq!(result.is_ok(), accepted, "version={version}, command={cmd}");
+            if version == 1 && !accepted {
+                assert!(
+                    matches!(result, Err(FramingError::Command { cmd: got, .. }) if got == cmd),
+                    "command={cmd}: {result:?}"
+                );
             }
-            // The first command must also start the stream's one subvolume.
-            let accepted = version == 1 && cmd == 1;
-            assert_eq!(
-                check(&[&stream]).is_ok(),
-                accepted,
-                "version={version}, command={cmd}"
-            );
             assert_eq!(
                 salvage(&stream).is_some(),
                 accepted,
@@ -248,20 +250,8 @@ fn a_stopped_search_salvages_nothing() {
 /// A stream whose first command is `cmd` with the given attributes, as
 /// `incremental_parent_uuid` reads it (the CRC isn't checked there).
 fn stream_starting_with(cmd: u16, attrs: &[(u16, &[u8])]) -> tempfile::NamedTempFile {
-    let mut payload = Vec::new();
-    for (attr, value) in attrs {
-        payload.extend_from_slice(&attr.to_le_bytes());
-        payload.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
-        payload.extend_from_slice(value);
-    }
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-    bytes.extend_from_slice(&cmd.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&payload);
     let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), bytes).unwrap();
+    std::fs::write(file.path(), stream_of(&[(cmd, attrs)])).unwrap();
     file
 }
 
@@ -296,6 +286,12 @@ fn an_incremental_stream_names_its_parent_s_received_uuid() {
     incremental_parent_uuid(&std::fs::File::open(unnamed.path()).unwrap()).unwrap_err();
     let other = stream_starting_with(3, &[(15, b"file")]);
     incremental_parent_uuid(&std::fs::File::open(other.path()).unwrap()).unwrap_err();
+    // A first command that fails its CRC names nothing.
+    let mut corrupted = std::fs::read(incremental.path()).unwrap();
+    corrupted[STREAM_HEADER + COMMAND_HEADER] ^= 1;
+    let corrupt = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(corrupt.path(), corrupted).unwrap();
+    incremental_parent_uuid(&std::fs::File::open(corrupt.path()).unwrap()).unwrap_err();
 }
 
 /// A command and its attributes.
@@ -451,15 +447,6 @@ fn a_clone_path_leaving_the_parent_is_rejected() {
 }
 
 #[test]
-fn later_v1_commands_are_accepted() {
-    assert_eq!(check(&[&stream_of(&[SUBVOL, (22, &[])])]), Ok(()));
-    assert!(matches!(
-        check(&[&stream_of(&[SUBVOL, (23, &[])])]),
-        Err(FramingError::Command { cmd: 23, .. })
-    ));
-}
-
-#[test]
 fn a_repeated_or_malformed_attribute_is_rejected() {
     let attributes = |commands: &[Command<'_>]| {
         matches!(
@@ -594,8 +581,10 @@ fn the_received_stream_s_parent_falls_back_to_the_salvaged_stream() {
     let incremental = stream_of(&[SNAPSHOT, (3, &[(15, b"rootfs.ext4")])]);
     assert_eq!(parent_of(&incremental).unwrap(), parent);
     assert_eq!(parent_of(&stream_of(&[SUBVOL])).unwrap(), None);
-    // Too little of the first stream to read its first command.
-    for cut in [0, 17, 20, 27 + 10] {
+    // A send restarted anywhere in the first stream, including inside its
+    // first command's CLONE_UUID, where the bytes of the next stream's header
+    // would otherwise complete the attribute.
+    for cut in 0..incremental.len() {
         let restarted = [&incremental[..cut], &incremental[..]].concat();
         assert_eq!(parent_of(&restarted).unwrap(), parent, "cut at {cut}");
     }
