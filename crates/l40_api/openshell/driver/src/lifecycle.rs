@@ -45,6 +45,8 @@ pub struct LifecycleTiming {
     pub create_deadline: Duration,
     /// Longest wait for an accepted delete to release the sandbox.
     pub delete_deadline: Duration,
+    /// Longest one listing of SPACE may take, over all of its pages.
+    pub list_deadline: Duration,
 }
 
 impl Default for LifecycleTiming {
@@ -53,6 +55,7 @@ impl Default for LifecycleTiming {
             poll_interval: Duration::from_millis(500),
             create_deadline: Duration::from_secs(120),
             delete_deadline: Duration::from_secs(120),
+            list_deadline: Duration::from_secs(60),
         }
     }
 }
@@ -64,6 +67,8 @@ pub enum InventoryError {
     Space(#[from] SpaceApiError),
     #[error("SPACE sandbox listing did not end within {MAX_LIST_PAGES} pages")]
     ListingDidNotEnd,
+    #[error("SPACE sandbox listing did not end within {waited:?}")]
+    TimedOut { waited: Duration },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -163,6 +168,10 @@ struct Pairings {
     /// repeated key with the operation it first started, so the next delete
     /// has to start after this one to make a new attempt.
     failed_deletes: HashMap<PublicSandboxId, OperationId>,
+    /// How many listings have started.
+    listings_started: u64,
+    /// The start order of the newest listing whose result is in `listed`.
+    listing_applied: u64,
 }
 
 impl Pairings {
@@ -182,7 +191,21 @@ impl Pairings {
         })
     }
 
-    fn relist(&mut self, listed: BindingIndex) {
+    /// Notes that a listing is starting and returns its place in the order.
+    fn start_listing(&mut self) -> u64 {
+        self.listings_started += 1;
+        self.listings_started
+    }
+
+    /// Replaces what the last listing showed with the result of the listing
+    /// that started as `started`, unless a listing that started later has
+    /// already been applied: listings run concurrently, and an older answer
+    /// must not undo what a newer one showed.
+    fn relist(&mut self, started: u64, listed: BindingIndex) {
+        if started < self.listing_applied {
+            return;
+        }
+        self.listing_applied = started;
         self.accepted
             .retain(|_, accepted| listed.by_space_id(accepted.space_id).is_none());
         self.listed = listed;
@@ -268,6 +291,20 @@ impl SandboxLifecycle {
     /// Reads SPACE only. Fails rather than return part of the inventory: the
     /// Gateway treats a sandbox missing from this list as gone.
     pub async fn list(&self) -> Result<Vec<BoundSandbox>, InventoryError> {
+        let started = self.pairings().start_listing();
+        let waited = self.timing.list_deadline;
+        let listing = tokio::time::timeout(waited, self.read_listing())
+            .await
+            .map_err(|_| InventoryError::TimedOut { waited })??;
+        let bound = bound_sandboxes(listing);
+        self.pairings()
+            .relist(started, BindingIndex::from_bound(&bound));
+        self.reconciled.store(true, Ordering::Release);
+        Ok(bound)
+    }
+
+    /// Reads every page of SPACE's sandbox listing.
+    async fn read_listing(&self) -> Result<Vec<PublicSandbox>, InventoryError> {
         let mut listing = Vec::new();
         let mut cursor = None;
         let mut pages = 0;
@@ -284,10 +321,7 @@ impl SandboxLifecycle {
             }
         }
         listing.retain(|sandbox| sandbox.state != SandboxLifecycleState::Deleted);
-        let bound = bound_sandboxes(listing);
-        self.pairings().relist(BindingIndex::from_bound(&bound));
-        self.reconciled.store(true, Ordering::Release);
-        Ok(bound)
+        Ok(listing)
     }
 
     /// Reads the SPACE sandbox bound to an OpenShell sandbox, or `None` when
@@ -518,7 +552,7 @@ impl SandboxLifecycle {
         // delete, while repeats of the same retry still share one operation.
         // After a restart the chain is walked again from its first key.
         let last_failed = self.pairings().failed_deletes.get(&space_id).copied();
-        let mut key = delete_key(sandbox_id, last_failed);
+        let mut key = delete_key(sandbox_id, space_id, last_failed);
         for attempt in 1..=MAX_DELETE_OPERATIONS {
             let Some(accepted) = wait
                 .call(self.api.delete_sandbox(&key, space_id))
@@ -553,8 +587,18 @@ impl SandboxLifecycle {
                     code: operation.terminal_error_code,
                 });
             }
-            key = delete_key(sandbox_id, Some(operation.id));
+            key = delete_key(sandbox_id, space_id, Some(operation.id));
             wait.pause().await.map_err(stopped)?;
+            // The binding can have been removed in SPACE since the attempt
+            // that failed.
+            if let Some(Held::Unbound) = wait
+                .read(self.held(sandbox_id, &paired))
+                .await
+                .map_err(stopped)?
+            {
+                self.forget(sandbox_id, space_id);
+                return Ok(DeleteOutcome::NotBound);
+            }
         }
 
         // The operation reports success before the sandbox stops being
@@ -774,12 +818,20 @@ fn create_key(sandbox_id: &OpenShellSandboxId) -> IdempotencyKey {
     idempotency_key(&format!("openshell-create-{sandbox_id}"))
 }
 
-/// The key for the first delete of a sandbox, or for the delete that follows
-/// the failed operation `after`.
-fn delete_key(sandbox_id: &OpenShellSandboxId, after: Option<OperationId>) -> IdempotencyKey {
+/// The key for the first delete of a SPACE sandbox, or for the delete that
+/// follows the failed operation `after`.
+///
+/// The key names the SPACE sandbox as well: an OpenShell ID can come to be
+/// bound to a new SPACE sandbox while SPACE still remembers the key that
+/// deleted the previous one.
+fn delete_key(
+    sandbox_id: &OpenShellSandboxId,
+    space_id: PublicSandboxId,
+    after: Option<OperationId>,
+) -> IdempotencyKey {
     idempotency_key(&match after {
-        None => format!("openshell-delete-{sandbox_id}"),
-        Some(failed) => format!("openshell-delete-{sandbox_id}-after-{failed}"),
+        None => format!("openshell-delete-{sandbox_id}-{space_id}"),
+        Some(failed) => format!("openshell-delete-{sandbox_id}-{space_id}-after-{failed}"),
     })
 }
 
@@ -787,7 +839,7 @@ fn delete_key(sandbox_id: &OpenShellSandboxId, after: Option<OperationId>) -> Id
 /// header.
 fn idempotency_key(value: &str) -> IdempotencyKey {
     IdempotencyKey::parse_header(value.as_bytes())
-        .expect("a short prefix, an OpenShell sandbox ID and an operation ID are printable ASCII within the header's length limit")
+        .expect("a short prefix, an OpenShell sandbox ID, a SPACE sandbox ID and an operation ID are printable ASCII within the header's length limit")
 }
 
 #[cfg(test)]
