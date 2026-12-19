@@ -109,8 +109,46 @@ def test_pipeline_logs_keep_each_workload_and_only_a_restarted_ones_previous_con
     assert collector.index["errors"] == []
     assert all(
         command[:6] == ["kubectl", "--context", telemetry.KIND_CONTEXT, "-n", "space-metrics", "logs"]
+        and "--since-time=1970-01-01T00:16:40Z" in command
         for command in calls
     )
+
+
+STAMP = b"2026-01-02T03:04:05.000000006Z "
+EXPORT_FAILED = STAMP + b"2026-01-02T03:04:05.000Z\terror\tExporting failed. Dropping data.\n"
+BATCH = [
+    STAMP + b"2026-01-02T03:04:04.000Z\tinfo\tResourceMetrics #0\n",
+    STAMP + b"Timestamp: 2026-01-02 03:04:04 +0000 UTC\n",
+    STAMP + b"     -> cluster_id: Str(kind-local)\n",
+    STAMP + b"Bucket (0, 1], Count: 2\n",
+    STAMP + b'\t{"resource": {}, "otelcol.component.id": "debug"}\n',
+]
+
+
+def test_collector_log_keeps_its_entries_and_not_the_batches_it_prints(tmp_path, monkeypatch):
+    # One printed batch outruns the line bound many times over, and the
+    # failed export before it is the line that matters.
+    printed = BATCH[:1] + BATCH[1:4] * telemetry.PIPELINE_LOG_TAIL_LINES + BATCH[4:]
+    log = EXPORT_FAILED + b"".join(printed)
+    monkeypatch.setattr(
+        telemetry.subprocess, "run",
+        lambda command, **_: subprocess.CompletedProcess(command, 0, log, b""),
+    )
+    collector = collector_in(tmp_path)
+    collector.pipeline_logs()
+
+    assert (tmp_path / "pipeline/collector.log").read_bytes() == EXPORT_FAILED + BATCH[0]
+    # Prometheus prints only entries, in a form of its own: kept as they are, newest last.
+    kept = (tmp_path / "pipeline/prometheus.log").read_bytes().splitlines(keepends=True)
+    assert len(kept) == telemetry.PIPELINE_LOG_TAIL_LINES
+    assert kept[-1] == BATCH[4]
+
+
+def test_log_in_an_unknown_form_keeps_its_raw_tail():
+    log = b"".join(BATCH[1:4])
+    assert telemetry.newest_entries(log, telemetry.PIPELINE_WORKLOADS["collector"]) == log
+    json_entry = STAMP + b'{"level":"warn","msg":"Exporting failed"}\n'
+    assert telemetry.newest_entries(log + json_entry, telemetry.PIPELINE_WORKLOADS["collector"]) == json_entry
 
 
 def test_pipeline_logs_record_a_cluster_that_does_not_answer_and_go_on(tmp_path, monkeypatch):

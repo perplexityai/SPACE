@@ -14,8 +14,8 @@ output directory:
 - a Prometheus snapshot of the `space_*` series over the run, summed by
   service;
 - the metrics pipeline's own account of the run: the Collector's and
-  Prometheus's container logs, and the counters each keeps of the points it
-  received, sent, refused and dropped.
+  Prometheus's newest log entries, and the counters each keeps of the points
+  it received, sent, refused and dropped.
 
 With no failed scenario to name a sandbox (a step that failed before or
 between scenarios), it saves the window's error traces, the Prometheus
@@ -71,7 +71,15 @@ BACKENDS = {
 # service sent and a scenario never read was lost in one of them, and only
 # their own logs and counters say which and why.
 PIPELINE_NAMESPACE = "space-metrics"
-PIPELINE_WORKLOADS = ("collector", "prometheus")
+# Each workload, and what begins one of its own log entries after kubectl's
+# timestamp, where it prints more than entries. The Kind profile turns on the
+# Collector's debug exporter, which prints sampled batches in full, thousands
+# of lines each: the newest lines of its raw log are one batch's data points
+# and say nothing of an export it failed.
+PIPELINE_WORKLOADS: dict[str, re.Pattern[bytes] | None] = {
+    "collector": re.compile(rb"^\S+ (?:\d{4}-\d{2}-\d{2}T|\{)"),
+    "prometheus": None,
+}
 PIPELINE_LOG_TAIL_LINES = 2000
 # Read as Prometheus scraped them, a series each, never summed: a refusal
 # shows in one label value (a response code, an exporter) and nowhere else.
@@ -360,7 +368,8 @@ class Collector:
         A restart is evidence of its own: the Collector's delta-to-cumulative
         state and its queue are memory only.
         """
-        for workload in PIPELINE_WORKLOADS:
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.since))
+        for workload, entry in PIPELINE_WORKLOADS.items():
             for suffix, previous in (("", False), ("-previous", True)):
                 timeout = min(REQUEST_TIMEOUT_SECONDS, self.remaining())
                 if timeout <= 1:
@@ -369,7 +378,7 @@ class Collector:
                 command = [
                     "kubectl", "--context", KIND_CONTEXT, "-n", PIPELINE_NAMESPACE, "logs",
                     f"deploy/{workload}", "--all-containers", "--timestamps",
-                    f"--tail={PIPELINE_LOG_TAIL_LINES}",
+                    f"--since-time={since}",
                 ]
                 if previous:
                     command.append("--previous")
@@ -379,7 +388,7 @@ class Collector:
                     self.error(f"{workload}{suffix} logs", error)
                     continue
                 if done.returncode == 0:
-                    self.write(f"pipeline/{workload}{suffix}.log", done.stdout)
+                    self.write(f"pipeline/{workload}{suffix}.log", newest_entries(done.stdout, entry))
                 elif not previous:
                     # No earlier container is the usual case, and no error.
                     self.error(f"{workload} logs", done.stderr.decode(errors="replace"))
@@ -399,6 +408,18 @@ class Collector:
                 snapshot["series"][name] = data.get("result") or []
         if snapshot["series"]:
             self.write("pipeline/series.json", json.dumps(snapshot).encode())
+
+
+def newest_entries(log: bytes, entry: re.Pattern[bytes] | None) -> bytes:
+    """A log's newest lines: with `entry`, only the lines that begin a log entry.
+
+    A log in which no line does has changed its format, and keeps its raw
+    tail: better that than nothing.
+    """
+    lines = log.splitlines(keepends=True)
+    if entry is not None:
+        lines = [line for line in lines if entry.match(line)] or lines
+    return b"".join(lines[-PIPELINE_LOG_TAIL_LINES:])
 
 
 def _free_port() -> int:
