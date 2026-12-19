@@ -309,6 +309,7 @@ pub(super) fn shared_state_mount(_jail: &File) -> Result<(), Status> {
     ))
 }
 
+#[cfg(test)]
 pub(super) fn export_permissions(path: &Path, gid: Option<u32>) -> Result<(), Status> {
     let directory = open_directory(path)?;
     export_directory_permissions(&directory, gid)

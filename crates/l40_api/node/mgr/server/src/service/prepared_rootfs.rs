@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::Barrier;
+use std::sync::Condvar;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -132,10 +132,21 @@ pub(super) struct PreparedRootfsReservations {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReservePauseState {
+    Waiting,
+    Entered,
+    WorkerExited,
+}
+
+#[cfg(test)]
 struct ReservePause {
     armed: AtomicBool,
-    entered: Barrier,
-    release: Barrier,
+    entered: Condvar,
+    state: Mutex<ReservePauseState>,
+    entered_notify: tokio::sync::Notify,
+    release: Condvar,
+    released_flag: Mutex<bool>,
 }
 
 #[cfg(test)]
@@ -143,16 +154,71 @@ impl ReservePause {
     fn new() -> Self {
         Self {
             armed: AtomicBool::new(true),
-            entered: Barrier::new(2),
-            release: Barrier::new(2),
+            entered: Condvar::new(),
+            state: Mutex::new(ReservePauseState::Waiting),
+            entered_notify: tokio::sync::Notify::new(),
+            release: Condvar::new(),
+            released_flag: Mutex::new(false),
         }
     }
 
     fn pause_once(&self) {
         if self.armed.swap(false, Ordering::AcqRel) {
-            self.entered.wait();
-            self.release.wait();
+            {
+                let mut state = self.state.lock().unwrap();
+                *state = ReservePauseState::Entered;
+                self.entered.notify_all();
+            }
+            self.entered_notify.notify_waiters();
+            let mut released = self.released_flag.lock().unwrap();
+            while !*released {
+                released = self.release.wait(released).unwrap();
+            }
         }
+    }
+
+    fn mark_worker_exited(&self) {
+        let mut state = self.state.lock().unwrap();
+        if *state == ReservePauseState::Waiting {
+            *state = ReservePauseState::WorkerExited;
+            self.entered.notify_all();
+            self.entered_notify.notify_waiters();
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        while *state == ReservePauseState::Waiting {
+            state = self.entered.wait(state).unwrap();
+        }
+        assert!(
+            *state == ReservePauseState::Entered,
+            "worker exited before reaching ReservePause"
+        );
+    }
+
+    async fn wait_entered_async(&self) {
+        let notified = self.entered_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if *self.state.lock().unwrap() != ReservePauseState::Waiting {
+            assert!(
+                *self.state.lock().unwrap() == ReservePauseState::Entered,
+                "worker exited before reaching ReservePause"
+            );
+            return;
+        }
+        notified.await;
+        assert!(
+            *self.state.lock().unwrap() == ReservePauseState::Entered,
+            "worker exited before reaching ReservePause"
+        );
+    }
+
+    fn release(&self) {
+        let mut released = self.released_flag.lock().unwrap();
+        *released = true;
+        self.release.notify_all();
     }
 }
 
@@ -166,6 +232,24 @@ impl PreparedRootfsReservations {
     pub(super) fn with_task_tracker(mut self, tracker: tokio_util::task::TaskTracker) -> Self {
         self.task_tracker = tracker;
         self
+    }
+
+    /// Refuse an attempt-clone operation while an external-builder handoff
+    /// reservation is still active or unrecovered for `sandbox_id`.
+    pub(super) fn ensure_no_active_reservation(
+        &self,
+        sandbox_id: &SandboxId,
+    ) -> Result<(), Status> {
+        let transition = self.lock_transition()?;
+        if transition.is_some() {
+            return Err(Status::unavailable(
+                "prepared rootfs reservations have not finished recovering",
+            ));
+        }
+        if self.active.contains_key(sandbox_id) {
+            return Err(PreparedRootfsError::StillPreparing.into_status());
+        }
+        Ok(())
     }
 
     pub(super) fn recover(disk_admission: &DiskAdmission, cache_root: &Path) -> Self {
@@ -262,6 +346,15 @@ impl PreparedRootfsReservations {
             .map_err(PreparedRootfsError::into_status)?;
         let _transition = self.lock_transition()?;
         let instance_dir = rootfs_parent(rootfs_path)?;
+        if let Some(sandbox_dir) = instance_dir.parent() {
+            match super::trusted_paths::open_directory(&sandbox_dir.join("snapshots")) {
+                Ok(snapshots) => {
+                    super::launch_source::refuse_trial_clones_except(&snapshots, None)?
+                }
+                Err(error) if error.code() == tonic::Code::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         if let Some(active) = self.active.get(&sandbox_id) {
             let expected_mib = active.rootfs_size_mib.ok_or_else(|| {
                 Status::unavailable(
@@ -331,16 +424,39 @@ impl PreparedRootfsReservations {
         Ok(rootfs_path.to_path_buf())
     }
 
-    async fn reserve_on_blocking_pool(
+    #[cfg(test)]
+    pub(super) async fn reserve_on_blocking_pool(
         &self,
         disk_admission: Arc<DiskAdmission>,
         sandbox_id: SandboxId,
         rootfs_path: PathBuf,
         rootfs_size_mib: u32,
     ) -> Result<PathBuf, Status> {
+        self.reserve_on_blocking_pool_with_guard(
+            disk_admission,
+            sandbox_id,
+            rootfs_path,
+            rootfs_size_mib,
+            None,
+        )
+        .await
+    }
+
+    async fn reserve_on_blocking_pool_with_guard(
+        &self,
+        disk_admission: Arc<DiskAdmission>,
+        sandbox_id: SandboxId,
+        rootfs_path: PathBuf,
+        rootfs_size_mib: u32,
+        artifact_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<PathBuf, Status> {
         let reservations = self.clone();
         self.task_tracker
             .spawn_blocking(move || {
+                // Hold the sandbox artifact lock inside the tracked blocking
+                // task so cancelling the RPC waiter cannot release exclusion
+                // while reservation checks and marker publication are running.
+                let _artifact_guard = artifact_guard;
                 reservations.reserve(&disk_admission, sandbox_id, &rootfs_path, rootfs_size_mib)
             })
             .await
@@ -353,7 +469,7 @@ impl PreparedRootfsReservations {
             })?
     }
 
-    async fn complete(
+    pub(super) async fn complete(
         &self,
         disk_admission: &DiskAdmission,
         sandbox_id: SandboxId,
@@ -713,14 +829,17 @@ impl NodeManagerService {
             .sandbox_id
             .parse::<SandboxId>()
             .map_err(|error| Status::invalid_argument(format!("invalid sandbox_id: {error}")))?;
-        let rootfs_path = PathBuf::from(paths::sandbox_rootfs_path(&sandbox_id.to_string()));
+        let sandbox_id_str = sandbox_id.to_string();
+        let artifact_guard = self.lock_sandbox_artifacts(&sandbox_id_str).await?;
+        let rootfs_path = PathBuf::from(paths::sandbox_rootfs_path(&sandbox_id_str));
         let rootfs_path = self
             .prepared_rootfs_reservations
-            .reserve_on_blocking_pool(
+            .reserve_on_blocking_pool_with_guard(
                 Arc::clone(&self.disk_admission),
                 sandbox_id,
                 rootfs_path,
                 request.rootfs_size_mb,
+                Some(artifact_guard),
             )
             .await?;
         Ok(Response::new(ReservePreparedRootfsResponse {
@@ -791,6 +910,95 @@ pub(super) fn require_ready_handoff(
     } else {
         Err(PreparedRootfsError::MissingHandoff.into_status())
     }
+}
+
+/// Fail closed if a pinned `instance/` or attempt-clone directory carries an
+/// in-progress, conflicting, or malformed external-builder handoff marker.
+/// Returns `Ok(Some(size_mib))` when a ready marker is present so the caller
+/// can verify that size against the exact rootfs descriptor it opens and uses.
+pub(super) fn reject_active_or_invalid_handoff_in(
+    directory: &std::fs::File,
+    dir_path: &Path,
+) -> Result<Option<u32>, Status> {
+    match read_handoff_state_in(directory, dir_path).map_err(PreparedRootfsError::into_status)? {
+        HandoffState::Absent => Ok(None),
+        HandoffState::InProgress(_) => Err(PreparedRootfsError::StillPreparing.into_status()),
+        HandoffState::Ready(rootfs_size_mib) => Ok(Some(rootfs_size_mib)),
+    }
+}
+
+/// Variant of [`reject_active_or_invalid_handoff_in`] for directories whose
+/// `rootfs.ext4` isn't opened for binding or reowning by the caller (such as
+/// `instance/` during attempt-clone validation). Uses no-follow `fstatat` so
+/// the protected original disk isn't opened before commit, validates any
+/// `Ready` marker against `rootfs.ext4`, and returns `(origin_bytes, ready_mib)`
+/// so callers can enforce origin-size parity even when no marker is present.
+pub(super) fn reject_active_or_invalid_handoff_and_rootfs_in(
+    directory: &std::fs::File,
+    dir_path: &Path,
+) -> Result<(u64, Option<u32>), Status> {
+    let ready_size_mib = reject_active_or_invalid_handoff_in(directory, dir_path)?;
+    let rootfs_path = dir_path.join("rootfs.ext4");
+    let actual_bytes =
+        stat_rootfs_bytes_in(directory, &rootfs_path).map_err(PreparedRootfsError::into_status)?;
+    if let Some(rootfs_size_mib) = ready_size_mib {
+        let expected_bytes = validate_rootfs_mib(rootfs_size_mib)
+            .map_err(|e| PreparedRootfsError::from(e).into_status())?
+            .as_bytes();
+        if actual_bytes != expected_bytes {
+            return Err(PreparedRootfsError::FileSizeMismatch {
+                path: rootfs_path,
+                expected_bytes,
+                actual_bytes,
+            }
+            .into_status());
+        }
+    }
+    Ok((actual_bytes, ready_size_mib))
+}
+
+fn stat_rootfs_bytes_in(
+    directory: &std::fs::File,
+    rootfs_path: &Path,
+) -> Result<u64, PreparedRootfsError> {
+    let stat = nix::sys::stat::fstatat(
+        directory,
+        "rootfs.ext4",
+        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+    )
+    .map_err(|errno| {
+        io_error(
+            "stat prepared rootfs",
+            rootfs_path,
+            std::io::Error::from(errno),
+        )
+    })?;
+    let is_regular = (stat.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    if !is_regular || stat.st_nlink != 1 {
+        return Err(PreparedRootfsError::NotRegularFile {
+            path: rootfs_path.to_path_buf(),
+        });
+    }
+    let actual_bytes = u64::try_from(stat.st_size).unwrap_or(0);
+    if actual_bytes == 0 {
+        return Err(PreparedRootfsError::FileSizeMismatch {
+            path: rootfs_path.to_path_buf(),
+            expected_bytes: 1,
+            actual_bytes,
+        });
+    }
+    Ok(actual_bytes)
+}
+
+/// Validate a ready handoff marker's recorded size against an already-opened
+/// rootfs descriptor so the descriptor verified here is the one reowned or bound.
+pub(super) fn validate_ready_rootfs_fd(
+    file: &std::fs::File,
+    rootfs_path: &Path,
+    rootfs_size_mib: u32,
+) -> Result<(), Status> {
+    validate_open_rootfs_file(file, rootfs_path, rootfs_size_mib)
+        .map_err(PreparedRootfsError::into_status)
 }
 
 fn cache_scoped_prepared_rootfs_paths(
@@ -868,9 +1076,16 @@ fn read_handoff_state(instance_dir: &Path) -> Result<HandoffState, PreparedRootf
         }
         Err(error) => return Err(io_error("open prepared instance", instance_dir, error)),
     };
+    read_handoff_state_in(&directory, instance_dir)
+}
+
+fn read_handoff_state_in(
+    directory: &std::fs::File,
+    dir_path: &Path,
+) -> Result<HandoffState, PreparedRootfsError> {
     let read_marker = |name: &str| -> Result<Option<u32>, PreparedRootfsError> {
-        let path = instance_dir.join(name);
-        files::read_marker(&directory, name)
+        let path = dir_path.join(name);
+        files::read_marker(directory, name)
             .map_err(|error| io_error("read prepared rootfs marker", &path, error))?
             .map(|value| {
                 let size = value
@@ -939,17 +1154,31 @@ fn validate_rootfs_file(
     rootfs_path: &Path,
     rootfs_size_mib: u32,
 ) -> Result<(), PreparedRootfsError> {
-    let expected_bytes = validate_rootfs_mib(rootfs_size_mib)?.as_bytes();
-    let metadata = (|| {
-        let parent = rootfs_path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("missing rootfs parent"))?;
-        let name = rootfs_path
-            .file_name()
-            .ok_or_else(|| std::io::Error::other("missing rootfs name"))?;
-        files::regular(&files::directory(parent, false)?, name)?.metadata()
-    })()
-    .map_err(|error| {
+    let parent = rootfs_path.parent().ok_or_else(|| {
+        io_error(
+            "stat prepared rootfs",
+            rootfs_path,
+            std::io::Error::other("missing rootfs parent"),
+        )
+    })?;
+    let directory = files::directory(parent, false)
+        .map_err(|error| io_error("stat prepared rootfs", rootfs_path, error))?;
+    validate_rootfs_file_in(&directory, rootfs_path, rootfs_size_mib)
+}
+
+fn validate_rootfs_file_in(
+    directory: &std::fs::File,
+    rootfs_path: &Path,
+    rootfs_size_mib: u32,
+) -> Result<(), PreparedRootfsError> {
+    let name = rootfs_path.file_name().ok_or_else(|| {
+        io_error(
+            "stat prepared rootfs",
+            rootfs_path,
+            std::io::Error::other("missing rootfs name"),
+        )
+    })?;
+    let file = files::regular(directory, name).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
             PreparedRootfsError::NotRegularFile {
                 path: rootfs_path.to_path_buf(),
@@ -958,6 +1187,24 @@ fn validate_rootfs_file(
             io_error("stat prepared rootfs", rootfs_path, error)
         }
     })?;
+    validate_open_rootfs_file(&file, rootfs_path, rootfs_size_mib)
+}
+
+fn validate_open_rootfs_file(
+    file: &std::fs::File,
+    rootfs_path: &Path,
+    rootfs_size_mib: u32,
+) -> Result<(), PreparedRootfsError> {
+    use std::os::unix::fs::MetadataExt;
+    let expected_bytes = validate_rootfs_mib(rootfs_size_mib)?.as_bytes();
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("stat prepared rootfs", rootfs_path, error))?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(PreparedRootfsError::NotRegularFile {
+            path: rootfs_path.to_path_buf(),
+        });
+    }
     if metadata.len() != expected_bytes {
         return Err(PreparedRootfsError::FileSizeMismatch {
             path: rootfs_path.to_path_buf(),

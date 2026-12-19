@@ -112,10 +112,6 @@ const ALLOW_NODE_ADMIN_OR_NODEAPI: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
 
-fn ensure_snapshot_export_permissions(path: &Path) -> Result<(), Status> {
-    trusted_paths::export_permissions(path, Some(gids::SPACE_CACHE_RW))
-}
-
 #[cfg(test)]
 fn set_snapshot_export_modes(path: &Path) -> Result<(), Status> {
     trusted_paths::export_permissions(path, None)

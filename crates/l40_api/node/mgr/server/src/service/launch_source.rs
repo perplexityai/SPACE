@@ -80,15 +80,20 @@ impl AttemptDisk {
         )
     }
 
-    /// `CACHE_DIR/<sandbox>/snapshots/<name>`, which stands in for
+    /// `<cache_root>/<sandbox>/snapshots/<name>`, which stands in for
     /// `instance/` in a preparation or launch.
-    pub(super) fn clone_dir(&self) -> String {
+    pub(super) fn clone_dir_in(&self, cache_root: &std::path::Path) -> String {
         format!(
             "{}/{}/{SNAPSHOTS}/{}",
-            super::CACHE_DIR,
+            cache_root.display(),
             self.sandbox_id,
             self.snapshot_name()
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn clone_dir(&self) -> String {
+        self.clone_dir_in(std::path::Path::new(super::CACHE_DIR))
     }
 
     pub(super) fn sandbox_dir(&self) -> String {
@@ -112,8 +117,13 @@ pub(super) fn is_attempt_name(name: &OsStr) -> bool {
 }
 
 /// Open the clone for booting, or refuse. `sandbox` is the sandbox's cache
-/// directory. The returned directory is the pinned clone.
-pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
+/// directory. Returns the pinned clone directory, `instance/rootfs.ext4`'s
+/// exact byte length (obtained via no-follow `fstatat`), and any validated
+/// ready-handoff size in MiB.
+pub(super) fn open_pending_clone(
+    sandbox: &File,
+    disk: &AttemptDisk,
+) -> Result<(File, u64, Option<u32>), Status> {
     let name = disk.snapshot_name();
     let (instance, clone) = match open_pair(sandbox, &name)? {
         Some(pair) => pair,
@@ -130,7 +140,58 @@ pub(super) fn open_pending_clone(sandbox: &File, disk: &AttemptDisk) -> Result<F
         )));
     }
     require_plaintext_rootfs(&clone, &name)?;
-    Ok(clone)
+    let (origin_bytes, instance_ready_mib) =
+        super::prepared_rootfs::reject_active_or_invalid_handoff_and_rootfs_in(
+            &instance,
+            std::path::Path::new("instance"),
+        )?;
+    let clone_ready_mib = super::prepared_rootfs::reject_active_or_invalid_handoff_in(
+        &clone,
+        std::path::Path::new(&name),
+    )?;
+    if let Some(clone_mib) = clone_ready_mib {
+        let clone_ready_bytes = u64::from(clone_mib)
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| Status::failed_precondition("attempt disk ready size overflows"))?;
+        if clone_ready_bytes != origin_bytes {
+            return Err(Status::failed_precondition(format!(
+                "attempt disk {name} ready handoff size {clone_mib} MiB disagrees with instance size {origin_bytes} bytes"
+            )));
+        }
+    }
+    Ok((clone, origin_bytes, clone_ready_mib.or(instance_ready_mib)))
+}
+
+fn validate_clone_rootfs_fd(
+    rootfs: &File,
+    name: &str,
+    origin_bytes: u64,
+    ready_mib: Option<u32>,
+) -> Result<(), Status> {
+    if let Some(size_mib) = ready_mib {
+        super::prepared_rootfs::validate_ready_rootfs_fd(
+            rootfs,
+            &std::path::Path::new(name).join(ROOTFS),
+            size_mib,
+        )?;
+    }
+    let stat = nix::sys::stat::fstat(rootfs)
+        .map_err(|errno| artifact_fs::error(std::io::Error::from(errno)))?;
+    let is_regular = (stat.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    if !is_regular || stat.st_nlink != 1 {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} rootfs isn't an unshared regular file"
+        )));
+    }
+    let actual_bytes = u64::try_from(stat.st_size).unwrap_or(0);
+    pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(actual_bytes)
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
+    if actual_bytes != origin_bytes {
+        return Err(Status::failed_precondition(format!(
+            "attempt disk {name} rootfs size {actual_bytes} bytes disagrees with instance size {origin_bytes} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// Report the clone's state without changing anything.
@@ -259,10 +320,12 @@ pub(super) fn open_clone_rootfs(disk: &AttemptDisk) -> Result<File, Status> {
 }
 
 pub(super) fn open_clone_rootfs_in(sandbox: &File, disk: &AttemptDisk) -> Result<File, Status> {
-    let clone = open_pending_clone(sandbox, disk)?;
+    let (clone, origin_bytes, ready_mib) = open_pending_clone(sandbox, disk)?;
     // The shared VM config was prepared for the one writable trial.
     refuse_other_trial_clones(sandbox, disk)?;
-    trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())
+    let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
+    validate_clone_rootfs_fd(&rootfs, &disk.snapshot_name(), origin_bytes, ready_mib)?;
+    Ok(rootfs)
 }
 
 /// Launch's rootfs bind. The source opens before the jail is touched, so a
@@ -279,7 +342,8 @@ pub(super) fn bind_rootfs(
 
 /// Resolve and validate a request's launch source off the async runtime.
 /// Returns the attempt disk whose clone replaces `instance/`.
-pub(super) async fn resolve_clone_dir(
+pub(super) async fn resolve_clone_dir_in(
+    cache_root: &std::path::Path,
     sandbox_id: &str,
     source: Option<&crate::proto::LaunchDiskSource>,
 ) -> Result<Option<AttemptDisk>, Status> {
@@ -287,9 +351,13 @@ pub(super) async fn resolve_clone_dir(
         return Ok(None);
     };
     let disk = AttemptDisk::from_source(sandbox_id, source)?;
+    let sandbox_dir = cache_root.join(disk.sandbox_id().to_string());
     tokio::task::spawn_blocking(move || {
-        let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
-        open_pending_clone(&sandbox, &disk)?;
+        let sandbox = trusted_paths::open_directory(&sandbox_dir)?;
+        let (clone, origin_bytes, ready_mib) = open_pending_clone(&sandbox, &disk)?;
+        refuse_other_trial_clones(&sandbox, &disk)?;
+        let rootfs = trusted_paths::open_regular_file(&clone, ROOTFS.as_ref())?;
+        validate_clone_rootfs_fd(&rootfs, &disk.snapshot_name(), origin_bytes, ready_mib)?;
         Ok(Some(disk))
     })
     .await
@@ -301,8 +369,12 @@ pub(super) async fn resolve_clone_dir(
 /// after validation can't redirect them. It's never resized: it keeps its
 /// origin's size. One trial disk per sandbox keeps the shared VM config bound
 /// to the disk it was prepared for.
-pub(super) fn prepare_pinned_clone(disk: &AttemptDisk, uid: u32) -> Result<(), Status> {
-    let sandbox = trusted_paths::open_directory(disk.sandbox_dir().as_ref())?;
+pub(super) fn prepare_pinned_clone_in_dir(
+    sandbox_dir: &std::path::Path,
+    disk: &AttemptDisk,
+    uid: u32,
+) -> Result<(), Status> {
+    let sandbox = trusted_paths::open_directory(sandbox_dir)?;
     prepare_pinned_clone_in(&sandbox, disk, uid)
 }
 
@@ -311,12 +383,12 @@ pub(super) fn prepare_pinned_clone_in(
     disk: &AttemptDisk,
     uid: u32,
 ) -> Result<(), Status> {
-    let clone = open_pending_clone(sandbox, disk)?;
+    let (clone, origin_bytes, ready_mib) = open_pending_clone(sandbox, disk)?;
     refuse_other_trial_clones(sandbox, disk)?;
     let parent = clone.try_clone().map_err(artifact_fs::error)?;
     let rootfs = crate::device_backing::Backing::open_pinned(parent, OsStr::new(ROOTFS))
         .map_err(artifact_fs::error)?;
-    super::launch_prepare::validate_rootfs_file(&rootfs.file)?;
+    validate_clone_rootfs_fd(&rootfs.file, &disk.snapshot_name(), origin_bytes, ready_mib)?;
     trusted_paths::reown(&rootfs.file, uid)?;
     trusted_paths::reown(&clone, uid)?;
     trusted_paths::set_permissions(&clone, Some(super::gids::SPACE_CACHE_RW), 0o2710)
@@ -333,7 +405,10 @@ pub(super) fn refuse_other_trial_clones(sandbox: &File, disk: &AttemptDisk) -> R
 /// An ordinary preparation rewrites the sandbox's shared VM config, so it's
 /// refused while a trial clone is pending: the trial's launch would read it.
 pub(super) async fn refuse_pending_trial(sandbox_id: &str) -> Result<(), Status> {
-    let snapshots = format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR);
+    refuse_pending_trial_in(format!("{}/{sandbox_id}/{SNAPSHOTS}", super::CACHE_DIR)).await
+}
+
+pub(super) async fn refuse_pending_trial_in(snapshots: String) -> Result<(), Status> {
     tokio::task::spawn_blocking(move || refuse_pending_trial_at(snapshots.as_ref()))
         .await
         .map_err(|error| Status::internal(format!("attempt disk check failed: {error}")))?

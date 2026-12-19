@@ -1303,3 +1303,684 @@ async fn settling_a_trial_is_served_while_the_gate_is_closed() {
     .await;
     assert_eq!(commit.code(), tonic::Code::Cancelled, "{commit:?}");
 }
+
+#[test]
+fn prepared_rootfs_for_prepare_bypasses_instance_handoff_only_for_matching_attempt_clone() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let sandbox_id = SandboxId::new().to_string();
+    let disk =
+        super::super::launch_source::AttemptDisk::parse(&sandbox_id, WAITING_ATTEMPT).unwrap();
+    let clone_dir = dir.path().join("snapshots").join(disk.snapshot_name());
+    let clone_rootfs = clone_dir.join("rootfs.ext4");
+
+    assert!(
+        !super::prepared_rootfs_for_prepare(Some(&disk), &clone_dir, &clone_rootfs, None).unwrap()
+    );
+
+    // Attempt clones never allow a resize.
+    let resize =
+        super::prepared_rootfs_for_prepare(Some(&disk), &clone_dir, &clone_rootfs, Some(512))
+            .unwrap_err();
+    assert_eq!(resize.code(), tonic::Code::InvalidArgument, "{resize}");
+
+    // Mismatched directory basename or rootfs path fails closed even with Some(disk).
+    let wrong_dir = dir.path().join("instance");
+    let wrong_dir_err = super::prepared_rootfs_for_prepare(
+        Some(&disk),
+        &wrong_dir,
+        &wrong_dir.join("rootfs.ext4"),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        wrong_dir_err.code(),
+        tonic::Code::Internal,
+        "{wrong_dir_err}"
+    );
+
+    let wrong_file_err = super::prepared_rootfs_for_prepare(
+        Some(&disk),
+        &clone_dir,
+        &clone_dir.join("other.ext4"),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        wrong_file_err.code(),
+        tonic::Code::Internal,
+        "{wrong_file_err}"
+    );
+
+    // Ordinary preparations still enforce the instance-only handoff check.
+    let instance_dir = dir.path().join("instance");
+    assert!(
+        !super::prepared_rootfs_for_prepare(
+            None,
+            &instance_dir,
+            &instance_dir.join("rootfs.ext4"),
+            None,
+        )
+        .unwrap()
+    );
+    let non_instance =
+        super::prepared_rootfs_for_prepare(None, &clone_dir, &clone_rootfs, None).unwrap_err();
+    assert_eq!(non_instance.code(), tonic::Code::Internal, "{non_instance}");
+}
+
+#[tokio::test]
+async fn prepare_sandbox_rejects_unsupported_attempt_disk_modes_before_touching_cache() {
+    use crate::service::tests::service_tests::root_request;
+    use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
+    use pplx_space_node_runtime_core::runtime_inventory::ExecutionSelectionMode;
+
+    let ch_err = super::validate_attempt_disk_mode(
+        RuntimeKind::CloudHypervisor,
+        ExecutionSelectionMode::NewColdBoot,
+    )
+    .unwrap_err();
+    assert_eq!(ch_err.code(), tonic::Code::FailedPrecondition);
+    assert!(ch_err.message().contains("Firecracker"), "{ch_err}");
+
+    let restore_err = super::validate_attempt_disk_mode(
+        RuntimeKind::Firecracker,
+        ExecutionSelectionMode::PersistedStateRestore,
+    )
+    .unwrap_err();
+    assert_eq!(restore_err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        restore_err.message().contains("memory restore"),
+        "{restore_err}"
+    );
+
+    super::validate_attempt_disk_mode(
+        RuntimeKind::Firecracker,
+        ExecutionSelectionMode::NewColdBoot,
+    )
+    .unwrap();
+    super::validate_attempt_disk_mode(
+        RuntimeKind::Firecracker,
+        ExecutionSelectionMode::ExistingColdBoot,
+    )
+    .unwrap();
+
+    let admitted = AdmittedSandbox::new().await;
+    admitted.service.attempt_disk_gate.set_open(true);
+    let installed_execution = admitted
+        .service
+        .runtime_inventory()
+        .await
+        .unwrap()
+        .resolve(
+            None,
+            RuntimeKind::Firecracker,
+            ExecutionSelectionMode::NewColdBoot,
+        )
+        .unwrap()
+        .execution;
+    let err = admitted
+        .service
+        .prepare_sandbox(root_request(crate::proto::PrepareSandboxRequest {
+            sandbox_id: admitted.lease.sandbox_id.clone(),
+            uid: admitted.lease.sandbox_uid,
+            runtime: "firecracker".into(),
+            execution_selection_mode: Mode::PersistedStateRestore.into(),
+            requested_execution: Some(pplx_space_execution_common::proto::ExecutionMetadata::from(
+                &installed_execution,
+            )),
+            execution_fence: Some(admitted.fence.clone()),
+            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                attempt_id: WAITING_ATTEMPT.into(),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+    assert!(err.message().contains("memory restore"), "{err}");
+
+    let ch_rpc_err = admitted
+        .service
+        .prepare_sandbox(root_request(crate::proto::PrepareSandboxRequest {
+            sandbox_id: admitted.lease.sandbox_id.clone(),
+            uid: admitted.lease.sandbox_uid,
+            runtime: "cloud-hypervisor".into(),
+            execution_selection_mode: Mode::NewColdBoot.into(),
+            execution_fence: Some(admitted.fence.clone()),
+            launch_disk_source: Some(crate::proto::LaunchDiskSource {
+                attempt_id: WAITING_ATTEMPT.into(),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ch_rpc_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{ch_rpc_err}"
+    );
+    assert!(ch_rpc_err.message().contains("Firecracker"), "{ch_rpc_err}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root and an explicitly supplied disposable btrfs fixture directory"]
+async fn prepare_sandbox_boots_a_valid_attempt_clone_without_handoff_markers() {
+    use super::super::{artifact_fs, launch_source};
+    use crate::service::tests::service_tests::{
+        allocate_test_lease, bind_test_execution, installed_runtime, root_request,
+        service_for_unit_tests,
+    };
+    use pplx_space_execution_common::proto::ExecutionSelectionMode as Mode;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+
+    let Some(btrfs_root) = std::env::var_os("SPACE_NODEMGR_TEST_BTRFS_DIR") else {
+        eprintln!("not opted in: set SPACE_NODEMGR_TEST_BTRFS_DIR to a disposable btrfs directory");
+        return;
+    };
+    assert!(nix::unistd::geteuid().is_root());
+
+    let btrfs_fixture = tempfile::tempdir_in(btrfs_root).unwrap();
+    let cache_root = btrfs_fixture.path().canonicalize().unwrap();
+    let run_fixture = tempfile::tempdir().unwrap();
+    let run_root = run_fixture.path().canonicalize().unwrap();
+
+    let (_runtime, runtime_paths) = installed_runtime();
+    let mut service = service_for_unit_tests().await;
+    service.runtime_paths = runtime_paths;
+    let inventory = pplx_space_node_runtime_core::runtime_inventory::RuntimeInventory::discover(
+        [
+            pplx_space_node_runtime_core::runtime_inventory::RuntimeInstallationRoot::new(
+                RuntimeKind::Firecracker,
+                &service.runtime_paths.vendor,
+            ),
+        ],
+        &service.runtime_paths.assets,
+        &service.runtime_paths.kernels,
+    )
+    .unwrap();
+    service
+        .runtime_inventory
+        .store(Some(std::sync::Arc::new(inventory)));
+    service.attempt_disk_gate.set_open(true);
+
+    let sandbox_id = SandboxId::new().to_string();
+    let fence = bind_test_execution(&service, &sandbox_id);
+    let lease = allocate_test_lease(&service, &sandbox_id);
+    let disk = launch_source::AttemptDisk::parse(&sandbox_id, WAITING_ATTEMPT).unwrap();
+
+    let sandbox_dir = cache_root.join(&sandbox_id);
+    std::fs::create_dir_all(&sandbox_dir).unwrap();
+    let sandbox_fd = super::super::trusted_paths::open_directory(&sandbox_dir).unwrap();
+    artifact_fs::btrfs::create(&sandbox_fd, "instance".as_ref()).unwrap();
+    std::fs::create_dir(sandbox_dir.join("snapshots")).unwrap();
+    let instance_rootfs = sandbox_dir.join("instance/rootfs.ext4");
+    {
+        let file = std::fs::File::create(&instance_rootfs).unwrap();
+        file.set_len(1024 * 1024).unwrap();
+    }
+    let instance_uid_before = std::fs::metadata(&instance_rootfs).unwrap().uid();
+
+    let instance_fd = artifact_fs::directory(&sandbox_fd, "instance".as_ref()).unwrap();
+    let snapshots_fd = artifact_fs::directory(&sandbox_fd, "snapshots".as_ref()).unwrap();
+    artifact_fs::btrfs::snapshot(
+        &instance_fd,
+        &snapshots_fd,
+        disk.snapshot_name().as_ref(),
+        false,
+    )
+    .unwrap();
+    let clone_dir = PathBuf::from(disk.clone_dir_in(&cache_root));
+    let clone_rootfs = clone_dir.join("rootfs.ext4");
+
+    let base_request = crate::proto::PrepareSandboxRequest {
+        sandbox_id: sandbox_id.clone(),
+        uid: lease.sandbox_uid,
+        vm_config_json: Some("{\"boot-source\":{}}".into()),
+        runtime: "firecracker".into(),
+        execution_selection_mode: Mode::NewColdBoot.into(),
+        execution_fence: Some(fence),
+        launch_disk_source: Some(crate::proto::LaunchDiskSource {
+            attempt_id: WAITING_ATTEMPT.into(),
+        }),
+        ..Default::default()
+    };
+
+    // No `.space-prepared-rootfs-ready` marker exists anywhere in the clone or instance.
+    let response = service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .expect("PrepareSandbox should accept a valid pending attempt clone")
+        .into_inner();
+
+    assert_eq!(response.cache_dir, clone_dir.to_string_lossy());
+    assert_eq!(response.rootfs_path, clone_rootfs.to_string_lossy());
+    assert_eq!(
+        std::fs::read_to_string(&response.config_path).unwrap(),
+        "{\"boot-source\":{}}"
+    );
+    assert_eq!(
+        std::fs::metadata(&clone_rootfs).unwrap().uid(),
+        lease.sandbox_uid,
+        "clone rootfs must be reowned to the sandbox uid"
+    );
+    assert_eq!(
+        std::fs::metadata(&instance_rootfs).unwrap().uid(),
+        instance_uid_before,
+        "instance/ must remain untouched by attempt-clone preparation"
+    );
+
+    // An in-progress external-builder marker copied into the clone must fail closed.
+    let clone_in_progress = clone_dir.join(".space-prepared-rootfs-in-progress");
+    std::fs::write(&clone_in_progress, "1").unwrap();
+    let clone_in_progress_err = service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        clone_in_progress_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{clone_in_progress_err}"
+    );
+    std::fs::remove_file(&clone_in_progress).unwrap();
+
+    // An in-progress marker present only on instance/ must also fail closed.
+    let instance_in_progress = sandbox_dir.join("instance/.space-prepared-rootfs-in-progress");
+    std::fs::write(&instance_in_progress, "1").unwrap();
+    let instance_in_progress_err = service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        instance_in_progress_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{instance_in_progress_err}"
+    );
+    std::fs::remove_file(&instance_in_progress).unwrap();
+
+    // A size-mismatched ready marker on the clone must fail closed in preflight
+    // as well as directly on the final opened clone rootfs FD, while a matching
+    // ready marker is benign.
+    let clone_ready = clone_dir.join(".space-prepared-rootfs-ready");
+    std::fs::write(&clone_ready, "2").unwrap();
+    let bad_ready_err = service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_ready_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{bad_ready_err}"
+    );
+    let pinned_prepare_err = super::super::launch_source::prepare_pinned_clone_in(
+        &sandbox_fd,
+        &disk,
+        lease.sandbox_uid + 1,
+    )
+    .unwrap_err();
+    assert_eq!(
+        pinned_prepare_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{pinned_prepare_err}"
+    );
+    assert_eq!(
+        std::fs::metadata(&clone_rootfs).unwrap().uid(),
+        lease.sandbox_uid,
+        "failed ready-marker validation must not reown the clone rootfs"
+    );
+    let open_clone_err =
+        super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk).unwrap_err();
+    assert_eq!(
+        open_clone_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{open_clone_err}"
+    );
+    std::fs::write(&clone_ready, "1").unwrap();
+    service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .expect("matching ready marker on attempt clone should be allowed");
+    std::fs::remove_file(&clone_ready).unwrap();
+
+    // A ready marker on instance/ must enforce size parity against both instance/
+    // (via fstatat) and the opened clone rootfs, including when the clone has no
+    // marker of its own and only clone/rootfs.ext4 drifted from instance/.
+    let instance_ready = sandbox_dir.join("instance/.space-prepared-rootfs-ready");
+    std::fs::write(&instance_ready, "2").unwrap();
+    assert_eq!(
+        service
+            .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    std::fs::write(&instance_ready, "1").unwrap();
+    std::fs::write(&clone_ready, "2").unwrap();
+    assert_eq!(
+        service
+            .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    std::fs::remove_file(&clone_ready).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&clone_rootfs)
+        .unwrap()
+        .set_len(2 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(
+        service
+            .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&clone_rootfs)
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .expect("matching ready marker on instance/ should be allowed");
+    std::fs::remove_file(&instance_ready).unwrap();
+
+    // Even when neither instance/ nor the clone has a ready marker, an expanded
+    // or truncated clone rootfs must be refused at preflight, prepare, pinned
+    // clone prepare (without reowning), and launch.
+    let clone_uid_before = std::fs::metadata(&clone_rootfs).unwrap().uid();
+    let other_uid = clone_uid_before.saturating_add(1);
+    for drifted_bytes in [2 * 1024 * 1024u64, 512 * 1024u64] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&clone_rootfs)
+            .unwrap()
+            .set_len(drifted_bytes)
+            .unwrap();
+        assert_eq!(
+            super::super::launch_source::resolve_clone_dir_in(
+                &cache_root,
+                &sandbox_id,
+                base_request.launch_disk_source.as_ref(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service
+                .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            super::super::launch_source::prepare_pinned_clone_in(&sandbox_fd, &disk, other_uid)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            std::fs::metadata(&clone_rootfs).unwrap().uid(),
+            clone_uid_before
+        );
+        assert_eq!(
+            super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+    // Same-length markerless rootfs files above MAX_SANDBOX_ROOTFS_BYTES (128 GiB)
+    // must also be rejected at preflight, prepare, pinned prepare, and launch
+    // before lease adoption or reowning.
+    let oversized_bytes = pplx_space_sandbox_model::sandbox_storage::MAX_SANDBOX_ROOTFS_BYTES + 1;
+    let instance_rootfs = sandbox_dir.join("instance").join("rootfs.ext4");
+    for path in [&instance_rootfs, &clone_rootfs] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(oversized_bytes)
+            .unwrap();
+    }
+    assert_eq!(
+        super::super::launch_source::resolve_clone_dir_in(
+            &cache_root,
+            &sandbox_id,
+            base_request.launch_disk_source.as_ref(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::FailedPrecondition
+    );
+    service.pool.mark_lease_unadopted_for_test(&lease);
+    let oversized_run = tempfile::tempdir().unwrap();
+    assert_eq!(
+        service
+            .prepare_sandbox_in(
+                root_request(base_request.clone()),
+                &cache_root,
+                oversized_run.path(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(
+        service.pool.is_lease_unadopted_for_test(&lease),
+        "oversized attempt clone refusal must happen before lease adoption"
+    );
+    assert!(
+        !oversized_run.path().join(&sandbox_id).exists(),
+        "oversized attempt clone refusal must not create the run directory"
+    );
+    assert_eq!(
+        super::super::launch_source::prepare_pinned_clone_in(&sandbox_fd, &disk, other_uid)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        std::fs::metadata(&clone_rootfs).unwrap().uid(),
+        clone_uid_before
+    );
+    assert_eq!(
+        super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    for path in [&instance_rootfs, &clone_rootfs] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+    }
+    service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .expect("markerless clone matching instance/ byte length should be allowed");
+    assert!(
+        !service.pool.is_lease_unadopted_for_test(&lease),
+        "a valid prepare should adopt the lease"
+    );
+    super::super::launch_source::open_clone_rootfs_in(&sandbox_fd, &disk)
+        .expect("markerless clone matching instance/ byte length should open for launch");
+
+    // A competing second writable trial clone must be refused during preflight
+    // before PrepareSandbox adopts the lease or creates the run directory.
+    let competing_attempt = SandboxId::new().to_string();
+    let competing_name = format!("d-operation-restore-upgrade-{competing_attempt}");
+    let snapshots_fd =
+        super::super::trusted_paths::open_directory(&sandbox_dir.join("snapshots")).unwrap();
+    let instance_fd =
+        super::super::trusted_paths::open_directory(&sandbox_dir.join("instance")).unwrap();
+    super::super::artifact_fs::btrfs::snapshot(
+        &instance_fd,
+        &snapshots_fd,
+        std::ffi::OsStr::new(&competing_name),
+        false,
+    )
+    .unwrap();
+    service.pool.mark_lease_unadopted_for_test(&lease);
+    let competing_run = tempfile::tempdir().unwrap();
+    assert_eq!(
+        service
+            .prepare_sandbox_in(
+                root_request(base_request.clone()),
+                &cache_root,
+                competing_run.path(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(
+        service.pool.is_lease_unadopted_for_test(&lease),
+        "competing trial clone refusal must happen before lease adoption"
+    );
+    assert!(
+        !competing_run.path().join(&sandbox_id).exists(),
+        "competing trial clone refusal must not create the run directory"
+    );
+    super::super::artifact_fs::remove_at(&snapshots_fd, std::ffi::OsStr::new(&competing_name))
+        .unwrap();
+
+    // ReservePreparedRootfs must refuse a sandbox that already has a pending trial clone.
+    let sandbox_uuid = sandbox_id.parse::<SandboxId>().unwrap();
+    let reserve_conflict = service
+        .prepared_rootfs_reservations
+        .reserve_on_blocking_pool(
+            std::sync::Arc::clone(&service.disk_admission),
+            sandbox_uuid,
+            instance_rootfs.clone(),
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reserve_conflict.code(),
+        tonic::Code::FailedPrecondition,
+        "{reserve_conflict}"
+    );
+
+    // An active in-memory prepared-rootfs reservation must block attempt-clone
+    // preparation even when no marker files exist in the btrfs instance or clone,
+    // and retrying ReservePreparedRootfs for the same size must still refuse
+    // while a pending trial clone exists under snapshots/.
+    let isolated_root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let isolated_rootfs = isolated_root
+        .path()
+        .join(&sandbox_id)
+        .join("instance/rootfs.ext4");
+    service
+        .prepared_rootfs_reservations
+        .reserve_on_blocking_pool(
+            std::sync::Arc::clone(&service.disk_admission),
+            sandbox_uuid,
+            isolated_rootfs.clone(),
+            1,
+        )
+        .await
+        .unwrap();
+    let retry_reserve_conflict = service
+        .prepared_rootfs_reservations
+        .reserve_on_blocking_pool(
+            std::sync::Arc::clone(&service.disk_admission),
+            sandbox_uuid,
+            instance_rootfs.clone(),
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        retry_reserve_conflict.code(),
+        tonic::Code::FailedPrecondition,
+        "{retry_reserve_conflict}"
+    );
+    let in_memory_err = service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        in_memory_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{in_memory_err}"
+    );
+    service
+        .prepared_rootfs_reservations
+        .complete(
+            &service.disk_admission,
+            sandbox_uuid,
+            &isolated_rootfs,
+            crate::proto::PreparedRootfsDisposition::Abort,
+        )
+        .await
+        .unwrap();
+    service
+        .prepare_sandbox_in(root_request(base_request.clone()), &cache_root, &run_root)
+        .await
+        .expect("releasing the in-memory reservation should unblock attempt-clone preparation");
+
+    // Attempt clones still reject resizes.
+    let resize_err = service
+        .prepare_sandbox_in(
+            root_request(crate::proto::PrepareSandboxRequest {
+                rootfs_size_mb: Some(512),
+                ..base_request.clone()
+            }),
+            &cache_root,
+            &run_root,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        resize_err.code(),
+        tonic::Code::InvalidArgument,
+        "{resize_err}"
+    );
+
+    // Ordinary preparation without launch_disk_source is still refused while the
+    // trial clone is pending.
+    let ordinary_err = service
+        .prepare_sandbox_in(
+            root_request(crate::proto::PrepareSandboxRequest {
+                launch_disk_source: None,
+                ..base_request
+            }),
+            &cache_root,
+            &run_root,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ordinary_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{ordinary_err}"
+    );
+
+    // Clean up btrfs subvolumes before tempdir drop.
+    artifact_fs::remove_at(&snapshots_fd, disk.snapshot_name().as_ref()).unwrap();
+    artifact_fs::remove_at(&sandbox_fd, "instance".as_ref()).unwrap();
+}

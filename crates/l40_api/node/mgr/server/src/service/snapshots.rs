@@ -47,10 +47,6 @@ enum RestoreSource {
 
 const BTRFS_SNAPSHOTS_DIR_NAME: &str = "snapshots";
 
-fn prepare_btrfs_snapshot_source(instance_dir: &Path) -> Result<(), Status> {
-    ensure_snapshot_export_permissions(instance_dir)
-}
-
 fn capture_instance_snapshot(
     instance_dir: &Path,
     snapshots_dir: &Path,
@@ -84,12 +80,15 @@ fn capture_instance_snapshot(
             instance_dir.display()
         )));
     }
+    let source = super::trusted_paths::open_directory(instance_dir)?;
+    if attempt {
+        super::prepared_rootfs::reject_active_or_invalid_handoff_in(&source, instance_dir)?;
+    }
     if !encrypted {
-        prepare_btrfs_snapshot_source(instance_dir)?;
+        super::trusted_paths::export_directory_permissions(&source, Some(gids::SPACE_CACHE_RW))?;
     }
     let snapshots = super::trusted_paths::create_directory(snapshots_dir)?;
     super::trusted_paths::set_permissions(&snapshots, Some(gids::SPACE_CACHE_RW), 0o2770)?;
-    let source = super::trusted_paths::open_directory(instance_dir)?;
     if encrypted {
         return capture_encrypted_instance(&source, &snapshots, name, writable);
     }
@@ -1091,8 +1090,12 @@ impl NodeManagerService {
         // still refuses a new attempt disk before it reads anything.
         self.attempt_disk_gate.require_open(attempt)?;
         let cow_path = PathBuf::from(&instance_dir).join("cow.luks");
+        let reservations = self.prepared_rootfs_reservations.clone();
         let encrypted = self
             .off_runtime("probe instance encryption", move || {
+                if attempt {
+                    reservations.ensure_no_active_reservation(&sandbox_id)?;
+                }
                 match crate::device_backing::Backing::open(&cow_path, false) {
                     Ok(cow) => Ok(cow.is_some()),
                     // The ordinary capture path owns the missing-instance error.
