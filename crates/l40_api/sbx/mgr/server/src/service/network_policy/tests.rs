@@ -433,6 +433,28 @@ async fn the_gateway_resolves_a_default_without_waiting_for_the_build() {
     assert_eq!(policy.generation, 5);
 }
 
+/// A failed read doesn't stop the gateway's lookup: GetTemplate, which
+/// answered it before the read existed, still can.
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_leaves_the_gateway_get_template() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates = template_manager_serving(&served)
+        .refusing_policy_reads(Status::internal("settings read failed"));
+    let (cache, _templates) = cache_with(templates);
+
+    let policy = cache
+        .get_or_fetch("seed")
+        .await
+        .expect("GetTemplate answers");
+
+    assert_eq!(policy.generation, 5);
+}
+
 /// A lookup that asked Template Manager before a fresh read, and answers
 /// after it, neither replaces the read's default nor answers its callers:
 /// nothing orders the two answers, so they ask again. That includes a caller

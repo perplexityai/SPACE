@@ -2091,7 +2091,7 @@ async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
 #[rstest::rstest]
 #[case::still_cached(false)]
 #[case::then_emptied(true)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_newer_default_cached_while_an_update_waits_for_the_wake_lock(#[case] emptied: bool) {
     use std::time::Duration;
     let served = Arc::new(std::sync::Mutex::new((Egress::Allow, 5)));
@@ -3167,7 +3167,14 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
         "{error}"
     );
-    assert_eq!(template_manager.lookups().len(), 1);
+    // The refused read, then the refused GetTemplate.
+    use crate::template_resolver::fake::LookupChannel::{PolicyRead, Shared};
+    let channels = template_manager
+        .lookups()
+        .iter()
+        .map(|lookup| lookup.channel)
+        .collect::<Vec<_>>();
+    assert_eq!(channels, [PolicyRead, Shared]);
     drain_service_tasks(&service).await;
 }
 
