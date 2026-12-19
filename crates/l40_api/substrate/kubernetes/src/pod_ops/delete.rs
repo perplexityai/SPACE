@@ -9,6 +9,26 @@ const K8S_THROTTLE_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 
 const K8S_THROTTLE_RETRY_MAX_JITTER: Duration = Duration::from_millis(75);
 
+/// Hard cap on early reflector-triggered uncached confirmation `GET`s per
+/// blocking delete so flapping stale UIDs or transient errors can never turn
+/// delete confirmation into an unbounded poll loop.
+const K8S_BLOCKING_DELETE_MAX_EARLY_GETS: usize = 3;
+
+/// Maximum retries of an inconclusive early reflector-confirmed `GET`
+/// (`ReadError` / `TimedOut`) before sleeping until `deadline`. One bounded
+/// retry avoids stalling for the full blocking-delete timeout on a single
+/// transient `429`/blip while keeping overload amplification strictly capped.
+const K8S_BLOCKING_DELETE_MAX_INCONCLUSIVE_RETRIES: usize = 1;
+
+/// Backoff before the single bounded retry of an inconclusive early
+/// reflector-confirmed `GET`.
+const K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Minimum remaining budget required to issue a clamped early confirmation
+/// `GET` for internal deadlines. Below this RTT floor, skip the low-value
+/// early `GET` and let the single final deadline `GET` run instead.
+const K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Run a Kubernetes pod request, retrying it with jittered backoff while the
 /// apiserver throttles it.
 pub(crate) async fn retry_kube_throttling<T, Fut, F>(
@@ -87,6 +107,27 @@ pub(super) fn lingering_sandbox_pod_names<'a>(
         .collect()
 }
 
+#[derive(Default)]
+struct ConfirmationGetBudget {
+    early_gets: usize,
+    inconclusive_retries: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ConfirmationDeadline {
+    at: Instant,
+    caller_enforced: bool,
+}
+
+impl ConfirmationDeadline {
+    fn internal(at: Instant) -> Self {
+        Self {
+            at,
+            caller_enforced: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum AuthoritativeDeleteCheck {
     Deleted,
@@ -137,7 +178,7 @@ impl KubernetesSubstrate {
             pod_name,
             "suspend",
             Some((expected_uid.as_str(), None)),
-            deadline,
+            ConfirmationDeadline::internal(deadline),
             Some(deadline + Duration::from_secs(30)),
         )
         .await
@@ -276,7 +317,7 @@ impl KubernetesSubstrate {
             pod_name,
             metric_operation,
             preconditions,
-            Instant::now() + self.k8s.k8s_blocking_delete_timeout,
+            ConfirmationDeadline::internal(Instant::now() + self.k8s.k8s_blocking_delete_timeout),
             None,
         )
         .await
@@ -287,12 +328,13 @@ impl KubernetesSubstrate {
         pod_name: &str,
         metric_operation: &'static str,
         preconditions: Option<(&str, Option<&str>)>,
-        deadline: Instant,
+        deadline: ConfirmationDeadline,
         teardown_deadline: Option<Instant>,
     ) -> Result<DetailedBlockingDeleteOutcome, K8sBlockingDeleteError> {
         let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &self.k8s.sandbox_namespace);
         let metric_started_at = std::time::Instant::now();
         let timeout_secs = deadline
+            .at
             .saturating_duration_since(Instant::now())
             .as_secs()
             .max(1);
@@ -313,7 +355,7 @@ impl KubernetesSubstrate {
             None => DeleteParams::default(),
         };
         let result = async {
-            match timeout_at(deadline, pods.delete(pod_name, &delete_params)).await {
+            match timeout_at(deadline.at, pods.delete(pod_name, &delete_params)).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) if is_not_found_error(&err) => {
                     return Ok(Public(K8sBlockingDeleteOutcome::NotFound));
@@ -341,6 +383,7 @@ impl KubernetesSubstrate {
             }
 
             waited = true;
+            let mut confirmation_budget = ConfirmationGetBudget::default();
             let outcome = self
                 .confirm_accepted_pod_delete(
                     pod_name,
@@ -348,6 +391,7 @@ impl KubernetesSubstrate {
                     stale_uid_before_delete,
                     deadline,
                     initial_state,
+                    &mut confirmation_budget,
                 )
                 .await?;
             if let DetailedBlockingDeleteOutcome::StillPresent = outcome
@@ -361,8 +405,9 @@ impl KubernetesSubstrate {
                         pod_name,
                         expected_pod_uid,
                         None,
-                        end,
+                        ConfirmationDeadline::internal(end),
                         pod_reflector::InitialPodCacheState::Uncached,
+                        &mut confirmation_budget,
                     )
                     .await;
             }
@@ -421,12 +466,13 @@ impl KubernetesSubstrate {
         &self,
         pod_name: &str,
         expected_pod_uid: Option<&str>,
+        check_timeout: Duration,
     ) -> AuthoritativeDeleteCheck {
         let pod_replaced_expected_uid = |pod: &SandboxPodView| {
             expected_pod_uid.is_some_and(|uid| pod.uid().is_some_and(|cur| cur != uid))
         };
         match timeout(
-            K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT,
+            check_timeout,
             fetch_sandbox_pod_uncached(&self.k8s, pod_name),
         )
         .await
@@ -441,13 +487,74 @@ impl KubernetesSubstrate {
         }
     }
 
+    /// Run an early reflector-triggered confirmation `GET` clamped to the
+    /// remaining budget (`min(deadline - now, K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT)`),
+    /// retrying at most once after [`K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF`]
+    /// on a transient `ReadError` or `TimedOut` while budget remains.
+    ///
+    /// For internal deadlines, returns `None` when fewer than
+    /// [`K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT`] remain before `deadline`
+    /// so the caller breaks directly to the single final deadline `GET` instead
+    /// of issuing a doomed sub-RTT `GET`. When the caller enforces that same
+    /// deadline with an outer `timeout_at`, sleeping until `deadline` would
+    /// cancel cleanup before the final `GET` can run, so allow an immediate
+    /// `GET` bounded by the remaining time while any budget remains.
+    async fn early_authoritative_delete_check(
+        &self,
+        pod_name: &str,
+        expected_pod_uid: Option<&str>,
+        deadline: ConfirmationDeadline,
+        budget: &mut ConfirmationGetBudget,
+    ) -> Option<(AuthoritativeDeleteCheck, bool)> {
+        let min_early_get_timeout = if deadline.caller_enforced {
+            Duration::ZERO
+        } else {
+            K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT
+        };
+        loop {
+            let remaining = deadline.at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || remaining < min_early_get_timeout {
+                return None;
+            }
+            let check_timeout = remaining.min(K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT);
+            let clamped = check_timeout < K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT;
+            budget.early_gets += 1;
+            let check = self
+                .authoritative_delete_check(pod_name, expected_pod_uid, check_timeout)
+                .await;
+            let inconclusive = matches!(
+                check,
+                AuthoritativeDeleteCheck::ReadError(_) | AuthoritativeDeleteCheck::TimedOut
+            );
+            let remaining_after = deadline.at.saturating_duration_since(Instant::now());
+            if inconclusive
+                && budget.inconclusive_retries < K8S_BLOCKING_DELETE_MAX_INCONCLUSIVE_RETRIES
+                && budget.early_gets < K8S_BLOCKING_DELETE_MAX_EARLY_GETS
+                && remaining_after
+                    >= K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF
+                        + K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT
+            {
+                budget.inconclusive_retries += 1;
+                sleep(K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF).await;
+                if deadline.at.saturating_duration_since(Instant::now())
+                    >= K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT
+                {
+                    continue;
+                }
+                return None;
+            }
+            return Some((check, clamped));
+        }
+    }
+
     async fn confirm_accepted_pod_delete(
         &self,
         pod_name: &str,
         expected_pod_uid: Option<&str>,
         stale_uid_before_delete: Option<String>,
-        deadline: Instant,
+        deadline: ConfirmationDeadline,
         mut initial_state: pod_reflector::InitialPodCacheState,
+        budget: &mut ConfirmationGetBudget,
     ) -> Result<DetailedBlockingDeleteOutcome, K8sBlockingDeleteError> {
         let mut ignored_uids: Vec<String> = stale_uid_before_delete.into_iter().collect();
         let mut deadline_check = None;
@@ -459,104 +566,84 @@ impl KubernetesSubstrate {
                 pod_name,
                 expected_pod_uid,
                 &ignored_uids,
-                deadline,
+                deadline.at,
                 initial_state,
             )
             .await;
 
-            match reflector_absence {
-                pod_reflector::ReflectorAbsence::ReplacedUid(observed_uid) => {
-                    match self
-                        .authoritative_delete_check(pod_name, expected_pod_uid)
-                        .await
-                    {
-                        AuthoritativeDeleteCheck::Deleted => {
-                            return Ok(Public(K8sBlockingDeleteOutcome::Deleted));
-                        }
-                        AuthoritativeDeleteCheck::ReplacedUid => return Ok(ReplacedAfterDelete),
-                        AuthoritativeDeleteCheck::StillPresent => {
-                            // Authoritative GET shows `expected_pod_uid` is still
-                            // terminating, so `observed_uid` in the reflector store
-                            // is a stale cached predecessor. Ignore that UID and
-                            // keep watching the reflector for the remaining budget.
-                            if !ignored_uids.iter().any(|uid| uid == &observed_uid) {
-                                ignored_uids.push(observed_uid);
-                            }
-                            if Instant::now() < deadline {
-                                initial_state = pod_reflector::InitialPodCacheState::IgnoredPresent;
-                                continue;
-                            }
-                            deadline_check = Some(AuthoritativeDeleteCheck::StillPresent);
-                        }
-                        check @ (AuthoritativeDeleteCheck::ReadError(_)
-                        | AuthoritativeDeleteCheck::TimedOut) => {
-                            if Instant::now() < deadline {
-                                tokio::time::sleep_until(deadline).await;
-                            } else {
-                                deadline_check = Some(check);
-                            }
-                        }
-                    }
-                    break;
-                }
-                pod_reflector::ReflectorAbsence::IgnoredCleared => {
-                    match self
-                        .authoritative_delete_check(pod_name, expected_pod_uid)
-                        .await
-                    {
-                        AuthoritativeDeleteCheck::Deleted => {
-                            return Ok(Public(K8sBlockingDeleteOutcome::Deleted));
-                        }
-                        AuthoritativeDeleteCheck::ReplacedUid => return Ok(ReplacedAfterDelete),
-                        AuthoritativeDeleteCheck::StillPresent => {
-                            // Only the stale predecessor cleared so far and
-                            // `expected_pod_uid` is still terminating; resume
-                            // watching the reflector until `Apply(expected)` ->
-                            // `Delete(expected)` or `deadline`.
-                            if Instant::now() < deadline {
-                                initial_state = pod_reflector::InitialPodCacheState::Uncached;
-                                continue;
-                            }
-                            deadline_check = Some(AuthoritativeDeleteCheck::StillPresent);
-                        }
-                        check @ (AuthoritativeDeleteCheck::ReadError(_)
-                        | AuthoritativeDeleteCheck::TimedOut) => {
-                            if Instant::now() < deadline {
-                                tokio::time::sleep_until(deadline).await;
-                            } else {
-                                deadline_check = Some(check);
-                            }
-                        }
-                    }
-                    break;
-                }
-                pod_reflector::ReflectorAbsence::Absent => {
-                    match self
-                        .authoritative_delete_check(pod_name, expected_pod_uid)
-                        .await
-                    {
-                        AuthoritativeDeleteCheck::Deleted => {
-                            return Ok(Public(K8sBlockingDeleteOutcome::Deleted));
-                        }
-                        AuthoritativeDeleteCheck::ReplacedUid => return Ok(ReplacedAfterDelete),
-                        check @ (AuthoritativeDeleteCheck::StillPresent
-                        | AuthoritativeDeleteCheck::ReadError(_)
-                        | AuthoritativeDeleteCheck::TimedOut) => {
-                            // If the reflector store reported absence before the
-                            // authoritative GET sees finalization complete,
-                            // preserve the caller's remaining budget and let the
-                            // deadline GET make the final decision.
-                            if Instant::now() < deadline {
-                                tokio::time::sleep_until(deadline).await;
-                            } else {
-                                deadline_check = Some(check);
-                            }
-                        }
-                    }
-                    break;
-                }
-                pod_reflector::ReflectorAbsence::Pending => break,
+            if matches!(reflector_absence, pod_reflector::ReflectorAbsence::Pending) {
+                break;
             }
+            if budget.early_gets >= K8S_BLOCKING_DELETE_MAX_EARLY_GETS {
+                if Instant::now() < deadline.at {
+                    tokio::time::sleep_until(deadline.at).await;
+                }
+                break;
+            }
+            let Some((check, clamped)) = self
+                .early_authoritative_delete_check(pod_name, expected_pod_uid, deadline, budget)
+                .await
+            else {
+                if Instant::now() < deadline.at {
+                    tokio::time::sleep_until(deadline.at).await;
+                }
+                break;
+            };
+
+            match check {
+                AuthoritativeDeleteCheck::Deleted => {
+                    return Ok(Public(K8sBlockingDeleteOutcome::Deleted));
+                }
+                AuthoritativeDeleteCheck::ReplacedUid => return Ok(ReplacedAfterDelete),
+                AuthoritativeDeleteCheck::StillPresent => match reflector_absence {
+                    pod_reflector::ReflectorAbsence::ReplacedUid(observed_uid) => {
+                        // Authoritative GET shows `expected_pod_uid` is still
+                        // terminating, so `observed_uid` in the reflector store
+                        // is a stale cached predecessor. Ignore that UID and
+                        // keep watching the reflector for the remaining budget.
+                        if !ignored_uids.iter().any(|uid| uid == &observed_uid) {
+                            ignored_uids.push(observed_uid);
+                        }
+                        if Instant::now() < deadline.at {
+                            initial_state = pod_reflector::InitialPodCacheState::IgnoredPresent;
+                            continue;
+                        }
+                        deadline_check = Some(AuthoritativeDeleteCheck::StillPresent);
+                    }
+                    pod_reflector::ReflectorAbsence::IgnoredCleared => {
+                        // Only the stale predecessor cleared so far and
+                        // `expected_pod_uid` is still terminating; resume
+                        // watching the reflector until `Apply(expected)` ->
+                        // `Delete(expected)` or `deadline`.
+                        if Instant::now() < deadline.at {
+                            initial_state = pod_reflector::InitialPodCacheState::Uncached;
+                            continue;
+                        }
+                        deadline_check = Some(AuthoritativeDeleteCheck::StillPresent);
+                    }
+                    pod_reflector::ReflectorAbsence::Absent => {
+                        // If the reflector store reported absence before the
+                        // authoritative GET sees finalization complete,
+                        // preserve the caller's remaining budget and let the
+                        // deadline GET make the final decision.
+                        if Instant::now() < deadline.at {
+                            tokio::time::sleep_until(deadline.at).await;
+                        } else {
+                            deadline_check = Some(AuthoritativeDeleteCheck::StillPresent);
+                        }
+                    }
+                    pod_reflector::ReflectorAbsence::Pending => unreachable!(),
+                },
+                check @ (AuthoritativeDeleteCheck::ReadError(_)
+                | AuthoritativeDeleteCheck::TimedOut) => {
+                    if Instant::now() < deadline.at {
+                        tokio::time::sleep_until(deadline.at).await;
+                    } else if !(clamped && matches!(check, AuthoritativeDeleteCheck::TimedOut)) {
+                        deadline_check = Some(check);
+                    }
+                }
+            }
+            break;
         }
 
         // Single authoritative GET at the deadline: covers reflector lag /
@@ -564,8 +651,12 @@ impl KubernetesSubstrate {
         let final_check = match deadline_check {
             Some(check) => check,
             None => {
-                self.authoritative_delete_check(pod_name, expected_pod_uid)
-                    .await
+                self.authoritative_delete_check(
+                    pod_name,
+                    expected_pod_uid,
+                    K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT,
+                )
+                .await
             }
         };
         match final_check {
@@ -675,13 +766,19 @@ impl KubernetesSubstrate {
     ) -> Result<bool, SubstrateError> {
         let base_dl = Instant::now() + self.k8s.k8s_blocking_delete_timeout;
         let dl = deadline.map_or(base_dl, |d| base_dl.min(d));
+        let caller_enforced = deadline.is_some_and(|d| {
+            d.saturating_duration_since(dl) < K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT
+        });
         let pre = Some((uid, None));
         let out = self
             .k8s_blocking_delete_sandbox_pod_until_detailed(
                 pod_name,
                 "projection_cleanup",
                 pre,
-                dl,
+                ConfirmationDeadline {
+                    at: dl,
+                    caller_enforced,
+                },
                 None,
             )
             .await;
@@ -1270,6 +1367,12 @@ type FenceDel = (
 );
 type RevHead<'a> = ((SandboxId, &'a str, i64), Option<SandboxLifecycle>);
 type RevokedDel<'a> = (RevHead<'a>, &'a SandboxPodView, Ts, RevOwn);
+#[cfg(test)]
+#[path = "delete/confirmation_tests.rs"]
+mod confirmation_tests;
+#[cfg(test)]
+#[path = "delete/harness_tests.rs"]
+mod harness;
 #[cfg(test)]
 #[path = "delete/tests.rs"]
 mod tests;
