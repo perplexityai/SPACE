@@ -15,6 +15,9 @@ use tonic::Status;
 const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY: usize = 32;
 const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Change notifications an update's watcher holds before it can no longer
+/// tell whether its template's was among them.
+const TEMPLATE_NETWORK_POLICY_CHANGES_CAPACITY: usize = 64;
 // GetTemplate can materialize artifacts under the server's request budget.
 // Reserve the normal connection allowance around it; lazy() does not invoke
 // that retry helper, so this bounds connection establishment and RPC together,
@@ -192,9 +195,53 @@ pub(crate) async fn fetch_template_default_network_policy(
     ))
 }
 
+/// Template Manager's current default for `template`, read from its
+/// settings without resolving a build. `None` from a Template Manager that
+/// predates the read or holds no settings for the template, which only
+/// GetTemplate answers.
+pub(crate) async fn read_template_default_network_policy(
+    templates: &dyn crate::template_resolver::TemplateResolver,
+    template: &str,
+) -> Result<Option<EffectiveNetworkPolicy>, Status> {
+    let mut request = tonic::Request::new(
+        pplx_space_template_mgr_client::proto::GetTemplateNetworkPolicyRequest {
+            template: template.to_string(),
+        },
+    );
+    pplx_space_common_grpc::ExpectedGrpcStatus::new(tonic::Code::Unimplemented).mark(&mut request);
+    let response = match templates.get_template_network_policy(request).await {
+        Ok(response) => response.into_inner(),
+        Err(status)
+            if matches!(
+                status.code(),
+                tonic::Code::Unimplemented | tonic::Code::NotFound
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(Status::internal(format!(
+                "template-manager GetTemplateNetworkPolicy({template}) failed: {error}"
+            )));
+        }
+    };
+    template_network_policy_from_proto(
+        response.network_policy.as_ref(),
+        response.network_policy_generation,
+        response.network_policy_authority,
+    )?
+    .ok_or_else(|| {
+        Status::internal(format!(
+            "template-manager GetTemplateNetworkPolicy({template}) returned no network policy"
+        ))
+    })
+    .map(Some)
+}
+
 #[derive(Clone)]
 pub(crate) struct TemplateNetworkPolicyCache {
     inner: Arc<tokio::sync::Mutex<TemplateNetworkPolicyCacheState>>,
+    changes: tokio::sync::broadcast::Sender<String>,
     fetch_slots: Arc<tokio::sync::Semaphore>,
     shutdown_token: tokio_util::sync::CancellationToken,
     task_tracker: tokio_util::task::TaskTracker,
@@ -235,6 +282,7 @@ impl TemplateNetworkPolicyCache {
     ) -> Self {
         Self {
             inner: Arc::default(),
+            changes: tokio::sync::broadcast::channel(TEMPLATE_NETWORK_POLICY_CHANGES_CAPACITY).0,
             fetch_slots: Arc::new(tokio::sync::Semaphore::new(
                 TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY,
             )),
@@ -259,8 +307,10 @@ impl TemplateNetworkPolicyCache {
 
     /// Create/Adopt may lead the owner's independently reconciled Cluster policy.
     /// Refuse admission until the owner meets the hint instead of installing it.
-    /// An inheriting caller gets the owner's policy it was checked against,
-    /// which may be newer than the hint.
+    /// The hint is checked against the policy Template Manager serves now,
+    /// read without the cache or a build; a Template Manager without that
+    /// read is asked through the cache. An inheriting caller gets the owner's
+    /// policy it was checked against, which may be newer than the hint.
     pub(crate) async fn require_hint(
         &self,
         template: &str,
@@ -270,7 +320,10 @@ impl TemplateNetworkPolicyCache {
         if !inherits_template {
             return Ok(None);
         }
-        let policy = self.get_or_fetch(template).await?;
+        let policy = match self.read_current(template).await? {
+            Some(policy) => policy,
+            None => self.get_or_fetch(template).await?,
+        };
         let result = require_template_policy_hint(&policy, hint);
         if result.is_err() {
             // A failed precondition must not pin a stale cache entry until TTL.
@@ -279,6 +332,44 @@ impl TemplateNetworkPolicyCache {
         result
             .map(|()| Some(policy))
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
+    }
+
+    /// [`read_template_default_network_policy`] within the wait. Errors carry
+    /// the template-policy dependency marker.
+    async fn read_current(&self, template: &str) -> Result<Option<EffectiveNetworkPolicy>, Status> {
+        use crate::metrics::reconcile::{NetworkPolicyWaitOutcome, NetworkPolicyWaitPath};
+        let mut observation = crate::metrics::reconcile::network_policy_wait();
+        observation.set_path(NetworkPolicyWaitPath::Read);
+        let result = tokio::time::timeout(
+            TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT,
+            read_template_default_network_policy(self.templates.as_ref(), template),
+        )
+        .await;
+        observation.finish(match &result {
+            Ok(Ok(_)) => NetworkPolicyWaitOutcome::Success,
+            Ok(Err(_)) => NetworkPolicyWaitOutcome::Error,
+            Err(_) => NetworkPolicyWaitOutcome::Timeout,
+        });
+        result
+            .unwrap_or_else(|_| {
+                tracing::warn!(template, "template policy read timed out");
+                Err(Status::deadline_exceeded("template policy read timed out"))
+            })
+            .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
+    }
+
+    /// Change notifications from now on, so an update can tell whether the
+    /// default it checked was replaced while it waited.
+    pub(crate) fn watch_changes(&self) -> TemplatePolicyChanges {
+        TemplatePolicyChanges(self.changes.subscribe())
+    }
+
+    /// Template Manager changed `template`'s default: tell watching updates
+    /// and drop the cached copy.
+    pub(crate) async fn template_changed(&self, template: &str) {
+        // Without a watcher the send has no receiver, which is fine.
+        let _unwatched = self.changes.send(template.to_string());
+        self.invalidate(template).await;
     }
 
     pub(super) async fn get_or_fetch_with<F, Fut>(
@@ -475,6 +566,25 @@ impl TemplateNetworkPolicyCache {
             },
         );
         Ok(policy)
+    }
+}
+
+/// Change notifications since [`TemplateNetworkPolicyCache::watch_changes`].
+pub(crate) struct TemplatePolicyChanges(tokio::sync::broadcast::Receiver<String>);
+
+impl TemplatePolicyChanges {
+    /// Whether a change notification for `template` arrived. A watcher that
+    /// fell too far behind to tell answers yes. It never waits.
+    pub(crate) fn changed(&mut self, template: &str) -> bool {
+        use tokio::sync::broadcast::error::TryRecvError;
+        loop {
+            match self.0.try_recv() {
+                Ok(changed) if changed == template => return true,
+                Ok(_) => {}
+                Err(TryRecvError::Lagged(_)) => return true,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return false,
+            }
+        }
     }
 }
 
