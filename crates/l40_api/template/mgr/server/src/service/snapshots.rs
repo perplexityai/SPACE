@@ -46,6 +46,7 @@ fn base_snapshot_start_request(
         suspend_restore_storage_uri: None,
         suspend_restore_source_node: None,
         route_identity: None,
+        memory_declared: false,
     }
 }
 

@@ -31,6 +31,7 @@ pub(super) struct WakeStartConfig {
     pub(super) operation_activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub(super) vcpu: Option<u32>,
     pub(super) memory_mib: Option<u32>,
+    pub(super) memory_declared: bool,
     pub(super) network_context: WakeNetworkContext,
     /// Target lifecycle for the wake. Defaults to `SandboxState::Started`
     /// (back-compat for every existing caller). The cluster-controller's
@@ -74,6 +75,7 @@ impl Default for WakeStartConfig {
             operation_activation_attempt_id: None,
             vcpu: None,
             memory_mib: None,
+            memory_declared: false,
             network_context: WakeNetworkContext::Unspecified,
             target_state: SandboxState::Started,
             suspend_restore_storage_uri: None,

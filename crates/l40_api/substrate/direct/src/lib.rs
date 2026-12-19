@@ -4790,6 +4790,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: Some(start_route_identity.clone()),
+                memory_declared: false,
             })
             .await;
         let start_response = match start_result {
@@ -4947,6 +4948,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 suspend_restore_storage_uri: None,
                 suspend_restore_source_node: None,
                 route_identity: Some(route_identity),
+                memory_declared: false,
             })
             .await
             .map_err(|err| SubstrateError::Failed {

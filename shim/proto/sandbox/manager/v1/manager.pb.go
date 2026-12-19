@@ -3264,8 +3264,12 @@ type StartRequest struct {
 	// with it. A sandbox-manager that predates this field only resumes memory
 	// for a `suspend` checkpoint, so it refuses `suspend-cold-boot`.
 	ColdBootTargetEnvironment *string `protobuf:"bytes,21,opt,name=cold_boot_target_environment,json=coldBootTargetEnvironment,proto3,oneof" json:"cold_boot_target_environment,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// True when `memory_mib` is the caller's own request, not a template, pool
+	// or default shape. Only a declared size can be refused for exceeding the
+	// node's guest memory policy; anything else is clamped as before.
+	MemoryDeclared bool `protobuf:"varint,22,opt,name=memory_declared,json=memoryDeclared,proto3" json:"memory_declared,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StartRequest) Reset() {
@@ -3415,6 +3419,13 @@ func (x *StartRequest) GetColdBootTargetEnvironment() string {
 		return *x.ColdBootTargetEnvironment
 	}
 	return ""
+}
+
+func (x *StartRequest) GetMemoryDeclared() bool {
+	if x != nil {
+		return x.MemoryDeclared
+	}
+	return false
 }
 
 type StartResponse struct {
@@ -5975,8 +5986,10 @@ type WakeStartContext struct {
 	// Required with `target_state = STOPPED`; see
 	// `StartRequest.expected_local_artifact_id`, which this is forwarded to.
 	ExpectedLocalArtifactId *string `protobuf:"bytes,14,opt,name=expected_local_artifact_id,json=expectedLocalArtifactId,proto3,oneof" json:"expected_local_artifact_id,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Same contract as StartRequest.memory_declared.
+	MemoryDeclared bool `protobuf:"varint,15,opt,name=memory_declared,json=memoryDeclared,proto3" json:"memory_declared,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *WakeStartContext) Reset() {
@@ -6077,6 +6090,13 @@ func (x *WakeStartContext) GetExpectedLocalArtifactId() string {
 		return *x.ExpectedLocalArtifactId
 	}
 	return ""
+}
+
+func (x *WakeStartContext) GetMemoryDeclared() bool {
+	if x != nil {
+		return x.MemoryDeclared
+	}
+	return false
 }
 
 type WakeResponse struct {
@@ -14315,7 +14335,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\t_log_pathB\x11\n" +
 	"\x0f_vsock_uds_pathB\x11\n" +
 	"\x0f_route_identityB\x12\n" +
-	"\x10_effective_shape\"\xc3\n" +
+	"\x10_effective_shape\"\xec\n" +
 	"\n" +
 	"\fStartRequest\x12\x1d\n" +
 	"\n" +
@@ -14341,7 +14361,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x19activation_auto_lifecycle\x18\x13 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\n" +
 	"R\x17activationAutoLifecycle\x88\x01\x01\x12@\n" +
 	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\vR\x17expectedLocalArtifactId\x88\x01\x01\x12D\n" +
-	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\fR\x19coldBootTargetEnvironment\x88\x01\x01B\a\n" +
+	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\fR\x19coldBootTargetEnvironment\x88\x01\x01\x12'\n" +
+	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclaredB\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_checkpointB\r\n" +
@@ -14644,7 +14665,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12target_environment\x18\x02 \x01(\tR\x11targetEnvironment\x12[\n" +
 	"\rauthorization\x18\x03 \x01(\v25.space.sandbox.manager.v1.RuntimeUpgradeAuthorizationR\rauthorization\x12D\n" +
 	"\x1ccheckpoint_local_artifact_id\x18\x04 \x01(\tH\x00R\x19checkpointLocalArtifactId\x88\x01\x01B\x1f\n" +
-	"\x1d_checkpoint_local_artifact_id\"\x98\a\n" +
+	"\x1d_checkpoint_local_artifact_id\"\xc1\a\n" +
 	"\x10WakeStartContext\x12\x17\n" +
 	"\x04vcpu\x18\x01 \x01(\rH\x00R\x04vcpu\x88\x01\x01\x12\"\n" +
 	"\n" +
@@ -14658,7 +14679,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x1foperation_activation_attempt_id\x18\v \x01(\tH\x06R\x1coperationActivationAttemptId\x88\x01\x01\x12n\n" +
 	"\x19activation_auto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\aR\x17activationAutoLifecycle\x88\x01\x01\x12G\n" +
 	"\x1dexpected_execution_generation\x18\r \x01(\x03H\bR\x1bexpectedExecutionGeneration\x88\x01\x01\x12@\n" +
-	"\x1aexpected_local_artifact_id\x18\x0e \x01(\tH\tR\x17expectedLocalArtifactId\x88\x01\x01B\a\n" +
+	"\x1aexpected_local_artifact_id\x18\x0e \x01(\tH\tR\x17expectedLocalArtifactId\x88\x01\x01\x12'\n" +
+	"\x0fmemory_declared\x18\x0f \x01(\bR\x0ememoryDeclaredB\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_netns_pathB\x1e\n" +

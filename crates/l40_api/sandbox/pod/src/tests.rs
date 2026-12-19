@@ -519,6 +519,7 @@ fn test_runtime<'a>(
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        memory_declared: false,
     }
 }
 
@@ -2749,6 +2750,7 @@ fn placement_test_runtime<'a>(
         runtime_kind: None,
         gvisor: None,
         gpu: None,
+        memory_declared: false,
     }
 }
 

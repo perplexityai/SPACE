@@ -986,6 +986,7 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
             volume_encryption: false,
             node_pool: Some(&node_pool),
             client_id: None,
+            memory_declared: false,
         })
         .await;
     let error = match result {
@@ -3172,6 +3173,7 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
             volume_encryption: false,
             node_pool: None,
             client_id: None,
+            memory_declared: false,
         })
         .await;
 
@@ -3252,6 +3254,7 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
             volume_encryption: false,
             node_pool: None,
             client_id: None,
+            memory_declared: false,
         })
         .await;
 
@@ -3328,6 +3331,7 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
             volume_encryption: false,
             node_pool: None,
             client_id: None,
+            memory_declared: false,
         })
         .await?;
 
@@ -4886,6 +4890,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             volume_encryption: false,
             node_pool: None,
             client_id: None,
+            memory_declared: false,
         };
         let outcome = substrate.create_execution(req).await?;
         let placed = outcome.active_node_id.expect("node");

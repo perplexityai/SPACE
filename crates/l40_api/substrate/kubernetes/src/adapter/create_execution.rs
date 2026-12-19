@@ -313,7 +313,7 @@ impl KubernetesSubstrate {
             traceparent: pplx_space_observability::trace_propagation::current_traceparent(),
             environment,
         };
-        let runtime = cold_metadata.runtime_metadata(request.resources);
+        let runtime = cold_metadata.runtime_metadata(request.resources, request.memory_declared);
         let restore_source_sandbox_id: String;
         let pod_request = match fork_restore {
             Some((restore, storage_uri)) => {
