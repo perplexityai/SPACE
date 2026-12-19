@@ -123,9 +123,13 @@ pub(super) fn network_lease_from_record(record: &SlotRecord) -> Option<NetworkLe
     })
 }
 
+/// Waits for `socket_path` to accept a connection. `process_exited` reports
+/// whether the process expected to bind it is gone, so a dead process fails
+/// the wait at once instead of after `timeout`.
 pub(super) async fn wait_for_unix_socket_accepting(
     socket_path: &str,
     timeout: std::time::Duration,
+    mut process_exited: impl FnMut() -> bool,
 ) -> Result<(), Status> {
     let started_at = tokio::time::Instant::now();
     let deadline = started_at + timeout;
@@ -143,6 +147,11 @@ pub(super) async fn wait_for_unix_socket_accepting(
         match tokio::net::UnixStream::connect(socket_path).await {
             Ok(_) => return Ok(()),
             Err(error) => {
+                if process_exited() {
+                    return Err(Status::unavailable(format!(
+                        "process exited before unix socket {socket_path} accepted connections: {error}"
+                    )));
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(Status::deadline_exceeded(format!(
                         "unix socket {socket_path} did not accept connections within {}ms: {error}",
@@ -176,3 +185,6 @@ pub(super) fn node_peer_authorizer() -> UdsPeerAuthorizer {
         ],
     )
 }
+
+#[cfg(test)]
+mod tests;

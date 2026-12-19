@@ -821,11 +821,27 @@ impl NodeManagerService {
                     .then(|| args.get(1).map(String::as_str))
                     .flatten()
             }) {
-                wait_for_unix_socket_accepting(socket_path, std::time::Duration::from_secs(1))
-                    .await
-                    .inspect_err(|error| {
-                        emit_launch_failed(typed_sandbox_id, &req.program, error.message());
-                    })?;
+                // A pinned handle sees the exit even if the PID is reused. A
+                // process that is already gone has exited; any other failure
+                // to pin it leaves only the deadline.
+                let (spaced_host, already_gone) = match launch::ProcessHandle::open(pid) {
+                    Ok(handle) => (Some(handle), false),
+                    Err(error) => (None, error.is_not_found()),
+                };
+                let exited = move || {
+                    spaced_host
+                        .as_ref()
+                        .map_or(already_gone, |handle| handle.has_exited().unwrap_or(false))
+                };
+                wait_for_unix_socket_accepting(
+                    socket_path,
+                    std::time::Duration::from_secs(1),
+                    exited,
+                )
+                .await
+                .inspect_err(|error| {
+                    emit_launch_failed(typed_sandbox_id, &req.program, error.message());
+                })?;
             } else {
                 emit_launch_failed(
                     typed_sandbox_id,
