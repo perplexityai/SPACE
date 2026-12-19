@@ -11,7 +11,7 @@ use pplx_space_public_api::{
 use time::OffsetDateTime;
 
 use crate::binding::{Binding, OpenShellSandboxId};
-use crate::space_api::{SpaceApi, SpaceApiError};
+use crate::space_api::{AcceptedDelete, SpaceApi, SpaceApiError};
 
 /// A binding for `sandbox_id` named `agent-box` in workspace `team-a`,
 /// created from the template `seed`.
@@ -489,7 +489,7 @@ impl SpaceApi for FakeSpace {
         &self,
         key: &IdempotencyKey,
         id: PublicSandboxId,
-    ) -> Result<Option<SandboxOperationResponse>, SpaceApiError> {
+    ) -> Result<Option<AcceptedDelete>, SpaceApiError> {
         let mut state = self.state();
         state.check_available()?;
         state.mutations.push(Mutation::Delete {
@@ -498,7 +498,12 @@ impl SpaceApi for FakeSpace {
         });
         let fingerprint = format!("delete {id}");
         if let Some(replayed) = state.replay(key, &fingerprint) {
-            return replayed.map(Some);
+            return replayed.map(|response| {
+                Some(AcceptedDelete {
+                    response,
+                    replayed: true,
+                })
+            });
         }
         let held_create = state
             .held_creates
@@ -550,7 +555,10 @@ impl SpaceApi for FakeSpace {
         state
             .replays
             .insert(key.as_str().to_owned(), (fingerprint, response.clone()));
-        Ok(Some(response))
+        Ok(Some(AcceptedDelete {
+            response,
+            replayed: false,
+        }))
     }
 
     async fn get_operation(&self, id: OperationId) -> Result<PublicOperationRecord, SpaceApiError> {

@@ -90,8 +90,17 @@ async fn control_plane() -> (HttpSpaceApi, Recorder) {
             })
             .delete(
                 move |State(recorder): State<Recorder>, headers: HeaderMap| async move {
+                    let mut response_headers = HeaderMap::new();
+                    if recorder.lock().unwrap().idempotency_key.as_deref()
+                        == headers
+                            .get("idempotency-key")
+                            .and_then(|value| value.to_str().ok())
+                    {
+                        response_headers
+                            .insert("idempotency-replayed", HeaderValue::from_static("true"));
+                    }
                     record(&recorder, &headers, None, None);
-                    (StatusCode::ACCEPTED, Json(accepted))
+                    (StatusCode::ACCEPTED, response_headers, Json(accepted))
                 },
             ),
         );
@@ -141,13 +150,19 @@ async fn create_sends_the_token_key_and_request_and_reads_the_accepted_operation
 }
 
 #[tokio::test]
-async fn delete_sends_the_idempotency_key() {
+async fn delete_sends_the_idempotency_key_and_distinguishes_a_replay() {
     let (api, recorder) = control_plane().await;
     let key = IdempotencyKey::parse("openshell-delete-sb-1").unwrap();
 
     let accepted = api.delete_sandbox(&key, sandbox_id("001")).await.unwrap();
 
-    assert!(accepted.is_some());
+    assert!(!accepted.unwrap().replayed);
+    let replay = api
+        .delete_sandbox(&key, sandbox_id("001"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(replay.replayed);
     let seen = recorder.lock().unwrap().clone();
     assert_eq!(
         seen.idempotency_key.as_deref(),

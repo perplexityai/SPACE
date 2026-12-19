@@ -79,6 +79,13 @@ impl SpaceApiError {
     }
 }
 
+/// A retained delete does not spend a fresh attempt in the caller's retry budget.
+#[derive(Debug)]
+pub struct AcceptedDelete {
+    pub response: SandboxOperationResponse,
+    pub replayed: bool,
+}
+
 /// Sandbox lifecycle calls on the SPACE native API.
 ///
 /// Every mutation takes the idempotency key SPACE deduplicates on: repeating a
@@ -112,7 +119,7 @@ pub trait SpaceApi: fmt::Debug + Send + Sync + 'static {
         &self,
         key: &IdempotencyKey,
         id: PublicSandboxId,
-    ) -> Result<Option<SandboxOperationResponse>, SpaceApiError>;
+    ) -> Result<Option<AcceptedDelete>, SpaceApiError>;
 
     /// Reads the progress of an accepted operation.
     async fn get_operation(&self, id: OperationId) -> Result<PublicOperationRecord, SpaceApiError>;
@@ -204,11 +211,22 @@ impl HttpSpaceApi {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, SpaceApiError> {
+        Self::decode(Self::exchange(request).await?).await
+    }
+
+    async fn exchange(
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, SpaceApiError> {
         // reqwest errors print the request URL, which may carry a credential.
-        let response = request
+        request
             .send()
             .await
-            .map_err(|error| SpaceApiError::Transport(error.without_url()))?;
+            .map_err(|error| SpaceApiError::Transport(error.without_url()))
+    }
+
+    async fn decode<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+    ) -> Result<T, SpaceApiError> {
         let status = response.status();
         // A body that stops arriving is a failed exchange, like one that fails
         // before the status line. Only a body that arrived and is not what
@@ -300,13 +318,20 @@ impl SpaceApi for HttpSpaceApi {
         &self,
         key: &IdempotencyKey,
         id: PublicSandboxId,
-    ) -> Result<Option<SandboxOperationResponse>, SpaceApiError> {
+    ) -> Result<Option<AcceptedDelete>, SpaceApiError> {
         let url = self.url(&["v1", "sandboxes", &id.to_string()]);
         let http = self
             .http
             .request(Method::DELETE, url)
             .header(IDEMPOTENCY_KEY_HEADER, key.as_str());
-        absent_as_none(self.send(http).await)
+        let response = Self::exchange(http).await?;
+        // Older control planes omit the header. Keep their conservative budget.
+        let replayed = response
+            .headers()
+            .get("idempotency-replayed")
+            .is_some_and(|v| v == "true");
+        Ok(absent_as_none(Self::decode(response).await)?
+            .map(|response| AcceptedDelete { response, replayed }))
     }
 
     async fn get_operation(&self, id: OperationId) -> Result<PublicOperationRecord, SpaceApiError> {
