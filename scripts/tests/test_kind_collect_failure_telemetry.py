@@ -1,11 +1,14 @@
-"""Which sandboxes the Kind failure-telemetry collector exports for a failed scenario.
+"""What the Kind failure-telemetry collector exports for a failed scenario.
 
-Never reaches a backend: these cases only read the typed smoke log.
+Never reaches a backend or a cluster: these cases read the typed smoke log,
+or answer for kubectl and Prometheus themselves.
 """
 
 import importlib.util
 import json
 import pathlib
+import subprocess
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "infra/space/kind/scripts/collect-failure-telemetry.py"
@@ -76,3 +79,84 @@ def test_each_failed_scenario_keeps_its_first_sandbox_under_the_cap():
     assert order[:2] == [many[0], WORKER]
     assert WORKER in order[: telemetry.MAX_SANDBOXES]
     assert sorted(order) == sorted({*many, WORKER, BUILD_VM})
+
+
+def collector_in(out):
+    return telemetry.Collector(out, since=1_000, until=1_600, deadline=time.monotonic() + 60)
+
+
+def test_pipeline_logs_keep_each_workload_and_only_a_restarted_ones_previous_container(
+    tmp_path, monkeypatch
+):
+    calls = []
+
+    def kubectl(command, **_):
+        calls.append(command)
+        workload = next(part for part in command if part.startswith("deploy/")).removeprefix("deploy/")
+        if "--previous" in command and workload == "prometheus":
+            return subprocess.CompletedProcess(command, 1, b"", b"previous terminated container not found")
+        return subprocess.CompletedProcess(command, 0, f"{workload} line\n".encode(), b"")
+
+    monkeypatch.setattr(telemetry.subprocess, "run", kubectl)
+    collector = collector_in(tmp_path)
+    collector.pipeline_logs()
+
+    assert collector.index["files"] == [
+        "pipeline/collector.log", "pipeline/collector-previous.log", "pipeline/prometheus.log",
+    ]
+    assert (tmp_path / "pipeline/collector-previous.log").read_bytes() == b"collector line\n"
+    # A workload that never restarted has no previous container: not an error.
+    assert collector.index["errors"] == []
+    assert all(
+        command[:6] == ["kubectl", "--context", telemetry.KIND_CONTEXT, "-n", "space-metrics", "logs"]
+        for command in calls
+    )
+
+
+def test_pipeline_logs_record_a_cluster_that_does_not_answer_and_go_on(tmp_path, monkeypatch):
+    def kubectl(command, **_):
+        if "deploy/collector" in command:
+            raise subprocess.TimeoutExpired(command, 20)
+        if "--previous" in command:
+            raise FileNotFoundError("kubectl")
+        return subprocess.CompletedProcess(command, 1, b"", b"namespaces \"space-metrics\" not found")
+
+    monkeypatch.setattr(telemetry.subprocess, "run", kubectl)
+    collector = collector_in(tmp_path)
+    collector.pipeline_logs()
+
+    assert collector.index["files"] == []
+    assert [error["what"] for error in collector.index["errors"]] == [
+        "collector logs", "collector-previous logs", "prometheus logs", "prometheus-previous logs",
+    ]
+    assert "not found" in collector.index["errors"][2]["detail"]
+
+
+def test_pipeline_metrics_keep_every_series_unsummed(tmp_path, monkeypatch):
+    refused = {
+        "metric": {"__name__": "prometheus_http_requests_total", "code": "400",
+                   "handler": "/api/v1/otlp/v1/metrics"},
+        "values": [[1_015, "1"]],
+    }
+
+    def prometheus(backend, path, params):
+        assert (backend, path) == ("prometheus", "/api/v1/query_range")
+        if "handler" in params["query"]:
+            return {"status": "success", "data": {"resultType": "matrix", "result": [refused]}}
+        if "otelcol" in params["query"]:
+            return None  # this read failed; the others are still kept
+        return {"status": "success", "data": {"resultType": "matrix", "result": []}}
+
+    collector = collector_in(tmp_path)
+    monkeypatch.setattr(collector, "get_json", prometheus)
+    collector.pipeline_metrics()
+
+    snapshot = json.loads((tmp_path / "pipeline/series.json").read_text())
+    assert snapshot["series"] == {"prometheus-samples": [], "prometheus-otlp-requests": [refused]}
+
+
+def test_pipeline_metrics_write_nothing_when_prometheus_does_not_answer(tmp_path, monkeypatch):
+    collector = collector_in(tmp_path)
+    monkeypatch.setattr(collector, "get_json", lambda *_: None)
+    collector.pipeline_metrics()
+    assert collector.index["files"] == []
