@@ -337,7 +337,7 @@ async fn terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_flo
         kube_status, pod_path, pod_reply, sandbox_pod, scripted_kube_client,
         substrate_with_inventory_caches_and_pool,
     };
-    use crate::wait_ready::PodProxyWaitTarget;
+    use crate::wait_ready::{PodIpWaitOutcome, PodProxyWaitTarget, PreIpWaitOptions};
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     for remaining_ms in [150u64, 250u64] {
@@ -424,13 +424,16 @@ async fn terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_flo
             &target,
             deadline,
             None,
-            None,
+            PreIpWaitOptions::default(),
         );
         let ((), resolved) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(drv, wait) })
                 .await
                 .expect("readiness regression test timed out");
-        assert_eq!(resolved?, None, "remaining_ms={remaining_ms}");
+        assert!(
+            matches!(resolved?, PodIpWaitOutcome::TimedOut),
+            "remaining_ms={remaining_ms}"
+        );
         assert_eq!(
             deleted.load(Ordering::SeqCst),
             1,
