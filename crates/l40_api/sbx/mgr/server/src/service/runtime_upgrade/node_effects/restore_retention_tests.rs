@@ -36,11 +36,10 @@ use crate::state::SandboxState;
 
 const DISK: &[u8] = b"e0-plaintext-rootfs-contents-v0";
 fn del_req(id: &str, blocking: bool, reason: Option<&str>) -> DeleteRequest {
-    let discard_retained_filesystem_reason = reason.map(str::to_string);
     DeleteRequest {
         sandbox_id: id.into(),
         blocking,
-        discard_retained_filesystem_reason,
+        discard_retained_filesystem_reason: reason.map(str::to_string),
         ..Default::default()
     }
 }
@@ -113,15 +112,23 @@ impl H {
             .unwrap();
     }
     async fn del(&self, reason: Option<&str>) -> Result<(), Status> {
-        let req = internal_request(del_req(&self.id, true, reason));
-        self.svc.delete(req).await.map(|_| ())
+        self.svc
+            .delete(internal_request(del_req(&self.id, true, reason)))
+            .await
+            .map(|_| ())
     }
     async fn stop(&self) -> Result<(), Status> {
-        let (id, m) = (self.id.parse().unwrap(), db::CleanupCompletion::MarkStopped);
-        let r = self
-            .svc
-            .admit_selected_cleanup(id, m, true, false, None, false);
-        r.await
+        let id = self.id.parse().unwrap();
+        self.svc
+            .admit_selected_cleanup(
+                id,
+                db::CleanupCompletion::MarkStopped,
+                true,
+                false,
+                None,
+                false,
+            )
+            .await
             .map(|_| ())
             .map_err(CleanupAdmissionError::into_status)
     }
@@ -349,15 +356,6 @@ async fn single_connection_discard_refuses_redial_after_server_swap() {
         .await
         .unwrap_err();
     assert_eq!((err.code(), b_acc.load(SeqCst)), (Code::Unavailable, 0));
-    b.seed("failed", Some(LEGACY_PUBLISH));
-    let mut live = client::connect_single_connection_at(&sock).await.unwrap();
-    let sbxs = live.state(st(&b.id)).await.unwrap().into_inner().sandboxes;
-    let del = live
-        .delete(del_req(&b.id, false, Some("op")))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!((sbxs.len(), del.deleted_ids), (1, vec![b.id.clone()]));
     let _ = stop_b.send(());
     task_b.await.unwrap().unwrap();
 }

@@ -927,32 +927,27 @@ fn inventory_keeps_a_quarantined_row_without_local_evidence() {
         )
     );
     assert_eq!(crate::db::test_fixtures::database_rows(&conn), before);
-    // The control: a stale row beside it is fenced and removed, while a Failed
-    // row carrying the restore-upgrade retention marker is also preserved.
+    // Control: a stale row is removed, while a retained Failed row is preserved.
     let (stale, retained_failed) = (SandboxId::new(), SandboxId::new());
     let rf_id = retained_failed.to_string();
-    crate::service::tests::service_tests::insert_test_sandbox(
-        &conn,
-        &stale.to_string(),
-        SandboxState::Failed,
-    );
-    crate::service::tests::service_tests::insert_test_sandbox(&conn, &rf_id, SandboxState::Failed);
+    for id in [stale.to_string(), rf_id.clone()] {
+        crate::service::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Failed);
+    }
+    let marker = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
     conn.execute(
         "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-        [
-            pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP,
-            &rf_id,
-        ],
+        [marker, &rf_id],
     )
     .unwrap();
     assert_eq!(reconcile(&conn).changed_ids(), vec![stale]);
     assert_eq!(*fenced.lock().unwrap(), vec![stale.to_string()]);
     let rf_row = crate::db::get_sandbox(&conn, &rf_id).unwrap().unwrap();
+    let expected = crate::db::InventoryStaleRowMutation::Deferred(
+        crate::db::InventoryOwnershipReason::LifecycleOwned,
+    );
     assert_eq!(
         crate::db::delete_sandbox_if_inventory_witness_matches(&conn, &rf_row).unwrap(),
-        crate::db::InventoryStaleRowMutation::Deferred(
-            crate::db::InventoryOwnershipReason::LifecycleOwned
-        )
+        expected
     );
 }
 

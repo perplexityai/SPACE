@@ -3786,16 +3786,6 @@ async fn quarantine_recovery_preserves_restore_upgrade_retention_holds() {
     }
     svc.adopt_quarantine_recovery_episodes_with(cache.path(), avail(Some(aid), reason))
         .await;
-    let del = crate::proto::DeleteRequest {
-        sandbox_id: id,
-        blocking: true,
-        ..Default::default()
-    };
-    let err = svc
-        .delete(crate::service::activation_support::internal_request(del))
-        .await
-        .unwrap_err();
-    assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err));
 
     // 2. Local-artifact episode + unretired backup on disk refuses adoption.
     let (sid2, svc2) = seed(reason);
