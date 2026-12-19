@@ -756,20 +756,6 @@ fn adopt_restoring_row_under_recovery_claim(
                 },
             );
         }
-        if crate::db::read::sandbox_view(&tx, canonical_id)
-            .retained_filesystem_failure_reason()
-            .map_err(
-                |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
-            )?
-            .is_some()
-        {
-            return Err(
-                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
-                    sandbox_id,
-                    context: "orphan quarantine recovery adoption",
-                },
-            );
-        }
     }
     if retrying_interrupted_restore {
         if meta.sandbox_id != canonical_id {
@@ -1166,40 +1152,6 @@ pub(super) fn codec_from_local_sidecar(sandbox: &crate::db::SandboxRow) -> &'sta
 }
 
 impl SandboxManagerService {
-    /// Check `snapshots_dir` on `artifact_io`; fail closed on a retained
-    /// restore-upgrade backup or an unreadable directory.
-    pub(super) async fn refuse_if_unretired_restore_upgrade_backup(
-        &self,
-        sandbox_id: SandboxId,
-        snapshots_dir: std::path::PathBuf,
-        context: &'static str,
-    ) -> Result<(), crate::snapshot_restore::RestoreError> {
-        use crate::snapshot_restore::RestoreError;
-        let io_err = |source| RestoreError::InspectRestoreUpgradeBackup {
-            sandbox_id,
-            context,
-            path: snapshots_dir.clone(),
-            source,
-        };
-        let probe_dir = snapshots_dir.clone();
-        let has = self
-            .blocking_artifact_io(move |_| {
-                Ok(super::eviction::has_unretired_restore_upgrade_backup(
-                    &probe_dir,
-                ))
-            })
-            .await
-            .map_err(|e| io_err(std::io::Error::other(e.message().to_owned())))?
-            .map_err(io_err)?;
-        if has {
-            return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                sandbox_id,
-                context,
-            });
-        }
-        Ok(())
-    }
-
     fn ensure_quarantine_recovery_claim_current(
         &self,
         claimed: Option<&crate::db::ClaimedQuarantineRecoveryCandidate>,
@@ -1524,18 +1476,6 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
-                if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
-                    return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                        sandbox_id,
-                        context: "orphan residue removal",
-                    });
-                }
-                self.refuse_if_unretired_restore_upgrade_backup(
-                    sandbox_id,
-                    self.cache_root().join(&canonical_id).join("snapshots"),
-                    "orphan residue removal",
-                )
-                .await?;
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
                     // This is intentionally whole-sandbox disposal, not partial
@@ -1546,29 +1486,6 @@ impl SandboxManagerService {
                             "connect node-manager for orphan cleanup {canonical_id}: {error}"
                         ))
                     })?;
-                    {
-                        let db = self.db_conn().map_err(|_| {
-                            crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
-                        })?;
-                        let view = crate::db::read::sandbox_view(&db, &canonical_id);
-                        if !view.quarantine().claim_is_current(recovery.claim).map_err(
-                            |source| RestoreError::ReadQuarantineRecoveryClaim { source },
-                        )? {
-                            return Err(RestoreError::QuarantineRecoveryClaimSuperseded {
-                                sandbox_id,
-                            });
-                        }
-                        if view
-                            .retained_filesystem_failure_reason()
-                            .map_err(|source| RestoreError::ReadSandboxRow { source })?
-                            .is_some()
-                        {
-                            return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                                sandbox_id,
-                                context: "orphan residue removal",
-                            });
-                        }
-                    }
                     super::cleanup_support::cleanup_sandbox_via_node(
                         &self.db,
                         &mut node,
@@ -1702,14 +1619,6 @@ impl SandboxManagerService {
                                 ))
                             })?,
                     );
-                    // Refuse before pulling if canonical `snapshots/` holds a
-                    // retained backup or can't be read; reclamation re-checks under fences.
-                    self.refuse_if_unretired_restore_upgrade_backup(
-                        sandbox_id,
-                        self.cache_root().join(&canonical_id).join("snapshots"),
-                        "canonical-root reclamation",
-                    )
-                    .await?;
                     tracing::info!(
                         sandbox_id = %canonical_id,
                         "staging the authoritative restore source before fenced canonical-root reclamation"
@@ -2213,14 +2122,6 @@ impl SandboxManagerService {
                     .await;
             _staging_guard = Some(staging_guard);
 
-            let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
-            self.refuse_if_unretired_restore_upgrade_backup(
-                sandbox_id,
-                std::path::PathBuf::from(&canonical_dir).join("snapshots"),
-                "canonical-root reclamation",
-            )
-            .await?;
-
             let attempt_is_current = {
                 let db = self.db_conn().map_err(|_| {
                     crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
@@ -2249,6 +2150,7 @@ impl SandboxManagerService {
                 reclaimable_published_remote_restore_source_at(&staged.sandbox_dir, sandbox_id)?;
             ensure_staged_restore_source(&restore_source, current_staged_source.as_ref())?;
 
+            let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             let current_source = reclaimable_published_remote_restore_source(sandbox_id).await?;
             if let Some(prepared) = preparation.as_ref() {
                 super::restore_preparation::require_current(&canonical_id, &prepared.claim)

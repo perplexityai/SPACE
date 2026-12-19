@@ -312,58 +312,6 @@ pub(crate) fn current_status_if_known(
     Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
 }
 
-/// Returns `Some(failure_reason)` when the row classifies as
-/// [`super::SandboxEraseSafety::RetainedFilesystemOnlyCopy`], decoding only
-/// `state`, `cleanup_state`, `cleanup_completion`, and `failure_reason`.
-pub(crate) fn retained_filesystem_failure_reason(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<Option<String>>> {
-    let Some((state, cleanup_state, cleanup_completion, failure_reason)) = conn
-        .query_row(
-            "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let status =
-        SandboxStatus::from_columns(&state, cleanup_state.as_deref()).ok_or_else(|| {
-            Error::from(rusqlite::Error::FromSqlConversionFailure(
-                0,
-                Type::Text,
-                format!("unknown sandbox status '{state}'").into(),
-            ))
-        })?;
-    let cleanup_completion = cleanup_completion
-        .as_deref()
-        .map(str::parse::<CleanupCompletion>)
-        .transpose()
-        .map_err(|_| {
-            Error::from(rusqlite::Error::FromSqlConversionFailure(
-                2,
-                Type::Text,
-                "unknown cleanup_completion".into(),
-            ))
-        })?;
-    if super::sandbox_erase_safety(status, cleanup_completion, failure_reason.as_deref())
-        == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy
-    {
-        Ok(Some(failure_reason))
-    } else {
-        Ok(None)
-    }
-}
-
 db_private_outside_tests! {
     /// The row's status, `None` without a row. Columns that name no status
     /// are a conversion error.

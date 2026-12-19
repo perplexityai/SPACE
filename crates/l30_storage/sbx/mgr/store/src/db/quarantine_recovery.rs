@@ -965,31 +965,41 @@ pub fn claim_quarantine_recovery_candidate(
     let current_epoch = now_epoch_i64()?;
     let deadlines = conn
         .query_row(
-            "SELECT next_action_after, claim_token, claim_expires_at, last_error
-         FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
+            "SELECT q.next_action_after, q.claim_token, q.claim_expires_at, q.last_error, s.failure_reason
+         FROM sandbox_quarantine_state q
+         LEFT JOIN sandboxes s ON s.id = q.sandbox_id
+         WHERE q.sandbox_id = ?1",
             [candidate.sandbox_id.to_string()],
             |row| {
+                let failure_reason = match row.get_ref(4)? {
+                    rusqlite::types::ValueRef::Null => Ok(None),
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .map(|text| Some(text.to_owned()))
+                        .map_err(|_| ()),
+                    _ => Err(()),
+                };
                 Ok((
                     row.get::<_, rusqlite::types::Value>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, rusqlite::types::Value>(2)?,
                     row.get::<_, rusqlite::types::Value>(3)?,
+                    failure_reason,
                 ))
             },
         )
         .optional()?;
-    let Some((next_action, previous_token, previous_expiry, last_error)) = deadlines else {
+    let Some((next_action, previous_token, previous_expiry, last_error, failure_reason)) =
+        deadlines
+    else {
         return Ok(None);
     };
-    // A stopped episode has no retry time, which reads as due. Refusing it here
+    let retained_or_malformed = match failure_reason {
+        Ok(reason) => super::suspend_evidence_requires_retention(reason.as_deref()),
+        Err(_) => true,
+    };
+    // A stopped or retained episode must not be claimed. Refusing it here
     // keeps the claim authoritative rather than trusting the scan.
-    if automatic_recovery_stopped(&last_error)
-        || super::sandboxes::retained_filesystem_failure_reason(
-            conn,
-            &candidate.sandbox_id.to_string(),
-        )?
-        .is_some()
-    {
+    if automatic_recovery_stopped(&last_error) || retained_or_malformed {
         return Ok(None);
     }
     // Only the run is cleared; `attempt_count` and the backoff advance as for
@@ -1518,10 +1528,6 @@ pub fn adopt_quarantine_cleanup_episode(
         fence.sandbox_guards("sandboxes.id"),
     );
     let tx = immediate_transaction(conn)?;
-    if super::sandboxes::retained_filesystem_failure_reason(&tx, &sandbox_id)?.is_some() {
-        tx.commit()?;
-        return Ok(QuarantineAdoptionOutcome::FenceChanged);
-    }
     let changed = {
         let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
             (":generation", &generation),

@@ -418,39 +418,6 @@ async fn restore_rootfs_policy_failure_is_permanent_not_a_retry_response() {
     assert!(provenance.storage_uri.is_none());
 }
 
-#[tokio::test]
-async fn cross_node_restore_backup_retention_is_permanent_and_inspection_io_is_retryable() {
-    let (sid, dir) = (SandboxId::new(), tempfile::tempdir().unwrap());
-    let svc = SandboxManagerService::for_test(crate::db::test_conn());
-    let snaps = dir.path().join("snapshots");
-    let backup = snaps.join(format!(
-        "{}{}",
-        crate::service::eviction::RESTORE_UPGRADE_BACKUP_PREFIX,
-        pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
-    ));
-    std::fs::create_dir_all(&backup).unwrap();
-    let e1 = svc
-        .refuse_if_unretired_restore_upgrade_backup(sid, snaps.clone(), "reclaim")
-        .await
-        .unwrap_err();
-    let st1 = SandboxManagerService::map_cross_node_restore_error(
-        e1,
-        "cross-node restore stage-in failed",
-    );
-    assert!(pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&st1));
-    std::fs::remove_dir_all(&snaps).unwrap();
-    std::fs::write(&snaps, b"not-a-dir").unwrap();
-    let e2 = svc
-        .refuse_if_unretired_restore_upgrade_backup(sid, snaps, "reclaim")
-        .await
-        .unwrap_err();
-    let st2 = SandboxManagerService::map_cross_node_restore_error(
-        e2,
-        "cross-node restore stage-in failed",
-    );
-    assert_eq!(st2.code(), tonic::Code::Unavailable);
-}
-
 async fn run_selected_remote_stage_for_test(
     cache_dir: &std::path::Path,
     sandbox_id: &str,

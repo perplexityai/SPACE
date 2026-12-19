@@ -1325,21 +1325,6 @@ impl SandboxManagerService {
                     ))
                     .into());
                 }
-                if ((target_state == SandboxState::Deleting && completion.deletes_row())
-                    || target_state == SandboxState::Stopping)
-                    && let Some(reason) = crate::db::read::sandbox_view(&db, &sandbox_id_string)
-                        .retained_filesystem_failure_reason()
-                        .map_err(|read_error| {
-                            Status::unavailable(format!(
-                                "inspect retained filesystem before unpersisted cleanup failed: {read_error}"
-                            ))
-                        })?
-                {
-                    return Err(CleanupAdmissionError::retained_row(
-                        sandbox_id,
-                        reason.as_deref(),
-                    ));
-                }
                 return Ok(CleanupAdmission::unpersisted(
                     sandbox_id,
                     None,
@@ -1401,7 +1386,6 @@ impl SandboxManagerService {
                 .into());
             }
         }
-        let mut cached_current_status = None;
         if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
                 .map_err(|error| {
@@ -1412,18 +1396,14 @@ impl SandboxManagerService {
                 .map(|row| (row.state, row.erase_safety(), row.failure_reason));
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
-                // copy, and it erases nothing else. Keep it restricted to
-                // terminal rows while pending quarantine cleanup settles.
+                // copy, and it erases nothing else.
                 if !matches!(
                     erase_safety,
                     Some((
-                        state,
+                        _,
                         crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
                         _
-                    )) if matches!(
-                        state.unowned(),
-                        Some(SandboxState::Failed | SandboxState::Quarantined)
-                    )
+                    ))
                 ) {
                     return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
                 }
@@ -1470,39 +1450,6 @@ impl SandboxManagerService {
                     }
                     Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {}
                 }
-            }
-        } else if target_state == SandboxState::Stopping {
-            let status = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .current_status()
-                .map_err(|error| {
-                    Status::internal(format!(
-                        "inspect sandbox status during stop admission failed: {error}"
-                    ))
-                })?
-                .and_then(Result::ok);
-            cached_current_status = Some(status);
-            if status.is_some_and(|status| {
-                matches!(
-                    status.unowned(),
-                    Some(SandboxState::Failed | SandboxState::Quarantined)
-                ) || status.is_cleanup_owned()
-            }) && let Some(reason) =
-                crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                    .retained_filesystem_failure_reason()
-                    .map_err(|error| {
-                        Status::internal(format!(
-                            "inspect retained filesystem during stop admission failed: {error}"
-                        ))
-                    })?
-            {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    "refusing stop: retained filesystem may be the only copy"
-                );
-                return Err(CleanupAdmissionError::retained_row(
-                    sandbox_id,
-                    reason.as_deref(),
-                ));
             }
         }
         let current_execution_generation =
@@ -1646,15 +1593,13 @@ impl SandboxManagerService {
         } else {
             None
         };
-        let superseded_state = match cached_current_status {
-            Some(status) => status,
-            None => crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+        let guest_flush = guest_flush.for_superseded_state(
+            crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .current_status()
                 .ok()
                 .flatten()
                 .and_then(Result::ok),
-        };
-        let guest_flush = guest_flush.for_superseded_state(superseded_state);
+        );
         match crate::db::update_state_superseding_activation_in_transaction(
             &transaction,
             &sandbox_id_string,
@@ -1667,10 +1612,9 @@ impl SandboxManagerService {
             Err(crate::db::SupersedeActivationError::StateWriteNotApplied(
                 crate::db::SandboxStateWriteNotApplied::Missing,
             )) => {
-                if mode.auto_lifecycle_delete_expectation().is_some() || discard_retained_filesystem
-                {
+                if mode.auto_lifecycle_delete_expectation().is_some() {
                     return Err(Status::unavailable(
-                        "sandbox disappeared during cleanup admission",
+                        "sandbox disappeared during auto-lifecycle delete admission",
                     )
                     .into());
                 }

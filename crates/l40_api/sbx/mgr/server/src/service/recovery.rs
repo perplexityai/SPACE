@@ -87,7 +87,7 @@ fn emit_quarantine_recovery_claim_not_acquired(
 
 /// Classify a failed orphan restore so the two terminal outcomes this path can
 /// reach are distinguishable from an ordinary deferral on a dashboard.
-pub(in crate::service) fn quarantine_recovery_no_progress_reason(
+fn quarantine_recovery_no_progress_reason(
     error: &crate::snapshot_restore::RestoreError,
 ) -> crate::db::QuarantineRecoveryNoProgressReason {
     // Exhaustive on purpose. This was a four-arm match over a catch-all, so 24 of
@@ -128,8 +128,7 @@ pub(in crate::service) fn quarantine_recovery_no_progress_reason(
         crate::snapshot_restore::RestoreError::CreateDirectory { .. }
         | crate::snapshot_restore::RestoreError::RemoveFile { .. }
         | crate::snapshot_restore::RestoreError::RemoveDirectory { .. }
-        | crate::snapshot_restore::RestoreError::RenamePath { .. }
-        | crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup { .. } => {
+        | crate::snapshot_restore::RestoreError::RenamePath { .. } => {
             crate::db::QuarantineRecoveryNoProgressReason::NodeFilesystemFailure
         }
         // The restore's own evidence disagreed with itself.
@@ -140,7 +139,6 @@ pub(in crate::service) fn quarantine_recovery_no_progress_reason(
         | crate::snapshot_restore::RestoreError::ArtifactSourceUriMismatch { .. }
         | crate::snapshot_restore::RestoreError::InvalidRecoveredSandboxRow { .. }
         | crate::snapshot_restore::RestoreError::RootfsPolicy(..)
-        | crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. }
         // Orphan recovery always restores a suspended checkpoint, so this one
         // is unreachable from here. It is still evidence disagreeing with
         // itself — the staged sidecar does not describe the artifact the
@@ -304,32 +302,6 @@ impl RecoveryPassWindow {
 /// pass are the same code path rather than two that are meant to agree.
 pub(crate) fn no_pass_probe() -> impl RecoveryPassProbe {
     |_| {}
-}
-
-#[derive(Debug, thiserror::Error)]
-enum AdoptionArtifactInspectionError {
-    #[error("unretired restore-upgrade backup retains quarantine")]
-    RetainedRestoreUpgradeBackup,
-    #[error("failed to inspect restore-upgrade backups: {0}")]
-    InspectRestoreUpgradeBackup(#[source] std::io::Error),
-    #[error(transparent)]
-    Canonical(#[from] suspend_snapshot_publication::CanonicalSuspendSnapshotRecoveryError),
-}
-
-impl AdoptionArtifactInspectionError {
-    const fn no_progress_reason(&self) -> crate::db::QuarantineRecoveryNoProgressReason {
-        match self {
-            Self::RetainedRestoreUpgradeBackup => {
-                crate::db::QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch
-            }
-            Self::InspectRestoreUpgradeBackup(_) => {
-                crate::db::QuarantineRecoveryNoProgressReason::NodeFilesystemFailure
-            }
-            Self::Canonical(_) => {
-                crate::db::QuarantineRecoveryNoProgressReason::LocalArtifactInspectionFailed
-            }
-        }
-    }
 }
 
 impl SandboxManagerService {
@@ -592,7 +564,7 @@ impl SandboxManagerService {
     ) -> Result<
         Result<
             suspend_snapshot_publication::ValidatedSuspendSnapshotArtifact,
-            AdoptionArtifactInspectionError,
+            suspend_snapshot_publication::CanonicalSuspendSnapshotRecoveryError,
         >,
         tokio::task::JoinError,
     > {
@@ -614,22 +586,9 @@ impl SandboxManagerService {
             .inspect_retained_sources(sources, &mut Default::default())
             .await;
         tokio::task::spawn_blocking(move || {
-            let snapshots_dir = cache_dir.join(sandbox_id.to_string()).join("snapshots");
-            match super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir) {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Err(AdoptionArtifactInspectionError::RetainedRestoreUpgradeBackup);
-                }
-                Err(error) => {
-                    return Err(
-                        AdoptionArtifactInspectionError::InspectRestoreUpgradeBackup(error),
-                    );
-                }
-            }
             suspend_snapshot_publication::validate_canonical_suspend_snapshot_for_recovery(
                 &cache_dir, sandbox_id, &verdicts,
             )
-            .map_err(AdoptionArtifactInspectionError::from)
         })
         .await
     }
@@ -1899,10 +1858,10 @@ impl SandboxManagerService {
                         "quarantine recovery retained after artifact inspection"
                     );
                     self.record_quarantine_recovery_no_progress(
-                        &claimed,
-                        error.no_progress_reason(),
-                    )
-                    .await;
+                            &claimed,
+                            crate::db::QuarantineRecoveryNoProgressReason::LocalArtifactInspectionFailed,
+                        )
+                        .await;
                     continue;
                 }
                 Err(error) => {

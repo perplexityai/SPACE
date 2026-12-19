@@ -1085,25 +1085,6 @@ impl SandboxManagerService {
                 );
                 Err(Status::failed_precondition(error.to_string()))
             }
-            Err(
-                error @ crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. },
-            ) => {
-                let observed_encrypted =
-                    super::recovery_cross_node::encrypted_from_staged_sidecar(sandbox_id);
-                cross_node_start.emit(observed_encrypted);
-                crate::metrics::snapshot::restore_failed(
-                    "cross_node",
-                    cross_node_codec_at_start,
-                    observed_encrypted,
-                    "stage",
-                    error.kind_label(),
-                    cross_node_started_at,
-                );
-                Err(Self::map_cross_node_restore_error(
-                    error,
-                    "cross-node restore stage-in failed",
-                ))
-            }
             Err(error @ crate::snapshot_restore::RestoreError::RestoreSourceUnordered(..)) => {
                 tracing::warn!(sandbox_id, %error, "cross-node restore refused");
                 let observed_encrypted =
@@ -1137,10 +1118,16 @@ impl SandboxManagerService {
                     error.stage_error_kind(),
                     cross_node_started_at,
                 );
-                Err(Self::map_cross_node_restore_error(
-                    error,
-                    "cross-node restore stage-in failed",
-                ))
+                // A caller that named an artifact the staged sidecar does not
+                // match cannot be helped by retrying — `UNAVAILABLE` would have
+                // it re-stage the metadata on every attempt, forever. Everything
+                // else here is a transfer or control-plane failure, which is
+                // retryable.
+                Err(if error.is_stopped_materialization_refusal() {
+                    Status::failed_precondition(error.to_string())
+                } else {
+                    Status::unavailable(format!("cross-node restore stage-in failed: {error}"))
+                })
             }
         }
     }
@@ -1301,25 +1288,7 @@ impl SandboxManagerService {
             }),
         )
         .await
-        .map_err(|error| {
-            Self::map_cross_node_restore_error(
-                error,
-                "resume interrupted cross-node restore staging failed",
-            )
-        })?;
-        provenance.ok_or_else(|| {
-            Status::unavailable(format!(
-                "sandbox {} restore staging ownership changed; retry",
-                sandbox.id
-            ))
-        })
-    }
-
-    pub(super) fn map_cross_node_restore_error(
-        error: crate::snapshot_restore::RestoreError,
-        unavailable_prefix: &str,
-    ) -> Status {
-        match error {
+        .map_err(|error| match error {
             crate::snapshot_restore::RestoreError::AdmissionRejected(status) => status,
             error @ crate::snapshot_restore::RestoreError::RestoreSourceUnordered(..) => {
                 pplx_space_sbx_mgr_client::restore_source_unordered_status(error.to_string())
@@ -1333,17 +1302,22 @@ impl SandboxManagerService {
             error @ crate::snapshot_restore::RestoreError::CanonicalRootConflict { .. } => {
                 Status::failed_precondition(error.to_string())
             }
-            error @ crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. } => {
-                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(error.to_string())
-            }
             // A caller that named the wrong artifact cannot be helped by
             // retrying: `UNAVAILABLE` would have it retry the same refused
             // restore on every attempt, forever.
             error if error.is_stopped_materialization_refusal() => {
                 Status::failed_precondition(error.to_string())
             }
-            other => Status::unavailable(format!("{unavailable_prefix}: {other}")),
-        }
+            other => Status::unavailable(format!(
+                "resume interrupted cross-node restore staging failed: {other}"
+            )),
+        })?;
+        provenance.ok_or_else(|| {
+            Status::unavailable(format!(
+                "sandbox {} restore staging ownership changed; retry",
+                sandbox.id
+            ))
+        })
     }
 
     async fn restore_suspended_checkpoint_start(

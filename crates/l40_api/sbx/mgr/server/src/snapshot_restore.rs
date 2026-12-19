@@ -294,24 +294,6 @@ pub enum RestoreError {
         "canonical cache root for sandbox {sandbox_id} belongs to a different durable restore source"
     )]
     CanonicalRootConflict { sandbox_id: SandboxId },
-    #[error(
-        "refusing {context} for sandbox {sandbox_id}: retained filesystem or unretired restore-upgrade backup must not be erased"
-    )]
-    RetainedFilesystemOnlyCopy {
-        sandbox_id: SandboxId,
-        context: &'static str,
-    },
-    #[error(
-        "inspect restore-upgrade backup {} before {context} for sandbox {sandbox_id}: {source}",
-        path.display()
-    )]
-    InspectRestoreUpgradeBackup {
-        sandbox_id: SandboxId,
-        context: &'static str,
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
     /// template-manager could not provide the parent template a btrfs-send
     /// stream is received against: it is missing and not pullable, or the
     /// lookup itself failed. `template` and `content_hash` come from the
@@ -374,8 +356,7 @@ impl RestoreError {
             Self::CreateDirectory { .. }
             | Self::RemoveFile { .. }
             | Self::RemoveDirectory { .. }
-            | Self::RenamePath { .. }
-            | Self::InspectRestoreUpgradeBackup { .. } => Kind::Filesystem,
+            | Self::RenamePath { .. } => Kind::Filesystem,
             Self::ReadSandboxRow { .. }
             | Self::PersistRestoringRow { .. }
             | Self::InvalidRecoveredSandboxRow { .. }
@@ -398,7 +379,6 @@ impl RestoreError {
             | Self::AdmissionRejected(_)
             | Self::RootfsPolicy(_)
             | Self::CanonicalRootConflict { .. }
-            | Self::RetainedFilesystemOnlyCopy { .. }
             | Self::Other(_) => Kind::Other,
         }
     }
@@ -502,9 +482,7 @@ impl RestoreError {
             | Self::SandboxDatabaseMutexPoisoned
             | Self::StoppedMaterializationArtifactUnsuitable { .. }
             | Self::StoppedMaterializationArtifactMismatch { .. }
-            | Self::CanonicalRootConflict { .. }
-            | Self::RetainedFilesystemOnlyCopy { .. }
-            | Self::InspectRestoreUpgradeBackup { .. } => Some(self.to_string()),
+            | Self::CanonicalRootConflict { .. } => Some(self.to_string()),
         }
     }
 
@@ -552,8 +530,6 @@ impl RestoreError {
             Self::QuarantineRecoveryTimedOut { .. } => "quarantine_recovery_timed_out",
             Self::SandboxDatabaseMutexPoisoned => "sandbox_database_mutex_poisoned",
             Self::CanonicalRootConflict { .. } => "canonical_root_conflict",
-            Self::RetainedFilesystemOnlyCopy { .. } => "retained_filesystem_only_copy",
-            Self::InspectRestoreUpgradeBackup { .. } => "inspect_restore_upgrade_backup",
             Self::ParentTemplateLookup { .. } => "parent_template_lookup",
             Self::BtrfsReceive { .. } => "btrfs_receive",
             Self::ReplaceInstance { .. } => "replace_instance",

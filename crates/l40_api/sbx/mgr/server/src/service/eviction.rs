@@ -193,38 +193,6 @@ fn marked_refusal(message: String, marker: &'static str) -> Status {
 /// reason, since unlike the other holds it doesn't end on its own.
 const UNRECORDED_SNAPSHOT_METADATA: &str = "x-space-eviction-unrecorded-snapshot";
 
-/// In-process error source on a `Status::unavailable` returned by
-/// `evict_local_sandbox` when pre-claim snapshot inspection fails before the
-/// row is claimed into `deleting`, so callers don't report a claimed cleanup
-/// failure (`sandbox.evict.failed` / `LocalEvictionFailed`). Because tonic
-/// never serializes a `Status`'s Rust error source onto gRPC metadata, it
-/// cannot leak over any RPC boundary.
-#[derive(Debug)]
-struct PreClaimEvictionInspectionFailure;
-
-impl std::fmt::Display for PreClaimEvictionInspectionFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("pre-claim eviction inspection failed")
-    }
-}
-
-impl std::error::Error for PreClaimEvictionInspectionFailure {}
-
-/// Whether `status` is a pre-claim snapshot-inspection error from
-/// `evict_local_sandbox` (the row was never claimed into `deleting`).
-pub(crate) fn is_pre_claim_eviction_inspection_error(status: &Status) -> bool {
-    status.code() == tonic::Code::Unavailable
-        && std::error::Error::source(status)
-            .and_then(|source| source.downcast_ref::<PreClaimEvictionInspectionFailure>())
-            .is_some()
-}
-
-fn pre_claim_inspection_failure_status(message: String) -> Status {
-    let mut status = Status::unavailable(message);
-    status.set_source(std::sync::Arc::new(PreClaimEvictionInspectionFailure));
-    status
-}
-
 /// Whether `status` is a suspended eviction's refusal for a snapshot no local
 /// artifact records.
 pub(crate) fn is_unrecorded_snapshot_refusal(status: &Status) -> bool {
@@ -258,14 +226,6 @@ pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
     rest.len() == 36
         && !rest.bytes().any(|byte| byte.is_ascii_uppercase())
         && uuid::Uuid::parse_str(rest).is_ok()
-}
-
-/// Fast existence check for an unretired restore-upgrade backup under
-/// `snapshots_dir` without following a symlinked `snapshots_dir`.
-pub(in crate::service) fn has_unretired_restore_upgrade_backup(
-    snapshots_dir: &std::path::Path,
-) -> std::io::Result<bool> {
-    inspect_eviction_snapshots(snapshots_dir, None).map(|(backup, _)| backup.is_some())
 }
 
 /// Single-pass eviction directory check: looks for an unretired restore-upgrade
@@ -704,23 +664,20 @@ impl SandboxManagerService {
     /// Inspect `sandbox_id`'s canonical `snapshots/` directory for an unretired
     /// restore-upgrade backup and, when `check_unrecorded` is `true`, user
     /// snapshots missing from the artifact registry.
-    fn refuse_eviction_snapshot_blockers_blocking(
+    fn refuse_eviction_snapshot_blockers(
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
     ) -> Result<(), Status> {
         let recorded = if check_unrecorded {
-            Some(
-                self.recorded_named_snapshots(sandbox_id)
-                    .map_err(|error| pre_claim_inspection_failure_status(error.message().into()))?,
-            )
+            Some(self.recorded_named_snapshots(sandbox_id)?)
         } else {
             None
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
         let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
             .map_err(|error| {
-                pre_claim_inspection_failure_status(format!(
+                Status::unavailable(format!(
                     "couldn't list {}: {error}",
                     snapshots_dir.display()
                 ))
@@ -858,30 +815,14 @@ impl SandboxManagerService {
                 )),
             );
         }
-        // Check `snapshots/` on Tokio's blocking pool (carrying locks and the
-        // drain writer so cancellation can't drop guards mid-scan): every claim
-        // checks for an unretired restore-upgrade backup, and pinned/stale
-        // claims also check for unrecorded user snapshots.
+        // Every claim checks for an unretired restore-upgrade backup, and
+        // pinned/stale claims also check for unrecorded user snapshots in the
+        // same scan.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
-        let writer = super::drain::inherited_state_writer(&self.drain_state);
-        let service = self.clone();
-        let span = tracing::Span::current();
-        let sandbox_id_owned = sandbox_id.to_owned();
-        let (fence, staging_guard, artifact_guard) = tokio::task::spawn_blocking(move || {
-            span.in_scope(move || {
-                let _writer = writer;
-                service.refuse_eviction_snapshot_blockers_blocking(
-                    &sandbox_id_owned,
-                    check_unrecorded,
-                )?;
-                Ok::<_, Status>((fence, staging_guard, artifact_guard))
-            })
-        })
-        .await
-        .map_err(|error| Status::internal(format!("eviction snapshot scan task: {error}")))??;
+        self.refuse_eviction_snapshot_blockers(sandbox_id, check_unrecorded)?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(

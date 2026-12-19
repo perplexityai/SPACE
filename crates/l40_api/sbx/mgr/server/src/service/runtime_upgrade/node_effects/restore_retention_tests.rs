@@ -26,16 +26,16 @@ use crate::db::{
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::proto::{DeleteRequest, StateRequest, sandbox_manager_server::SandboxManagerServer};
 use crate::service::activation_support::internal_request;
-use crate::service::cleanup::{CleanupAdmissionError, SynchronousCleanupRequest};
+use crate::service::cleanup::CleanupAdmissionError;
 use crate::service::eviction::{
     EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX as PREFIX, SnapshotDrainHold,
-    has_unretired_restore_upgrade_backup as has_backup, is_pre_claim_eviction_inspection_error,
-    is_unrecorded_user_snapshot,
+    inspect_eviction_snapshots, is_unrecorded_user_snapshot,
 };
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
-use crate::state::{CleanupState, SandboxState};
+use crate::state::SandboxState;
 
 const DISK: &[u8] = b"e0-plaintext-rootfs-contents-v0";
+
 fn del_req(id: &str, blocking: bool, reason: Option<&str>) -> DeleteRequest {
     DeleteRequest {
         sandbox_id: id.into(),
@@ -50,7 +50,6 @@ struct H {
     cache: PathBuf,
     _node: ServedNodeManager,
     cleanups: Arc<Mutex<Vec<CleanupSandboxRequest>>>,
-    fail_cleanup: Arc<Mutex<Option<Status>>>,
     svc: SandboxManagerService,
     id: String,
     artifact: LocalArtifactId,
@@ -66,14 +65,10 @@ impl H {
         fs::create_dir_all(&snap).unwrap();
         db::adopt_suspended_local_artifact(&conn, &id, artifact, &snap.to_string_lossy()).unwrap();
         let cleanups = Arc::new(Mutex::new(Vec::new()));
-        let fail_cleanup: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
-        let (rec, fail) = (Arc::clone(&cleanups), Arc::clone(&fail_cleanup));
+        let rec = Arc::clone(&cleanups);
         let node = FakeNodeManager::default()
             .unary("CleanupSandbox", move |req: CleanupSandboxRequest| {
                 rec.lock().unwrap().push(req);
-                if let Some(status) = fail.lock().unwrap().clone() {
-                    return Err(status);
-                }
                 Ok(CleanupSandboxResponse::default())
             })
             .serve();
@@ -87,15 +82,16 @@ impl H {
             cache,
             _node: node,
             cleanups,
-            fail_cleanup,
             svc,
             id,
             artifact,
         }
     }
+
     fn snaps(&self) -> PathBuf {
         self.cache.join(&self.id).join("snapshots")
     }
+
     fn backup(&self, attempt: AttemptId) -> (String, PathBuf) {
         let name = format!("{PREFIX}{attempt}");
         let dir = self.snaps().join(&name);
@@ -103,6 +99,7 @@ impl H {
         fs::write(dir.join("rootfs.ext4"), DISK).unwrap();
         (name, dir)
     }
+
     fn seed(&self, state: &str, reason: Option<&str>) {
         let q = "UPDATE sandboxes SET state=?1, cleanup_state=NULL, failure_reason=?2 WHERE id=?3";
         self.svc
@@ -111,34 +108,14 @@ impl H {
             .execute(q, (state, reason, &self.id))
             .unwrap();
     }
-    fn exec(&self, sql: &str) {
-        self.svc
-            .db_conn()
-            .unwrap()
-            .execute(sql, [&self.id])
-            .unwrap();
-    }
+
     async fn del(&self, reason: Option<&str>) -> Result<(), Status> {
         self.svc
             .delete(internal_request(del_req(&self.id, true, reason)))
             .await
             .map(|_| ())
     }
-    async fn stop(&self) -> Result<(), Status> {
-        let id = self.id.parse().unwrap();
-        self.svc
-            .admit_selected_cleanup(
-                id,
-                db::CleanupCompletion::MarkStopped,
-                true,
-                false,
-                None,
-                false,
-            )
-            .await
-            .map(|_| ())
-            .map_err(CleanupAdmissionError::into_status)
-    }
+
     async fn evict_err(&self, claim: EvictionClaim, u: Option<&str>) -> Status {
         self.svc
             .evict_local_sandbox(&self.id, claim, u)
@@ -172,6 +149,9 @@ fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
             EraseSafety::Safe
         );
     }
+
+    // Quarantine reason classification stays distinct from suspend-publication failure,
+    // and quarantine recovery scan + claim both exclude restore-upgrade-retained rows.
     let conn = db::test_conn();
     for (reason, expected) in [
         (LEGACY_PUBLISH, ReasonCode::SuspendSnapshotPublicationFailed),
@@ -181,12 +161,40 @@ fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
             SandboxId::new().to_string(),
             db::CleanupCompletion::Quarantine,
         );
-        db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Stopping);
+        db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Suspended);
+        let artifact = LocalArtifactId::new();
+        db::adopt_suspended_local_artifact(&conn, &id, artifact, "/tmp/snap").unwrap();
         db::mark_cleanup_required(&conn, &id, true, q, reason).unwrap();
         db::complete_row_intent_cleanup_for_job(&conn, &id, q, None, None, None).unwrap();
         let sql = "SELECT reason_code FROM sandbox_quarantine_state WHERE sandbox_id = ?1";
         let code: String = conn.query_row(sql, [&id], |r| r.get(0)).unwrap();
         assert_eq!(code, expected.as_str());
+        if reason == MARKER {
+            let scan = db::scan_quarantine_recovery_candidates(&conn).unwrap();
+            assert!(
+                !scan
+                    .candidates
+                    .iter()
+                    .any(|c| c.sandbox_id.to_string() == id)
+            );
+            let fake_candidate = db::QuarantineRecoveryCandidate {
+                sandbox_id: id.parse().unwrap(),
+                local_quarantine_id: uuid::Uuid::now_v7(),
+                entered_at: 0,
+                reason_code: ReasonCode::RuntimeProbeInconsistent,
+                recovery: db::QuarantineRecoveryBranch::RestoreOrphanedStaging,
+                attempt_count: 0,
+            };
+            assert!(
+                db::claim_quarantine_recovery_candidate(
+                    &conn,
+                    &fake_candidate,
+                    db::PlanRejectionRunEffect::Leaves,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
     }
 }
 
@@ -210,7 +218,7 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     sus.del(None).await.unwrap();
     assert!(sus.svc.lookup_sandbox(&sus.id).is_err());
 
-    // Quarantined row with marker: eviction, naming/symlink, drain hold, State header, discard.
+    // Quarantined row with marker: eviction, naming/symlink, drain hold, ordinary Delete, discard.
     h.seed("quarantined", Some(&format!("{MARKER}: cold boot failed")));
     let row = h.svc.lookup_sandbox(&h.id).unwrap();
     assert_eq!(row.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
@@ -230,7 +238,12 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     let snaps = h.snaps();
     fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &HashSet::new()).unwrap());
-    assert!(has_backup(&snaps).unwrap());
+    assert!(
+        inspect_eviction_snapshots(&snaps, None)
+            .unwrap()
+            .0
+            .is_some()
+    );
     assert_eq!(
         h.svc.snapshot_drain_hold(&h.id).unwrap(),
         Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
@@ -253,7 +266,12 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
         );
     }
     symlink(&snaps, h.cache.join("symlink-snapshots")).unwrap();
-    assert!(!has_backup(&h.cache.join("symlink-snapshots")).unwrap());
+    assert!(
+        inspect_eviction_snapshots(&h.cache.join("symlink-snapshots"), None)
+            .unwrap()
+            .0
+            .is_none()
+    );
 
     assert_eq!(fs::read(backup_dir.join("rootfs.ext4")).unwrap(), DISK);
     h.del(Some("operator verified recovery")).await.unwrap();
@@ -266,7 +284,7 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
             .any(|r| r.sandbox_id == h.id && !r.keep_filesystem)
     );
 
-    // Retained Failed row refuses Stop and ordinary Delete; malformed row still decodes narrowly.
+    // Retained Failed row refuses ordinary Delete and allows explicit operator discard.
     let (failed, failed_reason) = (H::new(), format!("{MARKER}: interrupted"));
     failed.seed("failed", Some(&failed_reason));
     fs::create_dir_all(failed.snaps().join("d-manual-unrecorded")).unwrap();
@@ -275,16 +293,6 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
         Some(SnapshotDrainHold::UnrecordedUserSnapshots)
     );
     assert!(is_retained(&failed.del(None).await.unwrap_err()));
-    failed.exec("UPDATE sandboxes SET process_env_json='{\"bad\":1}', space_api_route_execution_generation=0 WHERE id=?1");
-    assert!(is_retained(&failed.stop().await.unwrap_err()));
-    let got = db::read::sandbox_view(&failed.svc.db_conn().unwrap(), &failed.id)
-        .retained_filesystem_failure_reason()
-        .unwrap();
-    assert_eq!(got, Some(Some(failed_reason.clone())));
-    failed.seed("failed", Some("ordinary failure"));
-    failed.stop().await.unwrap();
-    failed.exec("UPDATE sandboxes SET process_env_json='{}', space_api_route_execution_generation=1 WHERE id=?1");
-    failed.seed("failed", Some(&failed_reason));
     failed.del(Some("operator-discard")).await.unwrap();
 
     // Suspending row emits SuspendPublicationPending and refuses discard; missing row refuses discard.
@@ -314,8 +322,7 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(fs::read(orphan_dir.join("rootfs.ext4")).unwrap(), DISK);
     assert!(orphan.cleanups.lock().unwrap().is_empty());
 
-    // Unreadable snapshots/ never masks a durable retention refusal, and pre-claim
-    // inspection errors on non-retained rows stay distinct from claimed cleanup failures.
+    // Unreadable snapshots/ never masks a durable SQLite retention refusal.
     let bad = H::new();
     fs::create_dir_all(bad.snaps().parent().unwrap()).unwrap();
     fs::write(bad.snaps(), b"not-a-dir").unwrap();
@@ -324,132 +331,6 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert!(is_retained(
         &bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await
     ));
-    bad.seed("quarantined", Some("ordinary failure"));
-    let bu = bad.svc.lookup_sandbox(&bad.id).unwrap().updated_at;
-    let pre = bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await;
-    assert!(is_pre_claim_eviction_inspection_error(&pre) && pre.metadata().is_empty());
-    assert_eq!(
-        bad.svc.lookup_sandbox(&bad.id).unwrap().state.lifecycle(),
-        SandboxState::Quarantined
-    );
-
-    // Pending quarantine cleanup with marker refuses Delete/Stop, rejects non-terminal discard,
-    // and preserves the retention marker across failed node cleanup attempts and retry completion.
-    let pend = H::new();
-    let q = db::CleanupCompletion::Quarantine;
-    {
-        let conn = pend.svc.db_conn().unwrap();
-        db::mark_cleanup_required(&conn, &pend.id, true, q, MARKER).unwrap();
-        db::mark_cleanup_required(&conn, &pend.id, true, q, "startup recovery").unwrap();
-    }
-    let _held = Arc::clone(&pend.svc.cleanup_sem)
-        .acquire_many_owned(pend.svc.cleanup_sem.available_permits() as u32)
-        .await
-        .unwrap();
-    let prow = pend.svc.lookup_sandbox(&pend.id).unwrap();
-    assert_eq!(prow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
-    assert!(is_retained(&pend.del(None).await.unwrap_err()));
-    assert!(is_retained(&pend.stop().await.unwrap_err()));
-    let disc = pend.del(Some("operator")).await.unwrap_err();
-    assert_eq!(
-        (disc.code(), is_retained(&disc)),
-        (Code::FailedPrecondition, false)
-    );
-    assert_eq!(
-        pend.svc
-            .lookup_sandbox(&pend.id)
-            .unwrap()
-            .failure_reason
-            .as_deref(),
-        Some(MARKER)
-    );
-    assert!(pend.cleanups.lock().unwrap().is_empty());
-
-    let run_q = || SynchronousCleanupRequest {
-        sandbox_id: &pend.id,
-        uuid8: prow.uuid8.as_str(),
-        keep_filesystem: true,
-        context: "test quarantine recovery",
-        completion: q,
-        published_artifact: None,
-        immediate_kill: false,
-        guest_flush: db::cleanup_jobs::GuestFlush::Unrequested,
-    };
-    *pend.fail_cleanup.lock().unwrap() = Some(Status::unavailable("injected node error"));
-    let fail = pend
-        .svc
-        .execute_cleanup_attempt(run_q(), None, None)
-        .await
-        .unwrap_err();
-    assert_eq!(fail.code(), Code::Unavailable);
-    let frow = pend.svc.lookup_sandbox(&pend.id).unwrap();
-    assert_eq!(frow.state.cleanup(), Some(CleanupState::Failed));
-    assert_eq!(frow.failure_reason.as_deref(), Some(MARKER));
-    assert_eq!(frow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
-    assert!(is_retained(&pend.del(None).await.unwrap_err()));
-    assert!(is_retained(&pend.stop().await.unwrap_err()));
-    let disc_failed = pend.del(Some("operator")).await.unwrap_err();
-    assert_eq!(
-        (disc_failed.code(), is_retained(&disc_failed)),
-        (Code::FailedPrecondition, false)
-    );
-    *pend.fail_cleanup.lock().unwrap() = None;
-    pend.svc
-        .execute_cleanup_attempt(run_q(), None, None)
-        .await
-        .unwrap();
-    let qrow = pend.svc.lookup_sandbox(&pend.id).unwrap();
-    assert_eq!(qrow.state.lifecycle(), SandboxState::Quarantined);
-    assert_eq!(qrow.failure_reason.as_deref(), Some(MARKER));
-    assert!(is_retained(&pend.del(None).await.unwrap_err()));
-    drop(_held);
-    pend.del(Some("operator")).await.unwrap();
-    assert!(pend.svc.lookup_sandbox(&pend.id).is_err());
-
-    // Legacy intent-less cleanup_state='required' + cleanup_completion=NULL owns Quarantine.
-    let legacy = H::new();
-    legacy.seed("stopping", Some(MARKER));
-    legacy.exec(
-        "UPDATE sandboxes SET cleanup_state='required', cleanup_completion=NULL, \
-         cleanup_keep_filesystem=NULL WHERE id=?1",
-    );
-    let lrow = legacy.svc.lookup_sandbox(&legacy.id).unwrap();
-    assert_eq!(lrow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
-    assert!(is_retained(&legacy.del(None).await.unwrap_err()));
-    assert!(is_retained(&legacy.stop().await.unwrap_err()));
-    assert_eq!(
-        legacy
-            .svc
-            .lookup_sandbox(&legacy.id)
-            .unwrap()
-            .failure_reason
-            .as_deref(),
-        Some(MARKER)
-    );
-    assert!(legacy.cleanups.lock().unwrap().is_empty());
-
-    // Open BEGIN (failed transaction start) refuses unfenced Delete/Stop on marked & corrupt rows.
-    let open = H::new();
-    open.seed("quarantined", Some(MARKER));
-    open.svc.db_conn().unwrap().execute_batch("BEGIN").unwrap();
-    assert!(is_retained(&open.del(None).await.unwrap_err()));
-    assert!(is_retained(&open.stop().await.unwrap_err()));
-    assert_eq!(
-        open.svc
-            .lookup_sandbox(&open.id)
-            .unwrap()
-            .failure_reason
-            .as_deref(),
-        Some(MARKER)
-    );
-    open.exec("UPDATE sandboxes SET failure_reason=CAST(X'FF' AS TEXT) WHERE id=?1");
-    assert_eq!(open.del(None).await.unwrap_err().code(), Code::Unavailable);
-    open.svc
-        .db_conn()
-        .unwrap()
-        .execute_batch("ROLLBACK")
-        .unwrap();
-    assert!(open.cleanups.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
