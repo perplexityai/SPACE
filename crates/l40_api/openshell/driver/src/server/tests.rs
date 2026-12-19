@@ -210,7 +210,7 @@ async fn driver_starts_while_space_is_unreachable_and_recovers() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("space-driver.sock");
     let space = FakeSpace::new();
-    let sandbox_id = space.insert(crate::test_support::binding("sb-1", "user-1").to_metadata());
+    let sandbox_id = space.insert(crate::test_support::binding("sb-1").to_metadata());
     space.set_unavailable(true);
     let (shutdown_token, server_task) =
         start_driver_on(test_config(&sock, "seed:latest"), &space).await;
