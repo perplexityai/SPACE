@@ -329,6 +329,26 @@ async fn delete_that_keeps_failing_reports_the_failure_and_the_next_delete_start
 }
 
 #[tokio::test(start_paused = true)]
+async fn restarted_drivers_do_not_spend_new_delete_attempts_on_recorded_failures() {
+    let space = FakeSpace::new();
+    driver(&space).create(binding("sb-1")).await.unwrap();
+    space.fail_deletes(2 * MAX_DELETE_OPERATIONS);
+
+    for round in 1..=2 {
+        let result = driver(&space).delete(&id("sb-1")).await;
+        assert!(matches!(result, Err(DeleteError::OperationFailed { .. })));
+        let unique: std::collections::HashSet<_> = space.delete_keys().into_iter().collect();
+        assert_eq!(unique.len(), round * MAX_DELETE_OPERATIONS);
+    }
+
+    assert_eq!(
+        driver(&space).delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::Released
+    );
+    assert!(space.sandboxes().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn delete_retried_while_space_is_still_deleting_joins_the_same_operation() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);

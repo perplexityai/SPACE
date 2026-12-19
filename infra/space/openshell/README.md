@@ -100,6 +100,15 @@ template labels are unsupported. The driver reports the SPACE sandbox ID as
 `instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
 denied and the driver does not report policy readiness.
 
+### Delete retries after restart
+
+Upgrade the SPACE control plane before the driver. Native DELETE returns
+`Idempotency-Replayed: true` when it returns a retained operation. After a
+restart the driver follows the same keys and checks the binding before each
+retry. Replayed failures count against the RPC deadline but not the budget
+of five new attempts. Older servers or proxies that omit the header make
+every response count toward that budget, so repeated restarts can stall cleanup.
+
 ### Operator safeguards
 
 Keep native sandbox writes exclusive to the driver in its organization.

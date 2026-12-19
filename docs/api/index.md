@@ -58,6 +58,8 @@ Only endpoints that declare a required `Idempotency-Key` deduplicate mutations, 
 - **File writes, batch writes, and renames:** the sandbox keeps the key in memory for 60 seconds after the change completes. A retry after that, or after the sandbox's agent restarts, can apply the change again, so an append can land twice. Retry these promptly.
 - **File `mkdir`, `remove`, and change tracking:** they require the key but do not deduplicate.
 
+When `DELETE /v1/sandboxes/{sandbox_id}` returns a retained operation, it includes `Idempotency-Replayed: true`. This identifies a replay, not a successful deletion. Check the operation's terminal state. Older servers omit the header, so its absence alone does not prove a new operation was created.
+
 Process kill and signal do not use this mechanism. Inspect an ambiguous outcome before repeating any of these, since a repeat can apply the action again. See [safe retries](../troubleshooting.md#retry-without-duplicating-work).
 
 ## Browse locally

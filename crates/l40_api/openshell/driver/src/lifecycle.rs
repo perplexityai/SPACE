@@ -28,8 +28,8 @@ use crate::space_api::{SpaceApi, SpaceApiError};
 /// Upper bound on pages read for one listing, so a cursor that never ends
 /// cannot hold a request open.
 const MAX_LIST_PAGES: usize = 1_000;
-/// How many delete operations one `DeleteSandbox` call follows before giving
-/// up. The next call starts after the last one that failed.
+/// Only newly admitted deletes spend an attempt. The RPC deadline also
+/// bounds traversal of retained operations after a restart.
 const MAX_DELETE_OPERATIONS: usize = 5;
 
 /// How long lifecycle calls wait on SPACE operations.
@@ -621,7 +621,8 @@ impl SandboxLifecycle {
         // After a restart the chain is walked again from its first key.
         let last_failed = self.pairings().failed_deletes.get(&space_id).copied();
         let mut key = delete_key(sandbox_id, space_id, last_failed);
-        for attempt in 1..=MAX_DELETE_OPERATIONS {
+        let mut attempts = 0;
+        loop {
             let Some(accepted) = wait
                 .call(self.api.delete_sandbox(&key, space_id))
                 .await
@@ -631,7 +632,7 @@ impl SandboxLifecycle {
                 return Ok(DeleteOutcome::AlreadyGone);
             };
             let operation = self
-                .await_operation(accepted, wait)
+                .await_operation(accepted.response, wait)
                 .await
                 .map_err(stopped)?;
             if settled(Some(&operation)) == Some(Settled::Succeeded) {
@@ -640,23 +641,26 @@ impl SandboxLifecycle {
             self.pairings()
                 .failed_deletes
                 .insert(space_id, operation.id);
-            tracing::warn!(
-                openshell_sandbox_id = %sandbox_id,
-                space_sandbox_id = %space_id,
-                operation_id = %operation.id,
-                state = %operation.state,
-                attempt,
-                "SPACE delete operation did not succeed"
-            );
-            if attempt == MAX_DELETE_OPERATIONS {
-                return Err(DeleteError::OperationFailed {
-                    operation_id: operation.id,
-                    state: operation.state,
-                    code: operation.terminal_error_code,
-                });
+            if !accepted.replayed {
+                attempts += 1;
+                tracing::warn!(
+                    openshell_sandbox_id = %sandbox_id,
+                    space_sandbox_id = %space_id,
+                    operation_id = %operation.id,
+                    state = %operation.state,
+                    attempts,
+                    "SPACE delete operation did not succeed"
+                );
+                if attempts == MAX_DELETE_OPERATIONS {
+                    return Err(DeleteError::OperationFailed {
+                        operation_id: operation.id,
+                        state: operation.state,
+                        code: operation.terminal_error_code,
+                    });
+                }
+                wait.pause().await.map_err(stopped)?;
             }
             key = delete_key(sandbox_id, space_id, Some(operation.id));
-            wait.pause().await.map_err(stopped)?;
             // The binding can have been removed in SPACE since the attempt
             // that failed.
             if let Held::Unbound = wait
