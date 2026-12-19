@@ -219,13 +219,27 @@ fn a_restarted_send_restores_from_its_complete_stream() {
                 [&bytes[..cut], &bytes[..]].concat(),
                 Some(Some(cut as u64)),
             ),
+            // Restarted inside the first command: the parent is read from
+            // the complete stream, as node-manager reads it.
+            (
+                "restarted-early",
+                [&bytes[..20], &bytes[..]].concat(),
+                Some(Some(20)),
+            ),
             ("partial", bytes[..cut].to_vec(), None),
         ] {
             let destination = fixture.join(case);
             std::fs::create_dir_all(destination.join("snapshot")).unwrap();
-            std::fs::write(destination.join("snapshot/rootfs.btrfs-send"), &staged).unwrap();
+            let staged_path = destination.join("snapshot/rootfs.btrfs-send");
+            std::fs::write(&staged_path, &staged).unwrap();
+            let stream_parent = crate::service::btrfs_send_stream::received_stream_parent_uuid(
+                &File::open(&staged_path).unwrap(),
+                &|| false,
+            )
+            .unwrap();
+            assert!(stream_parent.is_some(), "{case}");
             let receive = ReceiveRoot::open(&destination).unwrap();
-            let received = receive.receive_staged(None);
+            let received = receive.receive_staged(stream_parent, None);
             match expected {
                 Some(salvaged) => {
                     assert_eq!(received.unwrap(), salvaged, "{case}");
@@ -244,7 +258,7 @@ fn a_restarted_send_restores_from_its_complete_stream() {
         }
     });
     // A deliberately failing red run must not strand subvolumes either.
-    for case in ["valid", "restarted", "partial"] {
+    for case in ["valid", "restarted", "restarted-early", "partial"] {
         let Ok(dir) = trusted_paths::open_directory(&fixture.join(case)) else {
             continue;
         };
@@ -274,9 +288,11 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     let source_path = temp.path().join("stream");
     std::fs::write(&source_path, bytes).unwrap();
     let deadline = || std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
+    // The captured fixture is a full stream: no parent is expected.
     let mut prepared = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
         None,
         deadline(),
     )
@@ -300,7 +316,7 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     ] {
         std::fs::write(&source_path, input).unwrap();
         let error = root
-            .receive(File::open(&source_path).unwrap(), None)
+            .receive(File::open(&source_path).unwrap(), None, None)
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(
@@ -313,6 +329,7 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     let error = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
         None,
         std::time::Instant::now(),
     )

@@ -539,11 +539,37 @@ const COMMAND_HEADER: usize = 10;
 /// ([`SendStreamFraming::expecting_parent`]) checks that of each stream it
 /// receives, salvaged or not.
 pub fn incremental_parent_uuid(file: &std::fs::File) -> std::io::Result<Option<uuid::Uuid>> {
+    incremental_parent_uuid_at(file, 0)
+}
+
+/// The parent a receive of `file` is prepared for: that of its first stream
+/// ([`incremental_parent_uuid`]) or, when a restarted send left too little of
+/// that stream to read its first command, that of the complete stream the
+/// receive salvages ([`last_complete_stream`]). `None` for a full stream;
+/// the first stream's error when no complete stream follows it.
+pub fn received_stream_parent_uuid(
+    file: &std::fs::File,
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<Option<uuid::Uuid>> {
+    match incremental_parent_uuid_at(file, 0) {
+        Ok(parent) => Ok(parent),
+        Err(first) => match last_complete_stream(file, stopped)? {
+            Some(offset) if offset > 0 => incremental_parent_uuid_at(file, offset),
+            _ => Err(first),
+        },
+    }
+}
+
+/// [`incremental_parent_uuid`] of the stream starting at `offset`.
+fn incremental_parent_uuid_at(
+    file: &std::fs::File,
+    offset: u64,
+) -> std::io::Result<Option<uuid::Uuid>> {
     use std::os::unix::fs::FileExt;
     let invalid =
         |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string());
     let mut head = [0u8; STREAM_HEADER + COMMAND_HEADER];
-    file.read_exact_at(&mut head, 0)?;
+    file.read_exact_at(&mut head, offset)?;
     let (stream, command) = head.split_at(STREAM_HEADER);
     if !is_stream_header(stream) {
         return Err(invalid("not a btrfs send stream"));
@@ -564,7 +590,10 @@ pub fn incremental_parent_uuid(file: &std::fs::File) -> std::io::Result<Option<u
         return Err(invalid("send stream's first command is too long"));
     }
     let mut payload = vec![0u8; len as usize];
-    file.read_exact_at(&mut payload, (STREAM_HEADER + COMMAND_HEADER) as u64)?;
+    file.read_exact_at(
+        &mut payload,
+        offset.saturating_add((STREAM_HEADER + COMMAND_HEADER) as u64),
+    )?;
     let attributes = attributes(&payload).ok_or_else(|| {
         invalid("send stream's first command carries a malformed or repeated attribute")
     })?;

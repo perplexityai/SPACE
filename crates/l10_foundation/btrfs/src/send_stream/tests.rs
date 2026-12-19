@@ -579,3 +579,27 @@ fn a_salvaged_stream_must_name_the_prepared_parent() {
     ));
     assert_eq!(check_expecting(Some(OTHER), &file[cut..]), Ok(()));
 }
+
+/// node-manager prepares a receive for the parent of the first stream, or,
+/// when a send restarted inside its first command, of the complete stream
+/// the receive salvages.
+#[test]
+fn the_received_stream_s_parent_falls_back_to_the_salvaged_stream() {
+    let parent_of = |bytes: &[u8]| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        received_stream_parent_uuid(&std::fs::File::open(file.path()).unwrap(), &|| false)
+    };
+    let parent = Some(uuid::Uuid::from_slice(PARENT).unwrap());
+    let incremental = stream_of(&[SNAPSHOT, (3, &[(15, b"rootfs.ext4")])]);
+    assert_eq!(parent_of(&incremental).unwrap(), parent);
+    assert_eq!(parent_of(&stream_of(&[SUBVOL])).unwrap(), None);
+    // Too little of the first stream to read its first command.
+    for cut in [0, 17, 20, 27 + 10] {
+        let restarted = [&incremental[..cut], &incremental[..]].concat();
+        assert_eq!(parent_of(&restarted).unwrap(), parent, "cut at {cut}");
+    }
+    // The first stream's error stands when no complete stream follows.
+    parent_of(&incremental[..20]).unwrap_err();
+    parent_of(&[&incremental[..20], &incremental[..incremental.len() - 1]].concat()).unwrap_err();
+}

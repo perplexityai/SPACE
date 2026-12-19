@@ -1260,6 +1260,10 @@ impl NodeManagerService {
         let stream_path = rootfs_btrfs_send_path(&sandbox_root.join("snapshot"));
         let (template, stream_parent, stream_len) = {
             let stream_path = stream_path.clone();
+            let cancel = self
+                .artifact_work
+                .as_ref()
+                .map(|owner| owner.cancel.clone());
             self.off_runtime("validate restore template", move || {
                 // These two precondition checks (template-is-a-subvolume and
                 // template-has-the-expected-`received_uuid`) match the encode
@@ -1272,8 +1276,10 @@ impl NodeManagerService {
                 // stream's parent is used: `btrfs receive` finds the parent by
                 // that UUID, so any other candidate would fail it. With no such
                 // candidate the restore can't proceed on this node, which is a
-                // precondition failure too. A full stream, or one that can't be
-                // read here, takes the first candidate, as before.
+                // precondition failure too. A full stream takes the first
+                // candidate, as before. The receive is then prepared for that
+                // parent, so a stream whose parent can't be read, even from the
+                // complete stream a restarted send leaves, is refused here.
                 let candidates = with_cached_partitions(candidates);
                 let passing = checked_parent_candidates(candidates, |template| {
                     let template_dir = template.digest_dir();
@@ -1298,12 +1304,22 @@ impl NodeManagerService {
                     }
                     Ok(())
                 })?;
-                let stream_parent = std::fs::File::open(&stream_path)
-                    .ok()
-                    .and_then(|stream| {
-                        super::btrfs_send_stream::incremental_parent_uuid(&stream).ok()
-                    })
-                    .flatten();
+                let stream_parent = match std::fs::File::open(&stream_path) {
+                    Ok(stream) => {
+                        super::btrfs_send_stream::received_stream_parent_uuid(&stream, &|| {
+                            cancel
+                                .as_ref()
+                                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                        })
+                        .map_err(|error| {
+                            Status::invalid_argument(format!(
+                                "staged btrfs send stream names no readable parent: {error}"
+                            ))
+                        })?
+                    }
+                    // The receive reports the missing stream.
+                    Err(_) => None,
+                };
                 let template = choose_stream_parent(passing, stream_parent)?;
                 Ok((
                     template,
