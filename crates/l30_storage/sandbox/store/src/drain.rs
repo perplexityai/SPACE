@@ -1229,6 +1229,9 @@ pub const STALE_ABANDON_AFTER: Duration = Duration::from_secs(600);
 /// `FOR UPDATE SKIP LOCKED` locks the matched rows for the flip while
 /// letting a concurrent completion CAS that already holds a row's lock be
 /// skipped this tick (re-evaluated next tick) rather than fought over.
+/// Production [`abandon_stale_resident_sandboxes`] splits the `SKIP LOCKED`
+/// selection and dispatch-guarded update into two statements in one transaction
+/// so `READ COMMITTED` takes a fresh snapshot after locking.
 /// Extracted as a builder so the lifecycle/marker/age/draining gating is
 /// unit-testable against a live Postgres without constructing a
 /// `KubernetesSubstrate`.
@@ -1249,6 +1252,12 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
                 AND {recoverable}
             )
             AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
             AND EXISTS (
                 SELECT 1 FROM nodes
                  WHERE id = $1
@@ -1270,20 +1279,97 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
 /// `lifecycles` is the drain's non-evacuable resident transient set, as wire
 /// strings. Returns `(id, pre-failure lifecycle)` for each row flipped.
 ///
-/// Writes an **inference**: the drain's age limit.
+/// Writes an **inference**: the drain's age limit. Locks candidates with
+/// `FOR UPDATE SKIP LOCKED` in a separate statement before checking unsettled
+/// dispatches under a fresh `READ COMMITTED` snapshot so a producer that
+/// commits a dispatch mid-scan (releasing its row lock before `LockRows`) is
+/// still observed.
 pub async fn abandon_stale_resident_sandboxes(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     node_id: NodeId,
     age: PositiveDuration,
     lifecycles: &[&str],
 ) -> Result<Vec<(SandboxId, String)>, DbError> {
-    let query = abandon_stale_resident_sandboxes_query();
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql!(query.as_str())))
+    static LOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+        sql!(format!(
+            "SELECT id
+               FROM sandboxes
+              WHERE (active_node_id = $1 OR target_node_id = $1)
+                AND lifecycle = ANY($3)
+                AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
+                AND NOT (
+                    lifecycle = 'suspending'
+                    AND evacuation_restore_target IS NOT NULL
+                    AND {recoverable}
+                )
+                AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
+                AND EXISTS (
+                    SELECT 1 FROM nodes
+                     WHERE id = $1
+                       AND drain_phase = 'draining'
+                       AND drain_engine IS NULL
+                )
+              ORDER BY id
+                FOR UPDATE SKIP LOCKED"
+        ))
+    });
+    static UPDATE_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+        sql!(format!(
+            "WITH claimed AS (
+                 SELECT id, lifecycle
+                   FROM sandboxes
+                  WHERE id = ANY($4::uuid[])
+                    AND (active_node_id = $1 OR target_node_id = $1)
+                    AND lifecycle = ANY($3)
+                    AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
+                    AND NOT (
+                        lifecycle = 'suspending'
+                        AND evacuation_restore_target IS NOT NULL
+                        AND {recoverable}
+                    )
+                    AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
+                    AND (
+                        SELECT 1
+                          FROM sandbox_runtime_upgrade_dispatches d
+                         WHERE d.sandbox_id = sandboxes.id
+                           AND d.settled_at IS NULL
+                    ) IS NULL
+                    AND EXISTS (
+                        SELECT 1 FROM nodes
+                         WHERE id = $1
+                           AND drain_phase = 'draining'
+                           AND drain_engine IS NULL
+                    )
+             )
+             UPDATE sandboxes s
+                SET lifecycle = 'failed'
+               FROM claimed c
+              WHERE s.id = c.id
+              RETURNING s.id, c.lifecycle"
+        ))
+    });
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(LOCK_QUERY.as_str()))
         .bind(node_id)
         .bind(secs_bind(age))
         .bind(lifecycles)
-        .fetch_all(executor.into_sqlx())
-        .await?)
+        .fetch_all(tx.as_sqlx())
+        .await?;
+    if locked.is_empty() {
+        tx.finish().await?;
+        return Ok(Vec::new());
+    }
+    let failed = sqlx::query_as(sqlx::AssertSqlSafe(UPDATE_QUERY.as_str()))
+        .bind(node_id)
+        .bind(secs_bind(age))
+        .bind(lifecycles)
+        .bind(&locked)
+        .fetch_all(tx.as_sqlx())
+        .await?;
+    tx.finish().await?;
+    Ok(failed)
 }
 
 /// `$1` = node id, `$2` = the failable resident lifecycle strings
@@ -1362,13 +1448,19 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             AND NOT {stopped_spared}
             AND NOT {bound_elsewhere}
             AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = sandboxes.id AND e.active AND NOT (e.id = ANY($8)))
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
             AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
           RETURNING sandboxes.id, prior.lifecycle"
     )
 }
 
-pub(crate) static LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static PRELOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyLock::new(|| {
     let recoverable = recoverable_suspend_snapshot_exists("s");
     let any_durable = any_durable_snapshot_exists("s");
     let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
@@ -1384,9 +1476,33 @@ pub(crate) static LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyL
     ))
 });
 
+pub(crate) static LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyLock::new(|| {
+    let recoverable = recoverable_suspend_snapshot_exists("s");
+    let any_durable = any_durable_snapshot_exists("s");
+    let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
+    sql!(format!(
+        "SELECT s.id FROM sandboxes s
+          WHERE s.id = ANY($4::uuid[])
+            AND s.active_node_id = $1 AND s.lifecycle = ANY($2) AND s.managed_by = $3
+            AND (s.evacuation_restore_target IS NULL OR s.lifecycle = 'suspending'
+              OR (s.lifecycle = 'stopped' AND s.evacuation_restore_target = 'stopped'))
+            AND NOT (s.lifecycle = 'suspending' AND s.evacuation_restore_target IS NOT NULL AND (SELECT {recoverable}))
+            AND NOT (s.lifecycle = 'stopped' AND (SELECT {any_durable}))
+            AND NOT (SELECT {bound_elsewhere})
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            ) IS NULL
+          ORDER BY s.id"
+    ))
+});
+
 /// Lock candidate Kubernetes residents on `node_id` in `lifecycles`
 /// (`FOR UPDATE SKIP LOCKED` in `id` order) until the caller's open transaction
-/// ends. Open tx required.
+/// ends, then re-check unsettled dispatches under a fresh `READ COMMITTED`
+/// snapshot so a producer that committed mid-scan is observed. Open tx required.
 pub async fn lock_failable_residents_on_gone_node<C>(
     tx: &mut C,
     node_id: NodeId,
@@ -1395,12 +1511,24 @@ pub async fn lock_failable_residents_on_gone_node<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    let locked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        PRELOCK_FAILABLE_RESIDENTS_ON_GONE_NODE.as_str(),
+    ))
+    .bind(node_id)
+    .bind(lifecycles)
+    .bind(SubstrateKind::Kubernetes)
+    .fetch_all((&mut *tx).into_sqlx())
+    .await?;
+    if locked.is_empty() {
+        return Ok(Vec::new());
+    }
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(
         LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE.as_str(),
     ))
     .bind(node_id)
     .bind(lifecycles)
     .bind(SubstrateKind::Kubernetes)
+    .bind(&locked)
     .fetch_all(tx.into_sqlx())
     .await?)
 }

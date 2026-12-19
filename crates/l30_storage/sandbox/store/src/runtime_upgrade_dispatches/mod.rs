@@ -22,6 +22,8 @@ use uuid::Uuid;
 #[cfg(test)]
 mod guard_tests;
 #[cfg(test)]
+mod guard_tests_bg;
+#[cfg(test)]
 mod tests;
 
 const PRE_CREATE_PREFIX: &str = "pre-create:";

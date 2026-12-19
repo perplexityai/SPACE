@@ -332,6 +332,7 @@ space_rust_test(
         "src/runtime_population/plan_tests.rs",
         "src/runtime_population/tests.rs",
         "src/runtime_upgrade_dispatches/guard_tests.rs",
+        "src/runtime_upgrade_dispatches/guard_tests_bg.rs",
         "src/runtime_upgrade_dispatches/mod.rs",
         "src/runtime_upgrade_dispatches/tests.rs",
         "src/sandbox_id_bounds.rs",
