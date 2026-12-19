@@ -131,6 +131,15 @@ pub type VolumeStoreFuture<'a> =
     Pin<Box<dyn Future<Output = Result<VolumeRecord, VolumeStoreError>> + Send + 'a>>;
 
 pub trait VolumeStore: Send + Sync {
+    /// Atomically bind the volume and its request fingerprint to the effective
+    /// organization, method, path, and owner-scoped idempotency key.
+    /// After this method succeeds, a matching retry must return the original
+    /// volume even if the client never received the first response.
+    /// Reusing that key in the same scope with a different size must return
+    /// an idempotency conflict. Tenant attribution is not part of the replay key.
+    /// A store shared by multiple replicas must uphold these guarantees across
+    /// replicas and restarts. The in-memory test store provides them only
+    /// within one process.
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_>;
 }
 
