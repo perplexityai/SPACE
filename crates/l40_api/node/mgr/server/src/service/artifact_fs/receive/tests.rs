@@ -55,6 +55,10 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             let stream = File::create(case.join("stream")).unwrap();
             btrfs::send(&template, &snapshot, &stream).unwrap();
             drop(snapshot);
+            let parent = crate::service::btrfs_send_stream::incremental_parent_uuid(
+                &File::open(case.join("stream")).unwrap(),
+            )
+            .unwrap();
             remove_at(&case_fd, "instance.ro".as_ref()).unwrap();
             let destination = case.join("destination");
             std::fs::create_dir(&destination).unwrap();
@@ -66,7 +70,11 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             cancelled.cancel();
             assert_eq!(
                 receive
-                    .receive(File::open(case.join("stream")).unwrap(), Some(&cancelled))
+                    .receive(
+                        File::open(case.join("stream")).unwrap(),
+                        parent,
+                        Some(&cancelled)
+                    )
                     .unwrap_err()
                     .code(),
                 tonic::Code::Cancelled,
@@ -78,7 +86,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
             let bytes = std::fs::read(case.join("stream")).unwrap();
             std::fs::write(case.join("partial"), &bytes[..bytes.len() / 2]).unwrap();
             receive
-                .receive(File::open(case.join("partial")).unwrap(), None)
+                .receive(File::open(case.join("partial")).unwrap(), parent, None)
                 .unwrap_err();
             assert!(destination.join("instance/stale").exists());
             assert!(!destination.join("instance.ro").exists());
@@ -98,6 +106,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                     ValidatedStream::prepare(
                         &receive.directory,
                         &File::open(case.join("stream")).unwrap(),
+                        parent,
                         None,
                         std::time::Instant::now() + crate::host_command::MUTATION_BUDGET,
                     )
@@ -136,7 +145,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                 if replacement != "unchanged" {
                     original = replace_destination(&destination, replacement == "symlink").unwrap();
                 }
-                receive.receive(File::open(case.join("stream")).unwrap(), None)
+                receive.receive(File::open(case.join("stream")).unwrap(), parent, None)
             };
             if replacement.ends_with("symlink") || replacement.ends_with("directory") {
                 assert!(
@@ -148,7 +157,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                 result.unwrap_err();
                 assert!(!original.join("instance").exists());
                 receive
-                    .receive(File::open(case.join("stream")).unwrap(), None)
+                    .receive(File::open(case.join("stream")).unwrap(), parent, None)
                     .unwrap();
             } else {
                 result.unwrap();
@@ -210,13 +219,27 @@ fn a_restarted_send_restores_from_its_complete_stream() {
                 [&bytes[..cut], &bytes[..]].concat(),
                 Some(Some(cut as u64)),
             ),
+            // Restarted inside the first command: the parent is read from
+            // the complete stream, as node-manager reads it.
+            (
+                "restarted-early",
+                [&bytes[..20], &bytes[..]].concat(),
+                Some(Some(20)),
+            ),
             ("partial", bytes[..cut].to_vec(), None),
         ] {
             let destination = fixture.join(case);
             std::fs::create_dir_all(destination.join("snapshot")).unwrap();
-            std::fs::write(destination.join("snapshot/rootfs.btrfs-send"), &staged).unwrap();
+            let staged_path = destination.join("snapshot/rootfs.btrfs-send");
+            std::fs::write(&staged_path, &staged).unwrap();
+            let stream_parent = crate::service::btrfs_send_stream::received_stream_parent_uuid(
+                &File::open(&staged_path).unwrap(),
+                &|| false,
+            )
+            .unwrap();
+            assert!(stream_parent.is_some(), "{case}");
             let receive = ReceiveRoot::open(&destination).unwrap();
-            let received = receive.receive_staged(None);
+            let received = receive.receive_staged(stream_parent, None);
             match expected {
                 Some(salvaged) => {
                     assert_eq!(received.unwrap(), salvaged, "{case}");
@@ -235,7 +258,7 @@ fn a_restarted_send_restores_from_its_complete_stream() {
         }
     });
     // A deliberately failing red run must not strand subvolumes either.
-    for case in ["valid", "restarted", "partial"] {
+    for case in ["valid", "restarted", "restarted-early", "partial"] {
         let Ok(dir) = trusted_paths::open_directory(&fixture.join(case)) else {
             continue;
         };
@@ -265,9 +288,11 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     let source_path = temp.path().join("stream");
     std::fs::write(&source_path, bytes).unwrap();
     let deadline = || std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
+    // The captured fixture is a full stream: no parent is expected.
     let mut prepared = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
         None,
         deadline(),
     )
@@ -291,7 +316,7 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     ] {
         std::fs::write(&source_path, input).unwrap();
         let error = root
-            .receive(File::open(&source_path).unwrap(), None)
+            .receive(File::open(&source_path).unwrap(), None, None)
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(
@@ -304,6 +329,7 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     let error = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
         None,
         std::time::Instant::now(),
     )

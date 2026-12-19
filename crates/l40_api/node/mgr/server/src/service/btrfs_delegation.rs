@@ -1257,9 +1257,12 @@ impl NodeManagerService {
         sandbox_root: PathBuf,
     ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
         let instance_path = sandbox_root.join("instance");
-        let stream_path = rootfs_btrfs_send_path(&sandbox_root.join("snapshot"));
-        let (template, stream_len) = {
-            let stream_path = stream_path.clone();
+        let (template, stream_parent, stream_len) = {
+            let sandbox_root = sandbox_root.clone();
+            let cancel = self
+                .artifact_work
+                .as_ref()
+                .map(|owner| owner.cancel.clone());
             self.off_runtime("validate restore template", move || {
                 // These two precondition checks (template-is-a-subvolume and
                 // template-has-the-expected-`received_uuid`) match the encode
@@ -1272,8 +1275,10 @@ impl NodeManagerService {
                 // stream's parent is used: `btrfs receive` finds the parent by
                 // that UUID, so any other candidate would fail it. With no such
                 // candidate the restore can't proceed on this node, which is a
-                // precondition failure too. A full stream, or one that can't be
-                // read here, takes the first candidate, as before.
+                // precondition failure too. A full stream takes the first
+                // candidate, as before. The receive is then prepared for that
+                // parent, so a stream whose parent can't be read, even from the
+                // complete stream a restarted send leaves, is refused here.
                 let candidates = with_cached_partitions(candidates);
                 let passing = checked_parent_candidates(candidates, |template| {
                     let template_dir = template.digest_dir();
@@ -1298,18 +1303,32 @@ impl NodeManagerService {
                     }
                     Ok(())
                 })?;
-                let stream_parent = std::fs::File::open(&stream_path)
-                    .ok()
-                    .and_then(|stream| {
-                        super::btrfs_send_stream::incremental_parent_uuid(&stream).ok()
-                    })
-                    .flatten();
+                // Open the staged stream as the receive does: relative to the
+                // pinned sandbox root, following no link, without blocking, and
+                // only if it is a regular file with one link.
+                let stream = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?.stream()?;
+                let cancelled = || {
+                    cancel
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                };
+                let stream_parent =
+                    super::btrfs_send_stream::received_stream_parent_uuid(&stream, &cancelled)
+                        .map_err(|error| {
+                            if cancelled() {
+                                return Status::cancelled(
+                                    "btrfs receive cancelled while reading the stream's parent",
+                                );
+                            }
+                            Status::invalid_argument(format!(
+                                "staged btrfs send stream names no readable parent: {error}"
+                            ))
+                        })?;
                 let template = choose_stream_parent(passing, stream_parent)?;
                 Ok((
                     template,
-                    std::fs::metadata(&stream_path)
-                        .ok()
-                        .map(|metadata| metadata.len()),
+                    stream_parent,
+                    stream.metadata().ok().map(|metadata| metadata.len()),
                 ))
             })
             .await?
@@ -1326,7 +1345,7 @@ impl NodeManagerService {
         let salvaged = self
             .off_runtime("receive and publish btrfs stream", move || {
                 let receive = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?;
-                receive.receive_staged(owner.as_ref().map(|owner| &owner.cancel))
+                receive.receive_staged(stream_parent, owner.as_ref().map(|owner| &owner.cancel))
             })
             .await
             .inspect_err(|status| {

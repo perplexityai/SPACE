@@ -1876,14 +1876,15 @@ fn other_environment() -> pplx_space_execution_spec::EnvironmentReference {
 }
 
 /// Write a minimal `btrfs-send` v1 stream file that
-/// `pplx_space_btrfs::send_stream::incremental_parent_uuid` parses:
+/// `pplx_space_btrfs::send_stream::received_stream_parent_uuid` parses:
 /// `None` writes a full `SUBVOL` stream, `Some(uuid)` writes an incremental
-/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`.
+/// `SNAPSHOT` stream carrying `CLONE_UUID = uuid`; both end with `END`.
 fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTempFile {
     const MAGIC: &[u8] = b"btrfs-stream\0";
     const SUBVOL_COMMAND: u16 = 1;
     const SNAPSHOT_COMMAND: u16 = 2;
     const CLONE_UUID_ATTR: u16 = 20;
+    const END_COMMAND: u16 = 21;
 
     let (cmd, payload) = match parent_uuid {
         None => (SUBVOL_COMMAND, Vec::new()),
@@ -1897,13 +1898,43 @@ fn write_btrfs_send_stream(parent_uuid: Option<uuid::Uuid>) -> tempfile::NamedTe
     };
     let mut bytes = MAGIC.to_vec();
     bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
-    bytes.extend_from_slice(&cmd.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    bytes.extend_from_slice(&payload);
+    for (cmd, payload) in [(cmd, payload.as_slice()), (END_COMMAND, &[][..])] {
+        let mut header = [0u8; 10];
+        header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        header[4..6].copy_from_slice(&cmd.to_le_bytes());
+        let crc = btrfs_send_crc(&header, payload);
+        header[6..].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(payload);
+    }
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     file
+}
+
+/// CRC-32C over a command header (CRC field zero) and payload, as `btrfs
+/// send` computes it: Castagnoli polynomial, reflected, seed and final XOR 0.
+fn btrfs_send_crc(header: &[u8], payload: &[u8]) -> u32 {
+    header.iter().chain(payload).fold(0u32, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1))
+        })
+    })
+}
+
+/// A stopped lookup, such as a cancelled restore's, searches no further for
+/// the complete stream behind an unreadable first command.
+#[test]
+fn a_stopped_parent_lookup_searches_no_further() {
+    let parent = uuid::Uuid::from_bytes([7; 16]);
+    let bytes = std::fs::read(write_btrfs_send_stream(Some(parent)).path()).unwrap();
+    let restarted = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(restarted.path(), [&bytes[..20], &bytes[..]].concat()).unwrap();
+    assert_eq!(
+        btrfs_staging::stream_parent_within(restarted.path(), &|| false).unwrap(),
+        Some(parent)
+    );
+    btrfs_staging::stream_parent_within(restarted.path(), &|| true).unwrap_err();
 }
 
 fn build_dir_for(partition: pplx_space_template_model::TemplateCachePartition) -> String {
