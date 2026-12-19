@@ -2121,14 +2121,17 @@ async fn terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_flo
                 }
             } else if request.method == Method::DELETE && request.path == reply_path {
                 reply_deleted.fetch_add(1, Ordering::SeqCst);
-                reply_notify.notify_waiters();
+                reply_notify.notify_one();
                 kube_status(StatusCode::OK, "Success")
             } else {
                 kube_status(StatusCode::BAD_REQUEST, "BadRequest")
             }
         });
-        let (substrate, writer, events_tx) =
+        let (mut substrate, writer, events_tx) =
             build_reflector_substrate(db.pool.clone(), client, None);
+        // Ensure the caller's readiness deadline (not TEST_BLOCKING_DELETE_TIMEOUT's
+        // 20 ms default) is the active blocking-delete deadline.
+        substrate.k8s.k8s_blocking_delete_timeout = DEFAULT_K8S_BLOCKING_DELETE_TIMEOUT;
         let deadline = Instant::now() + Duration::from_millis(900);
         let target = PodProxyWaitTarget {
             generation: 1,
@@ -2136,9 +2139,19 @@ async fn terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_flo
             pod_uid: Some(&pod_uid),
         };
         let drv = async {
-            tokio::task::yield_now().await;
+            // Wait until `reflect_until_pod_ip_assigned` has subscribed inside
+            // `timeout_at(deadline, raced)` rather than racing the cached precheck.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events_tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reflector subscriber did not register in time");
             apply_pod(&writer, &events_tx, &pod_name, failed_pod.clone());
-            delete_notify.notified().await;
+            tokio::time::timeout(Duration::from_secs(2), delete_notify.notified())
+                .await
+                .expect("readiness cleanup did not issue DELETE before timeout");
             let emit_at = deadline
                 .checked_sub(Duration::from_millis(remaining_ms))
                 .expect("remaining_ms fits within readiness budget");
@@ -2157,7 +2170,10 @@ async fn terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_flo
             None,
             None,
         );
-        let ((), resolved) = tokio::join!(drv, wait);
+        let ((), resolved) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(drv, wait) })
+                .await
+                .expect("readiness regression test timed out");
         assert_eq!(resolved?, None, "remaining_ms={remaining_ms}");
         assert_eq!(
             deleted.load(Ordering::SeqCst),

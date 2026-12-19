@@ -25,9 +25,8 @@ const K8S_BLOCKING_DELETE_MAX_INCONCLUSIVE_RETRIES: usize = 1;
 const K8S_BLOCKING_DELETE_INCONCLUSIVE_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Minimum remaining budget required to issue a clamped early confirmation
-/// `GET`. Below this RTT floor, issuing an early `GET` risks a doomed sub-RTT
-/// timeout that would suppress the single final deadline `GET`; break straight
-/// to the final `GET` instead.
+/// `GET` for internal deadlines. Below this RTT floor, skip the low-value
+/// early `GET` and let the single final deadline `GET` run instead.
 const K8S_BLOCKING_DELETE_MIN_EARLY_GET_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Run a Kubernetes pod request, retrying it with jittered backoff while the
@@ -1372,7 +1371,7 @@ type RevokedDel<'a> = (RevHead<'a>, &'a SandboxPodView, Ts, RevOwn);
 #[path = "delete/confirmation_tests.rs"]
 mod confirmation_tests;
 #[cfg(test)]
-#[path = "delete/harness.rs"]
+#[path = "delete/harness_tests.rs"]
 mod harness;
 #[cfg(test)]
 #[path = "delete/tests.rs"]

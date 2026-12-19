@@ -13,8 +13,6 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn early_reflector_wakeup_near_deadline_clamps_get_and_does_not_stack_deadline_get()
 -> TestResult {
-    // Case 1: Wake up 500ms before the 3s deadline (>= 200ms RTT floor, < 2s fallback GET):
-    // clamps early GET to 500ms and does not stack a second deadline GET.
     let pod_name = "space-sbx-near-deadline-g1";
     let expected_uid = PodUid::parse("target-uid-1")?;
     for (wake_ms, replies, expected_outcome, expected_gets, expected_elapsed) in [
