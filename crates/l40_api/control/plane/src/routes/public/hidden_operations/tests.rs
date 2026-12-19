@@ -108,6 +108,16 @@ fn the_router_refuses_a_hidden_operation_no_check_covers() {
         gates(&[native::LIST_SNAPSHOTS, native::ROLLBACK_SANDBOX]).ok(),
         Some(vec![Some(native::LIST_SNAPSHOTS), None, None, None, None]),
     );
+    assert_eq!(
+        gates(&[native::GET_SESSION, native::REVOKE_SESSION]).ok(),
+        Some(vec![
+            None,
+            Some(native::GET_SESSION),
+            Some(native::REVOKE_SESSION),
+            None,
+            None
+        ]),
+    );
     for (hidden, why) in [
         (
             &[native::LIST_PROCESSES][..],
@@ -118,10 +128,7 @@ fn the_router_refuses_a_hidden_operation_no_check_covers() {
             "an action answered before the action parser",
         ),
         (&[native::STREAM_SESSION_EVENTS], "a data-plane operation"),
-        (
-            &[native::GET_SESSION],
-            "a path another method is mounted on",
-        ),
+        (&[native::GET_SESSION], "a path with an ungated method"),
     ] {
         assert!(gates(hidden).is_err(), "{why}");
     }
@@ -166,6 +173,112 @@ impl FeatureFlagProvider for Targeted {
     fn json_value(&self, _: &str, _: &str, _: &Attributes) -> Result<Value, Unresolved> {
         Err(Unresolved::NoAssignment)
     }
+}
+
+#[tokio::test]
+async fn shared_hidden_path_only_dispatches_and_advertises_enabled_methods() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let org = pplx_space_accounts_store::organizations::get_organization(&db.pool, org_id)
+        .await?
+        .expect("seed organization");
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::None);
+    let only = |operation: NativeOperation| {
+        FeatureFlagClient::from_provider(Targeted {
+            subject: org_id.to_string(),
+            operation_id: operation.operation_id(),
+        })
+    };
+
+    // No hidden DELETE exists yet. Use two independent hidden IDs to gate a
+    // synthetic GET/DELETE pair and compare to mounting only visible methods.
+    let read = axum::routing::get(|| async { "read" });
+    let remove = axum::routing::delete(|| async { "removed" });
+    let gated = gated_methods(vec![
+        (native::LIST_SNAPSHOTS, read.clone()),
+        (native::GET_SNAPSHOT, remove.clone()),
+    ]);
+    let without_org = gated
+        .clone()
+        .with_state::<()>(state.clone())
+        .oneshot(Request::new(Body::empty()))
+        .await?;
+    assert_eq!(without_org.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let public = |router: Router| {
+        router
+            .fallback(super::super::error::public_route_not_found)
+            .layer(axum::middleware::from_fn(
+                super::super::error::normalize_public_error_response,
+            ))
+            .layer(axum::middleware::from_fn(
+                pplx_space_public_api_http::with_public_request_id,
+            ))
+            .layer(axum::Extension(AuthOrg(org.clone())))
+    };
+    let both = FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]);
+    for (case, flags, oracle) in [
+        ("none", FeatureFlagClient::disabled(), Router::new()),
+        (
+            "GET",
+            only(native::LIST_SNAPSHOTS),
+            Router::new().route("/shared", read.clone()),
+        ),
+        (
+            "DELETE",
+            only(native::GET_SNAPSHOT),
+            Router::new().route("/shared", remove.clone()),
+        ),
+        (
+            "both",
+            both,
+            Router::new()
+                .route("/shared", read)
+                .route("/shared", remove),
+        ),
+    ] {
+        state.feature_flags = flags;
+        let actual = public(
+            Router::new()
+                .route("/shared", gated.clone())
+                .with_state(state.clone()),
+        );
+        let expected = public(oracle);
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::DELETE,
+            Method::POST,
+            Method::PATCH,
+            Method::OPTIONS,
+        ] {
+            let request = || {
+                Request::builder()
+                    .uri("/shared")
+                    .method(method.clone())
+                    .header("x-request-id", "req-hidden")
+                    .body(Body::empty())
+            };
+            let got = actual.clone().oneshot(request()?).await?;
+            let want = expected.clone().oneshot(request()?).await?;
+            assert_eq!(got.status(), want.status(), "{method} with {case}");
+            assert_eq!(got.headers()["x-request-id"], "req-hidden");
+            for name in ["allow", "content-type", "x-request-id"] {
+                assert_eq!(
+                    got.headers().get(name),
+                    want.headers().get(name),
+                    "{name} for {method} with {case}"
+                );
+            }
+            assert_eq!(
+                axum::body::to_bytes(got.into_body(), 65536).await?,
+                axum::body::to_bytes(want.into_body(), 65536).await?,
+                "body for {method} with {case}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn owner_headers() -> HeaderMap {
