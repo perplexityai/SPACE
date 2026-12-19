@@ -12,7 +12,7 @@ use pplx_space_net_common::{
 };
 use tonic::Status;
 
-const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
+pub(super) const TEMPLATE_NETWORK_POLICY_CACHE_TTL: Duration = Duration::from_secs(30);
 const TEMPLATE_NETWORK_POLICY_FETCH_CAPACITY: usize = 32;
 const TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 // A read ends before an entry written after it asked can expire.
@@ -448,18 +448,24 @@ impl TemplateNetworkPolicyCache {
             .map_err(pplx_space_sbx_mgr_client::template_policy_dependency_status)
     }
 
-    /// Whether the cache holds a default for `template` other than `checked`,
-    /// which it kept. Only a lookup that asked after `checked` was kept can
-    /// replace it, so the other default is newer. It never waits on
-    /// Template Manager.
-    pub(crate) async fn replaced(&self, template: &str, checked: &EffectiveNetworkPolicy) -> bool {
+    /// Whether the cache still holds `checked`, which it kept, as
+    /// `template`'s default. Only a lookup that asked after `checked` was
+    /// kept can replace it, so another default is newer. An emptied, dropped
+    /// or expired entry may predate a newer one, so it doesn't count. It
+    /// never waits on Template Manager.
+    pub(crate) async fn still_holds(
+        &self,
+        template: &str,
+        checked: &EffectiveNetworkPolicy,
+    ) -> bool {
         self.inner
             .lock()
             .await
             .cached
             .get(template)
+            .filter(|cached| tokio::time::Instant::now() < cached.refresh_after)
             .and_then(|cached| cached.policy.as_ref())
-            .is_some_and(|cached| !same_default(cached, checked))
+            .is_some_and(|cached| same_default(cached, checked))
     }
 
     /// Change notifications from now on, so an update can tell whether the

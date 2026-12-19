@@ -314,15 +314,14 @@ impl SandboxManagerService {
             match template_default_check {
                 Some((template, checked)) if template == sandbox.template => match checked {
                     Some((policy, mut changes)) => {
-                        // The default changed while the update waited, so
-                        // the one it checked may be gone: a notification
-                        // said so, or another lookup already cached a newer
-                        // one. As with a changed row, the next send checks
-                        // the new one.
+                        // The default may have changed while the update
+                        // waited: a notification said so, or the cache no
+                        // longer holds the one it checked. As with a changed
+                        // row, the next send checks the current one.
                         if changes.changed(&template)
-                            || self
+                            || !self
                                 .template_network_policies
-                                .replaced(&template, &policy)
+                                .still_holds(&template, &policy)
                                 .await
                         {
                             return Err(

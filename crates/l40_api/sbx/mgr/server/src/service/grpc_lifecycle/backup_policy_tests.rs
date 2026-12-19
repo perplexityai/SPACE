@@ -2086,9 +2086,13 @@ async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
 
 /// A newer default cached while an update waits for the sandbox's wake lock,
 /// before its notification arrives, refuses the update as aborted with the
-/// dependency marker, as the notification would.
+/// dependency marker, as the notification would. So does a cache that no
+/// longer holds the newer one, since nothing then shows which is current.
+#[rstest::rstest]
+#[case::still_cached(false)]
+#[case::then_emptied(true)]
 #[tokio::test]
-async fn a_newer_default_cached_while_an_update_waits_for_the_wake_lock() {
+async fn a_newer_default_cached_while_an_update_waits_for_the_wake_lock(#[case] emptied: bool) {
     use std::time::Duration;
     let served = Arc::new(std::sync::Mutex::new((Egress::Allow, 5)));
     let template_manager = {
@@ -2130,9 +2134,47 @@ async fn a_newer_default_cached_while_an_update_waits_for_the_wake_lock() {
         .require_hint("seed", &newer, true)
         .await
         .expect("another request reads the newer default");
+    if emptied {
+        // As an older lookup answering with the previous default would.
+        service.template_network_policies.invalidate("seed").await;
+    }
     drop(wake);
 
     let error = clear.await.expect_err("the checked default was replaced");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// An update that waits for the sandbox's wake lock past the cached
+/// lifetime of the default it checked is refused as aborted with the
+/// dependency marker, even with no other lookup since: the default may have
+/// changed with its notification still on the way.
+#[tokio::test(start_paused = true)]
+async fn an_update_that_waits_past_its_checked_defaults_lifetime_is_refused() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(crate::service::network_policy::TEMPLATE_NETWORK_POLICY_CACHE_TTL) => {}
+    }
+    drop(wake);
+
+    let error = clear.await.expect_err("the checked default expired");
 
     assert!(
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
