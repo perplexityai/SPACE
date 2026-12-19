@@ -490,3 +490,121 @@ async fn stop_preserves_marked_failed_runtime_and_quarantine_reason_stays_non_su
         assert_eq!(got.as_deref(), Some(expected_code.as_str()));
     }
 }
+
+#[tokio::test]
+async fn interrupted_exchange_displaced_backup_blocks_staging_cleanup() {
+    let h = H::new();
+    let id: SandboxId = h.id.parse().unwrap();
+    let (scope_id, generation, attempt) = (
+        pplx_space_snapshot_model::TransferScopeId::new(),
+        ExecutionGeneration::new(2).unwrap(),
+        AttemptId::new(),
+    );
+    let old_uri: pplx_space_artifact_model::ExactStorageUri = format!(
+        "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+        pplx_space_snapshot_model::SnapshotId::new()
+    )
+    .parse()
+    .unwrap();
+    let new_uri: pplx_space_artifact_model::ExactStorageUri = format!(
+        "s3://snapshots/suspend/{id}/{}?region=us-east-1",
+        pplx_space_snapshot_model::SnapshotId::new()
+    )
+    .parse()
+    .unwrap();
+    let canonical = h.cache.join(&h.id);
+    let staged = h.svc.restore_staging_root(id, scope_id);
+    let (mut meta, _) = crate::service::recovery_cross_node::tests::disk_artifact_meta();
+    meta.sandbox_id = h.id.clone();
+    crate::service::recovery_cross_node::tests::write_received(&staged, &old_uri, &meta);
+    crate::snapshot_restore::write_canonical_restore_exchange_receipt(
+        &canonical, id, scope_id, generation, attempt, &old_uri, &new_uri,
+    )
+    .unwrap();
+    let scope = db::RestoreTransferScopeRow {
+        transfer_scope_id: scope_id,
+        execution_generation: Some(generation),
+        activation_attempt_id: Some(attempt),
+        staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(&h.id, scope_id)
+            .to_string_lossy()
+            .into_owned(),
+    };
+    db::insert_restore_transfer_scope(
+        &h.svc.db_conn().unwrap(),
+        &h.id,
+        scope_id,
+        Some(generation),
+        Some(attempt),
+        &scope.staging_dir,
+    )
+    .unwrap();
+
+    // Displaced root carries an unretired restore-upgrade backup from an older
+    // binary's interrupted exchange: every staging-cleanup path fails closed.
+    let displaced_snaps = staged.join("snapshots");
+    let backup_dir = displaced_snaps.join(format!("{PREFIX}{}", AttemptId::new()));
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::write(backup_dir.join("rootfs.ext4"), DISK).unwrap();
+
+    let err = h
+        .svc
+        .verify_exchanged_restore_remnant(id, &scope, &new_uri)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RestoreError::RetainedFilesystemOnlyCopy { .. }
+    ));
+    let retry_err = h
+        .svc
+        .claim_and_clean_retryable_restore_transfer_scope(&h.id, &scope, generation, attempt)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        retry_err,
+        RestoreError::RetainedFilesystemOnlyCopy { .. }
+    ));
+    // Re-seed a rowless scope (sandbox row removed while scope remains) to cover
+    // rowless retirement too.
+    db::delete_sandbox(&h.svc.db_conn().unwrap(), &h.id).unwrap();
+    db::insert_restore_transfer_scope(
+        &h.svc.db_conn().unwrap(),
+        &h.id,
+        scope_id,
+        Some(generation),
+        Some(attempt),
+        &scope.staging_dir,
+    )
+    .unwrap();
+    let retire_err = h
+        .svc
+        .retire_rowless_restore_transfer_scope(&h.id, scope.clone())
+        .await
+        .unwrap_err();
+    assert!(is_retained(&retire_err), "{retire_err}");
+    intact(&backup_dir);
+    assert!(h.cleanups.lock().unwrap().is_empty());
+
+    // Unreadable displaced `snapshots/` fails closed as retryable inspection error.
+    fs::remove_dir_all(&displaced_snaps).unwrap();
+    fs::write(&displaced_snaps, b"not-a-dir").unwrap();
+    let io_err = h
+        .svc
+        .verify_exchanged_restore_remnant(id, &scope, &new_uri)
+        .unwrap_err();
+    assert!(matches!(
+        io_err,
+        RestoreError::InspectRestoreUpgradeBackup { .. }
+    ));
+    let retire_io = h
+        .svc
+        .retire_rowless_restore_transfer_scope(&h.id, scope.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(retire_io.code(), Code::Unavailable);
+
+    // Once the displaced backup is retired, remnant verification succeeds.
+    fs::remove_file(&displaced_snaps).unwrap();
+    h.svc
+        .verify_exchanged_restore_remnant(id, &scope, &new_uri)
+        .unwrap();
+}

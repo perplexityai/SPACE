@@ -702,6 +702,30 @@ impl SandboxManagerService {
             .await
     }
 
+    async fn refuse_staging_backup_before_removal(
+        &self,
+        sandbox_id: &str,
+        transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+        context: &'static str,
+    ) -> Result<(), Status> {
+        let id = SandboxId::from_str(sandbox_id).map_err(|error| {
+            Status::failed_precondition(format!("invalid restore scope sandbox: {error}"))
+        })?;
+        self.refuse_if_unretired_restore_upgrade_backup(
+            id,
+            self.restore_staging_root(id, transfer_scope_id)
+                .join("snapshots"),
+            context,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. } => {
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(error.to_string())
+            }
+            _ => Status::unavailable(error.to_string()),
+        })
+    }
+
     pub(super) async fn retire_rowless_restore_transfer_scope(
         &self,
         sandbox_id: &str,
@@ -724,6 +748,12 @@ impl SandboxManagerService {
             return Ok(false);
         }
 
+        self.refuse_staging_backup_before_removal(
+            sandbox_id,
+            scope.transfer_scope_id,
+            "rowless restore-scope retirement",
+        )
+        .await?;
         self.cancel_restore_transfer_scope_and_remove_staging(sandbox_id, &scope)
             .await?;
 
@@ -753,6 +783,12 @@ impl SandboxManagerService {
         sandbox_id: &str,
         scope: crate::db::RestoreTransferScopeRow,
     ) -> Result<bool, Status> {
+        self.refuse_staging_backup_before_removal(
+            sandbox_id,
+            scope.transfer_scope_id,
+            "orphan-quarantine restore-scope retirement",
+        )
+        .await?;
         self.cancel_restore_transfer_scope_and_remove_staging(sandbox_id, &scope)
             .await?;
 

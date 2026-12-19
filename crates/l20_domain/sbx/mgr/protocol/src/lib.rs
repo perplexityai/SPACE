@@ -197,8 +197,8 @@ pub const SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE: &str =
 /// evidence. Its runtime may still be live; deleting its files is not a safe
 /// recovery action.
 pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
-/// `failure_reason` prefix sandbox-manager stamps on a sandbox quarantined
-/// with an unretired restore-upgrade backup (`d-operation-restore-upgrade-*`).
+/// Reserved `failure_reason` prefix recognized on a sandbox held with an
+/// unretired restore-upgrade backup (`d-operation-restore-upgrade-*`).
 /// Like suspend retention evidence, ordinary delete and cluster-deleted
 /// eviction refuse the row until an operator explicitly discards it.
 pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_backup";

@@ -73,6 +73,21 @@ pub(super) async fn prepare_suspend_restore_dir(
                 "restore transfer belongs to another activation",
             )));
         }
+        let id = sandbox_id
+            .parse::<pplx_space_sandbox_model::SandboxId>()
+            .map_err(|source| RestoreError::InvalidSandboxId {
+                value: sandbox_id.clone(),
+                source,
+            })?;
+        service
+            .refuse_if_unretired_restore_upgrade_backup(
+                id,
+                service
+                    .restore_staging_root(id, previous.transfer_scope_id)
+                    .join("snapshots"),
+                "in-place restore-scope cleanup",
+            )
+            .await?;
         service
             .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, previous)
             .await

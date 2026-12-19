@@ -1310,7 +1310,7 @@ impl SandboxManagerService {
         Ok(scope)
     }
 
-    async fn claim_and_clean_retryable_restore_transfer_scope(
+    pub(super) async fn claim_and_clean_retryable_restore_transfer_scope(
         &self,
         sandbox_id: &str,
         existing: &crate::db::RestoreTransferScopeRow,
@@ -1326,6 +1326,19 @@ impl SandboxManagerService {
         if !existing.admits_attempt(Some(execution_generation), Some(activation_attempt_id)) {
             return Ok(None);
         }
+        let id = SandboxId::from_str(sandbox_id).map_err(|source| {
+            crate::snapshot_restore::RestoreError::InvalidSandboxId {
+                value: sandbox_id.to_owned(),
+                source,
+            }
+        })?;
+        self.refuse_if_unretired_restore_upgrade_backup(
+            id,
+            self.restore_staging_root(id, existing.transfer_scope_id)
+                .join("snapshots"),
+            "retryable restore-scope cleanup",
+        )
+        .await?;
 
         let claimed = {
             let db = self.db.lock().map_err(|_| {
@@ -1397,6 +1410,21 @@ impl SandboxManagerService {
                 "missing exchanged restore owner".into(),
             ));
         };
+        let staged = self.restore_staging_root(id, scope.transfer_scope_id);
+        let snapshots_dir = staged.join("snapshots");
+        if super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir).map_err(
+            |source| RestoreError::InspectRestoreUpgradeBackup {
+                sandbox_id: id,
+                context: "exchanged restore-remnant cleanup",
+                path: snapshots_dir,
+                source,
+            },
+        )? {
+            return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                sandbox_id: id,
+                context: "exchanged restore-remnant cleanup",
+            });
+        }
         let old = canonical_restore_exchange_old_source_at(
             &self.cache_root().join(id.to_string()),
             id,
@@ -1410,7 +1438,6 @@ impl SandboxManagerService {
                 "canonical restore root for {id} has no durable exchange receipt; retry"
             ))
         })?;
-        let staged = self.restore_staging_root(id, scope.transfer_scope_id);
         let actual = reclaimable_published_remote_restore_source_at(&staged, id)?;
         ensure_staged_restore_source(&old, actual.as_ref())
     }
@@ -1740,11 +1767,17 @@ impl SandboxManagerService {
                         execution_generation,
                         activation_attempt_id,
                     )?;
-                    self.verify_exchanged_restore_remnant(
-                        sandbox_id,
-                        &scope,
-                        expected_restore_source,
-                    )?;
+                    let verify_scope = scope.clone();
+                    let verify_source = expected_restore_source.clone();
+                    self.blocking_artifact_io(move |service| {
+                        Ok(service.verify_exchanged_restore_remnant(
+                            sandbox_id,
+                            &verify_scope,
+                            &verify_source,
+                        ))
+                    })
+                    .await
+                    .map_err(|error| RestoreError::Other(error.message().to_owned()))??;
                     Some(scope)
                 } else {
                     None
@@ -1846,9 +1879,18 @@ impl SandboxManagerService {
                             .await
                     }
                     .map_err(|error| {
-                        RestoreError::Other(format!(
-                            "retire superseded restore transfer scope for {canonical_id}: {error}"
-                        ))
+                        if pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(
+                            &error,
+                        ) {
+                            RestoreError::RetainedFilesystemOnlyCopy {
+                                sandbox_id,
+                                context: "superseded restore-scope cleanup",
+                            }
+                        } else {
+                            RestoreError::Other(format!(
+                                "retire superseded restore transfer scope for {canonical_id}: {error}"
+                            ))
+                        }
                     })?;
                     if !retired {
                         return Err(RestoreError::Other(format!(

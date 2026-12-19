@@ -459,7 +459,17 @@ impl SandboxManagerService {
                 }
                 service
                     .verify_exchanged_restore_remnant(id, &proof.scope, &proof.source)
-                    .map_err(|e| Status::failed_precondition(e.to_string()))
+                    .map_err(|e| match e {
+                        crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
+                            ..
+                        } => pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                            e.to_string(),
+                        ),
+                        crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
+                            ..
+                        } => Status::unavailable(e.to_string()),
+                        other => Status::failed_precondition(other.to_string()),
+                    })
             })
             .await?;
             require_current(&row.id, &prepared.claim).await?;
