@@ -69,21 +69,21 @@ async fn seed_history(
     Ok((id, newest))
 }
 
-// Inspect the same connection the store just used. The result column
-// distinguishes the projection from the preliminary sandbox lock. A scalar
-// subquery rejects ambiguous matches instead of measuring an arbitrary one.
-async fn projection_sql(conn: &mut sqlx::PgConnection, column: &str) -> TestResult<String> {
+// Inspect the same connection the store just used. Each substring uniquely
+// identifies one prepared statement on that connection. A scalar subquery
+// rejects ambiguous matches instead of measuring an arbitrary one.
+async fn projection_sql(conn: &mut sqlx::PgConnection, needle: &str) -> TestResult<String> {
     let statement: Option<String> = sqlx::query_scalar(sql!(
         "SELECT (SELECT statement FROM pg_prepared_statements
                   WHERE NOT from_sql AND strpos(statement, $1) > 0)"
     ))
-    .bind(column)
+    .bind(needle)
     .fetch_one(conn)
     .await?;
-    Ok(statement.ok_or_else(|| format!("no cached projection selecting {column}"))?)
+    Ok(statement.ok_or_else(|| format!("no cached projection containing {needle}"))?)
 }
 
-async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNode)>> {
+async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNode, PlanNode)>> {
     let node = NodeId::new();
     insert_ready_worker_node(pool, node).await?;
     let (first, snapshot) = seed_history(pool, node, count).await?;
@@ -113,11 +113,23 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     for id in [first, second] {
         assert!(rows.iter().any(|row| row.0 == id));
     }
+    let publish_prelock_query = projection_sql(&mut tx, "ORDER BY s.id").await?;
     let publish_query = projection_sql(&mut tx, "AS published_artifact_id").await?;
     tx.rollback().await?;
 
     let ready_sql = format!("PREPARE ready(uuid) AS {ready_query}");
     let ready_args = format!("EXECUTE ready('{}')", snapshot.as_uuid());
+    let publish_prelock_sql = format!(
+        "PREPARE publish_prelock(uuid, jsonb, text, text, text, text) AS {publish_prelock_query}"
+    );
+    let publish_prelock_args = format!(
+        "EXECUTE publish_prelock('{}', '{input}', '{}', '{}', '{}', '{}')",
+        node.as_uuid(),
+        BINDS.recovery_receipt_kind.as_str(),
+        BINDS.quarantine_source.as_str(),
+        BINDS.exact_policy.as_str(),
+        BINDS.exact_or_pre_quarantine_policy.as_str(),
+    );
     let publish_sql =
         format!("PREPARE publish(uuid, jsonb, text, text, text, text, uuid[]) AS {publish_query}");
     let publish_args = format!(
@@ -134,6 +146,7 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     for mode in PLAN_CACHE_MODES {
         plans.push((
             explain_prepared(pool, &ready_sql, &ready_args, mode).await?,
+            explain_prepared(pool, &publish_prelock_sql, &publish_prelock_args, mode).await?,
             explain_prepared(pool, &publish_sql, &publish_args, mode).await?,
         ));
     }
@@ -161,10 +174,11 @@ async fn suspend_projection_work_scales_with_history() -> TestResult {
     }
     let mut regressions = Vec::new();
     for (i, mode) in PLAN_CACHE_MODES.into_iter().enumerate() {
-        let (ready, publish) = &samples[0][i];
-        let (long_ready, long_publish) = &samples[1][i];
+        let (ready, publish_prelock, publish) = &samples[0][i];
+        let (long_ready, long_publish_prelock, long_publish) = &samples[1][i];
         for (query, small, large) in [
             ("ready", ready, long_ready),
+            ("publish_prelock", publish_prelock, long_publish_prelock),
             ("publish", publish, long_publish),
         ] {
             for (metric, before, after) in [
