@@ -1348,6 +1348,7 @@ fn published_sandbox_state_uses_batched_enrichment() {
         applied_generation: 7,
         applied_source: NetworkPolicySource::Override as i32,
         authority: PolicyAuthority::Cluster.as_proto_i32(),
+        applied_policy_ref: "cluster:sandbox:installed:generation:7:sha256:00".to_owned(),
         ..NetworkPolicyDetail::default()
     };
     let snapshot = SnapshotDetail {
@@ -1363,6 +1364,7 @@ fn published_sandbox_state_uses_batched_enrichment() {
     assert_eq!(state.observed_network_policy_generation, 7);
     assert_eq!(state.observed_network_policy_source, policy.applied_source);
     assert_eq!(state.observed_network_policy_authority, policy.authority);
+    assert_eq!(state.observed_network_policy_ref, policy.applied_policy_ref);
     assert_eq!(state.disk_usage_bytes, Some(42));
     assert_eq!(state.snapshots, vec![snapshot]);
     assert_eq!(state.execution, Some(execution));
@@ -1543,6 +1545,7 @@ fn published_sandbox_state_ignores_lifecycle_condition_clocks_for_activity() {
     assert_eq!(state.observed_network_policy_generation, 0);
     assert_eq!(state.observed_network_policy_source, 0);
     assert_eq!(state.observed_network_policy_authority, 0);
+    assert_eq!(state.observed_network_policy_ref, "");
     assert_eq!(state.last_used_at, None);
     assert_eq!(state.last_access_at, None);
     assert_eq!(state.last_command_at, None);

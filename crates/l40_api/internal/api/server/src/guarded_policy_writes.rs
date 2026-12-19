@@ -9,6 +9,7 @@
 use pplx_space_net_common::{
     EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
 };
+use pplx_space_policy_authority::PolicyAuthority;
 use tonic::Status;
 
 use crate::metadata::SandboxPolicyRow;
@@ -76,6 +77,33 @@ pub(crate) fn expected_sandbox_policy_ref(
         return None;
     }
     EffectiveNetworkPolicyRef::cluster(scope, owner, generation, network_policy_hash(policy)).ok()
+}
+
+/// Whether a node's report of the policy a sandbox's gateway applied may be
+/// recorded as observed. Once references are emitted, a cluster-authority
+/// report naming the reference its gateway installed is recorded only when
+/// that's the reference the cluster expects. A report without one (an older
+/// node-controller or Sandbox Manager, or a gateway that doesn't verify
+/// digests), a sandbox the cluster names none for, and a report under any
+/// other authority are recorded as before references.
+pub(crate) fn applied_report_is_recordable(
+    writes: GuardedClusterPolicyWrites,
+    authority: Option<PolicyAuthority>,
+    published_ref: &str,
+    expected: Option<&EffectiveNetworkPolicyRef>,
+) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    if writes == GuardedClusterPolicyWrites::Off
+        || authority != Some(PolicyAuthority::Cluster)
+        || published_ref.is_empty()
+    {
+        return true;
+    }
+    published_ref
+        .parse::<EffectiveNetworkPolicyRef>()
+        .is_ok_and(|published| &published == expected)
 }
 
 /// Refuse a batch holding a policy with forward rules to a reader that
