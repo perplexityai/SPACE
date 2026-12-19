@@ -29,7 +29,9 @@ HOOKS_CRATE = "crates/l10_foundation/test/hooks"
 # Compiled by test, bench and example targets, which name their own features.
 UNSHIPPED_DIRS = frozenset({"tests", "benches", "examples"})
 
-_FEATURE_CHECK = re.compile(r'feature\s*=\s*"test-hooks"')
+_FEATURE_CHECK = re.compile(r'\bfeature\s*=\s*"test-hooks"')
+_CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
+_RAW_STRING = re.compile(r'r(#*)"')
 _WIRING_LITERAL = re.compile(rf"^{WIRING}\s*=\s*(\{{.*?^\}})", re.MULTILINE | re.DOTALL)
 
 
@@ -43,6 +45,64 @@ def wired_packages(rust_bzl: str) -> set[str]:
     except (SyntaxError, ValueError) as error:
         raise AssertionError(f"{RUST_BZL}: {WIRING} must stay a literal dict: {error}") from error
     return {package for (package, _target), features in entries.items() if FEATURE in features}
+
+
+def code_only(text: str) -> str:
+    """Blank comments and string contents, keeping offsets and line numbers.
+
+    A string that is exactly the feature name is kept, since that is how a
+    predicate names it. Any other string is blanked, so an example quoted in
+    a raw string cannot look like a predicate. Char literals are skipped whole
+    so `'"'` does not open a string.
+    """
+    out = list(text)
+    index, length = 0, len(text)
+
+    def blank(start: int, end: int) -> None:
+        out[start:end] = [c if c == "\n" else " " for c in text[start:end]]
+
+    while index < length:
+        char = text[index]
+        raw = _RAW_STRING.match(text, index) if char == "r" else None
+        if char == "'" and (literal := _CHAR_LITERAL.match(text, index)):
+            index = literal.end()
+        elif raw or char == '"':
+            closing = '"' + raw.group(1) if raw else '"'
+            body = raw.end() if raw else index + 1
+            end = body
+            while end < length and not text.startswith(closing, end):
+                end += 2 if text[end] == "\\" and not raw else 1
+            if text[body:end] != FEATURE:
+                blank(body, end)
+            index = end + len(closing)
+        elif text.startswith("//", index):
+            end = text.find("\n", index)
+            end = length if end == -1 else end
+            blank(index, end)
+            index = end
+        elif text.startswith("/*", index):
+            depth, end = 1, index + 2
+            while end < length and depth:
+                if text.startswith("/*", end):
+                    depth, end = depth + 1, end + 2
+                elif text.startswith("*/", end):
+                    depth, end = depth - 1, end + 2
+                else:
+                    end += 1
+            blank(index, end)
+            index = end
+        else:
+            index += 1
+    return "".join(out)
+
+
+def first_feature_check(text: str) -> int | None:
+    """The line of the first `feature = "test-hooks"` predicate in code, if any."""
+    if f'"{FEATURE}"' not in text:
+        return None
+    code = code_only(text)
+    match = _FEATURE_CHECK.search(code)
+    return None if match is None else code.count("\n", 0, match.start()) + 1
 
 
 def checking_packages(root: Path) -> dict[str, str]:
@@ -63,10 +123,9 @@ def checking_packages(root: Path) -> dict[str, str]:
             label = package.relative_to(root).as_posix()
             if label in found:
                 continue
-            for number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
-                if _FEATURE_CHECK.search(line) and not line.lstrip().startswith("//"):
-                    found[label] = f"{source.relative_to(root).as_posix()}:{number}"
-                    break
+            line = first_feature_check(source.read_text(encoding="utf-8"))
+            if line is not None:
+                found[label] = f"{source.relative_to(root).as_posix()}:{line}"
     return found
 
 
@@ -178,15 +237,57 @@ def test_entry_for_a_crate_that_stopped_checking_fails(tmp_path: Path) -> None:
         pytest.param(crate(HOOKS_CRATE, {"src/lib.rs": HOOK}), id="the-hooks-crate"),
         pytest.param(crate(PACKAGE, {"tests/faults.rs": HOOK}), id="an-integration-test"),
         pytest.param(crate(PACKAGE, {"benches/faults.rs": HOOK}), id="a-bench"),
+        pytest.param(crate(PACKAGE, {"src/lib.rs": f"// {HOOK}"}), id="a-line-comment"),
         pytest.param(
-            crate(PACKAGE, {"src/lib.rs": '// #[cfg(feature = "test-hooks")] was here\n'}),
-            id="a-comment",
+            crate(PACKAGE, {"src/lib.rs": f"fn real() {{}} // {HOOK}"}),
+            id="a-trailing-comment",
+        ),
+        pytest.param(crate(PACKAGE, {"src/lib.rs": f"/*\n{HOOK}*/\n"}), id="a-block-comment"),
+        pytest.param(
+            crate(PACKAGE, {"src/lib.rs": f"/* outer /* inner */\n{HOOK}*/\n"}),
+            id="a-nested-block-comment",
+        ),
+        pytest.param(
+            crate(PACKAGE, {"src/lib.rs": f'const EXAMPLE: &str = r#"\n{HOOK}"#;\n'}),
+            id="a-raw-string",
+        ),
+        pytest.param(
+            crate(PACKAGE, {"src/lib.rs": 'const NAME: &str = "feature = \\"test-hooks\\"";\n'}),
+            id="an-escaped-string",
         ),
         pytest.param({"crates/notes/sketch.rs": HOOK}, id="a-file-outside-any-crate"),
     ],
 )
 def test_needs_no_entry(tmp_path: Path, files: dict[str, str]) -> None:
     assert violations(tree(tmp_path, files)) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        pytest.param(
+            '#[cfg(feature =\n    "test-hooks")]\nfn fault() {}\n',
+            1,
+            id="split-across-lines",
+        ),
+        pytest.param(
+            '#[cfg(all(\n    unix,\n    feature = "test-hooks",\n))]\nfn fault() {}\n',
+            3,
+            id="inside-all",
+        ),
+        pytest.param(f"const QUOTE: char = '\"';\n{HOOK}", 2, id="after-a-quote-char"),
+        pytest.param(f'const NOTE: &str = "// not a comment";\n{HOOK}', 2, id="after-a-string"),
+        pytest.param(f"/* gone */ {HOOK}", 1, id="after-a-block-comment"),
+        pytest.param('fn on() -> bool {\n    cfg!(feature = "test-hooks")\n}\n', 2, id="cfg-macro"),
+    ],
+)
+def test_predicate_in_code_is_found(tmp_path: Path, source: str, line: int) -> None:
+    root = tree(tmp_path, crate(PACKAGE, {"src/lib.rs": source}))
+
+    failures = violations(root)
+
+    assert len(failures) == 1
+    assert failures[0].startswith(f"{PACKAGE}/src/lib.rs:{line}: ")
 
 
 def test_nested_crate_is_checked_on_its_own(tmp_path: Path) -> None:
