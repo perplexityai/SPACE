@@ -134,6 +134,29 @@ pub async fn connect_with_retry_policy(
     Ok(client_from_channel(channel))
 }
 
+/// Connect to the sbx-manager gRPC service over one pinned Unix-socket
+/// connection that never redials after a disconnect.
+///
+/// Use this for inspect-then-mutate flows (such as operator discard deletes)
+/// where a server restart or rollback between RPCs must fail closed rather
+/// than delivering the mutation to a replacement process.
+pub async fn connect_single_connection() -> Result<SandboxManagerGrpcClient, ConnectError> {
+    connect_single_connection_at(Path::new(SOCKET_PATH)).await
+}
+
+/// [`connect_single_connection`] targeting a caller-supplied Unix socket path.
+pub async fn connect_single_connection_at(
+    socket_path: &Path,
+) -> Result<SandboxManagerGrpcClient, ConnectError> {
+    let channel = pplx_space_common_grpc::connect_uds_single_connection_with_endpoint(
+        "sandbox-manager",
+        socket_path,
+        configured_endpoint()?,
+    )
+    .await?;
+    Ok(client_from_channel(channel))
+}
+
 /// Allow node-owned capture to answer before sandbox-manager's waiter expires.
 /// Callers supply the node capture budget without adding node-client dependencies
 /// to consumers that only talk to sandbox-manager.

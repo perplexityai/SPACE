@@ -267,71 +267,7 @@ pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
 pub(in crate::service) fn has_unretired_restore_upgrade_backup(
     snapshots_dir: &std::path::Path,
 ) -> std::io::Result<bool> {
-    use super::grpc_spaced_process_snapshots::snapshot_entry_metadata;
-    match std::fs::symlink_metadata(snapshots_dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(false),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    }
-    let entries = match std::fs::read_dir(snapshots_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if !is_restore_upgrade_backup_name(&name) {
-            continue;
-        }
-        match snapshot_entry_metadata(&entry.path()) {
-            Ok(metadata) if metadata.is_dir() => return Ok(true),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
-}
-
-/// Unretired restore-upgrade backup directories present under `snapshots_dir`,
-/// sorted by name. Does not follow a symlinked `snapshots_dir`.
-pub(in crate::service) fn unretired_restore_upgrade_backups(
-    snapshots_dir: &std::path::Path,
-) -> std::io::Result<Vec<String>> {
-    use super::grpc_spaced_process_snapshots::snapshot_entry_metadata;
-    match std::fs::symlink_metadata(snapshots_dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(Vec::new()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    }
-    let entries = match std::fs::read_dir(snapshots_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if !is_restore_upgrade_backup_name(&name) {
-            continue;
-        }
-        match snapshot_entry_metadata(&entry.path()) {
-            Ok(metadata) if metadata.is_dir() => found.push(name),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    found.sort();
-    Ok(found)
+    inspect_eviction_snapshots(snapshots_dir, None).map(|(backup, _)| backup.is_some())
 }
 
 /// Single-pass eviction directory check: looks for an unretired
@@ -742,11 +678,11 @@ impl SandboxManagerService {
         result
     }
 
-    /// Refuse eviction on a blocking thread when the sandbox holds an unretired
+    /// Refuse eviction inline (off the DB lock so the claim's SQLite write
+    /// stays in the same poll) when the sandbox holds an unretired
     /// restore-upgrade backup and, for pinned or stale-copy claims, when an
-    /// unrecorded user snapshot is present — in a single `read_dir` pass while
-    /// the caller holds the cleanup fence and any artifact lock.
-    async fn refuse_eviction_snapshot_blockers(
+    /// unrecorded user snapshot is present.
+    fn refuse_eviction_snapshot_blockers(
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
@@ -770,17 +706,13 @@ impl SandboxManagerService {
             None
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        let display_dir = snapshots_dir.display().to_string();
-        let (backup, unrecorded) = tokio::task::spawn_blocking(move || {
-            inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
-        })
-        .await
-        .map_err(|error| {
-            Status::unavailable(format!(
-                "join eviction snapshot scan for {display_dir} failed: {error}"
-            ))
-        })?
-        .map_err(|error| Status::unavailable(format!("couldn't list {display_dir}: {error}")))?;
+        let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't list {}: {error}",
+                    snapshots_dir.display()
+                ))
+            })?;
         if let Some(backup) = backup {
             tracing::warn!(
                 sandbox_id,
@@ -919,8 +851,7 @@ impl SandboxManagerService {
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
-        self.refuse_eviction_snapshot_blockers(sandbox_id, check_unrecorded)
-            .await?;
+        self.refuse_eviction_snapshot_blockers(sandbox_id, check_unrecorded)?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(

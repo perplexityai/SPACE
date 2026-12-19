@@ -112,3 +112,53 @@ async fn configured_endpoint_advertises_the_multiplexed_connection_window() {
         pplx_space_common_grpc::MULTIPLEXED_CONNECTION_WINDOW_BYTES
     );
 }
+
+#[tokio::test]
+async fn single_connection_channel_refuses_to_redial_after_server_swap() {
+    let sockets = tempfile::tempdir().unwrap();
+    let socket_path = sockets.path().join("sbx-mgr.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+
+    let first_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // Close immediately after the initial handshake so the pinned
+        // client observes a broken peer.
+        drop(stream);
+        drop(listener);
+    });
+
+    let mut client = connect_single_connection_at(&socket_path)
+        .await
+        .expect("initial single-connection dial succeeds");
+    first_server.await.unwrap();
+
+    // Bind a replacement listener on the same Unix socket path, mimicking a
+    // sandbox-manager restart/rollback between `State` and `Delete`.
+    let _ = std::fs::remove_file(&socket_path);
+    let replacement = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let replacement_accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_flag = std::sync::Arc::clone(&replacement_accepted);
+    let replacement_task = tokio::spawn(async move {
+        if replacement.accept().await.is_ok() {
+            accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let status = client
+        .delete(proto::DeleteRequest {
+            sandbox_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+            template_filter: None,
+            blocking: false,
+            discard_retained_filesystem_reason: Some("test".to_owned()),
+        })
+        .await
+        .expect_err("pinned single-connection client must not redial replacement server");
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    replacement_task.abort();
+    assert!(
+        !replacement_accepted.load(std::sync::atomic::Ordering::SeqCst),
+        "replacement listener must never receive a redialed connection"
+    );
+}

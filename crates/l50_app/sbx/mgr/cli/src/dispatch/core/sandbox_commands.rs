@@ -69,7 +69,7 @@ pub(super) async fn handle(command: Commands, client: &mut SandboxClient) {
             discard_retained_filesystem,
             reason,
         } => match reason.filter(|_| discard_retained_filesystem) {
-            Some(reason) => handle_discard_delete(client, id, blocking, reason).await,
+            Some(reason) => handle_discard_delete(id, blocking, reason).await,
             None => handle_delete(client, id, all, template, blocking).await,
         },
         _ => unreachable!("command routed to wrong dispatch group"),
@@ -320,13 +320,19 @@ async fn handle_delete(
 /// An operator's discard delete of one sandbox, by its full UUID: a single
 /// `Delete` carrying the reason, with no selection scan, so the request names
 /// exactly the sandbox the operator inspected.
-async fn handle_discard_delete(
-    client: &mut SandboxClient,
-    id: Option<SandboxSelector>,
-    blocking: bool,
-    reason: String,
-) {
+async fn handle_discard_delete(id: Option<SandboxSelector>, blocking: bool, reason: String) {
     let sandbox_id = discard_target(id).unwrap_or_else(|error| exit_error(error));
+    // Pin both `State` and `Delete` to one non-redialing Unix-socket
+    // connection so a server restart or rollback to a pre-discard binary
+    // between the two RPCs fails closed instead of transparently reconnecting
+    // and sending an ordinary delete to the replacement process.
+    let mut client = pplx_space_sbx_mgr_client::connect_single_connection()
+        .await
+        .unwrap_or_else(|error| {
+            exit_error(format!(
+                "cannot connect to sbx-manager: {error}\nIs space-sbx-manager running?"
+            ))
+        });
     // Checked here as well as by sandbox-manager: one that predates the
     // discard ignores the field and would run an ordinary delete.
     let mut state_request = tonic::Request::new(StateRequest {
