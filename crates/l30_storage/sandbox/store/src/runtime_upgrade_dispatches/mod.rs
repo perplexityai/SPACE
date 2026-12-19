@@ -518,6 +518,11 @@ pub(crate) mod guard_tx {
 
     pub trait Sealed: Send + Sized {
         type Guard: GuardTxOps;
+        fn is_in_tx(&self) -> bool;
+        fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> impl Future<Output = Result<bool, DbError>> + Send;
         fn begin_guard_tx(self) -> impl Future<Output = Result<Self::Guard, DbError>> + Send;
         fn execute_single(
             self,
@@ -527,6 +532,15 @@ pub(crate) mod guard_tx {
 
     impl<'a> Sealed for &'a Db {
         type Guard = OwnedPoolTx<'a>;
+        fn is_in_tx(&self) -> bool {
+            false
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(OwnedPoolTx(self.begin().await?))
         }
@@ -540,6 +554,15 @@ pub(crate) mod guard_tx {
 
     impl<'a, 'c> Sealed for &'a mut Tx<'c> {
         type Guard = BorrowedPoolTx<'a, 'c>;
+        fn is_in_tx(&self) -> bool {
+            true
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(&mut **self)).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(BorrowedPoolTx(self))
         }
@@ -553,6 +576,15 @@ pub(crate) mod guard_tx {
 
     impl<'a> Sealed for &'a sqlx::PgPool {
         type Guard = OwnedSqlxTx<'a>;
+        fn is_in_tx(&self) -> bool {
+            false
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(OwnedSqlxTx(self.begin().await?))
         }
@@ -566,6 +598,15 @@ pub(crate) mod guard_tx {
 
     impl<'a, 'c> Sealed for &'a mut sqlx::Transaction<'c, Postgres> {
         type Guard = BorrowedSqlxTx<'a, 'c>;
+        fn is_in_tx(&self) -> bool {
+            true
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(&mut ***self).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(BorrowedSqlxTx(self))
         }
@@ -579,6 +620,15 @@ pub(crate) mod guard_tx {
 
     impl<'a> Sealed for &'a mut sqlx::PgConnection {
         type Guard = OwnedSqlxTx<'a>;
+        fn is_in_tx(&self) -> bool {
+            false
+        }
+        async fn fetch_exists_auto(
+            &mut self,
+            query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
+        ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(&mut **self).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(OwnedSqlxTx(self.begin().await?))
         }

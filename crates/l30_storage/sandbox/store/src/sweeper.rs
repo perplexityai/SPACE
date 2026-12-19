@@ -1422,12 +1422,39 @@ pub fn fail_unrestorable_restoring_query() -> String {
 /// in a separate statement before re-checking unsettled dispatches under a
 /// fresh `READ COMMITTED` snapshot.
 pub async fn fail_unrestorable_restoring(
-    executor: impl GuardedWriteHandle,
+    mut executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     managed_by: &str,
     min_placement_age: PositiveDuration,
 ) -> Result<bool, DbError> {
+    static EXISTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let guards = unrestorable_restoring_guards();
+        sql!(format!(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM sandboxes
+                  WHERE managed_by = $1
+                    {guards}
+                    AND id = $3
+             )"
+        ))
+    });
     static QUERY: LazyLock<String> = LazyLock::new(|| sql!(fail_unrestorable_restoring_query()));
+    // Pool callers skip opening a transaction when the row is already
+    // ineligible or guarded by a committed unsettled dispatch.
+    if !executor.is_in_tx()
+        && !executor
+            .fetch_exists_auto(
+                sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(EXISTS_QUERY.as_str()))
+                    .bind(managed_by)
+                    .bind(secs_bind(min_placement_age))
+                    .bind(sandbox_id)
+                    .bind(SubstrateKind::Kubernetes),
+            )
+            .await?
+    {
+        return Ok(false);
+    }
     let mut tx = executor.begin_guard_tx().await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1

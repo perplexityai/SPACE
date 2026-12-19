@@ -1238,32 +1238,12 @@ pub const STALE_ABANDON_AFTER: Duration = Duration::from_secs(600);
 pub fn abandon_stale_resident_sandboxes_query() -> String {
     // Marker-scoped: identical predicate to the transient sweeper's
     // `suspending` guard, so both age-out paths agree on the redrive-owned set.
-    let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+    let pred = abandon_stale_resident_where(true);
     format!(
         "WITH claimed AS (
          SELECT id, lifecycle
            FROM sandboxes
-          WHERE (active_node_id = $1 OR target_node_id = $1)
-            AND lifecycle = ANY($3)
-            AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
-            AND NOT (
-                lifecycle = 'suspending'
-                AND evacuation_restore_target IS NOT NULL
-                AND {recoverable}
-            )
-            AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
-            AND (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            ) IS NULL
-            AND EXISTS (
-                SELECT 1 FROM nodes
-                 WHERE id = $1
-                   AND drain_phase = 'draining'
-                   AND drain_engine IS NULL
-            )
+          WHERE {pred}
           FOR UPDATE SKIP LOCKED
      )
      UPDATE sandboxes s
@@ -1271,6 +1251,33 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
        FROM claimed c
       WHERE s.id = c.id
       RETURNING s.id, c.lifecycle"
+    )
+}
+
+fn abandon_stale_resident_where(with_dispatch_guard: bool) -> String {
+    let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+    let dispatch = if with_dispatch_guard {
+        " AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d \
+               WHERE d.sandbox_id = sandboxes.id AND d.settled_at IS NULL) IS NULL"
+    } else {
+        ""
+    };
+    format!(
+        "(active_node_id = $1 OR target_node_id = $1)
+            AND lifecycle = ANY($3)
+            AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
+            AND NOT (
+                lifecycle = 'suspending'
+                AND evacuation_restore_target IS NOT NULL
+                AND {recoverable}
+            )
+            AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT){dispatch}
+            AND EXISTS (
+                SELECT 1 FROM nodes
+                 WHERE id = $1
+                   AND drain_phase = 'draining'
+                   AND drain_engine IS NULL
+            )"
     )
 }
 
@@ -1285,71 +1292,48 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
 /// commits a dispatch mid-scan (releasing its row lock before `LockRows`) is
 /// still observed.
 pub async fn abandon_stale_resident_sandboxes(
-    executor: impl GuardedWriteHandle,
+    mut executor: impl GuardedWriteHandle,
     node_id: NodeId,
     age: PositiveDuration,
     lifecycles: &[&str],
 ) -> Result<Vec<(SandboxId, String)>, DbError> {
-    static LOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
-        let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+    static EXISTS_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let pred = abandon_stale_resident_where(true);
         sql!(format!(
-            "SELECT id
-               FROM sandboxes
-              WHERE (active_node_id = $1 OR target_node_id = $1)
-                AND lifecycle = ANY($3)
-                AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
-                AND NOT (
-                    lifecycle = 'suspending'
-                    AND evacuation_restore_target IS NOT NULL
-                    AND {recoverable}
-                )
-                AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
-                AND EXISTS (
-                    SELECT 1 FROM nodes
-                     WHERE id = $1
-                       AND drain_phase = 'draining'
-                       AND drain_engine IS NULL
-                )
-              ORDER BY id
-                FOR UPDATE SKIP LOCKED"
+            "SELECT EXISTS (SELECT 1 FROM sandboxes WHERE {pred})"
+        ))
+    });
+    static LOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let pred = abandon_stale_resident_where(false);
+        sql!(format!(
+            "SELECT id FROM sandboxes WHERE {pred} ORDER BY id FOR UPDATE SKIP LOCKED"
         ))
     });
     static UPDATE_QUERY: LazyLock<String> = LazyLock::new(|| {
-        let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
+        let pred = abandon_stale_resident_where(true);
         sql!(format!(
             "WITH claimed AS (
-                 SELECT id, lifecycle
-                   FROM sandboxes
-                  WHERE id = ANY($4::uuid[])
-                    AND (active_node_id = $1 OR target_node_id = $1)
-                    AND lifecycle = ANY($3)
-                    AND (evacuation_restore_target IS NULL OR lifecycle = 'suspending')
-                    AND NOT (
-                        lifecycle = 'suspending'
-                        AND evacuation_restore_target IS NOT NULL
-                        AND {recoverable}
-                    )
-                    AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
-                    AND (
-                        SELECT 1
-                          FROM sandbox_runtime_upgrade_dispatches d
-                         WHERE d.sandbox_id = sandboxes.id
-                           AND d.settled_at IS NULL
-                    ) IS NULL
-                    AND EXISTS (
-                        SELECT 1 FROM nodes
-                         WHERE id = $1
-                           AND drain_phase = 'draining'
-                           AND drain_engine IS NULL
-                    )
+                 SELECT id, lifecycle FROM sandboxes WHERE id = ANY($4::uuid[]) AND {pred}
              )
-             UPDATE sandboxes s
-                SET lifecycle = 'failed'
-               FROM claimed c
-              WHERE s.id = c.id
+             UPDATE sandboxes s SET lifecycle = 'failed'
+               FROM claimed c WHERE s.id = c.id
               RETURNING s.id, c.lifecycle"
         ))
     });
+    // Pool callers run this on every drain tick when 0 stale rows match; keep
+    // empty misses to a single auto-commit read with no BEGIN/COMMIT overhead.
+    if !executor.is_in_tx()
+        && !executor
+            .fetch_exists_auto(
+                sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(EXISTS_QUERY.as_str()))
+                    .bind(node_id)
+                    .bind(secs_bind(age))
+                    .bind(lifecycles),
+            )
+            .await?
+    {
+        return Ok(Vec::new());
+    }
     let mut tx = executor.begin_guard_tx().await?;
     let locked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(LOCK_QUERY.as_str()))
         .bind(node_id)
