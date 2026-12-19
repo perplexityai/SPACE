@@ -1372,6 +1372,11 @@ pub struct UpdateSandboxRequest {
     pub network_policy: Option<SandboxNetworkPolicyPatch>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub auto_lifecycle: Option<SandboxAutoLifecyclePatch>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

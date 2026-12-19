@@ -73,6 +73,7 @@ async fn live_cpu_update_preserves_allocation_across_cold_restart() -> TestResul
                     pids_max: None,
                     auto_lifecycle: None,
                     network_policy: None,
+                    guest_config: None,
                 },
                 None,
             )
@@ -168,6 +169,7 @@ async fn a_memory_update_the_node_refuses_leaves_the_saved_memory() -> TestResul
         pids_max: None,
         auto_lifecycle: None,
         network_policy: None,
+        guest_config: None,
     };
     let saved = || async {
         TestResult::Ok(

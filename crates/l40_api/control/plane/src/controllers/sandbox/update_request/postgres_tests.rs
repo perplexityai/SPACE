@@ -78,6 +78,7 @@ fn metadata_request(metadata: Option<SandboxMetadata>) -> UpdateSandboxRequest {
         pids_max: None,
         auto_lifecycle: None,
         network_policy: None,
+        guest_config: None,
     }
 }
 
