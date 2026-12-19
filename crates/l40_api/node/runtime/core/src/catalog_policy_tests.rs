@@ -43,3 +43,45 @@ fn firmware_and_arm_install_pins_do_not_enable_execution_defaults() {
         assert!(!defaults.allows(entry.definition().reference()));
     }
 }
+
+#[test]
+fn historical_and_rebuilt_cloud_hypervisor_linux_environments_are_independently_configurable() {
+    use crate::selection::ExecutionPolicy;
+    let environments = CompiledEnvironment::for_architecture(Arch::X86_64).unwrap();
+    let orig = environments
+        .iter()
+        .find(|entry| entry.name() == "ch-54.0-linux-7.2.8")
+        .unwrap();
+    let rebuilt = environments
+        .iter()
+        .find(|entry| entry.name() == "ch-54.0-linux-7.2.8-20261125")
+        .unwrap();
+    assert_ne!(
+        orig.definition().reference(),
+        rebuilt.definition().reference()
+    );
+
+    let orig_only =
+        ExecutionPolicy::parse(Some("e0,ch-54.0-linux-7.2.8"), None, &environments).unwrap();
+    assert!(orig_only.allows(orig.definition().reference()));
+    assert!(!orig_only.allows(rebuilt.definition().reference()));
+
+    let rebuilt_only =
+        ExecutionPolicy::parse(Some("e0,ch-54.0-linux-7.2.8-20261125"), None, &environments)
+            .unwrap();
+    assert!(!rebuilt_only.allows(orig.definition().reference()));
+    assert!(rebuilt_only.allows(rebuilt.definition().reference()));
+
+    let both = ExecutionPolicy::parse(
+        Some("e0,ch-54.0-linux-7.2.8,ch-54.0-linux-7.2.8-20261125"),
+        Some("ch-54.0-linux-7.2.8"),
+        &environments,
+    )
+    .unwrap();
+    assert!(both.allows(orig.definition().reference()));
+    assert!(both.allows(rebuilt.definition().reference()));
+    assert_eq!(
+        both.default_reference(),
+        Some(orig.definition().reference())
+    );
+}

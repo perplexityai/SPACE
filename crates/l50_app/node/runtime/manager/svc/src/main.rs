@@ -117,6 +117,11 @@ struct Cli {
     #[arg(long, default_value = pplx_space_node_runtime_manager::CLOUD_HYPERVISOR_RELEASE_SOURCE, value_parser = ReleaseSourceParser)]
     cloud_hypervisor_release_source: ReleaseUrl,
 
+    /// Where Cloud Hypervisor guest kernels are downloaded from: an `https://`
+    /// base laid out as `<base>/<tag>/<asset>`. Cannot alter compiled pins.
+    #[arg(long, default_value = pplx_space_node_runtime_manager::CLOUD_HYPERVISOR_KERNEL_SOURCE, value_parser = ReleaseSourceParser)]
+    cloud_hypervisor_kernel_source: ReleaseUrl,
+
     /// Largest kernel or release archive one install downloads, in bytes.
     #[arg(long, default_value_t = DEFAULT_INSTALL_LIMITS.max_bytes)]
     max_install_bytes: u64,
@@ -204,7 +209,7 @@ impl TryFrom<Cli> for RuntimeManagerRunConfig {
             list_admission_timeout: Duration::from_secs(cli.list_admission_timeout_secs),
             kernel_sources: vec![
                 KernelSourceConfig::S3(cli.kernel_source),
-                KernelSourceConfig::CloudHypervisor,
+                KernelSourceConfig::CloudHypervisor(cli.cloud_hypervisor_kernel_source),
             ],
             catalog_dir: cli.catalog_dir,
             releases: vec![
