@@ -333,6 +333,7 @@ space_rust_test(
         "src/rootfs_dmcrypt.rs",
         "src/rootfs_dmcrypt/fork.rs",
         "src/rootfs_dmcrypt/fork/tests.rs",
+        "src/rootfs_dmcrypt/released_nodes.rs",
         "src/rootfs_dmcrypt/tests.rs",
         "src/run.rs",
         "src/run/tests.rs",
