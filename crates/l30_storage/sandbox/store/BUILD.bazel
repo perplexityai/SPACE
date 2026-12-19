@@ -331,6 +331,7 @@ space_rust_test(
         "src/runtime_population.rs",
         "src/runtime_population/plan_tests.rs",
         "src/runtime_population/tests.rs",
+        "src/runtime_upgrade_dispatches/bg_guard_tests.rs",
         "src/runtime_upgrade_dispatches/guard_tests.rs",
         "src/runtime_upgrade_dispatches/mod.rs",
         "src/runtime_upgrade_dispatches/tests.rs",

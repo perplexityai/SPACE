@@ -51,6 +51,12 @@ where
               WHERE id = $1
                 AND active_node_id = $2
                 AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
+                AND (
+                    SELECT 1
+                      FROM sandbox_runtime_upgrade_dispatches d
+                     WHERE d.sandbox_id = sandboxes.id
+                       AND d.settled_at IS NULL
+                ) IS NULL
               FOR UPDATE"
         ))
         .bind(sandbox_id)
@@ -103,7 +109,13 @@ where
                 restore_lease_token = CASE WHEN $5 THEN NULL ELSE restore_lease_token END
           WHERE id = $1
             AND active_node_id = $2
-            AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')"
+            AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
     ))
     .bind(sandbox_id)
     .bind(node_id)
