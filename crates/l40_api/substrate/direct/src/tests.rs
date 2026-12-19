@@ -226,6 +226,15 @@ fn direct_delete_preserves_suspend_publication_refusal() {
         SubstrateError::RetainedFilesystemOnlyCopy { .. }
     ));
     assert!(matches!(
+        direct_delete_error(
+            sandbox_id,
+            pplx_space_sbx_mgr_client::delete_not_admitted_status(tonic::Status::unavailable(
+                "begin cleanup admission failed",
+            )),
+        ),
+        SubstrateError::NodeDeleteNotAdmitted { .. }
+    ));
+    assert!(matches!(
         direct_delete_error(sandbox_id, tonic::Status::aborted("other conflict")),
         SubstrateError::Failed { .. }
     ));

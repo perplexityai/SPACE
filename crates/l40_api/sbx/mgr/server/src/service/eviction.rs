@@ -712,20 +712,28 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
+        row_retains_filesystem: bool,
     ) -> Result<(), Status> {
         let (backup, unrecorded) = self.inspect_snapshot_blockers(sandbox_id, check_unrecorded)?;
         if let Some(backup) = backup {
             tracing::warn!(
                 sandbox_id,
                 backup = %backup,
+                row_retains_filesystem,
                 "refusing eviction: unretired restore-upgrade backup is retained on disk"
             );
-            return Err(
-                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+            let message = if row_retains_filesystem {
+                format!(
                     "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}); \
-                     only a discard delete erases it"
-                )),
-            );
+                     only an explicit discard delete erases this retained sandbox"
+                )
+            } else {
+                format!(
+                    "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}) on disk; \
+                     eviction is held until the backup is retired or the sandbox is deleted"
+                )
+            };
+            return Err(pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(message));
         }
         if !unrecorded.is_empty() {
             return Err(unrecorded_snapshot_status(sandbox_id, &unrecorded));
@@ -825,19 +833,23 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
-        // Run the read-only snapshot directory walk on `artifact_io` so it
-        // stays off Tokio workers. A cluster-deleted sandbox's snapshots went
-        // with its cluster row, so only pinned and stale-copy claims check
-        // unrecorded user snapshots.
+        // Under the artifact lock (for suspended/stale-copy claims) and the
+        // cleanup fence, inspect inline so the claim's SQLite write stays in
+        // the same poll as the caller's final cluster backup-readiness check
+        // instead of queueing behind unrelated bulk `artifact_io` work. A
+        // cluster-deleted sandbox's snapshots went with its cluster row, so
+        // only pinned and stale-copy claims check unrecorded user snapshots.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
-        let sandbox_id_for_scan = sandbox_id.to_owned();
-        self.blocking_artifact_io(move |service| {
-            service.refuse_eviction_snapshot_blockers(&sandbox_id_for_scan, check_unrecorded)
-        })
-        .await?;
+        let row_retains_filesystem =
+            row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy;
+        self.refuse_eviction_snapshot_blockers(
+            sandbox_id,
+            check_unrecorded,
+            row_retains_filesystem,
+        )?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(

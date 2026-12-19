@@ -989,6 +989,14 @@ impl KubernetesSubstrate {
                                     ),
                                 });
                             }
+                            SandboxDeleteRpcErrorDisposition::NotAdmitted => {
+                                Self::clear_rollback_dispatch(claim_slot);
+                                return Err(SubstrateError::NodeDeleteNotAdmitted {
+                                    message: format!(
+                                        "sandbox {sandbox_id} node-local delete was not admitted; keeping execution tracked for retry: {error}"
+                                    ),
+                                });
+                            }
                             SandboxDeleteRpcErrorDisposition::ProbeAdmission => {
                                 // A lost reply does not cancel durable cleanup.
                                 // Conversely, a transport or storage error is

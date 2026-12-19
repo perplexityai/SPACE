@@ -192,7 +192,7 @@ impl H {
         let err = self.del(None).await.unwrap_err();
         assert!(client::is_suspend_publication_pending_status(&err), "{err}");
     }
-    async fn evict_retained(&self, claim: EvictionClaim, updated_at: Option<&str>) {
+    async fn evict_retained(&self, claim: EvictionClaim, updated_at: Option<&str>) -> Status {
         let err = self
             .svc
             .evict_local_sandbox(&self.id, claim, updated_at)
@@ -202,11 +202,12 @@ impl H {
             client::is_retained_filesystem_only_copy_status(&err),
             "{err}"
         );
+        err
     }
-    async fn evict_q_retained(&self) {
+    async fn evict_q_retained(&self) -> Status {
         let u = self.row().updated_at;
         self.evict_retained(EvictionClaim::Quarantined, Some(&u))
-            .await;
+            .await
     }
     fn corrupt_snaps(&self) {
         let _ = std::fs::remove_dir_all(self.snaps());
@@ -298,15 +299,25 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     h.del_retained().await;
     H::disk_intact(&backup_dir);
 
-    // 3. Suspended row with backup: eviction refuses via the existing snapshot scan,
-    //    while State and ordinary Delete perform no snapshots/ I/O; BEGIN failure fails
-    //    retryable for both ordinary and discard Delete without an extra SQLite read.
+    // 3. Suspended row with backup: eviction refuses via the existing snapshot scan with
+    //    disk-only guidance (not discard-only), while State and ordinary Delete perform no
+    //    snapshots/ I/O; BEGIN failure fails with delete_not_admitted_status for both ordinary
+    //    and discard Delete without an extra SQLite read.
     let sus = H::new();
     sus.backed_up();
     sus.backup(attempt);
     assert!(!sus.state_hdr(false).await.unwrap() && !sus.state_hdr(true).await.unwrap());
-    sus.evict_retained(EvictionClaim::SuspendedPinned(Some(sus.artifact)), None)
+    let sus_evict = sus
+        .evict_retained(EvictionClaim::SuspendedPinned(Some(sus.artifact)), None)
         .await;
+    assert_msg(
+        &sus_evict,
+        "until the backup is retired or the sandbox is deleted",
+    );
+    assert!(
+        !sus_evict.message().contains("discard delete"),
+        "disk-only eviction refusal should not claim discard delete is required: {sus_evict}"
+    );
     sus.del(None).await.unwrap();
     sus.assert_discarded();
 
@@ -315,7 +326,8 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     for discard in [false, true] {
         assert!(matches!(
             fb.admit_open_tx(discard).await,
-            Err(CleanupAdmissionError::Status(s)) if s.code() == Code::Unavailable
+            Err(CleanupAdmissionError::Status(s))
+                if s.code() == Code::Unavailable && client::is_delete_not_admitted(&s)
         ));
     }
 
@@ -334,7 +346,7 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     let page = db::scan::local_artifacts(&db, &mut Default::default()).unwrap();
     drop(db);
     assert_eq!(claim, QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy);
-    h.evict_q_retained().await;
+    assert_msg(&h.evict_q_retained().await, "explicit discard delete");
     h.evict_retained(EvictionClaim::SuspendedPinned(Some(h.artifact)), None)
         .await;
 

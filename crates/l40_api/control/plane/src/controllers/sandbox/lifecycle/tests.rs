@@ -316,6 +316,11 @@ fn protected_node_delete_defers_control_plane_delete() {
             message: "retained filesystem is the only copy".into(),
         }
     ));
+    assert!(cluster_delete_must_defer_control_plane(
+        &SubstrateError::NodeDeleteNotAdmitted {
+            message: "direct node-local delete was not admitted".into(),
+        }
+    ));
     assert!(!cluster_delete_must_defer_control_plane(
         &SubstrateError::Unavailable {
             message: "node is unreachable".into(),

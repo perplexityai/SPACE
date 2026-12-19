@@ -157,6 +157,29 @@ pub fn is_stop_not_admitted(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+/// Set on a `Delete` refusal that returned before admitting cleanup (for
+/// example, when the SQLite delete-admission transaction could not start).
+/// Substrates map this to `NodeDeleteNotAdmitted` so cluster delete defers
+/// removing the control-plane row instead of orphaning a live or retained
+/// local sandbox.
+pub const DELETE_NOT_ADMITTED_METADATA: &str = "x-space-delete-not-admitted";
+
+/// `status`, keeping its code, marked as a Delete refused before admission.
+pub fn delete_not_admitted_status(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().insert(
+        DELETE_NOT_ADMITTED_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_delete_not_admitted(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(DELETE_NOT_ADMITTED_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
 pub const CLEANUP_REFUSAL_REASON_METADATA: &str = "x-space-cleanup-refusal-reason";
 /// Request metadata key set to `"true"` by callers (specifically the CLI's
 /// `--discard-retained-filesystem` precheck) that opt into server-side

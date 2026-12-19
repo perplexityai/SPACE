@@ -393,6 +393,12 @@ fn direct_delete_error(sandbox_id: SandboxId, error: tonic::Status) -> Substrate
                 "sandbox {sandbox_id} direct node-local delete deferred while suspend publication is pending: {error}"
             ),
         }
+    } else if pplx_space_sbx_mgr_client::is_delete_not_admitted(&error) {
+        SubstrateError::NodeDeleteNotAdmitted {
+            message: format!(
+                "sandbox {sandbox_id} direct node-local delete was not admitted: {error}"
+            ),
+        }
     } else if error.code() == tonic::Code::NotFound {
         SubstrateError::NotFound {
             message: format!("node-api delete error: {error}"),
@@ -2608,6 +2614,7 @@ impl DirectSubstrate {
                         || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err);
                 let never_sent_or_pre_adm = pplx_space_common_grpc::is_client_connect_failure(&err)
                     || pplx_space_common_grpc::is_refused_before_start(&err)
+                    || pplx_space_sbx_mgr_client::is_delete_not_admitted(&err)
                     || matches!(
                         err.code(),
                         TC::InvalidArgument

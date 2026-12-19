@@ -10443,6 +10443,14 @@ mod kubernetes_tests {
             SandboxDeleteRpcErrorDisposition::RetainedFilesystemOnlyCopy
         );
         assert_eq!(
+            classify_sandbox_delete_rpc_error(
+                &pplx_space_sbx_mgr_client::delete_not_admitted_status(tonic::Status::unavailable(
+                    "begin cleanup admission failed"
+                ),),
+            ),
+            SandboxDeleteRpcErrorDisposition::NotAdmitted
+        );
+        assert_eq!(
             classify_sandbox_delete_rpc_error(&tonic::Status::aborted("another cleanup conflict",)),
             SandboxDeleteRpcErrorDisposition::ProbeAdmission
         );

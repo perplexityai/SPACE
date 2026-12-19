@@ -1306,7 +1306,13 @@ impl SandboxManagerService {
             .cleanup_episode()
             .strict()
             .map_err(|_| {
-                Status::unavailable("cleanup ownership cannot be decoded; retain resources")
+                let status =
+                    Status::unavailable("cleanup ownership cannot be decoded; retain resources");
+                if target_state == SandboxState::Deleting && completion.deletes_row() {
+                    pplx_space_sbx_mgr_client::delete_not_admitted_status(status)
+                } else {
+                    status
+                }
             })?;
         if pre_episode
             .as_ref()
@@ -1340,19 +1346,25 @@ impl SandboxManagerService {
         } {
             Ok(transaction) => transaction,
             Err(error) => {
+                // Never fall back to unpersisted filesystem erasure when the
+                // delete admission transaction cannot start; fail closed with
+                // `delete_not_admitted_status` so Direct and Kubernetes
+                // substrates map it to `NodeDeleteNotAdmitted` and keep the
+                // control-plane row alive for retry without an extra read.
+                if target_state == SandboxState::Deleting && completion.deletes_row() {
+                    let context = if require_generation_inspection {
+                        "begin fenced cleanup admission failed"
+                    } else {
+                        "begin cleanup admission failed"
+                    };
+                    return Err(pplx_space_sbx_mgr_client::delete_not_admitted_status(
+                        Status::unavailable(format!("{context}: {error}")),
+                    )
+                    .into());
+                }
                 if require_generation_inspection {
                     return Err(Status::unavailable(format!(
                         "begin fenced cleanup admission failed: {error}"
-                    ))
-                    .into());
-                }
-                // Never fall back to unpersisted filesystem erasure when the
-                // delete admission transaction cannot start; fail retryable so
-                // erase safety is always checked inside the transaction without
-                // an extra read on the error path.
-                if target_state == SandboxState::Deleting && completion.deletes_row() {
-                    return Err(Status::unavailable(format!(
-                        "begin cleanup admission failed: {error}"
                     ))
                     .into());
                 }
