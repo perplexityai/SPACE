@@ -612,19 +612,15 @@ async fn a_slow_lookup_is_ordered_against_a_newer_entry_that_expired() {
     );
     let (cache, _templates) = cache_serving(&deny);
     let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let slow = tokio::spawn({
-        let cache = cache.clone();
-        let answer = allow.clone();
-        async move {
-            cache
-                .get_or_fetch_with("seed", move |_| async move {
-                    released.await.unwrap();
-                    Ok(answer)
-                })
-                .await
-        }
-    });
-    tokio::task::yield_now().await;
+    let answer = allow.clone();
+    let first = cache
+        .get_or_fetch_with("seed", move |_| async move {
+            released.await.unwrap();
+            Ok(answer)
+        })
+        .await
+        .expect_err("the first caller stops waiting; the lookup runs on");
+    assert_eq!(first.code(), tonic::Code::DeadlineExceeded);
     cache
         .require_hint("seed", &deny, true)
         .await
@@ -635,9 +631,18 @@ async fn a_slow_lookup_is_ordered_against_a_newer_entry_that_expired() {
         .get_or_fetch_with("other", move |_| async move { Ok(other) })
         .await
         .unwrap();
+    let late = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .get_or_fetch_with("seed", |_| std::future::pending())
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
 
     release.send(()).unwrap();
-    let error = slow
+    let error = late
         .await
         .unwrap()
         .expect_err("the lookup predates the read");
@@ -647,6 +652,30 @@ async fn a_slow_lookup_is_ordered_against_a_newer_entry_that_expired() {
         .await
         .unwrap();
     assert_eq!(next.generation, 5);
+}
+
+/// A read that answers only as its wait ends is refused like one that
+/// outlasts it, and isn't kept: what was written since it asked may have
+/// been evicted by then.
+#[tokio::test(start_paused = true)]
+async fn a_read_answering_as_its_wait_ends_is_refused_and_not_kept() {
+    let deny = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let templates =
+        template_manager_serving(&deny).delaying_policy_reads(TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT);
+    let (cache, _templates) = cache_with(templates);
+
+    let error = cache
+        .require_hint("seed", &deny, true)
+        .await
+        .expect_err("the read answered as the wait ended");
+
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+    assert!(!cache.inner.lock().await.cached.contains_key("seed"));
 }
 
 /// A fresh read that refuses a hint doesn't end another caller's lookup of

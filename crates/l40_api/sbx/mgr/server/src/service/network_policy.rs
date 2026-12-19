@@ -376,29 +376,32 @@ impl TemplateNetworkPolicyCache {
         let asked_after = self.inner.lock().await.writes;
         let mut observation = crate::metrics::reconcile::network_policy_wait();
         observation.set_path(NetworkPolicyWaitPath::Read);
-        // The read is kept within the wait, which `write` relies on to order
-        // it. It answers its own caller with what Template Manager serves now,
-        // whether or not it can be kept.
+        // A read answers its own caller with what Template Manager serves now,
+        // whether or not it can be kept. It is kept or dropped before the
+        // deadline, which `write` relies on to order it; `timeout_at` alone
+        // still accepts an answer ready as the deadline passes.
         let result = tokio::time::timeout_at(deadline, async {
             let policy =
-                read_template_default_network_policy(self.templates.as_ref(), template).await?;
-            if let Some(policy) = &policy {
-                let _kept = self
-                    .inner
-                    .lock()
-                    .await
-                    .publish(template, asked_after, policy.clone());
+                read_template_default_network_policy(self.templates.as_ref(), template).await;
+            if let Ok(Some(policy)) = &policy {
+                let mut state = self.inner.lock().await;
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                let _kept = state.publish(template, asked_after, policy.clone());
             }
-            Ok(policy)
+            Some(policy)
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
         observation.finish(match &result {
-            Ok(Ok(_)) => NetworkPolicyWaitOutcome::Success,
-            Ok(Err(_)) => NetworkPolicyWaitOutcome::Error,
-            Err(_) => NetworkPolicyWaitOutcome::Timeout,
+            Some(Ok(_)) => NetworkPolicyWaitOutcome::Success,
+            Some(Err(_)) => NetworkPolicyWaitOutcome::Error,
+            None => NetworkPolicyWaitOutcome::Timeout,
         });
         result
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|| {
                 tracing::warn!(template, "template policy read timed out");
                 Err(Status::deadline_exceeded("template policy read timed out"))
             })
@@ -662,7 +665,7 @@ impl TemplateNetworkPolicyCacheState {
     /// An entry stays while a lookup that asked before it was written can
     /// still answer, so [`Self::publish`] can order that answer: past its TTL
     /// while such a fetch of its template is pending, and through eviction for
-    /// the read wait, within which a read is kept or dropped.
+    /// the read wait, before whose end a read is kept or dropped.
     fn write(&mut self, template: &str, policy: Option<EffectiveNetworkPolicy>) {
         let now = tokio::time::Instant::now();
         let pending = &self.pending_fetches;
