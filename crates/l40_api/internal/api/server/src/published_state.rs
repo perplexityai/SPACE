@@ -1161,6 +1161,7 @@ pub(super) async fn publish_sandbox_states_with_census(
         states_by_id.insert(sandbox_id, state);
     }
     let expected_policy_refs = expected_policy_refs(conn, node_id, writes, &states_by_id).await?;
+    let mut contradicted = BTreeSet::new();
 
     let mut absent_ids = Vec::new();
     let mut observation_lock_ids = census_prune_ids.to_vec();
@@ -1316,8 +1317,9 @@ pub(super) async fn publish_sandbox_states_with_census(
                 state.observed_network_policy_generation,
                 "observed_network_policy_generation",
             )?;
-            // A report naming other content at the expected generation
-            // leaves this node's earlier observation as it is.
+            // A report contradicting the expected reference isn't recorded,
+            // and retires this node's earlier observation, which may show
+            // the cluster's policy as applied.
             let (observed_network_policy, observed_network_policy_generation) =
                 if observed_network_policy_generation.is_none()
                     || applied_report_is_recordable(
@@ -1327,12 +1329,16 @@ pub(super) async fn publish_sandbox_states_with_census(
                         )
                         .ok()
                         .flatten(),
+                        NetworkPolicySource::try_from(state.observed_network_policy_source)
+                            .unwrap_or(NetworkPolicySource::Unspecified),
+                        state.observed_network_policy_generation,
                         &state.observed_network_policy_ref,
                         expected_policy_refs.get(&sandbox_id),
                     )
                 {
                     (observed_network_policy, observed_network_policy_generation)
                 } else {
+                    contradicted.insert(sandbox_uuid);
                     (None, None)
                 };
             row_publishes_network_policy = observed_network_policy_generation.is_some();
@@ -1954,14 +1960,16 @@ pub(super) async fn publish_sandbox_states_with_census(
     .await?;
 
     // A sandbox reported with its policy but nothing applied, as after a
-    // net-gateway replacement, retires this node's earlier observation. A
-    // report without the policy leaves the observation as it is.
+    // net-gateway replacement, or with a report contradicting the expected
+    // reference, retires this node's earlier observation. A report without
+    // the policy leaves the observation as it is.
     let unapplied_elements = rows
         .iter()
         .filter(|row| {
             accepted_id_set.contains(&row.sandbox_id)
-                && row.observed_network_policy_json.is_some()
-                && row.observed_network_policy_generation.is_none()
+                && (contradicted.contains(&row.sandbox_id)
+                    || (row.observed_network_policy_json.is_some()
+                        && row.observed_network_policy_generation.is_none()))
         })
         .map(|row| NetworkPolicyTarget::sandbox(row.sandbox_id).as_element_string())
         .collect::<Vec<_>>();

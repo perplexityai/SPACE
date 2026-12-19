@@ -6,6 +6,7 @@
 //! ([`EffectiveNetworkPolicyRef`]). node-controller passes it to Sandbox
 //! Manager, which checks the policy against it before the write.
 
+use pplx_space_net_common::proto::NetworkPolicySource;
 use pplx_space_net_common::{
     EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
 };
@@ -81,18 +82,23 @@ pub(crate) fn expected_sandbox_policy_ref(
 
 /// Whether a node's report of the policy a sandbox's gateway applied may be
 /// recorded as observed. Once references are emitted, a cluster-authority
-/// report naming the reference its gateway installed isn't recorded when it
-/// names the expected generation with other content, names no generation
-/// (a local policy the gateway still holds), or can't be read: the status
-/// would show the cluster's policy as applied. A report naming another
-/// generation is recorded, so the status shows it stale. A report
-/// without a reference (an older node-controller or Sandbox Manager, or a
-/// gateway that doesn't verify digests), a sandbox the cluster names none
-/// for, and a report under any other authority are recorded as before
-/// references.
+/// report naming the reference its gateway installed is recorded when that
+/// is the expected reference, or when the reference names the reported
+/// `generation` and the status would show the report stale: another
+/// generation or another `source` than the expected one. Otherwise it
+/// contradicts the expected reference: other content at the expected
+/// generation, the expected source and generation under another reference,
+/// a reference at another generation than the report, a local policy the
+/// gateway still holds, or an unreadable reference. Recorded, such a report
+/// would show the cluster's policy as applied. A report without a reference
+/// (an older node-controller or Sandbox Manager, or a gateway that doesn't
+/// verify digests), a sandbox the cluster names none for, and a report under
+/// any other authority are recorded as before references.
 pub(crate) fn applied_report_is_recordable(
     writes: GuardedClusterPolicyWrites,
     authority: Option<PolicyAuthority>,
+    source: NetworkPolicySource,
+    generation: u64,
     published_ref: &str,
     expected: Option<&EffectiveNetworkPolicyRef>,
 ) -> bool {
@@ -105,14 +111,21 @@ pub(crate) fn applied_report_is_recordable(
     {
         return true;
     }
-    published_ref
-        .parse::<EffectiveNetworkPolicyRef>()
-        .is_ok_and(|published| {
-            &published == expected
-                || published
-                    .generation()
-                    .is_some_and(|generation| expected.generation() != Some(generation))
-        })
+    let Ok(published) = published_ref.parse::<EffectiveNetworkPolicyRef>() else {
+        return false;
+    };
+    if published.generation() != Some(generation) {
+        return false;
+    }
+    if &published == expected {
+        return true;
+    }
+    let expected_source = match expected.scope() {
+        Some(EffectiveNetworkPolicyRefScope::Template) => NetworkPolicySource::Template,
+        Some(EffectiveNetworkPolicyRefScope::Sandbox) => NetworkPolicySource::Override,
+        None => NetworkPolicySource::Unspecified,
+    };
+    expected.generation() != Some(generation) || source != expected_source
 }
 
 /// Refuse a batch holding a policy with forward rules to a reader that
