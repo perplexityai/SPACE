@@ -1530,6 +1530,14 @@ impl SandboxManagerService {
         let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
+        if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
+            let local_artifact_id = LocalArtifactId::new();
+            let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
+            self.local_artifacts
+                .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
+                .map_err(|err| Status::internal(format!("db artifact adoption failed: {err}")))?;
+            sandbox = self.lookup_sandbox(&sandbox.id)?;
+        }
 
         let claim = ctx
             .preparation_claim(self)
@@ -1599,30 +1607,6 @@ impl SandboxManagerService {
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
         if restored_snapshot.preparation.is_none() {
-            // Only adopt or fence unpinned local checkpoint bytes when this
-            // restore will actually consume local bytes; remote staging
-            // (`OtherNode` / `RemoteOnly` / already-staged URI) replaces them
-            // with the authoritative remote checkpoint.
-            if !remote_stage_completed
-                && restored_snapshot.storage_uri.is_none()
-                && sandbox.current_local_artifact_id.is_none()
-                && local_vmstate.exists()
-            {
-                super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-                    &self.node_manager,
-                    &sandbox,
-                    &local_snapshot_dir,
-                )
-                .await?;
-                let local_artifact_id = LocalArtifactId::new();
-                let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
-                self.local_artifacts
-                    .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
-                    .map_err(|err| {
-                        Status::internal(format!("db artifact adoption failed: {err}"))
-                    })?;
-                sandbox = self.lookup_sandbox(&sandbox.id)?;
-            }
             self.require_published_checkpoint(&sandbox.id)?;
             if restored_snapshot.storage_uri.is_some() {
                 sandbox = self.lookup_sandbox(&sandbox.id)?;
@@ -1681,7 +1665,6 @@ impl SandboxManagerService {
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot,
                 expected_node_execution: ctx.expected_node_execution,
-                allow_execution_rollback: false,
             })
             .instrument(resume_span.clone())
             .await;
@@ -1855,13 +1838,6 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
-        } else {
-            super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
-                &self.node_manager,
-                sandbox,
-                &snapshot_dir,
-            )
-            .await?;
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
@@ -1892,7 +1868,6 @@ impl SandboxManagerService {
                     local_artifact_id: None,
                 },
                 expected_node_execution: ctx.expected_node_execution,
-                allow_execution_rollback: false,
             })
             .await?;
         Ok(Some(response))

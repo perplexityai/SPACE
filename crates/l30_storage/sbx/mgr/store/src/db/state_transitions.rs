@@ -709,34 +709,6 @@ pub fn mark_start_succeeded(
     cleanup_id: Option<SandboxCleanupEpisodeId>,
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
-    let changed = mark_start_succeeded_in(&tx, id, cleanup_id)?;
-    tx.commit()?;
-    Ok(changed)
-}
-
-/// [`mark_start_succeeded`] that also binds `execution` in the same
-/// transaction: the row never commits the new execution metadata without
-/// `started`, nor `started` without the new execution metadata.
-pub fn mark_start_succeeded_with_execution(
-    conn: &Connection,
-    id: &str,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
-    execution: &pplx_space_execution_spec::ExecutionMetadata,
-) -> Result<bool> {
-    let tx = immediate_transaction(conn)?;
-    let changed = mark_start_succeeded_in(&tx, id, cleanup_id)?;
-    if changed {
-        upsert_sandbox_execution_metadata_in_transaction(&tx, id, execution)?;
-    }
-    tx.commit()?;
-    Ok(changed)
-}
-
-fn mark_start_succeeded_in(
-    tx: &Transaction<'_>,
-    id: &str,
-    cleanup_id: Option<SandboxCleanupEpisodeId>,
-) -> Result<bool> {
     let changed = tx.execute(
         "UPDATE sandboxes
          SET state = 'started',
@@ -761,7 +733,7 @@ fn mark_start_succeeded_in(
     if changed == 1
         && let Some(cleanup_id) = cleanup_id
     {
-        persist_activation_completed_receipt(tx, id, cleanup_id, SandboxState::Started)?;
+        persist_activation_completed_receipt(&tx, id, cleanup_id, SandboxState::Started)?;
         tx.execute(
             "DELETE FROM sandbox_cleanup_episodes
               WHERE sandbox_id = ?1 AND cleanup_id = ?2",
@@ -769,12 +741,13 @@ fn mark_start_succeeded_in(
         )?;
     }
     if changed == 1 {
-        arm_auto_lifecycle_after_activation(tx, id)?;
+        arm_auto_lifecycle_after_activation(&tx, id)?;
     }
     if changed == 1 {
-        route_activation_claims::close_claim(tx, id)?;
-        verify_booting_runtime_upgrade(tx, id)?;
+        route_activation_claims::close_claim(&tx, id)?;
+        verify_booting_runtime_upgrade(&tx, id)?;
     }
+    tx.commit()?;
     Ok(changed == 1)
 }
 
