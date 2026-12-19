@@ -1110,9 +1110,10 @@ fn sandbox_policy_apply_filter_applies_on_missing_or_effective_drift() {
 }
 
 /// With a reference on both sides, the one the gateway installed decides
-/// whether the cluster's policy is already applied, whatever the local
-/// copies say. Without one on either side, the copies are compared as
-/// before.
+/// whether the cluster's policy is installed, in place of the generation
+/// checks; Sandbox Manager's stored copy must still match, since it
+/// delivers that copy next. Without a reference on either side, the copies
+/// are compared as before.
 #[test]
 fn sandbox_policy_apply_filter_decides_by_references_when_both_sides_have_one() {
     let installed = "cluster:sandbox:s:generation:7:sha256:".to_owned() + &"a".repeat(64);
@@ -1121,11 +1122,18 @@ fn sandbox_policy_apply_filter_decides_by_references_when_both_sides_have_one() 
     let deny = || test_network_policy(EgressDefaultAction::Deny);
     let cases = [
         (
+            "equal references, matching copy",
+            installed.as_str(),
+            installed.as_str(),
+            allow(),
+            false,
+        ),
+        (
             "equal references, stale copy",
             installed.as_str(),
             installed.as_str(),
             deny(),
-            false,
+            true,
         ),
         (
             "different references, matching copy",
@@ -1164,6 +1172,36 @@ fn sandbox_policy_apply_filter_decides_by_references_when_both_sides_have_one() 
             "{case}"
         );
     }
+}
+
+/// The cluster clears an override Sandbox Manager has stored but not yet
+/// delivered: the gateway still holds the template default the cluster
+/// expects, but Sandbox Manager would deliver the stored override next, so
+/// the clear is still handed back.
+#[test]
+fn a_cleared_override_that_was_not_yet_delivered_is_handed_back() {
+    let template_default =
+        "cluster:template:seed:generation:3:sha256:".to_owned() + &"b".repeat(64);
+    let desired = SandboxNetworkPolicyState {
+        expected_policy_ref: template_default.clone(),
+        ..desired_sandbox_policy(
+            NetworkPolicySource::Template,
+            test_network_policy(EgressDefaultAction::Deny),
+            9,
+        )
+    };
+    let stored_override = NetworkPolicyDetail {
+        applied_policy_ref: template_default,
+        applied_source: NetworkPolicySource::Template as i32,
+        ..local_sandbox_policy(
+            NetworkPolicySource::Override,
+            false,
+            test_network_policy(EgressDefaultAction::Allow),
+            8,
+        )
+    };
+
+    assert!(sandbox_policy_needs_apply(&desired, Some(&stored_override)));
 }
 
 #[test]

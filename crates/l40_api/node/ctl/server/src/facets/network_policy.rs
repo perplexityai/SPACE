@@ -1178,17 +1178,22 @@ pub(super) fn sandbox_policy_needs_apply(
     let Some(local) = local else {
         return true;
     };
-    // The reference the gateway verifiably installed answers whether it
-    // holds the cluster's policy. An older internal API or Sandbox Manager,
-    // a gateway that doesn't verify digests, or one replaced since, leaves a
-    // side without one, and the local copies are compared instead.
-    if !desired.expected_policy_ref.is_empty() && !local.applied_policy_ref.is_empty() {
-        return desired.expected_policy_ref != local.applied_policy_ref;
-    }
-
     let source =
         NetworkPolicySource::try_from(desired.source).unwrap_or(NetworkPolicySource::Unspecified);
     let inherit_template = source == NetworkPolicySource::Template;
+    // Sandbox Manager delivers its stored copy next, so it must match
+    // whatever the gateway holds now.
+    let stored_differs = local.authority != PolicyAuthority::Cluster.as_proto_i32()
+        || local.inherited != inherit_template
+        || desired.policy != local.effective_policy;
+    // The reference the gateway verifiably installed answers whether it
+    // holds the cluster's policy. An older internal API or Sandbox Manager,
+    // a gateway that doesn't verify digests, or one replaced since, leaves a
+    // side without one, and generations are compared instead.
+    if !desired.expected_policy_ref.is_empty() && !local.applied_policy_ref.is_empty() {
+        return stored_differs || desired.expected_policy_ref != local.applied_policy_ref;
+    }
+
     let expected_applied_source = if inherit_template {
         NetworkPolicySource::Template
     } else {
@@ -1206,11 +1211,7 @@ pub(super) fn sandbox_policy_needs_apply(
         local.effective_generation != desired.generation
             || local.applied_generation != desired.generation
     };
-    local.authority != PolicyAuthority::Cluster.as_proto_i32()
-        || local.inherited != inherit_template
-        || generation_drifted
-        || desired.policy != local.effective_policy
-        || local.applied_source != expected_applied_source as i32
+    stored_differs || generation_drifted || local.applied_source != expected_applied_source as i32
 }
 
 pub(super) fn apply_decision_from_proto(value: i32) -> NetworkPolicyApplyDecision {
