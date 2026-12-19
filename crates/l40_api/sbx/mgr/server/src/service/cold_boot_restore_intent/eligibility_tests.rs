@@ -104,6 +104,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     cache: PathBuf,
     id: String,
+    conn: crate::db::Connection,
     row: crate::db::SandboxRow,
 }
 
@@ -139,15 +140,20 @@ impl Fixture {
         let conn = crate::db::test_conn();
         crate::db::fixture::insert_test_sandbox(&conn, &sbx_id, SandboxState::Suspended);
         crate::db::upsert_sandbox_execution_metadata(&conn, &sbx_id, e0).unwrap();
+        crate::db::adopt_suspended_local_artifact(
+            &conn,
+            &sbx_id,
+            art,
+            &sbx_dir.join("snapshot").to_string_lossy(),
+        )
+        .unwrap();
         let mut row = crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap();
         row.runtime = e0.runtime().kind.as_str().to_string();
-        row.current_local_artifact_id = Some(art);
-        row.current_local_artifact_kind = Some(ArtifactKind::Full);
-        row.current_local_artifact_origin = Some(ArtifactOrigin::Suspend);
         Self {
             _tmp: tmp,
             cache,
             id: sbx_id,
+            conn,
             row,
         }
     }
@@ -200,6 +206,7 @@ impl Fixture {
         durable: DurableCopyEvidence<'_>,
     ) -> PlaintextUpgradeEligibility {
         assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+            &self.conn,
             &self.cache,
             &self.row,
             mapper,
@@ -571,13 +578,73 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
         }
     }
 
+    // Pinned artifact must also match a registered full-suspend local_artifacts store row.
+    for (label, mutate, needle) in [
+        (
+            "dangling local_artifacts pin",
+            (|fx: &mut Fixture| {
+                let id = fx.row.current_local_artifact_id.unwrap().to_string();
+                fx.conn
+                    .execute(
+                        "DELETE FROM local_artifacts WHERE local_artifact_id = ?1",
+                        [id.as_str()],
+                    )
+                    .unwrap();
+            }) as fn(&mut Fixture),
+            "not registered in local_artifacts",
+        ),
+        (
+            "foreign sandbox local_artifacts row",
+            |fx| {
+                let other = SandboxId::new().to_string();
+                crate::db::fixture::insert_test_sandbox(&fx.conn, &other, SandboxState::Suspended);
+                let id = fx.row.current_local_artifact_id.unwrap().to_string();
+                fx.conn
+                    .execute(
+                        "UPDATE local_artifacts SET sandbox_id = ?1 WHERE local_artifact_id = ?2",
+                        [other.as_str(), id.as_str()],
+                    )
+                    .unwrap();
+            },
+            "disagrees with full suspend checkpoint pin",
+        ),
+        (
+            "non-suspend origin local_artifacts row",
+            |fx| {
+                let id = fx.row.current_local_artifact_id.unwrap().to_string();
+                fx.conn
+                    .execute(
+                        "UPDATE local_artifacts SET artifact_origin = 'snapshot', snapshot_name = 'snap-1' WHERE local_artifact_id = ?1",
+                        [id.as_str()],
+                    )
+                    .unwrap();
+            },
+            "disagrees with full suspend checkpoint pin",
+        ),
+    ] {
+        let mut fx = Fixture::new(&e0);
+        mutate(&mut fx);
+        let outcome = fx.assess(false, fx.staged_uri());
+        assert!(
+            matches!(outcome, PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { ref reason } if reason.contains(needle)),
+            "{label}: expected {needle:?}, got {outcome:?}"
+        );
+    }
+
     // Legacy plain-directory instance/ (not a btrfs subvolume) and probe errors both skip.
     let fx = Fixture::new(&e0);
+    let real_non_btrfs =
+        assess_plaintext_upgrade_eligibility(&fx.conn, &fx.cache, &fx.row, false, fx.staged_uri());
+    assert!(
+        matches!(real_non_btrfs, PlaintextUpgradeEligibility::SkipToOrdinaryE0Restore { ref reason } if reason.contains("btrfs subvolume")),
+        "default probe on tempdir: got {real_non_btrfs:?}"
+    );
     for (label, is_err) in [
         ("non-subvolume instance/", false),
         ("subvolume probe error", true),
     ] {
         let outcome = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+            &fx.conn,
             &fx.cache,
             &fx.row,
             false,
@@ -659,6 +726,55 @@ fn c4_pinned_path_traversal_rejects_symlinks_hardlinks_and_bad_sizes() {
     std::fs::remove_dir_all(fx.path("instance")).unwrap();
     std::os::unix::fs::symlink(&alt, fx.path("instance")).unwrap();
     open_selected_plaintext_disk(&fx.cache, &fx.id).unwrap_err();
+
+    // Production uid:uid 0o660 jail disk behind 02710 instance/: openat returns EACCES for sbxmgr
+    // (foreign effective_uid) while fstatat succeeds; accept foreign owner-readable EACCES, reject
+    // same-uid EACCES, 0o000 EACCES, and non-EACCES errors.
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let fx = Fixture::new(&e0);
+        let rootfs = fx.path("instance/rootfs.ext4");
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let meta = std::fs::metadata(&rootfs).unwrap();
+        let sbx_fd = super::open_pinned_sandbox_dir(&fx.cache, &fx.id).unwrap();
+        let inst_fd = super::open_pinned_subdir(&sbx_fd, &fx.id, "instance").unwrap();
+
+        let disk = super::open_selected_plaintext_disk_in_with(
+            &inst_fd,
+            &fx.id,
+            meta.uid().wrapping_add(1),
+            |_, _| Err(nix::errno::Errno::EACCES),
+        )
+        .expect("foreign owner-readable 0o660 rootfs must succeed on EACCES");
+        assert_eq!(
+            (disk.dev, disk.ino, disk.len),
+            (meta.dev(), meta.ino(), meta.len())
+        );
+
+        super::open_selected_plaintext_disk_in_with(&inst_fd, &fx.id, meta.uid(), |_, _| {
+            Err(nix::errno::Errno::EACCES)
+        })
+        .expect_err("same-uid EACCES must fail closed");
+
+        super::open_selected_plaintext_disk_in_with(
+            &inst_fd,
+            &fx.id,
+            meta.uid().wrapping_add(1),
+            |_, _| Err(nix::errno::Errno::EIO),
+        )
+        .expect_err("non-EACCES open error must fail closed");
+
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = super::open_selected_plaintext_disk_in_with(
+            &inst_fd,
+            &fx.id,
+            meta.uid().wrapping_add(1),
+            |_, _| Err(nix::errno::Errno::EACCES),
+        );
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o660)).unwrap();
+        res.expect_err("0o000 rootfs must fail closed even for foreign uid");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -676,7 +792,7 @@ fn c4_search_only_instance_dir_traverses_and_probes_subvolume_with_o_path() {
     let inst_fd = super::open_pinned_subdir(&sbx_fd, &fx.id, "instance").unwrap();
     let probe_res = super::pinned_dir_is_btrfs_subvolume(&inst_fd);
     let real_outcome =
-        assess_plaintext_upgrade_eligibility(&fx.cache, &fx.row, false, fx.staged_uri());
+        assess_plaintext_upgrade_eligibility(&fx.conn, &fx.cache, &fx.row, false, fx.staged_uri());
     std::fs::set_permissions(&inst, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(
@@ -779,6 +895,42 @@ fn c4_dm_mapper_and_loop_probe_uses_sys_block_and_rescans_disappearing_devices()
         |d| pauses.push(d),
     ));
     assert!(pauses.is_empty());
+
+    // Staggered disappearing devices: dm-0 fails on pass 0 then disappears on pass 1 while dm-1
+    // first fails on pass 1 and resolves to this sandbox on pass 2 (or stays unreadable) — never
+    // drop a newly failing entry by intersecting with the prior pass.
+    let dm1 = sys_block.join("dm-1/dm");
+    std::fs::create_dir_all(&dm1).unwrap();
+    std::fs::write(dm1.join("name"), "").unwrap();
+    let (mut dm0_reads, mut dm1_reads, mut pauses) = (0usize, 0usize, Vec::new());
+    let detected = dm_mapper_or_loop_present_in_with(
+        &sys_block,
+        &missing_mapper,
+        &cache,
+        &id,
+        true,
+        |p: &Path| {
+            if p.to_string_lossy().contains("dm-0") {
+                dm0_reads += 1;
+                Err(if dm0_reads == 1 {
+                    std::io::Error::from_raw_os_error(libc::EINVAL)
+                } else {
+                    std::io::Error::from(std::io::ErrorKind::NotFound)
+                })
+            } else {
+                dm1_reads += 1;
+                match dm1_reads {
+                    1 => Ok("other-unrelated\n".to_string()),
+                    2 => Err(std::io::Error::from_raw_os_error(libc::ENODEV)),
+                    _ => Ok(format!("sbxroot-{id}\n")),
+                }
+            }
+        },
+        |d| pauses.push(d),
+    );
+    assert!(detected, "staggered dm-1 must be rescanned and detected");
+    assert_eq!(pauses.len(), 2);
+    std::fs::remove_dir_all(sys_block.join("dm-1")).unwrap();
     std::fs::remove_dir_all(sys_block.join("dm-0")).unwrap();
 
     let loop0 = sys_block.join("loop0/loop");

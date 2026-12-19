@@ -350,9 +350,9 @@ fn device_disappearing(error: &std::io::Error) -> bool {
 /// not mount host `/dev/mapper` and on udev-less hosts before `dmsetup mknodes`
 /// runs. When `require_sys_block` is true (Linux hosts), an unreadable or
 /// missing `sys_block` fails closed (`true`). Transient `EINVAL`/`ENODEV`
-/// reads on disappearing sysfs entries trigger bounded rescans keyed by
-/// `(path, inode)` so unrelated concurrent teardowns do not cause false skips,
-/// while persistently unreadable entries still fail closed (`true`).
+/// reads on disappearing sysfs entries trigger bounded rescans until a full
+/// pass completes with no disappearing entries; if any pass through the final
+/// retry still encounters a disappearing entry, the probe fails closed (`true`).
 fn dm_mapper_or_loop_present_in(
     sys_block: &Path,
     mapper_dir: &Path,
@@ -380,13 +380,11 @@ fn dm_mapper_or_loop_present_in_with(
     mut read_attribute: impl FnMut(&Path) -> std::io::Result<String>,
     mut pause: impl FnMut(Duration),
 ) -> bool {
-    use std::os::unix::fs::DirEntryExt as _;
-
     let cache_roots = match sandbox_backing_roots(cache_root, sandbox_id) {
         Ok(roots) => roots,
         Err(_) => return true,
     };
-    let mut unresolved: Option<Vec<(std::path::PathBuf, u64)>> = None;
+    let mut saw_disappearing = false;
     for delay in std::iter::once(None).chain(SYS_BLOCK_RESCAN_DELAYS.map(Some)) {
         if let Some(delay) = delay {
             pause(delay);
@@ -394,11 +392,12 @@ fn dm_mapper_or_loop_present_in_with(
         let entries = match std::fs::read_dir(sys_block) {
             Ok(entries) => entries,
             Err(error) if !require_sys_block && error.kind() == std::io::ErrorKind::NotFound => {
+                saw_disappearing = false;
                 break;
             }
             Err(_) => return true,
         };
-        let mut disappearing = Vec::new();
+        let mut disappearing = false;
         for entry in entries {
             let Ok(entry) = entry else {
                 return true;
@@ -419,7 +418,7 @@ fn dm_mapper_or_loop_present_in_with(
                 Ok(value) => value,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) if device_disappearing(&error) => {
-                    disappearing.push((path, entry.ino()));
+                    disappearing = true;
                     continue;
                 }
                 Err(_) => return true,
@@ -431,19 +430,13 @@ fn dm_mapper_or_loop_present_in_with(
                 return true;
             }
         }
-        let still: Vec<_> = match unresolved.take() {
-            None => disappearing,
-            Some(previous) => disappearing
-                .into_iter()
-                .filter(|seen| previous.contains(seen))
-                .collect(),
-        };
-        if still.is_empty() {
+        if !disappearing {
+            saw_disappearing = false;
             break;
         }
-        unresolved = Some(still);
+        saw_disappearing = true;
     }
-    if unresolved.is_some() {
+    if saw_disappearing {
         return true;
     }
     match std::fs::read_dir(mapper_dir) {
@@ -624,23 +617,96 @@ fn open_selected_plaintext_disk_in(
     instance_dir: &std::fs::File,
     sandbox_id: &str,
 ) -> Result<SelectedPlaintextDisk, String> {
-    use std::io::Read as _;
-    use std::os::unix::fs::MetadataExt as _;
-
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
 
-    let mut file = std::fs::File::from(
-        openat(
-            instance_dir,
-            "rootfs.ext4",
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-            Mode::empty(),
+    open_selected_plaintext_disk_in_with(
+        instance_dir,
+        sandbox_id,
+        nix::unistd::geteuid().as_raw(),
+        |dir, name| {
+            openat(
+                dir,
+                name,
+                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+        },
+    )
+}
+
+fn open_selected_plaintext_disk_in_with(
+    instance_dir: &std::fs::File,
+    sandbox_id: &str,
+    effective_uid: u32,
+    open_ro: impl FnOnce(&std::fs::File, &str) -> nix::Result<std::os::fd::OwnedFd>,
+) -> Result<SelectedPlaintextDisk, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use nix::errno::Errno;
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{Mode, SFlag, fstatat};
+
+    let stat =
+        fstatat(instance_dir, "rootfs.ext4", AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|error| {
+            format!("sandbox {sandbox_id} stat instance/rootfs.ext4 failed: {error}")
+        })?;
+    if SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFREG {
+        return Err(format!(
+            "sandbox {sandbox_id} instance/rootfs.ext4 is not a regular file"
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let stat_nlink = stat.st_nlink as u64;
+    if stat_nlink != 1 {
+        return Err(format!(
+            "sandbox {sandbox_id} instance/rootfs.ext4 has {stat_nlink} hard links (expected 1)"
+        ));
+    }
+    let stat_len = u64::try_from(stat.st_size).map_err(|_| {
+        format!(
+            "sandbox {sandbox_id} instance/rootfs.ext4 has negative size {}",
+            stat.st_size
         )
-        .map_err(|error| {
-            format!("sandbox {sandbox_id} open instance/rootfs.ext4 failed: {error}")
-        })?,
-    );
+    })?;
+    if let Err(error) = pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(stat_len) {
+        return Err(format!(
+            "sandbox {sandbox_id} instance/rootfs.ext4 size {stat_len} is invalid: {error}"
+        ));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let stat_dev = stat.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let stat_ino = stat.st_ino as u64;
+
+    // On production worker nodes, `launch_prepare` and `btrfs-send-v1` receive
+    // chown `instance/rootfs.ext4` to the sandbox jail's `uid:uid` (`0o660`)
+    // behind a `02710` `uid:SPACE_CACHE_RW` `instance/` directory. That lets
+    // `sandbox-manager` (`sbxmgr:SPACE_CACHE_RW`) `fstatat` the file while
+    // `openat(O_RDONLY)` returns `EACCES`. When readable, open and check the
+    // 6-byte header for LUKS magic; on foreign-owned owner-readable `EACCES`,
+    // accept the `fstatat`-verified identity since authoritative encryption
+    // signals (`volume_encryption`, `snapshot.json`, `*.luks`, dm-mapper/loop)
+    // have already been enforced and SPACE never formats `rootfs.ext4` as LUKS.
+    let mut file = match open_ro(instance_dir, "rootfs.ext4") {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(Errno::EACCES)
+            if stat.st_uid != effective_uid
+                && Mode::from_bits_truncate(stat.st_mode).contains(Mode::S_IRUSR) =>
+        {
+            return Ok(SelectedPlaintextDisk {
+                dev: stat_dev,
+                ino: stat_ino,
+                len: stat_len,
+            });
+        }
+        Err(error) => {
+            return Err(format!(
+                "sandbox {sandbox_id} open instance/rootfs.ext4 failed: {error}"
+            ));
+        }
+    };
     let fd_meta = file.metadata().map_err(|error| {
         format!("sandbox {sandbox_id} stat opened instance/rootfs.ext4 failed: {error}")
     })?;
@@ -653,6 +719,11 @@ fn open_selected_plaintext_disk_in(
         return Err(format!(
             "sandbox {sandbox_id} instance/rootfs.ext4 has {} hard links (expected 1)",
             fd_meta.nlink()
+        ));
+    }
+    if fd_meta.dev() != stat_dev || fd_meta.ino() != stat_ino {
+        return Err(format!(
+            "sandbox {sandbox_id} instance/rootfs.ext4 changed between stat and open"
         ));
     }
     if let Err(error) =
@@ -733,19 +804,22 @@ fn pinned_dir_is_btrfs_subvolume(dir: &std::fs::File) -> std::io::Result<bool> {
 ///    matching declared `rootfs_size_mib` / `rootfs_size_bytes` capacities, and
 ///    free of LUKS magic.
 /// 3. Registered full suspend checkpoint pin (`current_local_artifact_id`,
-///    `ArtifactKind::Full`, `ArtifactOrigin::Suspend`) matching `snapshot.json`,
-///    unanimous source execution and runtime family across the sandbox row,
+///    `ArtifactKind::Full`, `ArtifactOrigin::Suspend`) verified against both
+///    the `local_artifacts` store row and `snapshot.json`, unanimous source
+///    execution and runtime family across the sandbox row,
 ///    `snapshot/snapshot.json`, and optional `snapshot/runtime.json` and
 ///    `metadata.json` when present, plus compiled-environment validation.
 /// 4. Durable copy evidence (`staged_remote_uri`, `backup_completed_at`, or C2
 ///    local backup protection).
 pub(super) fn assess_plaintext_upgrade_eligibility(
+    conn: &crate::db::Connection,
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
     durable_copy: DurableCopyEvidence<'_>,
 ) -> PlaintextUpgradeEligibility {
     assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+        conn,
         cache_root,
         sandbox,
         mapper_present,
@@ -755,6 +829,7 @@ pub(super) fn assess_plaintext_upgrade_eligibility(
 }
 
 fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+    conn: &crate::db::Connection,
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
@@ -762,6 +837,7 @@ fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
     is_btrfs_subvolume: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
 ) -> PlaintextUpgradeEligibility {
     match check_plaintext_upgrade_eligibility(
+        conn,
         cache_root,
         sandbox,
         mapper_present,
@@ -777,6 +853,7 @@ fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
 }
 
 fn check_plaintext_upgrade_eligibility(
+    conn: &crate::db::Connection,
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
@@ -859,6 +936,31 @@ fn check_plaintext_upgrade_eligibility(
         return Err(format!(
             "sandbox {id} row artifact pin ({:?}/{:?}) is not a full suspend checkpoint",
             sandbox.current_local_artifact_kind, sandbox.current_local_artifact_origin
+        ));
+    }
+    let registered_artifact = crate::db::read::local_artifact(
+        conn,
+        crate::db::read::LocalArtifactKey::Id(pinned_artifact_id),
+    )
+    .map_err(|error| {
+        format!(
+            "sandbox {id} failed to read registered local_artifact {pinned_artifact_id}: {error}"
+        )
+    })?
+    .ok_or_else(|| {
+        format!(
+            "sandbox {id} pinned current_local_artifact_id {pinned_artifact_id} is not registered in local_artifacts"
+        )
+    })?;
+    if registered_artifact.sandbox_id != *id
+        || registered_artifact.artifact_kind != ArtifactKind::Full
+        || registered_artifact.artifact_origin != ArtifactOrigin::Suspend
+    {
+        return Err(format!(
+            "sandbox {id} registered local_artifact {pinned_artifact_id} ({}/{:?}/{:?}) disagrees with full suspend checkpoint pin",
+            registered_artifact.sandbox_id,
+            registered_artifact.artifact_kind,
+            registered_artifact.artifact_origin
         ));
     }
 
