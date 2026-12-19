@@ -21,6 +21,8 @@ pub(crate) mod guards;
 mod records;
 mod rollback;
 mod state;
+#[allow(dead_code)] // Consumed by the `runtime upgrade retire-warm-pools` command handler.
+mod support;
 pub(crate) use state::StateFileError;
 use state::{
     ClusterIdentity, PolicyEnvironmentState, SavedEnvironmentPolicy, SavedPolicySnapshot,
@@ -1133,5 +1135,7 @@ fn render_preflight_report(report: &PreflightReport) -> String {
 
 #[cfg(test)]
 mod guards_tests;
+#[cfg(test)]
+mod support_tests;
 #[cfg(test)]
 mod tests;
