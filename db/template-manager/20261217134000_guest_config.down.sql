@@ -1,0 +1,1 @@
+ALTER TABLE template_settings DROP COLUMN default_guest_config_json;

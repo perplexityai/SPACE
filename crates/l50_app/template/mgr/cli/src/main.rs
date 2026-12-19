@@ -407,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
                         network_policy_generation: current_generation.saturating_add(1).max(1),
                         network_policy_authority: PolicyAuthority::Local.as_proto_i32(),
                         auto_lifecycle_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                        default_guest_config_json: None,
                     })
                     .await?;
             }

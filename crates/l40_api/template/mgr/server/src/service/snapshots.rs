@@ -98,6 +98,8 @@ pub(super) fn base_snapshot_create_request(
         template_network_policy_generation: 0,
         template_network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
         route_identity: None,
+        guest_config_json: None,
+        guest_config_generation: 0,
     }
 }
 

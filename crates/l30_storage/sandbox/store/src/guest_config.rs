@@ -1,0 +1,205 @@
+//! Per-sandbox guest configuration desired and observed state on `sandboxes`.
+
+use pplx_space_accounts::NodeId;
+use pplx_space_guest_config::{
+    ApplyState, EffectiveGuestConfig, GuestConfigV1, PrivilegeElevation, resolve_guest_config,
+};
+use pplx_space_postgres_pool::Executor;
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sql_locator::sql;
+use sqlx::FromRow;
+use sqlx::types::Json;
+
+use crate::SandboxStoreError;
+
+/// Desired and observed guest configuration for a sandbox, including its
+/// template's default configuration.
+#[derive(Debug, Clone)]
+pub struct SandboxGuestConfigRow {
+    pub template_config: GuestConfigV1,
+    pub sandbox_override: Option<GuestConfigV1>,
+    pub generation: i64,
+    pub applied_generation: i64,
+    pub apply_state: Option<ApplyState>,
+    pub apply_error: Option<String>,
+    pub service_generation: Option<String>,
+}
+
+impl SandboxGuestConfigRow {
+    /// Effective guest configuration resolved from platform default, template
+    /// defaults, and sandbox overrides.
+    pub fn effective(
+        &self,
+        platform_default: PrivilegeElevation,
+        org_ceiling: Option<&GuestConfigV1>,
+    ) -> EffectiveGuestConfig {
+        resolve_guest_config(
+            platform_default,
+            org_ceiling,
+            Some(&self.template_config),
+            self.sandbox_override.as_ref(),
+        )
+    }
+}
+
+#[derive(FromRow)]
+struct RawGuestConfigRow {
+    template_config: Option<Json<GuestConfigV1>>,
+    sandbox_override: Option<Json<GuestConfigV1>>,
+    generation: i64,
+    applied_generation: i64,
+    apply_state: Option<String>,
+    apply_error: Option<String>,
+    service_generation: Option<String>,
+}
+
+pub fn parse_apply_state(raw: &str) -> Option<ApplyState> {
+    raw.parse().ok()
+}
+
+pub fn apply_state_as_str(state: ApplyState) -> &'static str {
+    state.as_str()
+}
+
+/// Read a sandbox's guest configuration and apply status, or `None` if the
+/// sandbox does not exist.
+pub async fn get(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<SandboxGuestConfigRow>, SandboxStoreError> {
+    let row = sqlx::query_as::<_, RawGuestConfigRow>(sql!(
+        "SELECT t.guest_config AS template_config,
+                s.guest_config_override AS sandbox_override,
+                s.guest_config_generation AS generation,
+                s.guest_config_applied_generation AS applied_generation,
+                s.guest_config_apply_state AS apply_state,
+                s.guest_config_apply_error AS apply_error,
+                s.guest_config_service_generation AS service_generation
+         FROM sandboxes s
+         LEFT JOIN templates t ON t.name = s.template_id
+         WHERE s.id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+
+    Ok(row.map(|row| SandboxGuestConfigRow {
+        template_config: row.template_config.map(|json| json.0).unwrap_or_default(),
+        sandbox_override: row.sandbox_override.map(|json| json.0),
+        generation: row.generation,
+        applied_generation: row.applied_generation,
+        apply_state: row.apply_state.as_deref().and_then(parse_apply_state),
+        apply_error: row.apply_error,
+        service_generation: row.service_generation,
+    }))
+}
+
+/// Update a sandbox's `guest_config_override`, bump `guest_config_generation`,
+/// and mark apply state `pending`. Returns the new generation, or `None` if
+/// the sandbox does not exist.
+pub async fn set_override(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    override_config: Option<&GuestConfigV1>,
+) -> Result<Option<i64>, SandboxStoreError> {
+    let generation = sqlx::query_scalar::<_, i64>(sql!(
+        "UPDATE sandboxes
+         SET guest_config_override = $2,
+             guest_config_generation = guest_config_generation + 1,
+             guest_config_apply_state = 'pending',
+             guest_config_apply_error = NULL,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING guest_config_generation"
+    ))
+    .bind(sandbox_id)
+    .bind(override_config.map(Json))
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(generation)
+}
+
+/// One node-reported apply result for a sandbox's guest configuration.
+#[derive(Debug, Clone)]
+pub struct GuestConfigApplyReport<'a> {
+    pub sandbox_id: SandboxId,
+    pub attempted_generation: i64,
+    pub applied_generation: i64,
+    pub apply_state: ApplyState,
+    pub error: Option<&'a str>,
+    pub service_generation: Option<&'a str>,
+}
+
+/// Record node-reported guest configuration apply outcomes, fenced on the
+/// sandbox being assigned to `node_id` and guarded against stale generation
+/// regressions. Returns sandbox IDs that were not updated (missing or not
+/// assigned to `node_id`).
+pub async fn record_apply_states(
+    executor: impl Executor<'_>,
+    node_id: NodeId,
+    reports: &[GuestConfigApplyReport<'_>],
+) -> Result<Vec<SandboxId>, SandboxStoreError> {
+    if reports.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let sandbox_ids: Vec<SandboxId> = reports.iter().map(|r| r.sandbox_id).collect();
+    let attempted_generations: Vec<i64> = reports.iter().map(|r| r.attempted_generation).collect();
+    let applied_generations: Vec<i64> = reports.iter().map(|r| r.applied_generation).collect();
+    let apply_states: Vec<&str> = reports
+        .iter()
+        .map(|r| apply_state_as_str(r.apply_state))
+        .collect();
+    let errors: Vec<Option<&str>> = reports.iter().map(|r| r.error).collect();
+    let service_generations: Vec<Option<&str>> =
+        reports.iter().map(|r| r.service_generation).collect();
+
+    let updated: Vec<SandboxId> = sqlx::query_scalar::<_, SandboxId>(sql!(
+        "WITH input AS (
+             SELECT *
+             FROM UNNEST($2::uuid[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[])
+                 AS u(sandbox_id, attempted_generation, applied_generation, apply_state, apply_error, service_generation)
+         )
+         UPDATE sandboxes s
+         SET guest_config_applied_generation = GREATEST(s.guest_config_applied_generation, i.applied_generation),
+             guest_config_apply_state = CASE
+                 WHEN i.attempted_generation >= s.guest_config_generation
+                 THEN i.apply_state
+                 ELSE s.guest_config_apply_state
+             END,
+             guest_config_apply_error = CASE
+                 WHEN i.attempted_generation >= s.guest_config_generation
+                 THEN i.apply_error
+                 ELSE s.guest_config_apply_error
+             END,
+             guest_config_service_generation = CASE
+                 WHEN i.attempted_generation >= s.guest_config_generation
+                 THEN COALESCE(i.service_generation, s.guest_config_service_generation)
+                 ELSE s.guest_config_service_generation
+             END,
+             updated_at = NOW()
+         FROM input i
+         WHERE s.id = i.sandbox_id
+           AND s.active_node_id = $1
+           AND i.applied_generation >= s.guest_config_applied_generation
+           AND i.applied_generation <= s.guest_config_generation
+           AND i.attempted_generation <= s.guest_config_generation
+           AND (i.apply_state <> 'applied' OR i.applied_generation = i.attempted_generation)
+         RETURNING s.id"
+    ))
+    .bind(node_id)
+    .bind(&sandbox_ids)
+    .bind(&attempted_generations)
+    .bind(&applied_generations)
+    .bind(&apply_states)
+    .bind(&errors)
+    .bind(&service_generations)
+    .fetch_all(executor.into_sqlx())
+    .await?;
+
+    let updated_set: std::collections::HashSet<SandboxId> = updated.into_iter().collect();
+    Ok(sandbox_ids
+        .into_iter()
+        .filter(|id| !updated_set.contains(id))
+        .collect())
+}

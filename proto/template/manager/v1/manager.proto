@@ -298,6 +298,7 @@ message UpdateTemplateSettingsRequest {
   uint64 network_policy_generation = 4;
   space.net.policy.v1.PolicyAuthority network_policy_authority = 5;
   space.net.policy.v1.PolicyAuthority auto_lifecycle_authority = 6;
+  optional string default_guest_config_json = 7;
 }
 
 message UpdateTemplateSettingsResponse {

@@ -26,6 +26,10 @@ service SandboxManager {
   // Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
   rpc Create(CreateRequest) returns (CreateResponse);
 
+  // Persist and (when running) dynamically apply declarative guest configuration
+  // to an existing sandbox via spaced.
+  rpc SetGuestConfig(SetGuestConfigRequest) returns (SetGuestConfigResponse);
+
   // Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
   rpc Start(StartRequest) returns (StartResponse);
 
@@ -541,6 +545,23 @@ message CreateRequest {
   // never boots their preferred build. The shim also checks the
   // create-required-environment capability first, for a clearer error.
   optional string required_environment = 31;
+  // Serialized effective `GuestConfigV1` JSON document and generation to persist
+  // for this sandbox and apply when the guest boots or restores.
+  optional string guest_config_json = 32;
+  uint64 guest_config_generation = 33;
+}
+
+message SetGuestConfigRequest {
+  string sandbox_id = 1;
+  string config_json = 2;
+  uint64 generation = 3;
+}
+
+message SetGuestConfigResponse {
+  uint64 applied_generation = 1;
+  string apply_state = 2;
+  optional string error = 3;
+  optional string service_generation = 4;
 }
 
 message CreateResponse {
