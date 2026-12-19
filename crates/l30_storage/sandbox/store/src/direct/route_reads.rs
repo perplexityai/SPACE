@@ -4,7 +4,7 @@
 //! (`sandbox_direct_route_identities`) over the row's own placement and
 //! active execution where it has one.
 
-use pplx_space_accounts::{NodeId, OrgId};
+use pplx_space_accounts::{NodeId, OrgId, SandboxOwnerSource};
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::NodeManagedBy;
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -72,6 +72,7 @@ pub async fn authoritative_route_identity(
 pub struct SandboxServiceRouteRow {
     pub sandbox_id: SandboxId,
     pub org_id: OrgId,
+    pub owner_source: SandboxOwnerSource,
     pub template_id: Option<String>,
     pub lifecycle: String,
     pub active_node_id: Option<NodeId>,
@@ -101,6 +102,7 @@ pub async fn service_route_row(
     Ok(sqlx::query_as::<_, SandboxServiceRouteRow>(sql!(
         "SELECT s.id AS sandbox_id,
                 s.org_id,
+                owner_user.owner_source AS owner_source,
                 s.template_id,
                 s.lifecycle,
                 COALESCE(direct_route.current_node_id, s.active_node_id) AS active_node_id,
@@ -117,6 +119,7 @@ pub async fn service_route_row(
                 COALESCE(ecw_credential.epoch, 1) AS ecw_credential_epoch,
                 s.command_ready_pending
          FROM sandboxes s
+         JOIN users owner_user ON owner_user.id = s.user_id
          LEFT JOIN sandbox_direct_route_identities direct_route
            ON direct_route.sandbox_id = s.id
           AND s.active_node_id IS NOT NULL
