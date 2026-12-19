@@ -679,9 +679,13 @@ impl SandboxManagerService {
     }
 
     /// Refuse eviction inline (off the DB lock so the claim's SQLite write
-    /// stays in the same poll) when the sandbox holds an unretired
-    /// restore-upgrade backup and, for pinned or stale-copy claims, when an
-    /// unrecorded user snapshot is present.
+    /// stays in the same poll, matching [`Self::unrecorded_snapshot_names`]
+    /// and avoiding a cancellation window between lock acquisition and the
+    /// claim) when the sandbox holds an unretired restore-upgrade backup and,
+    /// for pinned or stale-copy claims, when an unrecorded user snapshot is
+    /// present. When `check_unrecorded` is `false`, this performs no DB read,
+    /// skips `stat` on non-backup entries, and stops at the first matching
+    /// backup directory.
     fn refuse_eviction_snapshot_blockers(
         &self,
         sandbox_id: &str,
