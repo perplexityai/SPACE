@@ -235,3 +235,22 @@ fn token_must_be_usable_as_a_bearer_credential() {
         );
     }
 }
+
+#[test]
+fn an_answer_without_spaces_envelope_is_retryable_by_its_status() {
+    let retryable = |status| {
+        SpaceApiError::UnreadableResponse {
+            status,
+            source: None,
+        }
+        .is_retryable()
+    };
+
+    // A server error, or an intermediary asking the caller to wait.
+    for status in [408, 429, 500, 503] {
+        assert!(retryable(status), "{status}");
+    }
+    for status in [200, 400, 401, 404] {
+        assert!(!retryable(status), "{status}");
+    }
+}

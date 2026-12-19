@@ -76,12 +76,19 @@ and pass their names; values never go in a values file.
 
 | Setting | Chart value | Reaches the driver as | Notes |
 | --- | --- | --- | --- |
-| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Base URL of the SPACE native API. |
+| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Base URL of the SPACE native API. The driver sends the token on every request: use an `https://` URL unless the API is reached over the cluster network. |
 | SPACE API token | `driver.spaceApiToken.existingSecret.name` (required) and `.key` | `SPACE_API_TOKEN` | Bearer token for the SPACE native API, read from a Secret. The driver creates, lists and deletes sandboxes as this token's organization. It has no flag, so the token never appears in a process listing. |
 | Default sandbox template | `driver.defaultImage` | `SPACE_DEFAULT_IMAGE` | |
 | Gateway-managed lifecycle | `driver.gatewayManagesLifecycle` | `OPENSHELL_GATEWAY_MANAGES_LIFECYCLE` | Off until the driver implements `StartSandbox` and `StopSandbox`. |
 | Socket path | `socket.directory`, `socket.name` | `OPENSHELL_DRIVER_SOCKET_PATH` | Also written to `gateway.toml`. |
 | Log filter | `driver.logLevel` | `RUST_LOG` | |
+
+The driver keeps no state of its own. It records which OpenShell sandbox a
+SPACE sandbox serves in that sandbox's metadata (`openshell.sandbox_id`,
+`openshell.sandbox_name`, `openshell.workspace`, `openshell.owner` and
+`openshell.template`) and treats every sandbox in the token's organization
+that carries those keys as its own. Give the driver an organization of its
+own: anyone who can create sandboxes there can write that metadata.
 
 ### Gateway
 

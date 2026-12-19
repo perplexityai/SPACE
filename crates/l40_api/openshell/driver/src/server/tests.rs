@@ -237,6 +237,21 @@ async fn driver_starts_while_space_is_unreachable_and_recovers() {
 }
 
 #[tokio::test]
+async fn driver_serves_and_stops_while_the_startup_listing_never_answers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("space-driver.sock");
+    let space = FakeSpace::new();
+    space.stall_reads();
+    let (shutdown_token, server_task) =
+        start_driver_on(test_config(&sock, "seed:latest"), &space).await;
+
+    assert_eq!(advertised_image(&sock).await, "seed:latest");
+
+    stop_driver(shutdown_token, server_task).await;
+    assert!(!sock.exists(), "socket file should be removed on shutdown");
+}
+
+#[tokio::test]
 async fn regular_file_at_socket_path_is_refused_and_preserved() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("space-driver.sock");

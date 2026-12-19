@@ -32,8 +32,7 @@ use crate::binding::{Binding, BindingError, OpenShellSandboxId, SandboxOwner};
 use crate::capabilities::{build_capabilities_response, validate_gateway_metadata};
 use crate::config::DriverConfig;
 use crate::lifecycle::{
-    CreateError, CreateSandbox, DeleteError, DeleteOutcome, InventoryError, LifecycleTiming,
-    SandboxLifecycle,
+    CreateError, DeleteError, DeleteOutcome, InventoryError, LifecycleTiming, SandboxLifecycle,
 };
 use crate::space_api::{SpaceApi, SpaceApiError};
 use crate::status::driver_sandbox;
@@ -100,7 +99,7 @@ impl SpaceComputeDriver {
     }
 
     /// Parses the sandbox the Gateway asks to create.
-    fn parse_create(&self, sandbox: Option<DriverSandbox>) -> Result<CreateSandbox, InvalidCreate> {
+    fn parse_create(&self, sandbox: Option<DriverSandbox>) -> Result<Binding, InvalidCreate> {
         let sandbox = sandbox.ok_or(InvalidCreate::MissingSandbox)?;
         let sandbox_id = OpenShellSandboxId::parse(&sandbox.id)?;
         let template = sandbox.spec.and_then(|spec| spec.template);
@@ -121,10 +120,13 @@ impl SpaceComputeDriver {
         let template = image
             .parse::<TemplateReference>()
             .map_err(|_| InvalidCreate::InvalidImage)?;
-        Ok(CreateSandbox {
-            binding: Binding::new(sandbox_id, &sandbox.name, &sandbox.workspace, owner)?,
+        Ok(Binding::new(
+            sandbox_id,
+            &sandbox.name,
+            &sandbox.workspace,
+            owner,
             template,
-        })
+        )?)
     }
 }
 

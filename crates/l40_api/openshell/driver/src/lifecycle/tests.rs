@@ -4,11 +4,8 @@ use pplx_space_public_api::PublicSandboxMetadata;
 use super::*;
 use crate::test_support::{FakeSpace, binding};
 
-fn request(sandbox_id: &str, owner: &str) -> CreateSandbox {
-    CreateSandbox {
-        binding: binding(sandbox_id, owner),
-        template: "seed".parse().unwrap(),
-    }
+fn request(sandbox_id: &str, owner: &str) -> Binding {
+    binding(sandbox_id, owner)
 }
 
 fn id(sandbox_id: &str) -> OpenShellSandboxId {
@@ -79,17 +76,25 @@ async fn create_records_the_binding_and_owner_and_denies_egress() {
 }
 
 #[tokio::test]
-async fn create_refuses_an_id_already_bound_for_another_owner() {
+async fn create_refuses_an_id_already_bound_with_another_definition() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
     lifecycle.create(request("sb-1", "user-1")).await.unwrap();
+    let mut other_template = request("sb-1", "user-1");
+    other_template.template = "python:3".parse().unwrap();
 
-    let other_owner = lifecycle.create(request("sb-1", "user-2")).await;
-
-    assert!(
-        matches!(other_owner, Err(CreateError::Conflict { .. })),
-        "{other_owner:?}"
-    );
+    // The binding SPACE holds decides, before and after a restart, without
+    // sending SPACE another create.
+    for lifecycle in [&lifecycle, &driver(&space)] {
+        for other in [request("sb-1", "user-2"), other_template.clone()] {
+            let refused = lifecycle.create(other).await;
+            assert!(
+                matches!(refused, Err(CreateError::Conflict { .. })),
+                "{refused:?}"
+            );
+        }
+    }
+    assert_eq!(space.create_requests().len(), 1);
     assert_eq!(space.sandboxes().len(), 1);
 }
 
@@ -119,18 +124,25 @@ async fn create_does_not_replace_a_sandbox_that_is_gone() {
 }
 
 #[tokio::test]
-async fn create_refuses_a_sandbox_that_is_being_deleted() {
+async fn create_refuses_a_sandbox_that_is_being_or_has_been_deleted() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
     let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
-    space.set_state(created.sandbox.id, SandboxLifecycleState::Deleting);
 
-    let leaving = lifecycle.create(request("sb-1", "user-1")).await;
-
-    assert!(
-        matches!(leaving, Err(CreateError::BoundSandboxGone { .. })),
-        "{leaving:?}"
-    );
+    // A restarted driver does not list a deleted sandbox, so it learns of it
+    // from SPACE's answer to the repeated create.
+    for (state, lifecycle) in [
+        (SandboxLifecycleState::Deleting, &lifecycle),
+        (SandboxLifecycleState::Deleted, &driver(&space)),
+    ] {
+        space.set_state(created.sandbox.id, state);
+        let leaving = lifecycle.create(request("sb-1", "user-1")).await;
+        assert!(
+            matches!(leaving, Err(CreateError::BoundSandboxGone { .. })),
+            "{leaving:?}"
+        );
+    }
+    assert_eq!(space.sandboxes().len(), 1);
 }
 
 #[tokio::test]
@@ -264,12 +276,13 @@ async fn delete_of_a_sandbox_space_already_removed_drops_the_binding() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn delete_starts_a_new_operation_after_one_fails() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
     lifecycle.create(request("sb-1", "user-1")).await.unwrap();
     space.fail_deletes(1);
+    let started = Instant::now();
 
     assert_eq!(
         lifecycle.delete(&id("sb-1")).await.unwrap(),
@@ -280,14 +293,16 @@ async fn delete_starts_a_new_operation_after_one_fails() {
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
     assert!(space.sandboxes().is_empty());
+    // The second operation waited one interval rather than follow at once.
+    assert_eq!(started.elapsed(), LifecycleTiming::default().poll_interval);
 }
 
-#[tokio::test]
-async fn delete_that_keeps_failing_reports_the_failure_and_keeps_the_binding() {
+#[tokio::test(start_paused = true)]
+async fn delete_that_keeps_failing_reports_the_failure_and_the_next_delete_starts_after_it() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);
     let created = lifecycle.create(request("sb-1", "user-1")).await.unwrap();
-    space.fail_deletes(usize::MAX);
+    space.fail_deletes(MAX_DELETE_OPERATIONS);
 
     let failed = lifecycle.delete(&id("sb-1")).await;
 
@@ -297,6 +312,17 @@ async fn delete_that_keeps_failing_reports_the_failure_and_keeps_the_binding() {
     );
     let bound = lifecycle.get(&id("sb-1")).await.unwrap().unwrap();
     assert_eq!(bound.sandbox.id, created.sandbox.id);
+
+    // SPACE still answers the keys used so far with the operations that
+    // failed, so the next delete must not spend its attempts on them.
+    assert_eq!(
+        lifecycle.delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::Released
+    );
+    let mut keys = space.delete_keys();
+    keys.dedup();
+    assert_eq!(keys.len(), MAX_DELETE_OPERATIONS + 1);
+    assert!(space.sandboxes().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -351,4 +377,93 @@ async fn list_leaves_out_a_sandbox_space_reports_as_deleted() {
     space.set_state(created.sandbox.id, SandboxLifecycleState::Deleted);
 
     assert!(lifecycle.list().await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_cancels_a_create_that_timed_out_before_its_sandbox_was_readable() {
+    let space = FakeSpace::new();
+    space.hold_creates();
+    let lifecycle = driver(&space);
+    let timed_out = lifecycle.create(request("sb-1", "user-1")).await;
+    assert!(
+        matches!(timed_out, Err(CreateError::TimedOut { .. })),
+        "{timed_out:?}"
+    );
+    // SPACE does not list the sandbox yet; a listing must not lose it.
+    assert!(lifecycle.list().await.unwrap().is_empty());
+
+    assert_eq!(
+        lifecycle.delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::Released
+    );
+
+    space.finish_creates();
+    assert!(space.sandboxes().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_never_answers_does_not_outlast_the_deadline() {
+    let space = FakeSpace::new();
+    space.hold_creates();
+    let lifecycle = driver(&space);
+    lifecycle.list().await.unwrap();
+    space.stall_reads();
+    let started = Instant::now();
+
+    let timed_out = lifecycle.create(request("sb-1", "user-1")).await;
+
+    assert!(
+        matches!(timed_out, Err(CreateError::TimedOut { .. })),
+        "{timed_out:?}"
+    );
+    assert_eq!(
+        started.elapsed(),
+        LifecycleTiming::default().create_deadline
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_whose_binding_was_changed_in_space_is_no_longer_the_drivers() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    for sandbox_id in ["sb-1", "sb-2", "sb-3"] {
+        let created = lifecycle
+            .create(request(sandbox_id, "user-1"))
+            .await
+            .unwrap();
+        // The driver still has the pairing cached.
+        space.set_metadata(created.sandbox.id, PublicSandboxMetadata::new());
+    }
+
+    assert_eq!(
+        lifecycle.delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::NotBound
+    );
+    assert!(lifecycle.get(&id("sb-2")).await.unwrap().is_none());
+    let recreated = lifecycle.create(request("sb-3", "user-1")).await;
+    assert!(
+        matches!(recreated, Err(CreateError::BoundSandboxGone { .. })),
+        "{recreated:?}"
+    );
+    assert!(space.delete_keys().is_empty());
+    assert_eq!(space.sandboxes().len(), 3);
+}
+
+#[tokio::test]
+async fn only_delete_lists_space_again_for_an_id_the_cache_does_not_know() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    lifecycle.list().await.unwrap();
+    // A sandbox whose create outlived the driver process that sent it.
+    space.insert(binding("sb-1", "user-1").to_metadata());
+
+    assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_none());
+    assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_none());
+    assert_eq!(space.listings(), 1);
+
+    assert_eq!(
+        lifecycle.delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::Released
+    );
+    assert!(space.sandboxes().is_empty());
 }
