@@ -17,6 +17,7 @@ use pplx_space_accounts_store::{
     ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, organizations, users,
 };
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDb, TestDbResult, pg_test_db};
+use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -27,6 +28,8 @@ use std::sync::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod postgres;
 
 type ReplayKey = (OrgId, &'static str, &'static str, String);
 
@@ -85,6 +88,109 @@ impl VolumeStore for InMemoryVolumeStore {
     }
 }
 
+/// The store a test runs against.
+#[derive(Clone, Copy, Debug)]
+enum StoreKind {
+    InMemory,
+    Postgres,
+}
+
+enum Backend {
+    InMemory(InMemoryVolumeStore),
+    Postgres(PostgresVolumeStore),
+}
+
+/// A volume as a store holds it, with the org and key of its replay record.
+struct Stored {
+    key_org: OrgId,
+    idempotency_key: String,
+    record: VolumeRecord,
+}
+
+/// One of the two stores, behind what a test observes from outside it: the
+/// calls and their inputs.
+struct TestStore {
+    backend: Backend,
+    pool: sqlx::PgPool,
+    create_calls: AtomicUsize,
+    inputs: Mutex<Vec<CreateVolumeStoreInput>>,
+}
+
+impl TestStore {
+    fn new(kind: StoreKind, db: &TestDb) -> Arc<Self> {
+        Arc::new(Self {
+            backend: match kind {
+                StoreKind::InMemory => Backend::InMemory(InMemoryVolumeStore::default()),
+                StoreKind::Postgres => {
+                    Backend::Postgres(PostgresVolumeStore::new(Db::from(db.pool.clone())))
+                }
+            },
+            pool: db.pool.clone(),
+            create_calls: AtomicUsize::new(0),
+            inputs: Mutex::default(),
+        })
+    }
+
+    /// Every volume the store holds. For Postgres this reads the tables.
+    async fn stored(&self) -> Vec<Stored> {
+        match &self.backend {
+            Backend::InMemory(store) => {
+                let entries = store.entries.lock().expect("lock");
+                let stored = entries.iter().map(|(key, (_, record))| Stored {
+                    key_org: key.0,
+                    idempotency_key: key.3.clone(),
+                    record: record.clone(),
+                });
+                stored.collect()
+            }
+            Backend::Postgres(_) => postgres::stored(&self.pool).await,
+        }
+    }
+
+    async fn len(&self) -> usize {
+        self.stored().await.len()
+    }
+
+    async fn find(&self, org_id: OrgId, idempotency_key: &str) -> Stored {
+        let mut stored = self.stored().await;
+        stored.retain(|s| s.key_org == org_id && s.idempotency_key == idempotency_key);
+        assert_eq!(stored.len(), 1, "{org_id:?} {idempotency_key}");
+        stored.remove(0)
+    }
+}
+
+impl VolumeStore for TestStore {
+    fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        self.inputs.lock().expect("lock").push(input.clone());
+        match &self.backend {
+            Backend::InMemory(store) => store.create_volume(input),
+            Backend::Postgres(store) => store.create_volume(input),
+        }
+    }
+}
+
+/// Declares each listed test twice: against the in-memory store and against
+/// the Postgres store.
+macro_rules! on_both_stores {
+    ($($test:ident),* $(,)?) => {
+        mod in_memory_store {
+            $(#[tokio::test]
+            async fn $test() -> super::TestDbResult<()> {
+                super::$test(super::StoreKind::InMemory).await
+            })*
+        }
+        mod postgres_store {
+            $(#[tokio::test]
+            async fn $test() -> super::TestDbResult<()> {
+                super::$test(super::StoreKind::Postgres).await
+            })*
+        }
+    };
+}
+
+on_both_stores!(create_volume_keeps_a_forged_owner_key_in_its_own_org);
+
 async fn seed_key(
     db: &TestDb,
     org_id: OrgId,
@@ -131,12 +237,12 @@ async fn seed_key(
 async fn build_app(
     db: &TestDb,
     enabled: EnabledOrgs,
-    store: Option<Arc<InMemoryVolumeStore>>,
+    store: Option<Arc<dyn VolumeStore>>,
     federated: bool,
 ) -> TestDbResult<Router> {
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     state.native_hidden_operations = HiddenOperationsGate::listing(enabled);
-    state.volume_store = store.map(|s| s as Arc<dyn VolumeStore>);
+    state.volume_store = store;
     if federated {
         state.federated_identity = FederatedIdentityConfig {
             enabled: true,
@@ -743,5 +849,98 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
     }
     let (st, _, _) = send(&app, Method::GET, "/v1/volumes", Some(key), None, &[], None).await;
     assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+    Ok(())
+}
+
+/// A key that starts with `native-owner-` has the form that `owner_scope`
+/// gives the key of a caller with an asserted owner, and a local caller can
+/// send one by hand. It gains nothing: a record is scoped to its org, and the
+/// records of a federated caller are in an org where no local caller can act.
+async fn create_volume_keeps_a_forged_owner_key_in_its_own_org(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let local_org = OrgId::from_uuid(SEED_ORG_ID);
+    seed_key(&db, local_org, "trusted", true).await?;
+    let upstream_org = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
+    let owner = FederatedOwner {
+        issuer: "test-issuer".parse()?,
+        org_id: upstream_org.parse()?,
+        subject_id: "123".parse()?,
+    };
+    let subject =
+        crate::federated_identity::materialize_owner(&Db::from(db.pool.clone()), &owner).await?;
+    seed_key(&db, subject.org_id, "in-federated-org", false).await?;
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+
+    // The text that `owner_scope` makes of this subject's key "retry-1".
+    let mut hash = sha2::Sha256::new();
+    hash.update(subject.user_id.as_uuid().as_bytes());
+    hash.update(b"retry-1");
+    let forged = format!("native-owner-{}", hex::encode(hash.finalize()));
+
+    // A federated org refuses a caller that asserts no owner, whatever its key.
+    let (status, _, error) = post(&app, Some("in-federated-org"), &forged, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        error["message"],
+        "federated volume creation requires an asserted owner"
+    );
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.len().await, 0);
+
+    // A local org stores the key like any other key, under that org only.
+    let (status, _, local) = post(&app, Some("trusted"), &forged, &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let stored = store.stored().await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].key_org, local_org);
+    assert_eq!(stored[0].idempotency_key, forged);
+
+    // The subject's own key becomes the same text through the route, in the
+    // subject's org: it creates a volume and does not replay the local one.
+    let asserted = [
+        (FEDERATED_ORG_ID_HEADER, upstream_org),
+        (FEDERATED_USER_ID_HEADER, "123"),
+    ];
+    let (status, _, federated) = post(&app, Some("trusted"), "retry-1", &asserted).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(federated["id"], local["id"]);
+    assert_eq!(
+        (&local["created_by"], &federated["created_by"]),
+        (&Value::Null, &json!("123"))
+    );
+    for (org_id, body) in [(local_org, &local), (subject.org_id, &federated)] {
+        let own = store.find(org_id, &forged).await;
+        assert_eq!(body["id"], own.record.id.to_string());
+    }
+    assert_eq!(
+        post(&app, Some("trusted"), "retry-1", &asserted).await.2,
+        federated
+    );
+    assert_eq!(post(&app, Some("trusted"), &forged, &[]).await.2, local);
+    assert_eq!(store.len().await, 2);
+
+    // An asserted owner ran in its materialized org, which is not a local one.
+    let ran_in: Vec<_> = store
+        .inputs
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|input| (input.org_id, input.owner == VolumeOwner::Local))
+        .collect();
+    let subject_org = (subject.org_id, false);
+    assert_eq!(
+        ran_in,
+        [
+            (local_org, true),
+            subject_org,
+            subject_org,
+            (local_org, true)
+        ]
+    );
+    assert!(organizations::organization_has_local_owner(&db.pool, local_org).await?);
+    assert!(!organizations::organization_has_local_owner(&db.pool, subject.org_id).await?);
     Ok(())
 }

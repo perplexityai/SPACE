@@ -5885,6 +5885,7 @@ dependencies = [
  "pplx-space-tenant-http",
  "pplx-space-test-env",
  "pplx-space-test-hooks",
+ "pplx-space-volume-store",
  "prost",
  "prost-types",
  "rand 0.10.2",

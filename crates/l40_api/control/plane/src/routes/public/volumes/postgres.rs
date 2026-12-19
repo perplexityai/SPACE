@@ -1,0 +1,227 @@
+//! The durable volume store: [`VolumeStore`] on Postgres.
+//!
+//! A create is one transaction. It takes the advisory lock of the
+//! idempotency key, deletes an expired record of the key and locks a live
+//! one, and then either replays the live record or inserts the volume row
+//! and the record together. A volume therefore never exists without the
+//! record that replays it, and a retry after a lost response returns the
+//! first volume.
+//!
+//! The record is a `public_idempotency_records` row of the native product,
+//! under the method and path template of the create route. Its
+//! `response_json` is a [`Replay`], not a response body, so no other code
+//! may read or write records under that path template. A replay does not
+//! read `volumes`: a volume row does not change after its insert. That must
+//! change when volumes gain a state or a delete.
+//!
+//! Nothing outside tests constructs this store yet.
+
+use pplx_space_accounts::OrgId;
+use pplx_space_postgres_pool::{Db, DbError};
+use pplx_space_public_api::PublicVolumeId;
+use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
+use pplx_space_volume_store::{InsertVolumeError, NewVolume};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{
+    CreateVolumeStoreInput, VolumeOwner, VolumeRecord, VolumeStore, VolumeStoreError,
+    VolumeStoreFuture,
+};
+use crate::federated_identity::FederatedOwner;
+
+const API_PRODUCT: &str = "native";
+/// How long a key replays its volume, as for the other native creates.
+const REPLAY_TTL_HOURS: i64 = 24;
+const REPLAY_VERSION: u32 = 1;
+
+/// What a create records under its idempotency key: the whole
+/// [`VolumeRecord`], which holds more than the response returns. Replicas of
+/// two releases read each other's records during a deploy, so a changed
+/// layout takes a new version, and a version this release does not know is
+/// refused rather than guessed at.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Replay {
+    version: u32,
+    volume_id: Uuid,
+    org_id: Uuid,
+    /// `None` for a local owner.
+    federated_owner: Option<ReplayOwner>,
+    tenant_id: Option<Uuid>,
+    created_by: Option<String>,
+    limit_mib: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayOwner {
+    issuer: String,
+    org_id: String,
+    subject_id: String,
+}
+
+impl Replay {
+    fn of(record: &VolumeRecord) -> Self {
+        Self {
+            version: REPLAY_VERSION,
+            volume_id: record.id.as_uuid(),
+            org_id: record.org_id.as_uuid(),
+            federated_owner: match &record.owner {
+                VolumeOwner::Local => None,
+                VolumeOwner::FederatedIdentity(owner) => Some(ReplayOwner {
+                    issuer: owner.issuer.to_string(),
+                    org_id: owner.org_id.to_string(),
+                    subject_id: owner.subject_id.to_string(),
+                }),
+            },
+            tenant_id: record.tenant_id,
+            created_by: record.created_by.clone(),
+            limit_mib: record.limit_mib,
+            created_at: record.created_at,
+        }
+    }
+
+    /// The record a stored replay holds, or why it cannot be read.
+    pub(super) fn read(stored: Option<serde_json::Value>) -> Result<VolumeRecord, String> {
+        let stored = stored.ok_or("the record holds no response")?;
+        let replay: Self = serde_json::from_value(stored).map_err(|error| error.to_string())?;
+        if replay.version != REPLAY_VERSION {
+            return Err(format!("unknown replay version {}", replay.version));
+        }
+        let owner = match replay.federated_owner {
+            None => VolumeOwner::Local,
+            Some(owner) => VolumeOwner::FederatedIdentity(FederatedOwner {
+                issuer: owner.issuer.parse().map_err(|_| "invalid issuer")?,
+                org_id: owner.org_id.parse().map_err(|_| "invalid upstream org")?,
+                subject_id: owner.subject_id.parse().map_err(|_| "invalid subject")?,
+            }),
+        };
+        Ok(VolumeRecord {
+            id: PublicVolumeId::from_uuid(replay.volume_id),
+            org_id: OrgId::from_uuid(replay.org_id),
+            owner,
+            tenant_id: replay.tenant_id,
+            created_by: replay.created_by,
+            limit_mib: replay.limit_mib,
+            created_at: replay.created_at,
+        })
+    }
+}
+
+enum CreateError {
+    Conflict,
+    Database(DbError),
+    /// A size outside the range of the volume insert, or a record that cannot
+    /// be read.
+    Unusable(String),
+}
+
+impl From<DbError> for CreateError {
+    fn from(error: DbError) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<InsertVolumeError> for CreateError {
+    fn from(error: InsertVolumeError) -> Self {
+        match error {
+            InsertVolumeError::Database(error) => Self::Database(error),
+            InsertVolumeError::LimitOutOfRange { .. } => Self::Unusable(error.to_string()),
+        }
+    }
+}
+
+pub struct PostgresVolumeStore {
+    db: Db,
+}
+
+impl PostgresVolumeStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    async fn create(&self, input: CreateVolumeStoreInput) -> Result<VolumeRecord, CreateError> {
+        let key = IdempotencyKeyRef {
+            org_id: input.org_id,
+            method: input.method,
+            path_template: input.path,
+            idempotency_key: input.idempotency_key.as_str(),
+        };
+        let fingerprint = input.request_fingerprint.as_str();
+        let limit_mib = i64::try_from(input.limit_mib)
+            .map_err(|error| CreateError::Unusable(error.to_string()))?;
+
+        // An early return drops the transaction, which rolls it back.
+        let mut tx = self.db.begin().await?;
+        idempotency::lock_key(&mut tx, idempotency::advisory_lock_key(API_PRODUCT, &key)).await?;
+        if let Some(live) =
+            idempotency::delete_expired_and_lock_live(&mut tx, API_PRODUCT, key).await?
+        {
+            if live.request_fingerprint != fingerprint {
+                return Err(CreateError::Conflict);
+            }
+            let record = Replay::read(live.response_json).map_err(CreateError::Unusable)?;
+            tx.commit().await?;
+            return Ok(record);
+        }
+
+        let id = PublicVolumeId::new();
+        let created_at = pplx_space_volume_store::insert_volume(
+            &mut tx,
+            &NewVolume {
+                id: id.as_uuid(),
+                org_id: input.org_id,
+                user_id: input.owner_user_id,
+                tenant_id: input.tenant.stored(),
+                created_by: input.created_by.as_deref(),
+                limit_mib,
+            },
+        )
+        .await?;
+        let record = VolumeRecord {
+            id,
+            org_id: input.org_id,
+            owner: input.owner,
+            tenant_id: input.tenant.stored(),
+            created_by: input.created_by,
+            limit_mib: input.limit_mib,
+            created_at,
+        };
+        idempotency::insert_for_response_with_ttl(
+            &mut tx,
+            Uuid::now_v7(),
+            API_PRODUCT,
+            key,
+            fingerprint,
+            &Replay::of(&record),
+            REPLAY_TTL_HOURS,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+}
+
+impl VolumeStore for PostgresVolumeStore {
+    fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
+        Box::pin(async move {
+            self.create(input).await.map_err(|error| match error {
+                CreateError::Conflict => VolumeStoreError::IdempotencyConflict,
+                // The caller may retry with the same key and body. The retry replays the
+                // volume if this attempt's commit did land, and creates it if not.
+                CreateError::Database(error) => {
+                    tracing::warn!(error = %error, "volume create failed in the database");
+                    VolumeStoreError::ServiceUnavailable
+                }
+                CreateError::Unusable(reason) => {
+                    tracing::error!(reason, "volume create refused a size or a stored replay");
+                    VolumeStoreError::ServiceUnavailable
+                }
+            })
+        })
+    }
+}

@@ -183,6 +183,7 @@ pplx-space-template-builds = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }
 pplx-space-template-store = { workspace = true }
 pplx-space-test-hooks = { workspace = true }
+pplx-space-volume-store = { workspace = true }
 
 [dev-dependencies]
 pplx-space-accounts-auth = { workspace = true, features = ["test-support"] }
