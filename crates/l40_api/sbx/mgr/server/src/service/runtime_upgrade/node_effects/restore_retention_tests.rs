@@ -16,8 +16,8 @@ use pplx_space_node_mgr_client::proto::{
 };
 use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
 use pplx_space_sandbox_model::{
-    ExecutionGeneration, SandboxActivationAttemptId, SandboxId, SandboxQuarantineNextAction,
-    SandboxQuarantineReasonCode, SandboxQuarantineSource, SandboxRuntimeLabel,
+    ExecutionGeneration, SandboxActivationAttemptId, SandboxId, SandboxQuarantineReasonCode,
+    SandboxRuntimeLabel,
 };
 use pplx_space_snapshot_model::LocalArtifactId;
 use tonic::Status;
@@ -266,11 +266,11 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
         "armed guard must prefix RESTORE_UPGRADE_RETAINED_BACKUP, got: {failure_reason}"
     );
 
-    // Persist the quarantined row with that failure_reason via the real store
-    // transition (Suspended -> Starting with restore_upgrade -> Quarantined).
-    {
+    // 0. While the restore-upgrade episode is armed in `Starting` (before
+    //    quarantine), ordinary Delete is refused and leaves the backup intact.
+    let episode = {
         let db = harness.service.db_conn().unwrap();
-        let episode = crate::db::begin_activation_with_route_evidence(
+        crate::db::begin_activation_with_route_evidence(
             &db,
             &harness.sandbox_id,
             SandboxState::Suspended,
@@ -283,18 +283,79 @@ async fn c2_restore_upgrade_quarantine_blocks_eviction_gc_and_ordinary_delete_un
             },
         )
         .unwrap()
-        .expect("begin_activation_with_route_evidence");
-        crate::db::mark_quarantined_from_state(
-            &db,
-            &harness.sandbox_id,
-            SandboxState::Starting,
-            SandboxQuarantineSource::SbxManager,
-            SandboxQuarantineReasonCode::ColdActivationFirecrackerLaunchFailed,
-            &failure_reason,
-            SandboxQuarantineNextAction::RequiresOperatorAttention,
+        .expect("begin_activation_with_route_evidence")
+    };
+    let active_del_err = harness
+        .service
+        .delete(internal_request(crate::proto::DeleteRequest {
+            sandbox_id: harness.sandbox_id.clone(),
+            blocking: true,
+            template_filter: None,
+            discard_retained_filesystem_reason: None,
+        }))
+        .await
+        .expect_err("ordinary Delete must refuse while restore-upgrade retention episode is armed");
+    assert_eq!(
+        active_del_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{active_del_err}"
+    );
+    assert_eq!(
+        std::fs::read(backup_dir.join("rootfs.ext4")).unwrap(),
+        E0_DISK_BYTES
+    );
+
+    // Also verify a live `Suspended` row with an unretired backup directory
+    // blocks `SuspendedPinned` eviction even when `backup_completed_at` is set.
+    let suspended_harness = RetentionHarness::new();
+    {
+        let db = suspended_harness.service.db_conn().unwrap();
+        db.execute(
+            "UPDATE local_artifacts SET backup_completed_at = '2026-12-18T12:00:00Z' \
+             WHERE local_artifact_id = ?1",
+            [suspended_harness.local_artifact_id.to_string()],
         )
         .unwrap();
-        let _ = episode;
+    }
+    let suspended_backup_dir = suspended_harness
+        .cache
+        .join(&suspended_harness.sandbox_id)
+        .join("snapshots")
+        .join(&backup);
+    std::fs::create_dir_all(&suspended_backup_dir).unwrap();
+    std::fs::write(suspended_backup_dir.join("rootfs.ext4"), E0_DISK_BYTES).unwrap();
+    let suspended_evict_err = suspended_harness
+        .service
+        .evict_local_sandbox(
+            &suspended_harness.sandbox_id,
+            crate::service::eviction::EvictionClaim::SuspendedPinned(Some(
+                suspended_harness.local_artifact_id,
+            )),
+            None,
+        )
+        .await
+        .expect_err("C2: real Suspended row with unretired backup must refuse eviction");
+    assert_eq!(
+        suspended_evict_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{suspended_evict_err}"
+    );
+
+    // Transition the armed `Starting` row to `Quarantined` via the cleanup
+    // episode (matching production activation failure teardown) with the
+    // formatted failure reason.
+    {
+        let db = harness.service.db_conn().unwrap();
+        let quarantined = crate::db::request_and_quarantine_cleanup_episode_for_job(
+            &db,
+            &harness.sandbox_id,
+            episode.id,
+            SandboxQuarantineReasonCode::ColdActivationFirecrackerLaunchFailed,
+            &failure_reason,
+            None,
+        )
+        .unwrap();
+        assert!(quarantined);
     }
 
     let row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
@@ -625,135 +686,445 @@ async fn c2_restore_upgrade_unsafe_quarantine_and_restoring_completion_preserve_
         row.erase_safety(),
         crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
     );
+
+    // Direct completion (`complete_cleanup_episode`) from a restore-upgrade-armed
+    // `Restoring` episode also stamps `RESTORE_UPGRADE_RETAINED_BACKUP` and
+    // preserves `RetainedFilesystemOnlyCopy`.
+    let direct_harness = RetentionHarness::new();
+    {
+        let db = direct_harness.service.db_conn().unwrap();
+        let episode = crate::db::begin_activation_with_route_evidence(
+            &db,
+            &direct_harness.sandbox_id,
+            SandboxState::Suspended,
+            crate::db::ActivationKind::Restore,
+            Some(ExecutionGeneration::new(1).unwrap()),
+            Some(SandboxActivationAttemptId::new()),
+            crate::db::ActivationRouteAdmission {
+                restore_upgrade: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("enter Restoring");
+        crate::db::request_cleanup_episode(
+            &db,
+            &direct_harness.sandbox_id,
+            episode.id,
+            SandboxQuarantineReasonCode::ColdActivationInterrupted,
+            "restore-upgrade interrupted during restore",
+        )
+        .unwrap();
+        let completed =
+            crate::db::complete_cleanup_episode(&db, &direct_harness.sandbox_id, episode.id)
+                .unwrap();
+        assert!(completed.is_some());
+    }
+    let direct_row = direct_harness
+        .service
+        .lookup_sandbox(&direct_harness.sandbox_id)
+        .unwrap();
+    assert_eq!(
+        direct_row.state,
+        SandboxStatus::from(SandboxState::Quarantined)
+    );
+    let direct_reason = direct_row.failure_reason.as_deref().unwrap();
+    assert!(
+        pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(Some(direct_reason)),
+        "direct restore-upgrade completion must preserve retention marker: {direct_reason}"
+    );
+    assert_eq!(
+        direct_row.erase_safety(),
+        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+    );
+
+    // Bare marker round-trip: `; `, `: `, and bare marker are all recognized.
+    let marker = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
+    assert!(
+        pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(Some(&format!(
+            "{marker}; detail"
+        )))
+    );
+    assert!(
+        pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(Some(&format!(
+            "{marker}: detail"
+        )))
+    );
+    assert!(pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(Some(marker)));
+}
+
+/// Rollback restaging atomically transitions `Stopped -> Suspended` AND resets
+/// `execution_metadata` back to the rolled-back checkpoint's execution binding
+/// in one transaction, so a crash between restage and `start_from_checkpoint`
+/// never leaves a newer E1 binding stranded on the row.
+#[tokio::test]
+async fn c5_rollback_restage_atomically_updates_state_and_execution_binding() {
+    let harness = RetentionHarness::new();
+    {
+        let db = harness.service.db_conn().unwrap();
+        crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
+            .unwrap();
+        let _ = crate::db::update_state_from_states(
+            &db,
+            &harness.sandbox_id,
+            crate::db::StateSet::of(&[SandboxState::Suspended]),
+            SandboxState::Stopped,
+        )
+        .unwrap();
+
+        let outcome = crate::db::restage_rolled_back_full_snapshot_with_execution(
+            &db,
+            &harness.sandbox_id,
+            Some(&harness.e0),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::db::StateWriteOutcome::Applied { .. }
+        ));
+    }
+    let row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Suspended));
+    assert_eq!(row.execution_metadata, Some(harness.e0.clone()));
+
+    // Already-suspended row still refreshes its execution binding atomically.
+    {
+        let db = harness.service.db_conn().unwrap();
+        crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
+            .unwrap();
+        let outcome = crate::db::restage_rolled_back_full_snapshot_with_execution(
+            &db,
+            &harness.sandbox_id,
+            Some(&harness.e0),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::db::StateWriteOutcome::Refused {
+                refusal: crate::db::StateWriteRefusal::FromState,
+                ..
+            }
+        ));
+    }
+    let row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    assert_eq!(row.execution_metadata, Some(harness.e0.clone()));
+
+    // Non-stopped, non-suspended state rejects without mutating execution_metadata.
+    {
+        let db = harness.service.db_conn().unwrap();
+        crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
+            .unwrap();
+        let _ = crate::db::update_state_from_states(
+            &db,
+            &harness.sandbox_id,
+            crate::db::StateSet::of(&[SandboxState::Suspended]),
+            SandboxState::Started,
+        )
+        .unwrap();
+        let outcome = crate::db::restage_rolled_back_full_snapshot_with_execution(
+            &db,
+            &harness.sandbox_id,
+            Some(&harness.e0),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::db::StateWriteOutcome::Refused {
+                refusal: crate::db::StateWriteRefusal::FromState,
+                ..
+            }
+        ));
+    }
+    let row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+    assert_eq!(row.execution_metadata, Some(harness.e1.clone()));
+}
+
+/// Minimal ClusterApi stub answering `GetArtifactBackupLocation` with
+/// `NotFound` so `enqueue_artifact_backup_authorized` exercises its full
+/// readiness-lookup -> local-file validation path in unit tests.
+#[derive(Clone)]
+struct MissingRemoteBackup;
+
+impl tonic::server::NamedService for MissingRemoteBackup {
+    const NAME: &'static str = "space.node.api.v1.ClusterApi";
+}
+
+impl
+    tonic::server::UnaryService<pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest>
+    for MissingRemoteBackup
+{
+    type Response = pplx_space_node_api_client::proto::GetArtifactBackupLocationResponse;
+    type Future = std::future::Ready<Result<tonic::Response<Self::Response>, Status>>;
+
+    fn call(
+        &mut self,
+        _: tonic::Request<pplx_space_node_api_client::proto::GetArtifactBackupLocationRequest>,
+    ) -> Self::Future {
+        std::future::ready(Err(Status::not_found("no ready backup")))
+    }
+}
+
+impl<B> tower::Service<http::Request<B>> for MissingRemoteBackup
+where
+    B: http_body::Body + Send + 'static,
+    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+{
+    type Response = http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        assert!(request.uri().path().ends_with("/GetArtifactBackupLocation"));
+        Box::pin(async move {
+            let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+            Ok(grpc.unary(MissingRemoteBackup, request).await)
+        })
+    }
 }
 
 /// C5 proof: `refuse_superseded_checkpoint` rejects an E0 checkpoint once the
 /// sandbox row is bound to E1, rejects corrupt sidecars when execution metadata
 /// is saved, allows matching and sidecarless legacy E0 checkpoints, and blocks
 /// reupload + pinned/by-id artifact backup without masking missing-file markers.
-#[test]
-fn c5_superseded_checkpoint_fence_blocks_reuse_and_reupload_adoption() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c5_superseded_checkpoint_fence_blocks_reuse_and_reupload_adoption() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(MissingRemoteBackup)
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                stop.clone().cancelled_owned(),
+            ),
+    );
+    let token = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(token.path(), "restore-retention-test-token").unwrap();
     let vars = [
         (
-            "SPACE_INTERNAL_API_ENDPOINT",
-            Some(std::ffi::OsStr::new("http://127.0.0.1:9")),
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("1")),
+        ),
+        (
+            pplx_space_node_api_client::cluster::CLUSTER_API_ENDPOINT_ENV,
+            Some(std::ffi::OsStr::new(&endpoint)),
+        ),
+        (
+            pplx_space_bearer_token::SPACE_CLUSTER_API_TOKEN_PATH_ENV,
+            Some(token.path().as_os_str()),
         ),
         (
             "SPACE_INTERNAL_TOKEN",
             Some(std::ffi::OsStr::new("restore-retention-test")),
         ),
     ];
-    if !pplx_space_test_env::enter_test_process(&vars) {
+    let child = pplx_space_test_env::enter_test_process(&vars);
+    if !child {
+        stop.cancel();
+        server.await.unwrap().unwrap();
         return;
     }
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let harness = RetentionHarness::new();
-            let snapshot_dir = harness.cache.join(&harness.sandbox_id).join("snapshot");
+    let harness = RetentionHarness::new();
+    let snapshot_dir = harness.cache.join(&harness.sandbox_id).join("snapshot");
 
-            // Matching E0 row + E0 checkpoint passes.
-            let e0_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
-            refuse_superseded_checkpoint(&e0_row, &snapshot_dir)
-                .expect("matching E0 checkpoint must pass");
+    // Matching E0 row + E0 checkpoint passes.
+    let e0_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    refuse_superseded_checkpoint(&e0_row, &snapshot_dir).expect("matching E0 checkpoint must pass");
 
-            // Legacy sidecarless E0 checkpoint on an E0-bound row stays interoperable.
-            let saved_runtime_json = std::fs::read(snapshot_dir.join("runtime.json")).unwrap();
-            std::fs::remove_file(snapshot_dir.join("runtime.json")).unwrap();
-            refuse_superseded_checkpoint(&e0_row, &snapshot_dir)
-                .expect("sidecarless legacy E0 checkpoint on E0 row must remain interoperable");
-            std::fs::write(snapshot_dir.join("runtime.json"), &saved_runtime_json).unwrap();
+    // Legacy sidecarless E0 checkpoint (neither runtime.json nor
+    // snapshot.json) on an E0-bound row stays interoperable.
+    let saved_runtime_json = std::fs::read(snapshot_dir.join("runtime.json")).unwrap();
+    let saved_snapshot_json = std::fs::read(snapshot_dir.join("snapshot.json")).unwrap();
+    std::fs::remove_file(snapshot_dir.join("runtime.json")).unwrap();
+    std::fs::remove_file(snapshot_dir.join("snapshot.json")).unwrap();
+    refuse_superseded_checkpoint(&e0_row, &snapshot_dir)
+        .expect("sidecarless legacy E0 checkpoint on E0 row must remain interoperable");
+    std::fs::write(snapshot_dir.join("runtime.json"), &saved_runtime_json).unwrap();
+    std::fs::write(snapshot_dir.join("snapshot.json"), &saved_snapshot_json).unwrap();
 
-            // Once the sandbox row commits E1, the stale E0 checkpoint is refused.
-            {
-                let db = harness.service.db_conn().unwrap();
-                crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
-                    .unwrap();
-            }
-            let e1_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
-            let err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
-                .expect_err("stale E0 checkpoint on E1 row must be refused");
-            assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
-            assert!(err.message().contains("superseded"), "{err}");
+    // Once the sandbox row commits E1, the stale E0 checkpoint is refused.
+    {
+        let db = harness.service.db_conn().unwrap();
+        crate::db::upsert_sandbox_execution_metadata(&db, &harness.sandbox_id, &harness.e1)
+            .unwrap();
+    }
+    let e1_row = harness.service.lookup_sandbox(&harness.sandbox_id).unwrap();
+    let err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
+        .expect_err("stale E0 checkpoint on E1 row must be refused");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+    assert!(err.message().contains("superseded"), "{err}");
 
-            // Reupload path refuses the superseded E0 checkpoint on an E1-bound row
-            // with the supersession message specifically.
-            let adopt_err = harness
-                .service
-                .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
-                .await
-                .expect_err("reupload adoption must refuse superseded E0 checkpoint on E1 row");
-            assert_eq!(
-                adopt_err.code(),
-                tonic::Code::FailedPrecondition,
-                "{adopt_err}"
-            );
-            assert!(adopt_err.message().contains("superseded"), "{adopt_err}");
+    // Reupload path refuses the superseded E0 checkpoint on an E1-bound row
+    // with the supersession message specifically.
+    let adopt_err = harness
+        .service
+        .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
+        .await
+        .expect_err("reupload adoption must refuse superseded E0 checkpoint on E1 row");
+    assert_eq!(
+        adopt_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{adopt_err}"
+    );
+    assert!(adopt_err.message().contains("superseded"), "{adopt_err}");
 
-            // Pinned CurrentInstance and Source::LocalArtifactId backup requests both
-            // refuse the superseded E0 checkpoint on an E1-bound row.
-            for source in [
-                crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
-                    crate::proto::CurrentInstanceSource {},
+    // Pinned CurrentInstance and Source::LocalArtifactId backup requests both
+    // refuse the superseded E0 checkpoint on an E1-bound row.
+    for source in [
+        crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
+            crate::proto::CurrentInstanceSource {},
+        ),
+        crate::proto::enqueue_artifact_backup_request::Source::LocalArtifactId(
+            harness.local_artifact_id.to_string(),
+        ),
+    ] {
+        let backup_err = harness
+            .service
+            .enqueue_artifact_backup_authorized(
+                crate::proto::EnqueueArtifactBackupRequest {
+                    sandbox_id: harness.sandbox_id.clone(),
+                    expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                    source: Some(source),
+                },
+                crate::service::grpc_lifecycle::BackupCaller::Rpc,
+            )
+            .await
+            .expect_err("enqueue_artifact_backup must refuse superseded E0 checkpoint on E1 row");
+        assert_eq!(
+            backup_err.code(),
+            tonic::Code::FailedPrecondition,
+            "{backup_err}"
+        );
+        assert!(backup_err.message().contains("superseded"), "{backup_err}");
+    }
+
+    // Corrupt sidecar metadata is also refused when execution metadata is saved.
+    std::fs::write(snapshot_dir.join("runtime.json"), b"not-valid-json").unwrap();
+    let corrupt_err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
+        .expect_err("corrupt checkpoint sidecar must be refused");
+    assert_eq!(
+        corrupt_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{corrupt_err}"
+    );
+
+    // Missing `memory` (while `vmstate` exists) on a pinned
+    // CurrentInstance backup still reports REUPLOAD_ARTIFACT_MISSING_MARKER
+    // instead of being masked as superseded.
+    std::fs::write(snapshot_dir.join("runtime.json"), &saved_runtime_json).unwrap();
+    let saved_memory = std::fs::read(snapshot_dir.join("memory")).unwrap();
+    std::fs::remove_file(snapshot_dir.join("memory")).unwrap();
+    let missing_mem_err = harness
+        .service
+        .enqueue_artifact_backup_authorized(
+            crate::proto::EnqueueArtifactBackupRequest {
+                sandbox_id: harness.sandbox_id.clone(),
+                expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                source: Some(
+                    crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
+                        crate::proto::CurrentInstanceSource {},
+                    ),
                 ),
-                crate::proto::enqueue_artifact_backup_request::Source::LocalArtifactId(
-                    harness.local_artifact_id.to_string(),
-                ),
-            ] {
-                let backup_err = harness
-                    .service
-                    .enqueue_artifact_backup_authorized(
-                        crate::proto::EnqueueArtifactBackupRequest {
-                            sandbox_id: harness.sandbox_id.clone(),
-                            expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
-                            source: Some(source),
-                        },
-                        crate::service::grpc_lifecycle::BackupCaller::Rpc,
-                    )
-                    .await
-                    .expect_err(
-                        "enqueue_artifact_backup must refuse superseded E0 checkpoint on E1 row",
-                    );
-                assert_eq!(
-                    backup_err.code(),
-                    tonic::Code::FailedPrecondition,
-                    "{backup_err}"
-                );
-                assert!(backup_err.message().contains("superseded"), "{backup_err}");
-            }
+            },
+            crate::service::grpc_lifecycle::BackupCaller::Rpc,
+        )
+        .await
+        .expect_err("missing memory must fail with missing-artifact marker");
+    assert_eq!(
+        missing_mem_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{missing_mem_err}"
+    );
+    assert!(
+        missing_mem_err.message().contains(
+            pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER
+        ),
+        "{missing_mem_err}"
+    );
+    std::fs::write(snapshot_dir.join("memory"), &saved_memory).unwrap();
 
-            // Corrupt sidecar metadata is also refused when execution metadata is saved.
-            std::fs::write(snapshot_dir.join("runtime.json"), b"not-valid-json").unwrap();
-            let corrupt_err = refuse_superseded_checkpoint(&e1_row, &snapshot_dir)
-                .expect_err("corrupt checkpoint sidecar must be refused");
-            assert_eq!(
-                corrupt_err.code(),
-                tonic::Code::FailedPrecondition,
-                "{corrupt_err}"
-            );
-
-            // Missing checkpoint files still report REUPLOAD_ARTIFACT_MISSING_MARKER
-            // so node-drain permanent-failure classification stays intact.
-            std::fs::write(snapshot_dir.join("runtime.json"), &saved_runtime_json).unwrap();
-            std::fs::remove_file(snapshot_dir.join("vmstate")).unwrap();
-            let missing_err = harness
-                .service
-                .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
-                .await
-                .expect_err("missing vmstate must still fail");
-            assert_eq!(
-                missing_err.code(),
-                tonic::Code::FailedPrecondition,
-                "{missing_err}"
-            );
-            assert!(
-                missing_err.message().contains(
-                    pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER
+    // Encrypted superseded E0 checkpoint (`snapshot.luks` + `cow.luks`,
+    // no plaintext `vmstate`) is also refused on an E1-bound row.
+    {
+        let db = harness.service.db_conn().unwrap();
+        db.execute(
+            "UPDATE sandboxes SET volume_encryption = 1 WHERE id = ?1",
+            [harness.sandbox_id.as_str()],
+        )
+        .unwrap();
+    }
+    let saved_vmstate = std::fs::read(snapshot_dir.join("vmstate")).unwrap();
+    let saved_snap_json = std::fs::read(snapshot_dir.join("snapshot.json")).unwrap();
+    let mut enc_snap_json: serde_json::Value = serde_json::from_slice(&saved_snap_json).unwrap();
+    enc_snap_json["encrypted"] = serde_json::Value::Bool(true);
+    std::fs::write(
+        snapshot_dir.join("snapshot.json"),
+        serde_json::to_vec(&enc_snap_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(snapshot_dir.join("vmstate")).unwrap();
+    std::fs::write(snapshot_dir.join("snapshot.luks"), b"encrypted-snap").unwrap();
+    std::fs::write(snapshot_dir.join("cow.luks"), b"encrypted-cow").unwrap();
+    let enc_err = harness
+        .service
+        .enqueue_artifact_backup_authorized(
+            crate::proto::EnqueueArtifactBackupRequest {
+                sandbox_id: harness.sandbox_id.clone(),
+                expected_artifact_kind: crate::proto::ArtifactKind::Full as i32,
+                source: Some(
+                    crate::proto::enqueue_artifact_backup_request::Source::CurrentInstance(
+                        crate::proto::CurrentInstanceSource {},
+                    ),
                 ),
-                "{missing_err}"
-            );
-        });
+            },
+            crate::service::grpc_lifecycle::BackupCaller::Rpc,
+        )
+        .await
+        .expect_err("encrypted superseded E0 checkpoint must be refused on E1 row");
+    assert_eq!(enc_err.code(), tonic::Code::FailedPrecondition, "{enc_err}");
+    assert!(enc_err.message().contains("superseded"), "{enc_err}");
+    std::fs::remove_file(snapshot_dir.join("snapshot.luks")).unwrap();
+    std::fs::remove_file(snapshot_dir.join("cow.luks")).unwrap();
+    std::fs::write(snapshot_dir.join("vmstate"), &saved_vmstate).unwrap();
+    std::fs::write(snapshot_dir.join("snapshot.json"), &saved_snap_json).unwrap();
+    {
+        let db = harness.service.db_conn().unwrap();
+        db.execute(
+            "UPDATE sandboxes SET volume_encryption = 0 WHERE id = ?1",
+            [harness.sandbox_id.as_str()],
+        )
+        .unwrap();
+    }
+
+    // Missing checkpoint files still report REUPLOAD_ARTIFACT_MISSING_MARKER
+    // so node-drain permanent-failure classification stays intact.
+    std::fs::remove_file(snapshot_dir.join("vmstate")).unwrap();
+    let missing_err = harness
+        .service
+        .reupload_legacy_sandbox_for_eviction(&harness.sandbox_id)
+        .await
+        .expect_err("missing vmstate must still fail");
+    assert_eq!(
+        missing_err.code(),
+        tonic::Code::FailedPrecondition,
+        "{missing_err}"
+    );
+    assert!(
+        missing_err.message().contains(
+            pplx_space_rpc_contracts::node_drain_signals::REUPLOAD_ARTIFACT_MISSING_MARKER
+        ),
+        "{missing_err}"
+    );
+    stop.cancel();
+    server.await.unwrap().unwrap();
 }

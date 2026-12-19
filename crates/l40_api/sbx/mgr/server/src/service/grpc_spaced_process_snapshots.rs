@@ -23,7 +23,9 @@ use pplx_space_events::{
 use pplx_space_network_roles::GuestPort;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
+#[cfg(test)]
 use rollback_state::restage_rolled_back_full_snapshot;
+use rollback_state::restage_rolled_back_full_snapshot_with_execution;
 use std::str::FromStr;
 use tracing::Instrument;
 
@@ -1590,7 +1592,15 @@ impl SandboxManagerService {
                             "snapshot.json",
                         )?;
 
-                        restage_rolled_back_full_snapshot(&*service.db_conn()?, &copy_id)?;
+                        let rolled_back_execution =
+                            super::tail_support::checkpoint_execution_metadata(&snapshot_dir)
+                                .map_err(|error| Status::failed_precondition(error.to_string()))?
+                                .into_execution();
+                        restage_rolled_back_full_snapshot_with_execution(
+                            &*service.db_conn()?,
+                            &copy_id,
+                            Some(&rolled_back_execution),
+                        )?;
                         Ok(artifact_guard)
                     })
                     .await?;

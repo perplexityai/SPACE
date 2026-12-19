@@ -975,16 +975,40 @@ impl SandboxManagerService {
         let is_suspend_checkpoint = artifact.artifact_kind
             == pplx_space_snapshot_model::ArtifactKind::Full
             && artifact.artifact_origin == pplx_space_snapshot_model::ArtifactOrigin::Suspend;
-        if is_suspend_checkpoint
-            && std::path::Path::new(&artifact.local_path)
-                .join("vmstate")
-                .exists()
-        {
-            super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
-                &sandbox,
-                std::path::Path::new(&artifact.local_path),
-            )?;
-        }
+        let suspend_backup_files = if is_suspend_checkpoint {
+            let format = artifact_backup_format(&artifact)?;
+            let files_result = require_artifact_backup_files(
+                self.retained_source_inspector.as_ref(),
+                &artifact.sandbox_id,
+                &artifact.local_path,
+                artifact.artifact_kind,
+                format,
+                BackupFilesPolicy::Backup {
+                    full_current_instance,
+                },
+            )
+            .await;
+            if files_result.is_ok() {
+                super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                    &sandbox,
+                    std::path::Path::new(&artifact.local_path),
+                )?;
+            }
+            Some((format, files_result))
+        } else {
+            None
+        };
+        let refuse_superseded_on_reuse = || -> Result<(), Status> {
+            if is_suspend_checkpoint {
+                let dir = std::path::Path::new(&artifact.local_path);
+                if dir.join("runtime.json").exists() || dir.join("snapshot.json").exists() {
+                    super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                        &sandbox, dir,
+                    )?;
+                }
+            }
+            Ok(())
+        };
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
@@ -992,6 +1016,7 @@ impl SandboxManagerService {
                 .await?
         };
         if let Some(response) = existing_ready_backup {
+            refuse_superseded_on_reuse()?;
             tracing::info!(
                 sandbox_id = %artifact.sandbox_id,
                 local_artifact_id = %artifact.local_artifact_id,
@@ -1026,6 +1051,7 @@ impl SandboxManagerService {
                     artifact.local_artifact_id
                 ))
             })? {
+                refuse_superseded_on_reuse()?;
                 if caller == BackupCaller::Rpc
                     && let Err(error) = self.snapshot_upload_worker.promote_pending_job(
                         crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
@@ -1072,24 +1098,27 @@ impl SandboxManagerService {
             }
         }
 
-        let format = artifact_backup_format(&artifact)?;
-        require_artifact_backup_files(
-            self.retained_source_inspector.as_ref(),
-            &artifact.sandbox_id,
-            &artifact.local_path,
-            artifact.artifact_kind,
-            format,
-            BackupFilesPolicy::Backup {
-                full_current_instance,
-            },
-        )
-        .await?;
-        if is_suspend_checkpoint {
-            super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
-                &sandbox,
-                std::path::Path::new(&artifact.local_path),
-            )?;
-        }
+        let format = match suspend_backup_files {
+            Some((format, files_result)) => {
+                files_result?;
+                format
+            }
+            None => {
+                let format = artifact_backup_format(&artifact)?;
+                require_artifact_backup_files(
+                    self.retained_source_inspector.as_ref(),
+                    &artifact.sandbox_id,
+                    &artifact.local_path,
+                    artifact.artifact_kind,
+                    format,
+                    BackupFilesPolicy::Backup {
+                        full_current_instance,
+                    },
+                )
+                .await?;
+                format
+            }
+        };
 
         let parsed_upload_config = match pre_adoption_upload_config {
             Some(config) => config,
