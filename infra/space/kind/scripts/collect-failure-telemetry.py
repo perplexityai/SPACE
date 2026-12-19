@@ -354,6 +354,17 @@ def _kind_cluster_created() -> int | None:
         return None
 
 
+def export_order(scenarios: dict[str, list[str]]) -> list[str]:
+    """Every sandbox once: each scenario's first, then the rest in log order.
+
+    The cap on exported sandboxes then costs no failed scenario its first
+    sandbox while another scenario still has a second one in the list.
+    """
+    first = [ids[0] for ids in scenarios.values() if ids]
+    rest = [sandbox for ids in scenarios.values() for sandbox in ids[1:]]
+    return list(dict.fromkeys(first + rest))
+
+
 def collect(collector: Collector, args: argparse.Namespace) -> None:
     lines: list[str] = []
     for log in args.log:
@@ -366,9 +377,7 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
 
     try:
         collector.connect()
-        sandboxes: list[str] = []
-        for ids in scenarios.values():
-            sandboxes += [sandbox for sandbox in ids if sandbox not in sandboxes]
+        sandboxes = export_order(scenarios)
         if len(sandboxes) > MAX_SANDBOXES:
             collector.error("sandboxes", f"{len(sandboxes)} found; kept the first {MAX_SANDBOXES}")
         summary = {}

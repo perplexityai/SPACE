@@ -67,3 +67,11 @@ def test_named_forms_and_case_are_canonical():
 def test_passing_scenario_summary_is_not_read():
     lines = [result("s", "pass", SOCKET_FAILURE.format(sandbox=BUILD_VM), {"sandbox_id": WORKER})]
     assert telemetry.failed_sandboxes(lines) == {}
+
+
+def test_each_failed_scenario_keeps_its_first_sandbox_under_the_cap():
+    many = [f"00000000-0000-7000-8000-{index:012x}" for index in range(telemetry.MAX_SANDBOXES)]
+    order = telemetry.export_order({"first": many, "second": [WORKER], "third": [many[0], BUILD_VM]})
+    assert order[:2] == [many[0], WORKER]
+    assert WORKER in order[: telemetry.MAX_SANDBOXES]
+    assert sorted(order) == sorted({*many, WORKER, BUILD_VM})
