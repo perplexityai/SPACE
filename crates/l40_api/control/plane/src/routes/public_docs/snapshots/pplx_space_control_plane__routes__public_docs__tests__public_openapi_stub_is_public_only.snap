@@ -16,6 +16,9 @@ expression: paths_by_method
   "/operations/{operation_id}/events": [
     "get"
   ],
+  "/sandbox-create-lookups": [
+    "post"
+  ],
   "/sandboxes": [
     "get",
     "post"

@@ -121,10 +121,11 @@ gateway:
       name: ""
       key: url
 
-  # /var/openshell, where the SQLite database lives. Without existingClaim
-  # the volume is an emptyDir and the state is lost with the pod.
+  # SQLite needs persistent storage at /var/openshell across pod replacements.
   state:
     existingClaim: ""
+    # Disposable local tests only. Loses gateway records on pod replacement.
+    allowEphemeral: false
 
   # TOML appended to the rendered gateway.toml, for tables this chart does
   # not render (for example [openshell.gateway.oidc]).

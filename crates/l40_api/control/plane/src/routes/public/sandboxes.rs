@@ -141,6 +141,61 @@ pub async fn create_sandbox(
     ))
 }
 
+/// Resolve a lost response without ever admitting a new create. A separate
+/// route ensures even an older server cannot treat this as provisioning.
+pub async fn lookup_sandbox_create(
+    State(state): State<AppState>,
+    Extension(AuthOrg(org)): Extension<AuthOrg>,
+    federated: Option<Extension<AuthFederatedOwner>>,
+    Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
+    PublicJson(request): PublicJson<CreateSandboxRequest>,
+) -> Result<Json<Option<SandboxOperationResponse>>, PublicApiError> {
+    if federated.is_some() || !matches!(tenant, Tenant::Unset) {
+        return Err(PublicApiError::forbidden(
+            "create lookup requires an untagged local organization",
+        ));
+    }
+    lookup_native_create(&state.pool, org.id, &idempotency_key(&headers)?, request)
+        .await
+        .map(Json)
+}
+
+async fn lookup_native_create(
+    db: &Db,
+    org_id: OrgId,
+    key: &IdempotencyKey,
+    request: CreateSandboxRequest,
+) -> Result<Option<SandboxOperationResponse>, PublicApiError> {
+    let (_, fingerprint) = prepare_native_create_request(request)?;
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key,
+        request_fingerprint: &fingerprint,
+    };
+    // Serialize with admission so an uncommitted operation is not missed.
+    let admission = store
+        .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+        .await?;
+    let observation = admission.observation().clone();
+    admission.finish().await?;
+    match observation {
+        ObservePublicOperationIdempotency::Missing => Ok(None),
+        ObservePublicOperationIdempotency::Existing(id) => {
+            sandbox_operation_response(&store, org_id, id)
+                .await
+                .map(Some)
+        }
+        ObservePublicOperationIdempotency::Conflict { .. } => {
+            Err(PublicApiError::idempotency_conflict(
+                "create request does not match the retained operation",
+            ))
+        }
+    }
+}
+
 /// Build admission-time warm-pool claim wiring when
 /// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` is truthy (off by default).
 fn native_create_pool_claims_for_env<'a>(

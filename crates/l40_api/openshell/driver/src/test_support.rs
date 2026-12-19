@@ -53,6 +53,7 @@ struct State {
     held_creates: Vec<(OperationId, PublicSandbox)>,
     hold_creates: bool,
     lost_create_responses: usize,
+    refuse_creates: bool,
     failing_deletes: usize,
     hold_deletes: bool,
     held_deletes: Vec<(OperationId, PublicSandboxId)>,
@@ -97,6 +98,7 @@ impl FakeSpace {
             held_creates: Vec::new(),
             hold_creates: false,
             lost_create_responses: 0,
+            refuse_creates: false,
             failing_deletes: 0,
             hold_deletes: false,
             held_deletes: Vec::new(),
@@ -152,6 +154,10 @@ impl FakeSpace {
 
     pub(crate) fn lose_create_responses(&self, count: usize) {
         self.state().lost_create_responses = count;
+    }
+
+    pub(crate) fn refuse_creates(&self) {
+        self.state().refuse_creates = true;
     }
 
     pub(crate) fn expire_keys(&self) {
@@ -401,6 +407,13 @@ impl SpaceApi for FakeSpace {
         if let Some(replayed) = state.replay(key, &fingerprint) {
             return if lose_response { Err(lost()) } else { replayed };
         }
+        if state.refuse_creates {
+            return Err(if lose_response {
+                lost()
+            } else {
+                refused(503, PublicErrorCode::ServiceUnavailable, true)
+            });
+        }
         let sandbox = state.new_sandbox(request.metadata.clone());
         let sandbox_id = sandbox.id;
         let operation_id = if !state.create_capacity {
@@ -435,6 +448,17 @@ impl SpaceApi for FakeSpace {
         } else {
             Ok(response)
         }
+    }
+
+    async fn lookup_create(
+        &self,
+        key: &IdempotencyKey,
+        request: &CreateSandboxRequest,
+    ) -> Result<Option<SandboxOperationResponse>, SpaceApiError> {
+        let state = self.state();
+        state.check_available()?;
+        let fingerprint = format!("create {}", serde_json::to_string(request).unwrap());
+        state.replay(key, &fingerprint).transpose()
     }
 
     async fn get_sandbox(
