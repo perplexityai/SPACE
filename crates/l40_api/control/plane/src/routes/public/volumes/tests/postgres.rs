@@ -19,8 +19,8 @@ type VolumeRow = (
 /// Every volume the store holds, read from both tables. Each replay record
 /// has a `volumes` row with the same values, and no row lacks a record.
 pub(super) async fn stored(pool: &PgPool) -> Vec<Stored> {
-    let records: Vec<(OrgId, String, Option<Json<Value>>)> = sqlx::query_as(sql!(
-        "SELECT org_id, idempotency_key, response_json
+    let records: Vec<(OrgId, String, String, Option<Json<Value>>)> = sqlx::query_as(sql!(
+        "SELECT org_id, idempotency_key, request_fingerprint, response_json
          FROM public_idempotency_records
          WHERE api_product = 'native' AND method = 'POST' AND path_template = '/v1/volumes'"
     ))
@@ -28,7 +28,7 @@ pub(super) async fn stored(pool: &PgPool) -> Vec<Stored> {
     .await
     .expect("replay records");
     let mut stored = Vec::new();
-    for (key_org, idempotency_key, replay) in records {
+    for (key_org, idempotency_key, fingerprint, replay) in records {
         let record = super::super::postgres::Replay::read(replay.map(|json| json.0))
             .expect("a replay this release can read");
         let row: VolumeRow = sqlx::query_as(sql!(
@@ -55,6 +55,7 @@ pub(super) async fn stored(pool: &PgPool) -> Vec<Stored> {
         stored.push(Stored {
             key_org,
             idempotency_key,
+            fingerprint,
             record,
         });
     }
@@ -405,6 +406,168 @@ async fn two_stores_racing_on_one_key_store_one_volume() -> TestDbResult<()> {
         assert_eq!(first, second, "{key}");
     }
     assert_eq!(counts(&db.pool).await, (8, 8));
+    Ok(())
+}
+
+/// A replay over HTTP is the first 201 body, byte for byte as JSON, also
+/// after the volume row is gone: a replay reads the record only. The body
+/// names no org, user or tenant.
+#[tokio::test]
+async fn an_http_replay_is_the_first_body_and_reads_no_volume_row() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    seed_key(&db, org_id, "replay-key", true).await?;
+    let store = TestStore::new(StoreKind::Postgres, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+
+    let tenant = Uuid::now_v7().to_string();
+    let upstream_org = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
+    let callers = [
+        vec![("x-tenant-id", tenant.as_str())],
+        vec![
+            ("x-tenant-id", tenant.as_str()),
+            (FEDERATED_ORG_ID_HEADER, upstream_org),
+            (FEDERATED_USER_ID_HEADER, "123"),
+        ],
+    ];
+    let mut firsts = Vec::new();
+    for headers in &callers {
+        let (status, _, first) = post(&app, Some("replay-key"), "replay-1", headers).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _, replay) = post(&app, Some("replay-key"), "replay-1", headers).await;
+        assert_eq!((status, &replay), (StatusCode::CREATED, &first));
+        firsts.push(first);
+    }
+    assert_ne!(firsts[0]["id"], firsts[1]["id"]);
+
+    // The rows hold the ids that the bodies must not.
+    let mut private: Vec<String> = sqlx::query_scalar(sql!(
+        "SELECT DISTINCT ids.private_id::TEXT FROM volumes,
+                LATERAL (VALUES (org_id), (user_id), (tenant_id)) AS ids (private_id)"
+    ))
+    .fetch_all(&db.pool)
+    .await?;
+    private.sort();
+    let subject =
+        organizations::federated_organization_user(&db.pool, "test-issuer", upstream_org, "123")
+            .await?
+            .expect("federated subject was materialized");
+    let mut expected = vec![
+        org_id.as_uuid().to_string(),
+        subject.org.id.as_uuid().to_string(),
+        subject.user.id.as_uuid().to_string(),
+        store.inputs.lock().expect("lock")[0]
+            .owner_user_id
+            .as_uuid()
+            .to_string(),
+        tenant.clone(),
+    ];
+    expected.sort();
+    assert_eq!(private, expected);
+
+    let deleted = sqlx::query(sql!("DELETE FROM volumes"))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(deleted.rows_affected(), 2);
+    for (headers, first) in callers.iter().zip(&firsts) {
+        let (status, _, replay) = post(&app, Some("replay-key"), "replay-1", headers).await;
+        assert_eq!((status, &replay), (StatusCode::CREATED, first));
+        assert_eq!(first.as_object().expect("volume object").len(), 9);
+        let text = first.to_string();
+        for id in &private {
+            assert!(!text.contains(id), "{id} in {text}");
+        }
+    }
+    assert_eq!(counts(&db.pool).await, (0, 2));
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 6);
+    Ok(())
+}
+
+/// The lost-201 case: the create commits, the client never reads the
+/// response, and its retry gets the volume that the first request made.
+#[tokio::test]
+async fn a_retry_after_a_lost_response_replays_the_volume() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "lost-key", false).await?;
+    let store = TestStore::new(StoreKind::Postgres, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/volumes")
+        .header(header::AUTHORIZATION, "Bearer lost-key")
+        .header("idempotency-key", "lost-1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"limit_mib":51200}"#))?;
+    drop(app.oneshot(request).await);
+    let created: Vec<Uuid> = sqlx::query_scalar(sql!("SELECT id FROM volumes"))
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(created.len(), 1);
+
+    // The retry reaches a service that was rebuilt since.
+    let store = TestStore::new(StoreKind::Postgres, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, retry) = post(&app, Some("lost-key"), "lost-1", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        retry["id"],
+        PublicVolumeId::from_uuid(created[0]).to_string()
+    );
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}
+
+/// The advisory lock that a create over HTTP waits for, for the seed org and
+/// the key `lock-1`. Do not update the literal: a changed value splits one
+/// key's writers across locks during a deploy.
+#[tokio::test]
+async fn a_create_waits_for_the_pinned_advisory_lock() -> TestDbResult<()> {
+    const LOCK_KEY: i64 = 2_558_539_452_018_062_183;
+    let db = pg_test_db().await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "lock-key", false).await?;
+    let store = TestStore::new(StoreKind::Postgres, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+
+    // The holder and the polls stay off the pool that the create uses.
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock($1)"))
+        .bind(LOCK_KEY)
+        .execute(&mut *holder)
+        .await?;
+    let create = tokio::spawn(async move { post(&app, Some("lock-key"), "lock-1", &[]).await });
+    // A request for the lock that is not granted. pg_locks shows a bigint key
+    // as its high half, its low half and the number 1.
+    let waiting = sql!(
+        "SELECT COUNT(*) FROM pg_locks
+         WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND classid::BIGINT = ($1::BIGINT >> 32) & 4294967295
+           AND objid::BIGINT = $1::BIGINT & 4294967295"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let seen = loop {
+        if create.is_finished() {
+            break Err("the create finished without waiting for the lock".to_owned());
+        }
+        let requests = sqlx::query_scalar::<_, i64>(waiting).bind(LOCK_KEY);
+        match requests.fetch_one(&side).await {
+            Ok(1) => break Ok(()),
+            Ok(_) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(_) => break Err("no waiting request for the lock was seen".to_owned()),
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    holder.rollback().await?;
+    let (status, _, _) = create.await.expect("create task");
+    assert_eq!(seen, Ok(()), "lock key {LOCK_KEY}");
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
     Ok(())
 }
 
