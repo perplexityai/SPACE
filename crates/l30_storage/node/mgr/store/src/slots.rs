@@ -427,6 +427,34 @@ pub fn active_memory_reservations(conn: &Connection) -> Result<Vec<MemoryReserva
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Raise the memory reservation of the active lease `(slot_id, generation)`
+/// that `sandbox_id` owns to `memory_reservation_mib`. Never lowers it: a
+/// reservation that is already at least that large is left alone. Returns
+/// the rows written, so 0 when the lease is gone or already large enough.
+pub fn raise_memory_reservation(
+    conn: &Connection,
+    slot_id: u32,
+    generation: u64,
+    sandbox_id: &str,
+    memory_reservation_mib: u64,
+) -> Result<usize> {
+    Ok(conn.0.execute(
+        sql!(
+            "UPDATE network_slots
+             SET memory_reservation_mib = ?1
+             WHERE slot_id = ?2 AND generation = ?3 AND sandbox_id = ?4
+               AND state IN ('leasing', 'leased')
+               AND (memory_reservation_mib IS NULL OR memory_reservation_mib < ?1)"
+        ),
+        params![
+            SqliteU64(memory_reservation_mib),
+            slot_id,
+            SqliteU64(generation),
+            sandbox_id,
+        ],
+    )?)
+}
+
 /// Runtime reconcile: quarantine slot `slot_id` as invalid with `error`.
 /// Keyed on `slot_id` alone, with no generation or state check: correct only
 /// while nothing else can write the slot between the caller's read and this

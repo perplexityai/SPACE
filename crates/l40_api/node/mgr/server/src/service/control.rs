@@ -102,6 +102,17 @@ impl NodeManagerService {
         validate_sandbox_id(&req.sandbox_id)?;
         let _cgroup_guard = self.lock_sandbox_cgroups(&req.sandbox_id).await;
         self.check_execution(&req.sandbox_id, req.execution_fence.as_ref(), false)?;
+        let memory_mib = self
+            .sandbox_cgroup_config
+            .update_memory_mib(req.memory_mib.map(u64::from));
+        if req.vcpu_count.is_some() || memory_mib.is_some() {
+            let sandbox_id = req
+                .sandbox_id
+                .parse::<pplx_space_sandbox_model::SandboxId>()
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            self.admit_resource_charges(sandbox_id, req.vcpu_count, memory_mib)
+                .await?;
+        }
         self.runtime_supervisor
             .update_cgroup(pplx_space_node_runtime_core::proto::UpdateCgroupRequest {
                 execution_id: req
@@ -111,9 +122,7 @@ impl NodeManagerService {
                 sandbox_id: req.sandbox_id.clone(),
                 cgroup_limits: Some(pplx_space_node_runtime_core::proto::CgroupLimits {
                     vcpu_count: req.vcpu_count,
-                    memory_mib: self
-                        .sandbox_cgroup_config
-                        .update_memory_mib(req.memory_mib.map(u64::from)),
+                    memory_mib,
                     pids_max: req.pids_max,
                 }),
             })
