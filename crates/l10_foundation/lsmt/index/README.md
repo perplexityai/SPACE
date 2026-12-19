@@ -10,7 +10,8 @@ Parts of this crate are ported from AgentENV (MIT License, Copyright (c) 2026 Ag
 - Pin: 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 - Each ported file names its source path on its first line.
 - Differs from the ported source by one check. A backed mapping must keep every sector below the "no backing" marker: `moffset + length <= NO_PHYSICAL_OFFSET`. `DiskSegmentMapping::to_memory` refuses a data record that does not, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that does not, with `IndexError::PhysicalRangePastMarker`. A zeroed mapping is the exception in `ReadOnlyIndex::new`: it first sets the physical offset of every zeroed mapping to `NO_PHYSICAL_OFFSET`, as the source does, and so accepts one that `MutableIndex::insert`, which keeps that offset, refuses. The source at the pin has no such check (`format.rs` lines 46-58, `index.rs` lines 106-112, 195-207 and 538-586).
-- License text: LICENSE-AgentENV.txt in this directory.
+- Not ported: lines 292-525 of `storage/overlaybd/src/lsmt/index.rs` (the linearized tree index: `BptConfig`, `LinearizedBptree`, `IndexLBPT`) and its test at lines 1067-1100. Reason: no caller in the upstream file layer.
+- License text: LICENSE-AgentENV.txt in this directory; for the ported code the crate manifest declares `Apache-2.0 AND MIT`.
 
 Fetch the source at the pin:
 
