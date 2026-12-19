@@ -387,16 +387,16 @@ fn direct_delete_error(sandbox_id: SandboxId, error: tonic::Status) -> Substrate
                 "sandbox {sandbox_id} node-local delete refused because the retained filesystem may be the only copy: {error}"
             ),
         }
-    } else if pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&error) {
-        SubstrateError::SuspendInFlight {
-            message: format!(
-                "sandbox {sandbox_id} direct node-local delete deferred while suspend publication is pending: {error}"
-            ),
-        }
     } else if pplx_space_sbx_mgr_client::is_delete_not_admitted(&error) {
         SubstrateError::NodeDeleteNotAdmitted {
             message: format!(
                 "sandbox {sandbox_id} direct node-local delete was not admitted: {error}"
+            ),
+        }
+    } else if pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&error) {
+        SubstrateError::SuspendInFlight {
+            message: format!(
+                "sandbox {sandbox_id} direct node-local delete deferred while suspend publication is pending: {error}"
             ),
         }
     } else if error.code() == tonic::Code::NotFound {
@@ -2609,9 +2609,6 @@ impl DirectSubstrate {
                 });
             } else if let Some(slot) = claim_slot {
                 use tonic::Code as TC;
-                let worker_refused =
-                    pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
-                        || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err);
                 let never_sent_or_pre_adm = pplx_space_common_grpc::is_client_connect_failure(&err)
                     || pplx_space_common_grpc::is_refused_before_start(&err)
                     || pplx_space_sbx_mgr_client::is_delete_not_admitted(&err)
@@ -2622,6 +2619,9 @@ impl DirectSubstrate {
                             | TC::PermissionDenied
                             | TC::Unimplemented
                     );
+                let worker_refused = !never_sent_or_pre_adm
+                    && (pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&err)
+                        || pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&err));
                 let may_still_admit = !never_sent_or_pre_adm
                     && (timed_out
                         || pplx_space_common_grpc::is_client_transport_failure(&err)

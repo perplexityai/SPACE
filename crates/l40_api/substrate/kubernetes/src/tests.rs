@@ -10442,14 +10442,15 @@ mod kubernetes_tests {
             ),
             SandboxDeleteRpcErrorDisposition::RetainedFilesystemOnlyCopy
         );
+        let not_admitted =
+            pplx_space_sbx_mgr_client::delete_not_admitted_status("begin cleanup admission failed");
         assert_eq!(
-            classify_sandbox_delete_rpc_error(
-                &pplx_space_sbx_mgr_client::delete_not_admitted_status(tonic::Status::unavailable(
-                    "begin cleanup admission failed"
-                ),),
-            ),
+            classify_sandbox_delete_rpc_error(&not_admitted),
             SandboxDeleteRpcErrorDisposition::NotAdmitted
         );
+        // Rollback-target readers without `is_delete_not_admitted` still match
+        // the legacy `DeferTeardown` branch rather than probing or deleting.
+        assert!(pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&not_admitted));
         assert_eq!(
             classify_sandbox_delete_rpc_error(&tonic::Status::aborted("another cleanup conflict",)),
             SandboxDeleteRpcErrorDisposition::ProbeAdmission

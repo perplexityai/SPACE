@@ -180,6 +180,20 @@ impl H {
             SandboxStatus::from(SandboxState::Quarantined)
         );
     }
+    async fn del_not_admitted(&self) -> Status {
+        let err = self.del(None).await.unwrap_err();
+        assert_eq!(err.code(), Code::Aborted, "{err}");
+        assert!(client::is_delete_not_admitted(&err), "{err}");
+        assert!(
+            client::is_suspend_publication_pending_status(&err),
+            "delete_not_admitted_status must preserve legacy deferral for rollback-target readers: {err}"
+        );
+        assert!(
+            !client::is_retained_filesystem_only_copy_status(&err),
+            "retryable refusal must not classify as terminal 409 RetainedFilesystemOnlyCopy: {err}"
+        );
+        err
+    }
     async fn del_retained(&self) -> Status {
         let err = self.del(None).await.unwrap_err();
         assert!(
@@ -283,20 +297,21 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
         "{reason}"
     );
 
-    // 2. Armed in Starting: isolated armed row (no backup) refuses ordinary Delete with episode
-    //    diagnostic and rejects discard; armed row with backup also keeps backup intact.
+    // 2. Armed in Starting: isolated armed row (no backup) refuses ordinary Delete with a
+    //    retryable delete-not-admitted deferral (not terminal 409) and rejects discard; armed row
+    //    with backup also keeps backup intact.
     let fp = Code::FailedPrecondition;
     let armed = H::new();
     let _ = armed.begin(ActivationKind::ColdStart, attempt, true);
     assert_msg(
-        &armed.del_retained().await,
+        &armed.del_not_admitted().await,
         "active restore-upgrade retention episode",
     );
     let armed_disc = armed.del(Some("operator-discard")).await.unwrap_err();
     assert_eq!(armed_disc.code(), fp);
     assert_msg(&armed_disc, "restore-upgrade retention episode owns");
     let ep = h.begin(ActivationKind::ColdStart, attempt, true);
-    h.del_retained().await;
+    h.del_not_admitted().await;
     H::disk_intact(&backup_dir);
 
     // 3. Suspended row with backup: eviction refuses via the existing snapshot scan with
@@ -327,7 +342,9 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
         assert!(matches!(
             fb.admit_open_tx(discard).await,
             Err(CleanupAdmissionError::Status(s))
-                if s.code() == Code::Unavailable && client::is_delete_not_admitted(&s)
+                if s.code() == Code::Aborted
+                    && client::is_delete_not_admitted(&s)
+                    && client::is_suspend_publication_pending_status(&s)
         ));
     }
 
@@ -346,6 +363,7 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     let page = db::scan::local_artifacts(&db, &mut Default::default()).unwrap();
     drop(db);
     assert_eq!(claim, QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy);
+    assert_msg(&h.del_retained().await, "restore-upgrade retention hold");
     assert_msg(&h.evict_q_retained().await, "explicit discard delete");
     h.evict_retained(EvictionClaim::SuspendedPinned(Some(h.artifact)), None)
         .await;
@@ -480,14 +498,31 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     safe.del(None).await.unwrap();
     safe.assert_discarded();
 
-    // Mixed-version undecodable row: ordinary State degrades, opt-in retention check fails closed.
+    // Mixed-version undecodable row and undecodable cleanup ownership: ordinary State degrades,
+    // opt-in retention check fails closed, and full Delete RPC returns delete_not_admitted_status
+    // (preserving legacy deferral) without dispatching cleanup.
     let newer = H::new();
+    let (_, newer_dir) = newer.backup(attempt);
     db::test_fixtures::other_release::newer_worker_state_under_cleanup(
         &newer.svc.db_conn().unwrap(),
         &newer.id,
     );
     assert!(!newer.state_hdr(false).await.unwrap());
     assert_eq!(newer.state_hdr(true).await.unwrap_err().code(), unav);
+    newer.del_not_admitted().await;
+    H::disk_intact(&newer_dir);
+    assert!(newer.cleanups.lock().unwrap().is_empty());
+
+    let bad_ep = H::new();
+    let (_, bad_ep_dir) = bad_ep.backup(attempt);
+    let _ = bad_ep.begin(ActivationKind::ColdStart, attempt, true);
+    bad_ep.exec(
+        "UPDATE sandbox_cleanup_episodes SET cleanup_id = 'not-a-uuid' WHERE sandbox_id = ?1",
+        &bad_ep.id,
+    );
+    bad_ep.del_not_admitted().await;
+    H::disk_intact(&bad_ep_dir);
+    assert!(bad_ep.cleanups.lock().unwrap().is_empty());
 
     // Orphaned backup directory without a SQLite row refuses discard and dispatches no cleanup.
     let orphan = H::new();

@@ -930,10 +930,10 @@ pub(super) fn classify_sandbox_delete_rpc_error(
 ) -> SandboxDeleteRpcErrorDisposition {
     if pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(error) {
         SandboxDeleteRpcErrorDisposition::RetainedFilesystemOnlyCopy
-    } else if pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(error) {
-        SandboxDeleteRpcErrorDisposition::DeferTeardown
     } else if pplx_space_sbx_mgr_client::is_delete_not_admitted(error) {
         SandboxDeleteRpcErrorDisposition::NotAdmitted
+    } else if pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(error) {
+        SandboxDeleteRpcErrorDisposition::DeferTeardown
     } else {
         SandboxDeleteRpcErrorDisposition::ProbeAdmission
     }

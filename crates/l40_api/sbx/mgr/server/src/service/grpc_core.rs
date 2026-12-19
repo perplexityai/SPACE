@@ -950,19 +950,28 @@ impl SandboxManagerService {
         for (id, runtime_label) in to_delete.iter() {
             let (sandbox_id, uuid8) = Self::cleanup_identity(id, runtime_label.as_ref())?;
             let (clone_disposal, quarantined) = {
-                let db = self
-                    .db
-                    .lock()
-                    .map_err(|_| Status::internal("sandbox database mutex poisoned"))?;
+                let db = self.db.lock().map_err(|_| {
+                    pplx_space_sbx_mgr_client::delete_not_admitted_status(
+                        "sandbox database mutex poisoned",
+                    )
+                })?;
                 let episode = crate::db::read::sandbox_view(&db, id)
                     .cleanup_episode()
                     .strict()
-                    .map_err(|e| Status::internal(format!("read clone disposal: {e}")))?
+                    .map_err(|e| {
+                        pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
+                            "read clone disposal: {e}"
+                        ))
+                    })?
                     .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
                 let quarantined = episode.is_some()
                     && crate::db::read::sandbox_view(&db, id)
                         .current_status()
-                        .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?
+                        .map_err(|e| {
+                            pplx_space_sbx_mgr_client::delete_not_admitted_status(format!(
+                                "read clone disposal state: {e}"
+                            ))
+                        })?
                         .and_then(Result::ok)
                         .is_some_and(|status| status.is_unowned(SandboxState::Quarantined));
                 (episode, quarantined)

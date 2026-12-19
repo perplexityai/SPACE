@@ -833,23 +833,28 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
-        // Under the artifact lock (for suspended/stale-copy claims) and the
-        // cleanup fence, inspect inline so the claim's SQLite write stays in
-        // the same poll as the caller's final cluster backup-readiness check
-        // instead of queueing behind unrelated bulk `artifact_io` work. A
-        // cluster-deleted sandbox's snapshots went with its cluster row, so
-        // only pinned and stale-copy claims check unrecorded user snapshots.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
         let row_retains_filesystem =
             row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy;
-        self.refuse_eviction_snapshot_blockers(
-            sandbox_id,
-            check_unrecorded,
-            row_retains_filesystem,
-        )?;
+        // Walk `snapshots/` on the blocking artifact pool while holding the
+        // cleanup fence, staging lock, and artifact lock inside the task so
+        // Tokio workers never block on filesystem I/O and cancellation cannot
+        // release the guards before the scan finishes. The guards are returned
+        // still held through the SQLite claim below.
+        let sandbox_id_owned = sandbox_id.to_owned();
+        let (fence, staging_guard, artifact_guard) = self
+            .blocking_artifact_io(move |service| {
+                service.refuse_eviction_snapshot_blockers(
+                    &sandbox_id_owned,
+                    check_unrecorded,
+                    row_retains_filesystem,
+                )?;
+                Ok((fence, staging_guard, artifact_guard))
+            })
+            .await?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(

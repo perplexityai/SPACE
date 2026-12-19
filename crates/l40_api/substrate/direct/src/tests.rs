@@ -225,14 +225,33 @@ fn direct_delete_preserves_suspend_publication_refusal() {
         ),
         SubstrateError::RetainedFilesystemOnlyCopy { .. }
     ));
+    let not_admitted =
+        pplx_space_sbx_mgr_client::delete_not_admitted_status("begin cleanup admission failed");
     assert!(matches!(
-        direct_delete_error(
-            sandbox_id,
-            pplx_space_sbx_mgr_client::delete_not_admitted_status(tonic::Status::unavailable(
-                "begin cleanup admission failed",
-            )),
-        ),
+        direct_delete_error(sandbox_id, not_admitted.clone()),
         SubstrateError::NodeDeleteNotAdmitted { .. }
+    ));
+    // Mixed-version compatibility: an older Direct controller that does not
+    // know `x-space-delete-not-admitted` checks only the legacy deferral
+    // signal and therefore maps this wire status to `SuspendInFlight`,
+    // preserving the control-plane row and returning a retryable 503.
+    let old_reader_err =
+        if pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&not_admitted) {
+            SubstrateError::RetainedFilesystemOnlyCopy {
+                message: not_admitted.to_string(),
+            }
+        } else if pplx_space_sbx_mgr_client::is_suspend_publication_pending_status(&not_admitted) {
+            SubstrateError::SuspendInFlight {
+                message: not_admitted.to_string(),
+            }
+        } else {
+            SubstrateError::Failed {
+                message: not_admitted.to_string(),
+            }
+        };
+    assert!(matches!(
+        old_reader_err,
+        SubstrateError::SuspendInFlight { .. }
     ));
     assert!(matches!(
         direct_delete_error(sandbox_id, tonic::Status::aborted("other conflict")),
