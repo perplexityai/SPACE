@@ -75,7 +75,10 @@ PIPELINE_NAMESPACE = "space-metrics"
 # timestamp, where it prints more than entries. The Kind profile turns on the
 # Collector's debug exporter, which prints sampled batches in full, thousands
 # of lines each: the newest lines of its raw log are one batch's data points
-# and say nothing of an export it failed.
+# and say nothing of an export it failed. At that rate the kubelet rotates the
+# log every few seconds and kubectl reads only the newest file, so the
+# Collector's entries reach back seconds, not the run; PIPELINE_SERIES, which
+# Prometheus keeps for the whole run, is the account to read first.
 PIPELINE_WORKLOADS: dict[str, re.Pattern[bytes] | None] = {
     "collector": re.compile(rb"^\S+ (?:\d{4}-\d{2}-\d{2}T|\{)"),
     "prometheus": None,
@@ -85,7 +88,7 @@ PIPELINE_LOG_TAIL_LINES = 2000
 # shows in one label value (a response code, an exporter) and nowhere else.
 # `le=""` leaves out the classic histograms' buckets.
 PIPELINE_SERIES = {
-    "collector": '{job="collector", __name__=~"otelcol_(receiver|processor|exporter)_.+", le=""}',
+    "collector": '{job="collector", __name__=~"otelcol_.+", le=""}',
     "prometheus-samples": '{job="prometheus", __name__=~"prometheus_tsdb_.*samples.*_total"}',
     "prometheus-otlp-requests": (
         '{job="prometheus", __name__="prometheus_http_requests_total", handler=~".*otlp.*"}'
