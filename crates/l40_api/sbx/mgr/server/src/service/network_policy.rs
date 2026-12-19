@@ -515,7 +515,9 @@ impl TemplateNetworkPolicyCache {
 
     /// The cached default for `template`, or `fetch`'s, waiting only until
     /// `deadline`, with the change notifications since the cache answered or
-    /// the lookup that answered was joined or started.
+    /// the lookup that answered was joined or started. An answer at or after
+    /// `deadline` is refused; a fetch it started still completes and is
+    /// cached.
     async fn get_or_fetch_with_until<F, Fut>(
         &self,
         template: &str,
@@ -528,18 +530,22 @@ impl TemplateNetworkPolicyCache {
     {
         use crate::metrics::reconcile::NetworkPolicyWaitOutcome;
         let mut observation = crate::metrics::reconcile::network_policy_wait();
+        // `timeout_at` still accepts an answer ready as the deadline passes,
+        // or found ready when the task resumes after it; that one is refused.
         let result = tokio::time::timeout_at(
             deadline,
             self.resolve_with(template, fetch, &mut observation),
         )
-        .await;
+        .await
+        .ok()
+        .filter(|_| tokio::time::Instant::now() < deadline);
         observation.finish(match &result {
-            Ok(Ok(_)) => NetworkPolicyWaitOutcome::Success,
-            Ok(Err(_)) => NetworkPolicyWaitOutcome::Error,
-            Err(_) => NetworkPolicyWaitOutcome::Timeout,
+            Some(Ok(_)) => NetworkPolicyWaitOutcome::Success,
+            Some(Err(_)) => NetworkPolicyWaitOutcome::Error,
+            None => NetworkPolicyWaitOutcome::Timeout,
         });
         result
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|| {
                 tracing::warn!(template, "template policy foreground resolution timed out");
                 Err(Status::deadline_exceeded("template policy wait timed out"))
             })

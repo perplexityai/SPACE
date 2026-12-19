@@ -759,6 +759,38 @@ async fn a_refusal_as_the_wait_ends_doesnt_let_the_cache_answer() {
     cache.task_tracker.close();
 }
 
+/// A lookup whose answer is ready only once its wait has ended, as when its
+/// task resumes late, is refused like one that outlasted it.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_answered_once_its_wait_ends_is_refused() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let (cache, _templates) = cache_with(template_manager_serving(&served));
+    let cached = served.clone();
+    cache
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached) })
+        .await
+        .expect("the default is cached");
+
+    let Err(error) = cache
+        .get_or_fetch_with_until(
+            "seed",
+            |_| async { Err(Status::internal("the cache answers")) },
+            tokio::time::Instant::now(),
+        )
+        .await
+    else {
+        panic!("the wait had ended");
+    };
+
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error}");
+    cache.task_tracker.close();
+}
+
 /// A check answered through the cache watches for changes from the lookup
 /// that answered it, so a notification before that lookup asked isn't
 /// reported as one the check missed.
