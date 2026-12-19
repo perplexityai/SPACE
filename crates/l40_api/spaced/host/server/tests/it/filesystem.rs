@@ -531,6 +531,7 @@ async fn windows_policy_dispatches_files_and_only_advertised_flush() {
                 platform: Some(GuestPlatformDescriptor {
                     os: GuestOs::Windows as i32,
                     operations,
+                    supported_settings: Vec::new(),
                 }),
                 ..Default::default()
             },

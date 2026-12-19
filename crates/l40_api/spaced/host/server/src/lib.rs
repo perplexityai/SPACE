@@ -25,11 +25,13 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::meta_client::MetaClie
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::networking_client::NetworkingClient as BridgeGuestNetworkingClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_client::ProcessClient as BridgeGuestProcessClient;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+    ConfigureGuestRequest as BridgeGuestConfigureGuestRequest,
     ConfigureProcessEnvRequest as BridgeGuestConfigureProcessEnvRequest,
     DisableFileChangesRequest as BridgeGuestDisableFileChangesRequest,
     FlushFilesystemsRequest as BridgeGuestFlushFilesystemsRequest,
     GetModifiedFilesRequest as BridgeGuestGetModifiedFilesRequest,
     GetWatcherEventsRequest as BridgeGuestGetWatcherEventsRequest,
+    GuestAccessConfig as BridgeGuestAccessConfig, GuestConfig as BridgeGuestConfig,
     MkdirRequest as BridgeGuestMkdirRequest, NotifyResumeRequest as BridgeGuestNotifyResumeRequest,
     PingRequest as BridgeGuestPingRequest, ReadRequest as BridgeGuestReadRequest,
     RemoveRequest as BridgeGuestRemoveRequest,
@@ -65,8 +67,9 @@ use proto::meta_server::{Meta, MetaServer};
 use proto::networking_server::{Networking, NetworkingServer};
 use proto::process_server::{Process, ProcessServer};
 use proto::{
-    CloseStdinRequest, CloseStdinResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
-    ConnectProcessRequest, CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
+    CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest, ConfigureGuestResponse,
+    ConfigureProcessEnvRequest, ConfigureProcessEnvResponse, ConnectProcessRequest,
+    CreateWatcherRequest, CreateWatcherResponse, DisableFileChangesRequest,
     DisableFileChangesResponse, EnableFileChangesRequest, EnableFileChangesResponse, FileChunk,
     FileEvent, FileInfo, FlushGuestFilesystemsRequest, FlushGuestFilesystemsResponse,
     GetModifiedFilesRequest, GetModifiedFilesResponse, GetStatusRequest, GetStatusResponse,
