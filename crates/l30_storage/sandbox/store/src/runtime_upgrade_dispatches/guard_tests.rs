@@ -338,8 +338,10 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
             let ev = seed_k8s(pool, lc, None, node, st).await?;
             set_age(pool, ev, 600, None, Some(tgt.as_str())).await?;
             seed_snap(pool, ev, node, kind, origin, 900).await?;
-            let pend = er::pending(pool, tgt == Life::Started).await?;
-            assert_eq!(pend.iter().any(|r| r.id == ev), allow);
+            for honor in [true, false] {
+                let pend = er::pending(pool, honor).await?;
+                assert_eq!(pend.iter().any(|r| r.id == ev), allow);
+            }
             assert_eq!(er::restore_eligible(pool, ev, tgt).await?, Some(allow));
             let cl = rl::claim_evacuation_restore_checked(pool, ev, 60, 30, Some(tgt)).await?;
             assert_eq!(cl.is_some(), allow);
