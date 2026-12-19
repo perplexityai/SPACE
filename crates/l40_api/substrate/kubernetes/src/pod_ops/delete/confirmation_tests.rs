@@ -320,3 +320,135 @@ async fn caller_enforced_deadline_allows_immediate_sub_floor_early_get_within_bu
     assert_eq!(started.elapsed(), Duration::from_millis(2850));
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_floor() -> TestResult {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::http::Method;
+    use pplx_space_sandbox_test_fixtures::{
+        insert_running_k8s_execution, insert_unplaced_k8s_sandbox,
+    };
+
+    use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
+    use crate::pod_reflector::{PodEventSignal, PodEvents};
+    use crate::sandbox_pod_view::{SandboxPodView, sandbox_pod_cache};
+    use crate::test_fixtures::{
+        kube_status, pod_path, pod_reply, sandbox_pod, scripted_kube_client,
+        substrate_with_inventory_caches_and_pool,
+    };
+    use crate::wait_ready::PodProxyWaitTarget;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    for remaining_ms in [150u64, 250u64] {
+        let sandbox_id = SandboxId::new();
+        let pod_name = format!("space-sbx-term-floor-{remaining_ms}-g1");
+        let pod_uid = format!("term-floor-uid-{remaining_ms}");
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "creating").await?;
+        insert_running_k8s_execution(&db.pool, sandbox_id, 1, &pod_name, &pod_uid, None, true)
+            .await?;
+
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let confirm_gets = Arc::new(AtomicUsize::new(0));
+        let delete_notify = Arc::new(Notify::new());
+        let failed_pod = sandbox_pod(&pod_name, &pod_uid, sandbox_id, 1, "Failed", None);
+        let (reply_deleted, reply_confirm_gets, reply_notify, reply_pod, reply_path) = (
+            Arc::clone(&deleted),
+            Arc::clone(&confirm_gets),
+            Arc::clone(&delete_notify),
+            failed_pod.clone(),
+            pod_path(&pod_name),
+        );
+        let (client, _) = scripted_kube_client(move |request| {
+            if request.method == Method::GET && request.path == reply_path {
+                if reply_deleted.load(Ordering::SeqCst) > 0 {
+                    reply_confirm_gets.fetch_add(1, Ordering::SeqCst);
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                } else {
+                    pod_reply(&reply_pod)
+                }
+            } else if request.method == Method::DELETE && request.path == reply_path {
+                reply_deleted.fetch_add(1, Ordering::SeqCst);
+                reply_notify.notify_one();
+                kube_status(StatusCode::OK, "Success")
+            } else {
+                kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+            }
+        });
+        let mut substrate =
+            substrate_with_inventory_caches_and_pool(Vec::new(), Vec::new(), db.pool.clone());
+        let (pod_store, pod_indexes, mut writer) = sandbox_pod_cache();
+        writer.apply_watcher_event(&Event::Init);
+        writer.apply_watcher_event(&Event::InitDone);
+        let (pod_events, events_tx, _subscribed) = PodEvents::for_test_with_sender();
+        substrate.k8s.client = client;
+        substrate.pod_store = pod_store;
+        substrate.pod_network_slots = pod_indexes.network_slots;
+        substrate.pod_client_index = pod_indexes.client_pods;
+        substrate.pod_events = pod_events;
+        // Ensure the caller's readiness deadline (not TEST_BLOCKING_DELETE_TIMEOUT's
+        // 20 ms default) is the active blocking-delete deadline.
+        substrate.k8s.k8s_blocking_delete_timeout = DEFAULT_K8S_BLOCKING_DELETE_TIMEOUT;
+
+        let deadline = Instant::now() + Duration::from_millis(900);
+        let target = PodProxyWaitTarget {
+            generation: 1,
+            pod_name: &pod_name,
+            pod_uid: Some(&pod_uid),
+        };
+        let drv = async {
+            // Wait until `reflect_until_pod_ip_assigned` has subscribed inside
+            // `timeout_at(deadline, raced)` rather than racing the cached precheck.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while events_tx.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reflector subscriber did not register in time");
+            writer.apply_watcher_event(&Event::Apply(SandboxPodView::from(failed_pod.clone())));
+            let _ = events_tx.send(PodEventSignal::Pod(pod_name.clone()));
+            tokio::time::timeout(Duration::from_secs(2), delete_notify.notified())
+                .await
+                .expect("readiness cleanup did not issue DELETE before timeout");
+            let emit_at = deadline
+                .checked_sub(Duration::from_millis(remaining_ms))
+                .expect("remaining_ms fits within readiness budget");
+            tokio::time::sleep_until(emit_at).await;
+            writer.apply_watcher_event(&Event::Delete(SandboxPodView::from(failed_pod)));
+            let _ = events_tx.send(PodEventSignal::Pod(pod_name.clone()));
+        };
+        let wait = substrate.wait_for_pod_ip_assignment(
+            SandboxApiMetricIdentity::native("create"),
+            sandbox_id,
+            &target,
+            deadline,
+            None,
+            None,
+        );
+        let ((), resolved) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(drv, wait) })
+                .await
+                .expect("readiness regression test timed out");
+        assert_eq!(resolved?, None, "remaining_ms={remaining_ms}");
+        assert_eq!(
+            deleted.load(Ordering::SeqCst),
+            1,
+            "remaining_ms={remaining_ms}"
+        );
+        assert_eq!(
+            confirm_gets.load(Ordering::SeqCst),
+            1,
+            "remaining_ms={remaining_ms} must issue confirmation GET before outer timeout_at"
+        );
+        assert!(
+            substrate
+                .store
+                .active_execution_status(sandbox_id)
+                .await?
+                .is_none(),
+            "remaining_ms={remaining_ms} must retire active execution row"
+        );
+    }
+    Ok(())
+}
