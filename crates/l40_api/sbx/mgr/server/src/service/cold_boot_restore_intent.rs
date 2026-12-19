@@ -712,18 +712,22 @@ fn pinned_dir_is_btrfs_subvolume(dir: &std::fs::File) -> std::io::Result<bool> {
     }
 }
 
-/// Verify `sandboxes` is still suspended with `pinned_artifact_id` and
-/// `local_artifacts` registers that `(sandbox_id, Full, Suspend)` checkpoint,
-/// dropping the SQLite lock before any filesystem probes run.
+/// Verify `sandboxes` is still suspended with `pinned_artifact_id`, its
+/// persisted `execution_metadata_json` is neither corrupt nor drifted from
+/// `expected_execution`, and `local_artifacts` registers that
+/// `(sandbox_id, Full, Suspend)` checkpoint, dropping the SQLite lock before
+/// any filesystem probes run.
 fn verify_pinned_suspend_artifact_in_db(
     db: &crate::db::SharedConnection,
     sandbox_id: &str,
     pinned_artifact_id: LocalArtifactId,
+    expected_execution: Option<&ExecutionMetadata>,
 ) -> Result<(), String> {
     let conn = db
         .lock()
         .map_err(|_| format!("sandbox {sandbox_id} database lock poisoned"))?;
-    let still_pinned = crate::db::read::sandbox_view(&conn, sandbox_id)
+    let view = crate::db::read::sandbox_view(&conn, sandbox_id);
+    let still_pinned = view
         .suspended_with_pinned_artifact(&pinned_artifact_id.to_string())
         .map_err(|e| {
             format!("sandbox {sandbox_id} verify checkpoint pin {pinned_artifact_id}: {e}")
@@ -732,6 +736,30 @@ fn verify_pinned_suspend_artifact_in_db(
         return Err(format!(
             "sandbox {sandbox_id} is no longer suspended with pinned checkpoint {pinned_artifact_id}"
         ));
+    }
+    match view
+        .execution_metadata()
+        .map_err(|e| format!("sandbox {sandbox_id} read execution_metadata_json: {e}"))?
+    {
+        crate::db::read::Decoded::Absent => {
+            if expected_execution.is_some() {
+                return Err(format!(
+                    "sandbox {sandbox_id} execution_metadata_json was cleared concurrently"
+                ));
+            }
+        }
+        crate::db::read::Decoded::Present(live) => {
+            if expected_execution != Some(&live) {
+                return Err(format!(
+                    "sandbox {sandbox_id} execution_metadata_json changed concurrently"
+                ));
+            }
+        }
+        crate::db::read::Decoded::Undecodable(error) => {
+            return Err(format!(
+                "sandbox {sandbox_id} has corrupt execution_metadata_json in SQLite: {error}"
+            ));
+        }
     }
     let art = crate::db::read::local_artifact(
         &conn,
@@ -820,23 +848,26 @@ fn check_plaintext_upgrade_eligibility(
         ));
     }
 
-    // 1. Require known source execution, matching runtime family, and a
-    // registered full suspend checkpoint pin on the sandbox row and in SQLite.
+    // 1. Require a registered full suspend checkpoint pin on the sandbox row
+    // and in SQLite, and verify persisted row execution metadata (if any) is
+    // neither corrupt nor drifted. Clean cross-node restores leave
+    // `execution_metadata_json` NULL until launch so ordinary checkpoint
+    // preparation keeps working without disk `metadata.json`; in that case
+    // Step 2 requires an explicit current-version `snapshot.json` execution.
     // Release the SQLite lock before any filesystem probes run.
-    let row_execution = sandbox.execution_metadata.as_ref().ok_or_else(|| {
-        format!("sandbox {id} has no persisted execution metadata; refusing unknown disk")
-    })?;
-    if row_execution.environment().is_none() {
-        return Err(format!(
-            "sandbox {id} row execution metadata omits environment; refusing unknown disk"
-        ));
-    }
-    if RuntimeKind::parse(&sandbox.runtime).ok() != Some(row_execution.runtime().kind) {
-        return Err(format!(
-            "sandbox {id} row runtime {:?} disagrees with execution runtime {:?}",
-            sandbox.runtime,
-            row_execution.runtime().kind
-        ));
+    if let Some(row_execution) = sandbox.execution_metadata.as_ref() {
+        if row_execution.environment().is_none() {
+            return Err(format!(
+                "sandbox {id} row execution metadata omits environment; refusing unknown disk"
+            ));
+        }
+        if RuntimeKind::parse(&sandbox.runtime).ok() != Some(row_execution.runtime().kind) {
+            return Err(format!(
+                "sandbox {id} row runtime {:?} disagrees with execution runtime {:?}",
+                sandbox.runtime,
+                row_execution.runtime().kind
+            ));
+        }
     }
     let pinned_artifact_id = sandbox.current_local_artifact_id.ok_or_else(|| {
         format!("sandbox {id} lacks a registered current_local_artifact_id checkpoint pin")
@@ -849,7 +880,12 @@ fn check_plaintext_upgrade_eligibility(
             sandbox.current_local_artifact_kind, sandbox.current_local_artifact_origin
         ));
     }
-    verify_pinned_suspend_artifact_in_db(db, id, pinned_artifact_id)?;
+    verify_pinned_suspend_artifact_in_db(
+        db,
+        id,
+        pinned_artifact_id,
+        sandbox.execution_metadata.as_ref(),
+    )?;
 
     let sandbox_dir = open_pinned_sandbox_dir(cache_root, id)?;
     let instance_dir = open_pinned_subdir(&sandbox_dir, id, "instance")?;
@@ -961,12 +997,15 @@ fn check_plaintext_upgrade_eligibility(
             snapshot_meta.local_artifact_id
         ));
     }
-    if RuntimeKind::parse(&snapshot_meta.source.runtime).ok() != Some(row_execution.runtime().kind)
-    {
+    if snapshot_meta.version != crate::snapshot_upload::SNAPSHOT_METADATA_VERSION {
         return Err(format!(
-            "sandbox {id} snapshot.json source.runtime {:?} disagrees with row execution runtime {:?}",
-            snapshot_meta.source.runtime,
-            row_execution.runtime().kind
+            "sandbox {id} snapshot.json version {} is unsupported for plaintext cold-boot upgrade",
+            snapshot_meta.version
+        ));
+    }
+    if snapshot_meta.execution.is_none() {
+        return Err(format!(
+            "sandbox {id} snapshot.json omits explicit execution metadata; refusing unknown disk"
         ));
     }
     let host_arch = super::tail_support::host_architecture()
@@ -977,13 +1016,37 @@ fn check_plaintext_upgrade_eligibility(
             format!("sandbox {id} snapshot.json execution metadata invalid: {error}")
         })?;
     let snapshot_execution = snapshot_execution_meta.execution();
-    if snapshot_execution.environment().is_none() || row_execution != snapshot_execution {
+    if snapshot_execution.environment().is_none() {
+        return Err(format!(
+            "sandbox {id} snapshot.json execution metadata omits environment; refusing unknown disk"
+        ));
+    }
+    if RuntimeKind::parse(&sandbox.runtime).ok() != Some(snapshot_execution.runtime().kind) {
+        return Err(format!(
+            "sandbox {id} row runtime {:?} disagrees with snapshot.json execution runtime {:?}",
+            sandbox.runtime,
+            snapshot_execution.runtime().kind
+        ));
+    }
+    if RuntimeKind::parse(&snapshot_meta.source.runtime).ok()
+        != Some(snapshot_execution.runtime().kind)
+    {
+        return Err(format!(
+            "sandbox {id} snapshot.json source.runtime {:?} disagrees with snapshot.json execution runtime {:?}",
+            snapshot_meta.source.runtime,
+            snapshot_execution.runtime().kind
+        ));
+    }
+    if let Some(row_execution) = sandbox.execution_metadata.as_ref()
+        && row_execution != snapshot_execution
+    {
         return Err(format!(
             "sandbox {id} row execution ({:?}) disagrees with snapshot.json ({:?})",
             row_execution.environment(),
             snapshot_execution.environment()
         ));
     }
+    let source_execution = snapshot_execution;
 
     // 3. Inspect optional `snapshot/runtime.json` when present (clean remote
     // staging and ordinary suspend checkpoints omit it and rely on versioned
@@ -999,10 +1062,10 @@ fn check_plaintext_upgrade_eligibility(
         >(&runtime_raw)
         .map_err(|error| format!("sandbox {id} snapshot/runtime.json invalid: {error}"))?;
         let runtime_execution = runtime_execution_meta.execution();
-        if runtime_execution.environment().is_none() || row_execution != runtime_execution {
+        if runtime_execution.environment().is_none() || source_execution != runtime_execution {
             return Err(format!(
-                "sandbox {id} row execution ({:?}) disagrees with snapshot/runtime.json ({:?})",
-                row_execution.environment(),
+                "sandbox {id} execution ({:?}) disagrees with snapshot/runtime.json ({:?})",
+                source_execution.environment(),
                 runtime_execution.environment()
             ));
         }
@@ -1029,7 +1092,7 @@ fn check_plaintext_upgrade_eligibility(
             ));
         }
         if artifact.execution.environment().is_none()
-            || row_execution != &artifact.execution
+            || source_execution != &artifact.execution
             || artifact.cpu_budget != snapshot_execution_meta.cpu_budget()
             || artifact.guest_memory != snapshot_execution_meta.guest_memory()
         {
@@ -1039,14 +1102,16 @@ fn check_plaintext_upgrade_eligibility(
         }
     }
 
-    let catalog = CompiledEnvironment::cached_for_architecture(row_execution.guest().architecture)
-        .map_err(|error| format!("compiled catalog unavailable: {error}"))?;
-    let compiled = CompiledEnvironment::of_execution(catalog, row_execution).ok_or_else(|| {
-        format!("sandbox {id} source execution does not match a known compiled environment")
-    })?;
+    let catalog =
+        CompiledEnvironment::cached_for_architecture(source_execution.guest().architecture)
+            .map_err(|error| format!("compiled catalog unavailable: {error}"))?;
+    let compiled =
+        CompiledEnvironment::of_execution(catalog, source_execution).ok_or_else(|| {
+            format!("sandbox {id} source execution does not match a known compiled environment")
+        })?;
     compiled
         .definition()
-        .check_execution(row_execution)
+        .check_execution(source_execution)
         .map_err(|error| {
             format!("sandbox {id} source execution violates compiled environment contract: {error}")
         })?;
@@ -1095,9 +1160,14 @@ fn check_plaintext_upgrade_eligibility(
     // 7. Re-verify the pinned checkpoint under a short SQLite lock after
     //    filesystem inspection so a concurrent state or pin transition cannot
     //    slip past the read-only gate.
-    verify_pinned_suspend_artifact_in_db(db, id, pinned_artifact_id)?;
+    verify_pinned_suspend_artifact_in_db(
+        db,
+        id,
+        pinned_artifact_id,
+        sandbox.execution_metadata.as_ref(),
+    )?;
 
-    Ok((row_execution.clone(), selected_disk))
+    Ok((source_execution.clone(), selected_disk))
 }
 
 #[cfg(test)]

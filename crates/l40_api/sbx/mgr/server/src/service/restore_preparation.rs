@@ -118,19 +118,10 @@ pub(super) struct Preparation {
     pub(super) artifact: LocalArtifactId,
     pub(super) node_execution: SandboxActivationAttemptId,
     pub(super) source: ExactStorageUri,
-    execution: Option<pplx_space_execution_spec::ExecutionMetadata>,
     id: SandboxId,
 }
 
 impl Preparation {
-    pub(super) fn with_execution(
-        mut self,
-        execution: Option<pplx_space_execution_spec::ExecutionMetadata>,
-    ) -> Self {
-        self.execution = execution;
-        self
-    }
-
     pub(super) fn publish(
         &self,
         conn: &db::Connection,
@@ -139,7 +130,7 @@ impl Preparation {
     ) -> Result<(), RestoreError> {
         self.check_owner(conn, SandboxState::Restoring)
             .map_err(RestoreError::AdmissionRejected)?;
-        db::publish_suspended_checkpoint_with_execution(
+        db::publish_suspended_checkpoint(
             conn,
             &self.id.to_string(),
             self.artifact,
@@ -157,7 +148,6 @@ impl Preparation {
                     ));
                 }
             },
-            self.execution.as_ref(),
         )
         .map_err(|source| RestoreError::AdvanceRestorePhase { source })
     }
@@ -193,7 +183,6 @@ impl Preparation {
             artifact,
             node_execution,
             source,
-            execution: None,
             id,
         }
     }
@@ -415,13 +404,11 @@ impl SandboxManagerService {
                 if !root.join(RECEIPT).is_file() {
                     return Ok(None);
                 }
-                let Some(meta) = std::fs::read(root.join("snapshot/snapshot.json"))
+                let Some(artifact) = std::fs::read(root.join("snapshot/snapshot.json"))
                     .ok()
                     .and_then(|data| serde_json::from_slice::<SnapshotMeta>(&data).ok())
+                    .and_then(|meta| meta.local_artifact_id)
                 else {
-                    return Ok(None);
-                };
-                let Some(artifact) = meta.local_artifact_id else {
                     return Ok(None);
                 };
                 let prepared = Preparation::new(
@@ -431,8 +418,7 @@ impl SandboxManagerService {
                     node_execution,
                     source,
                     artifact,
-                )
-                .with_execution(meta.execution.as_ref().map(|e| e.execution().clone()));
+                );
                 Ok(prepared
                     .matches(&root)
                     .then_some((prepared, root, exchanged)))
@@ -541,13 +527,12 @@ impl SandboxManagerService {
                 if let Some(before) = before
                     && (before.id != owned.id.to_string()
                         || before.node_execution_id != Some(owned.node_execution)
-                        || !db::repin_received_checkpoint_with_execution(
+                        || !db::repin_received_checkpoint(
                             &db,
                             &before,
                             db::CheckpointTransfer::ForActivation(&owned.scope),
                             owned.artifact,
                             &root.join("snapshot").to_string_lossy(),
-                            owned.execution.as_ref(),
                         )
                         .map_err(|e| {
                             Status::internal(format!("publish received checkpoint: {e}"))

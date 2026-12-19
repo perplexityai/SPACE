@@ -869,7 +869,6 @@ pub(super) fn transition_restored_sandbox_to_suspended(
         meta.local_artifact_id,
         meta.artifact_kind,
         &format!("{CACHE_DIR}/{canonical_id}/snapshot"),
-        meta.execution.as_ref().map(|e| e.execution()),
     )
 }
 
@@ -879,7 +878,6 @@ fn transition_restored_sandbox_to_suspended_parts(
     local_artifact_id: Option<LocalArtifactId>,
     artifact_kind: Option<pplx_space_snapshot_model::ArtifactKind>,
     snapshot_dir: &str,
-    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     if let Some(local_artifact_id) = local_artifact_id {
         if artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Full) {
@@ -887,12 +885,11 @@ fn transition_restored_sandbox_to_suspended_parts(
                 "checkpoint restore backup metadata must identify a full artifact".to_string(),
             ));
         }
-        crate::db::publish_restored_suspended_artifact_with_execution(
+        crate::db::publish_restored_suspended_artifact(
             conn,
             canonical_id,
             local_artifact_id,
             snapshot_dir,
-            execution,
         )
         .map_err(|error| {
             crate::snapshot_restore::RestoreError::Other(format!(
@@ -900,16 +897,13 @@ fn transition_restored_sandbox_to_suspended_parts(
             ))
         })?;
     } else {
-        crate::db::publish_restored_suspended_without_artifact_with_execution(
-            conn,
-            canonical_id,
-            execution,
-        )
-        .map_err(|e| {
-            crate::snapshot_restore::RestoreError::Other(format!(
-                "transition restoring->suspended: {e}"
-            ))
-        })?;
+        crate::db::publish_restored_suspended_without_artifact(conn, canonical_id).map_err(
+            |e| {
+                crate::snapshot_restore::RestoreError::Other(format!(
+                    "transition restoring->suspended: {e}"
+                ))
+            },
+        )?;
     }
     Ok(())
 }
@@ -2084,13 +2078,6 @@ impl SandboxManagerService {
                 execution_fence.current(),
                 restore_source.clone(),
                 artifact,
-            )
-            .with_execution(
-                staged
-                    .meta
-                    .execution
-                    .as_ref()
-                    .map(|e| e.execution().clone()),
             );
             self.seal_preparation(&prepared, &staged.sandbox_dir, None)
                 .await
@@ -2289,7 +2276,6 @@ impl SandboxManagerService {
                     &staged.snapshot_dir.to_string_lossy(),
                     recovery.plan.execution_generation,
                     recovery.plan.recovery_id,
-                    staged.meta.execution.as_ref().map(|e| e.execution()),
                 )
                 .map_err(|source| RestoreError::PersistOrphanQuarantineRecovery { source })?
                 {

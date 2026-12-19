@@ -27,7 +27,7 @@ use super::{
 use crate::node_manager_transport::fake::FakeNodeManager;
 use crate::service::recovery_cross_node::{
     RestoreSourceSelection, SuspendRestorePlacement, insert_restoring_sandbox_row_from_snapshot,
-    transition_restored_sandbox_to_stopped, transition_restored_sandbox_to_suspended,
+    transition_restored_sandbox_to_suspended,
 };
 use crate::state::SandboxState;
 
@@ -415,8 +415,17 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
         .with_guest_memory(Some(MemorySize::mib(2048).unwrap()));
         std::fs::write(fx.path("metadata.json"), serde_json::to_vec(&m).unwrap()).unwrap();
     });
-    skip("", &|fx| fx.row.execution_metadata = Some(e1.clone()));
-    skip("", &|fx| fx.row.execution_metadata = None);
+    skip("changed concurrently", &|fx| {
+        fx.row.execution_metadata = Some(e1.clone())
+    });
+    skip("changed concurrently", &|fx| {
+        fx.row.execution_metadata = None
+    });
+    skip("unsupported", &|fx| fx.snap(|v| v["version"] = json!(1)));
+    skip("unsupported", &|fx| fx.snap(|v| v["version"] = json!(99)));
+    skip("omits explicit execution metadata", &|fx| {
+        fx.snap(|v| v["execution"] = Value::Null)
+    });
     skip("", &|fx| {
         fx.snap(|v| v["rootfs_diff_format"] = json!("zstd-delta-v2"))
     });
@@ -485,8 +494,12 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
             "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
             "no longer suspended with pinned checkpoint",
         ),
+        (
+            "UPDATE sandboxes SET execution_metadata_json = '{not-json' WHERE id = ?1",
+            "corrupt execution_metadata_json",
+        ),
     ] {
-        let fx = Fixture::new(&e0);
+        let mut fx = Fixture::new(&e0);
         let (other, art) = (
             SandboxId::new().to_string(),
             fx.row.current_local_artifact_id.unwrap().to_string(),
@@ -501,6 +514,11 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
                 _ => stmt.execute([fx.id.as_str(), art.as_str(), other.as_str()]),
             }
             .unwrap();
+            if sql.contains("execution_metadata_json") {
+                fx.row = crate::db::get_sandbox(&conn, &fx.id).unwrap().unwrap();
+                fx.row.runtime = e0.runtime().kind.as_str().to_string();
+                assert_eq!(fx.row.execution_metadata, None);
+            }
         }
         assert_skip(&fx.assess(false, fx.staged()), needle, sql);
     }
@@ -554,42 +572,42 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
 }
 
 #[test]
-fn c4_cross_node_materialization_persists_execution_metadata_for_skip_gate() {
+fn c4_cross_node_materialization_stays_eligible_without_mutating_row_execution_metadata() {
     let (e0, _) = compiled_pair();
     let uri: ExactStorageUri = VALID_REMOTE_URI.parse().unwrap();
-    for (exec, pre_existing_null, expect_ok) in [
-        (Some(&e0), false, true),
-        (Some(&e0), true, true),
-        (None, false, false),
+    for (exec, version, expect_ok) in [
+        (
+            Some(&e0),
+            crate::snapshot_upload::SNAPSHOT_METADATA_VERSION,
+            true,
+        ),
+        (
+            None,
+            crate::snapshot_upload::SNAPSHOT_METADATA_VERSION,
+            false,
+        ),
+        (Some(&e0), 1, false),
     ] {
         let fx = Fixture::new(&e0);
         let id = SandboxId::new();
         let (sbx_id, art) = (id.to_string(), LocalArtifactId::new());
         let sbx_dir = fx.cache.join(&sbx_id);
-        let snap_meta = write_disk_layout(&sbx_dir, id, &e0, exec, art, false);
+        let mut snap_meta = write_disk_layout(&sbx_dir, id, &e0, exec, art, false);
+        // Clean cross-node restore stages `instance/rootfs.ext4` and `snapshot/snapshot.json`
+        // without sandbox-root `metadata.json` and keeps `execution_metadata_json` NULL.
+        std::fs::remove_file(sbx_dir.join("metadata.json")).unwrap();
+        snap_meta.version = version;
+        write_snap_json(&sbx_dir, &snap_meta);
         let row = {
             let conn = fx.db.lock().unwrap();
-            if pre_existing_null {
-                // Simulates a pre-upgrade worker leaving a `restoring` row with
-                // NULL execution_metadata before a retry publishes the checkpoint.
-                crate::db::fixture::insert_test_sandbox(&conn, &sbx_id, SandboxState::Restoring);
-            } else {
-                insert_restoring_sandbox_row_from_snapshot(&conn, &sbx_id, &snap_meta, &uri, None)
-                    .unwrap();
-                assert_eq!(
-                    crate::db::get_sandbox(&conn, &sbx_id)
-                        .unwrap()
-                        .unwrap()
-                        .execution_metadata,
-                    None
-                );
-            }
+            insert_restoring_sandbox_row_from_snapshot(&conn, &sbx_id, &snap_meta, &uri, None)
+                .unwrap();
             transition_restored_sandbox_to_suspended(&conn, &sbx_id, &snap_meta).unwrap();
             let mut row = crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap();
             row.runtime = e0.runtime().kind.as_str().to_string();
             row
         };
-        assert_eq!(row.execution_metadata.as_ref(), exec);
+        assert_eq!(row.execution_metadata, None);
         let out = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
             &fx.db,
             &fx.cache,
@@ -604,25 +622,6 @@ fn c4_cross_node_materialization_persists_execution_metadata_for_skip_gate() {
             "{out:?}"
         );
     }
-
-    // Stopped disk materializations must NOT persist execution_metadata on the
-    // row because they do not write sandbox-root metadata.json.
-    let fx = Fixture::new(&e0);
-    let id = SandboxId::new();
-    let (sbx_id, art) = (id.to_string(), LocalArtifactId::new());
-    let mut stop_meta = write_disk_layout(&fx.cache.join(&sbx_id), id, &e0, Some(&e0), art, false);
-    stop_meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Disk);
-    stop_meta.artifact_origin = Some(ArtifactOrigin::Stop);
-    let conn = fx.db.lock().unwrap();
-    insert_restoring_sandbox_row_from_snapshot(&conn, &sbx_id, &stop_meta, &uri, None).unwrap();
-    transition_restored_sandbox_to_stopped(&conn, &sbx_id, &stop_meta, art).unwrap();
-    assert_eq!(
-        crate::db::get_sandbox(&conn, &sbx_id)
-            .unwrap()
-            .unwrap()
-            .execution_metadata,
-        None
-    );
 }
 
 #[test]
