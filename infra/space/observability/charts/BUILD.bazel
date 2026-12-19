@@ -35,6 +35,12 @@ _CHARTS = [
 
 filegroup(
     name = "charts",
-    srcs = [":%s_chart" % chart for chart in _CHARTS],
+    srcs = glob(
+        ["**"],
+        exclude = [
+            "*/charts/**",
+            "BUILD.bazel",
+        ],
+    ),
     visibility = ["//:__pkg__"],
 )
