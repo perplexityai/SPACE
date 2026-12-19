@@ -541,20 +541,17 @@ async fn a_listing_that_never_answers_fails_at_its_deadline() {
 }
 
 #[tokio::test]
-async fn delete_releases_a_sandbox_that_replaced_one_deleted_under_the_same_id() {
+async fn replayed_delete_cannot_release_a_second_claimant_after_restart() {
     let space = FakeSpace::new();
-    let lifecycle = driver(&space);
-
-    // SPACE remembers a delete's key after it has forgotten the create's, so
-    // the same OpenShell ID can be bound to a new SPACE sandbox by then.
-    for _ in 0..2 {
-        space.insert(binding("sb-1").to_metadata());
-        assert_eq!(
-            lifecycle.delete(&id("sb-1")).await.unwrap(),
-            DeleteOutcome::Released
-        );
-    }
-    assert!(space.sandboxes().is_empty());
+    space.insert(binding("sb-1").to_metadata());
+    let survivor = space.insert(binding("sb-1").to_metadata());
+    // Lose the first reply. A new driver now lists only the survivor.
+    driver(&space).delete(&id("sb-1")).await.unwrap();
+    let retry = driver(&space).delete(&id("sb-1")).await;
+    assert!(matches!(retry, Err(DeleteError::Space(error))
+        if error.code() == Some(&PublicErrorCode::IdempotencyConflict)));
+    assert_eq!(space.sandboxes().len(), 1);
+    assert_eq!(space.sandboxes()[0].id, survivor);
 }
 
 #[tokio::test(start_paused = true)]
@@ -587,7 +584,68 @@ async fn an_interrupted_create_replays_the_same_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cleanup_cannot_report_an_unresolved_create_as_missing() {
+async fn replay_is_not_submitted_when_the_pause_ends_at_the_deadline() {
+    let space = FakeSpace::new();
+    space.lose_create_responses(1);
+    let timing = LifecycleTiming::default();
+    let lifecycle = SandboxLifecycle::new(
+        space.api(),
+        LifecycleTiming {
+            create_deadline: timing.poll_interval,
+            ..timing
+        },
+    );
+    assert!(matches!(
+        lifecycle.create(binding("sb-1")).await,
+        Err(CreateError::TimedOut { .. })
+    ));
+    assert_eq!(space.create_requests().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overlapping_create_and_cleanup_wait_until_submission_settles() {
+    let space = FakeSpace::new();
+    space.hold_creates();
+    space.lose_create_responses(1);
+    let lifecycle = driver(&space);
+    let first = lifecycle.create(binding("sb-1"));
+    let second = lifecycle.create(binding("sb-1"));
+    let sandbox_id = id("sb-1");
+    let cleanup = lifecycle.delete(&sandbox_id);
+    tokio::pin!(first, second, cleanup);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(futures_util::poll!(&mut cleanup).is_pending());
+    assert_eq!(space.create_requests().len(), 1);
+    tokio::time::advance(LifecycleTiming::default().poll_interval).await;
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert_eq!(cleanup.await.unwrap(), DeleteOutcome::Released);
+    space.finish_creates();
+    assert!(space.sandboxes().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_resolves_an_ambiguous_refusal_without_provisioning() {
+    let space = FakeSpace::new();
+    space.refuse_creates();
+    space.lose_create_responses(1);
+    let lifecycle = driver(&space);
+    assert!(matches!(
+        lifecycle.create(binding("sb-1")).await,
+        Err(CreateError::Space(_))
+    ));
+    assert_eq!(
+        lifecycle.delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::NotBound
+    );
+    assert_eq!(space.create_requests().len(), 2);
+    assert!(space.delete_keys().is_empty());
+    assert!(lifecycle.pairings().submitting.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_recovers_the_id_of_an_accepted_but_unlisted_create() {
     let space = FakeSpace::new();
     space.hold_creates();
     space.lose_create_responses(2);
@@ -596,15 +654,12 @@ async fn cleanup_cannot_report_an_unresolved_create_as_missing() {
         lifecycle.create(binding("sb-1")).await,
         Err(CreateError::Space(_))
     ));
-    assert!(matches!(
-        lifecycle.delete(&id("sb-1")).await,
-        Err(DeleteError::Inventory(InventoryError::UnresolvedCreate))
-    ));
-    space.finish_creates();
     assert_eq!(
         lifecycle.delete(&id("sb-1")).await.unwrap(),
         DeleteOutcome::Released
     );
+    space.finish_creates();
+    assert_eq!(space.create_requests().len(), 2);
     assert!(space.sandboxes().is_empty());
 }
 

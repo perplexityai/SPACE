@@ -12,6 +12,8 @@ driver:
     existingSecret:
       name: space-openshell-driver
 gateway:
+  state:
+    allowEphemeral: true
   tls:
     disabled: true
   auth:

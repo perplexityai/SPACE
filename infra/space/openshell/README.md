@@ -100,9 +100,22 @@ template labels are unsupported. The driver reports the SPACE sandbox ID as
 `instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
 denied and the driver does not report policy readiness.
 
-### Delete retries after restart
+### Recovering interrupted creates and deletes
 
-Upgrade the SPACE control plane before the driver. Native DELETE returns
+Upgrade the SPACE control plane before the driver. If a create response is
+lost and inventory is empty, cleanup can query `POST /v1/sandbox-create-lookups`
+with the original key and body. This read-only lookup requires an untagged
+local organization. A retained operation identifies the target even before
+it is listed. Only a successful null response clears an unresolved submission
+without a target. An older server's 404 is an error, not evidence of absence.
+
+The first delete key names the OpenShell ID. SPACE checks the physical ID in
+the request fingerprint, so a retry against a different claimant conflicts
+while the original key is retained. Do not reuse IDs: the gateway delete RPC
+does not identify a physical instance. Drain pending deletes before upgrading
+from a driver that used physical IDs in its keys.
+
+Native DELETE returns
 `Idempotency-Replayed: true` when it returns a retained operation. After a
 restart the driver follows the same keys and checks the binding before each
 retry. Replayed failures count against the RPC deadline but not the budget
@@ -129,13 +142,20 @@ cannot release leftover VMs.
 
 ### Gateway
 
+Provide a PVC for the default SQLite database, or point the gateway at an
+external PostgreSQL database. When using a Secret, verify that its URL names
+durable storage: Helm cannot inspect the Secret. Rebuilding driver bindings
+does not restore gateway identity or caller records. Back up existing SQLite
+state before replacing a pod; attaching a blank PVC does not migrate it.
+Only disposable Kind tests opt into `gateway.state.allowEphemeral`.
+
 | Material | Chart value | Contents | Notes |
 | --- | --- | --- | --- |
 | Listener TLS | `gateway.tls.secretName` (required unless `gateway.tls.disabled`) | `kubernetes.io/tls` Secret: `tls.crt`, `tls.key` | Certificate the gateway serves to CLI and API clients. |
 | Client CA | `gateway.tls.clientCaSecretName` (optional) | Secret: `ca.crt` | Verifies client certificates for mTLS user authentication. |
 | Sandbox signing bundle | `gateway.jwt.secretName` (required unless `gateway.localPki.generate`) | Secret: `signing.pem`, `public.pem`, `kid` | Signs the credentials the gateway mints for sandboxes. Separate from listener TLS. |
 | Database URL | `gateway.database.existingSecret.name` and `.key` (optional) | Secret key holding the URL, for example a Postgres URL with its credentials | Without it the gateway uses SQLite at `gateway.database.url`. |
-| State volume | `gateway.state.existingClaim` (optional) | PersistentVolumeClaim mounted at `/var/openshell` | Holds the SQLite database. Without a claim the volume is an `emptyDir`, and sandbox records are lost when the pod is replaced. |
+| State volume | `gateway.state.existingClaim` (required for default SQLite) | PersistentVolumeClaim mounted at `/var/openshell` | Stores the SQLite database across pod replacement. |
 
 User authentication is the operator's choice and has no default that admits
 callers: the gateway needs mTLS (a client CA), OIDC, or another mechanism

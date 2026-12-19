@@ -52,58 +52,70 @@ async fn control_plane() -> (HttpSpaceApi, Recorder) {
     let sandbox_id = "sbx_00000000-0000-4000-8000-000000000001";
     let operation_id = "op_00000000-0000-4000-8000-000000000002";
     let accepted = json!({ "operation_id": operation_id, "sandbox_id": sandbox_id });
-    let routes = Router::new()
-        .route(
-            "/v1/sandboxes",
-            post({
-                let accepted = accepted.clone();
-                move |State(recorder): State<Recorder>,
-                      headers: HeaderMap,
-                      Json(body): Json<Value>| async move {
-                    record(&recorder, &headers, None, Some(body));
-                    (StatusCode::ACCEPTED, Json(accepted))
-                }
-            })
-            .get(
-                |State(recorder): State<Recorder>,
-                 headers: HeaderMap,
-                 RawQuery(query): RawQuery| async move {
-                    record(&recorder, &headers, query, None);
-                    Json(json!({ "data": [], "next_cursor": "page-2" }))
-                },
-            ),
-        )
-        .route(
-            "/v1/sandboxes/{id}",
-            get(|Path(id): Path<String>| async move {
-                match id.as_str() {
-                    // SPACE's own answer for a sandbox it does not have.
-                    "sbx_00000000-0000-4000-8000-000000000404" => {
-                        (StatusCode::NOT_FOUND, error("not_found", false))
+    let routes =
+        Router::new()
+            .route(
+                "/v1/sandbox-create-lookups",
+                post(
+                    |State(recorder): State<Recorder>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        record(&recorder, &headers, None, Some(body));
+                        Json(Value::Null)
+                    },
+                ),
+            )
+            .route(
+                "/v1/sandboxes",
+                post({
+                    let accepted = accepted.clone();
+                    move |State(recorder): State<Recorder>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        record(&recorder, &headers, None, Some(body));
+                        (StatusCode::ACCEPTED, Json(accepted))
                     }
-                    "sbx_00000000-0000-4000-8000-000000000429" => {
-                        (StatusCode::TOO_MANY_REQUESTS, error("rate_limited", true))
+                })
+                .get(
+                    |State(recorder): State<Recorder>,
+                     headers: HeaderMap,
+                     RawQuery(query): RawQuery| async move {
+                        record(&recorder, &headers, query, None);
+                        Json(json!({ "data": [], "next_cursor": "page-2" }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/sandboxes/{id}",
+                get(|Path(id): Path<String>| async move {
+                    match id.as_str() {
+                        // SPACE's own answer for a sandbox it does not have.
+                        "sbx_00000000-0000-4000-8000-000000000404" => {
+                            (StatusCode::NOT_FOUND, error("not_found", false))
+                        }
+                        "sbx_00000000-0000-4000-8000-000000000429" => {
+                            (StatusCode::TOO_MANY_REQUESTS, error("rate_limited", true))
+                        }
+                        // A 404 that did not come from SPACE.
+                        _ => (StatusCode::NOT_FOUND, Json(json!("no such route"))),
                     }
-                    // A 404 that did not come from SPACE.
-                    _ => (StatusCode::NOT_FOUND, Json(json!("no such route"))),
-                }
-            })
-            .delete(
-                move |State(recorder): State<Recorder>, headers: HeaderMap| async move {
-                    let mut response_headers = HeaderMap::new();
-                    if recorder.lock().unwrap().idempotency_key.as_deref()
-                        == headers
-                            .get("idempotency-key")
-                            .and_then(|value| value.to_str().ok())
-                    {
-                        response_headers
-                            .insert("idempotency-replayed", HeaderValue::from_static("true"));
-                    }
-                    record(&recorder, &headers, None, None);
-                    (StatusCode::ACCEPTED, response_headers, Json(accepted))
-                },
-            ),
-        );
+                })
+                .delete(
+                    move |State(recorder): State<Recorder>, headers: HeaderMap| async move {
+                        let mut response_headers = HeaderMap::new();
+                        if recorder.lock().unwrap().idempotency_key.as_deref()
+                            == headers
+                                .get("idempotency-key")
+                                .and_then(|value| value.to_str().ok())
+                        {
+                            response_headers
+                                .insert("idempotency-replayed", HeaderValue::from_static("true"));
+                        }
+                        record(&recorder, &headers, None, None);
+                        (StatusCode::ACCEPTED, response_headers, Json(accepted))
+                    },
+                ),
+            );
     let app = Router::new()
         .nest("/base", routes)
         .with_state(recorder.clone());
@@ -147,6 +159,17 @@ async fn create_sends_the_token_key_and_request_and_reads_the_accepted_operation
     let body = seen.body.unwrap();
     assert_eq!(body["template"], "seed:latest");
     assert_eq!(body["metadata"], json!({ "k": "v" }));
+}
+
+#[tokio::test]
+async fn lookup_of_a_missing_create_sends_the_original_body_without_creating() {
+    let (api, recorder) = control_plane().await;
+    let key = IdempotencyKey::parse("lost-create").unwrap();
+    let request = serde_json::from_value(json!({ "template": "seed" })).unwrap();
+    assert!(api.lookup_create(&key, &request).await.unwrap().is_none());
+    let seen = recorder.lock().unwrap();
+    assert_eq!(seen.idempotency_key.as_deref(), Some("lost-create"));
+    assert_eq!(seen.body, Some(serde_json::to_value(request).unwrap()));
 }
 
 #[tokio::test]
