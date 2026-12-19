@@ -11137,6 +11137,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-volume-store"
+version = "0.8.2"
+
+[[package]]
 name = "pplx-space-windows-vsock"
 version = "0.8.2"
 dependencies = [

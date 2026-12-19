@@ -222,6 +222,7 @@ members = [
     "crates/l30_storage/node/runtime/manager/store",
     "crates/l30_storage/build/mgr/store",
     "crates/l30_storage/volmgr/store",
+    "crates/l30_storage/volume/store",
     "crates/l30_storage/node/mgr/store",
     "crates/l40_api/ingress/admission",
     "crates/l10_foundation/metrics/emit",
