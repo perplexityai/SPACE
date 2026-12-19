@@ -95,6 +95,9 @@ pub(super) fn network_pool_status_response(
         sandbox_cgroup_memory_mib: sandbox_cgroup_config.memory_mib_or_default(),
         sandbox_guest_memory_max_mib: sandbox_cgroup_config.guest_memory_max_mib(),
         sandbox_memory_headroom_mib: crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        sandbox_memory_headroom_guest_mib_per_mib: sandbox_cgroup_config
+            .memory_headroom_guest_mib_per_mib
+            .map_or(0, std::num::NonZeroU64::get),
         sandbox_cgroup_total_memory_mib: sandbox_cgroup_config.total_memory_mib(config.max_slots),
     }
 }

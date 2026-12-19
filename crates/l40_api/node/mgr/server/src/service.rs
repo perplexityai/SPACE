@@ -282,6 +282,9 @@ struct SandboxCgroupLaunchGuards {
 pub struct SandboxCgroupConfig {
     pub vcpu_count: Option<u32>,
     pub memory_mib: Option<u64>,
+    /// Opt-in headroom scaling: one more MiB of headroom per this many MiB of
+    /// guest RAM. `None` keeps the fixed headroom.
+    pub memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
 impl Default for SandboxCgroupConfig {
@@ -289,6 +292,7 @@ impl Default for SandboxCgroupConfig {
         Self {
             vcpu_count: Some(crate::cgroup::DEFAULT_VCPU_COUNT),
             memory_mib: Some(crate::cgroup::DEFAULT_MEMORY_MAX_MIB),
+            memory_headroom_guest_mib_per_mib: None,
         }
     }
 }
@@ -300,7 +304,12 @@ impl SandboxCgroupConfig {
     }
 
     pub fn guest_memory_max_mib(self) -> u64 {
-        crate::cgroup::sandbox_guest_memory_max_mib(self.memory_mib_or_default()).unwrap_or(0)
+        crate::cgroup::sandbox_guest_memory_max_scaled_mib(
+            self.memory_mib_or_default(),
+            crate::cgroup::DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+            self.memory_headroom_guest_mib_per_mib,
+        )
+        .unwrap_or(0)
     }
 
     pub fn total_memory_mib(self, max_slots: u32) -> u64 {
