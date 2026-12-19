@@ -1,0 +1,33 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/id_allocator.rs",
+        "src/lib.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_io_ring",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/id_allocator.rs",
+        "src/id_allocator/tests.rs",
+        "src/id_allocator/tests/carried.rs",
+        "src/id_allocator/tests/port.rs",
+        "src/lib.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_io_ring",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:rand-0.10.2",
+    ],
+)

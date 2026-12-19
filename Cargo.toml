@@ -246,6 +246,7 @@ members = [
     "crates/l20_domain/guest/process",
     "crates/l10_foundation/guest/capability",
     "crates/l10_foundation/guest/status",
+    "crates/l10_foundation/io/ring",
     "crates/l10_foundation/job/id",
     "crates/l10_foundation/pty",
     "crates/l10_foundation/uuid/id",
