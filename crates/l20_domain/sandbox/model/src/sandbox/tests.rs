@@ -50,6 +50,7 @@ fn quarantine_reason_codes_round_trip_through_the_wire_vocabulary() {
         SandboxQuarantineReasonCode::NodePublishedQuarantined,
         SandboxQuarantineReasonCode::OrphanedExecutionMissingArtifact,
         SandboxQuarantineReasonCode::OrphanedExecutionLegacyDeletingState,
+        SandboxQuarantineReasonCode::OrphanNodeHoldsLocalCopy,
     ] {
         assert_eq!(reason.as_str().parse(), Ok(reason));
     }
