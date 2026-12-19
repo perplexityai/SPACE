@@ -40,14 +40,27 @@ class OwnedSandbox:
     def _retry_delete(self) -> None:
         from openshell import SandboxClient
 
-        with SandboxClient(ENDPOINT, timeout=10) as client:
+        # Leave room for the SDK's final GET and polling interval within
+        # the scope's 60-second deadline, even if create never returned an ID.
+        deadline = time.monotonic() + 54
+
+        def remaining() -> float:
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError(f"cleanup timed out for {self.name}")
+            return budget
+
+        with SandboxClient(ENDPOINT, timeout=5) as client:
             for attempt in range(3):
                 try:
                     client.delete(
                         self.name,
                         workspace=WORKSPACE,
                         allow_missing=True,
-                        timeout_seconds=10,
+                        timeout_seconds=min(10, remaining()),
+                    )
+                    client.wait_deleted(
+                        self.name, workspace=WORKSPACE, timeout_seconds=remaining()
                     )
                     break
                 except grpc.RpcError as error:
@@ -56,9 +69,9 @@ class OwnedSandbox:
                         grpc.StatusCode.DEADLINE_EXCEEDED,
                     ):
                         raise
-                    time.sleep(1)
+                    time.sleep(min(1, remaining()))
         if self.space_id:
-            self.test.wait_sandbox(self.space_id, "deleted", timeout=20)
+            self.test.wait_sandbox(self.space_id, "deleted", timeout=remaining())
 
     def create(self, client: SandboxClient, spec: pb.SandboxSpec | None = None) -> str:
         # SandboxRef omits agent_pod; use the RPC bundled with the SDK.

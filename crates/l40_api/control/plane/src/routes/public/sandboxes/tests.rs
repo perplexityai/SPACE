@@ -1351,6 +1351,33 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
     .expect("native create should be admitted"))
 }
 
+#[tokio::test]
+async fn create_lookup_distinguishes_missing_inflight_and_conflicting_requests() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    let pool = Db::from(db.pool.clone());
+    let key = IdempotencyKey::parse("queued-native-create")?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let lookup = |org, request| lookup_native_create(&pool, org, &key, request);
+    let request = create_request_with_auto_lifecycle(None);
+    assert!(lookup(org, request.clone()).await.unwrap().is_none());
+    let created = queued_native_create(&db.pool).await?;
+    let found = lookup(org, request.clone()).await.unwrap().unwrap();
+    assert_eq!(found.operation_id, created.operation_id);
+    assert_eq!(found.sandbox_id, created.sandbox_id);
+    assert!(
+        lookup(OrgId::from_uuid(Uuid::now_v7()), request.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut changed = request;
+    changed.name = Some("different".into());
+    let conflict = lookup(org, changed).await.unwrap_err();
+    assert_eq!(conflict.into_response().status(), StatusCode::CONFLICT);
+    Ok(())
+}
+
 fn delete_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(IDEMPOTENCY_KEY_HEADER, "early-delete".parse().unwrap());
