@@ -284,6 +284,21 @@ pub async fn fence_epoch(ex: impl Executor<'_>, id: SandboxId) -> StoreRes<u64> 
 /// Insert a new dispatch at epoch `0`, replace a settled row at `d.expected_fence_epoch`
 /// that doesn't owe a disk backup, or replay an identical unsettled dispatch at
 /// `d.expected_fence_epoch` (preserving `attempt_id`, `dispatched_at`, and `fence_epoch`).
+///
+/// # Producer contract (required before enabling a live producer)
+///
+/// Single-statement (0-RTT) store readers rely on PostgreSQL `READ COMMITTED`
+/// `EvalPlanQual` (EPQ) re-evaluating their row-local predicates on `sandboxes`
+/// when a producer commits concurrently. Every production caller that records a
+/// new unsettled dispatch must therefore, in the same transaction:
+/// - **W1**: move `sandboxes.lifecycle` to `'restoring'`, set a live
+///   `restore_lease_expires_at > NOW()`, and rotate `restore_lease_token` to a
+///   fresh UUID;
+/// - **W1 persistence**: keep that disqualifying row state intact until
+///   [`settle`] commits (no intervening writer may clear the lease while leaving
+///   `lifecycle = 'restoring'` with an unsettled dispatch); and
+/// - **W2_unplace** (for background drains/sweeps): clear `active_node_id` and
+///   commit before placing onto a target node.
 pub async fn record_dispatch(ex: impl Executor<'_>, d: &NewRow) -> StoreRes<Option<Row>> {
     let exp = i64::try_from(d.expected_fence_epoch).map_err(|_| {
         RuntimeUpgradeDispatchStoreError::FenceEpochOverflow(d.sandbox_id, d.expected_fence_epoch)

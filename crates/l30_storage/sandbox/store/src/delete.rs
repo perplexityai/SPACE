@@ -118,12 +118,17 @@ pub async fn has_active_execution(
 }
 
 /// Compensate a failed delete: put `lifecycle` back on a row still in
-/// `deleting`. An **operation step**. Returns whether the row was restored.
+/// `deleting`, unless an unsettled runtime-upgrade dispatch still owns the row.
+/// An **operation step**. Returns whether the row was restored.
 ///
-/// Guarded by `lifecycle = 'deleting'` alone. The API's compensations run it
-/// on the pool after the intent's transaction has committed, with no row lock
-/// held, so `false` means no row with this id is in `deleting`: the row is
-/// gone, or another writer moved it off `deleting`. Telling those apart is the
+/// Guarded by `lifecycle = 'deleting'` and the absence of an unsettled
+/// runtime-upgrade dispatch. Refusing to restore while a dispatch is unsettled
+/// prevents a failed unconditional delete (whose `mark_deleting` cleared the
+/// restore lease via trigger) from bouncing the row back to `restoring` with a
+/// `NULL` lease while an upgrade is still in flight. The API's compensations
+/// run it on the pool after the intent's transaction has committed, with no row
+/// lock held, so `false` means no row with this id is in `deleting` or an
+/// unsettled runtime-upgrade dispatch owns it. Telling those apart is the
 /// caller's job.
 pub async fn restore_lifecycle_from_deleting(
     executor: impl Executor<'_>,
@@ -133,7 +138,14 @@ pub async fn restore_lifecycle_from_deleting(
     let changed = sqlx::query(sql!(
         "UPDATE sandboxes
          SET lifecycle = $2
-         WHERE id = $1 AND lifecycle = 'deleting'"
+         WHERE id = $1
+           AND lifecycle = 'deleting'
+           AND (
+               SELECT 1
+                 FROM sandbox_runtime_upgrade_dispatches d
+                WHERE d.sandbox_id = sandboxes.id
+                  AND d.settled_at IS NULL
+           ) IS NULL"
     ))
     .bind(sandbox_id)
     .bind(lifecycle.as_str())

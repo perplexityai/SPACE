@@ -589,10 +589,14 @@ pub async fn commit_evacuation_suspend(
 /// `on_node`, and the evacuation marker cleared, so the sandbox stops blocking
 /// the source node's drain and leaves the restore-pending scan. Returns
 /// whether the row moved; `false` means something moved it out of
-/// `restoring` after the restore returned.
+/// `restoring` after the restore returned or an unsettled runtime-upgrade
+/// dispatch owns the row.
 ///
-/// Writes an **operation step**: it ends the evacuation. The guard is the
-/// `restoring` lifecycle alone; the marker is not re-checked.
+/// Writes an **operation step**: it ends the evacuation. The guard checks
+/// `restoring` and the absence of an unsettled runtime-upgrade dispatch; the
+/// marker is not re-checked. Locks the row in a separate statement before the
+/// guarded `UPDATE` so `READ COMMITTED` takes a fresh snapshot for the
+/// unsettled-dispatch check.
 pub async fn finalize_evacuation_restore(
     executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,

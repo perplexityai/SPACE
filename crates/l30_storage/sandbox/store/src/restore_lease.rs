@@ -631,10 +631,13 @@ where
 /// Lock the sandbox row `FOR UPDATE` while it is still `restoring` under the
 /// claim being reverted, until the caller's transaction ends. With
 /// `restore_lease_token` the row must still carry that token; `None` skips
-/// the token check. Returns whether the row matched. A row that already
-/// fails the guard when the statement reads it is not locked; under READ
-/// COMMITTED, one that a concurrent writer moves off the guard while the
-/// statement waits for its lock can stay locked until the transaction ends.
+/// the token check. Returns whether the row matched and has no unsettled
+/// runtime-upgrade dispatch. A row that already fails the guard when the
+/// statement reads it is not locked; under READ COMMITTED, one that a
+/// concurrent writer moves off the guard while the statement waits for its
+/// lock — or, for `None`, a `restoring` row that already carries an unsettled
+/// runtime-upgrade dispatch — can stay locked until the transaction ends even
+/// though this function returns `false`.
 ///
 /// The revert takes it in its own statement first, so its later statements
 /// read the snapshots and executions as of after the lock. The caller must

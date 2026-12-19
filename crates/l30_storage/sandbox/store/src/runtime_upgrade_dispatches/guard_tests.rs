@@ -14,6 +14,7 @@ use pplx_space_db_test_fixtures::{
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_node_model::SubstrateKind as Sub;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
+use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle as Life};
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
@@ -29,7 +30,7 @@ use super::{
 };
 use crate::{
     action_stamp::{self as stamp, ActionStamp, StartSubstrate},
-    direct, drain, evacuation_restores as er, pod_tracking, restore_dispatch_fence as rdf,
+    delete, direct, drain, evacuation_restores as er, pod_tracking, restore_dispatch_fence as rdf,
     restore_lease as rl, wake,
 };
 
@@ -352,7 +353,10 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
 
         let lk_none = seed_k8s(pool, "restoring", Some(node), node, st).await?;
         let mut tx = pool.begin().await?;
-        assert_eq!(rl::lock_restore_claim(&mut *tx, lk_none, None).await?, allow);
+        assert_eq!(
+            rl::lock_restore_claim(&mut *tx, lk_none, None).await?,
+            allow
+        );
         tx.commit().await?;
 
         let lk_tok = seed_k8s(pool, "restoring", Some(node), node, st).await?;
@@ -374,8 +378,14 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
 
         // Both prelocked (Start/Stop) and 1-RTT single-statement (Resume/Pause/Suspend) stamps.
         for (init_lc, act) in [
-            ("restoring", ActionStamp::Start(StartSubstrate::ClaimsRestoring)),
-            ("suspended", ActionStamp::Start(StartSubstrate::LeavesSuspended)),
+            (
+                "restoring",
+                ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+            ),
+            (
+                "suspended",
+                ActionStamp::Start(StartSubstrate::LeavesSuspended),
+            ),
             ("restoring", ActionStamp::Stop),
             ("paused", ActionStamp::Resume),
             ("started", ActionStamp::Pause),
@@ -425,6 +435,11 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
             let wk = seed_k8s(pool, "restoring", Some(node), node, st).await?;
             assert_eq!(wake::complete_wake(pool, wk, fence).await?, allow);
         }
+        let del = seed_k8s(pool, "deleting", Some(node), node, st).await?;
+        assert_eq!(
+            delete::restore_lifecycle_from_deleting(pool, del, Life::Restoring).await?,
+            allow
+        );
         let rw = seed_k8s(pool, "restoring", Some(node), node, st).await?;
         seed_exec(pool, rw, "running", Some("10.0.0.14")).await?;
         assert_eq!(wake::complete_redriven_wake(pool, rw).await?, allow);
@@ -549,39 +564,79 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
 
     // 1. All 5 kept prelocked R1a writers close EPQ even under BareLockOnly (no sandboxes write)
     //    and under W1.
-    for (tag, mode) in [("BareLockOnly", ProducerMode::BareLockOnly), ("W1", ProducerMode::W1)] {
+    for (tag, mode) in [
+        ("BareLockOnly", ProducerMode::BareLockOnly),
+        ("W1", ProducerMode::W1),
+    ] {
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        assert_race!(format!("{tag}:complete_wake"), id, mode, true, 1, false, |p, id| {
-            Ok(wake::complete_wake(&p, id, true).await?)
-        });
+        assert_race!(
+            format!("{tag}:complete_wake"),
+            id,
+            mode,
+            true,
+            1,
+            false,
+            |p, id| { Ok(wake::complete_wake(&p, id, true).await?) }
+        );
 
         for act in [
             ActionStamp::Start(StartSubstrate::ClaimsRestoring),
             ActionStamp::Stop,
         ] {
             let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-            assert_race!(format!("{tag}:stamp_action_lifecycle({act:?})"), id, mode, true, 1, false, |p, id| {
-                Ok(stamp::stamp_action_lifecycle(&p, id, act).await?)
-            });
+            assert_race!(
+                format!("{tag}:stamp_action_lifecycle({act:?})"),
+                id,
+                mode,
+                true,
+                1,
+                false,
+                |p, id| { Ok(stamp::stamp_action_lifecycle(&p, id, act).await?) }
+            );
         }
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        assert_race!(format!("{tag}:stamp_started_after_start"), id, mode, true, 1, false, |p, id| {
-            Ok(stamp::stamp_started_after_start(&p, id, StartSubstrate::ClaimsRestoring).await?)
-        });
+        assert_race!(
+            format!("{tag}:stamp_started_after_start"),
+            id,
+            mode,
+            true,
+            1,
+            false,
+            |p, id| {
+                Ok(
+                    stamp::stamp_started_after_start(&p, id, StartSubstrate::ClaimsRestoring)
+                        .await?,
+                )
+            }
+        );
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        assert_race!(format!("{tag}:finalize_evacuation_restore"), id, mode, true, 1, false, |p, id| {
-            Ok(drain::finalize_evacuation_restore(&p, id, Life::Started).await?)
-        });
+        assert_race!(
+            format!("{tag}:finalize_evacuation_restore"),
+            id,
+            mode,
+            true,
+            1,
+            false,
+            |p, id| { Ok(drain::finalize_evacuation_restore(&p, id, Life::Started).await?) }
+        );
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        assert_race!(format!("{tag}:lock_restore_claim(None)"), id, mode, true, 1, false, |p, id| {
-            let mut tx = p.begin().await?;
-            let ok = rl::lock_restore_claim(&mut *tx, id, None).await?;
-            tx.rollback().await?;
-            Ok(ok)
-        });
+        assert_race!(
+            format!("{tag}:lock_restore_claim(None)"),
+            id,
+            mode,
+            true,
+            1,
+            false,
+            |p, id| {
+                let mut tx = p.begin().await?;
+                let ok = rl::lock_restore_claim(&mut *tx, id, None).await?;
+                tx.rollback().await?;
+                Ok(ok)
+            }
+        );
     }
 
     // 2. All 0-RTT R1a writers under executable W1 / W1+W2 producer contracts (including
@@ -589,9 +644,21 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     for (st, g) in [(Disp::Absent, 1), (Disp::Settled, 2)] {
         let id = seed_k8s(pool, "restoring", None, node, st).await?;
         set_age(pool, id, 600, Some(-120), None).await?;
-        assert_race!("W1:claim_user_restore_checked", id, ProducerMode::W1, true, g, false, |p, id| {
-            Ok(rl::claim_user_restore_checked(&p, id, 60, Uuid::now_v7(), 30, None).await?.is_some())
-        });
+        assert_race!(
+            "W1:claim_user_restore_checked",
+            id,
+            ProducerMode::W1,
+            true,
+            g,
+            false,
+            |p, id| {
+                Ok(
+                    rl::claim_user_restore_checked(&p, id, 60, Uuid::now_v7(), 30, None)
+                        .await?
+                        .is_some(),
+                )
+            }
+        );
     }
 
     // Proves the R1 lease-predicate fix closes claim_evacuation_restore_checked under W1 alone
@@ -607,34 +674,89 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             1,
             false,
             |p, id| {
-                Ok(rl::claim_evacuation_restore_checked(&p, id, 60, 300, Some(tgt)).await?.is_some())
+                Ok(
+                    rl::claim_evacuation_restore_checked(&p, id, 60, 300, Some(tgt))
+                        .await?
+                        .is_some(),
+                )
             }
         );
     }
 
     let id = seed_sbx(pool, Sub::Kubernetes, "restoring", None).await?;
-    assert_race!("W1:claim_markerless_restoring_lease", id, ProducerMode::W1, true, 1, false, |p, id| {
-        Ok(rl::claim_markerless_restoring_lease(&p, id, 60, Uuid::now_v7(), 300).await?.is_some())
-    });
+    assert_race!(
+        "W1:claim_markerless_restoring_lease",
+        id,
+        ProducerMode::W1,
+        true,
+        1,
+        false,
+        |p, id| {
+            Ok(
+                rl::claim_markerless_restoring_lease(&p, id, 60, Uuid::now_v7(), 300)
+                    .await?
+                    .is_some(),
+            )
+        }
+    );
 
     let id = seed_sbx(pool, Sub::Space, "suspended", None).await?;
-    assert_race!("W1:direct::claim_restore_lease_checked", id, ProducerMode::W1, true, 1, false, |p, id| {
-        Ok(direct::claim_restore_lease_checked(&p, id, 60, Uuid::now_v7()).await?.is_some())
-    });
+    assert_race!(
+        "W1:direct::claim_restore_lease_checked",
+        id,
+        ProducerMode::W1,
+        true,
+        1,
+        false,
+        |p, id| {
+            Ok(
+                direct::claim_restore_lease_checked(&p, id, 60, Uuid::now_v7())
+                    .await?
+                    .is_some(),
+            )
+        }
+    );
 
     let id = seed_sbx(pool, Sub::Space, "restoring", None).await?;
-    assert_race!("W1:direct::adopt_live_execution", id, ProducerMode::W1, true, 1, false, |p, id| {
-        let mut tx = p.begin().await?;
-        let ok = direct::adopt_live_execution(&mut *tx, id, node, Life::Restoring, true, true).await?;
-        tx.commit().await?;
-        Ok(ok)
-    });
+    assert_race!(
+        "W1:direct::adopt_live_execution",
+        id,
+        ProducerMode::W1,
+        true,
+        1,
+        false,
+        |p, id| {
+            let mut tx = p.begin().await?;
+            let ok = direct::adopt_live_execution(&mut *tx, id, node, Life::Restoring, true, true)
+                .await?;
+            tx.commit().await?;
+            Ok(ok)
+        }
+    );
 
     let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
     seed_exec(pool, id, "running", Some("10.0.0.41")).await?;
-    assert_race!("W1W2:wake::complete_redriven_wake", id, ProducerMode::W1W2, true, 1, false, |p, id| {
-        Ok(wake::complete_redriven_wake(&p, id).await?)
-    });
+    assert_race!(
+        "W1:wake::complete_redriven_wake",
+        id,
+        ProducerMode::W1,
+        true,
+        1,
+        false,
+        |p, id| { Ok(wake::complete_redriven_wake(&p, id).await?) }
+    );
+
+    let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
+    seed_exec(pool, id, "running", Some("10.0.0.42")).await?;
+    assert_race!(
+        "W1W2:wake::complete_redriven_wake",
+        id,
+        ProducerMode::W1W2,
+        true,
+        1,
+        false,
+        |p, id| { Ok(wake::complete_redriven_wake(&p, id).await?) }
+    );
 
     let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
     let old_tok = Uuid::now_v7();
@@ -646,12 +768,20 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     .bind(old_tok)
     .execute(pool)
     .await?;
-    assert_race!("W1:lock_restore_claim(Some(old_tok))", id, ProducerMode::W1, true, 1, false, |p, id| {
-        let mut tx = p.begin().await?;
-        let ok = rl::lock_restore_claim(&mut *tx, id, Some(old_tok)).await?;
-        tx.rollback().await?;
-        Ok(ok)
-    });
+    assert_race!(
+        "W1:lock_restore_claim(Some(old_tok))",
+        id,
+        ProducerMode::W1,
+        true,
+        1,
+        false,
+        |p, id| {
+            let mut tx = p.begin().await?;
+            let ok = rl::lock_restore_claim(&mut *tx, id, Some(old_tok)).await?;
+            tx.rollback().await?;
+            Ok(ok)
+        }
+    );
 
     for (init_lc, act) in [
         ("paused", ActionStamp::Resume),
@@ -659,26 +789,52 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         ("started", ActionStamp::Suspend),
     ] {
         let id = seed_sbx(pool, Sub::Kubernetes, init_lc, Some(node)).await?;
-        assert_race!(format!("W1:stamp_action_lifecycle({act:?})"), id, ProducerMode::W1, true, 1, false, |p, id| {
-            Ok(stamp::stamp_action_lifecycle(&p, id, act).await?)
-        });
+        assert_race!(
+            format!("W1:stamp_action_lifecycle({act:?})"),
+            id,
+            ProducerMode::W1,
+            true,
+            1,
+            false,
+            |p, id| { Ok(stamp::stamp_action_lifecycle(&p, id, act).await?) }
+        );
     }
 
     // 3a. Producer rollback: when W1 + record_dispatch rolls back, waiting readers proceed.
     let rb_claim = seed_sbx(pool, Sub::Kubernetes, "suspended", None).await?;
     set_age(pool, rb_claim, 600, None, None).await?;
-    assert_race!("rollback:claim_user_restore_checked", rb_claim, ProducerMode::W1, false, 1, true, |p, id| {
-        Ok(rl::claim_user_restore_checked(&p, id, 60, Uuid::now_v7(), 30, None).await?.is_some())
-    });
+    assert_race!(
+        "rollback:claim_user_restore_checked",
+        rb_claim,
+        ProducerMode::W1,
+        false,
+        1,
+        true,
+        |p, id| {
+            Ok(
+                rl::claim_user_restore_checked(&p, id, 60, Uuid::now_v7(), 30, None)
+                    .await?
+                    .is_some(),
+            )
+        }
+    );
     let rb_wake = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    assert_race!("rollback:complete_wake", rb_wake, ProducerMode::BareLockOnly, false, 1, true, |p, id| {
-        Ok(wake::complete_wake(&p, id, true).await?)
-    });
+    assert_race!(
+        "rollback:complete_wake",
+        rb_wake,
+        ProducerMode::BareLockOnly,
+        false,
+        1,
+        true,
+        |p, id| { Ok(wake::complete_wake(&p, id, true).await?) }
+    );
 
-    // 3b. Settle serialization: while `settle` holds `sandboxes FOR UPDATE` uncommitted,
-    //     a 1-statement claim returns `None` immediately without blocking (and succeeds only
-    //     after `settle` commits, not after rollback), while a prelocked writer (`complete_wake`)
-    //     blocks on `sandboxes FOR UPDATE`, defers on rollback, and succeeds on commit.
+    // 3b. Settle serialization: while `settle(KeepEpochIfSandboxUnchanged)` holds
+    //     its own `sandboxes FOR NO KEY UPDATE` lock uncommitted, a 1-statement
+    //     claim returns `None` immediately without blocking (and succeeds only
+    //     after `settle` commits, not after rollback), while a prelocked writer
+    //     (`complete_wake`) blocks on `settle`'s row lock, defers on rollback,
+    //     and succeeds on commit.
     for commit_settle in [false, true] {
         let sid = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
         set_age(pool, sid, 600, Some(-120), None).await?;
@@ -689,10 +845,6 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         let row = crate::get(pool, sid).await?.unwrap();
         let mut t1 = pool.begin().await?;
         let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(&mut *t1)
-            .await?;
-        sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
-            .bind(sid)
             .fetch_one(&mut *t1)
             .await?;
         let fence = KeepEpochIfSandboxUnchanged {
@@ -710,7 +862,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             .await??
             .is_none()
         );
-        // Prelocked writer blocks on settle's row lock, defers on rollback, succeeds on commit.
+        // Prelocked writer blocks on settle's own FOR NO KEY UPDATE lock.
         let p2 = pool.clone();
         let h = tokio::spawn(async move { wake::complete_wake(&p2, sid, true).await });
         wait_blocked(pool, pid, "pplx_space_sandbox_store").await?;
@@ -720,7 +872,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             t1.rollback().await?;
         }
         assert_eq!(tokio::time::timeout(LOCK_WAIT, h).await???, commit_settle);
-        // Fresh 1-statement claim after rollback still defers; after commit on a fresh row succeeds.
+        // Fresh 1-statement claim after rollback still defers.
         if !commit_settle {
             assert!(
                 rl::claim_markerless_restoring_lease(pool, sid, 60, Uuid::now_v7(), 30)
@@ -729,11 +881,108 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             );
         }
     }
+    // Also verify a 1-statement claim succeeds immediately after `settle` commits.
+    let settle_claim_id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
+    set_age(pool, settle_claim_id, 600, Some(-120), None).await?;
+    let (op, pre, d) = new_disp(settle_claim_id, node, 1);
+    assert!(record_dispatch(pool, &d).await?.is_some());
+    let aid = AttemptId::new(format!("att-{}", settle_claim_id.as_uuid()))?;
+    assert!(record_attempt_id(pool, settle_claim_id, op, &pre, &aid).await?);
+    let row = crate::get(pool, settle_claim_id).await?.unwrap();
+    let fence = KeepEpochIfSandboxUnchanged {
+        attempt_id: &aid,
+        lifecycle: row.lifecycle.parse()?,
+        sandbox_updated_at: row.updated_at,
+    };
+    assert_eq!(settle(pool, settle_claim_id, op, fence).await?, Some(0));
+    assert!(
+        rl::claim_markerless_restoring_lease(pool, settle_claim_id, 60, Uuid::now_v7(), 30)
+            .await?
+            .is_some(),
+        "claim_markerless_restoring_lease must succeed after settle commits"
+    );
 
-    // 3c. CAS preservation (no admission widening): an ineligible committed `suspended`
+    // 3c. Failed-delete ABA regression: a pre-W1 claim paused before `LockRows`
+    //     must still reject even if an unconditional delete marks `deleting`
+    //     (clearing the restore lease via trigger) and then tries to restore
+    //     `restoring` on delete failure while the dispatch is still unsettled.
+    for is_user_claim in [false, true] {
+        let aba_id = seed_sbx(pool, Sub::Kubernetes, "restoring", None).await?;
+        set_age(pool, aba_id, 600, Some(-120), None).await?;
+        let mut hold = pool.begin().await?;
+        let hold_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+            .fetch_one(&mut *hold)
+            .await?;
+        sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+            .bind(aba_id)
+            .fetch_one(&mut *hold)
+            .await?;
+        // Pause pre-W1 claim on `hold` so its READ COMMITTED snapshot predates W1.
+        let p_claim = pool.clone();
+        let claim_h = tokio::spawn(async move {
+            if is_user_claim {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    rl::claim_user_restore_checked(&p_claim, aba_id, 60, Uuid::now_v7(), 30, None)
+                        .await?
+                        .is_some(),
+                )
+            } else {
+                Ok(
+                    rl::claim_markerless_restoring_lease(&p_claim, aba_id, 60, Uuid::now_v7(), 30)
+                        .await?
+                        .is_some(),
+                )
+            }
+        });
+        wait_blocked(pool, hold_pid, "pplx_space_sandbox_store").await?;
+        // Commit W1 + unsettled dispatch in `hold`, then run mark_deleting + failed-delete restore.
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET lifecycle = 'restoring',
+             restore_lease_token = $2,
+             restore_lease_expires_at = NOW() + INTERVAL '300 seconds'
+             WHERE id = $1"
+        ))
+        .bind(aba_id)
+        .bind(Uuid::now_v7())
+        .execute(&mut *hold)
+        .await?;
+        let (_, _, disp) = new_disp(aba_id, node, 1);
+        assert!(record_dispatch(&mut *hold, &disp).await?.is_some());
+        // Keep `hold` locked through `mark_deleting` so the paused claim stays on its pre-W1 snapshot.
+        delete::mark_deleting(&mut *hold, aba_id).await?;
+        // Compensating restore must refuse while the dispatch is unsettled!
+        assert!(
+            !delete::restore_lifecycle_from_deleting(&mut *hold, aba_id, Life::Restoring).await?,
+            "restore_lifecycle_from_deleting must refuse while an unsettled dispatch exists"
+        );
+        hold.commit().await?;
+        assert!(
+            !tokio::time::timeout(LOCK_WAIT, claim_h).await???,
+            "pre-W1 claim must reject after mark_deleting + refused restore_lifecycle_from_deleting"
+        );
+        assert_eq!(
+            crate::get(pool, aba_id).await?.unwrap().lifecycle,
+            "deleting"
+        );
+    }
+
+    // 3d. Borrowed production `Db`/`Tx` ownership: prelocked writes on `&mut Tx`
+    //     must not commit the caller's transaction and must roll back with it.
+    let db_handle = Db::from(pool.clone());
+    let tx_id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
+    let mut borrowed = db_handle.begin().await?;
+    assert!(wake::complete_wake(&mut borrowed, tx_id, true).await?);
+    borrowed.rollback().await?;
+    assert_eq!(
+        crate::get(pool, tx_id).await?.unwrap().lifecycle,
+        "restoring",
+        "complete_wake on borrowed &mut Tx must roll back with caller transaction"
+    );
+
+    // 3e. CAS preservation (no admission widening): an ineligible committed `suspended`
     //     row with an uncommitted concurrent `suspended -> restoring` claim must make
-    //     stale `complete_wake(true)` and `stamp_started_after_start(ClaimsRestoring)`
-    //     return `false` immediately without blocking on or overwriting the newer claim.
+    //     stale prelocked writers return `false` immediately without blocking on or
+    //     overwriting the newer claim.
     let cas_id = seed_sbx(pool, Sub::Kubernetes, "suspended", Some(node)).await?;
     let claim_tok = Uuid::now_v7();
     let mut t_claim = pool.begin().await?;
@@ -758,6 +1007,22 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         )
         .await??,
         "stamp_started_after_start must not block on or admit committed suspended row"
+    );
+    assert!(
+        !tokio::time::timeout(
+            LOCK_WAIT,
+            stamp::stamp_action_lifecycle(pool, cas_id, ActionStamp::Stop),
+        )
+        .await??,
+        "stamp_action_lifecycle(Stop) must not block on or admit committed suspended row"
+    );
+    assert!(
+        !tokio::time::timeout(
+            LOCK_WAIT,
+            drain::finalize_evacuation_restore(pool, cas_id, Life::Started),
+        )
+        .await??,
+        "finalize_evacuation_restore must not block on or admit committed suspended row"
     );
     t_claim.commit().await?;
     let (lc_after, tok_after): (String, Option<Uuid>) = sqlx::query_as(sql!(
@@ -986,7 +1251,10 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("take_over_reverted_user_restore"; 1.0; &format!("'{u_frev}', '{tok}', 60.0"); tx => rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, tok, 60).await?.is_some());
     check!("drain::finalize_evacuation_restore"; 1.0; &format!("'{u_p2}', 'started'"); tx => drain::finalize_evacuation_restore(&mut *tx, p2, Life::Started).await?);
     check!("pod_tracking::recover_markerless"; 1.0; &format!("'{u_pod}'"); tx => { pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?; true });
+    let del_id = seed_sbx(pool, Sub::Kubernetes, "deleting", Some(node)).await?;
+    let u_del = del_id.as_uuid();
     check!("wake::complete_wake"; 1.0; &format!("'{u_p2}', TRUE"); tx => wake::complete_wake(&mut *tx, p2, true).await?);
     check!("wake::complete_redriven_wake"; 1.0; &format!("'{u_p2}', '{K8S}'"); tx => wake::complete_redriven_wake(&mut *tx, p2).await?);
+    check!("delete::restore_lifecycle_from_deleting"; 1.0; &format!("'{u_del}', 'restoring'"); tx => delete::restore_lifecycle_from_deleting(&mut *tx, del_id, Life::Restoring).await?);
     Ok(())
 }

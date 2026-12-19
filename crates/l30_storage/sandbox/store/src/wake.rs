@@ -34,9 +34,10 @@ use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps
 /// substrate whose restore-shaped wakes claim `restoring` before the node call
 /// and leave `restoring -> started` to this write; without it a `suspended`
 /// row flips, as a Direct wake that leaves its pre-wake lifecycle in place
-/// expects. Nothing else is re-checked: no lease, generation or activation
-/// owner. Locks the row in a separate statement before the guarded `UPDATE` so
-/// `READ COMMITTED` takes a fresh snapshot for the unsettled-dispatch check.
+/// expects. It also refuses rows with an unsettled runtime-upgrade dispatch,
+/// locking the row in a separate statement before the guarded `UPDATE` so
+/// `READ COMMITTED` takes a fresh snapshot for the unsettled-dispatch check;
+/// no lease, generation or activation owner is re-checked.
 pub async fn complete_wake(
     executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
