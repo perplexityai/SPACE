@@ -31,6 +31,9 @@ pub(super) fn local_suspend_snapshot_materialized(
 ) -> bool {
     let sandbox_dir = cache_dir.join(sandbox_id);
     let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+    if crate::snapshot_restore::in_place_restage_incomplete(&snapshot_dir) {
+        return false;
+    }
     let instance_dir = sandbox_dir.join(LOCAL_INSTANCE_DIR);
 
     let plaintext_snapshot =
@@ -44,6 +47,10 @@ pub(super) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "suspend-restore staging takes service, sandbox row, URI, activation identity, optional pin, and claim"
+)]
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
@@ -51,6 +58,7 @@ pub(super) async fn prepare_suspend_restore_dir(
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    expected_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
@@ -117,6 +125,20 @@ pub(super) async fn prepare_suspend_restore_dir(
         )));
     }
     let owner = &sandbox.user;
+    let local_snapshot_path =
+        canonical_suspend_snapshot_dir(&service.cache_root().join(&sandbox_id))
+            .to_string_lossy()
+            .into_owned();
+    let clear_stale_pin = || {
+        service
+            .local_artifacts
+            .repin_staged_suspended(&sandbox_id, None, &local_snapshot_path)
+            .map_err(|error| {
+                crate::snapshot_restore::RestoreError::Other(format!(
+                    "clear stale suspend pin before in-place overwrite: {error}"
+                ))
+            })
+    };
     let prepared = match storage_uri.as_deref() {
         Some(storage_uri) => {
             crate::snapshot_restore::prepare_restore_dir_from_uri(
@@ -125,6 +147,8 @@ pub(super) async fn prepare_suspend_restore_dir(
                 execution_fence,
                 storage_uri,
                 transfer_scope_id,
+                expected_local_artifact_id,
+                clear_stale_pin,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -136,6 +160,8 @@ pub(super) async fn prepare_suspend_restore_dir(
                 owner,
                 execution_fence,
                 transfer_scope_id,
+                expected_local_artifact_id,
+                clear_stale_pin,
                 &service.node_manager,
                 service.template_resolver.as_ref(),
             )
@@ -234,6 +260,9 @@ pub(in crate::service) async fn finish_in_place_restore(
         }
         None
     };
+    crate::snapshot_restore::clear_in_place_restage_incomplete(&prepared.snapshot_dir).map_err(
+        |err| RestoreError::Other(format!("clear in-place restage marker failed: {err}")),
+    )?;
     Ok(RestoredSnapshotProvenance {
         preparation,
         storage_uri: Some(prepared.storage_uri),
@@ -241,11 +270,17 @@ pub(in crate::service) async fn finish_in_place_restore(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "suspend-restore staging decision takes placement, URI, local and expected artifact pins, provenance, and stage closure"
+)]
 pub(super) async fn stage_remote_suspend_restore_if_needed<F, Fut>(
     sandbox_id: &str,
     service: &SandboxManagerService,
     restore_placement: SuspendRestorePlacement,
     selected_uri: Option<&str>,
+    local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
+    expected_local_artifact_id: Option<pplx_space_snapshot_model::LocalArtifactId>,
     restored_snapshot: &mut RestoredSnapshotProvenance,
     stage: F,
 ) -> Result<(), Status>
@@ -274,7 +309,21 @@ where
     }
     let local_snapshot_unusable =
         pending || !local_suspend_snapshot_materialized(cache_dir, sandbox_id);
+    let staged_pin_still_current = match (
+        expected_local_artifact_id,
+        restored_snapshot.local_artifact_id.as_deref(),
+    ) {
+        (Some(expected), Some(staged)) => {
+            local_artifact_id == Some(expected) && staged == expected.to_string()
+        }
+        (Some(_), None) => false,
+        (None, Some(staged)) => {
+            local_artifact_id.is_none_or(|current| current.to_string() == staged)
+        }
+        (None, None) => true,
+    };
     if !local_snapshot_unusable
+        && staged_pin_still_current
         && let Some(staged_uri) = selected_uri.and_then(|selected_uri| {
             (restored_snapshot.storage_uri.as_deref() == Some(selected_uri)).then_some(selected_uri)
         })
@@ -287,13 +336,22 @@ where
         return Ok(());
     }
 
-    let remote_stage_reason = match decide_suspend_restore(
-        restore_placement,
-        selected_uri.is_some(),
-        local_snapshot_unusable,
-    ) {
-        SuspendRestoreDecision::UseLocal => None,
-        SuspendRestoreDecision::StageRemote(reason) => Some(reason),
+    let restage_incomplete = crate::snapshot_restore::in_place_restage_incomplete(
+        &canonical_suspend_snapshot_dir(&cache_dir.join(sandbox_id)),
+    );
+    let remote_stage_reason = if restage_incomplete {
+        Some(RestoreSourceSelection::IncompleteRestage)
+    } else {
+        match decide_suspend_restore(
+            restore_placement,
+            selected_uri.is_some(),
+            local_snapshot_unusable,
+            local_artifact_id,
+            expected_local_artifact_id,
+        ) {
+            SuspendRestoreDecision::UseLocal => None,
+            SuspendRestoreDecision::StageRemote(reason) => Some(reason),
+        }
     };
 
     if let Some(remote_stage_reason) = remote_stage_reason {
@@ -301,7 +359,7 @@ where
             .join(sandbox_id)
             .join(LOCAL_INSTANCE_DIR)
             .join("rootfs.ext4");
-        if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing
+        if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing
             && local_instance_rootfs.exists()
         {
             return Err(Status::failed_precondition(format!(
@@ -325,7 +383,7 @@ where
             }
             Err(
                 RestoreError::SnapshotNotRegistered(_) | RestoreError::ClusterApiUnconfigured(_),
-            ) if remote_stage_reason == RestoreSourceSelection::RemoteLocalFilesMissing => {
+            ) if remote_stage_reason == RestoreSourceSelection::LocalFilesMissing => {
                 return Err(Status::failed_precondition(format!(
                     "sandbox {sandbox_id} is Suspended but has no usable local snapshot \
                      and no S3 snapshot is registered to stage from"
@@ -345,6 +403,9 @@ where
                 ));
             }
             Err(error @ RestoreError::RootfsPolicy(..)) => {
+                return Err(Status::failed_precondition(error.to_string()));
+            }
+            Err(error) if error.is_artifact_pin_refusal() => {
                 return Err(Status::failed_precondition(error.to_string()));
             }
             Err(reason) => {

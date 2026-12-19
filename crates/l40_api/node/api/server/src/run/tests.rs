@@ -575,3 +575,87 @@ async fn forward_rules_need_sandbox_manager_to_accept_them() {
     shutdown_token.cancel();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn node_api_suspend_restore_pin_capability_requires_both_shim_and_manager() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox_manager_socket = dir.path().join("sandbox-manager.sock");
+    let (manager_reporter, manager_shutdown, manager_server) =
+        spawn_sandbox_manager_health(&sandbox_manager_socket, true, false).await;
+    let node_health_socket = dir.path().join("node-api-health.sock");
+    let node_shutdown = CancellationToken::new();
+    let node_health = spawn_local_health(Some(&node_health_socket), node_shutdown.clone())
+        .await
+        .unwrap();
+    let node_reporter = node_health.as_ref().unwrap().0.clone();
+    let cap = pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE;
+    node_reporter
+        .set_service_status(cap, ReporterServingStatus::NotServing)
+        .await;
+
+    // Order 1: new manager + old shim (exits non-zero on --print-capabilities).
+    let shim_bin = dir.path().join("containerd-shim-space-v2");
+    let write_shim = |script: &str| {
+        let tmp = dir.path().join("shim.tmp");
+        std::fs::write(&tmp, script).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &shim_bin).unwrap();
+    };
+    write_shim("#!/bin/sh\nexit 2\n");
+    manager_reporter
+        .set_service_status(cap, ReporterServingStatus::Serving)
+        .await;
+
+    let bridge = spawn_shim_and_sandbox_manager_capability_bridge(
+        cap,
+        node_reporter,
+        sandbox_manager_socket,
+        shim_bin.clone(),
+        node_shutdown.clone(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        local_health_status(&node_health_socket, cap).await,
+        tonic_health::pb::health_check_response::ServingStatus::NotServing,
+        "new manager with old shim must not advertise pod-path pin capability"
+    );
+
+    // Order 2: old manager + new shim (shim advertises capability, manager does not).
+    write_shim(&format!(
+        "#!/bin/sh\n[ \"$1\" = \"--print-capabilities\" ] && printf '{{\"capabilities\":[\"{cap}\"]}}\\n'\n"
+    ));
+    manager_reporter
+        .set_service_status(cap, ReporterServingStatus::NotServing)
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        local_health_status(&node_health_socket, cap).await,
+        tonic_health::pb::health_check_response::ServingStatus::NotServing,
+        "old manager with new shim must not advertise pod-path pin capability"
+    );
+
+    // Both upgraded: node-api advertises SERVING.
+    manager_reporter
+        .set_service_status(cap, ReporterServingStatus::Serving)
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        loop {
+            if local_health_status(&node_health_socket, cap).await
+                == tonic_health::pb::health_check_response::ServingStatus::Serving
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("upgraded shim and manager must advertise pod-path pin capability");
+
+    node_shutdown.cancel();
+    bridge.await.unwrap();
+    stop_local_health(node_health).await;
+    manager_shutdown.cancel();
+    manager_server.await.unwrap();
+}

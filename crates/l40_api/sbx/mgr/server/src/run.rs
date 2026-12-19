@@ -1113,6 +1113,12 @@ pub async fn run_with(
         health_reporter.clone(),
         production_shutdown_token.clone(),
     ));
+    health_reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE,
+            tonic_health::ServingStatus::Serving,
+        )
+        .await;
     let sandbox_shutdown = {
         let token = production_shutdown_token.clone();
         async move { token.cancelled().await }

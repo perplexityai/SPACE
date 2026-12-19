@@ -249,8 +249,10 @@ where
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RestoreSourceSelection {
-    RemoteLocalFilesMissing,
-    RemoteUriSelected,
+    LocalFilesMissing,
+    IncompleteRestage,
+    LocalArtifactMismatch,
+    UriSelected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,8 +338,12 @@ async fn acquire_canonical_reclamation_fences(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CrossNodeRestoreTarget {
     /// Stage a full suspend checkpoint and leave the row `Suspended` for the
-    /// caller to resume.
-    SuspendedCheckpoint,
+    /// caller to resume. When `expected` is `Some`, the staged sidecar must
+    /// name that exact `LocalArtifactId` before rootfs transfer or row
+    /// publication; `None` preserves compatibility with pre-upgrade callers.
+    SuspendedCheckpoint {
+        expected: Option<pplx_space_snapshot_model::LocalArtifactId>,
+    },
     /// A runtime upgrade stages the same checkpoint but cold-boots its disk.
     UpgradeCheckpoint,
     /// Stage an evacuated `stop`-origin disk artifact and leave the row
@@ -352,6 +358,17 @@ pub(super) enum CrossNodeRestoreTarget {
     StoppedDiskArtifact {
         expected: pplx_space_snapshot_model::LocalArtifactId,
     },
+}
+
+impl CrossNodeRestoreTarget {
+    pub(super) const fn expected_suspended_artifact(
+        self,
+    ) -> Option<pplx_space_snapshot_model::LocalArtifactId> {
+        match self {
+            Self::SuspendedCheckpoint { expected } => expected,
+            Self::UpgradeCheckpoint | Self::StoppedDiskArtifact { .. } => None,
+        }
+    }
 }
 
 pub(super) struct CrossNodeRestoreRequest<'a> {
@@ -608,32 +625,50 @@ pub(super) fn decide_suspend_restore(
     placement: SuspendRestorePlacement,
     selected_storage_uri: bool,
     local_snapshot_missing: bool,
+    local_artifact_id: Option<LocalArtifactId>,
+    expected_local_artifact_id: Option<LocalArtifactId>,
 ) -> SuspendRestoreDecision {
+    let local_pin_matches =
+        expected_local_artifact_id.is_none_or(|expected| local_artifact_id == Some(expected));
     match placement {
         // The source node (or a legacy in-place restore) still holds the local
-        // suspend snapshot: restore from local bytes.
+        // suspend snapshot and, when the caller named an expected artifact,
+        // the SQLite pin matches it: restore from local bytes.
         SuspendRestorePlacement::SourceNode | SuspendRestorePlacement::Legacy
-            if !local_snapshot_missing =>
+            if !local_snapshot_missing && local_pin_matches =>
         {
             SuspendRestoreDecision::UseLocal
         }
         // The planner threaded a specific remote backup URI: stage that URI.
         _ if selected_storage_uri => {
-            SuspendRestoreDecision::StageRemote(RestoreSourceSelection::RemoteUriSelected)
+            SuspendRestoreDecision::StageRemote(RestoreSourceSelection::UriSelected)
+        }
+        // The caller pinned an artifact that this node's SQLite row does not
+        // hold (whether the stale checkpoint files are still present or were
+        // already cleared before an interrupted in-place restage). Distinct
+        // from `LocalFilesMissing` so an existing `instance/rootfs.ext4` from
+        // the stale checkpoint is replaced by staging rather than refused as
+        // missing-snapshot corruption.
+        SuspendRestorePlacement::SourceNode | SuspendRestorePlacement::Legacy
+            if !local_pin_matches =>
+        {
+            SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalArtifactMismatch)
         }
         // Local bytes are unusable on this node and no URI was threaded into the
         // request. Resolve the sandbox's latest ready backup from cluster-api at
         // stage time rather than failing here; a sandbox with no registered
         // ready snapshot fails downstream as SnapshotNotRegistered.
-        _ => SuspendRestoreDecision::StageRemote(RestoreSourceSelection::RemoteLocalFilesMissing),
+        _ => SuspendRestoreDecision::StageRemote(RestoreSourceSelection::LocalFilesMissing),
     }
 }
 
 impl RestoreSourceSelection {
     const fn reason_tag(self) -> &'static str {
         match self {
-            Self::RemoteLocalFilesMissing => "local_files_missing",
-            Self::RemoteUriSelected => "remote_uri_selected",
+            Self::LocalFilesMissing => "local_files_missing",
+            Self::IncompleteRestage => "incomplete_restage",
+            Self::LocalArtifactMismatch => "local_artifact_mismatch",
+            Self::UriSelected => "remote_uri_selected",
         }
     }
 }
@@ -1043,7 +1078,11 @@ fn transition_restored_sandbox(
     target: CrossNodeRestoreTarget,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
     match target {
-        CrossNodeRestoreTarget::SuspendedCheckpoint | CrossNodeRestoreTarget::UpgradeCheckpoint => {
+        CrossNodeRestoreTarget::SuspendedCheckpoint { expected } => {
+            crate::snapshot_restore::validate_suspended_restore_pin(meta, expected)?;
+            transition_restored_sandbox_to_suspended(conn, canonical_id, meta)
+        }
+        CrossNodeRestoreTarget::UpgradeCheckpoint => {
             transition_restored_sandbox_to_suspended(conn, canonical_id, meta)
         }
         CrossNodeRestoreTarget::StoppedDiskArtifact { expected } => {
@@ -1202,8 +1241,9 @@ impl SandboxManagerService {
             }),
             restore_artifact_as_new: None,
             // Orphan recovery re-adopts a suspended sandbox's own full
-            // checkpoint; it never carries a disk artifact.
-            target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+            // checkpoint; `validate_quarantine_recovery_artifact_identity`
+            // pins the recovery plan's artifact identity directly.
+            target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
             // A busy staging tree is per-sandbox contention, not node-wide I/O, so
             // this attempt gives up after a short bounded wait and releases the sole
             // orphan-restore permit rather than holding it for the operation
@@ -1378,7 +1418,8 @@ impl SandboxManagerService {
         request: CrossNodeRestoreRequest<'_>,
     ) -> Result<Option<CrossNodeRestoreProvenance>, crate::snapshot_restore::RestoreError> {
         use crate::snapshot_restore::{
-            RestoreError, exchange_remote_restore_metadata, publish_remote_restore_metadata,
+            RestoreError, clear_in_place_restage_incomplete, exchange_remote_restore_metadata,
+            publish_in_place_runtime_staging, publish_remote_restore_metadata,
             reclaimable_published_remote_restore_source,
             reclaimable_published_remote_restore_source_at, recover_published_remote_restore,
             restore_pull_metadata_from_uri_as_new, restore_pull_metadata_from_uri_as_new_in_place,
@@ -1879,14 +1920,20 @@ impl SandboxManagerService {
                 &restore_artifact_as_new.target_owner,
             )?;
         }
-        if let CrossNodeRestoreTarget::StoppedDiskArtifact { expected } = target {
-            // The same check the finalize runs, hoisted ahead of the rootfs
-            // transfer: the sidecar is already on disk here, and refusing a
-            // wrongly-selected artifact now costs one metadata object instead
-            // of a multi-gigabyte pull. Nothing is rebound and no identity is
-            // reassigned — `restore_pull_metadata_from_source` already pinned
-            // the staged metadata to this same sandbox id.
-            stopped_materialization_pin(&staged.meta, expected)?;
+        match target {
+            CrossNodeRestoreTarget::StoppedDiskArtifact { expected } => {
+                // The same check the finalize runs, hoisted ahead of the rootfs
+                // transfer: the sidecar is already on disk here, and refusing a
+                // wrongly-selected artifact now costs one metadata object instead
+                // of a multi-gigabyte pull. Nothing is rebound and no identity is
+                // reassigned — `restore_pull_metadata_from_source` already pinned
+                // the staged metadata to this same sandbox id.
+                stopped_materialization_pin(&staged.meta, expected)?;
+            }
+            CrossNodeRestoreTarget::SuspendedCheckpoint { expected } => {
+                crate::snapshot_restore::validate_suspended_restore_pin(&staged.meta, expected)?;
+            }
+            CrossNodeRestoreTarget::UpgradeCheckpoint => {}
         }
         let restore_source: pplx_space_artifact_model::ExactStorageUri = staged
             .storage_uri
@@ -2000,7 +2047,7 @@ impl SandboxManagerService {
                 CrossNodeRestoreTarget::StoppedDiskArtifact { .. } => {
                     crate::snapshot_restore::InstanceRequirement::Snapshottable
                 }
-                CrossNodeRestoreTarget::SuspendedCheckpoint
+                CrossNodeRestoreTarget::SuspendedCheckpoint { .. }
                 | CrossNodeRestoreTarget::UpgradeCheckpoint => {
                     crate::snapshot_restore::InstanceRequirement::Bootable
                 }
@@ -2200,13 +2247,22 @@ impl SandboxManagerService {
         let publish_result = if exchanged_canonical_scope.is_some() {
             Ok(())
         } else {
-            (|| {
+            async {
+                let had_in_place_staging = staged.has_in_place_runtime_staging();
+                if had_in_place_staging {
+                    publish_in_place_runtime_staging(&staged).await?;
+                }
                 if restore_artifact_as_new.is_some() {
                     publish_rebound_artifact_snapshot_metadata(&staged.meta, &staged.snapshot_dir)?;
                     publish_rebound_sandbox_artifact_metadata(&staged.meta, &staged.sandbox_dir)?;
                 }
-                publish_remote_restore_metadata(&mut staged, sandbox_id)
-            })()
+                publish_remote_restore_metadata(&mut staged, sandbox_id)?;
+                if had_in_place_staging {
+                    clear_in_place_restage_incomplete(&staged.snapshot_dir)?;
+                }
+                Ok::<(), RestoreError>(())
+            }
+            .await
         };
         drop(canonical_reclaim_fence);
         if let Err(error) = publish_result {

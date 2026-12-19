@@ -348,6 +348,11 @@ pub(super) async fn require_artifact_backup_files(
     policy: BackupFilesPolicy,
 ) -> Result<(), Status> {
     use crate::retained_source::BtrfsSendRootfsPresence;
+    if crate::snapshot_restore::in_place_restage_incomplete(std::path::Path::new(local_path)) {
+        return Err(Status::failed_precondition(format!(
+            "cannot publish suspend snapshot at {local_path}: in-place remote restage is incomplete"
+        )));
+    }
     let mut files = crate::snapshot_upload::artifact_files_for_kind(kind, format);
     {
         let sidecar = std::path::Path::new(local_path)

@@ -202,6 +202,10 @@ pub const EGRESS_FORWARD_RULES_HEALTH_SERVICE: &str =
 /// UNSUPPORTED.
 pub const EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.egress-forward-rules-policies.v1";
+/// Start and Wake accept `expected_local_artifact_id` on `checkpoint = "suspend"`
+/// and verify the restored or staged checkpoint's local artifact pin against it.
+pub const SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE: &str =
+    "space.sandbox-manager.capability.suspend-restore-artifact-pin.v1";
 
 pub fn restart_retry_on_successor_status(message: impl Into<String>) -> tonic::Status {
     mark_restart_retry_on_successor(tonic::Status::unavailable(message))

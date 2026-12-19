@@ -146,6 +146,8 @@ fn quarantine_recovery_no_progress_reason(
         // operator somewhere the metric could not have come from.
         | crate::snapshot_restore::RestoreError::StoppedMaterializationArtifactUnsuitable { .. }
         | crate::snapshot_restore::RestoreError::StoppedMaterializationArtifactMismatch { .. }
+        | crate::snapshot_restore::RestoreError::SuspendedRestoreArtifactMismatch { .. }
+        | crate::snapshot_restore::RestoreError::SuspendedRestoreArtifactUnsuitable { .. }
         | crate::snapshot_restore::RestoreError::MissingSandboxOwnershipMetadata => {
             crate::db::QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch
         }

@@ -628,6 +628,27 @@ async fn artifact_backup_file_proof_distinguishes_absence_from_io_failure() {
     )
     .await
     .unwrap();
+    let restage_marker = directory.path().join(".restage-in-progress");
+    std::fs::write(&restage_marker, b"in-progress\n").unwrap();
+    for policy in [
+        super::artifact_backup::BackupFilesPolicy::Backup {
+            full_current_instance: true,
+        },
+        super::artifact_backup::BackupFilesPolicy::Reupload,
+    ] {
+        let incomplete = require_artifact_backup_files(
+            &inspector,
+            sandbox_id,
+            path,
+            ArtifactKind::Full,
+            format,
+            policy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(incomplete.code(), tonic::Code::FailedPrecondition);
+    }
+    std::fs::remove_file(&restage_marker).unwrap();
     let first = directory.path().join(files[0].local_name);
     std::fs::remove_file(&first).unwrap();
     for full_current in [false, true] {

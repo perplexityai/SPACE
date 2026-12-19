@@ -136,7 +136,7 @@ impl Preparation {
             self.artifact,
             &canonical.join("snapshot").to_string_lossy(),
             match target {
-                CrossNodeRestoreTarget::SuspendedCheckpoint => {
+                CrossNodeRestoreTarget::SuspendedCheckpoint { .. } => {
                     db::CheckpointTransfer::ForActivation(&self.scope)
                 }
                 CrossNodeRestoreTarget::UpgradeCheckpoint => {
