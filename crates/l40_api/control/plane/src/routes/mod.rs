@@ -77,6 +77,9 @@ pub struct AppState {
     /// External console identity; `None` keeps password sessions. See
     /// [`crate::external_console`] and [`Self::session_user`].
     pub external_console: Option<crate::external_console::ExternalConsole>,
+    /// Swappable volume store seam; `None` omits `POST /v1/volumes` at router
+    /// construction so the route is completely unmounted.
+    pub volume_store: Option<std::sync::Arc<dyn public::volumes::VolumeStore>>,
     pub data_plane_base_url: String,
     /// Relays a new command's event stream from `POST .../commands` when the
     /// caller accepts `text/event-stream`; `None` keeps the JSON-only answer.
@@ -399,6 +402,7 @@ impl AppState {
             template_build_state,
             federated_identity,
             external_console: None,
+            volume_store: None,
             data_plane_base_url,
             command_stream,
             feature_flags,

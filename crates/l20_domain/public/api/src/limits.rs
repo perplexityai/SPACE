@@ -56,6 +56,9 @@ pub const MIN_SANDBOX_DISK_MIB: u32 = 1;
 /// Largest writable disk a sandbox can request.
 pub const MAX_SANDBOX_DISK_MIB: u32 = (MAX_SANDBOX_ROOTFS_BYTES / (1024 * 1024)) as u32;
 
+/// Largest volume a native create request can ask for (512 GiB).
+pub const MAX_VOLUME_MIB: u64 = 512 * 1024;
+
 /// Maximum byte length of a native `Idempotency-Key` header, which the API
 /// checks with `IdempotencyKey::parse_header`.
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize =

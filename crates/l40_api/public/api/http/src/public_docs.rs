@@ -380,6 +380,7 @@ pub fn public_openapi_value() -> Value {
     insert_sandbox_lifecycle_paths(paths, &idempotency_key_parameter);
     insert_process_paths(paths);
     insert_snapshot_paths(paths);
+    insert_volume_paths(paths, &idempotency_key_parameter);
     insert_port_paths(paths, &idempotency_key_parameter);
     insert_file_mutation_paths(paths, &idempotency_key_parameter);
     insert_path_parameters(&mut spec);
@@ -561,6 +562,80 @@ fn insert_port_paths(paths: &mut Map<String, Value>, idempotency_key_parameter: 
                 "responses": {
                     "200": { "description": "Port exposure intent" },
                     "404": { "description": "Sandbox not found" }
+                }
+            }
+        }),
+    );
+}
+
+fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter: &Value) {
+    let volume = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "created_by", "limit_mib", "lifetime", "state",
+                     "failure_reason", "latest_operation_id", "created_at", "attachments"],
+        "properties": {
+            "id": { "type": "string" },
+            "created_by": { "type": ["string", "null"] },
+            "limit_mib": { "type": "integer", "minimum": 1 },
+            "lifetime": { "const": "sandbox" },
+            "state": { "enum": ["available", "attaching", "attached", "failed_bound"] },
+            "failure_reason": { "enum": ["device_attach_failed", "mount_failed", "attach_outcome_unknown", null] },
+            "latest_operation_id": { "type": ["string", "null"] },
+            "created_at": { "type": "string", "format": "date-time" },
+            "attachments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sandbox_id", "path", "subpath", "access", "operation_id"],
+                    "properties": {
+                        "sandbox_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "subpath": { "type": ["string", "null"] },
+                        "access": { "const": "write" },
+                        "operation_id": { "type": "string" }
+                    }
+                }
+            }
+        }
+    });
+    paths.insert(
+        "/volumes".to_string(),
+        json!({
+            "post": {
+                "summary": "Create a volume",
+                "parameters": [idempotency_key_parameter.clone()],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["limit_mib"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "limit_mib": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": pplx_space_public_api::limits::MAX_VOLUME_MIB
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "201": {
+                        "description": "Volume created",
+                        "content": { "application/json": { "schema": volume } }
+                    },
+                    "400": { "description": "Invalid request" },
+                    "401": { "description": "Unauthorized" },
+                    "403": { "description": "Owner assertion rejected" },
+                    "409": { "description": "Idempotency conflict" },
+                    "422": { "description": "Invalid request body" },
+                    "503": { "description": "Service unavailable" }
                 }
             }
         }),

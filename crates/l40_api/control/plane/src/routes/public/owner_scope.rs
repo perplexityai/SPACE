@@ -111,10 +111,8 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         .transpose()?;
     if owner.is_none()
         && parts.method == axum::http::Method::POST
-        && parts
-            .extensions
-            .get::<axum::extract::MatchedPath>()
-            .is_some_and(|path| path.as_str().ends_with("/sandboxes"))
+        && let Some(path) = parts.extensions.get::<axum::extract::MatchedPath>()
+        && (path.as_str().ends_with("/sandboxes") || path.as_str().ends_with("/volumes"))
         && !pplx_space_accounts_store::organizations::organization_has_local_owner(
             &state.pool,
             org_id,
@@ -123,7 +121,11 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         .map_err(database_error)?
     {
         return Err(PublicApiError::forbidden(
-            "federated sandbox creation requires an asserted owner and grant",
+            if path.as_str().ends_with("/volumes") {
+                "federated volume creation requires an asserted owner"
+            } else {
+                "federated sandbox creation requires an asserted owner and grant"
+            },
         ));
     }
     let Path(params) = Path::<HashMap<String, String>>::from_request_parts(&mut parts, state)
@@ -250,9 +252,11 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
             .ok_or_else(PublicApiError::internal)?;
         // Do not implicitly grant org-wide credential/admin surfaces to an
         // asserted subject. All sandbox-scoped routes were checked above.
+        // POST /volumes binds the new volume to the asserted owner and
+        // namespaces retries by subject; it grants no access to existing volumes.
         if !matches!(
             relative,
-            "/sandboxes" | "/templates" | "/templates/{template_name}"
+            "/sandboxes" | "/templates" | "/templates/{template_name}" | "/volumes"
         ) {
             return Err(PublicApiError::forbidden(
                 "operation does not support an asserted owner",
