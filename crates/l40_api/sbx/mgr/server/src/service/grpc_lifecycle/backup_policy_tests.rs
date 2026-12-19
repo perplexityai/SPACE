@@ -2021,9 +2021,8 @@ async fn a_template_manager_without_the_policy_read_is_asked_with_get_template(
         .map(|lookup| lookup.channel)
         .collect::<Vec<_>>();
     // The cached default is older than the expected one, so the check is
-    // made once more, against a new lookup, which tries the read before
-    // GetTemplate.
-    assert_eq!(channels, [PolicyRead, PolicyRead, PolicyRead, Shared]);
+    // made once more, against a new GetTemplate.
+    assert_eq!(channels, [PolicyRead, PolicyRead, Shared]);
     drain_service_tasks(&service).await;
 }
 
@@ -2082,6 +2081,69 @@ async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
         result.expect("another template's change doesn't concern this sandbox");
         assert_eq!(row.network_policy_override, None);
     }
+    drain_service_tasks(&service).await;
+}
+
+/// A newer default cached while an update waits for the sandbox's wake lock,
+/// before its notification arrives, refuses the update as aborted with the
+/// dependency marker, as the notification would.
+#[tokio::test]
+async fn a_newer_default_cached_while_an_update_waits_for_the_wake_lock() {
+    use std::time::Duration;
+    let served = Arc::new(std::sync::Mutex::new((Egress::Allow, 5)));
+    let template_manager = {
+        let served = Arc::clone(&served);
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            let (egress, generation) = *served.lock().unwrap();
+            let policy = wire_policy(egress);
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(policy),
+                    network_policy_generation: generation,
+                    network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+    };
+    let (service, id) = override_with_cached_default(Arc::new(template_manager)).await;
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    *served.lock().unwrap() = (Egress::Deny, 6);
+    let newer = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Deny),
+        6,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .require_hint("seed", &newer, true)
+        .await
+        .expect("another request reads the newer default");
+    drop(wake);
+
+    let error = clear.await.expect_err("the checked default was replaced");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
     drain_service_tasks(&service).await;
 }
 

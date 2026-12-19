@@ -315,9 +315,16 @@ impl SandboxManagerService {
                 Some((template, checked)) if template == sandbox.template => match checked {
                     Some((policy, mut changes)) => {
                         // The default changed while the update waited, so
-                        // the one it checked may be gone. As with a changed
-                        // row, the next send checks the new one.
-                        if changes.changed(&template) {
+                        // the one it checked may be gone: a notification
+                        // said so, or another lookup already cached a newer
+                        // one. As with a changed row, the next send checks
+                        // the new one.
+                        if changes.changed(&template)
+                            || self
+                                .template_network_policies
+                                .replaced(&template, &policy)
+                                .await
+                        {
                             return Err(
                                 pplx_space_sbx_mgr_client::template_policy_dependency_status(
                                     Status::aborted(
