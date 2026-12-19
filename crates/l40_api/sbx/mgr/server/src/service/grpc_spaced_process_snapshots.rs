@@ -1269,6 +1269,8 @@ impl SandboxManagerService {
         // A full rollback restages the canonical checkpoint, which a verified
         // upgrade still owes the retirement of the old runtime's checkpoint at.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
+        self.refuse_unsettled_restore_upgrade(&sandbox.id, &artifact_guard)
+            .await?;
         // A suspended sandbox's restore source is its pinned suspend artifact,
         // whose memory image was captured against the current rootfs. Below,
         // the rollback rewrites that rootfs, and for an `f-*` restart it also

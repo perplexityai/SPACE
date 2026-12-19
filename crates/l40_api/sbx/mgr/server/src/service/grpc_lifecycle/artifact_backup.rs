@@ -2,6 +2,7 @@
 //! by eviction, with their artifact-format and precondition helpers.
 
 use super::*;
+use crate::service::start::restore_upgrade_refusal::refuse_superseded_checkpoint;
 use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWriter, Producer};
 
 /// Precondition for durable artifact backup: the node must
@@ -839,11 +840,14 @@ impl SandboxManagerService {
                 {
                     (Some(SandboxState::Suspended), None) => {
                         admit_producer(&mut guard)?;
-                        let sandbox_dir =
-                            std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
-                        let local_path = canonical_suspend_snapshot_dir(&sandbox_dir)
-                            .to_string_lossy()
-                            .into_owned();
+                        let sandbox_dir = self.cache_root().join(&sandbox.id);
+                        let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+                        refuse_superseded_checkpoint(
+                            &snapshot_dir,
+                            sandbox.execution_metadata.as_ref(),
+                            || self.restore_upgrade_marked(&sandbox.id),
+                        )?;
+                        let local_path = snapshot_dir.to_string_lossy().into_owned();
                         require_artifact_backup_files(
                             self.retained_source_inspector.as_ref(),
                             &sandbox.id,
@@ -1262,6 +1266,15 @@ impl SandboxManagerService {
         // Full, the historical shape. The codec choice changes only
         // which rootfs artifact filename we require on disk
         // (`rootfs.ext4` for Full, `rootfs.btrfs-send` for BtrfsSend).
+        // Adopting the canonical checkpoint makes it the row's artifact, so a
+        // stale one an upgrade left behind must not be.
+        if sandbox.current_local_artifact_id.is_none() {
+            refuse_superseded_checkpoint(
+                std::path::Path::new(&snapshot_dir),
+                sandbox.execution_metadata.as_ref(),
+                || self.restore_upgrade_marked(&sandbox.id),
+            )?;
+        }
         let reupload_format = reupload_format_from_sidecar(&snapshot_dir)?;
         // Exactly the VM artifacts `submit_suspend_snapshot` reads off disk;
         // `snapshot.json` is regenerated at submit time and stays out of it.

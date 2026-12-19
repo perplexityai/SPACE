@@ -83,7 +83,9 @@ use tracing::Instrument;
 use crate::metrics::sandbox::memory_clamp::{MemoryClampCap, MemoryClampOperation};
 
 mod restore_staging;
+mod restore_upgrade;
 mod restore_upgrade_failure;
+pub(super) mod restore_upgrade_refusal;
 
 #[cfg(test)]
 pub(super) use restore_staging::finish_in_place_restore;
@@ -130,6 +132,14 @@ struct StartSandboxContext {
     /// Set only by the runtime upgrade operation, never from the wire: this
     /// cold boot is that upgrade's, and may pass its activation fence.
     runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
+    /// Set only inside sandbox-manager, never from a wire field: this
+    /// suspended restore cold-boots its checkpoint's disk under a newer
+    /// environment instead of loading its memory.
+    #[expect(
+        dead_code,
+        reason = "the restore intent decode sets it in a later change"
+    )]
+    restore_upgrade: Option<restore_upgrade::RestoreUpgradeTarget>,
     /// Set only by the runtime upgrade operation, never from the wire; see
     /// [`StartAdmission::expected_node_execution`].
     expected_node_execution: Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
@@ -466,6 +476,7 @@ impl StartSandboxContext {
             restore_artifact_as_new,
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
             runtime_upgrade: None,
+            restore_upgrade: None,
             expected_node_execution: None,
         })
     }
@@ -1159,13 +1170,15 @@ impl SandboxManagerService {
                 if lookup.sandbox.state.is_unowned(SandboxState::Restoring) =>
             {
                 let sandbox_id = lookup.sandbox.id.clone();
-                let _artifact_guard = wait_for_activation_admission(
+                let artifact_guard = wait_for_activation_admission(
                     &sandbox_id,
                     self.write_gate
                         .lock(&sandbox_id, DrainCompatible::StageResume),
                 )
                 .await?;
                 self.refuse_unretired_runtime_upgrade(&sandbox_id)?;
+                self.refuse_unsettled_restore_upgrade(&sandbox_id, &artifact_guard)
+                    .await?;
                 let staging_lock = self.auto_lifecycle.staging_lock(&sandbox_id);
                 if staging_lock.try_lock().is_err() {
                     return Err(Status::unavailable(format!(
@@ -1302,22 +1315,23 @@ impl SandboxManagerService {
                 SandboxStartExecutionPath::CheckpointRestore.as_str(),
             );
         }
-        let mut artifact_guard = Some(
-            start_stage(
-                "restore.artifact_lock_wait",
+        let held = start_stage(
+            "restore.artifact_lock_wait",
+            &sandbox.id,
+            wait_for_activation_admission(
                 &sandbox.id,
-                wait_for_activation_admission(
-                    &sandbox.id,
-                    self.write_gate
-                        .lock_for_activation(&sandbox.id, ActivationAdmissionKind::Restore),
-                ),
-            )
-            .await?,
-        );
+                self.write_gate
+                    .lock_for_activation(&sandbox.id, ActivationAdmissionKind::Restore),
+            ),
+        )
+        .await?;
         // Adoption and remote staging below write the checkpoint before the
         // activation claim, and a retiring upgrade's checkpoint may be stale; a
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
+        self.refuse_unsettled_restore_upgrade(&sandbox.id, &held)
+            .await?;
+        let mut artifact_guard = Some(held);
         let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
         let mut remote_stage_completed = false;
 
@@ -1492,10 +1506,15 @@ impl SandboxManagerService {
         )
         .await?;
 
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+        let sandbox_dir = self.cache_root().join(&sandbox.id);
         let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let local_vmstate = local_snapshot_dir.join("vmstate");
         if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
+            restore_upgrade_refusal::refuse_superseded_checkpoint(
+                &local_snapshot_dir,
+                sandbox.execution_metadata.as_ref(),
+                || self.restore_upgrade_marked(&sandbox.id),
+            )?;
             let local_artifact_id = LocalArtifactId::new();
             let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
             self.local_artifacts
@@ -1702,6 +1721,8 @@ impl SandboxManagerService {
         )
         .await?;
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
+        self.refuse_unsettled_restore_upgrade(&sandbox.id, &artifact_guard)
+            .await?;
         // The staging below moves a stopped row onto a restaged checkpoint
         // before the restore's activation admission. A sealed node refuses
         // that activation, so it refuses the warm start here, under the
@@ -2115,6 +2136,10 @@ impl SandboxManagerService {
         {
             return Ok(response);
         }
+        // Every cold boot claims below, and a leftover upgrade disk may be
+        // under `instance/`.
+        self.refuse_unsettled_restore_upgrade_unlocked(&sandbox.id)
+            .await?;
         span.record(
             "start_execution_path",
             SandboxStartExecutionPath::FreshCold.as_str(),

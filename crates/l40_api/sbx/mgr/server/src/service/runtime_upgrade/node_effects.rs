@@ -27,12 +27,13 @@ use crate::service::suspend_snapshot_publication::{
 use crate::service::tail_support::{
     RuntimeArtifactReadError, checkpoint_execution_metadata, sandbox_execution_metadata_in,
 };
-use crate::service::write_gate::{DrainCompatible, LockedWriter};
+use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, LockedWriter};
 use crate::state::SandboxState;
 
-/// How long retirement, and a failed upgrade's restore of a suspended
-/// sandbox's disk, wait for a restore or publication holding the
-/// sandbox's artifacts, so one busy sandbox can't stall the recovery loop.
+/// How long retirement, a failed upgrade's restore of a suspended
+/// sandbox's disk, and the restore-upgrade settlement before it wait for a
+/// restore or publication holding the sandbox's artifacts, so one busy
+/// sandbox can't stall the recovery loop.
 const ARTIFACT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct NodeRuntimeUpgradeEffects {
@@ -231,6 +232,20 @@ impl NodeRuntimeUpgradeEffects {
             .map_err(|error| Status::internal(format!("retire checkpoint {artifact}: {error}")))?;
         Ok(staged.map(std::path::PathBuf::from))
     }
+}
+
+/// A restore upgrade settlement, bounded like the rollback's own lock wait.
+/// Every step it may cut short is inspected again by the retry.
+async fn settled_in_time(
+    settlement: impl std::future::Future<Output = Result<(), Status>>,
+) -> Result<(), Status> {
+    tokio::time::timeout(ARTIFACT_LOCK_WAIT, settlement)
+        .await
+        .map_err(|_| {
+            Status::unavailable(
+                "the sandbox's restore upgrade attempt disk isn't settled in time; retry later",
+            )
+        })?
 }
 
 #[tonic::async_trait]
@@ -502,13 +517,39 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
 
     /// Snapshot rollback and checkpoint publication take the artifact
     /// lock before they touch the instance or the checkpoint.
-    async fn exclude_disk_mutations(&self, sandbox_id: &str) -> Result<Box<dyn Send>, Status> {
+    async fn exclude_disk_mutations(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Box<dyn std::any::Any + Send + Sync>, Status> {
         Ok(Box::new(
             self.service
                 .write_gate
                 .lock_for_write(sandbox_id, LockedWriter::RuntimeUpgrade)
                 .await?,
         ))
+    }
+
+    async fn refuse_unsettled_restore_upgrade_excluded(
+        &self,
+        sandbox_id: &str,
+        exclusion: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<(), Status> {
+        let artifact_lock = exclusion
+            .downcast_ref::<ArtifactWriteGuard>()
+            .ok_or_else(|| Status::internal("the disk exclusion isn't an artifact lock"))?;
+        settled_in_time(
+            self.service
+                .refuse_unsettled_restore_upgrade(sandbox_id, artifact_lock),
+        )
+        .await
+    }
+
+    async fn refuse_unsettled_restore_upgrade(&self, sandbox_id: &str) -> Result<(), Status> {
+        settled_in_time(
+            self.service
+                .refuse_unsettled_restore_upgrade_unlocked(sandbox_id),
+        )
+        .await
     }
 
     async fn exclude_disk_mutations_to_restore(
