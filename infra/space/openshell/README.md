@@ -185,7 +185,7 @@ The output names `space` as the compute driver and lists the capabilities it
 negotiated.
 
 With that port-forward running, the stock Kind chart defaults and a
-`SPACE_API_TOKEN` for the same local organization, run the manual SDK check
+`SPACE_API_TOKEN` for the same local organization, run a manual SDK scenario
 from the repository root:
 
 ```bash
@@ -194,5 +194,11 @@ SPACE_SMOKE_API_SURFACE=native KIND_CLUSTER=space-local SKIP_BOOTSTRAP=1 \
   python -m space_smoke run native.openshell_lifecycle
 ```
 
-This checks default and explicit creates, get, list, the native binding and
-deletion. It waits for native `running`, not OpenShell readiness.
+Replace the scenario name in the command to run each check independently:
+
+| Scenario | What it verifies |
+| --- | --- |
+| `native.openshell_lifecycle` | Default and explicit creates, get/list, native bindings, and removal from both APIs. Native `running` does not imply policy readiness. |
+| `native.openshell_admission` | Invalid or unapproved templates and caller driver configuration leave no binding in either inventory. |
+| `native.openshell_name_reuse` | A duplicate live name fails without replacing the original. After deletion, a repeated delete with `allow_missing` succeeds and the name gets fresh IDs on reuse. |
+| `native.openshell_isolation` | Two live sandboxes appear exactly once across one-item pages. Deleting one preserves the other's running VM and binding. Requires two free slots. |
