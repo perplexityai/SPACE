@@ -5,7 +5,9 @@ use futures_util::{StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Node;
 use kube::Client;
 use kube::api::{Api, WatchEvent, WatchParams};
-use pplx_space_sandbox_pod::SANDBOX_NETWORK_SLOTS_RESOURCE;
+use pplx_space_sandbox_pod::{
+    SANDBOX_MEMORY_MIB_RESOURCE, SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_VCPU_RESOURCE,
+};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +32,16 @@ pub struct NodeMetadata {
     /// resource has never been advertised. Used by the network-slot capacity
     /// reconciler to skip no-op status patches.
     pub network_slots_capacity: Option<String>,
+    /// Current advertised sandbox vCPU and memory capacity, likewise.
+    pub sandbox_capacity: AdvertisedSandboxCapacity,
+}
+
+/// The `space.pplx.net/sandbox-vcpu` and `space.pplx.net/sandbox-memory-mib`
+/// quantities on a Node's `status.capacity`; `None` where absent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AdvertisedSandboxCapacity {
+    pub vcpu: Option<String>,
+    pub memory_mib: Option<String>,
 }
 
 #[derive(Clone)]
@@ -111,17 +123,26 @@ async fn watch_node_metadata_once(
 
         match event {
             WatchEvent::Added(node) | WatchEvent::Modified(node) => {
-                let network_slots_capacity = node
+                let capacity = node
                     .status
                     .as_ref()
-                    .and_then(|status| status.capacity.as_ref())
-                    .and_then(|capacity| capacity.get(SANDBOX_NETWORK_SLOTS_RESOURCE))
-                    .map(|quantity| quantity.0.clone());
+                    .and_then(|status| status.capacity.as_ref());
+                let quantity = |resource: &str| {
+                    capacity
+                        .and_then(|capacity| capacity.get(resource))
+                        .map(|quantity| quantity.0.clone())
+                };
+                let network_slots_capacity = quantity(SANDBOX_NETWORK_SLOTS_RESOURCE);
+                let sandbox_capacity = AdvertisedSandboxCapacity {
+                    vcpu: quantity(SANDBOX_VCPU_RESOURCE),
+                    memory_mib: quantity(SANDBOX_MEMORY_MIB_RESOURCE),
+                };
                 let _ = tx.send(Some(NodeMetadata {
                     resource_version: node.metadata.resource_version.unwrap_or_default(),
                     labels: node.metadata.labels.unwrap_or_default(),
                     annotations: node.metadata.annotations.unwrap_or_default(),
                     network_slots_capacity,
+                    sandbox_capacity,
                 }));
             }
             WatchEvent::Deleted(_) => {

@@ -61,6 +61,7 @@ fn metadata(labels: &[(&str, &str)]) -> node_watch::NodeMetadata {
             .collect(),
         annotations: BTreeMap::new(),
         network_slots_capacity: None,
+        sandbox_capacity: Default::default(),
     }
 }
 

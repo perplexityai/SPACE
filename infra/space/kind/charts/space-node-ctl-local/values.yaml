@@ -83,6 +83,10 @@ nodeFence:
   # the status freeze at all, because node-ctl never writes it and it is the
   # value the scheduler and the substrate actually read.
   allowedStatusResourceKeys:
-    # SANDBOX_NETWORK_SLOTS_RESOURCE. The only extended resource node-ctl
-    # advertises, and the only Node status write from this identity at all.
+    # SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_VCPU_RESOURCE and
+    # SANDBOX_MEMORY_MIB_RESOURCE: the extended resources node-ctl advertises
+    # (the last two only with SPACE_NODECTL_ADVERTISE_SANDBOX_RESOURCE_CAPACITY),
+    # and the only Node status writes from this identity at all.
     - space.pplx.net/network-slots
+    - space.pplx.net/sandbox-vcpu
+    - space.pplx.net/sandbox-memory-mib

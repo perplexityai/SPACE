@@ -20,8 +20,9 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch", "patch"]
-  # Advertise the space.pplx.net/network-slots extended resource on the Node's
-  # status.capacity so the scheduler accounts for node-manager network slots.
+  # Advertise node-ctl's extended resources (network-slots, and optionally
+  # sandbox-vcpu and sandbox-memory-mib) on the Node's status.capacity so the
+  # scheduler accounts for node-manager network slots and sandbox capacity.
   - apiGroups: [""]
     resources: ["nodes/status"]
     verbs: ["get", "patch"]

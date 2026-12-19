@@ -176,6 +176,24 @@ impl MemoryAdmissionConfig {
         Ok(())
     }
 
+    /// The node's total capacity for sandbox memory in MiB: `MemTotal` less
+    /// the reserve admission always keeps free. It ignores what is in use, so
+    /// it stays put as sandboxes come and go; a scheduler that subtracts its
+    /// own placements from it (as Kubernetes does for extended resources)
+    /// wants exactly that. Capped at `max_configured_memory_mib` when set, so
+    /// the scheduler never places more than admission would accept.
+    /// Placement only; never an admission decision.
+    pub(crate) async fn sandbox_memory_capacity_mib(
+        self,
+        sources: &MemoryAdmissionSources,
+    ) -> Result<u64, NodeMemoryCapacityError> {
+        let memory = read_node_memory_snapshot_from(&sources.meminfo_path).await?;
+        let capacity_mib = memory.total_mib.saturating_sub(self.reserve_mib);
+        Ok(self
+            .max_configured_memory_mib
+            .map_or(capacity_mib, |bound_mib| capacity_mib.min(bound_mib)))
+    }
+
     fn check_measured_capacity(
         self,
         sandbox_cgroup_memory_mib: u64,

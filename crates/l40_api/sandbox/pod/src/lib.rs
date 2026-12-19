@@ -174,6 +174,19 @@ pub const KUEUE_QUEUE_NAME_LABEL: &str = "kueue.x-k8s.io/queue-name";
 /// Kueue workload priority class pod label (`kueue.x-k8s.io/priority-class`).
 pub const KUEUE_PRIORITY_CLASS_LABEL: &str = "kueue.x-k8s.io/priority-class";
 
+/// Extended resource for the configured vCPUs of a node's sandboxes. With
+/// [`SANDBOX_POD_RESOURCE_REQUESTS_ENV`] on, a sandbox pod requests its vCPUs
+/// of it; with `SPACE_NODECTL_ADVERTISE_SANDBOX_RESOURCE_CAPACITY` on, the
+/// node-local controller advertises the node's total, vCPU admission's bound.
+pub const SANDBOX_VCPU_RESOURCE: &str = "space.pplx.net/sandbox-vcpu";
+
+/// Extended resource for the cgroup memory of a node's sandboxes, in MiB:
+/// guest RAM plus the per-VM headroom (see
+/// [`pplx_space_sandbox_model::sandbox_cgroup_memory_mib_for_guest`]), the unit
+/// node-manager reserves and memory admission's bound counts. Requested and
+/// advertised under the same switches as [`SANDBOX_VCPU_RESOURCE`].
+pub const SANDBOX_MEMORY_MIB_RESOURCE: &str = "space.pplx.net/sandbox-memory-mib";
+
 /// Node label carrying the node's [`HostCpu`](pplx_space_execution_spec::HostCpu) identity,
 /// published by the node-local controller from `/proc/cpuinfo`.
 ///
@@ -288,6 +301,24 @@ pub const DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN: bool = false;
 /// node-affinity term for nodes not labelled [`NODE_SERVICES_NOT_READY_VALUE`]).
 /// Off by default; `SPACE_SANDBOX_NODE_SERVICES_READY_AFFINITY` enables it.
 pub const DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY: bool = false;
+/// Sandbox pods request (and limit) their vCPUs and memory as
+/// [`SANDBOX_VCPU_RESOURCE`] and [`SANDBOX_MEMORY_MIB_RESOURCE`]. Off by
+/// default; turn it on only once every worker Node advertises both, since
+/// kube-scheduler can't place a pod requesting a resource no Node offers.
+pub const SANDBOX_POD_RESOURCE_REQUESTS_ENV: &str = "SPACE_SANDBOX_POD_RESOURCE_REQUESTS";
+pub const DEFAULT_SANDBOX_POD_RESOURCE_REQUESTS: bool = false;
+/// The shape requested for a sandbox that names none, node-manager's own
+/// launch default (`DEFAULT_VCPU_COUNT` and the default guest memory). The
+/// pod requests this guest memory's cgroup memory.
+pub const DEFAULT_SANDBOX_POD_REQUEST_VCPU: u32 = 2;
+pub const DEFAULT_SANDBOX_POD_REQUEST_MEMORY_MIB: u32 = 8 * 1024;
+/// Headroom scaling the pod's memory request assumes: one more MiB of
+/// headroom per this many MiB of guest RAM. Set it to the worker nodes'
+/// `SPACE_NODEMGR_SANDBOX_CGROUP_MEMORY_HEADROOM_GUEST_MIB_PER_MIB`, so a pod
+/// requests the cgroup memory its node reserves; unset requests the fixed
+/// headroom only.
+pub const SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV: &str =
+    "SPACE_SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB";
 
 /// Coarse SSD-headroom tier advertised on worker nodes via
 /// [`SSD_HEADROOM_TIER_LABEL`], keyed off disk **usage**:
@@ -377,6 +408,10 @@ pub struct SandboxPodConfig<'a> {
     /// capacity never schedules onto a worker with broken node daemons. See
     /// [`DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY`].
     pub node_services_ready_affinity: bool,
+    /// See [`SANDBOX_POD_RESOURCE_REQUESTS_ENV`].
+    pub sandbox_resource_requests: bool,
+    /// See [`SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV`].
+    pub sandbox_memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
 #[derive(Debug, Clone)]
@@ -400,15 +435,36 @@ pub struct SandboxPodConfigValues {
     pub ssd_headroom_tier_affinity: bool,
     pub restore_source_node_hard_pin: bool,
     pub node_services_ready_affinity: bool,
+    pub sandbox_resource_requests: bool,
+    pub sandbox_memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
 }
 
-/// Failure parsing [`SANDBOX_NODE_SELECTOR_LABELS_ENV`] into a label map.
+/// Failure parsing [`SANDBOX_NODE_SELECTOR_LABELS_ENV`] into a label map, or
+/// another sandbox pod setting from the environment.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NodeSelectorLabelsParseError {
     #[error("node selector label entry {entry:?} must be in key=value form")]
     MissingEquals { entry: String },
     #[error("node selector label entry {entry:?} has an empty key")]
     EmptyKey { entry: String },
+    #[error("{name} must be a positive integer, got {value:?}")]
+    InvalidPositiveInteger { name: &'static str, value: String },
+}
+
+/// Parses an optional positive integer setting; unset or empty is `None`.
+fn parse_optional_positive_u64(
+    name: &'static str,
+    raw: Option<&str>,
+) -> Result<Option<std::num::NonZeroU64>, NodeSelectorLabelsParseError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<std::num::NonZeroU64>().map(Some).map_err(|_| {
+        NodeSelectorLabelsParseError::InvalidPositiveInteger {
+            name,
+            value: raw.to_string(),
+        }
+    })
 }
 
 /// Parse a comma-separated list of `key=value` node-selector labels.
@@ -479,6 +535,16 @@ impl SandboxPodConfigValues {
                 SANDBOX_NODE_SERVICES_READY_AFFINITY_ENV,
                 DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
             ),
+            sandbox_resource_requests: pplx_space_env_vars::env_flag_var(
+                SANDBOX_POD_RESOURCE_REQUESTS_ENV,
+                DEFAULT_SANDBOX_POD_RESOURCE_REQUESTS,
+            ),
+            sandbox_memory_headroom_guest_mib_per_mib: parse_optional_positive_u64(
+                SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV,
+                std::env::var(SANDBOX_POD_MEMORY_HEADROOM_GUEST_MIB_PER_MIB_ENV)
+                    .ok()
+                    .as_deref(),
+            )?,
         })
     }
 
@@ -496,6 +562,9 @@ impl SandboxPodConfigValues {
             ssd_headroom_tier_affinity: self.ssd_headroom_tier_affinity,
             restore_source_node_hard_pin: self.restore_source_node_hard_pin,
             node_services_ready_affinity: self.node_services_ready_affinity,
+            sandbox_resource_requests: self.sandbox_resource_requests,
+            sandbox_memory_headroom_guest_mib_per_mib: self
+                .sandbox_memory_headroom_guest_mib_per_mib,
         }
     }
 }
@@ -515,6 +584,8 @@ impl Default for SandboxPodConfigValues {
             ssd_headroom_tier_affinity: DEFAULT_SANDBOX_SSD_HEADROOM_TIER_AFFINITY,
             restore_source_node_hard_pin: DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN,
             node_services_ready_affinity: DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY,
+            sandbox_resource_requests: DEFAULT_SANDBOX_POD_RESOURCE_REQUESTS,
+            sandbox_memory_headroom_guest_mib_per_mib: None,
         }
     }
 }
@@ -1814,7 +1885,16 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
                 image: Some(config.sandbox_image.to_string()),
                 image_pull_policy: Some("IfNotPresent".to_string()),
                 env: (!env_vars.is_empty()).then_some(env_vars),
-                resources: Some(sandbox_container_resources(active_gpu)),
+                resources: Some(sandbox_container_resources(
+                    active_gpu,
+                    config.sandbox_resource_requests.then(|| {
+                        requested_sandbox_shape(
+                            runtime.as_ref(),
+                            pool.as_ref(),
+                            config.sandbox_memory_headroom_guest_mib_per_mib,
+                        )
+                    }),
+                )),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1825,10 +1905,15 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
 
 /// Resource requirements pinning every sandbox pod to exactly one node-manager
 /// network slot, plus equal `nvidia.com/gpu` requests and limits when a GPU
-/// sandbox pod spec is enabled. Request and limit are equal (extended resources
-/// must be integers and cannot be overcommitted), so kube-scheduler will only
-/// place a sandbox pod on a node whose advertised capacity satisfies both.
-fn sandbox_container_resources(gpu: Option<&SandboxGpuPodSpec>) -> ResourceRequirements {
+/// sandbox pod spec is enabled and, given a `shape`, its vCPUs and memory.
+/// Request and limit are equal (extended resources must be integers and cannot
+/// be overcommitted), so kube-scheduler will only place a sandbox pod on a node
+/// whose advertised capacity, less the requests of the pods already bound
+/// there, still holds it.
+fn sandbox_container_resources(
+    gpu: Option<&SandboxGpuPodSpec>,
+    shape: Option<(u32, u64)>,
+) -> ResourceRequirements {
     let mut resources = BTreeMap::from([(
         SANDBOX_NETWORK_SLOTS_RESOURCE.to_string(),
         Quantity("1".to_string()),
@@ -1839,11 +1924,53 @@ fn sandbox_container_resources(gpu: Option<&SandboxGpuPodSpec>) -> ResourceRequi
             Quantity(gpu.gpu_count.to_string()),
         );
     }
+    if let Some((vcpu, memory_mib)) = shape {
+        resources.insert(
+            SANDBOX_VCPU_RESOURCE.to_string(),
+            Quantity(vcpu.to_string()),
+        );
+        resources.insert(
+            SANDBOX_MEMORY_MIB_RESOURCE.to_string(),
+            Quantity(memory_mib.to_string()),
+        );
+    }
     ResourceRequirements {
         requests: Some(resources.clone()),
         limits: Some(resources),
         ..Default::default()
     }
+}
+
+/// The vCPUs the pod's sandbox runs with and the cgroup memory MiB its guest
+/// memory needs: the runtime shape, else the warm-pool slot's, with
+/// node-manager's launch default for whatever neither names. Memory is
+/// requested in cgroup MiB because that is what node-manager reserves and what
+/// the node advertises, so a node never takes pods its bound then refuses.
+///
+/// The runtime shape is the sandbox row's. A restore or fork of a sandbox
+/// whose row has no shape (a fork copies an absent source shape, a
+/// desired-state Clear stores none) runs the snapshot's captured shape, which
+/// lives in the snapshot's execution metadata rather than the row, so such a
+/// pod requests the default and can be over- or under-reserved; node-manager
+/// admission still bounds what the node runs.
+fn requested_sandbox_shape(
+    runtime: Option<&SandboxRuntimePodMetadata<'_>>,
+    pool: Option<&SandboxPoolPodMetadata>,
+    memory_headroom_guest_mib_per_mib: Option<std::num::NonZeroU64>,
+) -> (u32, u64) {
+    let vcpu = runtime
+        .and_then(|runtime| runtime.vcpu)
+        .or_else(|| pool.map(|pool| pool.vcpu.get().get()))
+        .unwrap_or(DEFAULT_SANDBOX_POD_REQUEST_VCPU);
+    let guest_memory_mib = runtime
+        .and_then(|runtime| runtime.memory_mib.map(u64::from))
+        .or_else(|| pool.map(|pool| pool.memory.as_mib_floor()))
+        .unwrap_or(u64::from(DEFAULT_SANDBOX_POD_REQUEST_MEMORY_MIB));
+    let memory_mib = pplx_space_sandbox_model::sandbox_cgroup_memory_mib_for_guest(
+        guest_memory_mib,
+        memory_headroom_guest_mib_per_mib,
+    );
+    (vcpu, memory_mib)
 }
 
 /// Kubernetes `NodeSelectorTerm.matchFields` key naming the node's own name.
