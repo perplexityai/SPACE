@@ -35,6 +35,7 @@ struct InMemoryVolumeStore {
     entries: Mutex<HashMap<ReplayKey, (RequestFingerprint, VolumeRecord)>>,
     create_calls: AtomicUsize,
     fail_next: AtomicUsize,
+    inputs: Mutex<Vec<CreateVolumeStoreInput>>,
 }
 
 impl InMemoryVolumeStore {
@@ -46,6 +47,7 @@ impl InMemoryVolumeStore {
 impl VolumeStore for InMemoryVolumeStore {
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
+        self.inputs.lock().expect("lock").push(input.clone());
         Box::pin(async move {
             let mut entries = self.entries.lock().expect("lock");
             let key = (
@@ -441,6 +443,107 @@ async fn create_volume_requires_an_asserted_owner_in_a_federated_org() -> TestDb
         "federated volume creation requires an asserted owner"
     );
     assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_volume_passes_the_authenticated_user_to_the_store() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let key = "vol-owner-user";
+    seed_key(&db, org_id, key, true).await?;
+    let key_creator: UserId =
+        sqlx::query_scalar(sql!("SELECT created_by FROM api_keys WHERE key_hash = $1"))
+            .bind(crate::auth::hash_token(key))
+            .fetch_one(&db.pool)
+            .await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+
+    // One key and one body: only the asserted owner changes between requests.
+    let upstream_org = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
+    let asserted = |subject| {
+        [
+            (FEDERATED_ORG_ID_HEADER, upstream_org),
+            (FEDERATED_USER_ID_HEADER, subject),
+        ]
+    };
+    let (local_status, _, local) = post(&app, Some(key), "owner-user", &[]).await;
+    let (first_status, _, first) = post(&app, Some(key), "owner-user", &asserted("123")).await;
+    let (second_status, _, second) = post(&app, Some(key), "owner-user", &asserted("456")).await;
+    assert_eq!(
+        (local_status, first_status, second_status),
+        (
+            StatusCode::CREATED,
+            StatusCode::CREATED,
+            StatusCode::CREATED
+        )
+    );
+
+    let mut effective = Vec::new();
+    for subject in ["123", "456"] {
+        let found = organizations::federated_organization_user(
+            &db.pool,
+            "test-issuer",
+            upstream_org,
+            subject,
+        )
+        .await?
+        .expect("federated subject was materialized");
+        assert_eq!(found.user.org_id, found.org.id);
+        effective.push((found.org.id, found.user.id));
+    }
+    let expected = [(org_id, key_creator), effective[0], effective[1]];
+    let seen: Vec<_> = store
+        .inputs
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|input| (input.org_id, input.owner_user_id))
+        .collect();
+    assert_eq!(seen, expected);
+    let users: BTreeSet<_> = expected.iter().map(|(_, user)| *user).collect();
+    assert_eq!(users.len(), 3);
+
+    // The user id is for the store only: the response does not change.
+    for (body, (_, user)) in [&local, &first, &second].into_iter().zip(expected) {
+        assert!(body.get("owner_user_id").is_none());
+        assert!(!body.to_string().contains(&user.as_uuid().to_string()));
+        assert_eq!(body.as_object().expect("volume object").len(), 9);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_volume_refuses_a_credential_without_a_user() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(Uuid::from_u128(2));
+    let key = "vol-no-user";
+    seed_key(&db, org_id, key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, _) = post(&app, Some(key), "with-user", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The key's creator leaves its organization: the key resolves no user.
+    let moved = sqlx::query(sql!(
+        "UPDATE users SET org_id = $1
+         WHERE id = (SELECT created_by FROM api_keys WHERE key_hash = $2)"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(crate::auth::hash_token(key))
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(moved.rows_affected(), 1);
+    let (status, _, error) = post(&app, Some(key), "without-user", &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error["code"], "forbidden");
+    assert_eq!(
+        error["message"],
+        "this operation requires an effective owner; a service credential cannot call it"
+    );
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.len(), 1);
     Ok(())
 }
 
