@@ -938,6 +938,60 @@ fn inventory_keeps_a_quarantined_row_without_local_evidence() {
     assert_eq!(*fenced.lock().unwrap(), vec![stale.to_string()]);
 }
 
+#[test]
+fn inventory_keeps_a_retained_failed_row_without_local_evidence() {
+    let conn = crate::db::test_conn();
+    let (retained, stale_failed) = (SandboxId::new(), SandboxId::new());
+    let retained_id = retained.to_string();
+    for id in [&retained_id, &stale_failed.to_string()] {
+        crate::service::tests::service_tests::insert_test_sandbox(&conn, id, SandboxState::Failed);
+    }
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
+        crate::db::fixture::params![
+            pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP,
+            &retained_id
+        ],
+    )
+    .unwrap();
+    let row = crate::db::get_sandbox(&conn, &retained_id)
+        .unwrap()
+        .unwrap();
+    let (cache_dir, run_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fenced = std::sync::Mutex::new(Vec::new());
+    let guards = InventoryOwnershipGuards::new(
+        |id: &str| {
+            fenced.lock().unwrap().push(id.to_string());
+            inventory_cleanup_guard_for_test(id)
+        },
+        |_: SandboxId| Some(()),
+        &inventory_execution_for_test,
+    );
+    let report = reconcile_sandbox_inventory_ids(
+        &conn,
+        SandboxInventoryPaths::new(cache_dir.path(), run_dir.path()),
+        vec![],
+        vec![],
+        vec![],
+        ReconcileSource::Test,
+        guards,
+    )
+    .unwrap();
+    assert_eq!(report.changed_ids(), vec![stale_failed]);
+    assert_eq!(*fenced.lock().unwrap(), vec![stale_failed.to_string()]);
+    assert!(
+        crate::db::get_sandbox(&conn, &retained_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        crate::db::delete_sandbox_if_inventory_witness_matches(&conn, &row).unwrap(),
+        crate::db::InventoryStaleRowMutation::Deferred(
+            crate::db::InventoryOwnershipReason::LifecycleOwned
+        )
+    );
+}
+
 /// A runtime that has exited but isn't reaped yet still has its `/proc/{pid}`
 /// entry, so its `fc.pid` link still resolves. It must read as exited: a
 /// failed capture asks exactly then, and a live verdict rolls an only copy back

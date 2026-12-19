@@ -203,27 +203,23 @@ async fn restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     assert_eq!(claim, QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy);
     let del_err = h.del(None).await.unwrap_err();
     assert_eq!(del_err.code(), Code::FailedPrecondition);
-    assert!(
-        client::is_retained_filesystem_only_copy_status(&del_err),
-        "{del_err}"
-    );
-    assert!(
-        del_err.message().contains("restore-upgrade retention hold"),
-        "{del_err}"
-    );
+    assert!(client::is_retained_filesystem_only_copy_status(&del_err));
+    assert!(del_err.message().contains("restore-upgrade retention hold"));
     let u = h.row().updated_at;
     let qe = h.evict_retained(EvictionClaim::Quarantined, Some(&u)).await;
     assert!(qe.message().contains("explicit discard delete"), "{qe}");
-    let pin = EvictionClaim::SuspendedPinned(Some(h.artifact));
-    h.evict_retained(pin, None).await;
+    h.evict_retained(EvictionClaim::SuspendedPinned(Some(h.artifact)), None)
+        .await;
 
     let (snaps, empty) = (h.snaps(), HashSet::new());
     std::fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &empty).unwrap());
     assert!(!is_unrecorded_user_snapshot(&snaps, "d-operation-other-internal", &empty).unwrap());
     assert!(has_unretired_restore_upgrade_backup(&snaps).unwrap());
-    let hold = h.svc.snapshot_drain_hold(&h.id).unwrap();
-    assert_eq!(hold, Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup));
+    assert_eq!(
+        h.svc.snapshot_drain_hold(&h.id).unwrap(),
+        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
+    );
     let bad_dir = h.cache.join("non-attempt-only");
     for bad in [
         "d-operation-restore-upgrade-",
@@ -248,9 +244,11 @@ async fn restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     intact(&backup_dir);
     h.del(Some("operator verified recovery")).await.unwrap();
     assert!(h.svc.lookup_sandbox(&h.id).is_err());
-    let sent = h.cleanups.lock().unwrap();
     assert!(
-        sent.iter()
+        h.cleanups
+            .lock()
+            .unwrap()
+            .iter()
             .any(|r| r.sandbox_id == h.id && !r.keep_filesystem)
     );
 }
@@ -389,39 +387,30 @@ async fn orphan_recovery_reclaim_guard_and_eviction_skips_artifact_io() {
     ));
     std::fs::create_dir_all(&backup_dir).unwrap();
     std::fs::write(backup_dir.join("rootfs.ext4"), DISK_BYTES).unwrap();
-    let e1 = svc
-        .run_quarantined_orphan_restore(&claimed, &plan)
-        .await
-        .unwrap_err()
-        .to_string();
+    let run_orphan = || async {
+        svc.run_quarantined_orphan_restore(&claimed, &plan)
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    let e1 = run_orphan().await;
     assert!(e1.contains("unretired restore-upgrade backup"), "{e1}");
     intact(&backup_dir);
     assert!(orphan.cleanups.lock().unwrap().is_empty());
     std::fs::remove_dir_all(&snaps).unwrap();
     std::fs::write(&snaps, b"not-a-dir").unwrap();
-    let e2 = svc
-        .run_quarantined_orphan_restore(&claimed, &plan)
-        .await
-        .unwrap_err()
-        .to_string();
+    let e2 = run_orphan().await;
     assert!(e2.contains("inspect restore-upgrade backup"), "{e2}");
     assert!(orphan.cleanups.lock().unwrap().is_empty());
-    // Marker-only orphan row (no snapshots/ directory on disk) still refuses residue removal.
     std::fs::remove_file(&snaps).unwrap();
-    orphan
-        .svc
-        .db_conn()
+    svc.db_conn()
         .unwrap()
         .execute(
             "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
             db::fixture::params![&os, client::RESTORE_UPGRADE_RETAINED_BACKUP],
         )
         .unwrap();
-    let e3 = svc
-        .run_quarantined_orphan_restore(&claimed, &plan)
-        .await
-        .unwrap_err()
-        .to_string();
+    let e3 = run_orphan().await;
     assert!(e3.contains("retained-filesystem hold"), "{e3}");
     assert!(orphan.cleanups.lock().unwrap().is_empty());
 
@@ -442,24 +431,17 @@ async fn orphan_recovery_reclaim_guard_and_eviction_skips_artifact_io() {
         Code::FailedPrecondition
     );
     std::fs::remove_dir_all(&bdir).unwrap();
-    let r = tokio::time::timeout(t, ev.svc.evict_local_sandbox(&ev.id, claim(), None)).await;
-    r.expect("must not stall").unwrap();
+    tokio::time::timeout(t, ev.svc.evict_local_sandbox(&ev.id, claim(), None))
+        .await
+        .expect("must not stall")
+        .unwrap();
 }
 
 #[tokio::test]
 async fn stop_preserves_marked_failed_runtime_and_quarantine_reason_stays_non_suspend() {
     let h = H::new();
     let (_, bdir) = h.backup(AttemptId::new());
-    h.svc
-        .db_conn()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET state = 'failed', current_local_artifact_id = NULL, \
-             current_local_artifact_kind = NULL, current_local_artifact_origin = NULL, \
-             failure_reason = ?2 WHERE id = ?1",
-            db::fixture::params![&h.id, client::RESTORE_UPGRADE_RETAINED_BACKUP],
-        )
-        .unwrap();
+    h.seed_terminal("failed", Some(client::RESTORE_UPGRADE_RETAINED_BACKUP));
     let runtime_dir = h._tmp.path().join(&h.id);
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::os::unix::fs::symlink(&h.cache, runtime_dir.join("fc.pid")).unwrap();
@@ -474,26 +456,15 @@ async fn stop_preserves_marked_failed_runtime_and_quarantine_reason_stays_non_su
         .await
         .unwrap_err();
     assert_eq!(stop_err.code(), Code::FailedPrecondition);
-    assert!(
-        client::is_retained_filesystem_only_copy_status(&stop_err),
-        "{stop_err}"
-    );
-    assert!(client::is_stop_not_admitted(&stop_err), "{stop_err}");
+    assert!(client::is_retained_filesystem_only_copy_status(&stop_err));
+    assert!(client::is_stop_not_admitted(&stop_err));
     assert!(h.cleanups.lock().unwrap().is_empty());
-    let row = h.row();
-    assert_eq!(row.state, SandboxState::Failed.into());
-    assert_eq!(
-        row.failure_reason.as_deref(),
-        Some(client::RESTORE_UPGRADE_RETAINED_BACKUP)
-    );
-    assert_eq!(row.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
+    h.assert_retained(SandboxState::Failed);
     assert!(client::is_retained_filesystem_only_copy_status(
         &h.del(None).await.unwrap_err()
     ));
     intact(&bdir);
 
-    // Row-intent quarantine completion must not classify restore-upgrade retention as a suspend
-    // snapshot publication failure, while keeping legacy suspend sentinels classified as such.
     let conn = db::test_conn();
     for (reason, expected_code) in [
         (

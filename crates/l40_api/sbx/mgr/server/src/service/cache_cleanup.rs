@@ -1047,6 +1047,7 @@ where
             .as_ref()
             .is_some_and(|sandbox_id| present_ids.contains(sandbox_id))
             || sandbox_state_may_lack_cache_root(row.state)
+            || row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
         {
             continue;
         }

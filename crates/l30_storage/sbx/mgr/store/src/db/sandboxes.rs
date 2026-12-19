@@ -1740,14 +1740,16 @@ pub fn delete_sandbox_if_inventory_witness_matches(
             ));
         }
     }
-    // A quarantine is held for operator or cluster disposition: missing local
-    // evidence is not staleness. Only an explicit disposition (cluster-deleted
-    // eviction, on-node Delete, or quarantine recovery) may release it;
-    // eviction also refuses non-platform owners such as orphan rows.
+    // A quarantine or retained filesystem hold is kept for operator or cluster
+    // disposition: missing local evidence is not staleness. Only an explicit
+    // disposition (cluster-deleted eviction, on-node Delete, or quarantine
+    // recovery) may release it; eviction also refuses non-platform owners such
+    // as orphan rows.
     if matches!(
         current.state.unowned(),
         Some(SandboxState::Stopping | SandboxState::Deleting | SandboxState::Quarantined)
-    ) {
+    ) || current.erase_safety() == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+    {
         return Ok(InventoryStaleRowMutation::Deferred(
             InventoryOwnershipReason::LifecycleOwned,
         ));

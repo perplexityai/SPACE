@@ -1386,6 +1386,7 @@ impl SandboxManagerService {
                 .into());
             }
         }
+        let mut stop_superseded_status = None;
         if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
                 .map_err(|error| {
@@ -1452,25 +1453,31 @@ impl SandboxManagerService {
                 }
             }
         } else if target_state == SandboxState::Stopping {
-            let retained_reason = crate::db::read::sandbox(&transaction, &sandbox_id_string)
-                .map_err(|error| {
-                    Status::internal(format!(
-                        "inspect retention hold during stop admission failed: {error}"
-                    ))
-                })?
-                .filter(|row| {
-                    row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
-                })
-                .map(|row| row.failure_reason);
-            if let Some(reason) = retained_reason {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    "refusing stop: retained filesystem hold would be cleared"
-                );
-                return Err(CleanupAdmissionError::retained_row(
-                    sandbox_id,
-                    reason.as_deref(),
-                ));
+            let status = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                .current_status()
+                .map_err(|e| Status::internal(format!("inspect stop lifecycle state: {e}")))?;
+            if let Some(status) = status {
+                let status = status
+                    .map_err(|e| Status::internal(format!("decode stop lifecycle state: {e}")))?;
+                stop_superseded_status = Some(status);
+                if matches!(
+                    status.unowned(),
+                    Some(SandboxState::Failed | SandboxState::Quarantined)
+                ) && let Some(row) = crate::db::read::sandbox(&transaction, &sandbox_id_string)
+                    .map_err(|e| {
+                    Status::internal(format!("inspect stop retention hold: {e}"))
+                })? && row.erase_safety()
+                    == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+                {
+                    tracing::warn!(
+                        %sandbox_id,
+                        "refusing stop: retained filesystem hold would be cleared"
+                    );
+                    return Err(CleanupAdmissionError::retained_row(
+                        sandbox_id,
+                        row.failure_reason.as_deref(),
+                    ));
+                }
             }
         }
         let current_execution_generation =
@@ -1614,13 +1621,16 @@ impl SandboxManagerService {
         } else {
             None
         };
-        let guest_flush = guest_flush.for_superseded_state(
+        let superseded_status = if target_state == SandboxState::Stopping {
+            stop_superseded_status
+        } else {
             crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .current_status()
                 .ok()
                 .flatten()
-                .and_then(Result::ok),
-        );
+                .and_then(Result::ok)
+        };
+        let guest_flush = guest_flush.for_superseded_state(superseded_status);
         match crate::db::update_state_superseding_activation_in_transaction(
             &transaction,
             &sandbox_id_string,
