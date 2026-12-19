@@ -1,11 +1,12 @@
-//! Focused tests for reader-only restore-upgrade retention recognition across
-//! protocol helpers, SQLite erase safety, cleanup/delete/discard, eviction,
-//! drain hold, and orphan recovery.
+//! Reader-only restore-upgrade retention tests: old-vs-new reader parity,
+//! eviction/drain/delete/stop guards, orphan recovery, narrow Stop decode,
+//! and single-connection CLI discard redial refusal.
 
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pplx_space_node_mgr_client::proto::{CleanupSandboxRequest, CleanupSandboxResponse};
@@ -18,15 +19,19 @@ use pplx_space_sbx_mgr_client::{
     is_retained_filesystem_only_copy_status as is_retained,
 };
 use pplx_space_snapshot_model::LocalArtifactId;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Code, Status};
 
 use crate::db::{
     self, QuarantineRecoveryNoProgressReason as NoProgress, QuarantinedEvictionClaim,
-    SUSPEND_CAPTURE_UNRESOLVED, SandboxEraseSafety as EraseSafety,
+    SUSPEND_CAPTURE_UNRESOLVED, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as LEGACY_PUBLISH,
+    SandboxEraseSafety as EraseSafety,
 };
 use crate::metrics::snapshot::RestoreStageErrorKind;
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
-use crate::proto::DeleteRequest;
+use crate::proto::sandbox_manager_server::SandboxManagerServer;
+use crate::proto::{DeleteRequest, StateRequest};
 use crate::service::activation_support::internal_request;
 use crate::service::cleanup::CleanupAdmissionError;
 use crate::service::eviction::{
@@ -97,6 +102,15 @@ impl H {
         self.svc.lookup_sandbox(&self.id).unwrap()
     }
 
+    fn set_reason(&self, id: &str, reason: &str) {
+        let c = self.svc.db_conn().unwrap();
+        c.execute(
+            "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
+            [id, reason],
+        )
+        .unwrap();
+    }
+
     fn backup(&self, attempt: AttemptId) -> (String, PathBuf) {
         let name = format!("{PREFIX}{attempt}");
         let dir = self.snaps().join(&name);
@@ -106,16 +120,19 @@ impl H {
     }
 
     fn mark_backed_up(&self) {
-        let sql = "UPDATE local_artifacts SET backup_completed_at = '2026-12-18T12:00:00Z' WHERE local_artifact_id = ?1";
-        let conn = self.svc.db_conn().unwrap();
-        conn.execute(sql, [&self.artifact.to_string()]).unwrap();
+        let c = self.svc.db_conn().unwrap();
+        c.execute(
+            "UPDATE local_artifacts SET backup_completed_at = '2026-12-18T12:00:00Z' WHERE local_artifact_id = ?1",
+            [&self.artifact.to_string()],
+        ).unwrap();
     }
 
     fn seed(&self, state: &str, reason: Option<&str>) {
-        let sql = "UPDATE sandboxes SET state = ?1, cleanup_state = NULL, failure_reason = ?2 WHERE id = ?3";
-        let conn = self.svc.db_conn().unwrap();
-        conn.execute(sql, db::fixture::params![state, reason, &self.id])
-            .unwrap();
+        let c = self.svc.db_conn().unwrap();
+        c.execute(
+            "UPDATE sandboxes SET state = ?1, cleanup_state = NULL, failure_reason = ?2 WHERE id = ?3",
+            db::fixture::params![state, reason, &self.id],
+        ).unwrap();
     }
 
     async fn del(&self, reason: Option<&str>) -> Result<(), Status> {
@@ -128,89 +145,95 @@ impl H {
         self.svc.delete(req).await.map(|_| ())
     }
 
+    async fn admit_stop(&self) -> Result<(), Status> {
+        self.svc
+            .admit_selected_cleanup(
+                self.id.parse().unwrap(),
+                db::CleanupCompletion::MarkStopped,
+                true,
+                false,
+                None,
+                false,
+            )
+            .await
+            .map(|_| ())
+            .map_err(CleanupAdmissionError::into_status)
+    }
+
     async fn evict_err(&self, claim: EvictionClaim, updated_at: Option<&str>) -> Status {
         self.svc
             .evict_local_sandbox(&self.id, claim, updated_at)
             .await
             .unwrap_err()
     }
-
-    fn corrupt_snaps(&self) {
-        let snaps = self.snaps();
-        let _ = fs::remove_dir_all(&snaps);
-        fs::create_dir_all(snaps.parent().unwrap()).unwrap();
-        fs::write(&snaps, b"not-a-directory").unwrap();
-    }
 }
 
-/// Modeled `origin/main` vs PR 1 reader parity and divergence on persisted
-/// `failure_reason` values, plus quarantine-reason classification.
+fn spawn_operator_uds(
+    svc: SandboxManagerService,
+    sock: &Path,
+    accepts: Option<Arc<AtomicUsize>>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let incoming =
+        UnixListenerStream::new(tokio::net::UnixListener::bind(sock).unwrap()).map(move |conn| {
+            if let Some(c) = &accepts {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+            conn
+        });
+    let intercepted = tonic::service::interceptor::InterceptedService::new(
+        SandboxManagerServer::new(svc),
+        |mut req: tonic::Request<()>| {
+            req.extensions_mut()
+                .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+            Ok(req)
+        },
+    );
+    let task = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(intercepted)
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = rx.await;
+            }),
+    );
+    (tx, task)
+}
+
 #[test]
 fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
-    // Freeze the two legacy sentinel literals as origin/main recognized them so
-    // this parity model detects accidental drift in either direction.
-    let origin_main_erase_safety = |state: SandboxState, reason: Option<&str>| {
-        if matches!(state, SandboxState::Quarantined | SandboxState::Failed)
-            && matches!(
-                reason,
-                Some(
-                    "suspend_publish_failed_no_artifact_runtime_gone"
-                        | "suspend_capture_unresolved"
-                )
-            )
+    let old_reader = |s: SandboxState, r: Option<&str>| {
+        if matches!(s, SandboxState::Quarantined | SandboxState::Failed)
+            && matches!(r, Some(LEGACY_PUBLISH | SUSPEND_CAPTURE_UNRESOLVED))
         {
             EraseSafety::RetainedFilesystemOnlyCopy
         } else {
             EraseSafety::Safe
         }
     };
-
-    // Both readers agree on the two legacy suspend sentinels.
-    for state in [SandboxState::Quarantined, SandboxState::Failed] {
-        for legacy in [
-            db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-            SUSPEND_CAPTURE_UNRESOLVED,
-        ] {
-            assert_eq!(
-                origin_main_erase_safety(state, Some(legacy)),
-                EraseSafety::RetainedFilesystemOnlyCopy
-            );
-            assert_eq!(
-                db::sandbox_erase_safety(state, None, Some(legacy)),
-                EraseSafety::RetainedFilesystemOnlyCopy
-            );
+    let ret = EraseSafety::RetainedFilesystemOnlyCopy;
+    let new_reader = |s, r: Option<&str>| db::sandbox_erase_safety(s, None, r);
+    for s in [SandboxState::Quarantined, SandboxState::Failed] {
+        for legacy in [LEGACY_PUBLISH, SUSPEND_CAPTURE_UNRESOLVED] {
+            assert_eq!(old_reader(s, Some(legacy)), ret);
+            assert_eq!(new_reader(s, Some(legacy)), ret);
         }
-    }
-
-    // Old reader classifies restore_upgrade_retained_backup as Safe (why PR 1
-    // has no writers and must be in the rollback floor before writers deploy);
-    // new reader classifies exact and delimited forms as RetainedFilesystemOnlyCopy.
-    for state in [SandboxState::Quarantined, SandboxState::Failed] {
         for suffix in ["", ": detail", "; detail", " detail"] {
-            let reason = format!("{MARKER}{suffix}");
-            assert_eq!(
-                origin_main_erase_safety(state, Some(&reason)),
-                EraseSafety::Safe
-            );
-            assert_eq!(
-                db::sandbox_erase_safety(state, None, Some(&reason)),
-                EraseSafety::RetainedFilesystemOnlyCopy
-            );
+            let r = format!("{MARKER}{suffix}");
+            assert_eq!(old_reader(s, Some(&r)), EraseSafety::Safe);
+            assert_eq!(new_reader(s, Some(&r)), ret);
         }
         assert_eq!(
-            db::sandbox_erase_safety(state, None, Some("restore_upgrade_retained_backup_extra")),
+            new_reader(s, Some("restore_upgrade_retained_backup_extra")),
             EraseSafety::Safe
         );
     }
 
-    // complete_row_intent_cleanup_for_job classifies legacy suspend sentinels as
-    // SuspendSnapshotPublicationFailed without misclassifying restore_upgrade_retained_backup.
     let conn = db::test_conn();
-    for (reason, expected_code) in [
-        (
-            db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-            ReasonCode::SuspendSnapshotPublicationFailed,
-        ),
+    for (reason, expected) in [
+        (LEGACY_PUBLISH, ReasonCode::SuspendSnapshotPublicationFailed),
         (MARKER, ReasonCode::RuntimeProbeInconsistent),
     ] {
         let id = SandboxId::new().to_string();
@@ -226,14 +249,14 @@ fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
             None,
         )
         .unwrap();
-        let recorded: String = conn
+        let code: String = conn
             .query_row(
                 "SELECT reason_code FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
                 db::fixture::params![&id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(recorded, expected_code.as_str());
+        assert_eq!(code, expected.as_str());
     }
 }
 
@@ -243,33 +266,26 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     h.mark_backed_up();
     let (backup, backup_dir) = h.backup(attempt);
 
-    // 1. Suspended row with canonical backup: eviction refuses via snapshot scan;
-    //    ordinary Delete still performs no snapshots/ I/O.
+    // Suspended row with backup refuses eviction; ordinary Delete skips snapshots/ I/O.
+    let pinned = EvictionClaim::SuspendedPinned(Some(h.artifact));
+    let se = h.evict_err(pinned.clone(), None).await;
+    assert!(is_retained(&se) && !se.message().contains("discard delete"));
     let sus = H::new();
-    sus.mark_backed_up();
     sus.backup(attempt);
-    let se = sus
-        .evict_err(EvictionClaim::SuspendedPinned(Some(sus.artifact)), None)
-        .await;
-    assert!(is_retained(&se), "{se}");
-    assert!(!se.message().contains("discard delete"), "{se}");
     sus.del(None).await.unwrap();
     assert!(sus.svc.lookup_sandbox(&sus.id).is_err());
 
-    // 2. Quarantined row with restore-upgrade marker: store + service eviction,
-    //    backup naming/symlink checks, drain hold, ordinary Delete refusal, discard.
+    // Quarantined row with marker: store + service eviction, naming/symlink checks,
+    // drain hold, State capability header, ordinary Delete refusal, operator discard.
     h.seed("quarantined", Some(&format!("{MARKER}: cold boot failed")));
     assert_eq!(
         h.row().erase_safety(),
         EraseSafety::RetainedFilesystemOnlyCopy
     );
-    {
-        let db = h.svc.db_conn().unwrap();
-        assert_eq!(
-            db::claim_quarantined_sandbox_for_eviction(&db, &h.id, "t").unwrap(),
-            QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy
-        );
-    }
+    assert_eq!(
+        db::claim_quarantined_sandbox_for_eviction(&h.svc.db_conn().unwrap(), &h.id, "t").unwrap(),
+        QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy
+    );
     let del_err = h.del(None).await.unwrap_err();
     assert_eq!(del_err.code(), Code::FailedPrecondition);
     assert!(is_retained(&del_err) && del_err.message().contains("restore-upgrade retention hold"));
@@ -277,50 +293,47 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert!(is_retained(
         &h.evict_err(EvictionClaim::Quarantined, Some(&u)).await
     ));
-    assert!(is_retained(
-        &h.evict_err(EvictionClaim::SuspendedPinned(Some(h.artifact)), None)
-            .await
-    ));
+    assert!(is_retained(&h.evict_err(pinned, None).await));
 
-    let (snaps, empty) = (h.snaps(), HashSet::new());
+    let snaps = h.snaps();
     fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
-    assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &empty).unwrap());
+    assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &HashSet::new()).unwrap());
     assert!(has_backup(&snaps).unwrap());
     assert_eq!(
         h.svc.snapshot_drain_hold(&h.id).unwrap(),
         Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
     );
-    let bad_dir = h.cache.join("non-attempt-only");
-    for bad in [
-        "d-operation-restore-upgrade-",
-        "d-operation-restore-upgrade-manual",
-        "d-operation-restore-upgrade-0193D1F4-6A2B-7C3D-8E4F-000000000001",
+    for (name, entry, expected) in [
+        ("b1", "d-operation-restore-upgrade-", false),
+        ("b2", "d-operation-restore-upgrade-manual", false),
+        (
+            "b3",
+            "d-operation-restore-upgrade-0193D1F4-6A2B-7C3D-8E4F-000000000001",
+            false,
+        ),
+        (
+            "g1",
+            "d-operation-restore-upgrade-019a0000-0000-7000-8000-000000000001",
+            true,
+        ),
     ] {
-        fs::create_dir_all(bad_dir.join(bad)).unwrap();
+        let root = h.cache.join(name);
+        fs::create_dir_all(root.join(entry)).unwrap();
+        assert_eq!(has_backup(&root).unwrap(), expected);
     }
-    assert!(!has_backup(&bad_dir).unwrap());
-    // Pin the exact producer-format literal so prefix drift breaks this test.
-    let literal_dir = h.cache.join("producer-literal-only");
-    fs::create_dir_all(
-        literal_dir.join("d-operation-restore-upgrade-019a0000-0000-7000-8000-000000000001"),
-    )
-    .unwrap();
-    assert!(has_backup(&literal_dir).unwrap());
     let link = h.cache.join("symlink-snapshots");
     symlink(&snaps, &link).unwrap();
     assert!(!has_backup(&link).unwrap());
 
-    // `State` advertises restore-upgrade retention support so the CLI can prove
-    // server compatibility before sending a discard for this marker.
-    let state_resp = h
+    let state = h
         .svc
-        .state(internal_request(crate::proto::StateRequest {
+        .state(internal_request(StateRequest {
             sandbox_ids: vec![h.id.clone()],
         }))
         .await
         .unwrap();
     assert!(client::response_supports_restore_upgrade_retention(
-        state_resp.metadata()
+        state.metadata()
     ));
 
     intact(&backup_dir);
@@ -334,37 +347,16 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
             .any(|r| r.sandbox_id == h.id && !r.keep_filesystem)
     );
 
-    // 3. Failed row with marker (no on-disk backup) keeps retention across Stop
-    //    (cannot clear failure_reason via Failed -> Stopping) and ordinary Delete;
-    //    user snapshot drain hold stays distinct; suspending/missing refuse discard.
+    // Retained Failed row refuses Stop and ordinary Delete; user snapshots stay distinct.
     let failed = H::new();
     let failed_reason = format!("{MARKER}: interrupted");
     failed.seed("failed", Some(&failed_reason));
-    assert_eq!(
-        failed.row().erase_safety(),
-        EraseSafety::RetainedFilesystemOnlyCopy
-    );
     fs::create_dir_all(failed.snaps().join("d-manual-unrecorded")).unwrap();
     assert_eq!(
         failed.svc.snapshot_drain_hold(&failed.id).unwrap(),
         Some(SnapshotDrainHold::UnrecordedUserSnapshots)
     );
-    let stop_err = failed
-        .svc
-        .admit_selected_cleanup(
-            failed.id.parse().unwrap(),
-            db::CleanupCompletion::MarkStopped,
-            true,
-            false,
-            None,
-            false,
-        )
-        .await
-        .err()
-        .expect("Stop should be refused on retained Failed row")
-        .into_status();
-    assert!(is_retained(&stop_err), "{stop_err}");
-    assert_eq!(failed.row().state.to_string(), "failed");
+    assert!(is_retained(&failed.admit_stop().await.unwrap_err()));
     assert_eq!(
         failed.row().failure_reason.as_deref(),
         Some(failed_reason.as_str())
@@ -372,29 +364,26 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert!(is_retained(&failed.del(None).await.unwrap_err()));
     failed.del(Some("operator-discard")).await.unwrap();
 
+    // Suspending row emits SuspendPublicationPending and refuses discard; missing row refuses discard.
     let pending = H::new();
-    pending.corrupt_snaps();
+    fs::create_dir_all(pending.snaps().parent().unwrap()).unwrap();
+    fs::write(pending.snaps(), b"not-a-dir").unwrap();
     pending.seed("suspending", None);
     assert!(client::is_suspend_publication_pending_status(
         &pending.del(None).await.unwrap_err()
     ));
     assert_eq!(
-        pending
-            .del(Some("operator-discard"))
-            .await
-            .unwrap_err()
-            .code(),
+        pending.del(Some("op")).await.unwrap_err().code(),
         Code::FailedPrecondition
     );
 
     let orphan = H::new();
     let (_, orphan_dir) = orphan.backup(AttemptId::new());
     db::delete_sandbox(&orphan.svc.db_conn().unwrap(), &orphan.id).unwrap();
-    let oid = orphan.id.parse().unwrap();
     assert!(matches!(
         orphan
             .svc
-            .admit_retained_filesystem_discard(oid, true)
+            .admit_retained_filesystem_discard(orphan.id.parse().unwrap(), true)
             .await,
         Err(CleanupAdmissionError::DiscardNotApplicable { .. })
     ));
@@ -409,10 +398,12 @@ async fn orphan_recovery_and_unreadable_snapshots_fail_closed() {
     let (oid, claimed) = {
         let odb = orphan.svc.db_conn().unwrap();
         let oid = db::test_fixtures::setup_quarantine_recovery_episode(&odb, reason);
-        let cands = db::scan_quarantine_recovery_candidates(&odb)
+        let cand = db::scan_quarantine_recovery_candidates(&odb)
             .unwrap()
-            .candidates;
-        let cand = cands.into_iter().find(|c| c.sandbox_id == oid).unwrap();
+            .candidates
+            .into_iter()
+            .find(|c| c.sandbox_id == oid)
+            .unwrap();
         let claimed = db::claim_quarantine_recovery_candidate(
             &odb,
             &cand,
@@ -425,7 +416,7 @@ async fn orphan_recovery_and_unreadable_snapshots_fail_closed() {
     let plan = QuarantineRecoveryPlan {
         recovery_id: EpisodeId::new(),
         snapshot_id: pplx_space_snapshot_model::SnapshotId::new(),
-        storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
+        storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".into(),
         local_artifact_id: None,
         execution_generation: ExecutionGeneration::new(7).unwrap(),
         reason_code: reason,
@@ -436,53 +427,96 @@ async fn orphan_recovery_and_unreadable_snapshots_fail_closed() {
         .await
         .unwrap();
 
-    // Backup directory refuses orphan quarantine recovery.
     let backup_dir = snaps.join(format!("{PREFIX}{}", AttemptId::new()));
     fs::create_dir_all(&backup_dir).unwrap();
     fs::write(backup_dir.join("rootfs.ext4"), DISK).unwrap();
-    let e1 = svc
-        .run_quarantined_orphan_restore(&claimed, &plan)
-        .await
-        .unwrap_err();
+    let run = || svc.run_quarantined_orphan_restore(&claimed, &plan);
+    let e1 = run().await.unwrap_err();
     assert!(matches!(
         e1,
         RestoreError::RetainedFilesystemOnlyCopy { .. }
     ));
     assert_eq!(no_progress(&e1), NoProgress::RestoreEvidenceMismatch);
     intact(&backup_dir);
-    assert!(orphan.cleanups.lock().unwrap().is_empty());
 
-    // Unreadable snapshots/ fails closed as InspectRestoreUpgradeBackup -> NodeFilesystemFailure.
     fs::remove_dir_all(&snaps).unwrap();
     fs::write(&snaps, b"not-a-dir").unwrap();
-    let e2 = svc
-        .run_quarantined_orphan_restore(&claimed, &plan)
-        .await
-        .unwrap_err();
+    let e2 = run().await.unwrap_err();
     assert!(matches!(
         e2,
         RestoreError::InspectRestoreUpgradeBackup { .. }
     ));
     assert_eq!(e2.stage_error_kind(), RestoreStageErrorKind::Filesystem);
     assert_eq!(no_progress(&e2), NoProgress::NodeFilesystemFailure);
-    assert!(orphan.cleanups.lock().unwrap().is_empty());
 
-    // Marker-only row also refuses orphan quarantine recovery.
     fs::remove_file(&snaps).unwrap();
-    svc.db_conn()
-        .unwrap()
-        .execute(
-            "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
-            db::fixture::params![&os, MARKER],
-        )
-        .unwrap();
-    let e3 = svc
-        .run_quarantined_orphan_restore(&claimed, &plan)
-        .await
-        .unwrap_err();
+    orphan.set_reason(&os, MARKER);
     assert!(matches!(
-        e3,
+        run().await.unwrap_err(),
         RestoreError::RetainedFilesystemOnlyCopy { .. }
     ));
     assert!(orphan.cleanups.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stop_admission_decodes_retention_narrowly_for_malformed_legacy_failed_row() {
+    let h = H::new();
+    h.seed("failed", Some("ordinary failure"));
+    let sql = "UPDATE sandboxes SET process_env_json = '{\"bad\":1}', space_api_route_execution_generation = 0 WHERE id = ?1";
+    h.svc.db_conn().unwrap().execute(sql, [&h.id]).unwrap();
+    h.admit_stop().await.unwrap();
+    h.set_reason(&h.id, MARKER);
+    assert!(is_retained(&h.admit_stop().await.unwrap_err()));
+}
+
+#[tokio::test]
+async fn single_connection_discard_refuses_redial_after_server_swap() {
+    let (a, sockets) = (H::new(), tempfile::tempdir().unwrap());
+    a.seed("quarantined", Some(MARKER));
+    let sock = sockets.path().join("sbx-mgr.sock");
+    let (stop_a, task_a) = spawn_operator_uds(a.svc.clone(), &sock, None);
+    let st_req = |id: &str| StateRequest {
+        sandbox_ids: vec![id.into()],
+    };
+    let discard_req = |id: &str| DeleteRequest {
+        sandbox_id: id.into(),
+        template_filter: None,
+        blocking: false,
+        discard_retained_filesystem_reason: Some("operator-discard".into()),
+    };
+
+    let mut pinned = client::connect_single_connection_at(&sock).await.unwrap();
+    let state = pinned.state(st_req(&a.id)).await.unwrap();
+    assert!(client::response_supports_restore_upgrade_retention(
+        state.metadata()
+    ));
+
+    let _ = stop_a.send(());
+    task_a.await.unwrap().unwrap();
+    let _ = fs::remove_file(&sock);
+
+    let (b, b_accepts) = (H::new(), Arc::new(AtomicUsize::new(0)));
+    let (stop_b, task_b) = spawn_operator_uds(b.svc.clone(), &sock, Some(Arc::clone(&b_accepts)));
+    assert_eq!(
+        pinned.delete(discard_req(&a.id)).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    assert_eq!(b_accepts.load(Ordering::SeqCst), 0);
+
+    // Live single connection still supports legacy suspend discard end-to-end.
+    b.seed("failed", Some(LEGACY_PUBLISH));
+    let mut live = client::connect_single_connection_at(&sock).await.unwrap();
+    assert_eq!(
+        live.state(st_req(&b.id))
+            .await
+            .unwrap()
+            .into_inner()
+            .sandboxes
+            .len(),
+        1
+    );
+    let del = live.delete(discard_req(&b.id)).await.unwrap().into_inner();
+    assert_eq!(del.deleted_ids, vec![b.id.clone()]);
+    let _ = stop_b.send(());
+    task_b.await.unwrap().unwrap();
 }

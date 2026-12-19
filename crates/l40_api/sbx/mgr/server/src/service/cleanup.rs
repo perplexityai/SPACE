@@ -1467,28 +1467,23 @@ impl SandboxManagerService {
                     status.unowned(),
                     Some(SandboxState::Failed | SandboxState::Quarantined)
                 )
-            }) {
-                let retained = crate::db::read::sandbox(&transaction, &sandbox_id_string)
+            }) && let Some(reason) =
+                crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                    .retained_filesystem_failure_reason()
                     .map_err(|error| {
                         Status::internal(format!(
                             "inspect retained filesystem during stop admission failed: {error}"
                         ))
                     })?
-                    .filter(|row| {
-                        row.erase_safety()
-                            == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
-                    })
-                    .map(|row| row.failure_reason);
-                if let Some(reason) = retained {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_id,
-                        "refusing stop: retained filesystem may be the only copy"
-                    );
-                    return Err(CleanupAdmissionError::retained_row(
-                        sandbox_id,
-                        reason.as_deref(),
-                    ));
-                }
+            {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    "refusing stop: retained filesystem may be the only copy"
+                );
+                return Err(CleanupAdmissionError::retained_row(
+                    sandbox_id,
+                    reason.as_deref(),
+                ));
             }
         }
         let current_execution_generation =

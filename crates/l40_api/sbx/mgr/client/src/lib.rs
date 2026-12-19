@@ -131,6 +131,27 @@ pub async fn connect_with_retry_policy(
     Ok(client_from_channel(channel))
 }
 
+/// Connect to sandbox-manager on one non-reconnecting Unix socket connection so
+/// a paired probe + mutation (`State` then `Delete`) fails closed across a
+/// server restart instead of redialing an older daemon.
+pub async fn connect_single_connection() -> Result<SandboxManagerGrpcClient, ConnectError> {
+    connect_single_connection_at(Path::new(SOCKET_PATH)).await
+}
+
+/// Connect to a specific sandbox-manager Unix socket on one non-reconnecting
+/// connection.
+pub async fn connect_single_connection_at(
+    socket_path: &Path,
+) -> Result<SandboxManagerGrpcClient, ConnectError> {
+    let channel = pplx_space_common_grpc::connect_uds_single_connection_with_endpoint(
+        "sandbox-manager",
+        socket_path,
+        configured_endpoint()?,
+    )
+    .await?;
+    Ok(client_from_channel(channel))
+}
+
 /// Allow node-owned capture to answer before sandbox-manager's waiter expires.
 /// Callers supply the node capture budget without adding node-client dependencies
 /// to consumers that only talk to sandbox-manager.

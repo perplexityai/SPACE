@@ -312,6 +312,41 @@ pub(crate) fn current_status_if_known(
     Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
 }
 
+/// Returns `Some(failure_reason)` when the row classifies as
+/// [`super::SandboxEraseSafety::RetainedFilesystemOnlyCopy`], decoding only
+/// `state`, `cleanup_state`, and `failure_reason`.
+pub(crate) fn retained_filesystem_failure_reason(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Option<String>>> {
+    let Some((state, cleanup_state, failure_reason)) = conn
+        .query_row(
+            "SELECT state, cleanup_state, failure_reason FROM sandboxes WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(status) = SandboxStatus::from_columns(&state, cleanup_state.as_deref()) else {
+        return Ok(None);
+    };
+    if super::sandbox_erase_safety(status, None, failure_reason.as_deref())
+        == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+    {
+        Ok(Some(failure_reason))
+    } else {
+        Ok(None)
+    }
+}
+
 db_private_outside_tests! {
     /// The row's status, `None` without a row. Columns that name no status
     /// are a conversion error.
