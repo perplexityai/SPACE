@@ -26,13 +26,14 @@ use crate::db::{
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
 use crate::proto::{DeleteRequest, StateRequest, sandbox_manager_server::SandboxManagerServer};
 use crate::service::activation_support::internal_request;
-use crate::service::cleanup::CleanupAdmissionError;
+use crate::service::cleanup::{CleanupAdmissionError, SynchronousCleanupRequest};
 use crate::service::eviction::{
     EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX as PREFIX, SnapshotDrainHold,
-    has_unretired_restore_upgrade_backup as has_backup, is_unrecorded_user_snapshot,
+    has_unretired_restore_upgrade_backup as has_backup, is_pre_claim_eviction_inspection_error,
+    is_unrecorded_user_snapshot,
 };
 use crate::service::{SandboxManagerService, SandboxManagerServiceOptions};
-use crate::state::SandboxState;
+use crate::state::{CleanupState, SandboxState};
 
 const DISK: &[u8] = b"e0-plaintext-rootfs-contents-v0";
 fn del_req(id: &str, blocking: bool, reason: Option<&str>) -> DeleteRequest {
@@ -49,6 +50,7 @@ struct H {
     cache: PathBuf,
     _node: ServedNodeManager,
     cleanups: Arc<Mutex<Vec<CleanupSandboxRequest>>>,
+    fail_cleanup: Arc<Mutex<Option<Status>>>,
     svc: SandboxManagerService,
     id: String,
     artifact: LocalArtifactId,
@@ -64,10 +66,14 @@ impl H {
         fs::create_dir_all(&snap).unwrap();
         db::adopt_suspended_local_artifact(&conn, &id, artifact, &snap.to_string_lossy()).unwrap();
         let cleanups = Arc::new(Mutex::new(Vec::new()));
-        let rec = Arc::clone(&cleanups);
+        let fail_cleanup: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
+        let (rec, fail) = (Arc::clone(&cleanups), Arc::clone(&fail_cleanup));
         let node = FakeNodeManager::default()
             .unary("CleanupSandbox", move |req: CleanupSandboxRequest| {
                 rec.lock().unwrap().push(req);
+                if let Some(status) = fail.lock().unwrap().clone() {
+                    return Err(status);
+                }
                 Ok(CleanupSandboxResponse::default())
             })
             .serve();
@@ -81,6 +87,7 @@ impl H {
             cache,
             _node: node,
             cleanups,
+            fail_cleanup,
             svc,
             id,
             artifact,
@@ -307,13 +314,38 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(fs::read(orphan_dir.join("rootfs.ext4")).unwrap(), DISK);
     assert!(orphan.cleanups.lock().unwrap().is_empty());
 
-    // Pending quarantine cleanup with marker refuses Delete/Stop and rejects non-terminal discard.
+    // Unreadable snapshots/ never masks a durable retention refusal, and pre-claim
+    // inspection errors on non-retained rows stay distinct from claimed cleanup failures.
+    let bad = H::new();
+    fs::create_dir_all(bad.snaps().parent().unwrap()).unwrap();
+    fs::write(bad.snaps(), b"not-a-dir").unwrap();
+    bad.seed("quarantined", Some(MARKER));
+    let bu = bad.svc.lookup_sandbox(&bad.id).unwrap().updated_at;
+    assert!(is_retained(
+        &bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await
+    ));
+    bad.seed("quarantined", Some("ordinary failure"));
+    let bu = bad.svc.lookup_sandbox(&bad.id).unwrap().updated_at;
+    let pre = bad.evict_err(EvictionClaim::Quarantined, Some(&bu)).await;
+    assert!(is_pre_claim_eviction_inspection_error(&pre));
+    assert_eq!(
+        bad.svc.lookup_sandbox(&bad.id).unwrap().state.lifecycle(),
+        SandboxState::Quarantined
+    );
+
+    // Pending quarantine cleanup with marker refuses Delete/Stop, rejects non-terminal discard,
+    // and preserves the retention marker across failed node cleanup attempts and retry completion.
     let pend = H::new();
     let q = db::CleanupCompletion::Quarantine;
     {
         let conn = pend.svc.db_conn().unwrap();
         db::mark_cleanup_required(&conn, &pend.id, true, q, MARKER).unwrap();
+        db::mark_cleanup_required(&conn, &pend.id, true, q, "startup recovery").unwrap();
     }
+    let _held = Arc::clone(&pend.svc.cleanup_sem)
+        .acquire_many_owned(pend.svc.cleanup_sem.available_permits() as u32)
+        .await
+        .unwrap();
     let prow = pend.svc.lookup_sandbox(&pend.id).unwrap();
     assert_eq!(prow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
     assert!(is_retained(&pend.del(None).await.unwrap_err()));
@@ -332,6 +364,47 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
         Some(MARKER)
     );
     assert!(pend.cleanups.lock().unwrap().is_empty());
+
+    let run_q = || SynchronousCleanupRequest {
+        sandbox_id: &pend.id,
+        uuid8: prow.uuid8.as_str(),
+        keep_filesystem: true,
+        context: "test quarantine recovery",
+        completion: q,
+        published_artifact: None,
+        immediate_kill: false,
+        guest_flush: db::cleanup_jobs::GuestFlush::Unrequested,
+    };
+    *pend.fail_cleanup.lock().unwrap() = Some(Status::unavailable("injected node error"));
+    let fail = pend
+        .svc
+        .execute_cleanup_attempt(run_q(), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(fail.code(), Code::Unavailable);
+    let frow = pend.svc.lookup_sandbox(&pend.id).unwrap();
+    assert_eq!(frow.state.cleanup(), Some(CleanupState::Failed));
+    assert_eq!(frow.failure_reason.as_deref(), Some(MARKER));
+    assert_eq!(frow.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
+    assert!(is_retained(&pend.del(None).await.unwrap_err()));
+    assert!(is_retained(&pend.stop().await.unwrap_err()));
+    let disc_failed = pend.del(Some("operator")).await.unwrap_err();
+    assert_eq!(
+        (disc_failed.code(), is_retained(&disc_failed)),
+        (Code::FailedPrecondition, false)
+    );
+    *pend.fail_cleanup.lock().unwrap() = None;
+    pend.svc
+        .execute_cleanup_attempt(run_q(), None, None)
+        .await
+        .unwrap();
+    let qrow = pend.svc.lookup_sandbox(&pend.id).unwrap();
+    assert_eq!(qrow.state.lifecycle(), SandboxState::Quarantined);
+    assert_eq!(qrow.failure_reason.as_deref(), Some(MARKER));
+    assert!(is_retained(&pend.del(None).await.unwrap_err()));
+    drop(_held);
+    pend.del(Some("operator")).await.unwrap();
+    assert!(pend.svc.lookup_sandbox(&pend.id).is_err());
 
     // Open BEGIN (failed transaction start) refuses unfenced Delete/Stop on marked & corrupt rows.
     let open = H::new();

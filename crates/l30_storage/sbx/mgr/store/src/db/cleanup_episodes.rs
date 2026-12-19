@@ -9,8 +9,9 @@ pub struct QuarantineRecoveryFence {
 }
 
 pub use pplx_space_sbx_mgr_protocol::{
-    SUSPEND_CAPTURE_UNRESOLVED, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-    legacy_suspend_evidence_requires_retention, suspend_evidence_requires_retention,
+    RESTORE_UPGRADE_RETAINED_BACKUP, SUSPEND_CAPTURE_UNRESOLVED,
+    SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE, legacy_suspend_evidence_requires_retention,
+    suspend_evidence_requires_retention,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -1886,7 +1887,19 @@ pub fn mark_cleanup_required(
                  WHEN ?2 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
                  ELSE 'stopping'
              END,
-             failure_reason = ?1,
+             failure_reason = CASE
+                 WHEN ?2 = 'mark_failed'
+                   AND (
+                       failure_reason IN (?6, ?7)
+                       OR failure_reason = ?8
+                       OR (
+                           substr(failure_reason, 1, length(?8)) = ?8
+                           AND substr(failure_reason, length(?8) + 1, 1) IN (':', ';', ' ')
+                       )
+                   )
+                 THEN failure_reason
+                 ELSE ?1
+             END,
              cleanup_completion = ?2,
              cleanup_keep_filesystem = ?3,
              restore_origin = NULL,
@@ -1899,7 +1912,16 @@ pub fn mark_cleanup_required(
              updated_at = ?4
          WHERE id = ?5
            AND state != 'quarantined'",
-        params![reason, completion.as_str(), keep_filesystem, now()?, id],
+        params![
+            reason,
+            completion.as_str(),
+            keep_filesystem,
+            now()?,
+            id,
+            SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+            SUSPEND_CAPTURE_UNRESOLVED,
+            RESTORE_UPGRADE_RETAINED_BACKUP,
+        ],
     )?;
     Ok(())
 }
@@ -1963,7 +1985,19 @@ fn mark_cleanup_required_if_no_intent_inner(
                  WHEN ?2 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
                  ELSE 'stopping'
              END,
-             failure_reason = ?1,
+             failure_reason = CASE
+                 WHEN ?2 = 'mark_failed'
+                   AND (
+                       failure_reason IN (?8, ?9)
+                       OR failure_reason = ?10
+                       OR (
+                           substr(failure_reason, 1, length(?10)) = ?10
+                           AND substr(failure_reason, length(?10) + 1, 1) IN (':', ';', ' ')
+                       )
+                   )
+                 THEN failure_reason
+                 ELSE ?1
+             END,
              cleanup_completion = ?2,
              cleanup_keep_filesystem = ?3,
              restore_origin = NULL,
@@ -1989,6 +2023,9 @@ fn mark_cleanup_required_if_no_intent_inner(
             expected_state
                 .and_then(|state| state.cleanup())
                 .map(CleanupState::as_str),
+            SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+            SUSPEND_CAPTURE_UNRESOLVED,
+            RESTORE_UPGRADE_RETAINED_BACKUP,
         ],
     )?;
     if changed == 1
@@ -2059,7 +2096,19 @@ pub fn mark_cleanup_failed(
                  WHEN ?2 = 'mark_suspended' AND state = 'suspending' THEN 'suspending'
                  ELSE 'stopping'
              END,
-             failure_reason = ?1,
+             failure_reason = CASE
+                 WHEN ?2 = 'mark_failed'
+                   AND (
+                       failure_reason IN (?6, ?7)
+                       OR failure_reason = ?8
+                       OR (
+                           substr(failure_reason, 1, length(?8)) = ?8
+                           AND substr(failure_reason, length(?8) + 1, 1) IN (':', ';', ' ')
+                       )
+                   )
+                 THEN failure_reason
+                 ELSE ?1
+             END,
              cleanup_completion = ?2,
              cleanup_keep_filesystem = ?3,
              state_changed_at = CASE
@@ -2069,7 +2118,16 @@ pub fn mark_cleanup_failed(
              updated_at = ?4
          WHERE id = ?5
            AND state != 'quarantined'",
-        params![reason, completion.as_str(), keep_filesystem, now()?, id],
+        params![
+            reason,
+            completion.as_str(),
+            keep_filesystem,
+            now()?,
+            id,
+            SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+            SUSPEND_CAPTURE_UNRESOLVED,
+            RESTORE_UPGRADE_RETAINED_BACKUP,
+        ],
     )?;
     if changed != 0
         && previous_state.is_none_or(|previous| previous.cleanup() != Some(CleanupState::Failed))

@@ -193,6 +193,30 @@ fn marked_refusal(message: String, marker: &'static str) -> Status {
 /// reason, since unlike the other holds it doesn't end on its own.
 const UNRECORDED_SNAPSHOT_METADATA: &str = "x-space-eviction-unrecorded-snapshot";
 
+/// Process-local marker on a `Status::unavailable` returned by
+/// `evict_local_sandbox` when pre-claim snapshot inspection fails before the
+/// row is claimed into `deleting`, so callers don't report a claimed cleanup
+/// failure (`sandbox.evict.failed` / `LocalEvictionFailed`).
+const PRE_CLAIM_INSPECTION_FAILURE_METADATA: &str = "x-space-eviction-pre-claim-inspection";
+
+/// Whether `status` is a pre-claim snapshot-inspection error from
+/// `evict_local_sandbox` (the row was never claimed into `deleting`).
+pub(crate) fn is_pre_claim_eviction_inspection_error(status: &Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && status
+            .metadata()
+            .contains_key(PRE_CLAIM_INSPECTION_FAILURE_METADATA)
+}
+
+fn pre_claim_inspection_failure_status(message: String) -> Status {
+    let mut status = Status::unavailable(message);
+    status.metadata_mut().insert(
+        PRE_CLAIM_INSPECTION_FAILURE_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
 /// Whether `status` is a suspended eviction's refusal for a snapshot no local
 /// artifact records.
 pub(crate) fn is_unrecorded_snapshot_refusal(status: &Status) -> bool {
@@ -676,17 +700,19 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
-        row_retains_filesystem: bool,
     ) -> Result<(), Status> {
         let recorded = if check_unrecorded {
-            Some(self.recorded_named_snapshots(sandbox_id)?)
+            Some(
+                self.recorded_named_snapshots(sandbox_id)
+                    .map_err(|error| pre_claim_inspection_failure_status(error.message().into()))?,
+            )
         } else {
             None
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
         let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
             .map_err(|error| {
-                Status::unavailable(format!(
+                pre_claim_inspection_failure_status(format!(
                     "couldn't list {}: {error}",
                     snapshots_dir.display()
                 ))
@@ -695,21 +721,14 @@ impl SandboxManagerService {
             tracing::warn!(
                 sandbox_id,
                 backup = %backup,
-                row_retains_filesystem,
                 "refusing eviction: unretired restore-upgrade backup is retained on disk"
             );
-            let message = if row_retains_filesystem {
-                format!(
-                    "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}); \
-                     only an explicit discard delete erases this retained sandbox"
-                )
-            } else {
-                format!(
+            return Err(
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
                     "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}) on disk; \
                      eviction is held until the backup is retired or the sandbox is deleted"
-                )
-            };
-            return Err(pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(message));
+                )),
+            );
         }
         if !unrecorded.is_empty() {
             return Err(unrecorded_snapshot_status(sandbox_id, &unrecorded));
@@ -815,6 +834,22 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
+        // Return the durable retention refusal before touching disk so an
+        // unreadable or non-directory `snapshots/` entry can't mask a known
+        // `RetainedFilesystemOnlyCopy` refusal as a transient `Unavailable`.
+        if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
+            tracing::warn!(
+                sandbox_id,
+                "refusing eviction: the retained filesystem may be the sandbox's only copy; \
+                 discard it explicitly to release it"
+            );
+            return Err(
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                    "sandbox {sandbox_id}'s retained filesystem may be its only copy; only a \
+                     discard delete erases it"
+                )),
+            );
+        }
         // Check `snapshots/` on Tokio's blocking pool (carrying locks and the
         // drain writer so cancellation can't drop guards mid-scan): every claim
         // checks for an unretired restore-upgrade backup, and pinned/stale
@@ -823,8 +858,6 @@ impl SandboxManagerService {
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
-        let row_retains_filesystem =
-            row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy;
         let writer = super::drain::inherited_state_writer(&self.drain_state);
         let service = self.clone();
         let span = tracing::Span::current();
@@ -835,7 +868,6 @@ impl SandboxManagerService {
                 service.refuse_eviction_snapshot_blockers_blocking(
                     &sandbox_id_owned,
                     check_unrecorded,
-                    row_retains_filesystem,
                 )?;
                 Ok::<_, Status>((fence, staging_guard, artifact_guard))
             })
@@ -1368,7 +1400,12 @@ impl SandboxManagerService {
                 "cluster-deleted eviction: local delete failed; row left in deleting for \
                  cleanup retry",
             );
-            result
+            result.map_err(|mut status| {
+                status
+                    .metadata_mut()
+                    .remove(PRE_CLAIM_INSPECTION_FAILURE_METADATA);
+                status
+            })
         };
         let teardown = self.task_tracker.spawn(teardown.instrument(span));
         teardown.await.map_err(|join_error| {
