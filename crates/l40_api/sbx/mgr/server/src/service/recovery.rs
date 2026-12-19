@@ -2329,6 +2329,14 @@ impl SandboxManagerService {
                         }
                         _ => continue,
                     };
+                    let interrupted_reason = if episode.is_restore_upgrade_armed() {
+                        format!(
+                            "{}: cleanup recovery resumed an interrupted restore-upgrade activation cleanup",
+                            pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP
+                        )
+                    } else {
+                        "cleanup recovery resumed an interrupted activation cleanup".to_string()
+                    };
                     let requested = {
                         let db = db
                             .lock()
@@ -2338,7 +2346,7 @@ impl SandboxManagerService {
                             &row.id,
                             episode.id,
                             reason_code,
-                            "cleanup recovery resumed an interrupted activation cleanup",
+                            &interrupted_reason,
                         )
                     };
                     match requested {

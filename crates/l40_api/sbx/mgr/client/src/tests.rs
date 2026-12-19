@@ -112,3 +112,87 @@ async fn configured_endpoint_advertises_the_multiplexed_connection_window() {
         pplx_space_common_grpc::MULTIPLEXED_CONNECTION_WINDOW_BYTES
     );
 }
+
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let l = (payload.len() as u32).to_be_bytes();
+    let s = stream.to_be_bytes();
+    let mut frame = vec![l[1], l[2], l[3], kind, flags, s[0], s[1], s[2], s[3]];
+    frame.extend_from_slice(payload);
+    frame
+}
+
+async fn serve_one_empty_grpc_ok(mut socket: tokio::net::UnixStream) {
+    let mut preface = [0; 24];
+    socket.read_exact(&mut preface).await.unwrap();
+    socket.write_all(&h2_frame(0x4, 0, 0, &[])).await.unwrap();
+    loop {
+        let mut hdr = [0; 9];
+        socket.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]) as usize;
+        let stream = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+        let mut payload = vec![0; len];
+        socket.read_exact(&mut payload).await.unwrap();
+        if hdr[3] == 0x4 && hdr[4] & 0x1 == 0 {
+            socket.write_all(&h2_frame(0x4, 0x1, 0, &[])).await.unwrap();
+        } else if (hdr[3] == 0x1 || hdr[3] == 0x0) && hdr[4] & 0x1 != 0 && stream != 0 {
+            let mut out = h2_frame(
+                0x1,
+                0x4,
+                stream,
+                b"\x88\x00\x0ccontent-type\x10application/grpc",
+            );
+            out.extend_from_slice(&h2_frame(0x0, 0x0, stream, &[0; 5]));
+            out.extend_from_slice(&h2_frame(0x1, 0x5, stream, b"\x00\x0bgrpc-status\x010"));
+            socket.write_all(&out).await.unwrap();
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_connection_channel_refuses_to_redial_after_server_swap() {
+    let sockets = tempfile::tempdir().unwrap();
+    let socket_path = sockets.path().join("sbx-mgr.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let first_server = tokio::spawn(async move {
+        let (s1, _) = listener.accept().await.unwrap();
+        let (s2, _) = listener.accept().await.unwrap();
+        let (t1, t2) = (
+            tokio::spawn(serve_one_empty_grpc_ok(s1)),
+            tokio::spawn(serve_one_empty_grpc_ok(s2)),
+        );
+        t1.await.unwrap();
+        t2.await.unwrap();
+    });
+    let mut pinned = connect_single_connection_at(&socket_path).await.unwrap();
+    let mut reconnecting = client_from_channel(connect_channel_at(&socket_path).await.unwrap());
+    let state_req = || proto::StateRequest {
+        sandbox_ids: vec!["00000000-0000-0000-0000-000000000001".to_owned()],
+    };
+    pinned.state(state_req()).await.unwrap();
+    reconnecting.state(state_req()).await.unwrap();
+    first_server.await.unwrap();
+
+    let _ = std::fs::remove_file(&socket_path);
+    let replacement = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = std::sync::Arc::clone(&accepts);
+    let replacement_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = replacement.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(serve_one_empty_grpc_ok(stream));
+        }
+    });
+    let delete_req = || proto::DeleteRequest {
+        sandbox_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+        template_filter: None,
+        blocking: false,
+        discard_retained_filesystem_reason: Some("test".to_owned()),
+    };
+    let status = pinned.delete(delete_req()).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    reconnecting.delete(delete_req()).await.unwrap();
+    assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    replacement_task.abort();
+}

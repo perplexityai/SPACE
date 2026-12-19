@@ -548,6 +548,10 @@ impl SandboxManagerService {
         request: Request<StateRequest>,
     ) -> Result<Response<StateResponse>, Status> {
         self.authorize_peer(&request, "State", ALLOW_SANDBOX_OBSERVER)?;
+        let inspect_retained_restore_upgrade_backup =
+            pplx_space_sbx_mgr_client::requests_retained_restore_upgrade_backup_inspection(
+                request.metadata(),
+            );
         let sandbox_ids = canonical_batched_sandbox_ids(&request.get_ref().sandbox_ids)?;
         if sandbox_ids.is_empty() {
             return Err(Status::invalid_argument("sandbox_ids is required"));
@@ -567,7 +571,77 @@ impl SandboxManagerService {
             response.sandboxes.extend(batch.sandboxes);
             response.missing_ids.extend(batch.missing_ids);
         }
-        crate::inventory_budget::response(response)
+        let mut grpc_response = crate::inventory_budget::response(response)?;
+        if inspect_retained_restore_upgrade_backup
+            && let [single_id] = sandbox_ids.as_slice()
+            && grpc_response.get_ref().sandboxes.len() == 1
+        {
+            enum DiscardSupport {
+                Ineligible,
+                ByReason,
+                CheckDisk { fail_on_error: bool },
+            }
+            let sandbox_id = single_id.clone();
+            let support = self
+                .storage(move |db| {
+                    let Ok(Some(row)) = crate::db::read::sandbox(db, &sandbox_id) else {
+                        return Ok(DiscardSupport::Ineligible);
+                    };
+                    match row.erase_safety() {
+                        crate::db::SandboxEraseSafety::SuspendPublicationPending => {
+                            Ok(DiscardSupport::Ineligible)
+                        }
+                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                            if pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(
+                                row.failure_reason.as_deref(),
+                            ) {
+                                Ok(DiscardSupport::ByReason)
+                            } else {
+                                // Legacy holds already pass CLI precheck via
+                                // failure_reason; report any readable backup
+                                // without failing State if snapshots/ is bad.
+                                Ok(DiscardSupport::CheckDisk {
+                                    fail_on_error: false,
+                                })
+                            }
+                        }
+                        crate::db::SandboxEraseSafety::Safe => Ok(DiscardSupport::CheckDisk {
+                            fail_on_error: true,
+                        }),
+                    }
+                })
+                .await
+                .unwrap_or(DiscardSupport::Ineligible);
+            let mark_retained = match support {
+                DiscardSupport::Ineligible => false,
+                DiscardSupport::ByReason => true,
+                DiscardSupport::CheckDisk { fail_on_error } => {
+                    let snapshots_dir = self.cache_root().join(single_id).join("snapshots");
+                    let probe = tokio::task::spawn_blocking(move || {
+                        super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
+                    })
+                    .await
+                    .map_err(|error| format!("join failed: {error}"))
+                    .and_then(|res| res.map_err(|error| error.to_string()));
+                    match probe {
+                        Ok(has_backup) => has_backup,
+                        Err(error) => {
+                            tracing::warn!(sandbox_id = %single_id, %error, "restore-upgrade backup inspection failed during state read");
+                            if fail_on_error {
+                                return Err(Status::unavailable(format!(
+                                    "cannot verify restore-upgrade backup retention for {single_id}"
+                                )));
+                            }
+                            false
+                        }
+                    }
+                }
+            };
+            if mark_retained {
+                pplx_space_sbx_mgr_client::mark_retained_restore_upgrade_backup(&mut grpc_response);
+            }
+        }
+        Ok(grpc_response)
     }
 
     async fn state_batch(

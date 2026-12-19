@@ -162,9 +162,44 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
         stranded,
         Some(pplx_space_sbx_mgr_client::SUSPEND_CAPTURE_UNRESOLVED),
     ] {
-        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held)).unwrap();
-        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held)).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Quarantined, held), false).unwrap();
+        discard_precheck(&sandbox(SandboxLifecycleState::Failed, held), false).unwrap();
     }
+    // Mixed-version rollback safety: a pre-discard server does not recognize
+    // `restore_upgrade_retained_backup` and never emits the capability header,
+    // so headerless precheck refuses those rows while server-confirmed responses
+    // accept both reason-only restore-upgrade rows and disk-only Suspended rows.
+    for restore_upgrade_reason in [
+        Some(pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP),
+        Some("restore_upgrade_retained_backup: cold boot failed"),
+    ] {
+        assert!(
+            discard_precheck(
+                &sandbox(SandboxLifecycleState::Quarantined, restore_upgrade_reason),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            discard_precheck(
+                &sandbox(SandboxLifecycleState::Failed, restore_upgrade_reason),
+                false,
+            )
+            .is_err()
+        );
+        discard_precheck(
+            &sandbox(SandboxLifecycleState::Quarantined, restore_upgrade_reason),
+            true,
+        )
+        .unwrap();
+        discard_precheck(
+            &sandbox(SandboxLifecycleState::Failed, restore_upgrade_reason),
+            true,
+        )
+        .unwrap();
+    }
+    discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).unwrap();
+    assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), false).is_err());
     for (case, info) in [
         (
             "a stopped sandbox",
@@ -179,7 +214,7 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
             sandbox(SandboxLifecycleState::Quarantined, None),
         ),
     ] {
-        assert!(discard_precheck(&info).is_err(), "{case}");
+        assert!(discard_precheck(&info, false).is_err(), "{case}");
     }
 }
 
@@ -218,7 +253,7 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
             report(Some(SandboxLifecycleState::Quarantined as i32), None),
         ),
     ] {
-        assert!(discard_precheck(&info).is_err(), "{case}");
+        assert!(discard_precheck(&info, false).is_err(), "{case}");
     }
     for (lifecycle, reason) in [
         (SandboxLifecycleState::Quarantined, stranded.clone()),
@@ -228,7 +263,7 @@ fn a_discard_reaches_an_older_node_only_where_its_ordinary_delete_refuses() {
         ),
     ] {
         let held = report(Some(lifecycle as i32), reason);
-        discard_precheck(&held).unwrap();
+        discard_precheck(&held, false).unwrap();
         assert!(
             pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
                 held.failure_reason.as_deref()

@@ -690,9 +690,11 @@ message DeleteRequest {
   optional string template_filter = 2;
   bool blocking = 3;          // If true, wait until the sandbox row is deleted
   // Present only for an operator's discard delete, carrying the operator's
-  // reason. It deletes a sandbox whose retained filesystem may be its only
-  // copy (a row an interrupted suspend quarantined with no usable capture),
-  // which an ordinary delete refuses, and it is refused for every other row.
+  // reason. It deletes the entire sandbox and its filesystem when ordinary
+  // delete refuses it as a retained only copy — either a row quarantined or
+  // failed with a retained suspend or `restore_upgrade_retained_backup`
+  // failure reason, or a non-suspending row holding an unretired
+  // restore-upgrade backup on disk — and is refused for every other row.
   // Only root or the local operator role may send it; it can't be combined
   // with template_filter.
   optional string discard_retained_filesystem_reason = 4;

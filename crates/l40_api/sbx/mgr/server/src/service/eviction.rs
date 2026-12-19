@@ -243,6 +243,81 @@ pub(in crate::service) fn unrecorded_snapshots(
     Ok(unrecorded)
 }
 
+/// Snapshot name prefix for an unretired restore-upgrade backup created before
+/// cold-booting E1 on the sandbox's disk. Unlike disposable `d-operation-*`
+/// scratch, an unretired restore-upgrade backup is protected from eviction until
+/// E1 reaches `Started` and retires it or an operator discards the sandbox.
+pub(in crate::service) const RESTORE_UPGRADE_BACKUP_PREFIX: &str = "d-operation-restore-upgrade-";
+
+/// Matches the canonical attempt-disk backup name format used by node-manager
+/// (`d-operation-restore-upgrade-<lowercase hyphenated UUID>`), rejecting
+/// arbitrary user suffixes, uppercase UUIDs, and `.gc-pending-*` renames.
+pub(in crate::service) fn is_restore_upgrade_backup_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(RESTORE_UPGRADE_BACKUP_PREFIX) else {
+        return false;
+    };
+    rest.len() == 36
+        && !rest.bytes().any(|byte| byte.is_ascii_uppercase())
+        && uuid::Uuid::parse_str(rest).is_ok()
+}
+
+/// Fast existence check for at least one unretired restore-upgrade backup
+/// directory under `snapshots_dir`, stopping at the first match. Does not
+/// follow a symlinked `snapshots_dir`.
+pub(in crate::service) fn has_unretired_restore_upgrade_backup(
+    snapshots_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    inspect_eviction_snapshots(snapshots_dir, None).map(|(backup, _)| backup.is_some())
+}
+
+/// Single-pass eviction directory check: looks for an unretired
+/// restore-upgrade backup and, when `recorded` is supplied, also collects
+/// unrecorded user snapshots in the same `read_dir` walk. Stops immediately on
+/// the first backup match when `recorded` is `None`.
+fn inspect_eviction_snapshots(
+    snapshots_dir: &std::path::Path,
+    recorded: Option<&std::collections::HashSet<String>>,
+) -> std::io::Result<(Option<String>, Vec<String>)> {
+    use super::grpc_spaced_process_snapshots::snapshot_entry_metadata;
+    match std::fs::symlink_metadata(snapshots_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => return Ok((None, Vec::new())),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, Vec::new()));
+        }
+        Err(error) => return Err(error),
+    }
+    let entries = match std::fs::read_dir(snapshots_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, Vec::new()));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut unrecorded = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if is_restore_upgrade_backup_name(&name) {
+            match snapshot_entry_metadata(&entry.path()) {
+                Ok(metadata) if metadata.is_dir() => return Ok((Some(name), Vec::new())),
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(recorded) = recorded
+            && is_unrecorded_user_snapshot(snapshots_dir, &name, recorded)?
+        {
+            unrecorded.push(name);
+        }
+    }
+    unrecorded.sort();
+    Ok((None, unrecorded))
+}
+
 /// Whether `name`, an entry of the sandbox's `snapshots_dir`, is a user
 /// snapshot that no name in `recorded` (the snapshot names of the sandbox's
 /// named local artifacts) records.
@@ -280,10 +355,9 @@ pub(in crate::service) fn is_unrecorded_user_snapshot(
 ) -> std::io::Result<bool> {
     use super::grpc_spaced_process_snapshots::{full_snapshot_complete, snapshot_entry_metadata};
     let is_disk = name.starts_with("d-");
-    if !(is_disk || name.starts_with("f-"))
-        || super::grpc_spaced_process_snapshots::is_internal_snapshot_name(name)
-        || recorded.contains(name)
-    {
+    let excluded_internal = super::grpc_spaced_process_snapshots::is_internal_snapshot_name(name)
+        && !is_restore_upgrade_backup_name(name);
+    if !(is_disk || name.starts_with("f-")) || excluded_internal || recorded.contains(name) {
         return Ok(false);
     }
     let path = snapshots_dir.join(name);
@@ -604,16 +678,58 @@ impl SandboxManagerService {
         result
     }
 
-    /// Refuse a suspended eviction of `sandbox_id` while its snapshot
-    /// directory holds a user snapshot no local artifact records (see
-    /// [`unrecorded_snapshots`]). The caller holds the artifact lock.
-    fn refuse_unrecorded_snapshots(&self, sandbox_id: &str) -> Result<(), Status> {
-        let unrecorded = self.unrecorded_snapshot_names(sandbox_id)?;
-        if unrecorded.is_empty() {
-            Ok(())
+    /// Refuse eviction inline (off the DB lock so the claim's SQLite write
+    /// stays in the same poll) when the sandbox holds an unretired
+    /// restore-upgrade backup and, for pinned or stale-copy claims, when an
+    /// unrecorded user snapshot is present.
+    fn refuse_eviction_snapshot_blockers(
+        &self,
+        sandbox_id: &str,
+        check_unrecorded: bool,
+    ) -> Result<(), Status> {
+        let recorded = if check_unrecorded {
+            let db = self.db_conn()?;
+            let names: std::collections::HashSet<String> =
+                crate::db::read::sandbox_view(&db, sandbox_id)
+                    .artifacts()
+                    .named()
+                    .map_err(|error| {
+                        Status::unavailable(format!(
+                            "couldn't read sandbox {sandbox_id}'s named snapshots: {error}"
+                        ))
+                    })?
+                    .into_iter()
+                    .map(|publication| publication.snapshot_name.to_string())
+                    .collect();
+            Some(names)
         } else {
-            Err(unrecorded_snapshot_status(sandbox_id, &unrecorded))
+            None
+        };
+        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
+        let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't list {}: {error}",
+                    snapshots_dir.display()
+                ))
+            })?;
+        if let Some(backup) = backup {
+            tracing::warn!(
+                sandbox_id,
+                backup = %backup,
+                "refusing eviction: unretired restore-upgrade backup is retained on disk"
+            );
+            return Err(
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
+                    "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}); \
+                     only a discard delete erases it"
+                )),
+            );
         }
+        if !unrecorded.is_empty() {
+            return Err(unrecorded_snapshot_status(sandbox_id, &unrecorded));
+        }
+        Ok(())
     }
 
     /// User snapshots missing from the registry, read under the artifact lock.
@@ -726,16 +842,16 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
-        // Under the artifact lock, which every writer of a named snapshot
-        // holds, a user snapshot without a row can't appear before the claim.
-        // A cluster-deleted sandbox's snapshots went with its cluster row, so
-        // that eviction doesn't look.
-        if matches!(
+        // Under the cleanup fence and (for pinned/stale-copy claims) the
+        // artifact lock, check for an unretired restore-upgrade backup and any
+        // unrecorded user snapshot in a single inline pass off the DB lock. A
+        // cluster-deleted sandbox's snapshots went with its cluster row, so
+        // only pinned and stale-copy claims check unrecorded snapshots.
+        let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
-        ) {
-            self.refuse_unrecorded_snapshots(sandbox_id)?;
-        }
+        );
+        self.refuse_eviction_snapshot_blockers(sandbox_id, check_unrecorded)?;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(
