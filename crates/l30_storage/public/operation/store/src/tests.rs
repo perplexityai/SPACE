@@ -417,3 +417,117 @@ async fn the_idempotency_keys_are_every_recorded_key() -> TestResult {
     );
     Ok(())
 }
+
+/// `advisory_lock_key` gives the values that the operation engine's private
+/// copy is pinned to (`public_operations::golden_tests` there), for the same
+/// org and keys, so a writer that uses either takes the same lock. Do not
+/// update a literal: a changed value splits one key's writers across locks.
+#[test]
+fn advisory_lock_key_keeps_the_engines_values() {
+    let org_id = OrgId::from_uuid(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0011));
+    for (api_product, method, path_template, idempotency_key, expected) in [
+        (
+            "native",
+            "POST",
+            "/sandboxes/{sandboxID}/fork",
+            "fork-retry-1",
+            4_471_225_230_367_618_515_i64,
+        ),
+        (
+            "admin",
+            "POST",
+            "/v1/sandboxes/{sandbox_id}:force-delete",
+            "admin-delete-1",
+            -8_554_937_569_431_419_415,
+        ),
+        (
+            "native",
+            "PATCH",
+            "/v1/sandboxes/{sandbox_id}",
+            "update-1",
+            2_625_690_112_213_087_607,
+        ),
+    ] {
+        let key = idempotency::IdempotencyKeyRef {
+            org_id,
+            method,
+            path_template,
+            idempotency_key,
+        };
+        assert_eq!(
+            idempotency::advisory_lock_key(api_product, &key),
+            expected,
+            "{api_product} {method} {path_template} {idempotency_key}"
+        );
+    }
+}
+
+/// `advisory_lock_key` against values computed outside Rust by a second
+/// implementation of the documented recipe. Each literal is the first 8 bytes,
+/// read as a big-endian i64, of SHA-256 over the org id's 16 UUID bytes, then
+/// a 0x00 byte and the UTF-8 bytes of each of the product, method, path
+/// template and key, in that order. Covers the volumes routes, a second org,
+/// a tab, an empty key, and two inputs that collide if a separator is dropped.
+/// Pure: no database.
+#[test]
+fn advisory_lock_key_matches_a_second_implementation() {
+    let o1 = OrgId::from_uuid(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0011));
+    let o2 = OrgId::from_uuid(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0022));
+    let cases: [(OrgId, &str, &str, &str, &str, i64); 7] = [
+        (
+            o1,
+            "native",
+            "POST",
+            "/v1/volumes",
+            "vol-create-1",
+            4_787_455_101_407_048_306,
+        ),
+        (
+            o2,
+            "admin",
+            "DELETE",
+            "/v1/volumes/{volume_id}",
+            "del 1\t",
+            -534_549_023_979_019_965,
+        ),
+        (o1, "native", "POST", "/x", "yz", 720_099_506_201_852_997),
+        (o1, "native", "POST", "/xy", "z", 7_050_679_365_940_992_996),
+        (
+            o1,
+            "native",
+            "POST",
+            "/v1/volumes",
+            "",
+            5_319_709_173_151_236_037,
+        ),
+        (
+            o1,
+            "Native",
+            "POST",
+            "/v1/volumes",
+            "vol-create-1",
+            5_896_343_806_589_354_274,
+        ),
+        (
+            o1,
+            "native",
+            "post",
+            "/v1/volumes",
+            "vol-create-1",
+            -3_782_329_182_317_167_760,
+        ),
+    ];
+    for (org_id, api_product, method, path_template, idempotency_key, expected) in cases {
+        let key = idempotency::IdempotencyKeyRef {
+            org_id,
+            method,
+            path_template,
+            idempotency_key,
+        };
+        assert_eq!(
+            idempotency::advisory_lock_key(api_product, &key),
+            expected,
+            "{api_product} {method} {path_template} {idempotency_key:?}"
+        );
+    }
+}

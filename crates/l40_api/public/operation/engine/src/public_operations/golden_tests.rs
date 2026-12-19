@@ -118,3 +118,69 @@ async fn sandbox_lock_keys_keep_their_text() -> TestResult {
     }
     Ok(())
 }
+
+/// The store's exported `advisory_lock_key` and this crate's private
+/// `idempotency_lock_key` give the same key for every product and method,
+/// for several orgs, path templates and keys, so the two copies are compared
+/// directly and not only through three shared literals. Pure: no database.
+#[test]
+fn exported_advisory_lock_key_equals_the_engines_copy() -> TestResult {
+    let fingerprint = RequestFingerprint::parse("0".repeat(64))?;
+    let orgs = [
+        ORG,
+        OrgId::from_uuid(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0022)),
+        OrgId::from_uuid(Uuid::nil()),
+    ];
+    let paths: [&'static str; 4] = [
+        "/v1/volumes",
+        "/v1/volumes/{volume_id}",
+        "/sandboxes/{sandboxID}/fork",
+        "/x",
+    ];
+    // Every key must pass IdempotencyKey::parse (non-empty, no NUL): the
+    // engine's type cannot hold any other. The empty key is pinned in
+    // `advisory_lock_key_matches_a_second_implementation`.
+    let keys = ["vol-create-1", "z", "yz", "a b\tc"];
+    let mut compared = 0_usize;
+    for org_id in orgs {
+        for api_product in ApiProduct::ALL {
+            for method in [
+                HttpOperationMethod::Post,
+                HttpOperationMethod::Patch,
+                HttpOperationMethod::Delete,
+            ] {
+                for path_template in paths {
+                    for text in keys {
+                        let key = IdempotencyKey::parse(text)?;
+                        let engine = idempotency_lock_key(
+                            org_id,
+                            api_product,
+                            &CreatePublicOperationIdempotency {
+                                method,
+                                path_template: OperationPathTemplate::new(path_template),
+                                key: &key,
+                                request_fingerprint: &fingerprint,
+                            },
+                        );
+                        let exported = operation_store::idempotency::advisory_lock_key(
+                            api_product.as_str(),
+                            &operation_store::idempotency::IdempotencyKeyRef {
+                                org_id,
+                                method: method.as_str(),
+                                path_template,
+                                idempotency_key: text,
+                            },
+                        );
+                        assert_eq!(
+                            exported, engine,
+                            "{api_product} {method:?} {path_template} {text:?}"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 3 * 2 * 3 * 4 * 4);
+    Ok(())
+}
