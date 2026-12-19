@@ -86,30 +86,43 @@ db_private_outside_tests! {
     fn rowless_restore_transfer_scopes(
         conn: &Connection,
     ) -> Result<Vec<(String, RestoreTransferScopeRow)>> {
-        let mut statement = conn.prepare(
-            "SELECT scopes.sandbox_id, scopes.transfer_scope_id,
+        rowless_restore_transfer_scopes_inner(conn, false)
+    }
+}
+
+pub(crate) fn rowless_restore_transfer_scopes_strict(
+    conn: &Connection,
+) -> Result<Vec<(String, RestoreTransferScopeRow)>> {
+    rowless_restore_transfer_scopes_inner(conn, true)
+}
+
+fn rowless_restore_transfer_scopes_inner(
+    conn: &Connection,
+    strict: bool,
+) -> Result<Vec<(String, RestoreTransferScopeRow)>> {
+    let mut statement = conn.prepare(
+        "SELECT scopes.sandbox_id, scopes.transfer_scope_id,
                 scopes.execution_generation, scopes.activation_attempt_id,
                 scopes.staging_dir
            FROM sandbox_restore_transfer_scopes AS scopes
       LEFT JOIN sandboxes ON sandboxes.id = scopes.sandbox_id
           WHERE sandboxes.id IS NULL",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut scopes = Vec::new();
-        while let Some(row) = rows.next()? {
-            let decoded = (|| Ok((row.get(0)?, restore_transfer_scope_from_row(row, 1)?)))();
-            match decoded {
-                Ok(scope) => scopes.push(scope),
-                Err(error) if is_row_decode_error(&error) => tracing::warn!(
-                    sandbox_id = ?row.get_ref(0)?,
-                    error = %describe_raw_error(&error),
-                    "retaining malformed rowless restore scope; operator repair required"
-                ),
-                Err(error) => return Err(error.into()),
-            }
+    )?;
+    let mut rows = statement.query([])?;
+    let mut scopes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let decoded = (|| Ok((row.get(0)?, restore_transfer_scope_from_row(row, 1)?)))();
+        match decoded {
+            Ok(scope) => scopes.push(scope),
+            Err(error) if !strict && is_row_decode_error(&error) => tracing::warn!(
+                sandbox_id = ?row.get_ref(0)?,
+                error = %describe_raw_error(&error),
+                "retaining malformed rowless restore scope; operator repair required"
+            ),
+            Err(error) => return Err(error.into()),
         }
-        Ok(scopes)
     }
+    Ok(scopes)
 }
 
 pub fn retire_rowless_restore_transfer_scope(

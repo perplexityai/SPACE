@@ -361,6 +361,13 @@ pub(in crate::service) enum SnapshotDrainHold {
     UnrecordedUserSnapshots,
 }
 
+/// On-disk and rowless restore-staging backup findings for node drain preview
+/// and live drain confirmation.
+pub(super) struct RestoreStagingBackupScan {
+    pub(super) tracked_holds: Vec<String>,
+    pub(super) rowless_blockers: Vec<(Option<String>, String)>,
+}
+
 /// The refusal of a cluster-deleted eviction of `sandbox_id` while `hold`
 /// holds it: the hold ends on its own, so the caller retries on its next sync.
 fn held_status(sandbox_id: &str, hold: &str) -> Status {
@@ -681,10 +688,11 @@ impl SandboxManagerService {
         sandbox_id: &str,
         check_unrecorded: bool,
     ) -> Result<(Option<String>, Vec<String>), Status> {
-        let recorded = if check_unrecorded {
+        let (recorded, restore_scope) = {
             let db = self.db_conn()?;
-            let names: std::collections::HashSet<String> =
-                crate::db::read::sandbox_view(&db, sandbox_id)
+            let view = crate::db::read::sandbox_view(&db, sandbox_id);
+            let recorded = if check_unrecorded {
+                let names: std::collections::HashSet<String> = view
                     .artifacts()
                     .named()
                     .map_err(|error| {
@@ -695,17 +703,59 @@ impl SandboxManagerService {
                     .into_iter()
                     .map(|publication| publication.snapshot_name.to_string())
                     .collect();
-            Some(names)
-        } else {
-            None
+                Some(names)
+            } else {
+                None
+            };
+            let restore_scope = view.restore_scope().scope().map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't read sandbox {sandbox_id}'s restore transfer scope: {error}"
+                ))
+            })?;
+            (recorded, restore_scope)
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref()).map_err(|error| {
-            Status::unavailable(format!(
-                "couldn't list {}: {error}",
-                snapshots_dir.display()
-            ))
-        })
+        let (mut backup, unrecorded) =
+            inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref()).map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't list {}: {error}",
+                    snapshots_dir.display()
+                ))
+            })?;
+        if backup.is_none()
+            && let Some(scope) = restore_scope
+        {
+            let id = sandbox_id.parse::<SandboxId>().map_err(|error| {
+                Status::unavailable(format!(
+                    "invalid sandbox id {sandbox_id} for restore transfer scope: {error}"
+                ))
+            })?;
+            let staged_snapshots = self
+                .restore_staging_root(id, scope.transfer_scope_id)
+                .join("snapshots");
+            let (staged_backup, _) =
+                inspect_eviction_snapshots(&staged_snapshots, None).map_err(|error| {
+                    Status::unavailable(format!(
+                        "couldn't list {}: {error}",
+                        staged_snapshots.display()
+                    ))
+                })?;
+            if staged_backup.is_some() {
+                backup = staged_backup;
+            } else {
+                let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
+                    &id.to_string(),
+                    scope.transfer_scope_id,
+                );
+                if scope.staging_dir != expected.to_string_lossy() {
+                    return Err(Status::unavailable(format!(
+                        "restore staging path for sandbox {sandbox_id} does not match its \
+                         transfer scope; preserving evidence"
+                    )));
+                }
+            }
+        }
+        Ok((backup, unrecorded))
     }
 
     fn refuse_eviction_snapshot_blockers(
@@ -758,6 +808,177 @@ impl SandboxManagerService {
         }
     }
 
+    /// Scan rowless `sandbox_restore_transfer_scopes` rows and hidden
+    /// `.{sandbox_id}.restore-{scope}` directories under `cache_root()` for
+    /// unretired restore-upgrade backups (including remnants left by older
+    /// binaries without a sandbox or scope row). Fails closed on malformed
+    /// rowless scope rows, mismatched staging paths, or directory read errors.
+    pub(super) fn scan_restore_staging_backups(
+        &self,
+        tracked_ids: &std::collections::BTreeSet<String>,
+        wanted: impl Fn() -> bool,
+    ) -> Result<Option<RestoreStagingBackupScan>, Status> {
+        if !wanted() {
+            return Ok(None);
+        }
+        let rowless_scopes = {
+            let db = self.db_conn()?;
+            crate::db::scan::rowless_restore_scopes(
+                &db,
+                crate::db::scan::RowlessRestoreScopes::AllStrict,
+            )
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't read rowless restore transfer scopes: {error}"
+                ))
+            })?
+        };
+        let mut checked_paths = std::collections::HashSet::new();
+        let mut tracked_holds = Vec::new();
+        let mut rowless_blockers = Vec::new();
+        for (sandbox_id, scope) in rowless_scopes {
+            if !wanted() {
+                return Ok(None);
+            }
+            let id = sandbox_id.parse::<SandboxId>().map_err(|error| {
+                Status::unavailable(format!(
+                    "invalid sandbox id {sandbox_id} in rowless restore transfer scope: {error}"
+                ))
+            })?;
+            let staged_root = self.restore_staging_root(id, scope.transfer_scope_id);
+            checked_paths.insert(staged_root.clone());
+            let staged_snapshots = staged_root.join("snapshots");
+            let (backup, _) =
+                inspect_eviction_snapshots(&staged_snapshots, None).map_err(|error| {
+                    Status::unavailable(format!(
+                        "couldn't list {}: {error}",
+                        staged_snapshots.display()
+                    ))
+                })?;
+            if let Some(backup) = backup {
+                if tracked_ids.contains(&sandbox_id) {
+                    tracked_holds.push(sandbox_id);
+                } else {
+                    rowless_blockers.push((
+                        Some(id.to_string()),
+                        format!(
+                            "retained restore-upgrade backup {backup} in restore staging \
+                             directory {}",
+                            staged_root.display()
+                        ),
+                    ));
+                }
+            } else {
+                let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
+                    &id.to_string(),
+                    scope.transfer_scope_id,
+                );
+                if scope.staging_dir != expected.to_string_lossy() {
+                    return Err(Status::unavailable(format!(
+                        "rowless restore scope for sandbox {sandbox_id} has mismatched staging \
+                         path; preserving evidence"
+                    )));
+                }
+            }
+        }
+        if !wanted() {
+            return Ok(None);
+        }
+        let entries = match std::fs::read_dir(self.cache_root()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracked_holds.sort();
+                tracked_holds.dedup();
+                rowless_blockers.sort_by(|left, right| left.1.cmp(&right.1));
+                return Ok(Some(RestoreStagingBackupScan {
+                    tracked_holds,
+                    rowless_blockers,
+                }));
+            }
+            Err(error) => {
+                return Err(Status::unavailable(format!(
+                    "couldn't list {}: {error}",
+                    self.cache_root().display()
+                )));
+            }
+        };
+        for entry in entries {
+            if !wanted() {
+                return Ok(None);
+            }
+            let entry = entry.map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't read entry in {}: {error}",
+                    self.cache_root().display()
+                ))
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Some((raw_id, raw_scope)) = name
+                .strip_prefix('.')
+                .and_then(|rest| rest.split_once(".restore-"))
+            else {
+                continue;
+            };
+            if raw_id.is_empty() || raw_scope.is_empty() {
+                continue;
+            }
+            let path = entry.path();
+            if checked_paths.contains(&path) {
+                continue;
+            }
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(Status::unavailable(format!(
+                        "couldn't inspect {}: {error}",
+                        path.display()
+                    )));
+                }
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let snapshots_dir = path.join("snapshots");
+            let (backup, _) =
+                inspect_eviction_snapshots(&snapshots_dir, None).map_err(|error| {
+                    Status::unavailable(format!(
+                        "couldn't list {}: {error}",
+                        snapshots_dir.display()
+                    ))
+                })?;
+            if let Some(backup) = backup {
+                if tracked_ids.contains(raw_id) {
+                    tracked_holds.push(raw_id.to_owned());
+                } else {
+                    let parsed_id = raw_id
+                        .parse::<SandboxId>()
+                        .ok()
+                        .filter(|id| id.to_string() == raw_id)
+                        .map(|id| id.to_string());
+                    rowless_blockers.push((
+                        parsed_id,
+                        format!(
+                            "retained restore-upgrade backup {backup} in restore staging \
+                             directory {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        tracked_holds.sort();
+        tracked_holds.dedup();
+        rowless_blockers.sort_by(|left, right| left.1.cmp(&right.1));
+        Ok(Some(RestoreStagingBackupScan {
+            tracked_holds,
+            rowless_blockers,
+        }))
+    }
+
     async fn evict_local_sandbox_owned(
         &self,
         sandbox_id: &str,
@@ -776,39 +997,20 @@ impl SandboxManagerService {
                 .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?
         };
 
-        // Exclude live staging for failed-restoring and quarantined rows.
-        // For the failed-restoring shape: the marker only says
-        // a staging attempt failed once, and a retry reuses the row without
-        // clearing it. A retry holds the per-sandbox staging lock for its
-        // whole pull (`recovery_cross_node`), and nothing writes the row
-        // mid-pull, so the quiescence check alone can go stale under a
-        // multi-GB transfer. Taking the lock non-blocking here proves no
-        // pull is live at claim time. Refusal is `Aborted`, not
-        // `FailedPrecondition`: node-ctl retries it on its next sync rather
-        // than paying the flat cluster-deleted back-off, because a pull ends
-        // on its own timescale. The guard is released right after the claim
-        // commits — the `DeleteRow` cleanup below takes the same lock
-        // blocking — and a retry cannot restart in that gap because the row
-        // is already `deleting`.
-        let staging_guard = match claim {
-            EvictionClaim::Stopped
-            | EvictionClaim::FailedRestoring
-            | EvictionClaim::Quarantined => Some(
-                self.auto_lifecycle
-                    .try_staging_guard(sandbox_id)
-                    .ok_or_else(|| {
-                        Status::aborted(format!(
-                            "sandbox {sandbox_id} has a restore staging pull in flight; retry \
-                             the cluster-deleted eviction on the next sync"
-                        ))
-                    })?,
-            ),
-            EvictionClaim::SuspendedPinned(_)
-            | EvictionClaim::DeletedSuspended(_)
-            | EvictionClaim::StaleUpgradeCopy { .. }
-            | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
-            | EvictionClaim::TeardownExecutionRetired { .. } => None,
-        };
+        // Exclude live restore staging across all eviction claims. Taking the
+        // lock non-blocking here proves no staging pull is live while we scan
+        // both canonical and restore-scope `snapshots/` directories and commit
+        // the SQLite claim; `DeleteRow` cleanup takes the same lock blocking
+        // afterward. Refusal is `Aborted`, not `FailedPrecondition`, so callers
+        // retry on the next sync rather than paying a flat back-off.
+        let staging_guard = self
+            .auto_lifecycle
+            .try_staging_guard(sandbox_id)
+            .ok_or_else(|| {
+                Status::aborted(format!(
+                    "sandbox {sandbox_id} has a restore staging pull in flight; retry eviction"
+                ))
+            })?;
         // A suspended row's eviction deletes every local artifact of the
         // sandbox, and a backup being admitted (`enqueue_artifact_backup`
         // holds the artifact lock from reading the row until its upload job

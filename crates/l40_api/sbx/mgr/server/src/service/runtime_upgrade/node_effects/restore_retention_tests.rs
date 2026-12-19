@@ -71,6 +71,27 @@ impl H {
                 rec.lock().unwrap().push(req);
                 Ok(CleanupSandboxResponse::default())
             })
+            .unary(
+                "ListOrphanCandidates",
+                |_: pplx_space_node_mgr_client::proto::ListOrphanCandidatesRequest| {
+                    Ok(
+                        pplx_space_node_mgr_client::proto::ListOrphanCandidatesResponse {
+                            complete: true,
+                            orphan_inventory_coverage: Some(
+                                pplx_space_node_mgr_client::proto::OrphanInventoryCoverage {
+                                    gateway_run_dirs: i32::from(
+                                        pplx_space_node_mgr_client::proto::OrphanResourceState::Enumerated,
+                                    ),
+                                    root_forward_chain: i32::from(
+                                        pplx_space_node_mgr_client::proto::OrphanResourceState::Enumerated,
+                                    ),
+                                },
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                },
+            )
             .serve();
         let opts = SandboxManagerServiceOptions {
             node_manager: node.connector(),
@@ -607,4 +628,168 @@ async fn interrupted_exchange_displaced_backup_blocks_staging_cleanup() {
     h.svc
         .verify_exchanged_restore_remnant(id, &scope, &new_uri)
         .unwrap();
+}
+
+#[tokio::test]
+async fn eviction_and_drain_fence_displaced_restore_backups() {
+    use crate::proto::{
+        DrainNodeRequest, PreviewDrainNodeRequest,
+        drain_node_request::{Drain, Op},
+        drain_node_response::Result as DrainResult,
+    };
+    use pplx_space_rpc_contracts::drain_node_signals::{
+        PREVIEW_EVIDENCE_ERROR_METADATA, PREVIEW_NODE_READ_FAILED,
+    };
+
+    let h = H::new();
+    let id: SandboxId = h.id.parse().unwrap();
+    let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
+    let staging_dir = crate::snapshot_restore::remote_restore_metadata_staging_dir(&h.id, scope_id)
+        .to_string_lossy()
+        .into_owned();
+    let staged = h.svc.restore_staging_root(id, scope_id);
+    let displaced_snaps = staged.join("snapshots");
+    let backup_dir = displaced_snaps.join(format!("{PREFIX}{}", AttemptId::new()));
+    fs::create_dir_all(&backup_dir).unwrap();
+    fs::write(backup_dir.join("rootfs.ext4"), DISK).unwrap();
+
+    // 1. FailedRestoring eviction with a displaced staging backup (canonical
+    // `snapshots/` empty) refuses with retained-copy metadata before mutating
+    // the row, and leaves both the row and backup intact.
+    {
+        let conn = h.svc.db_conn().unwrap();
+        conn.execute(
+            "UPDATE sandboxes SET state = 'restoring', restore_origin = 'remote', \
+             restore_phase = 'artifact_staging', \
+             restore_storage_uri = 's3://bucket/suspend/key?region=us-east-1', \
+             current_local_artifact_id = NULL, current_local_artifact_kind = NULL, \
+             current_local_artifact_origin = NULL, failure_reason = 'staging failed' WHERE id = ?1",
+            [&h.id],
+        )
+        .unwrap();
+        db::insert_restore_transfer_scope(&conn, &h.id, scope_id, None, None, &staging_dir)
+            .unwrap();
+    }
+    let updated_at = db::read::sandbox(&h.svc.db_conn().unwrap(), &h.id)
+        .unwrap()
+        .unwrap()
+        .updated_at;
+    let err = h
+        .svc
+        .evict_local_sandbox(&h.id, EvictionClaim::FailedRestoring, Some(&updated_at))
+        .await
+        .unwrap_err();
+    assert!(is_retained(&err), "{err}");
+    assert_eq!(
+        db::read::sandbox(&h.svc.db_conn().unwrap(), &h.id)
+            .unwrap()
+            .unwrap()
+            .state
+            .lifecycle(),
+        SandboxState::Restoring
+    );
+    intact(&backup_dir);
+    assert!(h.cleanups.lock().unwrap().is_empty());
+
+    // 2. Rowless scope with a displaced backup blocks both live drain and full
+    // drain preview (keeping `report.blocked.len() == evidence.findings.len()`).
+    {
+        let conn = h.svc.db_conn().unwrap();
+        db::delete_sandbox(&conn, &h.id).unwrap();
+        db::insert_restore_transfer_scope(&conn, &h.id, scope_id, None, None, &staging_dir)
+            .unwrap();
+    }
+    // Remove canonical cache dir so only the hidden `.{id}.restore-{scope}` dir exists.
+    fs::remove_dir_all(h.cache.join(&h.id)).unwrap();
+    let drain_req = |generation| {
+        internal_request(DrainNodeRequest {
+            generation,
+            op: Some(Op::Drain(Drain { evacuate: false })),
+        })
+    };
+    let cancel_req = |generation| {
+        internal_request(DrainNodeRequest {
+            generation,
+            op: Some(Op::Cancel(crate::proto::drain_node_request::Cancel {})),
+        })
+    };
+    let preview_req = || {
+        internal_request(PreviewDrainNodeRequest {
+            include_orphan_inventory: true,
+        })
+    };
+    let preview = h
+        .svc
+        .preview_drain_node_for_test(preview_req())
+        .await
+        .unwrap()
+        .into_inner();
+    let report = preview.report.unwrap();
+    let evidence = preview.full_evidence.unwrap();
+    assert_eq!(report.blocked.len(), 1);
+    assert_eq!(evidence.findings.len(), report.blocked.len());
+    assert_eq!(
+        evidence.findings[0].code(),
+        crate::proto::DrainFindingCode::OrphanCacheDir
+    );
+    let live = h.svc.drain_node(drain_req(1)).await.unwrap().into_inner();
+    let DrainResult::Drain(live_report) = live.result.unwrap() else {
+        panic!("expected drain report");
+    };
+    assert_eq!(live_report.blocked.len(), 1, "{:?}", live_report.blocked);
+
+    // 3. Remnant left by an older binary with no `sandboxes` row and no
+    // `sandbox_restore_transfer_scopes` row still blocks live drain and preview.
+    h.svc
+        .db_conn()
+        .unwrap()
+        .execute("DELETE FROM sandbox_restore_transfer_scopes", [])
+        .unwrap();
+    let legacy_live = h.svc.drain_node(drain_req(1)).await.unwrap().into_inner();
+    let DrainResult::Drain(legacy_report) = legacy_live.result.unwrap() else {
+        panic!("expected drain report");
+    };
+    assert_eq!(legacy_report.blocked.len(), 1);
+
+    // 4. Malformed rowless scope row fails closed in strict scan, live drain,
+    // and full preview.
+    fs::remove_dir_all(&staged).unwrap();
+    h.svc
+        .db_conn()
+        .unwrap()
+        .execute(
+            "INSERT INTO sandbox_restore_transfer_scopes \
+             (sandbox_id, transfer_scope_id, staging_dir, created_at) \
+             VALUES (?1, 'not-a-uuid', ?2, '2026-01-01T00:00:00Z')",
+            db::fixture::params![&h.id, &staging_dir],
+        )
+        .unwrap();
+    db::scan::rowless_restore_scopes(
+        &h.svc.db_conn().unwrap(),
+        db::scan::RowlessRestoreScopes::AllStrict,
+    )
+    .unwrap_err();
+    let malformed_live = h.svc.drain_node(drain_req(1)).await.unwrap().into_inner();
+    let DrainResult::Drain(malformed_report) = malformed_live.result.unwrap() else {
+        panic!("expected drain report");
+    };
+    assert_eq!(malformed_report.blocked.len(), 1);
+    h.svc.drain_node(cancel_req(1)).await.unwrap();
+    let malformed_preview = h
+        .svc
+        .preview_drain_node_for_test(preview_req())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        malformed_preview.code(),
+        Code::Unavailable,
+        "{malformed_preview:?}"
+    );
+    assert_eq!(
+        malformed_preview
+            .metadata()
+            .get(PREVIEW_EVIDENCE_ERROR_METADATA)
+            .unwrap(),
+        PREVIEW_NODE_READ_FAILED
+    );
 }

@@ -418,6 +418,54 @@ async fn restore_rootfs_policy_failure_is_permanent_not_a_retry_response() {
     assert!(provenance.storage_uri.is_none());
 }
 
+#[tokio::test]
+async fn restore_retained_filesystem_copy_is_permanent_and_inspection_io_is_retryable() {
+    let sandbox_id = SandboxId::new();
+    let sandbox_id_str = sandbox_id.to_string();
+    let mut provenance = RestoredSnapshotProvenance::default();
+    let retained = stage_remote_suspend_restore_if_needed(
+        &sandbox_id_str,
+        &SandboxManagerService::for_test(crate::db::test_conn()),
+        SuspendRestorePlacement::RemoteOnly,
+        Some("s3://test/selected-snapshot?region=us-east-1"),
+        &mut provenance,
+        |_, _| async move {
+            Err(
+                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
+                    sandbox_id,
+                    context: "in-place restore-scope cleanup",
+                },
+            )
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&retained),
+        "{retained:?}"
+    );
+    let io_error = stage_remote_suspend_restore_if_needed(
+        &sandbox_id_str,
+        &SandboxManagerService::for_test(crate::db::test_conn()),
+        SuspendRestorePlacement::RemoteOnly,
+        Some("s3://test/selected-snapshot?region=us-east-1"),
+        &mut provenance,
+        |_, _| async move {
+            Err(
+                crate::snapshot_restore::RestoreError::InspectRestoreUpgradeBackup {
+                    sandbox_id,
+                    context: "in-place restore-scope cleanup",
+                    path: std::path::PathBuf::from("/tmp/snapshots"),
+                    source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+                },
+            )
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(io_error.code(), tonic::Code::Unavailable);
+}
+
 async fn run_selected_remote_stage_for_test(
     cache_dir: &std::path::Path,
     sandbox_id: &str,

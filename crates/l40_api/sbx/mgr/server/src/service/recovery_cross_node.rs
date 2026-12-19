@@ -1734,7 +1734,7 @@ impl SandboxManagerService {
                 Err(error) => return Err(error),
             };
             if let Some(published) = published {
-                let exchanged_scope = {
+                let scope = {
                     let db = self.db_conn().map_err(|_| {
                         crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
                     })?;
@@ -1742,7 +1742,33 @@ impl SandboxManagerService {
                         .restore_scope()
                         .scope()
                         .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
-                        .filter(|scope| std::path::Path::new(&scope.staging_dir).exists())
+                };
+                let exchanged_scope = if let Some(scope) = scope {
+                    let expected = crate::snapshot_restore::remote_restore_metadata_staging_dir(
+                        &canonical_id,
+                        scope.transfer_scope_id,
+                    );
+                    if scope.staging_dir != expected.to_string_lossy() {
+                        return Err(RestoreError::Other(format!(
+                            "restore staging path for {canonical_id} does not match sandbox and \
+                             transfer scope; preserving evidence"
+                        )));
+                    }
+                    let staged = self.restore_staging_root(sandbox_id, scope.transfer_scope_id);
+                    let remnant_present = self
+                        .blocking_artifact_io(move |_| match std::fs::symlink_metadata(&staged) {
+                            Ok(_) => Ok(true),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                            Err(error) => Err(Status::unavailable(format!(
+                                "inspect exchanged restore remnant {}: {error}",
+                                staged.display()
+                            ))),
+                        })
+                        .await
+                        .map_err(|error| RestoreError::Other(error.message().to_owned()))?;
+                    remnant_present.then_some(scope)
+                } else {
+                    None
                 };
                 let exchanged_scope_to_clean = if let Some(scope) = exchanged_scope {
                     let Some(execution_generation) = execution_generation else {
