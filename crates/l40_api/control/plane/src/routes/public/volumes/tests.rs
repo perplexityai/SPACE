@@ -288,6 +288,14 @@ async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
             "created_at": created_at,
         })
     );
+    let spec = pplx_space_public_api_http::public_docs::public_openapi_value();
+    let schema = &spec["paths"]["/volumes"]["post"]["responses"]["201"]["content"]["application/json"]
+        ["schema"];
+    let validator = jsonschema::validator_for(schema).expect("volume response schema");
+    assert!(validator.is_valid(&first));
+    let mut leaked = first.clone();
+    leaked["tenant_id"] = json!(label);
+    assert!(!validator.is_valid(&leaked));
 
     // Omitting attribution on a retry must not create a second key scope.
     let (st, _, replay) = post(&app, Some(key), "k1", &[]).await;

@@ -569,6 +569,37 @@ fn insert_port_paths(paths: &mut Map<String, Value>, idempotency_key_parameter: 
 }
 
 fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter: &Value) {
+    let volume = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "created_by", "limit_mib", "lifetime", "state",
+                     "failure_reason", "latest_operation_id", "created_at", "attachments"],
+        "properties": {
+            "id": { "type": "string" },
+            "created_by": { "type": ["string", "null"] },
+            "limit_mib": { "type": "integer", "minimum": 1 },
+            "lifetime": { "const": "sandbox" },
+            "state": { "enum": ["available", "attaching", "attached", "failed_bound"] },
+            "failure_reason": { "enum": ["device_attach_failed", "mount_failed", "attach_outcome_unknown", null] },
+            "latest_operation_id": { "type": ["string", "null"] },
+            "created_at": { "type": "string", "format": "date-time" },
+            "attachments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["sandbox_id", "path", "subpath", "access", "operation_id"],
+                    "properties": {
+                        "sandbox_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "subpath": { "type": ["string", "null"] },
+                        "access": { "const": "write" },
+                        "operation_id": { "type": "string" }
+                    }
+                }
+            }
+        }
+    });
     paths.insert(
         "/volumes".to_string(),
         json!({
@@ -595,7 +626,10 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
                     }
                 },
                 "responses": {
-                    "201": { "description": "Volume created" },
+                    "201": {
+                        "description": "Volume created",
+                        "content": { "application/json": { "schema": volume } }
+                    },
                     "400": { "description": "Invalid request" },
                     "401": { "description": "Unauthorized" },
                     "403": { "description": "Owner assertion rejected" },
