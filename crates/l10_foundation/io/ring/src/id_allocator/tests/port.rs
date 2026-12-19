@@ -99,6 +99,52 @@ fn is_occupied_is_the_opposite_of_is_free() {
     assert!(!allocator.is_occupied(0));
 }
 
+/// Upstream's ring allocates and then compares the id with the table size, so
+/// each call on a full table takes one more id. `allocate_below` takes none.
+#[test]
+fn a_full_range_fails_every_time_and_takes_no_id() {
+    let allocator = ReloadableIDAllocator::new(0);
+    let taken: Vec<_> = (0..3).map(|_| allocator.allocate_below(3)).collect();
+    assert_eq!(taken, [Some(0), Some(1), Some(2)]);
+    for _ in 0..100 {
+        assert_eq!(allocator.allocate_below(3), None);
+    }
+    assert!(allocator.is_free(3));
+    assert_eq!(allocator.allocate_below(4), Some(3));
+}
+
+#[test]
+fn the_first_call_after_a_release_succeeds() {
+    let allocator = ReloadableIDAllocator::new(0);
+    assert_eq!(take(&allocator, 3), [0, 1, 2]);
+    assert_eq!(allocator.allocate_below(3), None);
+    allocator.recycle(1);
+    assert_eq!(allocator.allocate_below(3), Some(1));
+    assert_eq!(allocator.allocate_below(3), None);
+}
+
+/// `occupy_idx(5)` puts 0 to 4 in the free queue. A caller with limit 3 gets
+/// 0, 1, 2 and then nothing; 3 and 4 keep their place, and the scan goes past
+/// them to an id below the limit that is recycled later.
+#[test]
+fn an_id_at_or_over_the_limit_stays_in_the_free_queue() {
+    let allocator = ReloadableIDAllocator::new(0);
+    allocator.occupy_idx(5);
+    let below: Vec<_> = (0..4).map(|_| allocator.allocate_below(3)).collect();
+    assert_eq!(below, [Some(0), Some(1), Some(2), None]);
+    allocator.recycle(1);
+    assert_eq!(allocator.allocate_below(3), Some(1));
+    assert_eq!(take(&allocator, 3), [3, 4, 6]);
+}
+
+#[test]
+fn a_limit_of_zero_gives_nothing() {
+    let allocator = ReloadableIDAllocator::new(0);
+    assert_eq!(allocator.allocate_below(0), None);
+    assert!(allocator.is_free(0));
+    assert_eq!(allocator.allocate(), 0);
+}
+
 /// Builds the state the poisoned-lock test starts from: ids 0 to 3 handed out,
 /// then 1 recycled.
 fn used_allocator() -> ReloadableIDAllocator {
@@ -108,13 +154,14 @@ fn used_allocator() -> ReloadableIDAllocator {
     allocator
 }
 
-/// Calls each of the four functions that take the lock, and returns what they
+/// Calls each of the five functions that take the lock, and returns what they
 /// answered.
 fn use_every_locking_function(allocator: &ReloadableIDAllocator) -> (bool, bool, Vec<u32>) {
     let free = (allocator.is_free(1), allocator.is_free(2));
     allocator.recycle(2);
     allocator.occupy_idx(6);
-    (free.0, free.1, take(allocator, 5))
+    let below = allocator.allocate_below(2).into_iter();
+    (free.0, free.1, below.chain(take(allocator, 4)).collect())
 }
 
 /// Upstream unwrapped the lock, so a panic while the lock was held made every

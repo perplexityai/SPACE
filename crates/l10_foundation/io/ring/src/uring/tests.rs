@@ -4,7 +4,7 @@
 use io_uring::opcode::Nop;
 use io_uring::squeue::{Entry, Entry128};
 
-use super::{AsyncIoRingBuilder, AsyncIoRingSQE};
+use super::{AsyncIoRingBuilder, AsyncIoRingSQE, Error};
 
 #[test]
 fn the_builder_rejects_each_value_over_its_limit() {
@@ -25,6 +25,22 @@ fn the_builder_rejects_each_value_over_its_limit() {
         let refused = builder.build().err().map(|err| err.to_string());
         assert_eq!(refused.as_deref(), Some(want));
     }
+}
+
+/// Both values are over their limits, so the text shows which check came
+/// first. `InvalidConfig` is the builder's own refusal; the kernel's is
+/// `Kernel`. The test does not count system calls, so it does not show
+/// that `build` asked the kernel for nothing before it refused.
+#[test]
+fn both_queues_over_their_limits_give_the_sqe_entries_refusal() {
+    let both = AsyncIoRingBuilder::<Entry>::new()
+        .sqe_entries(4097)
+        .cqe_entries(8193);
+    let refused = both.build().err();
+    assert!(
+        matches!(refused, Some(Error::InvalidConfig("too much sqe entries"))),
+        "got {refused:?}"
+    );
 }
 
 /// The kernel is not asked here: a file table of 8192 also needs a soft

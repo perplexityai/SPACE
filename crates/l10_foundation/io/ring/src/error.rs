@@ -8,6 +8,15 @@ pub enum Error {
     /// A value given to the builder is over its limit, or two values conflict.
     #[error("{0}")]
     InvalidConfig(&'static str),
+    /// The ring was built without the sparse table that the call needs.
+    #[error("{0}")]
+    NoSparseTable(&'static str),
+    /// Every index of the sparse table is in use. No index was taken.
+    #[error("{0}")]
+    TableFull(&'static str),
+    /// The index is not in use. Nothing was changed.
+    #[error("{0} {1}")]
+    UnusedIndex(&'static str, u32),
     /// The kernel refused the call that the text names.
     #[error("{0}")]
     Kernel(&'static str, #[source] io::Error),

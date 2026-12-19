@@ -11,6 +11,7 @@ space_rust_library(
         "src/error.rs",
         "src/id_allocator.rs",
         "src/lib.rs",
+        "src/sparse_table.rs",
         "src/uring.rs",
     ],
     crate_features = ["default"],
@@ -21,6 +22,7 @@ space_rust_library(
     deps = select({
         "@platforms//os:linux": [
             "@crates//:io-uring-0.7.17",
+            "@crates//:libc-0.2.189",
             "@crates//:thiserror-2.0.20",
         ],
         "//conditions:default": [],
@@ -36,6 +38,8 @@ space_rust_test(
         "src/id_allocator/tests/carried.rs",
         "src/id_allocator/tests/port.rs",
         "src/lib.rs",
+        "src/sparse_table.rs",
+        "src/sparse_table/tests.rs",
         "src/uring.rs",
         "src/uring/tests.rs",
     ],
@@ -49,6 +53,7 @@ space_rust_test(
     ] + select({
         "@platforms//os:linux": [
             "@crates//:io-uring-0.7.17",
+            "@crates//:libc-0.2.189",
             "@crates//:thiserror-2.0.20",
         ],
         "//conditions:default": [],
@@ -69,5 +74,6 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
+        "@crates//:libc-0.2.189",
     ],
 )

@@ -4,6 +4,8 @@
 mod error;
 mod id_allocator;
 #[cfg(target_os = "linux")]
+mod sparse_table;
+#[cfg(target_os = "linux")]
 mod uring;
 
 #[cfg(target_os = "linux")]

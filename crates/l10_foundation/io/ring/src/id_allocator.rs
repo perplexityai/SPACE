@@ -100,6 +100,25 @@ impl ReloadableIDAllocator {
         }
     }
 
+    /// Hands out an id below `limit`, or returns `None` and changes nothing
+    /// when there is none. An id at or over `limit` stays in the free queue;
+    /// the search goes past it, so the cost is linear in the queue length
+    /// when such ids are in the queue, and constant when none is.
+    pub fn allocate_below(&self, limit: u32) -> Option<u32> {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = inner.free_ids.iter().position(|id| *id < limit) {
+            let id = inner.free_ids.remove(pos)?;
+            inner.free_ids_lookup.remove(&id);
+            return Some(id);
+        }
+        if inner.next_id >= limit {
+            return None;
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        Some(id)
+    }
+
     pub fn recycle(&self, id: u32) {
         self.inner
             .lock()

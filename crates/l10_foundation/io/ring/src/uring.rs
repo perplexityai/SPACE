@@ -1,5 +1,5 @@
-// Ported from AgentENV storage/util/src/io_ring/uring.rs L1-14, L83-250, L502-509
-// at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/util/src/io_ring/uring.rs L1-14, L83-250, L339-431, L440-454,
+// L502-509 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 
@@ -7,10 +7,11 @@ use io_uring::{IoUring, squeue::EntryMarker as SQEMarker};
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::rc::Rc;
 
 use crate::error::Error;
+use crate::sparse_table::{BUFFERS, FILES, SparseTable};
 
 pub trait AsyncIoRingSQE: SQEMarker + Send + Sync + Sized + 'static {
     fn user_data(self, user_data: u64) -> Self;
@@ -123,6 +124,10 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
     pub fn build(self) -> Result<AsyncIoRing<S>, Error> {
         self.check()?;
         // `check` has bounded each value, so no cast below loses a bit.
+        let (buffers, files) = (
+            self.nr_sparse_buffer.map(|nr| nr as u32),
+            self.nr_sparse_file.map(|nr| nr as u32),
+        );
         let ring = IoUring::builder()
             .setup_coop_taskrun()
             .setup_single_issuer()
@@ -135,16 +140,20 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
                 .register_files(fds)
                 .map_err(Error::kernel("register_files"))?;
         }
-        if let Some(nr) = self.nr_sparse_buffer {
-            let registered = submitter.register_buffers_sparse(nr as u32);
+        if let Some(nr) = buffers {
+            let registered = submitter.register_buffers_sparse(nr);
             registered.map_err(Error::kernel("register_buffers_sparse"))?;
         }
-        if let Some(nr) = self.nr_sparse_file {
-            let registered = submitter.register_files_sparse(nr as u32);
+        if let Some(nr) = files {
+            let registered = submitter.register_files_sparse(nr);
             registered.map_err(Error::kernel("register_files_sparse"))?;
         }
         Ok(AsyncIoRing {
             ring: Rc::new(RefCell::new(ring)),
+            inner: Rc::new(AsyncIoRingInner {
+                buffers: SparseTable::new(buffers, &BUFFERS),
+                files: SparseTable::new(files, &FILES),
+            }),
         })
     }
 }
@@ -157,6 +166,83 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
 #[derive(Clone)]
 pub struct AsyncIoRing<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
     pub ring: Rc<RefCell<IoUring<S>>>,
+    inner: Rc<AsyncIoRingInner>,
+}
+
+struct AsyncIoRingInner {
+    buffers: SparseTable,
+    files: SparseTable,
+}
+
+impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
+    /// Register a buffer into the ring at runtime, returned the corresponding index.
+    pub fn register_buffer(&self, buf: &mut [u8]) -> Result<u32, Error> {
+        let bufs = [libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        }];
+        self.inner.buffers.register(|idx| {
+            let ring = self.ring.borrow();
+            // SAFETY: the iovec describes `buf`, which is valid for this call.
+            // The kernel pins the pages of `buf` in the call and keeps its own
+            // reference to them; it does not read the iovec after the call.
+            unsafe { ring.submitter().register_buffers_update(idx, &bufs, None) }
+        })
+    }
+
+    /// Similar to [register_buffer](Self::register_buffer), but instead of actually
+    /// register the buffer, just occupy an index of the sparse buffer table. So futher
+    /// buffer register will not use the returned index.
+    /// Typically used by `UBLK_F_AUTO_BUF_REG`.
+    pub fn occupy_sparse_buffer_index(&self) -> Result<u32, Error> {
+        self.inner.buffers.occupy()
+    }
+
+    pub fn release_sparse_buffer_index(&self, idx: u32) -> Result<(), Error> {
+        self.inner.buffers.release(idx)
+    }
+
+    /// Unregister a single buffer registered by [register_buffer][Self::register_buffer].
+    ///
+    /// The arguments is the index returned by [register_buffer][Self::register_buffer].
+    pub fn unregister_buffer(&self, idx: u32) -> Result<(), Error> {
+        let bufs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }];
+        self.inner.buffers.unregister(idx, || {
+            let ring = self.ring.borrow();
+            // SAFETY: a null iovec of length 0 removes the entry at `idx`; the
+            // kernel reads no memory through it.
+            unsafe { ring.submitter().register_buffers_update(idx, &bufs, None) }
+        })
+    }
+
+    /// Register a fd into the ring at runtime, returned the correspdoning index.
+    ///
+    /// You should set [nr_sparse_file](AsyncIoRingBuilder::nr_sparse_file) when build io uring.
+    pub fn register_fd<R>(&self, fd: R) -> Result<u32, Error>
+    where
+        R: AsRawFd,
+    {
+        self.inner.files.register(|idx| {
+            let ring = self.ring.borrow();
+            let updated = ring
+                .submitter()
+                .register_files_update(idx, &[fd.as_raw_fd()]);
+            updated.map(drop)
+        })
+    }
+
+    /// Unregister a single fd registered by [register_fd][Self::register_fd].
+    ///
+    /// The arguments is the index returned by [register_fd][Self::register_fd].
+    pub fn unregister_fd_sync(&self, idx: u32) -> Result<(), Error> {
+        self.inner.files.unregister(idx, || {
+            let ring = self.ring.borrow();
+            ring.submitter().register_files_update(idx, &[-1]).map(drop)
+        })
+    }
 }
 
 impl<S: AsyncIoRingSQE> Deref for AsyncIoRing<S> {

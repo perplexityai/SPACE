@@ -12,6 +12,7 @@ workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { workspace = true }
+libc = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
