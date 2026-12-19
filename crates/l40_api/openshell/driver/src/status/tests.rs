@@ -42,7 +42,7 @@ fn gateway_phase(status: &DriverSandboxStatus) -> Phase {
 }
 
 fn bound_sandbox(state: SandboxLifecycleState) -> BoundSandbox {
-    let binding = binding("sb-1", "user-1");
+    let binding = binding("sb-1");
     let space = FakeSpace::new();
     let id = space.insert(binding.to_metadata());
     space.set_state(id, state);

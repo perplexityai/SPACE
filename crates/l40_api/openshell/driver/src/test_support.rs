@@ -10,17 +10,16 @@ use pplx_space_public_api::{
 };
 use time::OffsetDateTime;
 
-use crate::binding::{Binding, OpenShellSandboxId, SandboxOwner};
+use crate::binding::{Binding, OpenShellSandboxId};
 use crate::space_api::{SpaceApi, SpaceApiError};
 
 /// A binding for `sandbox_id` named `agent-box` in workspace `team-a`,
 /// created from the template `seed`.
-pub(crate) fn binding(sandbox_id: &str, owner: &str) -> Binding {
+pub(crate) fn binding(sandbox_id: &str) -> Binding {
     Binding::new(
         OpenShellSandboxId::parse(sandbox_id).unwrap(),
         "agent-box",
         "team-a",
-        SandboxOwner::parse(owner).unwrap(),
         "seed".parse().unwrap(),
     )
     .unwrap()

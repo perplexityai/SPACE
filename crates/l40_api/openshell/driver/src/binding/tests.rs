@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 use super::*;
 
 fn binding(sandbox_id: &str) -> Binding {
-    crate::test_support::binding(sandbox_id, "user-1")
+    crate::test_support::binding(sandbox_id)
 }
 
 fn sandbox(metadata: PublicSandboxMetadata, created_at_secs: i64) -> PublicSandbox {
@@ -45,24 +45,13 @@ fn sandbox_id_must_fit_a_metadata_value_and_an_idempotency_key() {
 }
 
 #[test]
-fn owner_must_name_someone() {
-    assert_eq!(SandboxOwner::parse(" user-1 ").unwrap().as_str(), "user-1");
-    for rejected in ["", "   ", "a\u{0}b", &"a".repeat(257)] {
-        assert_eq!(
-            SandboxOwner::parse(rejected),
-            Err(BindingError::InvalidOwner),
-            "{rejected:?}"
-        );
-    }
-}
-
-#[test]
 fn binding_survives_a_round_trip_through_sandbox_metadata() {
     let binding = binding("sb-1");
-    let metadata = binding.to_metadata();
-    assert_eq!(
-        metadata.get(OWNER_KEY),
-        Some(&PublicSandboxMetadataValue::String("user-1".to_owned()))
+    let mut metadata = binding.to_metadata();
+    assert!(!metadata.contains_key("openshell.owner"));
+    metadata.insert(
+        "openshell.owner".to_owned(),
+        PublicSandboxMetadataValue::String("legacy".to_owned()),
     );
     assert_eq!(
         metadata.get(TEMPLATE_KEY),
@@ -84,12 +73,12 @@ fn metadata_without_a_sandbox_id_belongs_to_another_caller() {
 }
 
 #[test]
-fn metadata_with_a_sandbox_id_but_no_owner_is_malformed() {
+fn metadata_with_a_sandbox_id_but_no_workspace_is_malformed() {
     let mut metadata = binding("sb-1").to_metadata();
-    metadata.remove(OWNER_KEY);
+    metadata.remove(WORKSPACE_KEY);
     assert_eq!(
         Binding::from_metadata(&metadata),
-        Err(BindingError::MissingMetadata { key: OWNER_KEY })
+        Err(BindingError::MissingMetadata { key: WORKSPACE_KEY })
     );
 }
 
@@ -100,7 +89,7 @@ fn listing_resolves_each_openshell_id_to_its_oldest_space_sandbox() {
     let other = sandbox(binding("sb-2").to_metadata(), 300);
     let foreign = sandbox(PublicSandboxMetadata::new(), 50);
     let mut malformed = sandbox(binding("sb-3").to_metadata(), 60);
-    malformed.metadata.remove(OWNER_KEY);
+    malformed.metadata.remove(WORKSPACE_KEY);
 
     let bound = bound_sandboxes(vec![
         newer,

@@ -28,7 +28,7 @@ use tokio_stream::{Stream, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
-use crate::binding::{Binding, BindingError, OpenShellSandboxId, SandboxOwner};
+use crate::binding::{Binding, BindingError, OpenShellSandboxId};
 use crate::capabilities::{build_capabilities_response, validate_gateway_metadata};
 use crate::config::DriverConfig;
 use crate::lifecycle::{
@@ -36,10 +36,6 @@ use crate::lifecycle::{
 };
 use crate::space_api::{SpaceApi, SpaceApiError};
 use crate::status::driver_sandbox;
-
-/// Key, inside the driver's block of a sandbox template's `driver_config`,
-/// that names the user the sandbox is created for.
-pub const OWNER_DRIVER_CONFIG_KEY: &str = "owner";
 
 /// SPACE external compute driver service.
 ///
@@ -102,16 +98,48 @@ impl SpaceComputeDriver {
     fn parse_create(&self, sandbox: Option<DriverSandbox>) -> Result<Binding, InvalidCreate> {
         let sandbox = sandbox.ok_or(InvalidCreate::MissingSandbox)?;
         let sandbox_id = OpenShellSandboxId::parse(&sandbox.id)?;
-        let template = sandbox.spec.and_then(|spec| spec.template);
-        let owner = template
-            .as_ref()
-            .and_then(|template| template.driver_config.as_ref())
-            .and_then(|config| config.fields.get(OWNER_DRIVER_CONFIG_KEY))
-            .ok_or(InvalidCreate::MissingOwner)?;
-        let owner = match &owner.kind {
-            Some(prost_types::value::Kind::StringValue(owner)) => SandboxOwner::parse(owner)?,
-            _ => return Err(InvalidCreate::Binding(BindingError::InvalidOwner)),
-        };
+        if sandbox.name.trim().is_empty() || sandbox.workspace.trim().is_empty() {
+            return Err(InvalidCreate::MissingIdentity);
+        }
+        let spec = sandbox.spec.unwrap_or_default();
+        // With no command the gateway sets tty=true for its default shell.
+        // This lifecycle-only driver neither starts nor attaches to a shell.
+        if !spec.environment.is_empty()
+            || !spec.command.is_empty()
+            || spec.await_main_process_attachment
+            || spec.isolation_backend.is_some()
+            || spec.resource_requirements.is_some_and(|r| r.gpu.is_some())
+            // The gateway normalizes omitted policy selectors to "sandbox".
+            // No custom workload account can be selected through SPACE.
+            || spec.workload_identity.is_some_and(|identity| {
+                !matches!(identity.user.as_str(), "" | "sandbox")
+                    || !matches!(identity.group.as_str(), "" | "sandbox")
+            })
+        {
+            return Err(InvalidCreate::UnsupportedWorkload);
+        }
+        let template = spec.template;
+        if let Some(t) = &template {
+            if t.driver_config
+                .as_ref()
+                .is_some_and(|c| !c.fields.is_empty())
+            {
+                return Err(InvalidCreate::DriverConfig);
+            }
+            if !t.environment.is_empty()
+                || !t.labels.is_empty()
+                || !t.agent_socket_path.is_empty()
+                || t.resources
+                    .as_ref()
+                    .is_some_and(|r| *r != Default::default())
+                || t.platform_config
+                    .as_ref()
+                    .is_some_and(|c| !c.fields.is_empty())
+                || t.user_namespaces.is_some()
+            {
+                return Err(InvalidCreate::UnsupportedTemplate);
+            }
+        }
         let image = template
             .as_ref()
             .map(|template| template.image.trim())
@@ -124,7 +152,6 @@ impl SpaceComputeDriver {
             sandbox_id,
             &sandbox.name,
             &sandbox.workspace,
-            owner,
             template,
         )?)
     }
@@ -135,11 +162,14 @@ impl SpaceComputeDriver {
 enum InvalidCreate {
     #[error("sandbox is required")]
     MissingSandbox,
-    /// A sandbox without a recorded owner could later be handed to any user.
-    #[error(
-        "sandbox owner is required: set template.driver_config.{OWNER_DRIVER_CONFIG_KEY} for this driver"
-    )]
-    MissingOwner,
+    #[error("sandbox name and workspace are required")]
+    MissingIdentity,
+    #[error("caller driver configuration is disabled")]
+    DriverConfig,
+    #[error("SPACE does not support workload overrides")]
+    UnsupportedWorkload,
+    #[error("SPACE supports only the template image, not additional template settings")]
+    UnsupportedTemplate,
     #[error("sandbox template image must be a SPACE template reference such as `seed:latest`")]
     InvalidImage,
     #[error(transparent)]
@@ -250,11 +280,11 @@ impl ComputeDriver for SpaceComputeDriver {
 
     async fn validate_sandbox_create(
         &self,
-        _request: Request<ValidateSandboxCreateRequest>,
+        request: Request<ValidateSandboxCreateRequest>,
     ) -> Result<Response<ValidateSandboxCreateResponse>, Status> {
-        Err(Status::unimplemented(
-            "ValidateSandboxCreate is not yet implemented in the driver skeleton",
-        ))
+        self.parse_create(request.into_inner().sandbox)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        Ok(Response::new(ValidateSandboxCreateResponse {}))
     }
 
     async fn get_sandbox(

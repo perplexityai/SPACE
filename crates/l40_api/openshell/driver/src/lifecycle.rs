@@ -76,7 +76,7 @@ pub enum CreateError {
     #[error(transparent)]
     Inventory(#[from] InventoryError),
     /// The OpenShell sandbox ID is already in use for a sandbox with a
-    /// different name, workspace, owner or template.
+    /// different name, workspace or template.
     #[error("OpenShell sandbox {sandbox_id} already exists with a different definition")]
     Conflict { sandbox_id: OpenShellSandboxId },
     /// The sandbox this ID was bound to is deleted or being deleted. The
