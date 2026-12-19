@@ -489,4 +489,32 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     assert!(!msg.contains(&safe.snaps().display().to_string()), "{err}");
     assert_eq!(safe.del_code(Some("operator-discard")).await, unav);
     assert_eq!(safe.state_hdr(true).await.unwrap_err().code(), unav);
+
+    // Mixed-version undecodable row: ordinary State degrades, opt-in retention check fails closed.
+    let newer = H::new();
+    {
+        let db = newer.svc.db_conn().unwrap();
+        db::test_fixtures::other_release::newer_worker_state_under_cleanup(&db, &newer.id);
+    }
+    assert!(!newer.state_hdr(false).await.unwrap());
+    assert_eq!(newer.state_hdr(true).await.unwrap_err().code(), unav);
+
+    // Orphaned backup directory without a SQLite row refuses discard and dispatches no cleanup.
+    let orphan = H::new();
+    *orphan.svc.cleanup_executor.cache_dir.lock().unwrap() = Some(orphan.cache.clone());
+    let (_, orphan_dir) = orphan.backup(attempt);
+    {
+        let db = orphan.svc.db_conn().unwrap();
+        db::delete_sandbox(&db, &orphan.id).unwrap();
+    }
+    assert!(matches!(
+        orphan
+            .svc
+            .admit_retained_filesystem_discard(orphan.pid(), true)
+            .await,
+        Err(CleanupAdmissionError::DiscardNotApplicable { .. })
+    ));
+    assert_eq!(orphan.del_code(Some("operator-discard")).await, fp);
+    H::disk_intact(&orphan_dir);
+    assert!(orphan.cleanups.lock().unwrap().is_empty());
 }
