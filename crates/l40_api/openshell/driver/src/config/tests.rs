@@ -85,3 +85,13 @@ fn empty_default_image_is_rejected() {
     cfg.default_image = "   ".to_owned();
     assert_eq!(cfg.validate(), Err(ConfigError::EmptyDefaultImage));
 }
+
+#[test]
+fn default_image_that_is_not_a_template_reference_is_rejected() {
+    let mut cfg = DriverConfig::new(
+        PathBuf::from("/tmp/d.sock"),
+        endpoint("http://127.0.0.1:8080"),
+    );
+    cfg.default_image = "docker.io/library/ubuntu:24.04".to_owned();
+    assert_eq!(cfg.validate(), Err(ConfigError::InvalidDefaultImage));
+}

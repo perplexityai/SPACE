@@ -20,6 +20,7 @@ use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pplx_space_openshell_protocol::openshell::compute::v1::compute_driver_server::ComputeDriverServer;
 use tokio::net::UnixListener;
@@ -29,6 +30,7 @@ use tonic::transport::Server;
 
 use crate::config::{ConfigError, DriverConfig};
 use crate::service::SpaceComputeDriver;
+use crate::space_api::SpaceApi;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -60,9 +62,10 @@ pub enum ServeError {
 }
 
 /// Binds the configured Unix domain socket and serves `ComputeDriver` until
-/// `shutdown_token` is cancelled.
+/// `shutdown_token` is cancelled. Sandboxes run through `space_api`.
 pub async fn serve(
     config: DriverConfig,
+    space_api: Arc<dyn SpaceApi>,
     shutdown_token: CancellationToken,
 ) -> Result<(), ServeError> {
     config.validate()?;
@@ -87,7 +90,17 @@ pub async fn serve(
         "listening for OpenShell Gateway ComputeDriver requests"
     );
 
-    let service = SpaceComputeDriver::new(config, shutdown_token.clone());
+    let service = SpaceComputeDriver::new(config, space_api, shutdown_token.clone());
+    // Learn which sandboxes exist before the Gateway asks. The driver still
+    // serves when SPACE is unreachable: it then reads SPACE again on the first
+    // request that needs the answer, and fails that request if it cannot.
+    match service.reconcile().await {
+        Ok(sandboxes) => tracing::info!(sandboxes, "reconciled sandboxes from SPACE"),
+        Err(error) => tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "could not reconcile sandboxes from SPACE at startup; retrying on demand"
+        ),
+    }
     let result = Server::builder()
         .add_service(ComputeDriverServer::new(service))
         .serve_with_incoming_shutdown(incoming, shutdown_token.cancelled_owned())

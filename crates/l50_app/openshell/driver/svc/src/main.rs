@@ -1,11 +1,22 @@
 //! Thin binary entry point for the SPACE OpenShell external compute driver.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
 use pplx_space_openshell_driver::config::DEFAULT_SANDBOX_IMAGE;
-use pplx_space_openshell_driver::{DriverConfig, SpaceApiEndpoint, serve};
+use pplx_space_openshell_driver::{
+    DriverConfig, HttpSpaceApi, SpaceApiEndpoint, SpaceApiToken, serve,
+};
+
+/// Environment variable holding the bearer token for the SPACE native API.
+/// The driver creates, lists and deletes sandboxes as this token's
+/// organization.
+///
+/// There is no flag for it: a command-line argument is visible to every user
+/// who can list processes.
+const SPACE_API_TOKEN_ENV: &str = "SPACE_API_TOKEN";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -71,10 +82,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = driver_config(Cli::parse())?;
+    let space_api_token = std::env::var(SPACE_API_TOKEN_ENV)
+        .ok()
+        .with_context(|| format!("{SPACE_API_TOKEN_ENV} is not set"))?
+        .parse::<SpaceApiToken>()
+        .with_context(|| format!("invalid {SPACE_API_TOKEN_ENV}"))?;
+    let space_api = HttpSpaceApi::new(config.space_api_endpoint.clone(), &space_api_token)
+        .context("failed to build the SPACE API client")?;
 
     // Installs the SIGINT and SIGTERM handlers before the driver starts serving.
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
-    serve(config, shutdown_token).await?;
+    serve(config, Arc::new(space_api), shutdown_token).await?;
     Ok(())
 }
 

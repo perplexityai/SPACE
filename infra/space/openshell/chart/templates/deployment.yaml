@@ -78,6 +78,11 @@ spec:
               value: {{ $socketPath | quote }}
             - name: SPACE_API_ENDPOINT
               value: {{ .Values.driver.spaceApiEndpoint | quote }}
+            - name: SPACE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.driver.spaceApiToken.existingSecret.name }}
+                  key: {{ .Values.driver.spaceApiToken.existingSecret.key }}
             - name: SPACE_DEFAULT_IMAGE
               value: {{ .Values.driver.defaultImage | quote }}
             - name: OPENSHELL_GATEWAY_MANAGES_LIFECYCLE

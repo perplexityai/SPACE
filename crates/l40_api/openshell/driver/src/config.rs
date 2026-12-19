@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use pplx_space_template_model::TemplateReference;
 use url::Url;
 
 /// Default SPACE template advertised as the driver's default sandbox image.
@@ -18,6 +19,8 @@ pub enum ConfigError {
     InvalidSpaceApiEndpoint,
     #[error("default_image must not be empty")]
     EmptyDefaultImage,
+    #[error("default_image must be a SPACE template reference such as name:tag")]
+    InvalidDefaultImage,
 }
 
 /// Validated base URL of the SPACE native API.
@@ -128,6 +131,11 @@ impl DriverConfig {
         }
         if self.default_image.trim().is_empty() {
             return Err(ConfigError::EmptyDefaultImage);
+        }
+        // A sandbox that names no image is created from this one, so a value
+        // SPACE cannot resolve is refused at startup rather than at create.
+        if self.default_image.parse::<TemplateReference>().is_err() {
+            return Err(ConfigError::InvalidDefaultImage);
         }
         Ok(())
     }

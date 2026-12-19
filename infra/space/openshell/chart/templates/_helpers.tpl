@@ -20,6 +20,9 @@ Rejects values that would start an unusable or silently insecure pair.
 {{- if not .Values.driver.spaceApiEndpoint -}}
 {{- fail "driver.spaceApiEndpoint is required: the SPACE native API base URL" -}}
 {{- end -}}
+{{- if or (not .Values.driver.spaceApiToken.existingSecret.name) (not .Values.driver.spaceApiToken.existingSecret.key) -}}
+{{- fail "driver.spaceApiToken.existingSecret.name and .key are required: the Secret holding the SPACE API token" -}}
+{{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9_-]+$" (.Values.gateway.computeDriverName | default "" | toString)) -}}
 {{- fail (printf "gateway.computeDriverName %q must be non-empty and contain only letters, digits, '_' and '-'" (.Values.gateway.computeDriverName | default "" | toString)) -}}
 {{- end -}}

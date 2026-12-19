@@ -1,5 +1,9 @@
-//! gRPC `ComputeDriver` service skeleton for SPACE.
-//! Only capability negotiation, empty inventory and sandbox watches are supported.
+//! gRPC `ComputeDriver` service for SPACE.
+//!
+//! Serves capability negotiation, sandbox create, get, list, delete and
+//! watch. This module owns the wire boundary: it parses requests into the
+//! types [`crate::lifecycle`] works on and turns lifecycle errors into gRPC
+//! statuses.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,42 +12,62 @@ use futures_util::StreamExt;
 use pplx_space_openshell_protocol::openshell::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CreateSandboxRequest,
     CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteWorkspaceRequest,
-    DeleteWorkspaceResponse, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
+    DeleteWorkspaceResponse, DriverSandbox, EnsureWorkspaceRequest, EnsureWorkspaceResponse,
     GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
     ListSandboxesRequest, ListSandboxesResponse, StartSandboxRequest, StartSandboxResponse,
     StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
-    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesEvent,
-    WatchSandboxesRequest, compute_driver_server::ComputeDriver,
+    ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
+    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
+    compute_driver_server::ComputeDriver, watch_sandboxes_event::Payload,
 };
+use pplx_space_public_api::PublicErrorCode;
+use pplx_space_template_model::TemplateReference;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, wrappers::BroadcastStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
+use crate::binding::{Binding, BindingError, OpenShellSandboxId, SandboxOwner};
 use crate::capabilities::{build_capabilities_response, validate_gateway_metadata};
 use crate::config::DriverConfig;
+use crate::lifecycle::{
+    CreateError, CreateSandbox, DeleteError, DeleteOutcome, InventoryError, LifecycleTiming,
+    SandboxLifecycle,
+};
+use crate::space_api::{SpaceApi, SpaceApiError};
+use crate::status::driver_sandbox;
 
-/// SPACE external compute driver service skeleton.
+/// Key, inside the driver's block of a sandbox template's `driver_config`,
+/// that names the user the sandbox is created for.
+pub const OWNER_DRIVER_CONFIG_KEY: &str = "owner";
+
+/// SPACE external compute driver service.
 ///
-/// Implements the `GetCapabilities` handshake and startup inventory/watch RPCs
-/// required for an unmodified upstream OpenShell Gateway to register the
-/// driver. Workspace, sandbox lifecycle and policy validation RPCs fail closed with
-/// `UNIMPLEMENTED` until subsequent driver milestones land.
+/// Serves the `GetCapabilities` handshake and sandbox create, get, list,
+/// delete and watch against the SPACE native API. Stop, start, workspace and
+/// policy validation RPCs fail closed with `UNIMPLEMENTED`.
 #[derive(Debug, Clone)]
 pub struct SpaceComputeDriver {
     config: Arc<DriverConfig>,
+    lifecycle: Arc<SandboxLifecycle>,
     events: broadcast::Sender<WatchSandboxesEvent>,
     shutdown_token: CancellationToken,
 }
 
 impl SpaceComputeDriver {
-    /// Creates a new [`SpaceComputeDriver`] from a validated [`DriverConfig`].
+    /// Creates a new [`SpaceComputeDriver`] from a validated [`DriverConfig`]
+    /// that runs sandboxes through `space_api`.
     #[must_use]
-    pub fn new(config: DriverConfig, shutdown_token: CancellationToken) -> Self {
+    pub fn new(
+        config: DriverConfig,
+        space_api: Arc<dyn SpaceApi>,
+        shutdown_token: CancellationToken,
+    ) -> Self {
         let (events, _) = broadcast::channel(64);
         Self {
             config: Arc::new(config),
+            lifecycle: Arc::new(SandboxLifecycle::new(space_api, LifecycleTiming::default())),
             events,
             shutdown_token,
         }
@@ -54,6 +78,134 @@ impl SpaceComputeDriver {
     pub fn config(&self) -> &DriverConfig {
         &self.config
     }
+
+    /// Rebuilds the driver's view of its sandboxes from SPACE and returns how
+    /// many it found. Reads only; nothing is created or deleted.
+    pub async fn reconcile(&self) -> Result<usize, InventoryError> {
+        self.lifecycle.list().await.map(|bound| bound.len())
+    }
+
+    /// Tells Gateway watchers about a sandbox change. Having no watcher is
+    /// normal: the Gateway also reads the full inventory periodically.
+    fn publish(&self, payload: Payload) {
+        if self
+            .events
+            .send(WatchSandboxesEvent {
+                payload: Some(payload),
+            })
+            .is_err()
+        {
+            tracing::debug!("no WatchSandboxes subscriber for a sandbox event");
+        }
+    }
+
+    /// Parses the sandbox the Gateway asks to create.
+    fn parse_create(&self, sandbox: Option<DriverSandbox>) -> Result<CreateSandbox, InvalidCreate> {
+        let sandbox = sandbox.ok_or(InvalidCreate::MissingSandbox)?;
+        let sandbox_id = OpenShellSandboxId::parse(&sandbox.id)?;
+        let template = sandbox.spec.and_then(|spec| spec.template);
+        let owner = template
+            .as_ref()
+            .and_then(|template| template.driver_config.as_ref())
+            .and_then(|config| config.fields.get(OWNER_DRIVER_CONFIG_KEY))
+            .ok_or(InvalidCreate::MissingOwner)?;
+        let owner = match &owner.kind {
+            Some(prost_types::value::Kind::StringValue(owner)) => SandboxOwner::parse(owner)?,
+            _ => return Err(InvalidCreate::Binding(BindingError::InvalidOwner)),
+        };
+        let image = template
+            .as_ref()
+            .map(|template| template.image.trim())
+            .filter(|image| !image.is_empty())
+            .unwrap_or(&self.config.default_image);
+        let template = image
+            .parse::<TemplateReference>()
+            .map_err(|_| InvalidCreate::InvalidImage)?;
+        Ok(CreateSandbox {
+            binding: Binding::new(sandbox_id, &sandbox.name, &sandbox.workspace, owner)?,
+            template,
+        })
+    }
+}
+
+/// A `CreateSandbox` request the driver cannot act on.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+enum InvalidCreate {
+    #[error("sandbox is required")]
+    MissingSandbox,
+    /// A sandbox without a recorded owner could later be handed to any user.
+    #[error(
+        "sandbox owner is required: set template.driver_config.{OWNER_DRIVER_CONFIG_KEY} for this driver"
+    )]
+    MissingOwner,
+    #[error("sandbox template image must be a SPACE template reference such as `seed:latest`")]
+    InvalidImage,
+    #[error(transparent)]
+    Binding(#[from] BindingError),
+}
+
+/// Renders an error and its causes as one line for a gRPC status message.
+fn describe(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
+/// The gRPC status for a SPACE API failure outside any lifecycle rule.
+fn space_api_status(error: &dyn std::error::Error, cause: &SpaceApiError) -> Status {
+    let message = describe(error);
+    match cause.code() {
+        Some(PublicErrorCode::CapacityUnavailable | PublicErrorCode::QuotaExceeded) => {
+            Status::resource_exhausted(message)
+        }
+        Some(PublicErrorCode::InvalidRequest) => Status::invalid_argument(message),
+        _ if cause.is_retryable() => Status::unavailable(message),
+        _ => Status::internal(message),
+    }
+}
+
+// A partial inventory must never reach the Gateway, so every inventory
+// failure is one the Gateway retries.
+fn inventory_status(error: &InventoryError) -> Status {
+    Status::unavailable(describe(error))
+}
+
+// The Gateway passes ALREADY_EXISTS, FAILED_PRECONDITION and
+// RESOURCE_EXHAUSTED from a create through to its caller, and answers any
+// other failure by deleting the sandbox it just recorded.
+fn create_status(error: &CreateError) -> Status {
+    match error {
+        CreateError::Inventory(inventory) => inventory_status(inventory),
+        CreateError::Conflict { .. } => Status::already_exists(describe(error)),
+        CreateError::BoundSandboxGone { .. } => Status::failed_precondition(describe(error)),
+        CreateError::Space(cause) => space_api_status(error, cause),
+        CreateError::OperationFailed {
+            code: Some(PublicErrorCode::CapacityUnavailable | PublicErrorCode::QuotaExceeded),
+            ..
+        } => Status::resource_exhausted(describe(error)),
+        CreateError::TimedOut { .. } => Status::deadline_exceeded(describe(error)),
+        CreateError::OperationFailed { .. } | CreateError::BindingNotRecorded { .. } => {
+            Status::internal(describe(error))
+        }
+    }
+}
+
+fn delete_status(error: &DeleteError) -> Status {
+    match error {
+        DeleteError::Inventory(inventory) => inventory_status(inventory),
+        DeleteError::Space(cause) => space_api_status(error, cause),
+        DeleteError::TimedOut { .. } => Status::deadline_exceeded(describe(error)),
+        DeleteError::OperationFailed { .. } => Status::internal(describe(error)),
+    }
+}
+
+fn parse_sandbox_id(raw: &str) -> Result<OpenShellSandboxId, Status> {
+    OpenShellSandboxId::parse(raw).map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
 #[tonic::async_trait]
@@ -105,31 +257,51 @@ impl ComputeDriver for SpaceComputeDriver {
 
     async fn get_sandbox(
         &self,
-        _request: Request<GetSandboxRequest>,
+        request: Request<GetSandboxRequest>,
     ) -> Result<Response<GetSandboxResponse>, Status> {
-        Err(Status::unimplemented(
-            "GetSandbox is not yet implemented in the driver skeleton",
-        ))
+        let sandbox_id = parse_sandbox_id(&request.get_ref().sandbox_id)?;
+        let bound = self
+            .lifecycle
+            .get(&sandbox_id)
+            .await
+            .map_err(|error| inventory_status(&error))?
+            .ok_or_else(|| Status::not_found("no SPACE sandbox is bound to this sandbox id"))?;
+        Ok(Response::new(GetSandboxResponse {
+            sandbox: Some(driver_sandbox(&bound)),
+        }))
     }
 
     async fn list_sandboxes(
         &self,
         _request: Request<ListSandboxesRequest>,
     ) -> Result<Response<ListSandboxesResponse>, Status> {
-        // Upstream OpenShell Gateway calls ListSandboxes during startup
-        // reconciliation right after GetCapabilities.
+        let bound = self
+            .lifecycle
+            .list()
+            .await
+            .map_err(|error| inventory_status(&error))?;
         Ok(Response::new(ListSandboxesResponse {
-            sandboxes: Vec::new(),
+            sandboxes: bound.iter().map(driver_sandbox).collect(),
         }))
     }
 
     async fn create_sandbox(
         &self,
-        _request: Request<CreateSandboxRequest>,
+        request: Request<CreateSandboxRequest>,
     ) -> Result<Response<CreateSandboxResponse>, Status> {
-        Err(Status::unimplemented(
-            "CreateSandbox is not yet implemented in the driver skeleton",
-        ))
+        let create = self
+            .parse_create(request.into_inner().sandbox)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let bound = self.lifecycle.create(create).await.map_err(|error| {
+            tracing::warn!(error = %describe(&error), "CreateSandbox failed");
+            create_status(&error)
+        })?;
+        self.publish(Payload::Sandbox(WatchSandboxesSandboxEvent {
+            sandbox: Some(driver_sandbox(&bound)),
+        }));
+        Ok(Response::new(CreateSandboxResponse {
+            runtime_identity: bound.sandbox.id.to_string(),
+        }))
     }
 
     async fn stop_sandbox(
@@ -161,11 +333,27 @@ impl ComputeDriver for SpaceComputeDriver {
 
     async fn delete_sandbox(
         &self,
-        _request: Request<DeleteSandboxRequest>,
+        request: Request<DeleteSandboxRequest>,
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
-        Err(Status::unimplemented(
-            "DeleteSandbox is not yet implemented in the driver skeleton",
-        ))
+        let sandbox_id = parse_sandbox_id(&request.get_ref().sandbox_id)?;
+        let outcome = self.lifecycle.delete(&sandbox_id).await.map_err(|error| {
+            tracing::warn!(
+                openshell_sandbox_id = %sandbox_id,
+                error = %describe(&error),
+                "DeleteSandbox failed"
+            );
+            delete_status(&error)
+        })?;
+        if outcome != DeleteOutcome::NotBound {
+            self.publish(Payload::Deleted(WatchSandboxesDeletedEvent {
+                sandbox_id: sandbox_id.as_str().to_owned(),
+            }));
+        }
+        // The Gateway reads `false` as "nothing was there" and drops its
+        // record at once.
+        Ok(Response::new(DeleteSandboxResponse {
+            deleted: outcome == DeleteOutcome::Released,
+        }))
     }
 
     async fn watch_sandboxes(
