@@ -68,6 +68,7 @@ fn snapshot_meta(
     exec: Option<&ExecutionMetadata>,
     art: LocalArtifactId,
 ) -> crate::snapshot_upload::SnapshotMeta {
+    let runtime = exec.map_or("fc", |e| e.runtime().kind.as_str());
     let exec = exec.map(|e| SnapshotExecutionMetadata::new(e.clone()).unwrap());
     serde_json::from_value(json!({
         "version": crate::snapshot_upload::SNAPSHOT_METADATA_VERSION,
@@ -76,7 +77,7 @@ fn snapshot_meta(
         "size_bytes": E0_DISK_BYTES.len(),
         "rootfs_size_bytes": E0_DISK_BYTES.len(),
         "created_at": "2026-12-18T00:00:00Z",
-        "source": { "runtime": "fc", "template_id": "seed", "content_hash": "0".repeat(64) },
+        "source": { "runtime": runtime, "template_id": "seed", "content_hash": "0".repeat(64) },
         "sandbox": {
             "owner": "test-owner",
             "snapshots_enabled": false,
@@ -547,6 +548,36 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
     );
 
     let fx = Fixture::new(&e0);
+    let mid_scope = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+        &fx.db,
+        &fx.cache,
+        &fx.row,
+        false,
+        fx.staged(),
+        |_| {
+            let conn = fx.db.try_lock().expect("SQLite lock held across I/O");
+            let scope = pplx_space_snapshot_model::TransferScopeId::new();
+            let owner = crate::db::RestoreTransferScopeRow {
+                transfer_scope_id: scope,
+                execution_generation: None,
+                activation_attempt_id: None,
+                staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
+                    &fx.id, scope,
+                )
+                .to_string_lossy()
+                .into_owned(),
+            };
+            assert!(crate::db::begin_in_place_restore(&conn, &fx.row, None, &owner).unwrap());
+            Ok(true)
+        },
+    );
+    assert_skip(
+        &mid_scope,
+        "in-place restore transfer scope",
+        "mid-probe in-place restore scope",
+    );
+
+    let fx = Fixture::new(&e0);
     assert_skip(
         &assess_plaintext_upgrade_eligibility(&fx.db, &fx.cache, &fx.row, false, fx.staged()),
         "btrfs subvolume",
@@ -603,9 +634,7 @@ fn c4_cross_node_materialization_stays_eligible_without_mutating_row_execution_m
             insert_restoring_sandbox_row_from_snapshot(&conn, &sbx_id, &snap_meta, &uri, None)
                 .unwrap();
             transition_restored_sandbox_to_suspended(&conn, &sbx_id, &snap_meta).unwrap();
-            let mut row = crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap();
-            row.runtime = e0.runtime().kind.as_str().to_string();
-            row
+            crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap()
         };
         assert_eq!(row.execution_metadata, None);
         let out = assess_plaintext_upgrade_eligibility_with_subvolume_probe(

@@ -627,8 +627,11 @@ fn open_selected_plaintext_disk_in_with(
     use std::os::unix::fs::MetadataExt as _;
 
     // Never bypass header inspection on `EACCES`: `sandbox-manager` stays
-    // unprivileged and fails closed when it cannot open `instance/rootfs.ext4`
-    // read-only to prove the 6-byte header is readable and non-LUKS.
+    // unprivileged and fails closed (falling back to ordinary restore) when it
+    // cannot open `instance/rootfs.ext4` read-only to prove the 6-byte header
+    // is readable and non-LUKS. Privileged header probing for VM-owned `0660`
+    // btrfs-send disks requires a dedicated node-manager RPC outside this
+    // read-only gate.
     let mut file = open_ro(instance_dir, "rootfs.ext4")
         .map(std::fs::File::from)
         .map_err(|error| {
@@ -735,6 +738,16 @@ fn verify_pinned_suspend_artifact_in_db(
     if !still_pinned {
         return Err(format!(
             "sandbox {sandbox_id} is no longer suspended with pinned checkpoint {pinned_artifact_id}"
+        ));
+    }
+    if view
+        .restore_scope()
+        .scope()
+        .map_err(|e| format!("sandbox {sandbox_id} read restore transfer scope: {e}"))?
+        .is_some()
+    {
+        return Err(format!(
+            "sandbox {sandbox_id} has an in-place restore transfer scope replacing its checkpoint"
         ));
     }
     match view
