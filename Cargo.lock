@@ -10940,6 +10940,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-ublk-transport"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "pplx-space-ublk-uapi",
+]
+
+[[package]]
 name = "pplx-space-ublk-uapi"
 version = "0.8.2"
 

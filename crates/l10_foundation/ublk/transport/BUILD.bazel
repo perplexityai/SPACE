@@ -1,0 +1,71 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/linux_cap.rs",
+        "src/ublk_caps.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_ublk_transport",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/ublk/uapi:lib",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc-0.2.189"],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/lib.rs",
+        "src/linux_cap.rs",
+        "src/linux_cap/added_tests.rs",
+        "src/ublk_caps.rs",
+        "src/ublk_caps/added_tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_ublk_transport",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/ublk/uapi:lib",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc-0.2.189"],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "integration_capability",
+    srcs = ["tests/capability.rs"],
+    crate_features = ["default"],
+    crate_name = "capability",
+    crate_root = "tests/capability.rs",
+    edition = "2024",
+    tags = ["privileged-rbe"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc-0.2.189"],
+        "//conditions:default": [],
+    }),
+)

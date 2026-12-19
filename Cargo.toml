@@ -313,6 +313,7 @@ members = [
     "crates/l40_api/volmgr/server",
     "crates/tools/archcheck",
     "crates/tools/metrics/workload",
+    "crates/l10_foundation/ublk/transport",
     "crates/l10_foundation/ublk/uapi",
 ]
 
@@ -763,6 +764,7 @@ pplx-space-uds-peer-auth = { path = "crates/l10_foundation/uds/peer/auth" }
 pplx-space-unix-socket-bind = { path = "crates/l10_foundation/unix/socket/bind" }
 pplx-space-grpc-rate-limiter = { path = "crates/l10_foundation/grpc/rate/limiter" }
 pplx-space-tokio-runtime = { path = "crates/l10_foundation/tokio/runtime" }
+pplx-space-ublk-uapi = { path = "crates/l10_foundation/ublk/uapi" }
 [profile.release]
 lto = "thin"
 strip = true

@@ -1,0 +1,17 @@
+[package]
+name = "pplx-space-ublk-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "Apache-2.0 AND MIT"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pplx-space-ublk-uapi = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
