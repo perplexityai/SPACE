@@ -1,5 +1,7 @@
 //! Authorizing an ECW sandbox service route request against the org's API keys and ECW credentials.
 
+use pplx_space_accounts::SandboxOwnerSource;
+
 use super::*;
 
 pub(super) async fn validate_unstable_sandbox_service_route_authorization(
@@ -20,15 +22,21 @@ pub(super) async fn validate_unstable_sandbox_service_route_authorization(
                     SandboxServiceRouteCredentialKind::SandboxAgentToken,
                 ),
                 EcwCredentialKind::Envd,
-            )? || api_key_belongs_to_org(
-                db,
-                credential_proof_sha256(request, SandboxServiceRouteCredentialKind::OrgApiKey),
-                row.org_id,
-            )
-            .await?
+            )? {
+                return Ok(());
+            }
+
+            if row.owner_source == SandboxOwnerSource::Local
+                && api_key_belongs_to_org(
+                    db,
+                    credential_proof_sha256(request, SandboxServiceRouteCredentialKind::OrgApiKey),
+                    row.org_id,
+                )
+                .await?
             {
                 return Ok(());
             }
+
             // The traffic token is deliberately a narrower capability handed
             // to consumers of exposed service ports; it never authorizes the
             // envd route, which grants guest file and process control.
