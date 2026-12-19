@@ -435,12 +435,7 @@ filegroup(
 
 filegroup(
     name = "observability_charts",
-    srcs = glob(
-        ["infra/space/observability/charts/**"],
-        exclude = [
-            "infra/space/observability/charts/*/charts/**",
-        ],
-    ),
+    srcs = ["//infra/space/observability/charts"],
     visibility = ["//scripts/tests:__pkg__"],
 )
 
@@ -492,7 +487,6 @@ filegroup(
             # secrets that bring-up writes into the checkout.
             "infra/space/kind/charts/datadog-agent-local/charts/**",
             "infra/space/kind/private.env",
-            "infra/space/observability/charts/*/charts/**",
             "**/__pycache__/**",
         ],
     ) + [
@@ -502,6 +496,7 @@ filegroup(
         "//ci:mirrored-images.txt",
         "//ci/scripts:kind_host_inputs",
         "//infra/space/identity:node-identities.sh",
+        "//infra/space/observability/charts",
         "//scripts:kind_host_inputs",
         "//scripts/tests:kind_host_inputs",
         "//templates/firecracker/seed:Dockerfile",

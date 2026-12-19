@@ -1,0 +1,40 @@
+# A package of its own so other Bazel modules can depend on these charts
+# without loading the root package, which needs SPACE's npm repositories.
+# `<chart>/charts/` is excluded: it is untracked `helm dependency build` output.
+
+_CHARTS = [
+    "common",
+    "grafana",
+    "logs",
+    "metrics",
+    "space-observability",
+    "traces",
+]
+
+[
+    filegroup(
+        name = chart + "_chart",
+        srcs = glob(
+            ["%s/**" % chart],
+            exclude = ["%s/charts/**" % chart],
+        ),
+        visibility = ["//visibility:public"],
+    )
+    for chart in _CHARTS
+]
+
+# Lets a consumer find a chart's directory from a single label.
+[
+    filegroup(
+        name = chart + "_chart_yaml",
+        srcs = ["%s/Chart.yaml" % chart],
+        visibility = ["//visibility:public"],
+    )
+    for chart in _CHARTS
+]
+
+filegroup(
+    name = "charts",
+    srcs = [":%s_chart" % chart for chart in _CHARTS],
+    visibility = ["//:__pkg__"],
+)
