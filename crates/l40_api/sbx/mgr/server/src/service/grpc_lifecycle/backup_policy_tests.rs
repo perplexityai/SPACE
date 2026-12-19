@@ -1854,13 +1854,12 @@ async fn an_inheritor_recorded_as_locally_owned_still_waits_for_the_expected_def
     drain_service_tasks(&service).await;
 }
 
-/// A clear checks the cached default, as Create and pool adoption do, and so
-/// does an update sent again for a sandbox that already inherits. After an
-/// owner change whose notification hasn't arrived, the cached default answers
-/// until the 30-second TTL ends that entry; the next update takes a lookup of
-/// its own.
+/// A clear checks the default Template Manager serves now, as Create and pool
+/// adoption do, and so does an update sent again for a sandbox that already
+/// inherits. After an owner change whose notification hasn't arrived, the
+/// next update answers with the new owner's default, not a cached one.
 #[tokio::test(start_paused = true)]
-async fn an_inheriting_sandbox_answers_with_the_cached_default_until_it_expires() {
+async fn an_inheriting_sandbox_answers_with_the_default_template_manager_serves_now() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     let owner_changed = Arc::new(AtomicBool::new(false));
@@ -1893,14 +1892,6 @@ async fn an_inheriting_sandbox_answers_with_the_cached_default_until_it_expires(
         .expect("the older cached default is fetched again");
     tokio::time::sleep_until(started + Duration::from_secs(20)).await;
     owner_changed.store(true, Ordering::SeqCst);
-    let cached = service
-        .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
-        .await
-        .expect("the cached default answers")
-        .into_inner();
-    assert_eq!(cached.effective_generation, 7);
-    assert_eq!(template_manager.lookups().len(), 1);
-    tokio::time::sleep_until(started + Duration::from_secs(60)).await;
 
     let answered = service
         .set_network_policy(inherit_expecting(&id, Egress::Allow, 7))
@@ -1913,6 +1904,327 @@ async fn an_inheriting_sandbox_answers_with_the_cached_default_until_it_expires(
         policy_proto::PolicyAuthority::Local as i32
     );
     assert_eq!(template_manager.lookups().len(), 2);
+    drain_service_tasks(&service).await;
+}
+
+/// The check reads the template's policy alone, which Template Manager
+/// answers from its settings, so clearing an allow override to inherit a
+/// deny default doesn't wait for the template's build to resolve. With
+/// node-controller's sends a minute apart, a slow build no longer keeps it
+/// from completing.
+#[rstest::rstest]
+#[tokio::test(start_paused = true)]
+async fn a_clear_completes_on_its_first_send_however_long_the_build_takes_to_resolve(
+    #[values(6, 20, 145, 150)] build_seconds: u64,
+) {
+    use crate::template_resolver::fake::LookupChannel;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Deny, 5)
+            .delayed(std::time::Duration::from_secs(build_seconds)),
+    );
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+    crate::db::set_network_policy_fields(
+        &service.db_conn().unwrap(),
+        &id,
+        Some(&stored_policy(Egress::Allow)),
+        2,
+        PolicyAuthority::Cluster,
+    )
+    .unwrap();
+
+    let response = service
+        .set_network_policy(inherit_expecting(&id, Egress::Deny, 5))
+        .await
+        .expect("the first send completes")
+        .into_inner();
+
+    assert_eq!(response.effective_generation, 5);
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    assert!(
+        template_manager
+            .lookups()
+            .iter()
+            .all(|lookup| lookup.channel == LookupChannel::PolicyRead)
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// The default a clear was checked against is the one the gateway is then
+/// given, though Sandbox Manager had cached an older, more permissive one
+/// and the change notification hasn't arrived.
+#[tokio::test]
+async fn the_gateway_is_given_the_default_a_clear_was_checked_against() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Deny, 5)).await;
+    service.template_network_policies.invalidate("seed").await;
+    let cached_allow = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Allow),
+        4,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached_allow) })
+        .await
+        .unwrap();
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Deny, 5))
+        .await
+        .expect("Template Manager serves the expected default");
+
+    let enforced = service
+        .effective_network_policy(&service.lookup_sandbox(&id).unwrap())
+        .await
+        .expect("the inherited default resolves");
+    assert_eq!(enforced.policy, stored_policy(Egress::Deny));
+    assert_eq!(enforced.generation, 5);
+    drain_service_tasks(&service).await;
+}
+
+/// A Template Manager that predates the policy read, or holds no settings
+/// for the template, is asked with GetTemplate through the cache, as before.
+#[rstest::rstest]
+#[case::predates_the_read(tonic::Status::unimplemented("no such method"))]
+#[case::holds_no_settings(tonic::Status::not_found("no settings"))]
+#[tokio::test]
+async fn a_template_manager_without_the_policy_read_is_asked_with_get_template(
+    #[case] refusal: tonic::Status,
+) {
+    use crate::template_resolver::fake::LookupChannel::{PolicyRead, Shared};
+    let template_manager =
+        Arc::new(fake_template_manager_serving(Egress::Allow, 5).refusing_policy_reads(refusal));
+    let (service, id) = override_with_cached_default(template_manager.clone()).await;
+
+    service
+        .set_network_policy(inherit_expecting(&id, Egress::Allow, 5))
+        .await
+        .expect("GetTemplate serves the expected default");
+
+    assert!(
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .network_policy_override
+            .is_none()
+    );
+    let channels = template_manager
+        .lookups()
+        .iter()
+        .map(|lookup| lookup.channel)
+        .collect::<Vec<_>>();
+    // The cached default is older than the expected one, so the check is
+    // made once more, against a new GetTemplate.
+    assert_eq!(channels, [PolicyRead, PolicyRead, Shared]);
+    drain_service_tasks(&service).await;
+}
+
+/// The default changes while an update waits for the sandbox's wake lock.
+/// The update checked the default it replaced, so it is refused as aborted
+/// with the dependency marker, and the next send checks the new one. A
+/// notification for another template doesn't hold it back.
+#[rstest::rstest]
+#[case::its_template("seed", true)]
+#[case::another_template("other", false)]
+#[tokio::test(start_paused = true)]
+async fn a_change_notification_while_an_update_waits_for_the_wake_lock(
+    #[case] notified_template: &str,
+    #[case] refused: bool,
+) {
+    use std::time::Duration;
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    service
+        .template_network_policy_updated(internal_request(
+            crate::proto::TemplateNetworkPolicyUpdatedRequest {
+                template: notified_template.into(),
+                policy: Some(wire_policy(Egress::Deny)),
+                authority: wire_authority(PolicyAuthority::Cluster),
+                generation: 6,
+            },
+        ))
+        .await
+        .expect("the notification is accepted");
+    drop(wake);
+
+    let result = clear.await;
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    if refused {
+        let error = result.expect_err("the checked default was replaced");
+        assert!(
+            pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+            "{error}"
+        );
+        assert_eq!(error.code(), tonic::Code::Aborted);
+        assert_eq!(
+            row.network_policy_override,
+            Some(NetworkPolicyV1::deny_all())
+        );
+    } else {
+        result.expect("another template's change doesn't concern this sandbox");
+        assert_eq!(row.network_policy_override, None);
+    }
+    drain_service_tasks(&service).await;
+}
+
+/// A newer default cached while an update waits for the sandbox's wake lock,
+/// before its notification arrives, refuses the update as aborted with the
+/// dependency marker, as the notification would. So does a cache that no
+/// longer holds the newer one, since nothing then shows which is current.
+#[rstest::rstest]
+#[case::still_cached(false)]
+#[case::then_emptied(true)]
+#[tokio::test(start_paused = true)]
+async fn a_newer_default_cached_while_an_update_waits_for_the_wake_lock(#[case] emptied: bool) {
+    use std::time::Duration;
+    let served = Arc::new(std::sync::Mutex::new((Egress::Allow, 5)));
+    let template_manager = {
+        let served = Arc::clone(&served);
+        crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+            let (egress, generation) = *served.lock().unwrap();
+            let policy = wire_policy(egress);
+            let mut response =
+                tonic::Response::new(pplx_space_template_mgr_client::proto::GetTemplateResponse {
+                    network_policy: Some(policy),
+                    network_policy_generation: generation,
+                    network_policy_authority: policy_proto::PolicyAuthority::Cluster as i32,
+                    ..Default::default()
+                });
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+    };
+    let (service, id) = override_with_cached_default(Arc::new(template_manager)).await;
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    *served.lock().unwrap() = (Egress::Deny, 6);
+    let newer = EffectiveNetworkPolicy::new(
+        stored_policy(Egress::Deny),
+        6,
+        PolicyAuthority::Cluster,
+        true,
+    );
+    service
+        .template_network_policies
+        .require_hint("seed", &newer, true)
+        .await
+        .expect("another request reads the newer default");
+    if emptied {
+        // As an older lookup answering with the previous default would.
+        service.template_network_policies.invalidate("seed").await;
+    }
+    drop(wake);
+
+    let error = clear.await.expect_err("the checked default was replaced");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// An update that waits for the sandbox's wake lock past the cached
+/// lifetime of the default it checked is refused as aborted with the
+/// dependency marker, even with no other lookup since: the default may have
+/// changed with its notification still on the way.
+#[tokio::test(start_paused = true)]
+async fn an_update_that_waits_past_its_checked_defaults_lifetime_is_refused() {
+    let (service, id) =
+        override_with_cached_default(template_manager_serving(Egress::Allow, 5)).await;
+    let wake_lock = service.auto_lifecycle.wake_lock(&id);
+    let wake = wake_lock.lock().await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the wake still holds the lock: {result:?}"),
+        () = tokio::time::sleep(crate::service::network_policy::TEMPLATE_NETWORK_POLICY_CACHE_TTL) => {}
+    }
+    drop(wake);
+
+    let error = clear.await.expect_err("the checked default expired");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error}"
+    );
+    assert_eq!(error.code(), tonic::Code::Aborted);
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(
+        row.network_policy_override,
+        Some(NetworkPolicyV1::deny_all())
+    );
+    drain_service_tasks(&service).await;
+}
+
+/// A change notification that arrives while an update checks the default,
+/// and that the check reads past, doesn't refuse the update: the default it
+/// was checked against is the one after the change.
+#[tokio::test(start_paused = true)]
+async fn a_change_notification_the_check_read_past_doesnt_refuse_the_update() {
+    use std::time::Duration;
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5)
+            .delaying_policy_reads(Duration::from_secs(2)),
+    );
+    let (service, id) = override_with_cached_default(template_manager).await;
+    let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
+    tokio::pin!(clear);
+    tokio::select! {
+        biased;
+        result = &mut clear => panic!("the check still reads: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    service
+        .template_network_policy_updated(internal_request(
+            crate::proto::TemplateNetworkPolicyUpdatedRequest {
+                template: "seed".into(),
+                policy: Some(wire_policy(Egress::Allow)),
+                authority: wire_authority(PolicyAuthority::Cluster),
+                generation: 5,
+            },
+        ))
+        .await
+        .expect("the notification is accepted");
+
+    clear
+        .await
+        .expect("the check read the default after the change");
+
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.network_policy_override, None);
     drain_service_tasks(&service).await;
 }
 
@@ -1983,8 +2295,10 @@ async fn a_generation_zero_cluster_clear_still_waits_for_the_expected_default() 
 #[tokio::test(start_paused = true)]
 async fn a_clear_waits_for_its_template_lookup_without_holding_the_wake_lock() {
     use std::time::Duration;
-    let template_manager =
-        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(3)));
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5)
+            .delaying_policy_reads(Duration::from_secs(3)),
+    );
     let (service, id) = override_with_cached_default(template_manager).await;
     let clear = service.set_network_policy(inherit_expecting(&id, Egress::Allow, 5));
     tokio::pin!(clear);
@@ -2016,8 +2330,10 @@ async fn a_clear_waits_for_its_template_lookup_without_holding_the_wake_lock() {
 #[tokio::test(start_paused = true)]
 async fn a_clear_is_decided_against_the_row_found_after_its_template_lookup() {
     use std::time::Duration;
-    let template_manager =
-        Arc::new(fake_template_manager_serving(Egress::Allow, 5).delayed(Duration::from_secs(3)));
+    let template_manager = Arc::new(
+        fake_template_manager_serving(Egress::Allow, 5)
+            .delaying_policy_reads(Duration::from_secs(3)),
+    );
     let (service, id) = override_with_cached_default(template_manager).await;
     let mut request = inherit_expecting(&id, Egress::Allow, 5);
     request.get_mut().policy_generation = 0;
@@ -2205,11 +2521,10 @@ async fn a_cluster_clear_at_the_overrides_generation_conflicts_without_a_templat
 
 /// node-controller can send an inheriting sandbox again, as when a full pass
 /// revisits one it deferred. One that already inherits has no override to
-/// clear, so its update checks the cached default rather than asking Template
-/// Manager each time, and is refused when that default conflicts with the
-/// expected one.
+/// clear, but its update still checks the default Template Manager serves,
+/// and is refused when that default conflicts with the expected one.
 #[tokio::test]
-async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default() {
+async fn an_update_for_a_sandbox_that_already_inherits_checks_the_served_default() {
     let template_manager = template_manager_serving(Egress::Allow, 5);
     let (service, id) = override_with_cached_default(template_manager.clone()).await;
     service
@@ -2224,14 +2539,14 @@ async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default
         .set_network_policy(again)
         .await
         .expect("the sandbox still inherits");
-    assert_eq!(template_manager.lookups().len(), 1);
+    assert_eq!(template_manager.lookups().len(), 2);
 
     let mut conflicting = inherit_expecting(&id, Egress::Deny, 5);
     conflicting.get_mut().policy_generation = 5;
     let error = service
         .set_network_policy(conflicting)
         .await
-        .expect_err("the cached default conflicts at that generation");
+        .expect_err("the served default conflicts at that generation");
 
     assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
     assert!(pplx_space_sbx_mgr_client::is_template_policy_dependency(
@@ -2244,7 +2559,7 @@ async fn an_update_for_a_sandbox_that_already_inherits_checks_the_cached_default
             .network_policy_generation,
         4
     );
-    assert_eq!(template_manager.lookups().len(), 1);
+    assert_eq!(template_manager.lookups().len(), 3);
     drain_service_tasks(&service).await;
 }
 
@@ -2852,7 +3167,14 @@ async fn an_unguarded_update_reads_the_template_default_only_when_it_counts() {
         pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
         "{error}"
     );
-    assert_eq!(template_manager.lookups().len(), 1);
+    // The refused read, then the refused GetTemplate.
+    use crate::template_resolver::fake::LookupChannel::{PolicyRead, Shared};
+    let channels = template_manager
+        .lookups()
+        .iter()
+        .map(|lookup| lookup.channel)
+        .collect::<Vec<_>>();
+    assert_eq!(channels, [PolicyRead, Shared]);
     drain_service_tasks(&service).await;
 }
 

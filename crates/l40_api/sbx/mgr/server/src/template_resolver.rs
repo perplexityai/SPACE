@@ -2,14 +2,18 @@
 //!
 //! Create, start, wake, pool cloning, restore staging and the template
 //! network-policy cache ask template-manager's `GetTemplate` through one
-//! [`TemplateResolver`], carried in the service options. Production uses
+//! [`TemplateResolver`], carried in the service options. The cache's hint
+//! check reads a template's policy alone through the same resolver. Production uses
 //! [`HostTemplateManager`], which reaches template-manager's fixed Unix socket
 //! through the `pplx-space-template-mgr-client` constructors exactly as each
 //! caller did directly. Callers keep their own error mapping. Tests substitute
 //! a resolver that records requests and returns scripted answers.
 
 use pplx_space_template_mgr_client::ConnectError;
-use pplx_space_template_mgr_client::proto::{GetTemplateRequest, GetTemplateResponse};
+use pplx_space_template_mgr_client::proto::{
+    GetTemplateNetworkPolicyRequest, GetTemplateNetworkPolicyResponse, GetTemplateRequest,
+    GetTemplateResponse,
+};
 
 /// Why a [`TemplateResolver::get_template`] call failed. The connect and RPC
 /// failures stay distinct because callers report them differently.
@@ -38,6 +42,12 @@ pub trait TemplateResolver: Send + Sync {
         &self,
         request: tonic::Request<GetTemplateRequest>,
     ) -> Result<tonic::Response<GetTemplateResponse>, tonic::Status>;
+
+    /// `GetTemplateNetworkPolicy` on the process-wide reconnecting channel.
+    async fn get_template_network_policy(
+        &self,
+        request: tonic::Request<GetTemplateNetworkPolicyRequest>,
+    ) -> Result<tonic::Response<GetTemplateNetworkPolicyResponse>, tonic::Status>;
 }
 
 /// Template-manager at [`pplx_space_template_mgr_client::SOCKET_PATH`].
@@ -59,6 +69,15 @@ impl TemplateResolver for HostTemplateManager {
     ) -> Result<tonic::Response<GetTemplateResponse>, tonic::Status> {
         pplx_space_template_mgr_client::lazy()
             .get_template(request)
+            .await
+    }
+
+    async fn get_template_network_policy(
+        &self,
+        request: tonic::Request<GetTemplateNetworkPolicyRequest>,
+    ) -> Result<tonic::Response<GetTemplateNetworkPolicyResponse>, tonic::Status> {
+        pplx_space_template_mgr_client::lazy()
+            .get_template_network_policy(request)
             .await
     }
 }
