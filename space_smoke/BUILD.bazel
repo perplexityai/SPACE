@@ -186,6 +186,7 @@ py_library(
         "scenarios/native_generated_sdk_conformance.py",
         "scenarios/native_guest_config_live_update.py",
         "scenarios/native_network_policy_live_update.py",
+        "scenarios/native_openshell_lifecycle.py",
         "scenarios/native_recovery_attached_stream_drains_through_data_plane_restart.py",
         "scenarios/native_recovery_command_survives_data_plane_restart.py",
         "scenarios/native_recovery_inline_work_survives_api_pod_kill_and_leader_failover.py",
