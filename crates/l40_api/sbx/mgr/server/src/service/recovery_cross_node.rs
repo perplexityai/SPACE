@@ -1664,6 +1664,19 @@ impl SandboxManagerService {
                                 ))
                             })?,
                     );
+                    // Refuse before pulling a replacement rootfs if the
+                    // conflicting canonical root already retains an unretired
+                    // restore-upgrade backup (or unreadable `snapshots/`);
+                    // canonical reclamation still re-checks under both fences
+                    // before exchanging.
+                    _staging_guard = self
+                        .refuse_if_unretired_restore_upgrade_backup(
+                            &canonical_id,
+                            self.cache_root().join(&canonical_id).join("snapshots"),
+                            _staging_guard.take(),
+                            "canonical-root reclamation",
+                        )
+                        .await?;
                     tracing::info!(
                         sandbox_id = %canonical_id,
                         "staging the authoritative restore source before fenced canonical-root reclamation"
@@ -2162,10 +2175,27 @@ impl SandboxManagerService {
                 canonical_id.clone(),
                 cleanup_lock,
             );
-            let (mut cleanup_fence, staging_guard) =
+            let (cleanup_fence, staging_guard) =
                 acquire_canonical_reclamation_fences(cleanup_owner, Arc::clone(&staging_lock))
                     .await;
             _staging_guard = Some(staging_guard);
+
+            // Interrupted restore reclamation moves the entire canonical root
+            // into disposable staging and recursively deletes it. Probe under
+            // both reclamation fences before the final attempt, source, and
+            // cluster-binding checks so no async wait sits between authority
+            // verification and the destructive exchange; a missing directory
+            // yields `Ok(false)` and preserves `AlreadyVacant`.
+            let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
+            let (cleanup_fence, returned_staging_guard) = self
+                .refuse_if_unretired_restore_upgrade_backup(
+                    &canonical_id,
+                    std::path::PathBuf::from(&canonical_dir).join("snapshots"),
+                    (cleanup_fence, _staging_guard.take()),
+                    "canonical-root reclamation",
+                )
+                .await?;
+            _staging_guard = returned_staging_guard;
 
             let attempt_is_current = {
                 let db = self.db_conn().map_err(|_| {
@@ -2195,7 +2225,6 @@ impl SandboxManagerService {
                 reclaimable_published_remote_restore_source_at(&staged.sandbox_dir, sandbox_id)?;
             ensure_staged_restore_source(&restore_source, current_staged_source.as_ref())?;
 
-            let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
             let current_source = reclaimable_published_remote_restore_source(sandbox_id).await?;
             if let Some(prepared) = preparation.as_ref() {
                 super::restore_preparation::require_current(&canonical_id, &prepared.claim)
@@ -2214,21 +2243,6 @@ impl SandboxManagerService {
                 std::path::Path::new(&canonical_dir).exists(),
             )? {
                 CanonicalRootReclaimDecision::Reclaim => {
-                    // Interrupted restore reclamation moves the entire canonical
-                    // root into disposable staging and recursively deletes it.
-                    // Refuse before exchanging if an unretired restore-upgrade
-                    // backup exists or `snapshots/` cannot be read.
-                    let snapshots_dir = std::path::PathBuf::from(&canonical_dir).join("snapshots");
-                    let (returned_cleanup_fence, returned_staging_guard) = self
-                        .refuse_if_unretired_restore_upgrade_backup(
-                            &canonical_id,
-                            snapshots_dir,
-                            (cleanup_fence, _staging_guard.take()),
-                            "canonical-root reclamation",
-                        )
-                        .await?;
-                    cleanup_fence = returned_cleanup_fence;
-                    _staging_guard = returned_staging_guard;
                     write_canonical_restore_exchange_receipt(
                         &staged.sandbox_dir,
                         sandbox_id,

@@ -721,3 +721,30 @@ async fn cross_node_reclaim_backup_guard_refuses_retained_backup_and_unreadable_
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn delete_admission_cap_reserves_cleanup_permits_for_stop_and_kill() {
+    let h = H::new();
+    let mut held_deletes = Vec::new();
+    for _ in 0..64 {
+        held_deletes.push(h.svc.delete_cleanup_request_permit().await.unwrap());
+    }
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            h.svc.delete_cleanup_request_permit(),
+        )
+        .await
+        .is_err(),
+        "65th concurrent Delete must wait on delete_admission instead of consuming Stop/Kill slots"
+    );
+    let stop_or_kill = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        h.svc.cleanup_request_permit(),
+    )
+    .await
+    .expect("Stop/Kill admission must stay available while Delete admission is saturated")
+    .unwrap();
+    drop(stop_or_kill);
+    drop(held_deletes);
+}
