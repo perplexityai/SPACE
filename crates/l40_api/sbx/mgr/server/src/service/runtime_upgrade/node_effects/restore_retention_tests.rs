@@ -213,6 +213,10 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &HashSet::new()).unwrap());
     assert!(
+        !is_unrecorded_user_snapshot(&snaps, "d-operation-other-internal", &HashSet::new())
+            .unwrap()
+    );
+    assert!(
         inspect_eviction_snapshots(&snaps, None)
             .unwrap()
             .0
@@ -268,6 +272,15 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     );
     assert!(is_retained(&failed.del(None).await.unwrap_err()));
     failed.del(Some("operator-discard")).await.unwrap();
+    assert!(failed.svc.lookup_sandbox(&failed.id).is_err());
+    assert!(
+        failed
+            .cleanups
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.sandbox_id == failed.id && !r.keep_filesystem)
+    );
 
     // Suspending row emits SuspendPublicationPending and refuses discard; missing row refuses discard.
     let pending = H::new();
