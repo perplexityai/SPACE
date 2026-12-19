@@ -275,7 +275,7 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(stored.as_deref(), Some(failed_reason.as_str()));
     failed.seed("failed", Some("ordinary failure"));
     failed.stop().await.unwrap();
-    let fix = "UPDATE sandboxes SET process_env_json=NULL, space_api_route_execution_generation=1 WHERE id=?1";
+    let fix = "UPDATE sandboxes SET process_env_json='{}', space_api_route_execution_generation=1 WHERE id=?1";
     failed
         .svc
         .db_conn()
