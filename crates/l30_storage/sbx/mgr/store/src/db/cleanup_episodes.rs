@@ -1707,21 +1707,25 @@ fn quarantine_cleanup_episode_in(
     if !row.state.is_cleanup_owned() {
         return Ok(None);
     }
-    let reason = if unsafe_evidence == RESTORE_UPGRADE_RETAINED_BACKUP {
-        format!(
-            "{RESTORE_UPGRADE_RETAINED_BACKUP}: activation compensation cannot safely reach {}",
-            episode.completion,
-        )
+    let reason = if episode.is_restore_upgrade_armed()
+        || unsafe_evidence == RESTORE_UPGRADE_RETAINED_BACKUP
+    {
+        if unsafe_evidence == RESTORE_UPGRADE_RETAINED_BACKUP {
+            format!(
+                "{RESTORE_UPGRADE_RETAINED_BACKUP}: activation compensation cannot safely reach {}",
+                episode.completion,
+            )
+        } else {
+            format!(
+                "{RESTORE_UPGRADE_RETAINED_BACKUP}: activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",
+                episode.completion,
+            )
+        }
     } else if suspend_evidence_requires_retention(Some(unsafe_evidence)) {
-        format!(
-            "{unsafe_evidence}; activation compensation cannot safely reach {}",
-            episode.completion,
-        )
-    } else if episode.is_restore_upgrade_armed() {
-        format!(
-            "{RESTORE_UPGRADE_RETAINED_BACKUP}: activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",
-            episode.completion,
-        )
+        // Legacy suspend sentinels are matched verbatim by
+        // `suspend_evidence_requires_retention` on both current and older
+        // binaries, so keep the exact sentinel instead of appending suffixes.
+        unsafe_evidence.to_owned()
     } else {
         format!(
             "activation compensation cannot safely reach {}; unsafe_evidence={unsafe_evidence}",

@@ -665,56 +665,34 @@ pub(in crate::service) fn backup_snapshot_name(
     format!("d-operation-restore-upgrade-{attempt_id}")
 }
 
-/// Whether `consumer` is a restore-compatible execution environment for a
-/// checkpoint produced by `producer`, matching `selection::select` for
-/// `CompatibleSelection::Restore` (same Firecracker runtime family, host,
-/// guest, backend, isolation, boot profile, memory-state support, and snapshot
-/// compatibility profile). This prevents false positives when a prior restore
-/// failed after binding a compatible consumer, while still refusing genuine
-/// cross-environment mismatches such as E0 vs E1.
-pub(in crate::service) fn is_restore_compatible_consumer(
+/// Whether two environment definitions are restore-compatible for `producer` and
+/// `consumer`, matching `selection::select` for `CompatibleSelection::Restore`
+/// (same Firecracker runtime family, memory-state support, host, guest,
+/// backend, isolation, boot profile, and snapshot compatibility profile).
+fn definitions_restore_compatible(
+    source_def: &pplx_space_execution_common::environment::EnvironmentDefinition,
     producer: &pplx_space_execution_spec::ExecutionMetadata,
+    consumer_def: &pplx_space_execution_common::environment::EnvironmentDefinition,
     consumer: &pplx_space_execution_spec::ExecutionMetadata,
 ) -> bool {
-    if consumer.runtime().kind != producer.runtime().kind || consumer.guest() != producer.guest() {
-        return false;
-    }
-    if consumer.environment() == producer.environment() {
+    if source_def.reference() == consumer_def.reference() {
         return true;
     }
-    let Ok(catalog) =
-        pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
-            producer.guest().architecture,
-        )
-    else {
-        return false;
-    };
-    let (Some(source_entry), Some(consumer_entry)) = (
-        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, producer),
-        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, consumer),
-    ) else {
-        return false;
-    };
-    if source_entry.definition().reference() == consumer_entry.definition().reference() {
-        return true;
-    }
-    if consumer_entry.release().release.kind != pplx_space_execution_spec::RuntimeKind::Firecracker
-        || !source_entry.supports_memory_state()
-        || !consumer_entry.supports_memory_state()
+    if consumer.runtime().kind != pplx_space_execution_spec::RuntimeKind::Firecracker
+        || producer.runtime().kind != pplx_space_execution_spec::RuntimeKind::Firecracker
     {
         return false;
     }
-    if source_entry.definition().check_execution(producer).is_err()
-        || consumer_entry
-            .definition()
-            .check_execution(consumer)
-            .is_err()
+    if source_def.check_execution(producer).is_err()
+        || consumer_def.check_execution(consumer).is_err()
     {
         return false;
     }
-    let src = source_entry.definition().descriptor().spec();
-    let cand = consumer_entry.definition().descriptor().spec();
-    src.host == cand.host
+    let src = source_def.descriptor().spec();
+    let cand = consumer_def.descriptor().spec();
+    src.compatibility.state_format().is_some()
+        && cand.compatibility.state_format().is_some()
+        && src.host == cand.host
         && src.guest == cand.guest
         && src.backend == cand.backend
         && src.isolation == cand.isolation
@@ -722,12 +700,257 @@ pub(in crate::service) fn is_restore_compatible_consumer(
         && src.compatibility == cand.compatibility
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalRestoreCompatibility {
+    Compatible,
+    Incompatible,
+    UnknownToLocalCatalog,
+}
+
+fn local_restore_compatibility(
+    producer: &pplx_space_execution_spec::ExecutionMetadata,
+    consumer: &pplx_space_execution_spec::ExecutionMetadata,
+) -> LocalRestoreCompatibility {
+    if consumer.runtime().kind != producer.runtime().kind || consumer.guest() != producer.guest() {
+        return LocalRestoreCompatibility::Incompatible;
+    }
+    if consumer.environment() == producer.environment() {
+        return LocalRestoreCompatibility::Compatible;
+    }
+    if !crate::service::validation::is_non_default_execution(consumer)
+        && !crate::service::validation::is_non_default_execution(producer)
+    {
+        return LocalRestoreCompatibility::Compatible;
+    }
+    let Ok(catalog) =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
+            producer.guest().architecture,
+        )
+    else {
+        return LocalRestoreCompatibility::UnknownToLocalCatalog;
+    };
+    let (Some(source_entry), Some(consumer_entry)) = (
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, producer),
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, consumer),
+    ) else {
+        return LocalRestoreCompatibility::UnknownToLocalCatalog;
+    };
+    if source_entry.definition().reference() == consumer_entry.definition().reference() {
+        return LocalRestoreCompatibility::Compatible;
+    }
+    if consumer_entry.release().release.kind != pplx_space_execution_spec::RuntimeKind::Firecracker
+        || !source_entry.supports_memory_state()
+        || !consumer_entry.supports_memory_state()
+    {
+        return LocalRestoreCompatibility::Incompatible;
+    }
+    if definitions_restore_compatible(
+        source_entry.definition(),
+        producer,
+        consumer_entry.definition(),
+        consumer,
+    ) {
+        LocalRestoreCompatibility::Compatible
+    } else {
+        LocalRestoreCompatibility::Incompatible
+    }
+}
+
+/// Whether `consumer` is a restore-compatible execution environment for a
+/// checkpoint produced by `producer` according to this binary's compiled
+/// environment catalog.
+pub(in crate::service) fn is_restore_compatible_consumer(
+    producer: &pplx_space_execution_spec::ExecutionMetadata,
+    consumer: &pplx_space_execution_spec::ExecutionMetadata,
+) -> bool {
+    local_restore_compatibility(producer, consumer) == LocalRestoreCompatibility::Compatible
+}
+
+/// Read the checkpoint's producer execution metadata, inspecting both
+/// `runtime.json` and `snapshot.json` when present and failing closed if either
+/// sidecar is corrupt or the two sidecars disagree on execution identity.
+pub(in crate::service) fn checkpoint_producer_execution(
+    snapshot_dir: &Path,
+) -> Result<pplx_space_execution_spec::ExecutionMetadata, String> {
+    let runtime_path = snapshot_dir.join("runtime.json");
+    let runtime_exec = match std::fs::read(&runtime_path) {
+        Ok(bytes) => Some(
+            serde_json::from_slice::<pplx_space_execution_spec::SnapshotExecutionMetadata>(&bytes)
+                .map_err(|error| format!("parse {}: {error}", runtime_path.display()))?
+                .into_execution(),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("read {}: {error}", runtime_path.display())),
+    };
+
+    let snapshot_path = snapshot_dir.join("snapshot.json");
+    let snapshot_exec = match std::fs::read(&snapshot_path) {
+        Ok(bytes) => match serde_json::from_slice::<crate::snapshot_upload::SnapshotMeta>(&bytes) {
+            Ok(metadata) => {
+                let arch = crate::service::tail_support::host_architecture()
+                    .map_err(|error| error.to_string())?;
+                Some(
+                    metadata
+                        .execution_metadata(arch)
+                        .map_err(|error| format!("decode {}: {error}", snapshot_path.display()))?
+                        .into_execution(),
+                )
+            }
+            // Scheduled legacy sidecars contain only name/type/timestamp without
+            // a `version` field; reject versioned or non-JSON corrupt sidecars.
+            Err(error)
+                if error.is_data()
+                    && serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .is_ok_and(|value| value.get("version").is_none()) =>
+            {
+                None
+            }
+            Err(error) => return Err(format!("parse {}: {error}", snapshot_path.display())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("read {}: {error}", snapshot_path.display())),
+    };
+
+    match (runtime_exec, snapshot_exec) {
+        (Some(runtime), Some(snapshot)) => {
+            if runtime.runtime().kind != snapshot.runtime().kind
+                || runtime.guest() != snapshot.guest()
+                || runtime.environment() != snapshot.environment()
+            {
+                return Err(format!(
+                    "checkpoint sidecars disagree in {}: runtime.json={:?} vs snapshot.json={:?}",
+                    snapshot_dir.display(),
+                    runtime.environment(),
+                    snapshot.environment(),
+                ));
+            }
+            Ok(runtime)
+        }
+        (Some(runtime), None) => Ok(runtime),
+        (None, Some(snapshot)) => Ok(snapshot),
+        (None, None) => {
+            let snapshot_dir_str = snapshot_dir.to_string_lossy();
+            crate::service::tail_support::checkpoint_execution_metadata(&snapshot_dir_str)
+                .map(pplx_space_execution_spec::SnapshotExecutionMetadata::into_execution)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn superseded_checkpoint_error(
+    sandbox: &crate::db::SandboxRow,
+    producer: &pplx_space_execution_spec::ExecutionMetadata,
+    saved: &pplx_space_execution_spec::ExecutionMetadata,
+) -> Status {
+    Status::failed_precondition(format!(
+        "checkpoint execution ({:?}) was superseded by sandbox {} binding ({:?})",
+        producer.environment(),
+        sandbox.id,
+        saved.environment(),
+    ))
+}
+
+async fn resolve_environment_definition(
+    client: &mut pplx_space_node_mgr_client::NodeManagerGrpcClient,
+    local_catalog: Option<&[pplx_space_node_runtime_core::catalog::CompiledEnvironment]>,
+    exec: &pplx_space_execution_spec::ExecutionMetadata,
+) -> Option<pplx_space_execution_common::environment::EnvironmentDefinition> {
+    if let Some(catalog) = local_catalog
+        && let Some(entry) =
+            pplx_space_node_runtime_core::catalog::CompiledEnvironment::of_execution(catalog, exec)
+    {
+        return Some(entry.definition().clone());
+    }
+    let reference = exec.environment()?;
+    let boot = match exec.components() {
+        [c] if c.kind == pplx_space_execution_spec::ArtifactComponentKind::Kernel => Some(c),
+        _ => None,
+    };
+    crate::service::environment_selection::resolve_exact(client, reference, boot)
+        .await
+        .ok()
+        .map(|selected| selected.definition)
+}
+
 /// Refuse any checkpoint adoption or backup path when the sandbox row already
-/// records a restore-incompatible execution environment compared to the
-/// checkpoint's producer sidecar (stale E0 `snapshot/` left behind after a
-/// crash between E1 commit and retirement). Legacy unbound, default E0, and
-/// restore-compatible consumer bindings stay interoperable so pre-binding rows,
-/// sidecarless E0 checkpoints, and compatible-consumer retries still work.
+/// records a restore-incompatible execution environment compared to `producer`.
+/// When either environment is unknown to this binary's compiled catalog (for
+/// example a newer node-manager patched consumer during a mixed-version
+/// rollout), falls back to node-manager's authoritative environment resolver.
+pub(in crate::service) async fn refuse_superseded_execution_with_node(
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    sandbox: &crate::db::SandboxRow,
+    producer: &pplx_space_execution_spec::ExecutionMetadata,
+) -> Result<(), Status> {
+    let Some(saved) = sandbox.execution_metadata.as_ref() else {
+        return Ok(());
+    };
+    match local_restore_compatibility(producer, saved) {
+        LocalRestoreCompatibility::Compatible => return Ok(()),
+        LocalRestoreCompatibility::Incompatible => {
+            return Err(superseded_checkpoint_error(sandbox, producer, saved));
+        }
+        LocalRestoreCompatibility::UnknownToLocalCatalog => {}
+    }
+
+    let mut client = crate::service::tail_support::connect_node(node_manager)
+        .await
+        .map_err(|error| {
+            Status::failed_precondition(format!(
+                "cannot verify checkpoint compatibility for sandbox {}: {error}",
+                sandbox.id
+            ))
+        })?;
+    if let Ok(selected) = crate::service::environment_selection::select_with_client(
+        &mut client,
+        producer,
+        pplx_space_node_mgr_client::proto::ExecutionEnvironmentSelection::Restore,
+    )
+    .await
+        && selected.environment() == saved.environment()
+        && selected.runtime().kind == saved.runtime().kind
+        && selected.guest() == saved.guest()
+    {
+        return Ok(());
+    }
+
+    let local_catalog =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::cached_for_architecture(
+            producer.guest().architecture,
+        )
+        .ok();
+    if let (Some(src_def), Some(cand_def)) = (
+        resolve_environment_definition(&mut client, local_catalog, producer).await,
+        resolve_environment_definition(&mut client, local_catalog, saved).await,
+    ) && definitions_restore_compatible(&src_def, producer, &cand_def, saved)
+    {
+        return Ok(());
+    }
+
+    Err(superseded_checkpoint_error(sandbox, producer, saved))
+}
+
+/// Async node-aware supersession fence for a local checkpoint directory.
+pub(in crate::service) async fn refuse_superseded_checkpoint_with_node(
+    node_manager: &crate::node_manager_transport::NodeManagerConnector,
+    sandbox: &crate::db::SandboxRow,
+    snapshot_dir: &Path,
+) -> Result<(), Status> {
+    if sandbox.execution_metadata.is_none() {
+        return Ok(());
+    }
+    let producer = checkpoint_producer_execution(snapshot_dir).map_err(|error| {
+        Status::failed_precondition(format!(
+            "refusing superseded or unreadable checkpoint for sandbox {}: {error}",
+            sandbox.id
+        ))
+    })?;
+    refuse_superseded_execution_with_node(node_manager, sandbox, &producer).await
+}
+
+/// Synchronous local-catalog supersession check for unit tests and local
+/// compiled-catalog callers.
+#[cfg(test)]
 pub(in crate::service) fn refuse_superseded_checkpoint(
     sandbox: &crate::db::SandboxRow,
     snapshot_dir: &Path,
@@ -735,31 +958,19 @@ pub(in crate::service) fn refuse_superseded_checkpoint(
     let Some(saved) = sandbox.execution_metadata.as_ref() else {
         return Ok(());
     };
-    let snapshot_dir_str = snapshot_dir.to_string_lossy();
-    let producer = crate::service::tail_support::checkpoint_execution_metadata(&snapshot_dir_str)
-        .map_err(|error| {
-            Status::failed_precondition(format!(
-                "refusing superseded or unreadable checkpoint for sandbox {}: {error}",
-                sandbox.id
-            ))
-        })?
-        .into_execution();
-    let environment_superseded = saved.environment() != producer.environment()
-        && !is_restore_compatible_consumer(&producer, saved)
-        && (crate::service::validation::is_non_default_execution(saved)
-            || crate::service::validation::is_non_default_execution(&producer));
-    if saved.runtime().kind != producer.runtime().kind
-        || saved.guest() != producer.guest()
-        || environment_superseded
-    {
-        return Err(Status::failed_precondition(format!(
-            "checkpoint execution ({:?}) was superseded by sandbox {} binding ({:?})",
-            producer.environment(),
-            sandbox.id,
-            saved.environment(),
-        )));
+    let producer = checkpoint_producer_execution(snapshot_dir).map_err(|error| {
+        Status::failed_precondition(format!(
+            "refusing superseded or unreadable checkpoint for sandbox {}: {error}",
+            sandbox.id
+        ))
+    })?;
+    match local_restore_compatibility(&producer, saved) {
+        LocalRestoreCompatibility::Compatible => Ok(()),
+        LocalRestoreCompatibility::Incompatible
+        | LocalRestoreCompatibility::UnknownToLocalCatalog => {
+            Err(superseded_checkpoint_error(sandbox, &producer, saved))
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]

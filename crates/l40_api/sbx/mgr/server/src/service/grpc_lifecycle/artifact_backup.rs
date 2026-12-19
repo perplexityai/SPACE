@@ -563,7 +563,7 @@ impl SandboxManagerService {
         Ok(current_id)
     }
 
-    pub(super) async fn existing_ready_artifact_backup_response(
+    async fn lookup_ready_artifact_backup_response(
         &self,
         artifact: &crate::db::LocalArtifactRow,
     ) -> Result<Option<EnqueueArtifactBackupResponse>, Status> {
@@ -597,17 +597,6 @@ impl SandboxManagerService {
 
         match client.get_artifact_backup_location(request).await {
             Ok(response) => {
-                if let Err(error) = self
-                    .local_artifacts
-                    .mark_backup_completed(artifact.local_artifact_id)
-                {
-                    tracing::warn!(
-                        sandbox_id = %artifact.sandbox_id,
-                        local_artifact_id = %artifact.local_artifact_id,
-                        %error,
-                        "failed to stamp local artifact backup-completed marker after cluster proof"
-                    );
-                }
                 let response = response.into_inner();
                 Ok(Some(EnqueueArtifactBackupResponse {
                     local_artifact_id: artifact.local_artifact_id.to_string(),
@@ -626,6 +615,31 @@ impl SandboxManagerService {
                 Err(status)
             }
         }
+    }
+
+    fn stamp_local_artifact_backup_completed(&self, artifact: &crate::db::LocalArtifactRow) {
+        if let Err(error) = self
+            .local_artifacts
+            .mark_backup_completed(artifact.local_artifact_id)
+        {
+            tracing::warn!(
+                sandbox_id = %artifact.sandbox_id,
+                local_artifact_id = %artifact.local_artifact_id,
+                %error,
+                "failed to stamp local artifact backup-completed marker after cluster proof"
+            );
+        }
+    }
+
+    pub(super) async fn existing_ready_artifact_backup_response(
+        &self,
+        artifact: &crate::db::LocalArtifactRow,
+    ) -> Result<Option<EnqueueArtifactBackupResponse>, Status> {
+        let existing = self.lookup_ready_artifact_backup_response(artifact).await?;
+        if existing.is_some() {
+            self.stamp_local_artifact_backup_completed(artifact);
+        }
+        Ok(existing)
     }
 
     pub(super) fn reusable_artifact_backup_attempt(
@@ -853,10 +867,12 @@ impl SandboxManagerService {
                             },
                         )
                         .await?;
-                        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                            &self.node_manager,
                             &sandbox,
                             &canonical_snapshot_dir,
-                        )?;
+                        )
+                        .await?;
                         pre_adoption_upload_config = Some(reupload_resolution_to_config(
                             self.resolve_org_snapshot_upload_config(&sandbox.id).await,
                             self.snapshot_upload_config.is_some(),
@@ -989,34 +1005,33 @@ impl SandboxManagerService {
             )
             .await;
             if files_result.is_ok() {
-                super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+                super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                    &self.node_manager,
                     &sandbox,
                     std::path::Path::new(&artifact.local_path),
-                )?;
+                )
+                .await?;
             }
             Some((format, files_result))
         } else {
             None
         };
-        let refuse_superseded_on_reuse = || -> Result<(), Status> {
-            if is_suspend_checkpoint {
-                let dir = std::path::Path::new(&artifact.local_path);
-                if dir.join("runtime.json").exists() || dir.join("snapshot.json").exists() {
-                    super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
-                        &sandbox, dir,
-                    )?;
-                }
-            }
-            Ok(())
-        };
         let existing_ready_backup = if skip_ready_lookup {
             None
         } else {
-            self.existing_ready_artifact_backup_response(&artifact)
+            self.lookup_ready_artifact_backup_response(&artifact)
                 .await?
         };
         if let Some(response) = existing_ready_backup {
-            refuse_superseded_on_reuse()?;
+            if is_suspend_checkpoint {
+                super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                    &self.node_manager,
+                    &sandbox,
+                    std::path::Path::new(&artifact.local_path),
+                )
+                .await?;
+            }
+            self.stamp_local_artifact_backup_completed(&artifact);
             tracing::info!(
                 sandbox_id = %artifact.sandbox_id,
                 local_artifact_id = %artifact.local_artifact_id,
@@ -1051,7 +1066,40 @@ impl SandboxManagerService {
                     artifact.local_artifact_id
                 ))
             })? {
-                refuse_superseded_on_reuse()?;
+                if is_suspend_checkpoint {
+                    super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                        &self.node_manager,
+                        &sandbox,
+                        std::path::Path::new(&artifact.local_path),
+                    )
+                    .await?;
+                    #[derive(serde::Deserialize)]
+                    struct PersistedJobMeta {
+                        #[serde(default)]
+                        meta: Option<crate::snapshot_upload::SnapshotMeta>,
+                    }
+                    if let Ok(PersistedJobMeta { meta: Some(meta) }) =
+                        serde_json::from_str::<PersistedJobMeta>(&job.payload)
+                    {
+                        let arch = crate::service::tail_support::host_architecture()
+                            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                        let producer = meta
+                            .execution_metadata(arch)
+                            .map_err(|error| {
+                                Status::failed_precondition(format!(
+                                    "persisted artifact backup metadata is invalid for {}: {error}",
+                                    artifact.local_artifact_id
+                                ))
+                            })?
+                            .into_execution();
+                        super::super::runtime_upgrade::node_effects::refuse_superseded_execution_with_node(
+                            &self.node_manager,
+                            &sandbox,
+                            &producer,
+                        )
+                        .await?;
+                    }
+                }
                 if caller == BackupCaller::Rpc
                     && let Err(error) = self.snapshot_upload_worker.promote_pending_job(
                         crate::snapshot_upload_jobs::SNAPSHOT_UPLOAD_JOB_KIND,
@@ -1323,10 +1371,12 @@ impl SandboxManagerService {
             BackupFilesPolicy::Reupload,
         )
         .await?;
-        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint(
+        super::super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+            &self.node_manager,
             &sandbox,
             &canonical_snapshot_dir,
-        )?;
+        )
+        .await?;
 
         // Backup admission must distinguish a transient cluster-api lookup
         // failure (retryable — surface as `Internal` so the reconciler keeps
