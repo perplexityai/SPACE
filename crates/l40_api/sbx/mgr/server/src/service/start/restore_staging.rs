@@ -189,6 +189,13 @@ pub(in crate::service) async fn finish_in_place_restore(
                 .ok_or_else(|| RestoreError::Other("missing restore execution".into()))?,
             source,
             artifact,
+        )
+        .with_execution(
+            prepared
+                .meta
+                .execution
+                .as_ref()
+                .map(|e| e.execution().clone()),
         );
         service
             .seal_preparation(
@@ -219,12 +226,13 @@ pub(in crate::service) async fn finish_in_place_restore(
                 "checkpoint restore requires a full artifact".into(),
             ));
         }
-        if !crate::db::repin_received_checkpoint(
+        if !crate::db::repin_received_checkpoint_with_execution(
             &db,
             sandbox,
             crate::db::CheckpointTransfer::StageOnly(&scope),
             prepared.local_artifact_id.unwrap_or_default(),
             &prepared.snapshot_dir.to_string_lossy(),
+            prepared.meta.execution.as_ref().map(|e| e.execution()),
         )
         .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
         {

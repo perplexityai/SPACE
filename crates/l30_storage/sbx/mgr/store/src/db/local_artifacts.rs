@@ -241,12 +241,29 @@ pub fn publish_restored_suspended_artifact(
     local_artifact_id: LocalArtifactId,
     local_path: &str,
 ) -> Result<()> {
-    publish_suspended_checkpoint(
+    publish_restored_suspended_artifact_with_execution(
+        conn,
+        id,
+        local_artifact_id,
+        local_path,
+        None,
+    )
+}
+
+pub fn publish_restored_suspended_artifact_with_execution(
+    conn: &Connection,
+    id: &str,
+    local_artifact_id: LocalArtifactId,
+    local_path: &str,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+) -> Result<()> {
+    publish_suspended_checkpoint_with_execution(
         conn,
         id,
         local_artifact_id,
         local_path,
         CheckpointTransfer::Ordinary,
+        execution,
     )
 }
 
@@ -332,6 +349,17 @@ pub fn repin_received_checkpoint(
     artifact: LocalArtifactId,
     path: &str,
 ) -> Result<bool> {
+    repin_received_checkpoint_with_execution(conn, before, transfer, artifact, path, None)
+}
+
+pub fn repin_received_checkpoint_with_execution(
+    conn: &Connection,
+    before: &SandboxRow,
+    transfer: CheckpointTransfer<'_>,
+    artifact: LocalArtifactId,
+    path: &str,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let id = &before.id;
     let scope = match transfer {
@@ -358,6 +386,9 @@ pub fn repin_received_checkpoint(
         return Ok(false);
     }
     upsert_suspend_local_artifact(&tx, id, artifact, path)?;
+    if let Some(execution) = execution {
+        upsert_sandbox_execution_metadata_in_transaction(&tx, id, execution)?;
+    }
     if matches!(transfer, CheckpointTransfer::StageOnly(_)) {
         retire_restore_transfer_scope(&tx, id)?;
     }
@@ -380,6 +411,24 @@ pub fn publish_suspended_checkpoint(
     local_path: &str,
     transfer: CheckpointTransfer<'_>,
 ) -> Result<()> {
+    publish_suspended_checkpoint_with_execution(
+        conn,
+        id,
+        local_artifact_id,
+        local_path,
+        transfer,
+        None,
+    )
+}
+
+pub fn publish_suspended_checkpoint_with_execution(
+    conn: &Connection,
+    id: &str,
+    local_artifact_id: LocalArtifactId,
+    local_path: &str,
+    transfer: CheckpointTransfer<'_>,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+) -> Result<()> {
     publish_restored_artifact_impl(
         conn,
         id,
@@ -397,6 +446,7 @@ pub fn publish_suspended_checkpoint(
             // Preserved from before this shared helper existed; see the field's
             // doc.
             clear_failure_reason: false,
+            execution,
         },
     )
 }
@@ -437,6 +487,7 @@ pub fn publish_restored_stopped_artifact(
             dedupe: StaleArtifactDedupe::SamePath,
             clear_runtime: true,
             clear_failure_reason: true,
+            execution: None,
         },
     )
 }
@@ -462,6 +513,9 @@ struct RestoredArtifactPublication<'a> {
     /// it would change the suspended path, which this is not the change for —
     /// so the asymmetry is preserved and named rather than quietly resolved.
     clear_failure_reason: bool,
+    /// Checkpoint execution metadata to persist atomically when finalizing a
+    /// suspended checkpoint (`None` for stopped disk artifacts and legacy v1).
+    execution: Option<&'a pplx_space_execution_spec::ExecutionMetadata>,
 }
 
 /// Which stale row a restore finalize deletes before inserting its own.
@@ -576,6 +630,9 @@ fn publish_restored_artifact_impl(
     if changed != 1 {
         return Err(Error::no_rows());
     }
+    if let Some(execution) = publication.execution {
+        upsert_sandbox_execution_metadata_in_transaction(&tx, id, execution)?;
+    }
     if publication.clear_runtime {
         clear_runtime_fields(&tx, id)?;
     }
@@ -587,6 +644,14 @@ fn publish_restored_artifact_impl(
 }
 
 pub fn publish_restored_suspended_without_artifact(conn: &Connection, id: &str) -> Result<()> {
+    publish_restored_suspended_without_artifact_with_execution(conn, id, None)
+}
+
+pub fn publish_restored_suspended_without_artifact_with_execution(
+    conn: &Connection,
+    id: &str,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+) -> Result<()> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
         "UPDATE sandboxes
@@ -607,6 +672,9 @@ pub fn publish_restored_suspended_without_artifact(conn: &Connection, id: &str) 
     )?;
     if changed != 1 {
         return Err(Error::no_rows());
+    }
+    if let Some(execution) = execution {
+        upsert_sandbox_execution_metadata_in_transaction(&tx, id, execution)?;
     }
     retire_restore_transfer_scope(&tx, id)?;
     tx.commit()?;

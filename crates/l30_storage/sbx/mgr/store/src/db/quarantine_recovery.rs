@@ -1281,6 +1281,7 @@ pub fn publish_orphan_quarantine_recovered_artifact(
     local_path: &str,
     execution_generation: ExecutionGeneration,
     receipt_id: SandboxCleanupEpisodeId,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
 ) -> Result<bool> {
     let sandbox_id = claimed.candidate.sandbox_id;
     let sandbox_id_string = sandbox_id.to_string();
@@ -1349,6 +1350,9 @@ pub fn publish_orphan_quarantine_recovered_artifact(
     }
     if let Some(local_artifact_id) = local_artifact_id {
         upsert_suspend_local_artifact(&tx, &sandbox_id_string, local_artifact_id, local_path)?;
+    }
+    if let Some(execution) = execution {
+        upsert_sandbox_execution_metadata_in_transaction(&tx, &sandbox_id_string, execution)?;
     }
     // Retiring the episode shares the claim predicate rather than restating a
     // subset of it. The previous hand-written version dropped `source` and the

@@ -307,6 +307,7 @@ fn orphan_recovery_publication_settles_suspended_with_a_recovery_receipt() {
                         &snapshot_path(&id),
                         generation(7),
                         receipt,
+                        None,
                     )
                     .unwrap()
                 )

@@ -10672,6 +10672,7 @@ pub(crate) mod service_tests {
                     "/space/cache/sandboxes/test/snapshot",
                     producing_generation,
                     SandboxCleanupEpisodeId::new(),
+                    None,
                 )
                 .unwrap()
             );

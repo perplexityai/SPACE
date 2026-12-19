@@ -573,7 +573,7 @@ pub fn upsert_sandbox_execution_metadata(
     Ok(())
 }
 
-pub fn upsert_sandbox_execution_metadata_in_transaction(
+pub(super) fn upsert_sandbox_execution_metadata_in_transaction(
     conn: &Connection,
     sandbox_id: &str,
     execution: &pplx_space_execution_spec::ExecutionMetadata,

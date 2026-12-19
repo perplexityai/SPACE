@@ -5069,6 +5069,7 @@ fn a_publishing_orphan_restore_never_becomes_an_adoption_candidate() {
             "/space/cache/sandboxes/test/snapshot",
             execution_generation,
             SandboxCleanupEpisodeId::new(),
+            None,
         )
         .unwrap()
     );
@@ -6392,6 +6393,7 @@ fn quarantine_adoption_completes_with_the_authority_receipt_id() {
             "/space/cache/sandboxes/test/rejected",
             ExecutionGeneration::new(8).unwrap(),
             SandboxCleanupEpisodeId::new(),
+            None,
         )
         .unwrap()
     );
@@ -6486,6 +6488,7 @@ fn orphan_quarantine_recovery_clears_staging_failure() {
             "/space/cache/sandboxes/test/snapshot",
             ExecutionGeneration::new(7).unwrap(),
             SandboxCleanupEpisodeId::new(),
+            None,
         )
         .unwrap()
     );
@@ -6937,6 +6940,7 @@ fn orphan_quarantine_recovery_supports_legacy_snapshot_without_artifact_identity
             "/space/cache/sandboxes/test/snapshot",
             ExecutionGeneration::new(9).unwrap(),
             recovery_id,
+            None,
         )
         .unwrap()
     );
@@ -8534,6 +8538,7 @@ impl FencedClaimStatement {
                 "/space/cache/sandboxes/test/snapshot",
                 ExecutionGeneration::new(7).unwrap(),
                 SandboxCleanupEpisodeId::new(),
+                None,
             )
             .unwrap(),
             Self::MarkCrossNodeStagingFailed => {
@@ -8704,6 +8709,7 @@ fn publishing_a_recovered_orphan_leaves_no_quarantine_row() {
             "/space/cache/sandboxes/test/snapshot",
             ExecutionGeneration::new(7).unwrap(),
             SandboxCleanupEpisodeId::new(),
+            None,
         )
         .unwrap(),
         "the fixture's claim should publish"

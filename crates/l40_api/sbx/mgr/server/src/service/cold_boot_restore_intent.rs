@@ -1028,9 +1028,13 @@ fn check_plaintext_upgrade_eligibility(
                 artifact.sandbox_id
             ));
         }
-        if artifact.execution.environment().is_none() || row_execution != &artifact.execution {
+        if artifact.execution.environment().is_none()
+            || row_execution != &artifact.execution
+            || artifact.cpu_budget != snapshot_execution_meta.cpu_budget()
+            || artifact.guest_memory != snapshot_execution_meta.guest_memory()
+        {
             return Err(format!(
-                "sandbox {id} row execution disagrees with disk metadata.json"
+                "sandbox {id} disk metadata.json disagrees with checkpoint execution or allocation"
             ));
         }
     }
