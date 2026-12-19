@@ -36,6 +36,10 @@ struct Cli {
     #[arg(long, env = "SPACE_API_ENDPOINT", hide_env_values = true)]
     space_api_endpoint: String,
 
+    /// Permit plaintext bearer tokens on an isolated development network only.
+    #[arg(long, env = "SPACE_ALLOW_INSECURE_HTTP", default_value_t = false)]
+    allow_insecure_http: bool,
+
     /// Default SPACE sandbox template advertised in GetCapabilities.
     #[arg(
         long,
@@ -60,10 +64,9 @@ struct Cli {
 }
 
 fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
-    let space_api_endpoint = cli
-        .space_api_endpoint
-        .parse::<SpaceApiEndpoint>()
-        .context("invalid --space-api-endpoint / SPACE_API_ENDPOINT")?;
+    let space_api_endpoint =
+        SpaceApiEndpoint::parse_with_transport(&cli.space_api_endpoint, cli.allow_insecure_http)
+            .context("invalid --space-api-endpoint / SPACE_API_ENDPOINT")?;
     Ok(DriverConfig {
         socket_path: cli.socket_path,
         space_api_endpoint,

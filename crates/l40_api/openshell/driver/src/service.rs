@@ -148,6 +148,17 @@ impl SpaceComputeDriver {
         let template = image
             .parse::<TemplateReference>()
             .map_err(|_| InvalidCreate::InvalidImage)?;
+        // The shared SPACE credential may see more templates than the gateway
+        // operator intends to offer. Only the configured template is admitted.
+        if template
+            != self
+                .config
+                .default_image
+                .parse::<TemplateReference>()
+                .map_err(|_| InvalidCreate::InvalidImage)?
+        {
+            return Err(InvalidCreate::TemplateNotAllowed);
+        }
         Ok(Binding::new(
             sandbox_id,
             &sandbox.name,
@@ -172,6 +183,8 @@ enum InvalidCreate {
     UnsupportedTemplate,
     #[error("sandbox template image must be a SPACE template reference such as `seed:latest`")]
     InvalidImage,
+    #[error("only the configured SPACE template is available")]
+    TemplateNotAllowed,
     #[error(transparent)]
     Binding(#[from] BindingError),
 }

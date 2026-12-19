@@ -48,9 +48,11 @@ struct State {
     clock: OffsetDateTime,
     page_size: usize,
     unavailable: bool,
+    fail_next_sandbox_read: bool,
     create_capacity: bool,
     held_creates: Vec<(OperationId, PublicSandbox)>,
     hold_creates: bool,
+    lost_create_responses: usize,
     failing_deletes: usize,
     hold_deletes: bool,
     held_deletes: Vec<(OperationId, PublicSandboxId)>,
@@ -90,9 +92,11 @@ impl FakeSpace {
             clock: OffsetDateTime::UNIX_EPOCH,
             page_size: 2,
             unavailable: false,
+            fail_next_sandbox_read: false,
             create_capacity: true,
             held_creates: Vec::new(),
             hold_creates: false,
+            lost_create_responses: 0,
             failing_deletes: 0,
             hold_deletes: false,
             held_deletes: Vec::new(),
@@ -144,6 +148,18 @@ impl FakeSpace {
     /// How many listings the driver has started.
     pub(crate) fn listings(&self) -> usize {
         self.state().listings
+    }
+
+    pub(crate) fn lose_create_responses(&self, count: usize) {
+        self.state().lost_create_responses = count;
+    }
+
+    pub(crate) fn expire_keys(&self) {
+        self.state().replays.clear();
+    }
+
+    pub(crate) fn fail_next_sandbox_read(&self) {
+        self.state().fail_next_sandbox_read = true;
     }
 
     /// Makes reads never answer, as a control plane that accepts the request
@@ -376,8 +392,14 @@ impl SpaceApi for FakeSpace {
             request: Box::new(request.clone()),
         });
         let fingerprint = format!("create {}", serde_json::to_string(request).unwrap());
+        let lose_response = state.lost_create_responses > 0;
+        state.lost_create_responses = state.lost_create_responses.saturating_sub(1);
+        let lost = || SpaceApiError::UnreadableResponse {
+            status: 202,
+            source: None,
+        };
         if let Some(replayed) = state.replay(key, &fingerprint) {
-            return replayed;
+            return if lose_response { Err(lost()) } else { replayed };
         }
         let sandbox = state.new_sandbox(request.metadata.clone());
         let sandbox_id = sandbox.id;
@@ -408,7 +430,11 @@ impl SpaceApi for FakeSpace {
         state
             .replays
             .insert(key.as_str().to_owned(), (fingerprint, response.clone()));
-        Ok(response)
+        if lose_response {
+            Err(lost())
+        } else {
+            Ok(response)
+        }
     }
 
     async fn get_sandbox(
@@ -416,7 +442,10 @@ impl SpaceApi for FakeSpace {
         id: PublicSandboxId,
     ) -> Result<Option<PublicSandbox>, SpaceApiError> {
         self.stall_if_asked().await;
-        let state = self.state();
+        let mut state = self.state();
+        if std::mem::take(&mut state.fail_next_sandbox_read) {
+            return Err(refused(503, PublicErrorCode::ServiceUnavailable, true));
+        }
         state.check_available()?;
         Ok(state
             .sandboxes

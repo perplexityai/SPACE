@@ -56,6 +56,15 @@ fn lifecycle_flag_requires_a_value() {
 }
 
 #[test]
+fn cluster_http_requires_deliberate_development_opt_in() {
+    let cluster = "http://space-api:8080";
+    driver_config(parse(cluster, &[]).unwrap()).unwrap_err();
+    driver_config(parse(cluster, &["--allow-insecure-http"]).unwrap()).unwrap();
+    driver_config(parse("http://user@space-api:8080", &["--allow-insecure-http"]).unwrap())
+        .unwrap_err();
+}
+
+#[test]
 fn invalid_endpoint_is_rejected_without_echoing_it() {
     let cli =
         parse("https://user:secret@?token=secret", &[]).expect("endpoint is parsed after clap");
