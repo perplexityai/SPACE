@@ -1,15 +1,58 @@
 """The stock OpenShell gateway and SPACE agree on the sandbox binding."""
 
 import time
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 import grpc
 
 from space_smoke.native_hardening import NativeHardeningFixture
 from space_smoke.registry import scenario
+from space_smoke.runtime import Compensation
 
 ENDPOINT = "127.0.0.1:18080"
 WORKSPACE = "default"
+
+
+@dataclass
+class _OwnedSandbox:
+    """The SDK bypasses native create tracking and closes before teardown."""
+
+    test: NativeHardeningFixture
+    name: str = field(default_factory=lambda: f"smoke-{uuid4().hex[:12]}")
+    space_id: str | None = None
+    cleanup: Compensation = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.cleanup = self.test.context.scope.defer(
+            f"delete OpenShell sandbox {self.name}",
+            self._retry_delete,
+            critical=True,
+            timeout_seconds=60,
+        )
+
+    def _retry_delete(self) -> None:
+        from openshell import SandboxClient
+
+        with SandboxClient(ENDPOINT, timeout=10) as client:
+            for attempt in range(3):
+                try:
+                    client.delete(
+                        self.name,
+                        workspace=WORKSPACE,
+                        allow_missing=True,
+                        timeout_seconds=10,
+                    )
+                    break
+                except grpc.RpcError as error:
+                    if attempt == 2 or error.code() not in (
+                        grpc.StatusCode.UNAVAILABLE,
+                        grpc.StatusCode.DEADLINE_EXCEEDED,
+                    ):
+                        raise
+                    time.sleep(1)
+        if self.space_id:
+            self.test.wait_sandbox(self.space_id, "deleted", timeout=20)
 
 
 @scenario(
@@ -37,24 +80,28 @@ def openshell_lifecycle(test: NativeHardeningFixture) -> None:
         invalid.template.image = "ghcr.io/example/sandbox:latest"
         configured = pb.SandboxSpec()
         configured.template.driver_config.update({"space": {"owner": "caller"}})
+        other = pb.SandboxSpec()
+        other.template.image = "private:latest"
         for rejected, expected in (
             (invalid, grpc.StatusCode.INVALID_ARGUMENT),
+            (other, grpc.StatusCode.INVALID_ARGUMENT),
             (configured, grpc.StatusCode.FAILED_PRECONDITION),
         ):
-            name = f"smoke-{uuid4().hex[:12]}"
+            owned = _OwnedSandbox(test)
             try:
-                client.create(name=name, workspace=WORKSPACE, spec=rejected)
+                client.create(name=owned.name, workspace=WORKSPACE, spec=rejected)
             except grpc.RpcError as error:
                 if error.code() != expected:
                     raise
+                owned.cleanup.disarm()
             else:
-                client.delete(name, workspace=WORKSPACE, timeout_seconds=60)
                 raise AssertionError("gateway accepted an unsupported create")
 
         explicit = pb.SandboxSpec()
         explicit.template.image = "seed:latest"
         for spec in (None, explicit):
-            name = f"smoke-{uuid4().hex[:12]}"
+            owned = _OwnedSandbox(test)
+            name = owned.name
             request = pb.GetSandboxRequest(name=name)
             request.workspace_scope.workspace = WORKSPACE
             try:
@@ -74,6 +121,7 @@ def openshell_lifecycle(test: NativeHardeningFixture) -> None:
                 while True:
                     status = gateway.GetSandbox(request, timeout=10).sandbox.status
                     if status.agent_pod:
+                        owned.space_id = status.agent_pod
                         break
                     if time.monotonic() >= deadline:
                         raise AssertionError(
@@ -105,6 +153,7 @@ def openshell_lifecycle(test: NativeHardeningFixture) -> None:
                     name, workspace=WORKSPACE, allow_missing=True, timeout_seconds=60
                 )
             test.wait_sandbox(status.agent_pod, "deleted")
+            owned.cleanup.disarm()
             test.context.verify(
                 all(
                     item.id != created.id

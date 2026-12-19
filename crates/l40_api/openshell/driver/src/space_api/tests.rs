@@ -203,7 +203,7 @@ async fn refusal_carries_spaces_code_and_retry_decision() {
 async fn unreachable_endpoint_is_retryable_and_its_error_omits_the_url() {
     // Reserved, then released, so nothing listens on the port.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://user:hunter2@{}", listener.local_addr().unwrap());
+    let endpoint = format!("http://{}?token=hunter2", listener.local_addr().unwrap());
     drop(listener);
     let api = HttpSpaceApi::new(
         endpoint.parse().unwrap(),
@@ -277,16 +277,18 @@ async fn a_body_that_stops_arriving_is_retryable() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
+    let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0; 1024];
-        let _ = stream.read(&mut request).await;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
         // Promise more of the body than is sent, then hang up.
-        let _ = stream
+        stream
             .write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"id\":",
             )
-            .await;
+            .await.unwrap();
     });
     let api = HttpSpaceApi::new(
         endpoint.parse().unwrap(),
@@ -297,8 +299,9 @@ async fn a_body_that_stops_arriving_is_retryable() {
     let interrupted = api.get_sandbox(sandbox_id("001")).await.unwrap_err();
 
     assert!(
-        matches!(interrupted, SpaceApiError::Transport(_)),
+        matches!(&interrupted, SpaceApiError::Transport(error) if error.is_body() || error.is_decode()),
         "{interrupted:?}"
     );
     assert!(interrupted.is_retryable());
+    peer.await.unwrap();
 }

@@ -76,7 +76,8 @@ and pass their names; values never go in a values file.
 
 | Setting | Chart value | Reaches the driver as | Notes |
 | --- | --- | --- | --- |
-| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Base URL of the SPACE native API. The driver sends the token on every request: use an `https://` URL unless the API is reached over the cluster network. |
+| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Use HTTPS, including inside a cluster. URLs containing credentials are rejected. |
+| Local HTTP exception | `driver.allowInsecureHttp` | `SPACE_ALLOW_INSECURE_HTTP` | Off by default. Only literal loopback IPs may use HTTP without this opt-in. The isolated Kind example enables it for the local Service. |
 | SPACE API token | `driver.spaceApiToken.existingSecret.name` (required) and `.key` | `SPACE_API_TOKEN` | Bearer token for the SPACE native API, read from a Secret. The driver creates, lists and deletes sandboxes as this token's organization. It has no flag, so the token never appears in a process listing. |
 | Default sandbox template | `driver.defaultImage` | `SPACE_DEFAULT_IMAGE` | |
 | Gateway-managed lifecycle | `driver.gatewayManagesLifecycle` | `OPENSHELL_GATEWAY_MANAGES_LIFECYCLE` | Off until the driver implements `StartSandbox` and `StopSandbox`. |
@@ -92,11 +93,30 @@ own: anyone who can create sandboxes there can write that metadata.
 
 Caller driver configuration stays disabled. Do not send an owner: the driver
 ignores legacy `openshell.owner` metadata. Validation and create accept a
-SPACE template image or use `driver.defaultImage` when omitted. Validation
+reference to the configured `driver.defaultImage` or use it when omitted.
+Other templates are rejected even if the shared token can access them. Validation
 does not provision a sandbox. Custom commands, environment, resources and
 template labels are unsupported. The driver reports the SPACE sandbox ID as
 `instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
 denied and the driver does not report policy readiness.
+
+### Operator safeguards
+
+Keep native sandbox writes exclusive to the driver in its organization.
+Metadata is not proof of origin. Before rotating the token, verify that its
+replacement sees the same organization and existing bindings. A valid token
+for a different organization can return an empty inventory.
+
+Do not use a metadata edit to cancel an in-flight delete. The driver checks
+the binding before sending a delete, but SPACE does not compare the binding
+atomically at admission. Before detaching a sandbox, stop gateway mutations,
+drain outstanding operations and verify no delete is pending.
+
+Before rolling back to a driver without lifecycle support, stop new creates.
+Delete the managed sandboxes through the current gateway, wait for each
+delete to finish and verify the recorded IDs are absent in the native SPACE
+API. Only then roll back: the earlier driver returns an empty list and
+cannot release leftover VMs.
 
 ### Gateway
 
