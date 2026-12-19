@@ -220,6 +220,7 @@ fn unrecorded_snapshot_status(sandbox_id: &str, names: &[String]) -> Status {
 /// isn't UTF-8: snapshot RPCs carry names as strings, so none can address
 /// it. Node-manager's snapshot listing skips it, and the full-snapshot scan
 /// shows it only under a lossily decoded name, which is another path.
+#[cfg(test)]
 pub(in crate::service) fn unrecorded_snapshots(
     snapshots_dir: &std::path::Path,
     recorded: &std::collections::HashSet<String>,
@@ -355,9 +356,10 @@ pub(in crate::service) fn is_unrecorded_user_snapshot(
 ) -> std::io::Result<bool> {
     use super::grpc_spaced_process_snapshots::{full_snapshot_complete, snapshot_entry_metadata};
     let is_disk = name.starts_with("d-");
-    let excluded_internal = super::grpc_spaced_process_snapshots::is_internal_snapshot_name(name)
-        && !is_restore_upgrade_backup_name(name);
-    if !(is_disk || name.starts_with("f-")) || excluded_internal || recorded.contains(name) {
+    if !(is_disk || name.starts_with("f-"))
+        || super::grpc_spaced_process_snapshots::is_internal_snapshot_name(name)
+        || recorded.contains(name)
+    {
         return Ok(false);
     }
     let path = snapshots_dir.join(name);
@@ -372,6 +374,15 @@ pub(in crate::service) fn is_unrecorded_user_snapshot(
     } else {
         full_snapshot_complete(&path)
     }
+}
+
+/// What on-disk snapshot state holds a node drain back from considering a
+/// sandbox finished. Kept distinct so drain reports never misdiagnose an
+/// internal unretired restore-upgrade backup as a user snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::service) enum SnapshotDrainHold {
+    RetainedRestoreUpgradeBackup,
+    UnrecordedUserSnapshots,
 }
 
 /// The refusal of a cluster-deleted eviction of `sandbox_id` while `hold`
@@ -678,19 +689,24 @@ impl SandboxManagerService {
         result
     }
 
-    /// Refuse eviction inline (off the DB lock so the claim's SQLite write
-    /// stays in the same poll, matching [`Self::unrecorded_snapshot_names`]
-    /// and avoiding a cancellation window between lock acquisition and the
-    /// claim) when the sandbox holds an unretired restore-upgrade backup and,
-    /// for pinned or stale-copy claims, when an unrecorded user snapshot is
-    /// present. When `check_unrecorded` is `false`, this performs no DB read,
-    /// skips `stat` on non-backup entries, and stops at the first matching
-    /// backup directory.
-    fn refuse_eviction_snapshot_blockers(
+    /// Inspect a sandbox's snapshot directory inline (off the DB lock so
+    /// eviction's SQLite claim stays in the same poll and avoids a cancellation
+    /// window between lock acquisition and the claim) for an unretired
+    /// restore-upgrade backup and, when `check_unrecorded` is `true`, user
+    /// snapshots missing from the artifact registry. When `check_unrecorded`
+    /// is `false`, this performs no DB read, skips `stat` on non-backup
+    /// entries, and stops at the first matching backup directory.
+    ///
+    /// The listing's size isn't fixed: retention aims to keep 22 scheduled
+    /// captures (the `KEEP_*` counts in `snapshot_scheduler/retention.rs`) and
+    /// may keep more, and manual snapshots have no count of their own. The
+    /// named-row read refuses a sandbox past 4096 rows (`MAX_ITEMS`) or 16 MiB
+    /// of row data (`MAX_RAW_BYTES`) as `Unavailable`.
+    fn inspect_snapshot_blockers(
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
-    ) -> Result<(), Status> {
+    ) -> Result<(Option<String>, Vec<String>), Status> {
         let recorded = if check_unrecorded {
             let db = self.db_conn()?;
             let names: std::collections::HashSet<String> =
@@ -710,13 +726,20 @@ impl SandboxManagerService {
             None
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
-            .map_err(|error| {
-                Status::unavailable(format!(
-                    "couldn't list {}: {error}",
-                    snapshots_dir.display()
-                ))
-            })?;
+        inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref()).map_err(|error| {
+            Status::unavailable(format!(
+                "couldn't list {}: {error}",
+                snapshots_dir.display()
+            ))
+        })
+    }
+
+    fn refuse_eviction_snapshot_blockers(
+        &self,
+        sandbox_id: &str,
+        check_unrecorded: bool,
+    ) -> Result<(), Status> {
+        let (backup, unrecorded) = self.inspect_snapshot_blockers(sandbox_id, check_unrecorded)?;
         if let Some(backup) = backup {
             tracing::warn!(
                 sandbox_id,
@@ -736,39 +759,21 @@ impl SandboxManagerService {
         Ok(())
     }
 
-    /// User snapshots missing from the registry, read under the artifact lock.
-    /// Eviction lists inline so the claim's SQLite write stays in the
-    /// same poll. The listing's size isn't fixed: retention aims
-    /// to keep 22 scheduled captures (the `KEEP_*` counts in
-    /// `snapshot_scheduler/retention.rs`) and may keep more, and manual
-    /// snapshots have no count of their own. The named-row read it starts
-    /// with refuses a sandbox past 4096 rows (`MAX_ITEMS`) or 16 MiB of row
-    /// data (`MAX_RAW_BYTES`) as `Unavailable`.
-    pub(super) fn unrecorded_snapshot_names(
+    /// Snapshot-directory hold checked under the artifact lock by node drain
+    /// preview and live drain confirmation, keeping an internal unretired
+    /// restore-upgrade backup distinct from unrecorded user snapshots.
+    pub(super) fn snapshot_drain_hold(
         &self,
         sandbox_id: &str,
-    ) -> Result<Vec<String>, Status> {
-        let recorded: std::collections::HashSet<String> = {
-            let db = self.db_conn()?;
-            crate::db::read::sandbox_view(&db, sandbox_id)
-                .artifacts()
-                .named()
-                .map_err(|error| {
-                    Status::unavailable(format!(
-                        "couldn't read sandbox {sandbox_id}'s named snapshots: {error}"
-                    ))
-                })?
-                .into_iter()
-                .map(|publication| publication.snapshot_name.to_string())
-                .collect()
-        };
-        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        unrecorded_snapshots(&snapshots_dir, &recorded).map_err(|error| {
-            Status::unavailable(format!(
-                "couldn't list {}: {error}",
-                snapshots_dir.display()
-            ))
-        })
+    ) -> Result<Option<SnapshotDrainHold>, Status> {
+        let (backup, unrecorded) = self.inspect_snapshot_blockers(sandbox_id, true)?;
+        if backup.is_some() {
+            Ok(Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup))
+        } else if !unrecorded.is_empty() {
+            Ok(Some(SnapshotDrainHold::UnrecordedUserSnapshots))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn evict_local_sandbox_owned(

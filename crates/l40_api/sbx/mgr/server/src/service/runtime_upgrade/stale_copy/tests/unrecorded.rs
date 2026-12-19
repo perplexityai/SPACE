@@ -288,7 +288,16 @@ async fn an_unretired_restore_upgrade_backup_holds_off_the_replacement_with_rete
             pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&refused),
             "{refused:?}"
         );
+        assert_eq!(
+            crate::sandbox_eviction::claim_refusal_skip_reason(&refused, true),
+            crate::sandbox_eviction::SkipReason::RetainedFilesystemOnlyCopy
+        );
         assert!(refused.message().contains(&backup), "{refused}");
+        f.assert_copy_untouched(Some(STALE), &cleanups);
+        assert!(backup_dir.exists());
+
+        let (evicted, skipped) = crate::sandbox_eviction::evict_tick_for_test(&f.service).await;
+        assert_eq!((evicted, skipped), (0, 1));
         f.assert_copy_untouched(Some(STALE), &cleanups);
         assert!(backup_dir.exists());
     })

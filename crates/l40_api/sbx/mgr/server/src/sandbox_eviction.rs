@@ -287,6 +287,12 @@ pub(crate) enum SkipReason {
     /// in [`Self::HeldAtExecute`] it doesn't end on its own: someone has to
     /// back the snapshot up or delete it, so the row is backed off.
     UnrecordedSnapshot,
+    /// The sandbox holds a retained filesystem-only copy (such as an unretired
+    /// restore-upgrade backup on disk) that eviction must not erase. Unlike
+    /// the holds in [`Self::HeldAtExecute`] it doesn't end on its own: someone
+    /// has to retire the backup or discard the sandbox, so the row is backed
+    /// off.
+    RetainedFilesystemOnlyCopy,
     /// The node-local SQLite read of the decision inputs failed.
     /// Distinct from [`Self::RpcError`] so a flaky cluster-api and a
     /// node-local DB problem don't share a dashboard signal.
@@ -324,6 +330,7 @@ impl SkipReason {
             SkipReason::NotSuspendedAtExecute => "not_suspended_at_execute",
             SkipReason::HeldAtExecute => "held_at_execute",
             SkipReason::UnrecordedSnapshot => "unrecorded_snapshot",
+            SkipReason::RetainedFilesystemOnlyCopy => "retained_filesystem_only_copy",
             SkipReason::LocalReadError => "local_read_error",
             SkipReason::RpcError => "rpc_error",
             SkipReason::RpcTransportError => "rpc_transport_error",
@@ -342,6 +349,7 @@ impl SkipReason {
                 | Self::CurrentArtifactUnproven
                 | Self::GenerationUnproven
                 | Self::UnrecordedSnapshot
+                | Self::RetainedFilesystemOnlyCopy
                 | Self::LocalReadError
                 | Self::RpcError
                 | Self::NoBackedCopy
@@ -778,7 +786,9 @@ fn record_continuing_candidate_skip(
 /// `FailedPrecondition` or `NotFound`, `still_proven` when the row is still
 /// the suspended copy the decision proved.
 pub(crate) fn claim_refusal_skip_reason(status: &tonic::Status, still_proven: bool) -> SkipReason {
-    if crate::service::is_unrecorded_snapshot_refusal(status) {
+    if pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(status) {
+        SkipReason::RetainedFilesystemOnlyCopy
+    } else if crate::service::is_unrecorded_snapshot_refusal(status) {
         SkipReason::UnrecordedSnapshot
     } else if still_proven {
         SkipReason::HeldAtExecute

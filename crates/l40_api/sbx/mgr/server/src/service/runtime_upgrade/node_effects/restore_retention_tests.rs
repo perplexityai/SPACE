@@ -26,8 +26,8 @@ use crate::proto::{DeleteRequest, StateRequest};
 use crate::service::activation_support::internal_request;
 use crate::service::cleanup::{CleanupAdmission, CleanupAdmissionError, SynchronousCleanupRequest};
 use crate::service::eviction::{
-    EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX, has_unretired_restore_upgrade_backup,
-    is_unrecorded_user_snapshot,
+    EvictionClaim, RESTORE_UPGRADE_BACKUP_PREFIX, SnapshotDrainHold,
+    has_unretired_restore_upgrade_backup, is_unrecorded_user_snapshot,
 };
 use crate::service::recovery::CleanupRecoveryAuthority;
 use crate::service::start_support::ActivationCleanupGuard;
@@ -347,9 +347,15 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
 
     let (snaps, empty) = (h.snaps(), HashSet::new());
     std::fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
-    assert!(is_unrecorded_user_snapshot(&snaps, &backup, &empty).unwrap());
+    // Restore-upgrade backups are internal and must stay distinct from user
+    // snapshots while still holding node drain under their own reason.
+    assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &empty).unwrap());
     assert!(!is_unrecorded_user_snapshot(&snaps, "d-operation-other-internal", &empty).unwrap());
     assert!(has_unretired_restore_upgrade_backup(&snaps).unwrap());
+    assert_eq!(
+        h.svc.snapshot_drain_hold(&h.id).unwrap(),
+        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
+    );
     let bad_dir = h.cache.join("non-attempt-only");
     for bad in [
         "d-operation-restore-upgrade-",
@@ -367,6 +373,12 @@ async fn c2_restore_upgrade_retention_blocks_eviction_gc_and_ordinary_delete() {
     let rep = ro.begin(ActivationKind::ColdStart, attempt, true);
     ro.quarantine(rep, ReasonCode::ColdActivationInterrupted, &reason);
     assert!(ro.state_hdr(true).await.unwrap());
+    assert_eq!(ro.svc.snapshot_drain_hold(&ro.id).unwrap(), None);
+    std::fs::create_dir_all(ro.snaps().join("d-manual-unrecorded")).unwrap();
+    assert_eq!(
+        ro.svc.snapshot_drain_hold(&ro.id).unwrap(),
+        Some(SnapshotDrainHold::UnrecordedUserSnapshots)
+    );
     let ro_updated = ro.row().updated_at;
     assert!(client::is_retained_filesystem_only_copy_status(
         &ro.evict_err(EvictionClaim::Quarantined, Some(&ro_updated))
