@@ -81,6 +81,7 @@ exports_files(
         "infra/space/kind/scripts/check-node-vendor.sh",
         "infra/space/kind/scripts/check-object-store-transition.sh",
         "infra/space/kind/scripts/check-postgres-data.sh",
+        "infra/space/kind/scripts/collect-failure-telemetry.py",
         "infra/space/kind/scripts/datadog_backend.py",
         "infra/space/kind/scripts/host-udev-mask.sh",
         "infra/space/kind/scripts/image-provenance.py",

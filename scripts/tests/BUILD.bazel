@@ -557,6 +557,13 @@ space_py_test(
 )
 
 space_py_test(
+    name = "test_kind_collect_failure_telemetry_test",
+    srcs = ["test_kind_collect_failure_telemetry.py"],
+    data = ["//:infra/space/kind/scripts/collect-failure-telemetry.py"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
     name = "test_kind_control_plane_ha_test",
     timeout = "moderate",
     srcs = ["test_kind_control_plane_ha.py"],

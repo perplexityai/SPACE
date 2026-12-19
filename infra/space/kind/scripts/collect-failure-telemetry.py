@@ -3,8 +3,10 @@
 
 The Kind bench's Tempo, Loki and Prometheus die with the CI runner, and with
 them the traces and lines that would explain a failure. Given the typed smoke
-log, this reads each failed scenario's sandbox ids from its `RESULT` evidence
-and writes, below the output directory:
+log, this reads each failed scenario's sandbox ids from its `RESULT` evidence,
+and first those its failure summary names (a template build's VM, which the
+build engine creates and the scenario never sees), and writes, below the
+output directory:
 
 - each sandbox's Tempo searches (`{span.sandbox_id="<uuid>"}`, its failed
   traces first) and the traces they name, fetched by ID;
@@ -44,6 +46,14 @@ PASSING_VERDICTS = {"pass", "warn"}
 # whose RESULT line was lost.
 SUMMARY_SANDBOX = re.compile(r"^\s+sandbox_id: (\S+)\s*$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# A sandbox a failure message names: a runtime path below `sandboxes/`, or the
+# id after `sandbox`, `sandbox_id` or `sbx_`. Other ids in the message (build,
+# template, org) are not sandboxes and are left out.
+NAMED_SANDBOX = re.compile(
+    r"(?:sandboxes/|\bsandbox(?:[ _]id)?[\"':= ]+|\bsbx_)"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.IGNORECASE,
+)
 
 KIND_CONTEXT = "kind-space-local"
 # The localhost forwards the Tiltfile keeps open, and the Service each
@@ -98,6 +108,11 @@ def failed_sandboxes(lines: list[str]) -> dict[str, list[str]]:
                 continue
             name = str(report.get("scenario_id") or scenario)
             found.setdefault(name, [])
+            # The sandbox the failure names comes first: it is the one that
+            # failed, and the evidence may not name it at all.
+            summary = report.get("summary")
+            for value in NAMED_SANDBOX.findall(summary if isinstance(summary, str) else ""):
+                add(name, value)
             evidence = report.get("evidence")
             if isinstance(evidence, dict):
                 add(name, evidence.get("sandbox_id"))
