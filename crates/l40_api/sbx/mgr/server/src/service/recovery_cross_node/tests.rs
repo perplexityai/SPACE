@@ -2693,3 +2693,56 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
+
+#[test]
+fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
+    use crate::db::{
+        self, PlanRejectionRunEffect::Leaves, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+    };
+    use pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+
+    let conn = db::test_conn();
+    let sid =
+        db::test_fixtures::setup_quarantine_recovery_episode(&conn, OrphanedSandboxRowMissing);
+    let id = sid.to_string();
+    let cand = db::scan_quarantine_recovery_candidates(&conn)
+        .unwrap()
+        .candidates
+        .remove(0);
+    let claim = db::claim_quarantine_recovery_candidate(&conn, &cand, Leaves)
+        .unwrap()
+        .unwrap();
+    conn.execute(
+        "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
+        (&id, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE),
+    )
+    .unwrap();
+    let (mut meta, _) = disk_artifact_meta();
+    meta.sandbox_id = id.clone();
+    let plan = orphan_plan(OrphanedSandboxRowMissing);
+    let uri = pplx_space_artifact_model::ExactStorageUri::parse(&plan.storage_uri).unwrap();
+    let ctx = super::QuarantineRecoveryContext {
+        plan: &plan,
+        claim: &claim,
+    };
+    let input = super::RestoringRowInput::new(&meta, &uri, None);
+    let err =
+        super::adopt_restoring_row_under_recovery_claim(&conn, sid, &id, input, Some(&ctx), false)
+            .unwrap_err();
+    assert!(matches!(
+        err,
+        crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. }
+    ));
+    assert_eq!(
+        crate::service::recovery::quarantine_recovery_no_progress_reason(&err),
+        crate::db::QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch
+    );
+    assert_eq!(
+        db::get_sandbox(&conn, &id)
+            .unwrap()
+            .unwrap()
+            .failure_reason
+            .as_deref(),
+        Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
+    );
+}

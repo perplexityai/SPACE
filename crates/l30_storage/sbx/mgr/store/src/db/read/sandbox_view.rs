@@ -115,6 +115,21 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
+    /// The status and retention classification in one narrow primary-key read,
+    /// decoding only `state`, `cleanup_state`, `cleanup_completion`, and
+    /// `failure_reason`.
+    pub fn status_and_retention(&self) -> Result<Option<crate::db::SandboxRetentionStatus>> {
+        crate::db::status_and_retention(self.conn, self.id)
+    }
+
+    /// Returns `Some(failure_reason)` when the row classifies as
+    /// [`crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy`], decoding
+    /// only `state`, `cleanup_state`, `cleanup_completion`, and
+    /// `failure_reason`.
+    pub fn retained_filesystem_failure_reason(&self) -> Result<Option<Option<String>>> {
+        crate::db::retained_filesystem_failure_reason(self.conn, self.id)
+    }
+
     /// The route's execution generation, `None` without a row or without a
     /// generation; a stored generation that is not positive fails the read.
     pub fn runtime_execution_generation(&self) -> Result<Option<ExecutionGeneration>> {

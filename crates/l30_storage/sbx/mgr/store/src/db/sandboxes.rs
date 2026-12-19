@@ -312,6 +312,89 @@ pub(crate) fn current_status_if_known(
     Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
 }
 
+/// Narrow read of a sandbox row's status and retention witness, decoded from
+/// only `state`, `cleanup_state`, `cleanup_completion`, and `failure_reason`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxRetentionStatus {
+    pub status: ReadStatus,
+    pub retained_failure_reason: Option<Option<String>>,
+}
+
+/// Reads a row's status and whether it classifies as
+/// [`super::SandboxEraseSafety::RetainedFilesystemOnlyCopy`] in one primary-key
+/// lookup. Fails closed on non-UTF-8 `failure_reason` or an unrecognized
+/// `cleanup_completion`.
+pub(crate) fn status_and_retention(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<SandboxRetentionStatus>> {
+    let Some((state, cleanup_state, cleanup_completion, failure_reason)) = conn
+        .query_row(
+            "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(status) = SandboxStatus::from_columns(&state, cleanup_state.as_deref()) else {
+        return Ok(Some(SandboxRetentionStatus {
+            status: Err(UnknownStatus {
+                state,
+                cleanup_state,
+            }),
+            retained_failure_reason: None,
+        }));
+    };
+    let cleanup_completion = cleanup_completion
+        .as_deref()
+        .map(str::parse::<CleanupCompletion>)
+        .transpose()
+        .map_err(|_| {
+            Error::from(rusqlite::Error::FromSqlConversionFailure(
+                2,
+                Type::Text,
+                "unknown cleanup_completion".into(),
+            ))
+        })?;
+    let retained_failure_reason =
+        (super::sandbox_erase_safety(status, cleanup_completion, failure_reason.as_deref())
+            == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy)
+            .then_some(failure_reason);
+    Ok(Some(SandboxRetentionStatus {
+        status: Ok(status),
+        retained_failure_reason,
+    }))
+}
+
+/// Returns `Some(failure_reason)` when the row classifies as
+/// [`super::SandboxEraseSafety::RetainedFilesystemOnlyCopy`], decoding only
+/// `state`, `cleanup_state`, `cleanup_completion`, and `failure_reason`.
+pub(crate) fn retained_filesystem_failure_reason(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<Option<String>>> {
+    let Some(row) = status_and_retention(conn, id)? else {
+        return Ok(None);
+    };
+    if let Err(unknown) = row.status {
+        return Err(Error::from(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            Type::Text,
+            format!("unknown sandbox status '{unknown}'").into(),
+        )));
+    }
+    Ok(row.retained_failure_reason)
+}
+
 db_private_outside_tests! {
     /// The row's status, `None` without a row. Columns that name no status
     /// are a conversion error.

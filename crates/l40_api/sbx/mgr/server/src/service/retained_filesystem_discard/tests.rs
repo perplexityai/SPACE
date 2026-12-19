@@ -663,3 +663,185 @@ fn a_discard_waits_out_the_recovery_window_unless_a_test_hook_shortens_it() {
         "a backward clock stays inside"
     );
 }
+
+#[tokio::test]
+async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
+    use std::os::unix::fs::symlink;
+
+    use crate::proto::StopRequest;
+
+    let sandbox_id = SandboxId::new();
+    let stranded = stranded_teardown(
+        sandbox_id,
+        ExecutionGeneration::new(3).unwrap(),
+        Quarantine::StartupRecovery,
+        AttemptWindow::Passed,
+    );
+    let mut service = stranded.service;
+    let cache = stranded.cache;
+    let run_dir = tempfile::tempdir().unwrap();
+    let id = sandbox_id.to_string();
+    std::fs::create_dir_all(run_dir.path().join(&id)).unwrap();
+    symlink(cache.path(), run_dir.path().join(&id).join("fc.pid")).unwrap();
+    service.cleanup_run_dir = Some(run_dir.path().to_path_buf());
+
+    // Pending quarantine cleanup (both explicit and legacy NULL completion) must
+    // refuse Stop, ordinary Delete, and non-terminal discard Delete.
+    for completion_sql in ["'mark_failed'", "NULL"] {
+        {
+            let db = service.db.lock().unwrap();
+            db.execute(
+                &format!(
+                    "UPDATE sandboxes
+                        SET state = 'stopping',
+                            cleanup_state = 'required',
+                            cleanup_completion = {completion_sql},
+                            failure_reason = ?1
+                      WHERE id = ?2"
+                ),
+                (
+                    crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+                    &id,
+                ),
+            )
+            .unwrap();
+        }
+        let stop_err = service
+            .stop(internal_request(StopRequest {
+                sandbox_id: id.clone(),
+                template_filter: None,
+                blocking: true,
+                immediate_kill: true,
+            }))
+            .await
+            .expect_err("stop must refuse pending quarantine retained row");
+        assert!(
+            pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&stop_err),
+            "completion={completion_sql}: {stop_err:?}"
+        );
+        let delete_err = service
+            .delete(internal_request(DeleteRequest {
+                sandbox_id: id.clone(),
+                template_filter: None,
+                blocking: true,
+                discard_retained_filesystem_reason: None,
+            }))
+            .await
+            .expect_err("ordinary delete must refuse pending quarantine retained row");
+        assert!(
+            pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&delete_err),
+            "completion={completion_sql}: {delete_err:?}"
+        );
+        let discard_err = service
+            .delete(internal_request(discard_request(&id, REASON)))
+            .await
+            .expect_err("discard must refuse non-terminal pending quarantine cleanup");
+        assert_eq!(
+            discard_err.code(),
+            tonic::Code::FailedPrecondition,
+            "completion={completion_sql}: {discard_err:?}"
+        );
+        assert!(
+            !pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&discard_err),
+            "completion={completion_sql}: {discard_err:?}"
+        );
+    }
+
+    // Terminal Failed retained row refuses Stop even if an unrelated column
+    // (runtime) is unreadable, and also refuses both Stop and Delete through
+    // the failed-BEGIN unpersisted fallback.
+    {
+        let db = service.db.lock().unwrap();
+        db.execute(
+            "UPDATE sandboxes
+                SET state = 'failed',
+                    cleanup_state = NULL,
+                    cleanup_completion = NULL,
+                    runtime = 'corrupt-unrelated-runtime',
+                    failure_reason = ?1
+              WHERE id = ?2",
+            (
+                crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+                &id,
+            ),
+        )
+        .unwrap();
+    }
+    let stop_err = service
+        .stop(internal_request(StopRequest {
+            sandbox_id: id.clone(),
+            template_filter: None,
+            blocking: true,
+            immediate_kill: true,
+        }))
+        .await
+        .expect_err("stop must refuse retained Failed row despite corrupt unrelated column");
+    assert!(
+        pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&stop_err),
+        "{stop_err:?}"
+    );
+
+    // Force `Transaction::deferred` to fail (`cannot start a transaction within
+    // a transaction`) so admission enters the unpersisted fallback branch.
+    {
+        let db = service.db.lock().unwrap();
+        db.execute_batch("BEGIN").unwrap();
+    }
+    let fallback_delete_err = service
+        .delete(internal_request(DeleteRequest {
+            sandbox_id: id.clone(),
+            template_filter: None,
+            blocking: true,
+            discard_retained_filesystem_reason: None,
+        }))
+        .await
+        .expect_err("unpersisted fallback must refuse Delete on retained row");
+    assert!(
+        pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&fallback_delete_err),
+        "{fallback_delete_err:?}"
+    );
+    let fallback_stop_err = service
+        .stop(internal_request(StopRequest {
+            sandbox_id: id.clone(),
+            template_filter: None,
+            blocking: true,
+            immediate_kill: true,
+        }))
+        .await
+        .expect_err("unpersisted fallback must refuse Stop on retained row");
+    assert!(
+        pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(&fallback_stop_err),
+        "{fallback_stop_err:?}"
+    );
+
+    // Corrupt non-UTF-8 `failure_reason` must fail closed with Unavailable in
+    // the unpersisted fallback rather than proceeding.
+    {
+        let db = service.db.lock().unwrap();
+        db.execute(
+            "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    }
+    let corrupt_err = service
+        .delete(internal_request(DeleteRequest {
+            sandbox_id: id.clone(),
+            template_filter: None,
+            blocking: true,
+            discard_retained_filesystem_reason: None,
+        }))
+        .await
+        .expect_err("unpersisted fallback must fail closed on non-UTF-8 failure_reason");
+    assert_eq!(
+        corrupt_err.code(),
+        tonic::Code::Unavailable,
+        "{corrupt_err:?}"
+    );
+
+    {
+        let db = service.db.lock().unwrap();
+        db.execute_batch("ROLLBACK").unwrap();
+    }
+    drain(service).await;
+}

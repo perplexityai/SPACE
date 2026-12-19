@@ -1520,6 +1520,9 @@ pub fn adopt_quarantine_cleanup_episode(
             AND current_local_artifact_origin = 'suspend'
             AND (space_api_route_execution_generation IS NULL
                  OR space_api_route_execution_generation = :generation)
+            AND (failure_reason IS NULL
+                 OR (typeof(failure_reason) = 'text'
+                     AND failure_reason NOT IN (:suspend_publish_failed, :suspend_capture_unresolved)))
             AND EXISTS (
                 SELECT 1 FROM sandbox_quarantine_state qs
                  WHERE {}
@@ -1534,6 +1537,14 @@ pub fn adopt_quarantine_cleanup_episode(
             (":message", &message),
             (":timestamp", &timestamp_text),
             (":local_artifact_id", &local_artifact_id_text),
+            (
+                ":suspend_publish_failed",
+                &super::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+            ),
+            (
+                ":suspend_capture_unresolved",
+                &super::SUSPEND_CAPTURE_UNRESOLVED,
+            ),
         ];
         binds.extend(fence.binds());
         tx.prepare_cached(&adopt_sql)?.execute(&binds[..])?
