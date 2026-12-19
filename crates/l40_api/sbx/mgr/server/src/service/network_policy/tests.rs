@@ -367,10 +367,11 @@ async fn a_change_watcher_counts_its_templates_notifications_and_any_it_missed()
     assert!(!cache.watch_changes().changed("seed"));
 }
 
-/// A fresh read becomes the cached default, unless a change notification
-/// arrived while it ran: the read may predate that change.
+/// A fresh read becomes the cached default. One that a change notification
+/// overtook may predate the change, so the check reads again, within the
+/// same wait, and answers with that.
 #[tokio::test(start_paused = true)]
-async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
+async fn a_fresh_read_a_notification_overtook_is_read_again() {
     let served = EffectiveNetworkPolicy::new(
         NetworkPolicyV1::deny_all(),
         5,
@@ -380,7 +381,7 @@ async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
     for overtaken in [false, true] {
         let templates =
             template_manager_serving(&served).delaying_policy_reads(Duration::from_secs(2));
-        let (cache, _templates) = cache_with(templates);
+        let (cache, templates) = cache_with(templates);
         let check = tokio::spawn({
             let cache = cache.clone();
             let hint = served.clone();
@@ -392,6 +393,11 @@ async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
         }
 
         check.await.unwrap().expect("the read meets the hint");
+        assert_eq!(
+            templates.lookups().len(),
+            if overtaken { 2 } else { 1 },
+            "overtaken: {overtaken}"
+        );
 
         let cached = cache
             .inner
@@ -401,7 +407,7 @@ async fn a_fresh_read_is_cached_unless_a_notification_overtook_it() {
             .get("seed")
             .and_then(|cached| cached.policy.as_ref())
             .map(|policy| policy.generation);
-        assert_eq!(cached, (!overtaken).then_some(5), "overtaken: {overtaken}");
+        assert_eq!(cached, Some(5), "overtaken: {overtaken}");
     }
 }
 
@@ -520,10 +526,11 @@ async fn overlapping_lookups_keep_a_default_only_in_an_order_the_cache_can_tell(
     assert_eq!(cached(&state), Some(5));
 }
 
-/// Eviction spares entries younger than the read wait: a read that asked
-/// before one was written is still ordered against it.
+/// The cache stays bounded when every entry is younger than the read wait,
+/// and a read that asked before an evicted entry was written is still
+/// ordered against it.
 #[tokio::test(start_paused = true)]
-async fn eviction_spares_entries_a_read_may_be_ordered_against() {
+async fn eviction_stays_bounded_and_still_orders_reads() {
     let allow = EffectiveNetworkPolicy::new(
         NetworkPolicyV1::allow_all(),
         4,
@@ -542,11 +549,70 @@ async fn eviction_spares_entries_a_read_may_be_ordered_against() {
         assert!(state.publish(&format!("template-{i}"), asked, deny.clone()));
     }
     assert!(state.publish("overflow", state.writes, deny.clone()));
-    assert_eq!(
-        state.cached.len(),
-        TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY + 1
-    );
+    assert_eq!(state.cached.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY);
+    assert!(!state.cached.contains_key("template-0"));
     assert!(!state.publish("template-0", asked, allow));
+    assert_eq!(state.cached.len(), TEMPLATE_NETWORK_POLICY_CACHE_CAPACITY);
+}
+
+/// A notification and the invalidation it causes are one step: a watcher
+/// that subscribed too late to see the notification can't read the entry
+/// it invalidates.
+#[tokio::test(start_paused = true)]
+async fn a_watcher_that_misses_a_notification_cant_read_what_it_invalidated() {
+    let (cache, _templates) = refusing_cache();
+    let cached = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::allow_all(),
+        4,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    cache
+        .get_or_fetch_with("seed", move |_| async move { Ok(cached) })
+        .await
+        .unwrap();
+    let state = cache.inner.lock().await;
+    let notify = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.template_changed("seed").await }
+    });
+    tokio::task::yield_now().await;
+
+    let mut changes = cache.watch_changes();
+    let read_old_entry = state
+        .cached
+        .get("seed")
+        .is_some_and(|cached| cached.policy.is_some());
+    drop(state);
+    notify.await.unwrap();
+
+    assert!(changes.changed("seed") || !read_old_entry);
+}
+
+/// A read's wait covers waiting for the cache, too.
+#[tokio::test(start_paused = true)]
+async fn a_read_waiting_for_the_cache_answers_within_its_wait() {
+    let served = EffectiveNetworkPolicy::new(
+        NetworkPolicyV1::deny_all(),
+        5,
+        crate::db::PolicyAuthority::Cluster,
+        true,
+    );
+    let (cache, _templates) = cache_serving(&served);
+    let state = cache.inner.lock().await;
+    let check = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.require_hint("seed", &served, true).await }
+    });
+
+    tokio::time::sleep(TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT + Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    let finished = check.is_finished();
+    drop(state);
+
+    assert!(finished, "the check still waits for the cache");
+    let error = check.await.unwrap().expect_err("the wait ran out");
+    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
 }
 
 /// A slow lookup answers a caller that joins it late however many other
