@@ -30,6 +30,7 @@ pplx-space-sandbox-model = { workspace = true }
 pplx-space-env-vars = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true, features = ["serde"] }
+pplx-space-host-cpu = { workspace = true }
 pplx-space-policy-authority = { workspace = true }
 
 [dev-dependencies]

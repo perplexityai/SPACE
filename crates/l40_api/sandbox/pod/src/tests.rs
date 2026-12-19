@@ -627,6 +627,7 @@ fn build_sandbox_pod_direct_restore_keeps_artifact_kind_and_node_assignment() {
                 restore_node_shortlist: Vec::new(),
                 extra_tolerations: &[],
                 extra_required_affinity: None,
+                allowed_host_cpus: &[],
                 node_group_placement: None,
                 runtime_upgrade: None,
                 cold_boot_target_environment: None,
@@ -906,6 +907,7 @@ fn build_sandbox_pod_source_pinned_restore_skips_node_services_bias() {
             ],
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             fork_disk_restore: None,
             node_group_placement: None,
             runtime_upgrade: None,
@@ -1019,6 +1021,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1045,6 +1048,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1078,6 +1082,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1113,6 +1118,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             ],
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1139,6 +1145,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1181,6 +1188,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
                     restore_node_shortlist: Vec::new(),
                     extra_tolerations: &[],
                     extra_required_affinity: None,
+                    allowed_host_cpus: &[],
                     node_group_placement: None,
                     runtime_upgrade: Some(Box::new(upgrade)),
                     cold_boot_target_environment: None,
@@ -1249,6 +1257,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: std::slice::from_ref(&evacuation_toleration),
             extra_required_affinity: Some(("space.pplx.net/rollout-cohort", "test-2")),
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1279,6 +1288,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -1448,6 +1458,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
+            allowed_host_cpus: &[],
         },
     );
     let pooled_placed = build_sandbox_pod(
@@ -1494,6 +1505,7 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             extra_required_affinity: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
+            allowed_host_cpus: &[],
         },
     );
     let mismatched_placement = NodeGroupPlacement::for_caller(
@@ -1516,6 +1528,72 @@ fn sandbox_pod_shapes_render_expected_yaml() {
             runtime: shaped_runtime,
             node_group_placement: Some(&mismatched_placement),
             node_pool: None,
+        },
+    );
+
+    // A portable restore whose snapshot was captured on one CPU: each required
+    // selector term expands into `(host-cpu In allowed) OR (host-cpu
+    // DoesNotExist)` — both for a source-aware shortlist and for the
+    // scheduler-placed storage-only shape.
+    let allowed_cpu = pplx_space_host_cpu::HostCpu::parse("genuineintel-6-85-7").unwrap();
+    let restore_host_cpu_shortlist = build_sandbox_pod(
+        &SandboxPodConfig {
+            restore_source_node_hard_pin: true,
+            ..test_pod_config()
+        },
+        SandboxPodRequest::Restore {
+            stopped_materialization: None,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
+            common: common(
+                "space-sbx-019de67463d77ef0a5888e106a878093-g17",
+                TEST_SANDBOX_ID,
+                17,
+            ),
+            runtime,
+            node_group_placement: None,
+            suspend_restore_storage_uri: Some(
+                "s3://space-test/suspend-snapshots/current?region=us-east-1",
+            ),
+            suspend_restore_source_node: Some("space-worker-a"),
+            fork_disk_restore: None,
+            restore_node_shortlist: vec![
+                "space-worker-a".to_string(),
+                "space-worker-b".to_string(),
+            ],
+            direct_node_name: None,
+            preferred_node_name: Some("space-worker-a"),
+            extra_tolerations: &[],
+            extra_required_affinity: None,
+            allowed_host_cpus: std::slice::from_ref(&allowed_cpu),
+            runtime_upgrade: None,
+            cold_boot_target_environment: None,
+        },
+    );
+    let restore_host_cpu_storage_only = build_sandbox_pod(
+        &config,
+        SandboxPodRequest::Restore {
+            stopped_materialization: None,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
+            common: common(
+                "space-sbx-019de67463d77ef0a5888e106a878093-g18",
+                TEST_SANDBOX_ID,
+                18,
+            ),
+            runtime,
+            node_group_placement: None,
+            suspend_restore_storage_uri: Some(
+                "s3://space-test/suspend-snapshots/current?region=us-east-1",
+            ),
+            suspend_restore_source_node: None,
+            fork_disk_restore: None,
+            restore_node_shortlist: Vec::new(),
+            direct_node_name: None,
+            preferred_node_name: None,
+            extra_tolerations: &[],
+            extra_required_affinity: None,
+            allowed_host_cpus: std::slice::from_ref(&allowed_cpu),
+            runtime_upgrade: None,
+            cold_boot_target_environment: None,
         },
     );
 
@@ -1560,6 +1638,14 @@ fn sandbox_pod_shapes_render_expected_yaml() {
         ),
         ("sandbox_pod_pooled_placed", pooled_placed),
         ("sandbox_pod_restore_direct_placed", restore_direct_placed),
+        (
+            "sandbox_pod_restore_host_cpu_shortlist",
+            restore_host_cpu_shortlist,
+        ),
+        (
+            "sandbox_pod_restore_host_cpu_storage_only",
+            restore_host_cpu_storage_only,
+        ),
         ("sandbox_pod_on_demand_org_mismatch", on_demand_org_mismatch),
         ("sandbox_pod_generic_on_dedicated", generic_on_dedicated),
         (
@@ -1673,6 +1759,7 @@ fn every_sandbox_pod_shape_requests_one_network_slot() {
                 restore_node_shortlist: Vec::new(),
                 extra_tolerations: &[],
                 extra_required_affinity: None,
+                allowed_host_cpus: &[],
                 node_group_placement: None,
                 runtime_upgrade: None,
                 cold_boot_target_environment: None,
@@ -1925,6 +2012,7 @@ fn portable_restore_prefers_source_node_and_carries_remote_fallback() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2069,6 +2157,7 @@ fn build_sandbox_pod_hard_pins_portable_restore_to_source_node() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2145,6 +2234,7 @@ fn build_sandbox_pod_source_annotation_without_pin_renders_no_source_affinity() 
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2212,6 +2302,7 @@ fn build_sandbox_pod_shortlist_renders_or_terms_with_preferred_source() {
             ],
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2295,6 +2386,7 @@ fn build_sandbox_pod_hard_pin_without_ssd_affinity_omits_placement_block() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2353,6 +2445,7 @@ fn restore_with_extra_tolerations_renders_pod_tolerations() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &tolerations,
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2471,6 +2564,7 @@ fn extra_required_affinity_renders_into_required_node_selector_term() {
             restore_node_shortlist: Vec::new(),
             extra_tolerations: std::slice::from_ref(&toleration),
             extra_required_affinity: Some(("space.pplx.net/rollout-cohort", "test-2")),
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -2777,6 +2871,7 @@ fn node_group_placement_and_drain_cohort_are_anded_in_one_term() {
             preferred_node_name: None,
             extra_tolerations: std::slice::from_ref(&cohort_toleration),
             extra_required_affinity: Some(("space.pplx.net/rollout-cohort", "test-2")),
+            allowed_host_cpus: &[],
             fork_disk_restore: None,
             restore_node_shortlist: Vec::new(),
             runtime_upgrade: None,
@@ -2925,6 +3020,7 @@ fn local_only_restore_keeps_direct_node_assignment_under_placement() {
             extra_required_affinity: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
+            allowed_host_cpus: &[],
         },
     );
 
@@ -3113,6 +3209,7 @@ fn soft_pinned_restore_suppresses_the_dedicated_preference() {
             extra_required_affinity: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
+            allowed_host_cpus: &[],
         },
     );
 
@@ -3317,6 +3414,7 @@ fn restore_shortlist_suppresses_dedicated_preference_but_keeps_toleration() {
             restore_node_shortlist: vec!["node-a".to_string(), "node-b".to_string()],
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             fork_disk_restore: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -3711,6 +3809,7 @@ fn an_empty_preferred_node_name_does_not_drop_the_required_shortlist() {
             extra_required_affinity: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
+            allowed_host_cpus: &[],
         },
     );
 
@@ -3927,7 +4026,7 @@ fn render_stopped_re_placement(stopped_materialization: Option<StoppedMaterializ
     build_sandbox_pod(
         &config,
         SandboxPodRequest::Restore {
-            stopped_materialization,
+            stopped_materialization: stopped_materialization.map(Box::new),
             artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
             common: test_common(
                 "space-sbx-019de67463d77ef0a5888e106a878093-g4",
@@ -3944,6 +4043,7 @@ fn render_stopped_re_placement(stopped_materialization: Option<StoppedMaterializ
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: None,
@@ -4079,6 +4179,7 @@ fn a_direct_assigned_restore_still_requires_its_environment() {
                 restore_node_shortlist: Vec::new(),
                 extra_tolerations: &[],
                 extra_required_affinity: None,
+                allowed_host_cpus: &[],
                 node_group_placement: None,
                 runtime_upgrade: None,
                 cold_boot_target_environment: None,
@@ -4134,6 +4235,7 @@ fn every_shortlist_term_repeats_the_environment_requirement() {
             restore_node_shortlist: vec!["node-a".to_string(), "node-b".to_string()],
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             fork_disk_restore: None,
             node_group_placement: None,
             runtime_upgrade: None,
@@ -4772,6 +4874,7 @@ fn render_suspended_restore(
             restore_node_shortlist: Vec::new(),
             extra_tolerations: &[],
             extra_required_affinity: None,
+            allowed_host_cpus: &[],
             node_group_placement: None,
             runtime_upgrade: None,
             cold_boot_target_environment: cold_boot_target_environment.map(Box::new),
@@ -4821,4 +4924,114 @@ fn an_ordinary_suspended_restore_renders_no_cold_boot_intent() {
         Some("suspend")
     );
     assert!(!annotations.contains_key(SANDBOX_RESTORE_TARGET_ENVIRONMENT_ANNOTATION));
+}
+
+#[test]
+fn host_cpu_compatibility_is_ignored_when_placement_gate_is_off() {
+    assert_eq!(
+        parse_host_cpu_compatibility_for_gate(false, "not-valid-compat-entry").unwrap(),
+        pplx_space_host_cpu::HostCpuCompatibility::default(),
+    );
+    assert!(matches!(
+        parse_host_cpu_compatibility_for_gate(true, "not-valid-compat-entry"),
+        Err(SandboxPodConfigError::HostCpuCompatibility(_))
+    ));
+}
+
+#[test]
+fn host_cpu_affinity_rejects_newly_joining_unseen_cpu_and_keeps_term_ceiling() {
+    fn pod_matches_node(pod: &Pod, node_name: &str, host_cpu_label: Option<&str>) -> bool {
+        required_node_selector_terms(pod).iter().any(|term| {
+            let fields_ok = term
+                .match_fields
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .all(|req| {
+                    assert_eq!(req.key, "metadata.name");
+                    let vals = req.values.as_deref().unwrap_or_default();
+                    match req.operator.as_str() {
+                        "In" => vals.iter().any(|v| v == node_name),
+                        "NotIn" => vals.iter().all(|v| v != node_name),
+                        other => panic!("unexpected matchFields operator {other}"),
+                    }
+                });
+            let exprs_ok = term
+                .match_expressions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .all(|req| {
+                    let val = (req.key == HOST_CPU_LABEL)
+                        .then_some(host_cpu_label)
+                        .flatten();
+                    let vals = req.values.as_deref().unwrap_or_default();
+                    match req.operator.as_str() {
+                        "In" => val.is_some_and(|v| vals.iter().any(|allowed| allowed == v)),
+                        "NotIn" => val.is_none_or(|v| vals.iter().all(|denied| denied != v)),
+                        "DoesNotExist" => val.is_none(),
+                        other => panic!("unexpected matchExpressions operator {other}"),
+                    }
+                });
+            fields_ok && exprs_ok
+        })
+    }
+
+    let cascade = pplx_space_host_cpu::HostCpu::parse("genuineintel-6-85-7").unwrap();
+    let owner = SandboxOwner::platform_user(TEST_USER_ID);
+    let env = BTreeMap::new();
+    let runtime = test_runtime(&owner, "{}", "{}");
+    let build = |shortlist: Vec<String>, source: Option<&str>| {
+        let mut cfg = test_pod_config();
+        cfg.restore_source_node_hard_pin = !shortlist.is_empty();
+        let req = SandboxPodRequest::Restore {
+            stopped_materialization: None,
+            artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
+            common: test_common("space-sbx-pending-cpu-test-g1", TEST_SANDBOX_ID, 1, &env),
+            runtime,
+            node_group_placement: None,
+            suspend_restore_storage_uri: Some(STOPPED_RE_PLACEMENT_STORAGE_URI),
+            suspend_restore_source_node: source,
+            fork_disk_restore: None,
+            restore_node_shortlist: shortlist,
+            direct_node_name: None,
+            preferred_node_name: source,
+            extra_tolerations: &[],
+            extra_required_affinity: None,
+            allowed_host_cpus: std::slice::from_ref(&cascade),
+            runtime_upgrade: None,
+            cold_boot_target_environment: None,
+        };
+        build_sandbox_pod(&cfg, req)
+    };
+
+    // Pending unpinned pod (2 terms) admits compatible + unlabeled nodes and
+    // rejects known incompatible CPUs plus unseen CPUs joining while Pending.
+    let unpinned = build(Vec::new(), None);
+    assert_eq!(required_node_selector_terms(&unpinned).len(), 2);
+    for (node, cpu, ok) in [
+        ("worker-cascade", Some("genuineintel-6-85-7"), true),
+        ("worker-unlabeled", None, true),
+        ("worker-skylake", Some("genuineintel-6-85-4"), false),
+        ("worker-new-spr", Some("genuineintel-6-143-8"), false),
+        ("worker-new-amd", Some("authenticamd-25-1-1"), false),
+    ] {
+        assert_eq!(pod_matches_node(&unpinned, node, cpu), ok, "{node}");
+    }
+
+    // Pending 32-node shortlist stays at the 64-term PodSpec ceiling and rejects
+    // newly joining or relabeled incompatible nodes.
+    let shortlist: Vec<String> = (0..32).map(|i| format!("worker-{i:02}")).collect();
+    let pinned = build(shortlist, Some("worker-00"));
+    assert_eq!(required_node_selector_terms(&pinned).len(), 64);
+    for (node, cpu, ok) in [
+        ("worker-01", Some("genuineintel-6-85-7"), true),
+        ("worker-01", None, true),
+        ("worker-01", Some("genuineintel-6-143-8"), false),
+        ("worker-new-spr", Some("genuineintel-6-143-8"), false),
+        ("worker-offlist-compat", Some("genuineintel-6-85-7"), false),
+        ("worker-offlist-unlabeled", None, false),
+    ] {
+        assert_eq!(pod_matches_node(&pinned, node, cpu), ok, "{node}");
+    }
 }

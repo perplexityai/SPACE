@@ -25,6 +25,7 @@ use kube::{
     runtime::reflector::{ObjectRef, Store},
 };
 use pplx_space_artifact_model::StorageUri;
+use pplx_space_host_cpu::HostCpu;
 use pplx_space_k8s_ids::{PodName, PodResourceVersion, PodUid};
 use pplx_space_k8s_node_id::{Ec2InstanceId, space_k8s_node_id};
 use pplx_space_node_api_client::{
@@ -36,12 +37,12 @@ use pplx_space_node_model::NodeRole as SpaceNodeRole;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
-    DEFAULT_SANDBOX_PROXY_PORT, ForkDiskRestorePodContext,
-    MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES, NodeGroupPlacement, NodeSelectorLabelsParseError,
+    DEFAULT_SANDBOX_PROXY_PORT, ForkDiskRestorePodContext, HOST_CPU_LABEL,
+    MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES, NodeGroupPlacement, PodToleration,
     SANDBOX_NETWORK_POLICY_ANNOTATION, SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
     SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION, SandboxPodCommon, SandboxPodConfig,
-    SandboxPodConfigValues, SandboxPodRequest, SandboxRuntimePodMetadata, StoppedMaterialization,
-    build_sandbox_pod, node_group_label,
+    SandboxPodConfigError, SandboxPodConfigValues, SandboxPodRequest, SandboxRuntimePodMetadata,
+    StoppedMaterialization, build_sandbox_pod, node_group_label,
 };
 use pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -244,6 +245,10 @@ const SCHEDULING_WATCH_BUDGET: Duration = Duration::from_secs(5);
 /// makes the weight-100 preferred source term decisive whenever the source is
 /// feasible.
 const RESTORE_NODE_SHORTLIST_FALLBACKS: usize = 63;
+/// Fallback candidates when a host-CPU constraint is rendered: each node
+/// expands to 2 ORed terms (`In` / `DoesNotExist`), so `1 + 31 = 32` nodes
+/// stays at the 64-term PodSpec ceiling.
+const RESTORE_NODE_SHORTLIST_FALLBACKS_WITH_HOST_CPU: usize = 31;
 
 /// How many times the cross-node re-drive re-reads a fresh UID/resourceVersion
 /// and retries its preconditioned delete when a 409 turns out to be a
@@ -259,10 +264,25 @@ const REDRIVE_PRECONDITION_RETRY_ATTEMPTS: usize = 3;
 /// different sandboxes spread across different fallback subsets while retries
 /// of the same sandbox see a stable list. The source is excluded from the
 /// candidate tail so it never appears twice.
+#[cfg(test)]
 fn shortlist_from_candidates(
     sandbox_id: SandboxId,
     source_node: &str,
     candidates: Vec<String>,
+) -> Vec<String> {
+    shortlist_from_candidates_with_cap(
+        sandbox_id,
+        source_node,
+        candidates,
+        RESTORE_NODE_SHORTLIST_FALLBACKS,
+    )
+}
+
+fn shortlist_from_candidates_with_cap(
+    sandbox_id: SandboxId,
+    source_node: &str,
+    candidates: Vec<String>,
+    max_fallbacks: usize,
 ) -> Vec<String> {
     let mut candidates: Vec<String> = candidates
         .into_iter()
@@ -275,11 +295,67 @@ fn shortlist_from_candidates(
         name.hash(&mut hasher);
         hasher.finish()
     });
-    candidates.truncate(RESTORE_NODE_SHORTLIST_FALLBACKS);
+    candidates.truncate(max_fallbacks);
     let mut shortlist = Vec::with_capacity(candidates.len() + 1);
     shortlist.push(source_node.to_string());
     shortlist.extend(candidates);
     shortlist
+}
+
+/// The [`HostCpu`] `node` publishes as its [`HOST_CPU_LABEL`], if any.
+///
+/// Only a label already in canonical form counts. kube-scheduler compares the
+/// rendered `In` values with the raw label, so a value [`HostCpu::parse`]
+/// would normalize (an uppercase vendor, say) won't match `In`; returning
+/// `None` ensures it is never counted as a qualifying loader or trusted as a
+/// capture host.
+fn node_host_cpu(node: &Node) -> Option<HostCpu> {
+    let label = node.metadata.labels.as_ref()?.get(HOST_CPU_LABEL)?;
+    HostCpu::parse(label.as_str())
+        .ok()
+        .filter(|host_cpu| host_cpu.as_str() == label)
+}
+
+/// Whether `node` satisfies `(HOST_CPU_LABEL In allowed) OR (DoesNotExist)`.
+fn node_matches_allowed_host_cpus(node: &Node, allowed: &[HostCpu]) -> bool {
+    node.metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(HOST_CPU_LABEL))
+        .is_none_or(|raw| allowed.iter().any(|cpu| cpu.as_str() == raw))
+}
+
+/// Whether a pod carrying `tolerations` may be scheduled onto `node` as far as
+/// its taints go: every `NoSchedule` and `NoExecute` taint is matched by one of
+/// them, with the Kubernetes matching rules (an empty key with `Exists`
+/// matches every key, `Exists` ignores the value, an empty effect matches
+/// every effect). `PreferNoSchedule` taints don't exclude a node.
+fn node_taints_tolerated(node: &Node, tolerations: &[PodToleration]) -> bool {
+    let taints = node
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.taints.as_deref())
+        .unwrap_or_default();
+    taints
+        .iter()
+        .filter(|taint| matches!(taint.effect.as_str(), "NoSchedule" | "NoExecute"))
+        .all(|taint| {
+            tolerations.iter().any(|toleration| {
+                let exists = toleration.operator.as_deref() == Some("Exists");
+                let key_matches = match toleration.key.as_deref() {
+                    None | Some("") => exists,
+                    Some(key) => key == taint.key,
+                };
+                let value_matches = exists
+                    || toleration.value.as_deref().unwrap_or_default()
+                        == taint.value.as_deref().unwrap_or_default();
+                let effect_matches = toleration
+                    .effect
+                    .as_deref()
+                    .is_none_or(|effect| effect.is_empty() || effect == taint.effect);
+                key_matches && value_matches && effect_matches
+            })
+        })
 }
 
 /// Share of the eligible fleet that may be labelled
@@ -507,7 +583,7 @@ pub enum KubernetesStateInitError {
     #[error(transparent)]
     Kube(#[from] KubeError),
     #[error(transparent)]
-    NodeSelectorLabels(#[from] NodeSelectorLabelsParseError),
+    PodConfig(#[from] SandboxPodConfigError),
     #[error(transparent)]
     EnvironmentPlacementGate(
         #[from]
@@ -1311,6 +1387,7 @@ impl KubernetesSubstrate {
         source_node: &str,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<&pplx_space_sandbox_pod::PodEnvironment>,
+        allowed_host_cpus: &[HostCpu],
     ) -> Vec<String> {
         if !self.k8s.caches.nodes_ready() {
             return vec![source_node.to_string()];
@@ -1436,12 +1513,75 @@ impl KubernetesSubstrate {
         let exclude_not_ready_services = config.node_services_ready_affinity
             && node_services_signal_usable(&eligible)
             && node_services_signal_trustworthy(in_set);
-        let candidates: Vec<String> = in_set
+        // Every shortlist term is paired with `HOST_CPU_LABEL In allowed` OR
+        // `HOST_CPU_LABEL DoesNotExist` by the pod builder, so a fallback whose
+        // label is present and outside `allowed_host_cpus` would render a term
+        // no node satisfies: filter it here for the same reason as the
+        // node-group boundary. An unlabeled node matches `DoesNotExist` and
+        // stays. The source is again exempt; when its label is incompatible,
+        // its terms are unsatisfiable so the pod can only land on a fallback.
+        let cpu_compatible: Vec<&std::sync::Arc<Node>> = in_set
             .iter()
-            .filter(|node| !exclude_not_ready_services || !adapter::node_services_not_ready(node))
-            .filter_map(|node| node.metadata.name.clone())
+            .filter(|node| {
+                allowed_host_cpus.is_empty()
+                    || node_matches_allowed_host_cpus(node, allowed_host_cpus)
+            })
             .collect();
-        shortlist_from_candidates(sandbox_id, source_node, candidates)
+        let services_ready: Vec<&std::sync::Arc<Node>> = cpu_compatible
+            .iter()
+            .copied()
+            .filter(|node| !exclude_not_ready_services || !adapter::node_services_not_ready(node))
+            .collect();
+        // The readiness filter must not leave an excluded source without a
+        // schedulable fallback: `restore_host_cpu_requirement` decided a
+        // compatible host exists without consulting readiness, and a shortlist
+        // of only an incompatible source (or only nodes with untolerated
+        // taints) can't place the pod at all. A not-ready node costs a slower
+        // restore; no viable candidate costs the restore, the same trade the
+        // valve above makes. A source that can load the snapshot keeps the
+        // bare source pin, as it would without the CPU term.
+        let source_excluded = !allowed_host_cpus.is_empty()
+            && self
+                .k8s
+                .caches
+                .node_by_name(source_node)
+                .is_some_and(|node| !node_matches_allowed_host_cpus(&node, allowed_host_cpus));
+        let tolerations: Vec<PodToleration> = node_group_placement
+            .and_then(NodeGroupPlacement::dedicated_toleration)
+            .into_iter()
+            .collect();
+        // When the source node itself is CPU-excluded, drop untolerated tainted
+        // candidates before shortlist truncation so tainted workers cannot
+        // crowd out a usable fallback. Keep the default-off / compatible-source
+        // path untouched.
+        let candidates: Vec<String> = if source_excluded {
+            let ready_viable: Vec<_> = services_ready
+                .into_iter()
+                .filter(|node| node_taints_tolerated(node, &tolerations))
+                .collect();
+            let pool = if ready_viable.is_empty() {
+                cpu_compatible
+                    .into_iter()
+                    .filter(|node| node_taints_tolerated(node, &tolerations))
+                    .collect()
+            } else {
+                ready_viable
+            };
+            pool.into_iter()
+                .filter_map(|node| node.metadata.name.clone())
+                .collect()
+        } else {
+            services_ready
+                .into_iter()
+                .filter_map(|node| node.metadata.name.clone())
+                .collect()
+        };
+        let max_fallbacks = if allowed_host_cpus.is_empty() {
+            RESTORE_NODE_SHORTLIST_FALLBACKS
+        } else {
+            RESTORE_NODE_SHORTLIST_FALLBACKS_WITH_HOST_CPU
+        };
+        shortlist_from_candidates_with_cap(sandbox_id, source_node, candidates, max_fallbacks)
     }
 
     /// Kubernetes Nodes in the sandbox placement set — those carrying every

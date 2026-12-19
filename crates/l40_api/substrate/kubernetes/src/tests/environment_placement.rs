@@ -827,6 +827,7 @@ async fn every_pod_build_path_renders_the_environment() {
                 node_group_placement: None,
                 environment: required(E1),
                 client_id: None,
+                allowed_host_cpus: &[],
             },
             context,
         );
@@ -1376,6 +1377,7 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
             "source-node",
             None,
             non_requiring.as_ref(),
+            &[],
         );
         assert!(shortlist.iter().any(|name| name == "e0-ready-0"));
         assert!(shortlist.iter().any(|name| name == "unlabeled-env"));
@@ -1383,7 +1385,7 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
 
     let on = required(E1);
     let shortlist =
-        substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, on.as_ref());
+        substrate.restore_node_shortlist(SandboxId::new(), "source-node", None, on.as_ref(), &[]);
     assert_eq!(shortlist[0], "source-node");
     for expected in ["e1-ready", "e1-rolling-a", "e1-rolling-b", "e1-rolling-c"] {
         assert!(
@@ -1421,6 +1423,7 @@ async fn restore_shortlist_drops_fallbacks_without_the_required_environment() {
             node_group_placement: None,
             environment: required(E1),
             client_id: None,
+            allowed_host_cpus: &[],
         },
         PodCreateContext::Restore(RestoreContext::UserRestore {
             suspend_restore_storage_uri: Some(URI),
