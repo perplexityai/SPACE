@@ -308,6 +308,7 @@ def _with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes):
 _KIND_TEST_HOOKS_EXTRA_FEATURES = {
     ("crates/l40_api/credmgr/server", "lib"): ["test-hooks"],
     ("crates/l40_api/node/ctl/server", "lib"): ["test-hooks"],
+    ("crates/l40_api/sbx/mgr/server", "lib"): ["test-hooks"],
     ("crates/l50_app/node/ctl/svc", "space-nodectl-svc"): ["test-hooks"],
 }
 
