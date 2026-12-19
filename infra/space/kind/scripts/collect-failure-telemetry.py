@@ -35,11 +35,14 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
+from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 
@@ -84,6 +87,8 @@ PIPELINE_WORKLOADS: dict[str, re.Pattern[bytes] | None] = {
     "prometheus": None,
 }
 PIPELINE_LOG_TAIL_LINES = 2000
+# How kubectl says a container never restarted.
+NO_PREVIOUS_CONTAINER = "previous terminated container"
 # Read as Prometheus scraped them, a series each, never summed: a refusal
 # shows in one label value (a response code, an exporter) and nowhere else.
 # `le=""` leaves out the classic histograms' buckets.
@@ -385,16 +390,27 @@ class Collector:
                 ]
                 if previous:
                     command.append("--previous")
+                what = f"{workload}{suffix} logs"
+                # Through a file, read a line at a time: the log is as large
+                # as the kubelet lets it grow, and only its newest entries
+                # are held.
                 try:
-                    done = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
+                    with tempfile.TemporaryFile() as output:
+                        done = subprocess.run(
+                            command, stdout=output, stderr=subprocess.PIPE, timeout=timeout, check=False
+                        )
+                        output.seek(0)
+                        kept, cut = newest_entries(output, entry)
+                    stderr = done.stderr.decode(errors="replace")
+                    if done.returncode == 0:
+                        if cut:
+                            self.error(what, f"older entries dropped to keep {MAX_FILE_BYTES} bytes")
+                        self.write(f"pipeline/{workload}{suffix}.log", kept)
+                    elif not (previous and NO_PREVIOUS_CONTAINER in stderr):
+                        # No earlier container is the usual case, and no error.
+                        self.error(what, stderr)
                 except (OSError, subprocess.SubprocessError) as error:
-                    self.error(f"{workload}{suffix} logs", error)
-                    continue
-                if done.returncode == 0:
-                    self.write(f"pipeline/{workload}{suffix}.log", newest_entries(done.stdout, entry))
-                elif not previous:
-                    # No earlier container is the usual case, and no error.
-                    self.error(f"{workload} logs", done.stderr.decode(errors="replace"))
+                    self.error(what, error)
 
     def pipeline_metrics(self) -> None:
         """Save the Collector's and Prometheus's own counters over the run."""
@@ -410,19 +426,32 @@ class Collector:
             if isinstance(data, dict):
                 snapshot["series"][name] = data.get("result") or []
         if snapshot["series"]:
-            self.write("pipeline/series.json", json.dumps(snapshot).encode())
+            try:
+                self.write("pipeline/series.json", json.dumps(snapshot).encode())
+            except OSError as error:
+                self.error("pipeline/series.json", error)
 
 
-def newest_entries(log: bytes, entry: re.Pattern[bytes] | None) -> bytes:
-    """A log's newest lines: with `entry`, only the lines that begin a log entry.
+def newest_entries(lines: Iterable[bytes], entry: re.Pattern[bytes] | None) -> tuple[bytes, bool]:
+    """A log's newest lines, and whether the byte bound cost it older ones.
 
-    A log in which no line does has changed its format, and keeps its raw
-    tail: better that than nothing.
+    With `entry`, only the lines that begin a log entry. A log in which no
+    line does has changed its form, and keeps its raw tail: better that than
+    nothing. Both bounds drop from the old end, at a line.
     """
-    lines = log.splitlines(keepends=True)
-    if entry is not None:
-        lines = [line for line in lines if entry.match(line)] or lines
-    return b"".join(lines[-PIPELINE_LOG_TAIL_LINES:])
+    raw: deque[bytes] = deque(maxlen=PIPELINE_LOG_TAIL_LINES)
+    entries: deque[bytes] = deque(maxlen=PIPELINE_LOG_TAIL_LINES)
+    for line in lines:
+        raw.append(line)
+        if entry is not None and entry.match(line):
+            entries.append(line)
+    kept = entries or raw
+    size = sum(map(len, kept))
+    cut = False
+    while len(kept) > 1 and size > MAX_FILE_BYTES:
+        size -= len(kept.popleft())
+        cut = True
+    return b"".join(kept), cut
 
 
 def _free_port() -> int:
