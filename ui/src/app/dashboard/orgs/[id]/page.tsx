@@ -443,7 +443,7 @@ export default function OrgDetailPage() {
 
       <div
         className="space-metric-strip"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}
+        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))' }}
       >
         <MetricCard
           label="Users"
@@ -667,7 +667,7 @@ export default function OrgDetailPage() {
             key: 'settings',
             label: 'Branding & Encryption',
             children: (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 16 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: 16 }}>
                 <SectionPanel
                   title="Branding"
                   subtitle="Configure accent color, secondary surface tint, and organization logo"

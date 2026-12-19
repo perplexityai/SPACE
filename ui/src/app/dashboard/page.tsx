@@ -1167,7 +1167,7 @@ export default function DashboardOverviewPage() {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))',
           gap: 16,
           alignItems: 'start',
         }}
@@ -1482,14 +1482,7 @@ export default function DashboardOverviewPage() {
       </div>
 
       {/* Operations & Warm Pools Row */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1.5fr) minmax(320px, 1fr)',
-          gap: 16,
-          alignItems: 'start',
-        }}
-      >
+      <div className="space-split-grid">
         <SectionPanel
           title="Failed & In-Flight Operations"
           subtitle="Failed and expired operations are pinned first ahead of running and queued work, newest created first."

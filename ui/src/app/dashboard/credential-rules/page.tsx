@@ -592,7 +592,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
 
       <div
         className="space-metric-strip"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}
+        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))' }}
       >
         <MetricCard
           label="Template rules"

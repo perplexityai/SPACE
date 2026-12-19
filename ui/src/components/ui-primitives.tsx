@@ -191,7 +191,7 @@ export function SectionPanel({
             {title && <h2 className="space-panel-title">{title}</h2>}
             {subtitle && <p className="space-panel-subtitle">{subtitle}</p>}
           </div>
-          {extra && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0 }}>{extra}</div>}
+          {extra && <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flexShrink: 0, maxWidth: '100%', minWidth: 0 }}>{extra}</div>}
         </div>
       )}
       {noPadding ? children : <div className="space-panel-body">{children}</div>}

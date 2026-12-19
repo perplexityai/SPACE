@@ -635,9 +635,9 @@ export default function NodeDetailPage() {
       label: 'Overview & Health',
       children: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(380px, 1fr))', gap: 16 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', gap: 16 }}>
             <SectionPanel title="Node Metadata">
-              <Descriptions size="small" column={2}>
+              <Descriptions size="small" column={{ xs: 1, sm: 2 }}>
                 <Descriptions.Item label="ID" span={2}>
                   <Text code copyable>{node.id}</Text>
                 </Descriptions.Item>
@@ -682,7 +682,7 @@ export default function NodeDetailPage() {
             </SectionPanel>
 
             <SectionPanel title="Occupancy">
-              <Descriptions size="small" column={2}>
+              <Descriptions size="small" column={{ xs: 1, sm: 2 }}>
                 <Descriptions.Item label="Active sandboxes">
                   <span className="space-tabular">{countLabel(counts?.sandboxes_active, countsFailed)}</span>
                 </Descriptions.Item>
@@ -840,7 +840,7 @@ export default function NodeDetailPage() {
                     </Text>
                   ) : null}
                 >
-                  <Descriptions size="small" column={3}>
+                  <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }}>
                     <Descriptions.Item label="Phase">
                       {node.drain_phase ? (
                         <StatusPill tone={drainPhaseTone(node.drain_phase)}>{node.drain_phase}</StatusPill>

@@ -154,7 +154,7 @@ export function DrainPreviewPanel({
       ) : null}
       {preview || pending.length ? (
         <>
-          <Descriptions size="small" column={2}>
+          <Descriptions size="small" column={{ xs: 1, sm: 2 }}>
             {preview ? (
               <Descriptions.Item label="Already evacuated">{Array.isArray(preview.evacuated) ? preview.evacuated.length : 0}</Descriptions.Item>
             ) : null}

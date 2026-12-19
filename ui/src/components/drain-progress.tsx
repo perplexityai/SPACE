@@ -74,7 +74,7 @@ export function DrainProgressPanel({ drain, nowMs }: { drain: AdminNodeDrain; no
           format={() => `${counts.evacuated}/${counts.total} evacuated`}
           size="small"
         />
-        <Descriptions size="small" column={3}>
+        <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }}>
           <Descriptions.Item label="Deadline">{time(drain.deadline)}</Descriptions.Item>
           <Descriptions.Item label="Evacuated">
             {counts.evacuated}{counts.recording ? ` (${counts.recording} recording)` : ''}
