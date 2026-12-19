@@ -77,7 +77,7 @@ and pass their names; values never go in a values file.
 | Setting | Chart value | Reaches the driver as | Notes |
 | --- | --- | --- | --- |
 | SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Base URL of the SPACE native API. |
-| SPACE API token | `driver.extraEnv` with `valueFrom.secretKeyRef` | not read yet | The driver makes no authenticated SPACE call yet. The change that adds the calls defines the variable; deliver it from a Secret. |
+| SPACE API token | `driver.spaceApiToken.existingSecret.name` (required) and `.key` | `SPACE_API_TOKEN` | Bearer token for the SPACE native API, read from a Secret. The driver creates, lists and deletes sandboxes as this token's organization. It has no flag, so the token never appears in a process listing. |
 | Default sandbox template | `driver.defaultImage` | `SPACE_DEFAULT_IMAGE` | |
 | Gateway-managed lifecycle | `driver.gatewayManagesLifecycle` | `OPENSHELL_GATEWAY_MANAGES_LIFECYCLE` | Off until the driver implements `StartSandbox` and `StopSandbox`. |
 | Socket path | `socket.directory`, `socket.name` | `OPENSHELL_DRIVER_SOCKET_PATH` | Also written to `gateway.toml`. |
@@ -121,6 +121,14 @@ docker build --platform linux/amd64 -f docker/Dockerfile.openshell-driver \
   -t space-openshell-driver:local .
 
 kind load docker-image space-openshell-driver:local --name space-local
+
+# The driver calls the SPACE API as the Kind stack's local account. A session
+# token expires; recreate the Secret and restart the pod when it does.
+kubectl --context kind-space-local -n space create secret generic space-openshell-driver \
+  --from-literal=token="$(curl -fsS -X POST http://localhost:8080/auth/v1/sessions \
+    -H 'content-type: application/json' \
+    -d '{"email":"root@local","password":"password"}' | jq -r .token)"
+
 helm upgrade --install space-openshell-gateway infra/space/openshell/chart \
   --kube-context kind-space-local --namespace space \
   -f infra/space/openshell/chart/values-kind.yaml
