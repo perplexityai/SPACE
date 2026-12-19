@@ -187,6 +187,42 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     let pinned = EvictionClaim::SuspendedPinned(Some(h.artifact));
     let se = h.evict_err(pinned.clone(), None).await;
     assert!(is_retained(&se) && !se.message().contains("discard delete"));
+    // Coexisting backup and unrecorded user snapshot stay observable together
+    // on a suspended row (without row-level retention masking disk inspection),
+    // and an unreadable user snapshot still fails closed even when a backup is present.
+    let snaps = h.snaps();
+    let coexisting = snaps.join("d-manual-coexisting");
+    fs::create_dir_all(&coexisting).unwrap();
+    let (found_backup, found_unrecorded) =
+        inspect_eviction_snapshots(&snaps, Some(&HashSet::new())).unwrap();
+    assert_eq!(found_backup.as_deref(), Some(backup.as_str()));
+    assert_eq!(found_unrecorded, vec!["d-manual-coexisting".to_string()]);
+    assert_eq!(
+        h.svc.snapshot_drain_hold(&h.id).unwrap(),
+        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackupAndUnrecordedUserSnapshots)
+    );
+    let combined_evict_err = h.evict_err(pinned.clone(), None).await;
+    assert!(is_retained(&combined_evict_err));
+    assert!(
+        crate::service::eviction::is_unrecorded_snapshot_refusal(&combined_evict_err),
+        "combined eviction refusal must keep unrecorded snapshot metadata: {combined_evict_err:?}"
+    );
+    assert!(
+        combined_evict_err.message().contains(&backup)
+            && combined_evict_err.message().contains("d-manual-coexisting"),
+        "combined eviction refusal must name both holds: {combined_evict_err:?}"
+    );
+    crate::service::grpc_spaced_process_snapshots::fail_snapshot_metadata(coexisting.clone());
+    inspect_eviction_snapshots(&snaps, Some(&HashSet::new())).unwrap_err();
+    assert_eq!(
+        h.svc.snapshot_drain_hold(&h.id).unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    fs::remove_dir(&coexisting).unwrap();
+    assert_eq!(
+        h.svc.snapshot_drain_hold(&h.id).unwrap(),
+        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
+    );
     let sus = H::new();
     sus.backup(attempt);
     sus.del(None).await.unwrap();
@@ -209,7 +245,6 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
         .await;
     assert!(is_retained(&e_q) && is_retained(&h.evict_err(pinned, None).await));
 
-    let snaps = h.snaps();
     fs::create_dir_all(snaps.join("d-operation-other-internal")).unwrap();
     assert!(!is_unrecorded_user_snapshot(&snaps, &backup, &HashSet::new()).unwrap());
     assert!(
@@ -221,10 +256,6 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
             .unwrap()
             .0
             .is_some()
-    );
-    assert_eq!(
-        h.svc.snapshot_drain_hold(&h.id).unwrap(),
-        Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)
     );
     for (name, ok) in [
         (PREFIX, false),
@@ -327,6 +358,52 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
         bad.svc.lookup_sandbox(&bad.id).unwrap().state.lifecycle(),
         SandboxState::Quarantined
     );
+}
+
+#[tokio::test]
+async fn quarantined_eviction_claim_maps_mid_flight_retention_to_typed_status() {
+    let h = H::new();
+    h.seed("quarantined", Some("ordinary failure"));
+    let updated_at = h.svc.lookup_sandbox(&h.id).unwrap().updated_at;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *h.svc.auto_lifecycle.eviction_claim_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+    let svc = h.svc.clone();
+    let id = h.id.clone();
+    let expected_updated_at = updated_at.clone();
+    let eviction = tokio::spawn(async move {
+        svc.evict_local_sandbox(&id, EvictionClaim::Quarantined, Some(&expected_updated_at))
+            .await
+    });
+
+    // Past the initial row-retention check and snapshot scan, right before
+    // `claim_quarantined_sandbox_for_eviction`.
+    tokio::time::timeout(std::time::Duration::from_secs(10), barrier.wait())
+        .await
+        .expect("quarantined eviction reaches its claim barrier");
+    h.svc
+        .db_conn()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
+            (MARKER, &h.id),
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), barrier.wait())
+        .await
+        .expect("quarantined eviction resumes into claim");
+
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), eviction)
+        .await
+        .expect("quarantined eviction answers")
+        .unwrap()
+        .expect_err("mid-flight retention must refuse quarantine claim");
+    assert!(is_retained(&err), "{err}");
+    assert!(err.message().contains("discard delete"), "{err}");
+    assert_eq!(
+        h.svc.lookup_sandbox(&h.id).unwrap().state.lifecycle(),
+        SandboxState::Quarantined
+    );
+    assert!(h.cleanups.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

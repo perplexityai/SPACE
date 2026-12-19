@@ -122,10 +122,12 @@
 //! the drain's memory of earlier calls included. It plans as an evacuating
 //! drain would, so it lists a started sandbox with the work an evacuating
 //! drain would start for it, never held. Cheap previews omit both the orphan
-//! inventory and the on-disk snapshot inventory. A full preview checks every
-//! row's snapshot directory, so it can report an unrecorded snapshot even
-//! before a VM is suspended. A live drain checks only otherwise-finished
-//! rows. Full previews use a lower-priority diagnostic orphan scan, refuse
+//! inventory and the on-disk snapshot inventory (neither unrecorded user
+//! snapshots nor unretired restore-upgrade backup directories are checked). A
+//! full preview checks every row's snapshot directory, so it can report an
+//! unrecorded snapshot or unretired restore-upgrade backup even before a VM
+//! is suspended. A live drain checks only otherwise-finished rows. Full
+//! previews use a lower-priority diagnostic orphan scan, refuse
 //! incomplete evidence, measure the cache disk again after the scan, and
 //! confirm stable planner reads before returning a receipt with that second
 //! measurement; the confirm reads the rows after it, so its reads keep the

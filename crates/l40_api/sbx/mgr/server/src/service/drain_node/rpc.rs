@@ -27,12 +27,17 @@ const UNRECORDED_SNAPSHOTS: &str =
 
 const RETAINED_RESTORE_UPGRADE_BACKUP: &str = "its cache holds an unretired restore-upgrade backup";
 
+const RETAINED_RESTORE_UPGRADE_BACKUP_AND_UNRECORDED_SNAPSHOTS: &str = "its cache holds an unretired restore-upgrade backup and user snapshots missing from the artifact registry";
+
 fn snapshot_drain_hold_reason(hold: super::super::eviction::SnapshotDrainHold) -> &'static str {
     match hold {
         super::super::eviction::SnapshotDrainHold::RetainedRestoreUpgradeBackup => {
             RETAINED_RESTORE_UPGRADE_BACKUP
         }
         super::super::eviction::SnapshotDrainHold::UnrecordedUserSnapshots => UNRECORDED_SNAPSHOTS,
+        super::super::eviction::SnapshotDrainHold::RetainedRestoreUpgradeBackupAndUnrecordedUserSnapshots => {
+            RETAINED_RESTORE_UPGRADE_BACKUP_AND_UNRECORDED_SNAPSHOTS
+        }
     }
 }
 
@@ -518,6 +523,11 @@ impl SandboxManagerService {
     /// What an evacuating drain would find on this unsealed node now,
     /// changing nothing: the plan [`Self::read_preview_plan`] makes, with
     /// what a drain would start reported `pending` and none of it started.
+    /// Cheap previews do not inspect per-sandbox `snapshots/` directories, so
+    /// on-disk holds (unrecorded user snapshots and unretired restore-upgrade
+    /// backup directories) are reported only by full previews
+    /// (`include_orphan_inventory = true`, [`Self::finish_full_preview`]) and
+    /// live drains.
     /// A node sealed under a generation refuses it with `FailedPrecondition`
     /// naming the generation, before its reads or after them, since a
     /// preview describes an unsealed node; one whose seal row is unreadable

@@ -207,56 +207,28 @@ fn defaults_use_disk_pressure_retention_policy() {
 
 #[test]
 fn skip_reason_scan_policy_is_exhaustive() {
-    const COUNT: usize = 16;
-    let cases = [
-        (SkipReason::NoReadyBackup, true, false),
-        (SkipReason::LocalNewerThanBackup, true, false),
-        (SkipReason::UnknownLocalGeneration, true, false),
-        (SkipReason::CurrentArtifactUnproven, true, false),
-        (SkipReason::GenerationUnproven, true, false),
-        (SkipReason::RetryBackoff, false, false),
-        (SkipReason::NotSuspendedAtExecute, false, false),
-        (SkipReason::HeldAtExecute, false, false),
-        (SkipReason::UnrecordedSnapshot, true, false),
-        (SkipReason::RetainedFilesystemOnlyCopy, true, false),
-        (SkipReason::LocalReadError, true, false),
-        (SkipReason::RpcError, true, false),
-        (SkipReason::RpcTransportError, false, true),
-        (SkipReason::LocalArtifactAwaitingBackup, false, false),
-        (SkipReason::LocalArtifactStampFailed, false, false),
-        (SkipReason::NoBackedCopy, true, false),
-    ];
-    let mut seen = [false; COUNT];
-    for (reason, should_back_off, halts_scan) in cases {
-        // Exhaustive match ensures new `SkipReason` variants fail to compile
-        // until added here and to `cases`.
-        let slot = match reason {
-            SkipReason::NoReadyBackup => 0,
-            SkipReason::LocalNewerThanBackup => 1,
-            SkipReason::UnknownLocalGeneration => 2,
-            SkipReason::CurrentArtifactUnproven => 3,
-            SkipReason::GenerationUnproven => 4,
-            SkipReason::RetryBackoff => 5,
-            SkipReason::NotSuspendedAtExecute => 6,
-            SkipReason::HeldAtExecute => 7,
-            SkipReason::UnrecordedSnapshot => 8,
-            SkipReason::RetainedFilesystemOnlyCopy => 9,
-            SkipReason::LocalReadError => 10,
-            SkipReason::RpcError => 11,
-            SkipReason::RpcTransportError => 12,
-            SkipReason::LocalArtifactAwaitingBackup => 13,
-            SkipReason::LocalArtifactStampFailed => 14,
-            SkipReason::NoBackedCopy => 15,
+    for &reason in SkipReason::ALL {
+        let (should_back_off, halts_scan) = match reason {
+            SkipReason::NoReadyBackup => (true, false),
+            SkipReason::LocalNewerThanBackup => (true, false),
+            SkipReason::UnknownLocalGeneration => (true, false),
+            SkipReason::CurrentArtifactUnproven => (true, false),
+            SkipReason::GenerationUnproven => (true, false),
+            SkipReason::RetryBackoff => (false, false),
+            SkipReason::NotSuspendedAtExecute => (false, false),
+            SkipReason::HeldAtExecute => (false, false),
+            SkipReason::UnrecordedSnapshot => (true, false),
+            SkipReason::RetainedFilesystemOnlyCopy => (true, false),
+            SkipReason::LocalReadError => (true, false),
+            SkipReason::RpcError => (true, false),
+            SkipReason::RpcTransportError => (false, true),
+            SkipReason::LocalArtifactAwaitingBackup => (false, false),
+            SkipReason::LocalArtifactStampFailed => (false, false),
+            SkipReason::NoBackedCopy => (true, false),
         };
-        assert!(!seen[slot], "duplicate SkipReason case: {reason:?}");
-        seen[slot] = true;
         assert_eq!(reason.should_back_off(), should_back_off, "{reason:?}");
         assert_eq!(reason.halts_scan(), halts_scan, "{reason:?}");
     }
-    assert!(
-        seen.into_iter().all(|covered| covered),
-        "every SkipReason variant must appear in cases"
-    );
 }
 
 #[test]

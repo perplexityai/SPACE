@@ -276,6 +276,7 @@ pub(in crate::service) fn inspect_eviction_snapshots(
         }
         Err(error) => return Err(error),
     };
+    let mut backup: Option<String> = None;
     let mut unrecorded = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -284,7 +285,12 @@ pub(in crate::service) fn inspect_eviction_snapshots(
         };
         if is_restore_upgrade_backup_name(&name) {
             match snapshot_entry_metadata(&entry.path()) {
-                Ok(metadata) if metadata.is_dir() => return Ok((Some(name), Vec::new())),
+                Ok(metadata) if metadata.is_dir() => {
+                    if backup.as_deref().is_none_or(|prev| name.as_str() < prev) {
+                        backup = Some(name);
+                    }
+                    continue;
+                }
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -297,7 +303,7 @@ pub(in crate::service) fn inspect_eviction_snapshots(
         }
     }
     unrecorded.sort();
-    Ok((None, unrecorded))
+    Ok((backup, unrecorded))
 }
 
 /// On-disk snapshot state that holds a node drain back.
@@ -305,6 +311,7 @@ pub(in crate::service) fn inspect_eviction_snapshots(
 pub(in crate::service) enum SnapshotDrainHold {
     RetainedRestoreUpgradeBackup,
     UnrecordedUserSnapshots,
+    RetainedRestoreUpgradeBackupAndUnrecordedUserSnapshots,
 }
 
 /// Whether `name`, an entry of the sandbox's `snapshots_dir`, is a user
@@ -714,14 +721,32 @@ impl SandboxManagerService {
             tracing::warn!(
                 sandbox_id,
                 backup = %backup,
+                unrecorded_snapshots = ?unrecorded,
                 "refusing eviction: unretired restore-upgrade backup is retained on disk"
             );
-            return Err(
-                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
-                    "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}) on disk; \
-                     eviction is held until the backup is retired or the sandbox is deleted"
-                )),
+            let mut status = pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                if unrecorded.is_empty() {
+                    format!(
+                        "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}) on disk; \
+                         eviction is held until the backup is retired or the sandbox is deleted"
+                    )
+                } else {
+                    format!(
+                        "sandbox {sandbox_id} has unretired restore-upgrade backup ({backup}) and \
+                         snapshots no local artifact records ({}); deleting or evicting the sandbox \
+                         would destroy those unrecorded snapshots, so back them up or delete them \
+                         first and retire the restore-upgrade backup before retrying eviction",
+                        unrecorded.join(", ")
+                    )
+                },
             );
+            if !unrecorded.is_empty() {
+                status.metadata_mut().insert(
+                    UNRECORDED_SNAPSHOT_METADATA,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+            }
+            return Err(status);
         }
         if !unrecorded.is_empty() {
             return Err(unrecorded_snapshot_status(sandbox_id, &unrecorded));
@@ -743,12 +768,13 @@ impl SandboxManagerService {
                     snapshots_dir.display()
                 ))
             })?;
-        if backup.is_some() {
-            Ok(Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup))
-        } else if !unrecorded.is_empty() {
-            Ok(Some(SnapshotDrainHold::UnrecordedUserSnapshots))
-        } else {
-            Ok(None)
+        match (backup.is_some(), !unrecorded.is_empty()) {
+            (true, true) => Ok(Some(
+                SnapshotDrainHold::RetainedRestoreUpgradeBackupAndUnrecordedUserSnapshots,
+            )),
+            (true, false) => Ok(Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup)),
+            (false, true) => Ok(Some(SnapshotDrainHold::UnrecordedUserSnapshots)),
+            (false, false) => Ok(None),
         }
     }
 
@@ -868,7 +894,7 @@ impl SandboxManagerService {
         .await
         .map_err(|error| Status::internal(format!("eviction snapshot scan task: {error}")))??;
         #[cfg(test)]
-        if artifact_guard.is_some() {
+        if artifact_guard.is_some() || matches!(claim, EvictionClaim::Quarantined) {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(
                 &self.auto_lifecycle.eviction_claim_barrier,
             )
