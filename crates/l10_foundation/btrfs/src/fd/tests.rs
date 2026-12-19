@@ -201,3 +201,48 @@ fn create_refuses_a_name_that_is_not_one_path_component_on_a_plain_directory() {
     }
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn is_subvolume_probes_search_only_o_path_btrfs_subvolume() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(root) = std::env::var_os("SPACE_NOCOW_TEST_BTRFS_DIR") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI requires the btrfs fixture"
+        );
+        eprintln!("requires SPACE_NOCOW_TEST_BTRFS_DIR on a disposable btrfs filesystem");
+        return;
+    };
+    assert!(nix::unistd::geteuid().is_root());
+    let temp = tempfile::tempdir_in(root).unwrap();
+    let parent = File::open(temp.path()).unwrap();
+    let _subvolumes = Subvolumes(temp.path());
+    create_subvolume(&parent, "parent".as_ref()).unwrap();
+    let subvol_path = temp.path().join("parent");
+    let plain_path = temp.path().join("plain");
+    std::fs::create_dir(&plain_path).unwrap();
+
+    std::fs::set_permissions(&subvol_path, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let open_opath = |path: &std::path::Path| -> File {
+        File::from(
+            nix::fcntl::open(
+                path,
+                nix::fcntl::OFlag::O_PATH
+                    | nix::fcntl::OFlag::O_DIRECTORY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            )
+            .unwrap(),
+        )
+    };
+    let subvol_fd = open_opath(&subvol_path);
+    let plain_fd = open_opath(&plain_path);
+    let subvol_res = is_subvolume(&subvol_fd);
+    let plain_res = is_subvolume(&plain_fd);
+    std::fs::set_permissions(&subvol_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(subvol_res.unwrap(), "search-only subvolume must probe true");
+    assert!(!plain_res.unwrap(), "plain btrfs dir must probe false");
+}

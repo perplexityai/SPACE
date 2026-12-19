@@ -29,6 +29,7 @@ use crate::service::recovery_cross_node::{
     RestoreSourceSelection, SuspendRestorePlacement, insert_restoring_sandbox_row_from_snapshot,
     transition_restored_sandbox_to_suspended,
 };
+use crate::service::write_gate::{ArtifactWriteGuard, DrainCompatible, NodeWriteGate};
 use crate::state::SandboxState;
 
 const E0_DISK_BYTES: &[u8] = b"e0-plaintext-rootfs-contents-v0";
@@ -153,6 +154,8 @@ struct Fixture {
     id: String,
     db: crate::db::SharedConnection,
     row: crate::db::SandboxRow,
+    gate: NodeWriteGate,
+    guard: ArtifactWriteGuard,
 }
 
 impl Fixture {
@@ -180,13 +183,23 @@ impl Fixture {
             row.runtime = e0.runtime().kind.as_str().to_string();
             row
         };
+        let gate = NodeWriteGate::unsealed_for_test(
+            crate::auto_lifecycle::AutoLifecycleCoordinator::default(),
+        );
+        let guard = gate.try_lock(&sbx_id, DrainCompatible::Suspend).unwrap();
         Self {
             _tmp: tmp,
             cache,
             id: sbx_id,
             db,
             row,
+            gate,
+            guard,
         }
+    }
+
+    fn guard_for(&self, id: &str) -> ArtifactWriteGuard {
+        self.gate.try_lock(id, DrainCompatible::Suspend).unwrap()
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -235,9 +248,37 @@ impl Fixture {
             &self.db,
             &self.cache,
             &self.row,
+            &self.guard,
             mapper,
             durable,
             |_| Ok(true),
+        )
+    }
+
+    fn assess_real(&self) -> PlaintextUpgradeEligibility {
+        assess_plaintext_upgrade_eligibility(
+            &self.db,
+            &self.cache,
+            &self.row,
+            &self.guard,
+            false,
+            self.staged(),
+        )
+    }
+
+    fn assess_with(
+        &self,
+        guard: &ArtifactWriteGuard,
+        probe: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
+    ) -> PlaintextUpgradeEligibility {
+        assess_plaintext_upgrade_eligibility_with_subvolume_probe(
+            &self.db,
+            &self.cache,
+            &self.row,
+            guard,
+            false,
+            self.staged(),
+            probe,
         )
     }
 }
@@ -253,23 +294,18 @@ fn c4_skip_gate_parity_and_durability_matrix() {
         dur(pinned, None, Some("2026-12-18T12:00:00Z"), false),
     );
     let r = fx.assess(false, fx.staged());
-    match (l, r) {
-        (
-            PlaintextUpgradeEligibility::Eligible {
-                source_execution: le,
-                selected_disk: ld,
-            },
-            PlaintextUpgradeEligibility::Eligible {
-                source_execution: re,
-                selected_disk: rd,
-            },
-        ) => assert_eq!((le, ld), (re, rd)),
-        other => panic!("expected both Eligible, got {other:?}"),
-    }
+    assert!(matches!(l, PlaintextUpgradeEligibility::Eligible { .. }));
+    assert_eq!(l, r);
 
-    let other = Some(LocalArtifactId::new());
-    let u = Some(VALID_REMOTE_URI);
-    let ts = Some("1766059200");
+    let (other, u, ts) = (
+        Some(LocalArtifactId::new()),
+        Some(VALID_REMOTE_URI),
+        Some("1766059200"),
+    );
+    let (no_reg, emp_reg) = (
+        Some("s3://bucket/missing-region"),
+        Some("s3://bucket/empty-region?region="),
+    );
     for (expect_ok, d) in [
         (true, dur(pinned, u, None, false)),
         (true, dur(pinned, None, ts, false)),
@@ -281,19 +317,8 @@ fn c4_skip_gate_parity_and_durability_matrix() {
         (false, dur(other, None, ts, false)),
         (false, dur(other, None, None, true)),
         (false, dur(pinned, Some("not-a-uri"), None, false)),
-        (
-            false,
-            dur(pinned, Some("s3://bucket/missing-region"), None, false),
-        ),
-        (
-            false,
-            dur(
-                pinned,
-                Some("s3://bucket/empty-region?region="),
-                None,
-                false,
-            ),
-        ),
+        (false, dur(pinned, no_reg, None, false)),
+        (false, dur(pinned, emp_reg, None, false)),
         (false, dur(pinned, None, Some("not-a-timestamp"), false)),
     ] {
         let got = fx.assess(false, d);
@@ -349,15 +374,19 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
         let cpu = HostCpu::parse("genuineintel-6-85-7").unwrap();
         fx.write_rt(&e0s.clone().with_host_cpu(Some(cpu)));
     });
-    ok(&|fx| {
-        fx.set_len(ONE_MIB_BYTES);
-        fx.row.rootfs_size_mb = Some(1);
-        fx.snap(|v| {
-            v["rootfs_diff_format"] = json!(btrfs);
-            v["rootfs_size_bytes"] = json!(4096);
-            v["source"]["rootfs_size_mib"] = json!(1);
+    for (src_mib, row_mb) in [(Some(1), Some(1)), (Some(1), None)] {
+        ok(&|fx| {
+            fx.set_len(ONE_MIB_BYTES);
+            fx.row.rootfs_size_mb = row_mb;
+            fx.snap(|v| {
+                v["rootfs_diff_format"] = json!(btrfs);
+                v["rootfs_size_bytes"] = json!(4096);
+                if let Some(m) = src_mib {
+                    v["source"]["rootfs_size_mib"] = json!(m);
+                }
+            });
         });
-    });
+    }
 
     {
         let fx = Fixture::new(&e0);
@@ -445,6 +474,19 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
         fx.row.rootfs_size_mb = Some(2);
         fx.snap(|v| v["rootfs_diff_format"] = json!(btrfs));
     });
+    skip("authoritative logical rootfs capacity", &|fx| {
+        fx.set_len(ONE_MIB_BYTES);
+        fx.row.rootfs_size_mb = Some(1);
+        fx.snap(|v| {
+            v["rootfs_diff_format"] = json!(btrfs);
+            v["rootfs_size_bytes"] = json!(ONE_MIB_BYTES);
+        });
+    });
+    skip("authoritative logical rootfs capacity", &|fx| {
+        fx.snap(|v| {
+            v.as_object_mut().unwrap().remove("rootfs_size_bytes");
+        });
+    });
     skip("invalid", &|fx| {
         fx.snap(|v| v["source"]["rootfs_size_mib"] = json!(0))
     });
@@ -525,22 +567,23 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
     }
 
     let fx = Fixture::new(&e0);
-    let mid_drop = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
-        &fx.db,
-        &fx.cache,
-        &fx.row,
-        false,
-        fx.staged(),
-        |_| {
-            let conn = fx.db.try_lock().expect("SQLite lock held across I/O");
-            conn.execute(
-                "UPDATE sandboxes SET current_local_artifact_id = NULL, current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = ?1",
-                [fx.id.as_str()],
-            )
-            .unwrap();
-            Ok(true)
-        },
+    let wrong_guard = fx.guard_for(&SandboxId::new().to_string());
+    assert_skip(
+        &fx.assess_with(&wrong_guard, |_| Ok(true)),
+        "artifact lock witness belongs to",
+        "mismatched artifact lock guard",
     );
+
+    let fx = Fixture::new(&e0);
+    let mid_drop = fx.assess_with(&fx.guard, |_| {
+        let conn = fx.db.try_lock().expect("SQLite lock held across I/O");
+        conn.execute(
+            "UPDATE sandboxes SET current_local_artifact_id = NULL, current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = ?1",
+            [fx.id.as_str()],
+        )
+        .unwrap();
+        Ok(true)
+    });
     assert_skip(
         &mid_drop,
         "no longer suspended with pinned checkpoint",
@@ -548,29 +591,22 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
     );
 
     let fx = Fixture::new(&e0);
-    let mid_scope = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
-        &fx.db,
-        &fx.cache,
-        &fx.row,
-        false,
-        fx.staged(),
-        |_| {
-            let conn = fx.db.try_lock().expect("SQLite lock held across I/O");
-            let scope = pplx_space_snapshot_model::TransferScopeId::new();
-            let owner = crate::db::RestoreTransferScopeRow {
-                transfer_scope_id: scope,
-                execution_generation: None,
-                activation_attempt_id: None,
-                staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
-                    &fx.id, scope,
-                )
-                .to_string_lossy()
-                .into_owned(),
-            };
-            assert!(crate::db::begin_in_place_restore(&conn, &fx.row, None, &owner).unwrap());
-            Ok(true)
-        },
-    );
+    let mid_scope = fx.assess_with(&fx.guard, |_| {
+        let conn = fx.db.try_lock().expect("SQLite lock held across I/O");
+        let scope = pplx_space_snapshot_model::TransferScopeId::new();
+        let owner = crate::db::RestoreTransferScopeRow {
+            transfer_scope_id: scope,
+            execution_generation: None,
+            activation_attempt_id: None,
+            staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(
+                &fx.id, scope,
+            )
+            .to_string_lossy()
+            .into_owned(),
+        };
+        assert!(crate::db::begin_in_place_restore(&conn, &fx.row, None, &owner).unwrap());
+        Ok(true)
+    });
     assert_skip(
         &mid_scope,
         "in-place restore transfer scope",
@@ -579,25 +615,18 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
 
     let fx = Fixture::new(&e0);
     assert_skip(
-        &assess_plaintext_upgrade_eligibility(&fx.db, &fx.cache, &fx.row, false, fx.staged()),
+        &fx.assess_real(),
         "btrfs subvolume",
         "tempdir default probe",
     );
     for err in [false, true] {
-        let out = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
-            &fx.db,
-            &fx.cache,
-            &fx.row,
-            false,
-            fx.staged(),
-            |_| {
-                if err {
-                    Err(std::io::Error::other("statfs"))
-                } else {
-                    Ok(false)
-                }
-            },
-        );
+        let out = fx.assess_with(&fx.guard, |_| {
+            if err {
+                Err(std::io::Error::other("statfs"))
+            } else {
+                Ok(false)
+            }
+        });
         assert_skip(&out, "btrfs subvolume", "subvolume probe");
     }
 }
@@ -637,10 +666,12 @@ fn c4_cross_node_materialization_stays_eligible_without_mutating_row_execution_m
             crate::db::get_sandbox(&conn, &sbx_id).unwrap().unwrap()
         };
         assert_eq!(row.execution_metadata, None);
+        let guard = fx.guard_for(&sbx_id);
         let out = assess_plaintext_upgrade_eligibility_with_subvolume_probe(
             &fx.db,
             &fx.cache,
             &row,
+            &guard,
             false,
             dur(Some(art), Some(VALID_REMOTE_URI), None, false),
             |_| Ok(true),
@@ -716,7 +747,9 @@ fn c4_pinned_path_traversal_rejects_symlinks_hardlinks_bad_sizes_and_eacces() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn c4_search_only_instance_dir_traverses_and_probes_subvolume_with_o_path() {
+fn c4_search_only_instance_dir_traverses_with_o_path_and_rejects_non_btrfs() {
+    // Positive real-btrfs `O_PATH` `fstatfs` coverage lives in
+    // `pplx_space_btrfs::fd::tests::is_subvolume_probes_search_only_o_path_btrfs_subvolume`.
     use std::os::unix::fs::PermissionsExt as _;
 
     let (e0, _) = compiled_pair();
@@ -727,8 +760,7 @@ fn c4_search_only_instance_dir_traverses_and_probes_subvolume_with_o_path() {
     let sbx_fd = super::open_pinned_sandbox_dir(&fx.cache, &fx.id).unwrap();
     let inst_fd = super::open_pinned_subdir(&sbx_fd, &fx.id, "instance").unwrap();
     let probe_res = super::pinned_dir_is_btrfs_subvolume(&inst_fd);
-    let real_out =
-        assess_plaintext_upgrade_eligibility(&fx.db, &fx.cache, &fx.row, false, fx.staged());
+    let real_out = fx.assess_real();
     std::fs::set_permissions(&inst, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(matches!(
@@ -765,14 +797,14 @@ fn c4_dm_mapper_and_loop_probe_uses_sys_block_and_rescans_disappearing_devices()
         assert!(probe(&sb, &no_mp));
     }
 
+    let probe_with = |r: &mut dyn FnMut(&Path) -> std::io::Result<String>,
+                      p: &mut Vec<Duration>| {
+        dm_mapper_or_loop_present_in_with(&sb, &no_mp, &cache, &id, true, r, |d| p.push(d))
+    };
+
     let (mut pass, mut pauses) = (0usize, Vec::new());
-    let ok = dm_mapper_or_loop_present_in_with(
-        &sb,
-        &no_mp,
-        &cache,
-        &id,
-        true,
-        |_: &Path| {
+    let ok = probe_with(
+        &mut |_| {
             pass += 1;
             Err(if pass == 1 {
                 std::io::Error::from_raw_os_error(libc::EINVAL)
@@ -780,7 +812,7 @@ fn c4_dm_mapper_and_loop_probe_uses_sys_block_and_rescans_disappearing_devices()
                 std::io::Error::from(std::io::ErrorKind::NotFound)
             })
         },
-        |d| pauses.push(d),
+        &mut pauses,
     );
     assert!(!ok && pauses == vec![SYS_BLOCK_RESCAN_DELAYS[0]]);
 
@@ -789,14 +821,9 @@ fn c4_dm_mapper_and_loop_probe_uses_sys_block_and_rescans_disappearing_devices()
         (libc::EACCES, Vec::new()),
     ] {
         let mut pauses = Vec::new();
-        assert!(dm_mapper_or_loop_present_in_with(
-            &sb,
-            &no_mp,
-            &cache,
-            &id,
-            true,
-            |_: &Path| { Err(std::io::Error::from_raw_os_error(errno)) },
-            |d| pauses.push(d)
+        assert!(probe_with(
+            &mut |_| Err(std::io::Error::from_raw_os_error(errno)),
+            &mut pauses
         ));
         assert_eq!(pauses, expected);
     }
@@ -805,13 +832,8 @@ fn c4_dm_mapper_and_loop_probe_uses_sys_block_and_rescans_disappearing_devices()
     std::fs::create_dir_all(&dm1).unwrap();
     std::fs::write(dm1.join("name"), "").unwrap();
     let (mut r0, mut r1, mut pauses) = (0usize, 0usize, Vec::new());
-    let detected = dm_mapper_or_loop_present_in_with(
-        &sb,
-        &no_mp,
-        &cache,
-        &id,
-        true,
-        |p: &Path| {
+    let detected = probe_with(
+        &mut |p| {
             if p.to_string_lossy().contains("dm-0") {
                 r0 += 1;
                 Err(if r0 == 1 {
@@ -828,7 +850,7 @@ fn c4_dm_mapper_and_loop_probe_uses_sys_block_and_rescans_disappearing_devices()
                 }
             }
         },
-        |d| pauses.push(d),
+        &mut pauses,
     );
     assert!(detected && pauses.len() == 2);
     std::fs::remove_dir_all(sb.join("dm-1")).unwrap();
@@ -873,10 +895,9 @@ fn c4_local_and_remote_restore_locality_classification() {
         RestoreSourceSelection::RemoteUriSelected,
         RestoreSourceSelection::RemoteLocalFilesMissing,
     );
-    let (src, ro, oth) = (
+    let (src, ro) = (
         SuspendRestorePlacement::SourceNode,
         SuspendRestorePlacement::RemoteOnly,
-        SuspendRestorePlacement::OtherNode,
     );
     let (u, o, st, nw, ol) = (
         Some(VALID_REMOTE_URI),
@@ -885,10 +906,30 @@ fn c4_local_and_remote_restore_locality_classification() {
         Some("s3://b/n?region=us-east-1"),
         Some("s3://b/x?region=us-east-1"),
     );
-    assert_eq!(go(&sbx_id, src, u, None, false), RestoreLocality::Local);
-    assert_eq!(go(&sbx_id, ro, u, None, false), rem(u, sel));
-    assert_eq!(go(&sbx_id, oth, o, None, false), rem(o, sel));
+    for placement in [
+        SuspendRestorePlacement::Legacy,
+        SuspendRestorePlacement::SourceNode,
+        SuspendRestorePlacement::OtherNode,
+        SuspendRestorePlacement::RemoteOnly,
+    ] {
+        let (uri, expected) = match placement {
+            SuspendRestorePlacement::Legacy | SuspendRestorePlacement::SourceNode => {
+                (u, RestoreLocality::Local)
+            }
+            SuspendRestorePlacement::OtherNode => (o, rem(o, sel)),
+            SuspendRestorePlacement::RemoteOnly => (u, rem(u, sel)),
+        };
+        assert_eq!(
+            go(&sbx_id, placement, uri, None, false),
+            expected,
+            "{placement:?}"
+        );
+    }
     assert_eq!(go(&miss_id, src, None, None, false), rem(None, miss));
+    assert_eq!(
+        go(&miss_id, SuspendRestorePlacement::Legacy, None, None, false),
+        rem(None, miss)
+    );
     assert_eq!(go(&sbx_id, src, None, st, false), rem(st, sel));
     assert_eq!(go(&sbx_id, ro, nw, ol, false), rem(nw, sel));
     assert_eq!(go(&sbx_id, src, nw, ol, true), rem(nw, sel));

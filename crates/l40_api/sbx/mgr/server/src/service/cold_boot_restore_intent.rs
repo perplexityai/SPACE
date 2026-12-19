@@ -269,7 +269,7 @@ pub(super) struct SelectedPlaintextDisk {
 
 /// Outcome of the fail-closed plaintext-only eligibility check before any
 /// upgrade-specific mutation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PlaintextUpgradeEligibility {
     /// Standalone regular plaintext disk with unanimous source environment
     /// across row, `snapshot.json`, and optional `runtime.json` / `metadata.json`,
@@ -692,27 +692,7 @@ pub(super) fn open_selected_plaintext_disk(
 }
 
 fn pinned_dir_is_btrfs_subvolume(dir: &std::fs::File) -> std::io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::MetadataExt as _;
-
-        // `open_pinned_subdir` opens `instance/` with `O_PATH` so search-only
-        // (`02710`) subvolumes remain traversable. `fstat(2)` works on `O_PATH`
-        // descriptors, whereas `fstatfs(2)` returns EBADF; `statfs("/proc/self/fd/<fd>")`
-        // queries the pinned dentry directly without re-walking the path.
-        if dir.metadata()?.ino() != 256 {
-            return Ok(false);
-        }
-        let fd_path = format!("/proc/self/fd/{}", dir.as_raw_fd());
-        let stat = nix::sys::statfs::statfs(fd_path.as_str()).map_err(std::io::Error::from)?;
-        Ok(stat.filesystem_type() == nix::sys::statfs::BTRFS_SUPER_MAGIC)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = dir;
-        Ok(false)
-    }
+    pplx_space_btrfs::fd::is_subvolume(dir)
 }
 
 /// Verify `sandboxes` is still suspended with `pinned_artifact_id`, its
@@ -800,10 +780,17 @@ fn verify_pinned_suspend_artifact_in_db(
 /// `rootfs.ext4`, unanimous execution/allocation metadata, `sandboxes` +
 /// `local_artifacts` pin (pre- and post-I/O without holding SQLite lock across
 /// I/O), and durable copy evidence.
+///
+/// Caller contract: `artifact_guard` must be the sandbox's `NodeWriteGate`
+/// artifact lock and must stay held continuously from before this call until
+/// the returned [`SelectedPlaintextDisk`] is consumed so a concurrent
+/// same-artifact restore replay cannot swap `instance/` between identity
+/// capture, the final SQLite re-check, and use.
 pub(super) fn assess_plaintext_upgrade_eligibility(
     db: &crate::db::SharedConnection,
     cache_root: &Path,
     sandbox: &SandboxRow,
+    artifact_guard: &super::write_gate::ArtifactWriteGuard,
     mapper_present: bool,
     durable_copy: DurableCopyEvidence<'_>,
 ) -> PlaintextUpgradeEligibility {
@@ -811,6 +798,7 @@ pub(super) fn assess_plaintext_upgrade_eligibility(
         db,
         cache_root,
         sandbox,
+        artifact_guard,
         mapper_present,
         durable_copy,
         pinned_dir_is_btrfs_subvolume,
@@ -821,6 +809,7 @@ fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
     db: &crate::db::SharedConnection,
     cache_root: &Path,
     sandbox: &SandboxRow,
+    artifact_guard: &super::write_gate::ArtifactWriteGuard,
     mapper_present: bool,
     durable_copy: DurableCopyEvidence<'_>,
     is_btrfs_subvolume: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
@@ -829,6 +818,7 @@ fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
         db,
         cache_root,
         sandbox,
+        artifact_guard,
         mapper_present,
         durable_copy,
         is_btrfs_subvolume,
@@ -845,11 +835,18 @@ fn check_plaintext_upgrade_eligibility(
     db: &crate::db::SharedConnection,
     cache_root: &Path,
     sandbox: &SandboxRow,
+    artifact_guard: &super::write_gate::ArtifactWriteGuard,
     mapper_present: bool,
     durable_copy: DurableCopyEvidence<'_>,
     mut is_btrfs_subvolume: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
 ) -> Result<(ExecutionMetadata, SelectedPlaintextDisk), String> {
     let id = &sandbox.id;
+    if artifact_guard.sandbox_id() != id {
+        return Err(format!(
+            "sandbox {id} artifact lock witness belongs to {} instead of {id}",
+            artifact_guard.sandbox_id()
+        ));
+    }
     if sandbox.volume_encryption {
         return Err(format!(
             "sandbox {id} is volume-encrypted; skipping plaintext cold-boot upgrade"
@@ -1139,23 +1136,27 @@ fn check_plaintext_upgrade_eligibility(
 
     // 6. Verify the canonical standalone regular plaintext disk file through
     //    the already-pinned `instance/` descriptor (rejecting symlinks,
-    //    hard-links, oversized/empty disks, capacity mismatches, and LUKS magic).
+    //    hard-links, oversized/empty disks, missing/mismatched logical
+    //    capacity, and LUKS magic). For btrfs-send checkpoints, `rootfs_size_bytes`
+    //    is the stream length and is never treated as logical disk capacity.
     let selected_disk = open_selected_plaintext_disk_in(&instance_dir, id)?;
-    if !is_btrfs_send
-        && let Some(expected_len) = snapshot_meta.rootfs_size_bytes
-        && selected_disk.len != expected_len
-    {
-        return Err(format!(
-            "sandbox {id} instance/rootfs.ext4 length ({}) disagrees with full snapshot.json rootfs_size_bytes ({expected_len})",
-            selected_disk.len
-        ));
+    let mut verified_capacity = false;
+    if !is_btrfs_send && let Some(expected_len) = snapshot_meta.rootfs_size_bytes {
+        if selected_disk.len != expected_len {
+            return Err(format!(
+                "sandbox {id} instance/rootfs.ext4 length ({}) disagrees with full snapshot.json rootfs_size_bytes ({expected_len})",
+                selected_disk.len
+            ));
+        }
+        verified_capacity = true;
     }
-    for (label, mib) in [
+    for (label, mib, checkpoint_recorded) in [
         (
             "snapshot.json source.rootfs_size_mib",
             snapshot_meta.source.rootfs_size_mib,
+            true,
         ),
-        ("sandbox row rootfs_size_mb", sandbox.rootfs_size_mb),
+        ("sandbox row rootfs_size_mb", sandbox.rootfs_size_mb, false),
     ] {
         if let Some(mib) = mib {
             let expected = pplx_space_sandbox_model::sandbox_storage::validate_rootfs_mib(mib)
@@ -1167,7 +1168,19 @@ fn check_plaintext_upgrade_eligibility(
                     selected_disk.len
                 ));
             }
+            // Orphan recovery can synthesize `sandboxes.rootfs_size_mb` from
+            // `instance/rootfs.ext4` itself (`cache_cleanup.rs`), so row-only
+            // size must agree when present but never satisfies capacity alone.
+            if checkpoint_recorded {
+                verified_capacity = true;
+            }
         }
+    }
+    if !verified_capacity {
+        return Err(format!(
+            "sandbox {id} lacks authoritative logical rootfs capacity evidence to verify instance/rootfs.ext4 length ({})",
+            selected_disk.len
+        ));
     }
 
     // 7. Re-verify the pinned checkpoint under a short SQLite lock after

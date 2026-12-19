@@ -486,6 +486,11 @@ pub(crate) struct ArtifactWriteGuard {
 }
 
 impl ArtifactWriteGuard {
+    /// Canonical sandbox id whose artifact lock this guard currently holds.
+    pub(crate) fn sandbox_id(&self) -> &str {
+        &self.sandbox_id
+    }
+
     /// Admit `writer` too, under the lock this guard holds: a writer whose
     /// class is decided only once it holds the lock, as a backup's
     /// publication of what it adopts is. One that counts is counted until
