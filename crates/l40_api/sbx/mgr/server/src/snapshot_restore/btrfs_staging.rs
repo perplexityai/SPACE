@@ -422,21 +422,16 @@ fn find_matching_cached_partition_dir(
 const STREAM_PARENT_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
+    // The budget counts from here, queueing included, and a lookup dropped
+    // before it finishes, as a cancelled restore drops it, stops the search
+    // at its next read.
+    let deadline = std::time::Instant::now() + STREAM_PARENT_SEARCH_BUDGET;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
     let path = stream_path.to_path_buf();
-    // Finding the parent of a restarted send reads the staged file through:
-    // off the runtime, and only until the budget runs out.
     let parent = tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::OpenOptionsExt;
-        let deadline = std::time::Instant::now() + STREAM_PARENT_SEARCH_BUDGET;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::other("staged stream is not a regular file"));
-        }
-        pplx_space_btrfs::send_stream::received_stream_parent_uuid(&file, &|| {
-            std::time::Instant::now() >= deadline
+        stream_parent_within(&path, &|| {
+            stop.is_cancelled() || std::time::Instant::now() >= deadline
         })
     })
     .await
@@ -455,6 +450,25 @@ async fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option
             None
         }
     }
+}
+
+/// The parent the staged stream at `path` names, for a blocking thread: the
+/// file is opened without following a link or blocking and must be regular;
+/// `stopped` ends the search for a complete stream behind an unreadable first
+/// command.
+pub(super) fn stream_parent_within(
+    path: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<Option<uuid::Uuid>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("staged stream is not a regular file"));
+    }
+    pplx_space_btrfs::send_stream::received_stream_parent_uuid(&file, stopped)
 }
 
 fn strict_lookup_environment(
