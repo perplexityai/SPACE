@@ -7,6 +7,9 @@ package space.spaced.platform.v1;
 message GuestPlatformDescriptor {
   GuestOs os = 1;
   repeated GuestOperation operations = 2;
+  // Per-setting guest configuration capabilities supported by this guest agent,
+  // intersected with trusted image policy.
+  repeated GuestSetting supported_settings = 3;
 }
 enum GuestOs {
   GUEST_OS_UNSPECIFIED = 0;
@@ -25,4 +28,11 @@ enum GuestOperation {
   GUEST_OPERATION_FLUSH = 6;
   GUEST_OPERATION_RESUME = 7;
   GUEST_OPERATION_LOOPBACK_FORWARD = 8;
+  GUEST_OPERATION_GUEST_CONFIG = 9;
+}
+
+// Individual guest OS settings that a guest agent can apply via ConfigureGuest.
+enum GuestSetting {
+  GUEST_SETTING_UNSPECIFIED = 0;
+  GUEST_SETTING_PRIVILEGE_ELEVATION = 1;
 }
