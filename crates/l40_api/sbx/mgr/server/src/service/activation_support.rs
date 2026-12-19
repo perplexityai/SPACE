@@ -1006,6 +1006,36 @@ pub(super) fn spaced_host_socket_path(sandbox_id: &str) -> String {
     )
 }
 
+/// Bound readiness and guest compatibility validation on an already-attested
+/// `spaced-host` client by the caller's readiness budget.
+pub(super) async fn wait_ready_on_spaced_host_client(
+    client: &pplx_space_spaced_host_client::SpacedHostClient,
+    timeout: Duration,
+    reason: &'static str,
+) -> Result<pplx_space_spaced_host_client::proto::WaitReadyResponse, Status> {
+    use pplx_space_sandbox_metrics::gateway_readiness::Outcome;
+
+    let mut observation =
+        pplx_space_sandbox_metrics::gateway_readiness::spaced_guest_readiness_wait(reason);
+    let result = tokio::time::timeout(timeout, async {
+        let ready = client.wait_ready(timeout).await?;
+        validate_ready_guest_identity(ready.guest_version.as_ref(), || client.get_status()).await?;
+        Ok(ready)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Status::deadline_exceeded(
+            "guest readiness deadline exceeded",
+        ))
+    });
+    observation.outcome = match &result {
+        Ok(_) => Outcome::Ready,
+        Err(error) if error.code() == tonic::Code::DeadlineExceeded => Outcome::TimedOut,
+        Err(_) => Outcome::Failed,
+    };
+    result
+}
+
 /// Bound connection setup and all client retries by the caller's readiness
 /// budget. Preserve terminal compatibility errors for lifecycle callers.
 pub(super) async fn wait_ready_via_spaced_host(

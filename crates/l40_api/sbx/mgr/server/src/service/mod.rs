@@ -349,6 +349,12 @@ pub struct SandboxManagerService {
     /// Whether runtime upgrade attempts are final
     /// ([`runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV`], off by default).
     runtime_upgrade_attempt_finality: bool,
+    /// Whether periodic inventory reconciliation automatically recovers
+    /// `resident_resume_failed` quarantines once the resident VM and guest are
+    /// attested running
+    /// ([`startup_resident::RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED_ENV`],
+    /// off by default).
+    resident_resume_quarantine_recovery_enabled: bool,
     /// Idle retention window for settled runtime-upgrade attempt outcomes and
     /// abandonments ([`runtime_upgrade::retention::RETENTION_ENV`]); `None`
     /// disables pruning.
@@ -1861,6 +1867,10 @@ impl SandboxManagerService {
             ),
             runtime_upgrade_attempt_finality: pplx_space_env_vars::env_flag_var(
                 runtime_upgrade::ATTEMPT_FINALITY_ENABLED_ENV,
+                false,
+            ),
+            resident_resume_quarantine_recovery_enabled: pplx_space_env_vars::env_flag_var(
+                startup_resident::RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED_ENV,
                 false,
             ),
             runtime_upgrade_retention: runtime_upgrade::retention::retention_from_env(),

@@ -1112,6 +1112,11 @@ pub async fn publish_sandbox_states_with_retirement(
     publish_sandbox_states_with_census(conn, node_id, states, retirement, &[]).await
 }
 
+/// Default-off switch gating automatic retirement of `resident_resume_failed`
+/// quarantines from node-published `started` inventory.
+pub(crate) const RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED_ENV: &str =
+    "SPACE_INTERNAL_API_RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED";
+
 /// Publish explicit reports and lock the candidates that the caller will
 /// prune later in the same transaction. Take one sorted lock batch before
 /// writing either set, including when there are no explicit reports.
@@ -1121,6 +1126,27 @@ pub(super) async fn publish_sandbox_states_with_census(
     states: &[PublishedSandboxState],
     retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
     census_prune_ids: &[SandboxId],
+) -> Result<SandboxPublicationOutcome, Status> {
+    let recover_resident_resume_failed =
+        pplx_space_env_vars::env_flag_var(RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED_ENV, false);
+    publish_sandbox_states_with_census_and_resident_resume_recovery(
+        conn,
+        node_id,
+        states,
+        retirement,
+        census_prune_ids,
+        recover_resident_resume_failed,
+    )
+    .await
+}
+
+pub(super) async fn publish_sandbox_states_with_census_and_resident_resume_recovery(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    states: &[PublishedSandboxState],
+    retirement: pplx_space_sandbox_model::AbandonedRestoreRetirement,
+    census_prune_ids: &[SandboxId],
+    recover_resident_resume_failed: bool,
 ) -> Result<SandboxPublicationOutcome, Status> {
     let mut states_by_id = BTreeMap::new();
     for state in states {
@@ -1909,6 +1935,11 @@ pub(super) async fn publish_sandbox_states_with_census(
 
     post_commit_events
         .extend(recover_pause_failed_sandboxes(conn, node_id, &accepted_row_refs).await?);
+    if recover_resident_resume_failed {
+        post_commit_events.extend(
+            recover_resident_resume_failed_sandboxes(conn, node_id, &accepted_row_refs).await?,
+        );
+    }
 
     queue_policy_reconcile_refs_for_new_inventory(
         conn,
@@ -2414,6 +2445,50 @@ async fn recover_pause_failed_sandboxes(
             prior_lifecycle: SandboxLifecycle::Quarantined,
             target_lifecycle: recovery.target_state,
             reason_code: SandboxQuarantineReasonCode::PauseFailed,
+            error: None,
+        })
+        .collect())
+}
+
+/// Recover node-owned `resident_resume_failed` quarantines from attested
+/// `started` inventory publications for the matching active execution.
+async fn recover_resident_resume_failed_sandboxes(
+    conn: &mut Tx<'_>,
+    node_id: NodeId,
+    rows: &[&PublishedSandboxRow],
+) -> Result<Vec<PostCommitSandboxEvent>, Status> {
+    let started_rows = rows
+        .iter()
+        .filter(|row| {
+            row.reports_lifecycle(SandboxLifecycle::Started)
+                && row.execution_generation.is_some()
+                && row.state_changed_at.is_some()
+        })
+        .map(|row| row.resident_resume_recovery_projection())
+        .collect::<Vec<_>>();
+    let recoveries = if started_rows.is_empty() {
+        Vec::new()
+    } else {
+        let started_rows = serde_json::to_value(started_rows).map_err(|error| {
+            Status::internal(format!(
+                "serialize started resident-resume recovery publication rows: {error}"
+            ))
+        })?;
+        crate::sandbox_quarantine_store::recover_resident_resume_failed_from_inventory(
+            conn,
+            node_id,
+            started_rows,
+        )
+        .await?
+    };
+    Ok(recoveries
+        .into_iter()
+        .map(|sandbox_id| PostCommitSandboxEvent {
+            sandbox_id,
+            event_type: SandboxEventType::QuarantineRecovered,
+            prior_lifecycle: SandboxLifecycle::Quarantined,
+            target_lifecycle: SandboxTransitionTargetState::Started,
+            reason_code: SandboxQuarantineReasonCode::ResidentResumeFailed,
             error: None,
         })
         .collect())

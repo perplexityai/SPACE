@@ -8,6 +8,11 @@ use futures_util::{StreamExt, stream};
 use pplx_space_sandbox_model::SandboxQuarantineReasonCode;
 
 const RESIDENT_SETUP_TIMEOUT: Duration = Duration::from_secs(11);
+/// Default-off switch gating periodic recovery of `resident_resume_failed`
+/// quarantines in `sbx-mgr`.
+pub(super) const RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED_ENV: &str =
+    "SPACE_SBXMGR_RESIDENT_RESUME_QUARANTINE_RECOVERY_ENABLED";
+
 const ATTESTED_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SandboxManagerService {
@@ -73,6 +78,53 @@ impl SandboxManagerService {
         .await
     }
 
+    pub(super) async fn prepare_resident_resume_quarantine_recovery(
+        &self,
+        row: &SandboxRow,
+    ) -> Result<(), Status> {
+        let mut client = tokio::time::timeout(
+            ATTESTED_SETUP_TIMEOUT,
+            self.connect_spaced_host_with_policy(row, SpacedEndpointProofPolicy::ValidateOnly),
+        )
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded("resident resume quarantine attestation timed out")
+        })??;
+
+        // Require guest readiness and host/guest contract compatibility on the
+        // attested sidecar before clearing quarantine, matching normal resume.
+        super::activation_support::wait_ready_on_spaced_host_client(
+            &client,
+            ATTESTED_SETUP_TIMEOUT,
+            "resident_resume_quarantine_recovery",
+        )
+        .await?;
+
+        if !row.process_env.is_empty() {
+            tokio::time::timeout(ATTESTED_SETUP_TIMEOUT, client.configure(&row.process_env))
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded(
+                        "resident resume quarantine environment setup timed out",
+                    )
+                })??;
+        }
+
+        match tokio::time::timeout(RESUME_CLOCK_SYNC_TIMEOUT, client.synchronize_clock()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                sandbox_id = %row.id,
+                status_code = ?error.code(),
+                "resident resume quarantine clock synchronization failed"
+            ),
+            Err(_) => tracing::warn!(
+                sandbox_id = %row.id,
+                "resident resume quarantine clock synchronization timed out"
+            ),
+        }
+        Ok(())
+    }
+
     /// Discovery already bounds this batch. Cancellation stops admission, never
     /// drops an owned mutation; an error in one row must not cancel its peers.
     pub(super) async fn recover_periodic_resident_operations(
@@ -110,6 +162,34 @@ impl SandboxManagerService {
                         }, admission).await,
                     Ok(None) => {},
                     Err(error) => tracing::warn!(sandbox_id = %row.id, error = %error.into_status(), "runtime exit recovery deferred; next inventory pass retries"),
+                }
+                return;
+            }
+            if row.state.is_unowned(SandboxState::Quarantined) {
+                if !self.resident_resume_quarantine_recovery_enabled {
+                    return;
+                }
+                let prepare_row = row.clone();
+                if let Err(error) = self
+                    .recover_resident_resume_failed_quarantine_with_probe(
+                        row,
+                        |id| async move {
+                            observe_vm_state(
+                                &id,
+                                "periodic resident resume quarantine recovery",
+                                &self.node_manager,
+                            )
+                            .await
+                        },
+                        || self.prepare_resident_resume_quarantine_recovery(&prepare_row),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        sandbox_id = %prepare_row.id,
+                        %error,
+                        "periodic resident resume quarantine recovery failed; will retry"
+                    );
                 }
                 return;
             }
@@ -294,6 +374,128 @@ impl SandboxManagerService {
             previous_state: row.state,
             outcome: if changed {
                 StartupRecoveryOutcome::State(target)
+            } else {
+                StartupRecoveryOutcome::Deferred
+            },
+        })
+    }
+
+    /// Reconcile a `resident_resume_failed` quarantine back to `Started` only
+    /// when both stable `VmState::Running` and an attested resident endpoint
+    /// confirm the same live execution under the wake and cleanup locks.
+    ///
+    /// Any missing evidence, non-running VM state, stale witness, competing
+    /// cleanup/restore, or unrelated quarantine refuses without mutating the
+    /// row (no replacement, reset, or rollback).
+    pub(super) async fn recover_resident_resume_failed_quarantine_with_probe<
+        Probe,
+        ProbeFuture,
+        Prepare,
+        PrepareFuture,
+    >(
+        &self,
+        row: SandboxRow,
+        probe: Probe,
+        prepare_resume: Prepare,
+    ) -> Result<StartupRecoveryRecord, StartupRecoveryError>
+    where
+        Probe: FnMut(SandboxId) -> ProbeFuture,
+        ProbeFuture: std::future::Future<Output = VmStateObservation>,
+        Prepare: FnOnce() -> PrepareFuture,
+        PrepareFuture: std::future::Future<Output = Result<(), Status>>,
+    {
+        if !row.state.is_unowned(SandboxState::Quarantined) {
+            return Err(crate::db::Error::invalid_query().into());
+        }
+        let deferred = |row: SandboxRow| {
+            Ok(StartupRecoveryRecord {
+                id: row.id,
+                previous_state: row.state,
+                outcome: StartupRecoveryOutcome::Deferred,
+            })
+        };
+        let wake_lock = self.auto_lifecycle.wake_lock(&row.id);
+        let Ok(_wake) = wake_lock.try_lock() else {
+            return deferred(row);
+        };
+        let CleanupLockTryResult::Acquired(_cleanup) = self.try_cleanup_fence(&row.id) else {
+            return deferred(row);
+        };
+        if !row.has_runtime_fields()
+            || row.pool_template.is_some()
+            || row.space_api_route_identity.execution_generation.is_none()
+        {
+            return deferred(row);
+        }
+        let Ok(id) = row.id.parse::<SandboxId>() else {
+            return deferred(row);
+        };
+        {
+            let db = self.startup_recovery_db()?;
+            if !crate::db::startup_resident_witness_current(&db, &row)? {
+                return deferred(row);
+            }
+            if !crate::db::read::sandbox_view(&db, &row.id)
+                .quarantine()
+                .is_resident_resume_failed()?
+            {
+                return deferred(row);
+            }
+        }
+        use crate::runtime_reconciliation::observe_stable_resident_state;
+        use pplx_space_node_runtime_core::vm_state::VmState;
+        if !matches!(
+            observe_stable_resident_state(id, probe).await,
+            Ok(VmState::Running)
+        ) {
+            return deferred(row);
+        }
+        {
+            let db = self.startup_recovery_db()?;
+            if !crate::db::startup_resident_witness_current(&db, &row)? {
+                return deferred(row);
+            }
+        }
+        match tokio::time::timeout(RESIDENT_SETUP_TIMEOUT, prepare_resume()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    sandbox_id = %row.id,
+                    status_code = ?error.code(),
+                    "refusing resident-resume-failed quarantine recovery: attested guest setup failed"
+                );
+                return deferred(row);
+            }
+            Err(_) => {
+                tracing::debug!(
+                    sandbox_id = %row.id,
+                    "refusing resident-resume-failed quarantine recovery: attested guest setup timed out"
+                );
+                return deferred(row);
+            }
+        }
+        let recovered = {
+            let db = self.startup_recovery_db()?;
+            crate::db::recover_resident_resume_failed_quarantine(&db, &row)?
+        };
+        if recovered {
+            self.watchdog.record_lifecycle_edge(&row.id).await;
+            if row.snapshots_enabled && row.pool_template.is_none() {
+                self.snapshot_scheduler
+                    .add_sandbox(row.id.clone(), row.template.clone())
+                    .await;
+            }
+            mark_sandbox_dirty(&self.db, &row.id);
+            tracing::info!(
+                sandbox_id = %row.id,
+                "recovered resident-resume-failed quarantine from attested running runtime"
+            );
+        }
+        Ok(StartupRecoveryRecord {
+            id: row.id,
+            previous_state: row.state,
+            outcome: if recovered {
+                StartupRecoveryOutcome::State(SandboxState::Started)
             } else {
                 StartupRecoveryOutcome::Deferred
             },

@@ -889,7 +889,7 @@ pub fn mark_restore_succeeded(
     Ok(changed == 1)
 }
 
-fn arm_auto_lifecycle_after_activation(conn: &Connection, id: &str) -> Result<()> {
+pub(crate) fn arm_auto_lifecycle_after_activation(conn: &Connection, id: &str) -> Result<()> {
     let sandbox = get_sandbox(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let mut runtime_state = sandbox.auto_lifecycle_state;
     crate::auto_lifecycle::arm_inactivity_conditions(
