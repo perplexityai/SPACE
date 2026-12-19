@@ -21,7 +21,8 @@ use super::SandboxManagerService;
 // Cleanup storage/attempts have their own bounded semaphores and must still
 // make progress when foreground requests are waiting for their completion.
 pub(super) const MAX_ACTIVE_STATE_WRITERS: usize = 256;
-const RESERVED_TEARDOWN_WRITERS: usize = 16;
+pub(super) const RESERVED_TEARDOWN_WRITERS: usize = 16;
+pub(super) const RESERVED_STOP_KILL_WRITERS: usize = 8;
 
 pub(crate) struct CriticalTaskGuard {
     name: &'static str,
@@ -530,15 +531,20 @@ fn try_acquire_state_writer(
     // restart handoff still refuses it, and waits for it: it counts in
     // `active`.
     let seal_row_write = method == "DrainNode";
-    let teardown = matches!(
+    let stop_or_kill = matches!(
         method,
-        "/space.sandbox.manager.v1.SandboxManager/Delete"
-            | "/space.sandbox.manager.v1.SandboxManager/Stop"
+        "/space.sandbox.manager.v1.SandboxManager/Stop"
             | "/space.sandbox.manager.v1.SandboxManager/Kill"
     );
+    let teardown = stop_or_kill || method == "/space.sandbox.manager.v1.SandboxManager/Delete";
     let capacity = MAX_ACTIVE_STATE_WRITERS
         + if teardown {
             RESERVED_TEARDOWN_WRITERS
+        } else {
+            0
+        }
+        + if stop_or_kill {
+            RESERVED_STOP_KILL_WRITERS
         } else {
             0
         };

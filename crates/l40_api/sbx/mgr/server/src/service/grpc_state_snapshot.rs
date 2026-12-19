@@ -625,10 +625,10 @@ impl SandboxManagerService {
                 }
                 DiscardSupport::CheckDiskRequired => {
                     let probe = self
-                        .probe_restore_upgrade_backup_bounded(single_id, ())
+                        .probe_restore_upgrade_backup_bounded(single_id)
                         .await
                         .map_err(|error| error.message().to_string())
-                        .and_then(|((), res)| res);
+                        .and_then(|res| res);
                     match probe {
                         Ok(has_backup) => has_backup,
                         Err(error) => {

@@ -18,9 +18,21 @@ pub(super) const ARTIFACT_IO_CONCURRENCY: usize = 2;
 /// Separate budget for lightweight snapshot-directory metadata probes so bulk
 /// artifact copies or removals cannot block retention checks or teardown.
 pub(super) const SNAPSHOT_PROBE_IO_CONCURRENCY: usize = 8;
-const SNAPSHOT_PROBE_PERMIT_WAIT: Duration = Duration::from_secs(5);
+/// End-to-end budget (permit wait + blocking scan) for snapshot metadata
+/// probes, strictly below Kubernetes's 2s node-delete admission wait.
+pub(super) const SNAPSHOT_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl SandboxManagerService {
+    #[cfg(test)]
+    fn wait_snapshot_probe_stall(&self) {
+        if let Some(tok) = self.snapshot_probe_stall.lock().unwrap().clone() {
+            tokio::runtime::Handle::current().block_on(tok.cancelled());
+        }
+    }
+
+    #[cfg(not(test))]
+    fn wait_snapshot_probe_stall(&self) {}
+
     pub(super) async fn blocking_artifact_io<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Self) -> Result<T, Status> + Send + 'static,
@@ -33,59 +45,67 @@ impl SandboxManagerService {
         &self,
         operation: impl FnOnce(&Self) -> Result<T, Status> + Send + 'static,
     ) -> Result<T, Status> {
-        self.run_blocking_io(Arc::clone(&self.snapshot_probe_io), operation)
-            .await
+        tokio::time::timeout(
+            SNAPSHOT_PROBE_TIMEOUT,
+            self.run_blocking_io(Arc::clone(&self.snapshot_probe_io), move |service| {
+                service.wait_snapshot_probe_stall();
+                operation(service)
+            }),
+        )
+        .await
+        .map_err(|_| Status::unavailable("snapshot probe timed out; retry"))?
     }
 
-    pub(super) async fn probe_restore_upgrade_backup_bounded<G: Send + 'static>(
+    pub(super) async fn probe_restore_upgrade_backup_bounded(
         &self,
         sandbox_id: &str,
-        guard: G,
-    ) -> Result<(G, Result<bool, String>), Status> {
-        let permit = match tokio::time::timeout(
-            SNAPSHOT_PROBE_PERMIT_WAIT,
-            Arc::clone(&self.snapshot_probe_io).acquire_owned(),
+    ) -> Result<Result<bool, String>, Status> {
+        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
+        match tokio::time::timeout(
+            SNAPSHOT_PROBE_TIMEOUT,
+            self.run_blocking_io(Arc::clone(&self.snapshot_probe_io), move |service| {
+                service.wait_snapshot_probe_stall();
+                Ok(
+                    super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir).map_err(
+                        |error| {
+                            format!(
+                                "inspect {} for restore-upgrade backups failed: {error}",
+                                snapshots_dir.display()
+                            )
+                        },
+                    ),
+                )
+            }),
         )
         .await
         {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err(Status::unavailable("blocking storage closed")),
-            Err(_) => {
-                return Ok((
-                    guard,
-                    Err("snapshot probe capacity saturated; retry".to_owned()),
-                ));
-            }
-        };
-        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        self.run_blocking_io_with_permit(permit, move |_| {
-            let probe = super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
-                .map_err(|error| {
-                    format!(
-                        "inspect {} for restore-upgrade backups failed: {error}",
-                        snapshots_dir.display()
-                    )
-                });
-            Ok((guard, probe))
-        })
-        .await
+            Ok(Ok(probe)) => Ok(probe),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Ok(Err("snapshot probe timed out; retry".to_owned())),
+        }
     }
 
     /// Non-blocking best-effort probe for legacy suspend-retention `State`
-    /// reads: never waits when probe permits are busy and never fails `State`
-    /// on an unreadable snapshot directory.
+    /// reads: never waits when probe permits are busy, bounds scan execution,
+    /// and never fails `State` on an unreadable or slow snapshot directory.
     pub(super) async fn probe_restore_upgrade_backup_best_effort(&self, sandbox_id: &str) -> bool {
         let Ok(permit) = Arc::clone(&self.snapshot_probe_io).try_acquire_owned() else {
             return false;
         };
         let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        self.run_blocking_io_with_permit(permit, move |_| {
-            Ok(
-                super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
-                    .unwrap_or(false),
-            )
-        })
+        tokio::time::timeout(
+            SNAPSHOT_PROBE_TIMEOUT,
+            self.run_blocking_io_with_permit(permit, move |service| {
+                service.wait_snapshot_probe_stall();
+                Ok(
+                    super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
+                        .unwrap_or(false),
+                )
+            }),
+        )
         .await
+        .ok()
+        .and_then(Result::ok)
         .unwrap_or(false)
     }
 

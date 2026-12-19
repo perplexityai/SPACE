@@ -1209,13 +1209,19 @@ impl SandboxManagerService {
         spec: CleanupAdmissionSpec,
     ) -> Result<CleanupAdmission, CleanupAdmissionError> {
         let id = sandbox_id.to_string();
-        let fence = CleanupLockGuard::new(
+        let is_delete_row =
+            spec.target_state == SandboxState::Deleting && spec.completion.deletes_row();
+        let fence_wait = CleanupLockGuard::new(
             Arc::clone(&self.cleanup_locks),
             id.clone(),
             self.cleanup_lock(&id),
         )
-        .lock_owned()
-        .await;
+        .lock_owned();
+        let fence = if is_delete_row {
+            super::restart_admission::observe_unless_caller_cancelled(&id, fence_wait).await?
+        } else {
+            fence_wait.await
+        };
         // A backup being admitted (`enqueue_artifact_backup`) holds the
         // artifact lock from reading the row until its upload job is
         // persisted, and the discard's upload check sees only a persisted job.
@@ -1239,28 +1245,26 @@ impl SandboxManagerService {
             None
         };
         // Return DB-established refusals under the per-sandbox cleanup fence
-        // before waiting on `artifact_io` for a disk backup probe, so slow
-        // unrelated artifact copies cannot delay typed deferrals past caller
-        // RPC deadlines. Every condition is still re-checked inside the
-        // admission transaction below. Move the guards into the blocking tasks
-        // so caller cancellation cannot release them mid-read or mid-scan.
+        // before probing `snapshots/` on `snapshot_probe_io`, so slow unrelated
+        // I/O cannot delay typed deferrals past caller RPC deadlines. Pre-admission
+        // waits observe `CALLER_CANCELLED` so a timed-out Delete drops its fence
+        // and never commits after its caller gives up; every condition is still
+        // re-checked inside the admission transaction below.
         enum DeleteProbePlan {
-            ProbeDisk,
+            ProbeDisk { db_safe: bool },
             SkipProbe,
             Refuse(CleanupAdmissionError),
         }
-        let (fence, artifact_guard, restore_upgrade_backup_probe) = if spec.target_state
-            == SandboxState::Deleting
-            && spec.completion.deletes_row()
-        {
+        let restore_upgrade_backup_probe = if is_delete_row {
             let precheck_id = id.clone();
             let precheck_template = spec.template_filter.clone();
             let precheck_require_owner = spec.require_template_owner;
             let precheck_discard = spec.discard_retained_filesystem;
             let check_erase_safety =
                 spec.mode.observed_state().is_none() && spec.mode.observed_activation().is_none();
-            let (fence, artifact_guard, plan) = self
-                .storage(move |db| {
+            let plan = super::restart_admission::observe_unless_caller_cancelled(
+                &id,
+                self.storage(move |db| {
                     let plan = match crate::db::read::sandbox_view(db, &precheck_id)
                         .cleanup_episode()
                         .strict()
@@ -1287,7 +1291,7 @@ impl SandboxManagerService {
                             {
                                 DeleteProbePlan::Refuse(status.into())
                             } else if !check_erase_safety {
-                                DeleteProbePlan::ProbeDisk
+                                DeleteProbePlan::ProbeDisk { db_safe: false }
                             } else {
                                 match crate::db::read::sandbox(db, &precheck_id) {
                                     Ok(Some(row)) => match (precheck_discard, row.erase_safety()) {
@@ -1315,36 +1319,58 @@ impl SandboxManagerService {
                                             | crate::db::SandboxEraseSafety::SuspendPublicationPending,
                                         ) => DeleteProbePlan::SkipProbe,
                                         (_, crate::db::SandboxEraseSafety::Safe) => {
-                                            DeleteProbePlan::ProbeDisk
+                                            DeleteProbePlan::ProbeDisk { db_safe: true }
                                         }
                                     },
                                     Ok(None) if precheck_discard => DeleteProbePlan::SkipProbe,
-                                    Ok(None) | Err(_) => DeleteProbePlan::ProbeDisk,
+                                    Ok(None) => DeleteProbePlan::ProbeDisk { db_safe: true },
+                                    Err(_) => DeleteProbePlan::ProbeDisk { db_safe: false },
                                 }
                             }
                         }
-                        Err(_) => DeleteProbePlan::ProbeDisk,
+                        Err(_) => DeleteProbePlan::ProbeDisk { db_safe: false },
                     };
-                    Ok((fence, artifact_guard, plan))
-                })
-                .await?;
+                    Ok(plan)
+                }),
+            )
+            .await??;
             match plan {
                 DeleteProbePlan::Refuse(error) => return Err(error),
-                DeleteProbePlan::SkipProbe => (fence, artifact_guard, Ok(false)),
-                DeleteProbePlan::ProbeDisk => {
-                    let ((fence, artifact_guard), probe) = self
-                        .probe_restore_upgrade_backup_bounded(&id, (fence, artifact_guard))
-                        .await?;
-                    (fence, artifact_guard, probe)
+                DeleteProbePlan::SkipProbe => Ok(false),
+                DeleteProbePlan::ProbeDisk { db_safe } => {
+                    let probe = super::restart_admission::observe_unless_caller_cancelled(
+                        &id,
+                        self.probe_restore_upgrade_backup_bounded(&id),
+                    )
+                    .await??;
+                    if db_safe && !spec.discard_retained_filesystem && !matches!(probe, Ok(false)) {
+                        return Err(CleanupAdmissionError::retained_probe(sandbox_id, &probe));
+                    }
+                    if db_safe
+                        && spec.discard_retained_filesystem
+                        && let Err(detail) = &probe
+                    {
+                        tracing::warn!(sandbox_id = %sandbox_id, %detail, "restore-upgrade backup probe failed during discard admission");
+                        return Err(CleanupAdmissionError::Status(Status::unavailable(format!(
+                            "sandbox {sandbox_id} cannot verify whether a restore-upgrade backup is retained on disk"
+                        ))));
+                    }
+                    probe
                 }
             }
         } else {
-            (fence, artifact_guard, Ok(false))
+            Ok(false)
         };
-        let permit = Arc::clone(&self.cleanup_io)
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("cleanup storage closed"))?;
+        let permit = if is_delete_row {
+            super::restart_admission::observe_unless_caller_cancelled(
+                &id,
+                Arc::clone(&self.cleanup_io).acquire_owned(),
+            )
+            .await?
+        } else {
+            Arc::clone(&self.cleanup_io).acquire_owned().await
+        }
+        .map_err(|_| Status::unavailable("cleanup storage closed"))?;
         let service = self.clone();
         // The caller's span, so the admission's events and the cleanup job it
         // persists belong to the caller's trace, as `run_blocking_io`'s do.
@@ -3275,11 +3301,8 @@ impl SandboxManagerService {
         // the DB lock, then apply row precedence (`SuspendPublicationPending`
         // before `RetainedFilesystemOnlyCopy`) inside the lock.
         let restore_upgrade_backup_probe: Result<bool, String> = if !request.keep_filesystem {
-            match self
-                .probe_restore_upgrade_backup_bounded(sandbox_id, ())
-                .await
-            {
-                Ok(((), probe)) => probe,
+            match self.probe_restore_upgrade_backup_bounded(sandbox_id).await {
+                Ok(probe) => probe,
                 Err(error) => Err(format!(
                     "schedule restore-upgrade backup scan during unpersisted cleanup failed: {}",
                     error.message()

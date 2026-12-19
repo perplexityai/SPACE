@@ -292,6 +292,9 @@ pub struct SandboxManagerService {
     cleanup_target_streams: Arc<tokio::sync::Semaphore>,
     artifact_io: Arc<tokio::sync::Semaphore>,
     snapshot_probe_io: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    pub(in crate::service) snapshot_probe_stall:
+        Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
     cleanup_executor: Arc<cleanup_executor::CleanupExecutor>,
     /// Node-wide cap on legacy quarantine-recovery orphan restores. These run
     /// outside the serial inventory reconciler, but retain the old path's
@@ -1807,6 +1810,8 @@ impl SandboxManagerService {
             snapshot_probe_io: Arc::new(tokio::sync::Semaphore::new(
                 storage::SNAPSHOT_PROBE_IO_CONCURRENCY,
             )),
+            #[cfg(test)]
+            snapshot_probe_stall: Arc::default(),
             cleanup_executor: Arc::new(cleanup_executor::CleanupExecutor::default()),
             quarantine_recovery_restore_sem: Arc::new(tokio::sync::Semaphore::new(
                 recovery::QUARANTINE_RECOVERY_ORPHAN_RESTORE_PERMITS,

@@ -1152,20 +1152,19 @@ pub(super) fn codec_from_local_sidecar(sandbox: &crate::db::SandboxRow) -> &'sta
 }
 
 impl SandboxManagerService {
-    /// Check `snapshots_dir` on the dedicated snapshot-probe budget while keeping
-    /// `guard` alive across cancellation; fail closed on either a retained
-    /// restore-upgrade backup or an unreadable snapshot directory.
-    pub(super) async fn refuse_if_unretired_restore_upgrade_backup<G: Send + 'static>(
+    /// Check `snapshots_dir` on the bounded snapshot-probe pool; fail closed on
+    /// a retained restore-upgrade backup, probe timeout, or unreadable dir.
+    pub(super) async fn refuse_if_unretired_restore_upgrade_backup(
         &self,
         canonical_id: &str,
         snapshots_dir: std::path::PathBuf,
-        guard: G,
         context: &str,
-    ) -> Result<G, crate::snapshot_restore::RestoreError> {
-        let (guard, backup_probe) = self
+    ) -> Result<(), crate::snapshot_restore::RestoreError> {
+        let backup_probe = self
             .blocking_snapshot_probe_io(move |_| {
-                let res = super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir);
-                Ok((guard, res))
+                Ok(super::eviction::has_unretired_restore_upgrade_backup(
+                    &snapshots_dir,
+                ))
             })
             .await
             .map_err(|error| {
@@ -1183,7 +1182,7 @@ impl SandboxManagerService {
                 "refusing {context} for sandbox {canonical_id} while an unretired restore-upgrade backup exists"
             )));
         }
-        Ok(guard)
+        Ok(())
     }
 
     fn ensure_quarantine_recovery_claim_current(
@@ -1511,16 +1510,12 @@ impl SandboxManagerService {
                     )));
                 }
                 let snapshots_dir = self.cache_root().join(&canonical_id).join("snapshots");
-                // Keep the staging lock alive across the blocking scan even if
-                // this recovery task is cancelled mid-walk.
-                _staging_guard = self
-                    .refuse_if_unretired_restore_upgrade_backup(
-                        &canonical_id,
-                        snapshots_dir,
-                        _staging_guard.take(),
-                        "orphan residue removal",
-                    )
-                    .await?;
+                self.refuse_if_unretired_restore_upgrade_backup(
+                    &canonical_id,
+                    snapshots_dir,
+                    "orphan residue removal",
+                )
+                .await?;
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
                     // This is intentionally whole-sandbox disposal, not partial
@@ -1669,14 +1664,12 @@ impl SandboxManagerService {
                     // restore-upgrade backup (or unreadable `snapshots/`);
                     // canonical reclamation still re-checks under both fences
                     // before exchanging.
-                    _staging_guard = self
-                        .refuse_if_unretired_restore_upgrade_backup(
-                            &canonical_id,
-                            self.cache_root().join(&canonical_id).join("snapshots"),
-                            _staging_guard.take(),
-                            "canonical-root reclamation",
-                        )
-                        .await?;
+                    self.refuse_if_unretired_restore_upgrade_backup(
+                        &canonical_id,
+                        self.cache_root().join(&canonical_id).join("snapshots"),
+                        "canonical-root reclamation",
+                    )
+                    .await?;
                     tracing::info!(
                         sandbox_id = %canonical_id,
                         "staging the authoritative restore source before fenced canonical-root reclamation"
@@ -2187,15 +2180,12 @@ impl SandboxManagerService {
             // verification and the destructive exchange; a missing directory
             // yields `Ok(false)` and preserves `AlreadyVacant`.
             let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
-            let (cleanup_fence, returned_staging_guard) = self
-                .refuse_if_unretired_restore_upgrade_backup(
-                    &canonical_id,
-                    std::path::PathBuf::from(&canonical_dir).join("snapshots"),
-                    (cleanup_fence, _staging_guard.take()),
-                    "canonical-root reclamation",
-                )
-                .await?;
-            _staging_guard = returned_staging_guard;
+            self.refuse_if_unretired_restore_upgrade_backup(
+                &canonical_id,
+                std::path::PathBuf::from(&canonical_dir).join("snapshots"),
+                "canonical-root reclamation",
+            )
+            .await?;
 
             let attempt_is_current = {
                 let db = self.db_conn().map_err(|_| {
