@@ -615,12 +615,12 @@ fn incremental_parent_uuid_at(
     if digest.finalize() != u32::from_le_bytes([s0, s1, s2, s3]) {
         return Err(invalid("send stream's first command fails its CRC"));
     }
-    if cmd == SUBVOL_COMMAND {
-        return Ok(None);
-    }
     let attributes = attributes(&payload).ok_or_else(|| {
         invalid("send stream's first command carries a malformed or repeated attribute")
     })?;
+    if cmd == SUBVOL_COMMAND {
+        return Ok(None);
+    }
     match attribute(&attributes, CLONE_UUID_ATTR) {
         Some(value) => uuid::Uuid::from_slice(value)
             .map(Some)

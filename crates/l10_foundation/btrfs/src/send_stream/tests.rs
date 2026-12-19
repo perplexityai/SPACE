@@ -310,6 +310,19 @@ fn an_incremental_stream_names_its_parent_s_received_uuid() {
     incremental_parent_uuid(&std::fs::File::open(unnamed.path()).unwrap()).unwrap_err();
     let other = stream_starting_with(3, &[(15, b"file")]);
     incremental_parent_uuid(&std::fs::File::open(other.path()).unwrap()).unwrap_err();
+    // A SUBVOL names no parent, but its attributes must still be well formed.
+    let full = stream_starting_with(SUBVOL_COMMAND, &[(15, b"subvol"), (1, &[1; 16])]);
+    assert_eq!(
+        incremental_parent_uuid(&std::fs::File::open(full.path()).unwrap()).unwrap(),
+        None
+    );
+    let malformed = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        malformed.path(),
+        stream_of_payloads(&[(SUBVOL_COMMAND, &[0])]),
+    )
+    .unwrap();
+    incremental_parent_uuid(&std::fs::File::open(malformed.path()).unwrap()).unwrap_err();
     // A first command that fails its CRC names nothing.
     let mut corrupted = std::fs::read(incremental.path()).unwrap();
     corrupted[STREAM_HEADER + COMMAND_HEADER] ^= 1;
