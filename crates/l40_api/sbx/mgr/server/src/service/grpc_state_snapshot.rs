@@ -548,6 +548,10 @@ impl SandboxManagerService {
         request: Request<StateRequest>,
     ) -> Result<Response<StateResponse>, Status> {
         self.authorize_peer(&request, "State", ALLOW_SANDBOX_OBSERVER)?;
+        let inspect_retained_restore_upgrade_backup =
+            pplx_space_sbx_mgr_client::requests_retained_restore_upgrade_backup_inspection(
+                request.metadata(),
+            );
         let sandbox_ids = canonical_batched_sandbox_ids(&request.get_ref().sandbox_ids)?;
         if sandbox_ids.is_empty() {
             return Err(Status::invalid_argument("sandbox_ids is required"));
@@ -568,36 +572,57 @@ impl SandboxManagerService {
             response.missing_ids.extend(batch.missing_ids);
         }
         let mut grpc_response = crate::inventory_budget::response(response)?;
-        if let [single_id] = sandbox_ids.as_slice()
+        if inspect_retained_restore_upgrade_backup
+            && let [single_id] = sandbox_ids.as_slice()
             && grpc_response.get_ref().sandboxes.len() == 1
         {
+            enum DiscardSupport {
+                Ineligible,
+                ByReason,
+                CheckDisk,
+            }
             let sandbox_id = single_id.clone();
-            let snapshots_dir = self.cache_root().join(&sandbox_id).join("snapshots");
-            let has_backup = tokio::task::spawn_blocking(move || {
-                super::eviction::unretired_restore_upgrade_backups(&snapshots_dir)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|backups| !backups.is_empty());
-            if has_backup {
-                let publish_pending = self
-                    .storage(move |db| {
-                        Ok(crate::db::read::sandbox(db, &sandbox_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|row| {
-                                row.erase_safety()
-                                    == crate::db::SandboxEraseSafety::SuspendPublicationPending
-                            }))
+            let support = self
+                .storage(move |db| {
+                    let Ok(Some(row)) = crate::db::read::sandbox(db, &sandbox_id) else {
+                        return Ok(DiscardSupport::Ineligible);
+                    };
+                    if row.erase_safety()
+                        == crate::db::SandboxEraseSafety::SuspendPublicationPending
+                    {
+                        return Ok(DiscardSupport::Ineligible);
+                    }
+                    let held_by_restore_upgrade_reason = matches!(
+                        row.state.unowned(),
+                        Some(SandboxState::Quarantined | SandboxState::Failed)
+                    )
+                        && pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(
+                            row.failure_reason.as_deref(),
+                        );
+                    if held_by_restore_upgrade_reason {
+                        Ok(DiscardSupport::ByReason)
+                    } else {
+                        Ok(DiscardSupport::CheckDisk)
+                    }
+                })
+                .await
+                .unwrap_or(DiscardSupport::Ineligible);
+            let mark_retained = match support {
+                DiscardSupport::Ineligible => false,
+                DiscardSupport::ByReason => true,
+                DiscardSupport::CheckDisk => {
+                    let snapshots_dir = self.cache_root().join(single_id).join("snapshots");
+                    tokio::task::spawn_blocking(move || {
+                        super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
                     })
                     .await
-                    .unwrap_or(true);
-                if !publish_pending {
-                    pplx_space_sbx_mgr_client::mark_retained_restore_upgrade_backup(
-                        &mut grpc_response,
-                    );
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false)
                 }
+            };
+            if mark_retained {
+                pplx_space_sbx_mgr_client::mark_retained_restore_upgrade_backup(&mut grpc_response);
             }
         }
         Ok(grpc_response)
