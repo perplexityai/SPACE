@@ -1397,13 +1397,32 @@ impl SandboxManagerService {
                     ))
                 })?
                 .map(|row| (row.state, row.erase_safety()));
+            let snapshots_dir = self.cache_root().join(&sandbox_id_string).join("snapshots");
+            let unretired_restore_upgrade_backups =
+                super::eviction::unretired_restore_upgrade_backups(&snapshots_dir).map_err(
+                    |error| {
+                        Status::unavailable(format!(
+                            "inspect {} for restore-upgrade backups during delete admission failed: {error}",
+                            snapshots_dir.display()
+                        ))
+                    },
+                )?;
+            let has_unretired_restore_upgrade_backup =
+                !unretired_restore_upgrade_backups.is_empty();
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
-                // copy, and it erases nothing else.
-                if !matches!(
+                // copy (including an unretired restore-upgrade backup on disk
+                // when no suspend publication is pending), and it erases
+                // nothing else.
+                let discard_applicable = matches!(
                     erase_safety,
                     Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy))
-                ) {
+                ) || (has_unretired_restore_upgrade_backup
+                    && !matches!(
+                        erase_safety,
+                        Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending))
+                    ));
+                if !discard_applicable {
                     return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
                 }
                 // Nor may it race a capture that can still finish. The window
@@ -1442,7 +1461,18 @@ impl SandboxManagerService {
                             sandbox_id,
                         });
                     }
-                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {}
+                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {
+                        if has_unretired_restore_upgrade_backup {
+                            tracing::warn!(
+                                sandbox_id = %sandbox_id,
+                                backups = ?unretired_restore_upgrade_backups,
+                                "deferring delete: unretired restore-upgrade backup is retained on disk"
+                            );
+                            return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                                sandbox_id,
+                            });
+                        }
+                    }
                 }
             }
         }

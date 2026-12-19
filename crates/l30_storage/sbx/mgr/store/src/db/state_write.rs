@@ -744,6 +744,18 @@ pub fn update_state_from(
     write_state_from(conn, id, edge.from, edge.to)
 }
 
+/// Result of [`restage_rolled_back_full_snapshot_with_execution`].
+///
+/// An already-`suspended` row refreshes its execution binding as an explicit
+/// successful variant (`AlreadySuspended`), while `Refused` always leaves every
+/// row untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackRestageOutcome {
+    Restaged { from: SandboxStatus },
+    AlreadySuspended,
+    Refused(StateWriteOutcome),
+}
+
 /// Restage a full process-snapshot rollback's `stopped` row as `suspended` and
 /// optionally persist the rolled-back checkpoint's execution binding in the
 /// same `IMMEDIATE` transaction, so an interruption before
@@ -753,22 +765,27 @@ pub fn restage_rolled_back_full_snapshot_with_execution(
     conn: &Connection,
     id: &str,
     execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
-) -> Result<StateWriteOutcome> {
+) -> Result<RollbackRestageOutcome> {
     let tx = immediate_transaction(conn)?;
     let outcome = update_state_from(&tx, id, &edges::PROCESS_SNAPSHOT_ROLLBACK_RESTAGE)?;
-    let should_bind = match outcome {
-        StateWriteOutcome::Applied { .. } => true,
+    let restaged = match outcome {
+        StateWriteOutcome::Applied { from } => RollbackRestageOutcome::Restaged { from },
         StateWriteOutcome::Refused {
             found,
             refusal: StateWriteRefusal::FromState,
-        } if found.is_unowned(edges::PROCESS_SNAPSHOT_ROLLBACK_RESTAGE.to()) => true,
-        _ => false,
+        } if found.is_unowned(edges::PROCESS_SNAPSHOT_ROLLBACK_RESTAGE.to()) => {
+            RollbackRestageOutcome::AlreadySuspended
+        }
+        other => {
+            tx.commit()?;
+            return Ok(RollbackRestageOutcome::Refused(other));
+        }
     };
-    if should_bind && let Some(execution) = execution {
+    if let Some(execution) = execution {
         upsert_sandbox_execution_metadata_in_transaction(&tx, id, execution)?;
     }
     tx.commit()?;
-    Ok(outcome)
+    Ok(restaged)
 }
 
 /// [`update_state_from`] over an arbitrary from-set, for tests that sweep
