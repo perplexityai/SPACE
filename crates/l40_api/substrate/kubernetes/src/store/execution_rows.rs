@@ -462,6 +462,40 @@ impl K8sStore {
     pub(crate) async fn note_sealed_refusal(&self, sandbox_id: SandboxId, node_said: &str) -> bool {
         let row =
             pplx_space_sandbox_store::row_reads::home_node_drain(&self.pool, sandbox_id).await;
+        Self::classify_sealed_refusal_row(sandbox_id, node_said, row)
+    }
+
+    /// Same as [`Self::note_sealed_refusal`], reading the expected active
+    /// execution identity (`generation`, `pod_uid`) and the sandbox's home
+    /// node drain state in one Postgres snapshot so placement moving between
+    /// reads cannot classify a replacement node as having an orphaned seal.
+    ///
+    /// Returns `None` when the `(generation, pod_uid)` execution is no longer
+    /// active (stale ownership), or `Some(orphaned)` when it is still active
+    /// `Err` when the drain-state lookup fails.
+    pub(crate) async fn note_sealed_refusal_for_execution(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        pod_uid: Option<&str>,
+        node_said: &str,
+    ) -> Result<Option<bool>, SubstrateError> {
+        let row = pplx_space_sandbox_store::row_reads::home_node_drain_for_active_execution(
+            &self.pool, sandbox_id, generation, pod_uid,
+        )
+        .await
+        .db_context("failed to look up home-node drain state after sealed refusal")?;
+        Ok(row.map(|r| Self::classify_sealed_refusal_row(sandbox_id, node_said, Ok(Some(r)))))
+    }
+
+    fn classify_sealed_refusal_row(
+        sandbox_id: SandboxId,
+        node_said: &str,
+        row: Result<
+            Option<pplx_space_sandbox_store::row_reads::HomeNodeDrain>,
+            pplx_space_postgres_pool::DbError,
+        >,
+    ) -> bool {
         match row {
             Ok(Some((Some(node_id), engine, phase, mode)))
                 if matches!(

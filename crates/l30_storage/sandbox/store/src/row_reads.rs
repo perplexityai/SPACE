@@ -172,5 +172,32 @@ pub async fn home_node_drain(
     .await?)
 }
 
+/// The node `sandbox_id`'s row names (its `active_node_id`, else its
+/// `target_node_id`) and that node's drain columns, read in one snapshot only
+/// when `sandbox_id`'s active Kubernetes execution still has `generation` and
+/// (when `pod_uid` is `Some`) `pod_uid`.
+pub async fn home_node_drain_for_active_execution(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: i64,
+    pod_uid: Option<&str>,
+) -> Result<Option<HomeNodeDrain>, DbError> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT n.id, n.drain_engine, n.drain_phase, n.drain_mode
+               FROM sandbox_k8s_executions e
+               JOIN sandboxes s ON s.id = e.sandbox_id
+               LEFT JOIN nodes n ON n.id = COALESCE(s.active_node_id, s.target_node_id)
+              WHERE e.sandbox_id = $1
+                AND e.active
+                AND e.generation = $2
+                AND ($3::text IS NULL OR NULLIF(BTRIM(e.pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $3)"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(pod_uid)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
 #[cfg(test)]
 mod tests;

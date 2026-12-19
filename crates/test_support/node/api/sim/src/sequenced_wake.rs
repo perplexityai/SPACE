@@ -177,7 +177,7 @@ pub async fn start_sequenced_wake_worker_with_capability(
         dir.path().join("sandboxes"),
         "node-a".to_string(),
     );
-    let worker_service = SimWorkerApiService::new(sim_state);
+    let worker_service = SimWorkerApiService::new(sim_state).with_unregistered_sandboxes_present();
     let received = Arc::default();
     let rejection = Arc::default();
     let service = SequencedWakeWorker {
