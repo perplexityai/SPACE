@@ -143,13 +143,21 @@ impl H {
     }
 }
 
-/// Old (origin/main) vs new (PR 1) reader parity and divergence on persisted
+/// Modeled `origin/main` vs PR 1 reader parity and divergence on persisted
 /// `failure_reason` values, plus quarantine-reason classification.
 #[test]
 fn restore_upgrade_old_vs_new_reader_and_quarantine_reason() {
+    // Freeze the two legacy sentinel literals as origin/main recognized them so
+    // this parity model detects accidental drift in either direction.
     let origin_main_erase_safety = |state: SandboxState, reason: Option<&str>| {
         if matches!(state, SandboxState::Quarantined | SandboxState::Failed)
-            && client::legacy_suspend_evidence_requires_retention(reason)
+            && matches!(
+                reason,
+                Some(
+                    "suspend_publish_failed_no_artifact_runtime_gone"
+                        | "suspend_capture_unresolved"
+                )
+            )
         {
             EraseSafety::RetainedFilesystemOnlyCopy
         } else {
@@ -291,9 +299,29 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
         fs::create_dir_all(bad_dir.join(bad)).unwrap();
     }
     assert!(!has_backup(&bad_dir).unwrap());
+    // Pin the exact producer-format literal so prefix drift breaks this test.
+    let literal_dir = h.cache.join("producer-literal-only");
+    fs::create_dir_all(
+        literal_dir.join("d-operation-restore-upgrade-019a0000-0000-7000-8000-000000000001"),
+    )
+    .unwrap();
+    assert!(has_backup(&literal_dir).unwrap());
     let link = h.cache.join("symlink-snapshots");
     symlink(&snaps, &link).unwrap();
     assert!(!has_backup(&link).unwrap());
+
+    // `State` advertises restore-upgrade retention support so the CLI can prove
+    // server compatibility before sending a discard for this marker.
+    let state_resp = h
+        .svc
+        .state(internal_request(crate::proto::StateRequest {
+            sandbox_ids: vec![h.id.clone()],
+        }))
+        .await
+        .unwrap();
+    assert!(client::response_supports_restore_upgrade_retention(
+        state_resp.metadata()
+    ));
 
     intact(&backup_dir);
     h.del(Some("operator verified recovery")).await.unwrap();
@@ -306,10 +334,12 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
             .any(|r| r.sandbox_id == h.id && !r.keep_filesystem)
     );
 
-    // 3. Failed row with marker (no on-disk backup) keeps retention and user
-    //    snapshot drain hold stays distinct; suspending and missing rows refuse discard.
+    // 3. Failed row with marker (no on-disk backup) keeps retention across Stop
+    //    (cannot clear failure_reason via Failed -> Stopping) and ordinary Delete;
+    //    user snapshot drain hold stays distinct; suspending/missing refuse discard.
     let failed = H::new();
-    failed.seed("failed", Some(&format!("{MARKER}: interrupted")));
+    let failed_reason = format!("{MARKER}: interrupted");
+    failed.seed("failed", Some(&failed_reason));
     assert_eq!(
         failed.row().erase_safety(),
         EraseSafety::RetainedFilesystemOnlyCopy
@@ -318,6 +348,26 @@ async fn restore_upgrade_retention_blocks_eviction_drain_and_ordinary_delete() {
     assert_eq!(
         failed.svc.snapshot_drain_hold(&failed.id).unwrap(),
         Some(SnapshotDrainHold::UnrecordedUserSnapshots)
+    );
+    let stop_err = failed
+        .svc
+        .admit_selected_cleanup(
+            failed.id.parse().unwrap(),
+            db::CleanupCompletion::MarkStopped,
+            true,
+            false,
+            None,
+            false,
+        )
+        .await
+        .err()
+        .expect("Stop should be refused on retained Failed row")
+        .into_status();
+    assert!(is_retained(&stop_err), "{stop_err}");
+    assert_eq!(failed.row().state.to_string(), "failed");
+    assert_eq!(
+        failed.row().failure_reason.as_deref(),
+        Some(failed_reason.as_str())
     );
     assert!(is_retained(&failed.del(None).await.unwrap_err()));
     failed.del(Some("operator-discard")).await.unwrap();

@@ -1386,6 +1386,7 @@ impl SandboxManagerService {
                 .into());
             }
         }
+        let mut cached_current_status = None;
         if target_state == SandboxState::Deleting && completion.deletes_row() {
             let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
                 .map_err(|error| {
@@ -1449,6 +1450,44 @@ impl SandboxManagerService {
                         ));
                     }
                     Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {}
+                }
+            }
+        } else if target_state == SandboxState::Stopping {
+            let status = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                .current_status()
+                .map_err(|error| {
+                    Status::internal(format!(
+                        "inspect sandbox status during stop admission failed: {error}"
+                    ))
+                })?
+                .and_then(Result::ok);
+            cached_current_status = Some(status);
+            if status.is_some_and(|status| {
+                matches!(
+                    status.unowned(),
+                    Some(SandboxState::Failed | SandboxState::Quarantined)
+                )
+            }) {
+                let retained = crate::db::read::sandbox(&transaction, &sandbox_id_string)
+                    .map_err(|error| {
+                        Status::internal(format!(
+                            "inspect retained filesystem during stop admission failed: {error}"
+                        ))
+                    })?
+                    .filter(|row| {
+                        row.erase_safety()
+                            == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+                    })
+                    .map(|row| row.failure_reason);
+                if let Some(reason) = retained {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        "refusing stop: retained filesystem may be the only copy"
+                    );
+                    return Err(CleanupAdmissionError::retained_row(
+                        sandbox_id,
+                        reason.as_deref(),
+                    ));
                 }
             }
         }
@@ -1593,13 +1632,15 @@ impl SandboxManagerService {
         } else {
             None
         };
-        let guest_flush = guest_flush.for_superseded_state(
-            crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+        let superseded_state = match cached_current_status {
+            Some(status) => status,
+            None => crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .current_status()
                 .ok()
                 .flatten()
                 .and_then(Result::ok),
-        );
+        };
+        let guest_flush = guest_flush.for_superseded_state(superseded_state);
         match crate::db::update_state_superseding_activation_in_transaction(
             &transaction,
             &sandbox_id_string,

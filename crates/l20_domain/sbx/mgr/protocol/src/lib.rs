@@ -191,6 +191,22 @@ pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
 /// eviction refuse the row until an operator explicitly discards it.
 pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_backup";
 
+/// Response header on `State` advertising that this sandbox-manager recognizes
+/// [`RESTORE_UPGRADE_RETAINED_BACKUP`] in erase-safety and discard admission.
+/// Absent on older managers, including pre-discard servers that ignore
+/// `DeleteRequest.discard_retained_filesystem_reason` and run an ordinary
+/// delete (which refuses only the two legacy suspend sentinels).
+pub const RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA: &str =
+    "x-space-restore-upgrade-retention-supported";
+
+pub fn response_supports_restore_upgrade_retention(
+    metadata: &tonic::metadata::MetadataMap,
+) -> bool {
+    metadata
+        .get(RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
 /// Whether `failure_reason` matches one of the two legacy exact suspend
 /// sentinels. Used by store quarantine classification so only suspend
 /// capture/publish failures receive `SuspendSnapshotPublicationFailed`.

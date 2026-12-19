@@ -274,7 +274,7 @@ pub(in crate::service) fn inspect_eviction_snapshots(
     let mut unrecorded = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         if is_restore_upgrade_backup_name(&name) {
@@ -665,49 +665,46 @@ impl SandboxManagerService {
         result
     }
 
-    /// Inspect `sandbox_id`'s canonical `snapshots/` directory for an unretired
-    /// restore-upgrade backup and, when `check_unrecorded` is `true`, user
-    /// snapshots missing from the artifact registry. Eviction lists inline so
-    /// the claim's SQLite write stays in the same poll.
-    fn inspect_snapshot_blockers(
+    fn recorded_named_snapshots(
         &self,
         sandbox_id: &str,
-        check_unrecorded: bool,
-    ) -> Result<(Option<String>, Vec<String>), Status> {
-        let recorded = if check_unrecorded {
-            let db = self.db_conn()?;
-            let names: std::collections::HashSet<String> =
-                crate::db::read::sandbox_view(&db, sandbox_id)
-                    .artifacts()
-                    .named()
-                    .map_err(|error| {
-                        Status::unavailable(format!(
-                            "couldn't read sandbox {sandbox_id}'s named snapshots: {error}"
-                        ))
-                    })?
-                    .into_iter()
-                    .map(|publication| publication.snapshot_name.to_string())
-                    .collect();
-            Some(names)
-        } else {
-            None
-        };
-        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-        inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref()).map_err(|error| {
-            Status::unavailable(format!(
-                "couldn't list {}: {error}",
-                snapshots_dir.display()
-            ))
-        })
+    ) -> Result<std::collections::HashSet<String>, Status> {
+        let db = self.db_conn()?;
+        Ok(crate::db::read::sandbox_view(&db, sandbox_id)
+            .artifacts()
+            .named()
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't read sandbox {sandbox_id}'s named snapshots: {error}"
+                ))
+            })?
+            .into_iter()
+            .map(|publication| publication.snapshot_name.to_string())
+            .collect())
     }
 
-    fn refuse_eviction_snapshot_blockers(
+    /// Inspect `sandbox_id`'s canonical `snapshots/` directory for an unretired
+    /// restore-upgrade backup and, when `check_unrecorded` is `true`, user
+    /// snapshots missing from the artifact registry.
+    fn refuse_eviction_snapshot_blockers_blocking(
         &self,
         sandbox_id: &str,
         check_unrecorded: bool,
         row_retains_filesystem: bool,
     ) -> Result<(), Status> {
-        let (backup, unrecorded) = self.inspect_snapshot_blockers(sandbox_id, check_unrecorded)?;
+        let recorded = if check_unrecorded {
+            Some(self.recorded_named_snapshots(sandbox_id)?)
+        } else {
+            None
+        };
+        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
+        let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, recorded.as_ref())
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't list {}: {error}",
+                    snapshots_dir.display()
+                ))
+            })?;
         if let Some(backup) = backup {
             tracing::warn!(
                 sandbox_id,
@@ -735,13 +732,22 @@ impl SandboxManagerService {
     }
 
     /// Snapshot-directory hold checked under the artifact lock by node drain
-    /// preview and live drain confirmation, keeping an internal unretired
-    /// restore-upgrade backup distinct from unrecorded user snapshots.
+    /// preview and live drain confirmation (both already running on blocking
+    /// threads), keeping an internal unretired restore-upgrade backup distinct
+    /// from unrecorded user snapshots.
     pub(super) fn snapshot_drain_hold(
         &self,
         sandbox_id: &str,
     ) -> Result<Option<SnapshotDrainHold>, Status> {
-        let (backup, unrecorded) = self.inspect_snapshot_blockers(sandbox_id, true)?;
+        let recorded = self.recorded_named_snapshots(sandbox_id)?;
+        let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
+        let (backup, unrecorded) = inspect_eviction_snapshots(&snapshots_dir, Some(&recorded))
+            .map_err(|error| {
+                Status::unavailable(format!(
+                    "couldn't list {}: {error}",
+                    snapshots_dir.display()
+                ))
+            })?;
         if backup.is_some() {
             Ok(Some(SnapshotDrainHold::RetainedRestoreUpgradeBackup))
         } else if !unrecorded.is_empty() {
@@ -829,16 +835,33 @@ impl SandboxManagerService {
         // Under the artifact lock, which every writer of a named snapshot
         // holds, a user snapshot without a row can't appear before the claim.
         // Every eviction claim also checks the sandbox's canonical `snapshots/`
-        // directory for an unretired restore-upgrade backup.
+        // directory for an unretired restore-upgrade backup on Tokio's blocking
+        // pool, carrying the drain state writer and locks so Tokio workers
+        // never block on filesystem I/O and cancellation cannot drop guards
+        // mid-scan.
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
         );
-        self.refuse_eviction_snapshot_blockers(
-            sandbox_id,
-            check_unrecorded,
-            row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
-        )?;
+        let row_retains_filesystem =
+            row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy;
+        let writer = super::drain::inherited_state_writer(&self.drain_state);
+        let service = self.clone();
+        let span = tracing::Span::current();
+        let sandbox_id_owned = sandbox_id.to_owned();
+        let (fence, staging_guard, artifact_guard) = tokio::task::spawn_blocking(move || {
+            span.in_scope(move || {
+                let _writer = writer;
+                service.refuse_eviction_snapshot_blockers_blocking(
+                    &sandbox_id_owned,
+                    check_unrecorded,
+                    row_retains_filesystem,
+                )?;
+                Ok::<_, Status>((fence, staging_guard, artifact_guard))
+            })
+        })
+        .await
+        .map_err(|error| Status::internal(format!("eviction snapshot scan task: {error}")))??;
         #[cfg(test)]
         if artifact_guard.is_some() {
             crate::auto_lifecycle::AutoLifecycleCoordinator::rendezvous(
