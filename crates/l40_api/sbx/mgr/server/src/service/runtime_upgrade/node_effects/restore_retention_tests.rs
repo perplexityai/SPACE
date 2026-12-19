@@ -752,18 +752,37 @@ async fn eviction_and_drain_fence_displaced_restore_backups() {
     assert_eq!(legacy_report.blocked.len(), 1);
 
     // 4. Malformed rowless scope row fails closed in strict scan, live drain,
-    // and full preview.
+    // and full preview, and prevents an otherwise-finished row from being
+    // reported as evacuated when the staging scan fails.
     fs::remove_dir_all(&staged).unwrap();
-    h.svc
-        .db_conn()
-        .unwrap()
-        .execute(
+    let other_id = SandboxId::new().to_string();
+    let other_artifact = LocalArtifactId::new();
+    let other_snap = h.cache.join(&other_id).join("snapshot");
+    fs::create_dir_all(&other_snap).unwrap();
+    {
+        let conn = h.svc.db_conn().unwrap();
+        db::fixture::insert_test_sandbox(&conn, &other_id, SandboxState::Suspended);
+        db::adopt_suspended_local_artifact(
+            &conn,
+            &other_id,
+            other_artifact,
+            &other_snap.to_string_lossy(),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE local_artifacts SET backup_completed_at = '2026-12-18T12:00:00Z' \
+             WHERE local_artifact_id = ?1",
+            [&other_artifact.to_string()],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO sandbox_restore_transfer_scopes \
              (sandbox_id, transfer_scope_id, staging_dir, created_at) \
              VALUES (?1, 'not-a-uuid', ?2, '2026-01-01T00:00:00Z')",
             db::fixture::params![&h.id, &staging_dir],
         )
         .unwrap();
+    }
     db::scan::rowless_restore_scopes(
         &h.svc.db_conn().unwrap(),
         db::scan::RowlessRestoreScopes::AllStrict,
@@ -773,6 +792,19 @@ async fn eviction_and_drain_fence_displaced_restore_backups() {
     let DrainResult::Drain(malformed_report) = malformed_live.result.unwrap() else {
         panic!("expected drain report");
     };
+    assert!(
+        malformed_report.evacuated.is_empty(),
+        "unconfirmed candidate must not be reported evacuated: {:?}",
+        malformed_report.evacuated
+    );
+    assert!(
+        malformed_report.pending.iter().any(|pending| {
+            pending.sandbox_id == other_id
+                && pending.reason_code() == crate::proto::DrainPendingReason::RecheckRequired
+        }),
+        "unconfirmed candidate must be marked for recheck: {:?}",
+        malformed_report.pending
+    );
     assert_eq!(malformed_report.blocked.len(), 1);
     h.svc.drain_node(cancel_req(1)).await.unwrap();
     let malformed_preview = h
@@ -792,4 +824,172 @@ async fn eviction_and_drain_fence_displaced_restore_backups() {
             .unwrap(),
         PREVIEW_NODE_READ_FAILED
     );
+}
+
+#[tokio::test]
+async fn eviction_lock_contention_stop_unknown_state_and_orphan_scope_io_error() {
+    use crate::sandbox_eviction::{SkipReason, claim_refusal_skip_reason};
+    use crate::service::write_gate::DrainCompatible;
+
+    // 1. Eviction lock ordering and pre-claim staging contention:
+    //    - Artifact lock is tried before staging lock (matching in-place restore),
+    //      returning artifact-lock-held `FailedPrecondition` when both are held.
+    //    - Staging-only contention on `SuspendedPinned` returns `FailedPrecondition`
+    //      classified as `SkipReason::HeldAtExecute` (not `Aborted`), while
+    //      cluster-deleted eviction still maps staging contention to `Aborted`.
+    let h = H::new();
+    h.mark_backed_up();
+    {
+        let _artifact_guard = h
+            .svc
+            .write_gate
+            .try_lock(&h.id, DrainCompatible::Eviction)
+            .expect("artifact lock free");
+        let staging_lock = h.svc.auto_lifecycle.staging_lock(&h.id);
+        let _staging_guard = staging_lock.lock().await;
+        let err = h
+            .svc
+            .evict_local_sandbox(
+                &h.id,
+                EvictionClaim::SuspendedPinned(Some(h.artifact)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+        assert!(
+            err.metadata()
+                .contains_key("x-space-eviction-artifact-lock-held"),
+            "artifact lock must be checked before staging lock: {err:?}"
+        );
+        assert_eq!(
+            claim_refusal_skip_reason(&err, true),
+            SkipReason::HeldAtExecute
+        );
+    }
+    {
+        let staging_lock = h.svc.auto_lifecycle.staging_lock(&h.id);
+        let _staging_guard = staging_lock.lock().await;
+        let err = h
+            .svc
+            .evict_local_sandbox(
+                &h.id,
+                EvictionClaim::SuspendedPinned(Some(h.artifact)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+        assert_eq!(
+            claim_refusal_skip_reason(&err, true),
+            SkipReason::HeldAtExecute
+        );
+        assert_eq!(h.row().state.lifecycle(), SandboxState::Suspended);
+
+        let conn = h.svc.db_conn().unwrap();
+        let owner =
+            pplx_space_accounts::SandboxOwner::platform_user(pplx_space_accounts::UserId::new());
+        conn.execute(
+            "UPDATE sandboxes SET user = ?1 WHERE id = ?2",
+            db::fixture::params![owner.as_str(), &h.id],
+        )
+        .unwrap();
+        db::test_fixtures::aged::sandbox_quiet_since_epoch(&conn, &h.id);
+        drop(conn);
+
+        let mut req = tonic::Request::new(crate::proto::EvictClusterDeletedSandboxRequest {
+            sandbox_id: h.id.clone(),
+        });
+        req.extensions_mut()
+            .insert(crate::service::PeerIdentity::new(0, 0, None));
+        let cluster_err = h.svc.evict_cluster_deleted_sandbox(req).await.unwrap_err();
+        assert_eq!(cluster_err.code(), Code::Aborted, "{cluster_err}");
+        assert!(
+            cluster_err
+                .message()
+                .contains("restore staging pull in flight"),
+            "{cluster_err}"
+        );
+        assert_eq!(h.row().state.lifecycle(), SandboxState::Suspended);
+    }
+
+    // 2. Mixed-version Stop fallback: an unknown lifecycle written by a newer
+    //    worker before rollback still allows unfenced Stop to run runtime
+    //    cleanup with `keep_filesystem = true` without overwriting the row.
+    let mv = H::new();
+    mv.seed("started", None);
+    {
+        let conn = mv.svc.db_conn().unwrap();
+        db::test_fixtures::other_release::newer_worker_state(&conn, &mv.id, "newer_worker_state");
+    }
+    let mv_runtime_dir = mv._tmp.path().join(&mv.id);
+    fs::create_dir_all(&mv_runtime_dir).unwrap();
+    symlink(&mv.cache, mv_runtime_dir.join("fc.pid")).unwrap();
+    let stop_err = mv
+        .svc
+        .stop(internal_request(StopRequest {
+            sandbox_id: mv.id.clone(),
+            blocking: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stop_err.code(), Code::Internal, "{stop_err}");
+    assert!(
+        !client::is_stop_not_admitted(&stop_err),
+        "unknown lifecycle must not be refused pre-admission: {stop_err}"
+    );
+    assert!(
+        stop_err.message().contains("runtime cleanup completed"),
+        "{stop_err}"
+    );
+    {
+        let cleanups = mv.cleanups.lock().unwrap();
+        assert_eq!(cleanups.len(), 1);
+        assert!(cleanups[0].keep_filesystem);
+    }
+    let stored_state: String = mv
+        .svc
+        .db_conn()
+        .unwrap()
+        .query_row(
+            "SELECT state FROM sandboxes WHERE id = ?1",
+            [&mv.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_state, "newer_worker_state");
+
+    // 3. Unreadable displaced staging `snapshots/` during orphan-quarantine
+    //    scope retirement preserves `InspectRestoreUpgradeBackup` so recovery
+    //    classifies it as `NodeFilesystemFailure`.
+    #[cfg(unix)]
+    if !nix::unistd::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let q = H::new();
+        let qid: SandboxId = q.id.parse().unwrap();
+        let scope_id = pplx_space_snapshot_model::TransferScopeId::new();
+        let staged = q.svc.restore_staging_root(qid, scope_id);
+        let displaced_snaps = staged.join("snapshots");
+        fs::create_dir_all(&displaced_snaps).unwrap();
+        fs::set_permissions(&displaced_snaps, fs::Permissions::from_mode(0o000)).unwrap();
+        let scope = db::RestoreTransferScopeRow {
+            transfer_scope_id: scope_id,
+            execution_generation: None,
+            activation_attempt_id: None,
+            staging_dir: staged.to_string_lossy().into_owned(),
+        };
+        let result = q
+            .svc
+            .retire_orphan_quarantine_restore_transfer_scope(&q.id, scope)
+            .await;
+        fs::set_permissions(&displaced_snaps, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, RestoreError::InspectRestoreUpgradeBackup { .. }),
+            "expected InspectRestoreUpgradeBackup, got: {err:?}"
+        );
+        assert_eq!(no_progress(&err), NoProgress::NodeFilesystemFailure);
+    }
 }

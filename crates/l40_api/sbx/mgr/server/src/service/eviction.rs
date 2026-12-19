@@ -177,6 +177,21 @@ fn artifact_lock_held_status(sandbox_id: &str) -> Status {
     )
 }
 
+/// Marks an eviction refused before any claim because another operation held
+/// the sandbox's staging lock: it keeps `FailedPrecondition`, which callers
+/// that treat pre-claim holds as skips ignore quietly, while cluster-deleted
+/// eviction maps it to `Aborted` so node-ctl retries on the next sync.
+const STAGING_LOCK_HELD_METADATA: &str = "x-space-eviction-staging-lock-held";
+
+/// The refusal of an eviction of `sandbox_id` while a restore staging pull
+/// holds its per-sandbox staging lock.
+fn staging_lock_held_status(sandbox_id: &str) -> Status {
+    marked_refusal(
+        format!("sandbox {sandbox_id} has a restore staging pull in flight; retry eviction"),
+        STAGING_LOCK_HELD_METADATA,
+    )
+}
+
 /// A suspended eviction's `FailedPrecondition` refusal carrying `marker`, so
 /// a caller can tell this refusal from the others with that code.
 fn marked_refusal(message: String, marker: &'static str) -> Status {
@@ -410,22 +425,22 @@ impl SandboxManagerService {
     /// `PrepareTeardownSuspend` poller finally be answered `DELETED`.
     ///
     /// Errors:
-    /// - `Aborted` — a failed-restoring or quarantined claim found a staging pull
-    ///   live on the row (the per-sandbox staging lock was held); nothing
-    ///   was changed and the caller should retry on its next pass rather
-    ///   than back off.
-    /// - `FailedPrecondition` — the row no longer matched the claim at
-    ///   claim time: not `suspended` with the proven pin, not `restoring`
-    ///   with a persisted failure or `quarantined` at the version read, or not `suspending`
-    ///   with the terminal teardown-backup marker, the same staged artifact
-    ///   and the same `state_changed_at` (a concurrent resume / re-suspend /
-    ///   retry won the race); a `suspended` row a runtime upgrade or an
+    /// - `FailedPrecondition` — the row could not be claimed: another
+    ///   operation held the sandbox's artifact lock or per-sandbox staging
+    ///   lock (marked with [`ARTIFACT_LOCK_HELD_METADATA`] or
+    ///   [`STAGING_LOCK_HELD_METADATA`]; [`Self::evict_cluster_deleted_sandbox`]
+    ///   maps these holds to `Aborted` so node-ctl retries on the next sync),
+    ///   the row no longer matched the claim at claim time (not `suspended`
+    ///   with the proven pin, not `restoring` with a persisted failure or
+    ///   `quarantined` at the version read, or not `suspending` with the
+    ///   terminal teardown-backup marker, the same staged artifact and the
+    ///   same `state_changed_at`), a `suspended` row a runtime upgrade or an
     ///   artifact upload still holds, or, for a stale upgrade copy, whose
-    ///   activation generations moved since they were read; or, for a
-    ///   pinned-suspended or stale-upgrade-copy claim, a user snapshot no
-    ///   local artifact records ([`is_unrecorded_snapshot_refusal`]); nothing
-    ///   was changed. A cleanup the claim handed off can fail with this code
-    ///   too, and then the row is `deleting`.
+    ///   activation generations moved since they were read, a user snapshot no
+    ///   local artifact records ([`is_unrecorded_snapshot_refusal`]), or a
+    ///   retained filesystem-only copy / unretired restore-upgrade backup;
+    ///   nothing was changed. A cleanup the claim handed off can fail with
+    ///   this code too, and then the row is `deleting`.
     /// - `Unavailable` before the claim — a cleanup is already active, or the
     ///   snapshot inventory couldn't be read; nothing was changed.
     /// - other statuses — the claim succeeded but cleanup failed; the
@@ -672,11 +687,14 @@ impl SandboxManagerService {
         result
     }
 
-    /// Inspect a sandbox's snapshot directory (off the DB lock) for an
-    /// unretired restore-upgrade backup and, when `check_unrecorded` is `true`,
-    /// user snapshots missing from the artifact registry. When
-    /// `check_unrecorded` is `false`, this performs no DB read, skips `stat` on
-    /// non-backup entries, and stops at the first matching backup directory.
+    /// Inspect a sandbox's canonical and restore-scope snapshot directories
+    /// (off the DB lock) for an unretired restore-upgrade backup and, when
+    /// `check_unrecorded` is `true`, user snapshots missing from the artifact
+    /// registry. Always reads the sandbox's `restore_transfer_scope` row so
+    /// displaced staging backups are checked alongside canonical `snapshots/`.
+    /// When `check_unrecorded` is `false`, this skips the named-artifact DB
+    /// query and `stat` on non-backup entries, and stops at the first matching
+    /// backup directory.
     ///
     /// The listing's size isn't fixed: retention aims to keep 22 scheduled
     /// captures (the `KEEP_*` counts in `snapshot_scheduler/retention.rs`) and
@@ -997,27 +1015,15 @@ impl SandboxManagerService {
                 .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?
         };
 
-        // Exclude live restore staging across all eviction claims. Taking the
-        // lock non-blocking here proves no staging pull is live while we scan
-        // both canonical and restore-scope `snapshots/` directories and commit
-        // the SQLite claim; `DeleteRow` cleanup takes the same lock blocking
-        // afterward. Refusal is `Aborted`, not `FailedPrecondition`, so callers
-        // retry on the next sync rather than paying a flat back-off.
-        let staging_guard = self
-            .auto_lifecycle
-            .try_staging_guard(sandbox_id)
-            .ok_or_else(|| {
-                Status::aborted(format!(
-                    "sandbox {sandbox_id} has a restore staging pull in flight; retry eviction"
-                ))
-            })?;
         // A suspended row's eviction deletes every local artifact of the
         // sandbox, and a backup being admitted (`enqueue_artifact_backup`
         // holds the artifact lock from reading the row until its upload job
         // is persisted) would lose its source; the claim's upload clause
-        // sees only a persisted job. So the claim is taken under the artifact
-        // lock, taken without waiting: a backup holding it refuses the
-        // eviction, which retries, and an admission that waits for it finds
+        // sees only a persisted job. Take the artifact lock first (matching
+        // in-place restore's `artifact -> staging` lock order) without waiting:
+        // a backup or in-place restore holding it refuses the eviction with
+        // `artifact_lock_held_status`, which skips cleanly without inflating
+        // eviction failure metrics, and an admission that waits for it finds
         // the row `deleting` and refuses itself. Never waiting is what keeps
         // the lock order free of cycles, and the guard is dropped before the
         // cleanup, whose finalization takes the same lock.
@@ -1035,6 +1041,18 @@ impl SandboxManagerService {
             | EvictionClaim::TeardownSuspendPermanentlyFailed { .. }
             | EvictionClaim::TeardownExecutionRetired { .. } => None,
         };
+        // Exclude live restore staging across all eviction claims. Taking the
+        // lock non-blocking here proves no staging pull is live while we scan
+        // both canonical and restore-scope `snapshots/` directories and commit
+        // the SQLite claim; `DeleteRow` cleanup takes the same lock blocking
+        // afterward. Refusal is a marked `FailedPrecondition`, so disk-pressure
+        // and stale-copy eviction report it as a pre-claim hold/skip rather
+        // than a post-claim failure, while cluster-deleted eviction maps the
+        // marker to `Aborted` for next-sync retry.
+        let staging_guard = self
+            .auto_lifecycle
+            .try_staging_guard(sandbox_id)
+            .ok_or_else(|| staging_lock_held_status(sandbox_id))?;
         let check_unrecorded = matches!(
             claim,
             EvictionClaim::SuspendedPinned(_) | EvictionClaim::StaleUpgradeCopy { .. }
@@ -1547,14 +1565,45 @@ impl SandboxManagerService {
                     Some(&checked_updated_at),
                 ) => result,
             };
+            if result.is_ok() {
+                crate::metrics::sandbox_eviction::logical_bytes_freed(reason.as_str(), bytes);
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    reason = reason.as_str(),
+                    state_before = %state_before,
+                    bytes,
+                    idle_secs,
+                    "cluster-deleted sandbox: local presence evicted",
+                );
+            }
+            // Report before translating pre-claim `FailedPrecondition` holds
+            // (artifact lock, staging lock, or suspended hold) into `Aborted`
+            // for node-ctl next-sync retry, so a pre-claim hold is never
+            // counted as a post-claim `LocalEvictionFailed`.
+            crate::sandbox_eviction::report_eviction_outcome(
+                &sandbox_id,
+                reason,
+                pplx_space_events::SandboxEventDetails::default()
+                    .with_from_status(state_before)
+                    .local_path(cache_dir),
+                &result,
+                "cluster-deleted eviction: local delete failed; row left in deleting for \
+                 cleanup retry",
+            );
             // A hold that appeared after the check above refused the claim
             // the same way; answer it as the check would have. So is another
-            // operation holding the sandbox's artifacts, which ends on its
-            // own too.
-            let result = match result {
+            // operation holding the sandbox's artifacts or staging lock, which
+            // ends on its own too.
+            match result {
                 Err(status) if status.metadata().contains_key(ARTIFACT_LOCK_HELD_METADATA) => Err(
                     held_status(&sandbox_id, "another operation on its artifacts"),
                 ),
+                Err(status) if status.metadata().contains_key(STAGING_LOCK_HELD_METADATA) => {
+                    Err(Status::aborted(format!(
+                        "sandbox {sandbox_id} has a restore staging pull in flight; retry the \
+                         cluster-deleted eviction on the next sync"
+                    )))
+                }
                 Err(status)
                     if suspended_claim && status.code() == tonic::Code::FailedPrecondition =>
                 {
@@ -1568,29 +1617,7 @@ impl SandboxManagerService {
                     Err(held.map_or(status, |hold| held_status(&sandbox_id, &hold)))
                 }
                 result => result,
-            };
-            if result.is_ok() {
-                crate::metrics::sandbox_eviction::logical_bytes_freed(reason.as_str(), bytes);
-                tracing::info!(
-                    sandbox_id = %sandbox_id,
-                    reason = reason.as_str(),
-                    state_before = %state_before,
-                    bytes,
-                    idle_secs,
-                    "cluster-deleted sandbox: local presence evicted",
-                );
             }
-            crate::sandbox_eviction::report_eviction_outcome(
-                &sandbox_id,
-                reason,
-                pplx_space_events::SandboxEventDetails::default()
-                    .with_from_status(state_before)
-                    .local_path(cache_dir),
-                &result,
-                "cluster-deleted eviction: local delete failed; row left in deleting for \
-                 cleanup retry",
-            );
-            result
         };
         let teardown = self.task_tracker.spawn(teardown.instrument(span));
         teardown.await.map_err(|join_error| {

@@ -1899,25 +1899,11 @@ impl SandboxManagerService {
                             &canonical_id,
                             existing,
                         )
-                        .await
+                        .await?
                     } else {
-                        self.retire_rowless_restore_transfer_scope(&canonical_id, existing)
-                            .await
-                    }
-                    .map_err(|error| {
-                        if pplx_space_sbx_mgr_client::is_retained_filesystem_only_copy_status(
-                            &error,
-                        ) {
-                            RestoreError::RetainedFilesystemOnlyCopy {
-                                sandbox_id,
-                                context: "superseded restore-scope cleanup",
-                            }
-                        } else {
-                            RestoreError::Other(format!(
-                                "retire superseded restore transfer scope for {canonical_id}: {error}"
-                            ))
-                        }
-                    })?;
+                        self.retire_rowless_restore_transfer_scope_typed(&canonical_id, existing)
+                            .await?
+                    };
                     if !retired {
                         return Err(RestoreError::Other(format!(
                             "restore transfer scope ownership changed for {canonical_id}; retry"

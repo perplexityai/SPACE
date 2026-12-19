@@ -756,7 +756,18 @@ impl SandboxManagerService {
                     blocked.extend(scan.rowless_blockers.into_iter().map(|(_, detail)| detail));
                 }
                 Ok(None) => return None,
-                Err(status) => blocked.push(status.message().to_owned()),
+                Err(status) => {
+                    let why = status.message().to_owned();
+                    let already_rechecked: BTreeSet<&str> =
+                        rechecks.iter().map(|(id, _)| id.as_str()).collect();
+                    let unconfirmed: Vec<(String, String)> = candidates
+                        .iter()
+                        .filter(|row| !already_rechecked.contains(row.sandbox_id.as_str()))
+                        .map(|row| (row.sandbox_id.clone(), why.clone()))
+                        .collect();
+                    rechecks.extend(unconfirmed);
+                    blocked.push(why);
+                }
             }
             Some((rechecks, blocked))
         })

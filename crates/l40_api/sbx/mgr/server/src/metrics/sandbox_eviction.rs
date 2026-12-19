@@ -111,8 +111,8 @@ pub fn malformed_updated_at(rows: u64) {
 /// - `held_at_execute` — the sandbox was still suspended with the proven
 ///   pin, but the eviction claim was refused because something held it: a
 ///   runtime upgrade, an artifact upload in flight, another local artifact
-///   without a backup stamp, or another operation holding its artifact
-///   lock. Each ends on its own; a later tick reconsiders the row.
+///   without a backup stamp, or another operation holding its artifact or
+///   staging lock. Each ends on its own; a later tick reconsiders the row.
 /// - `unrecorded_snapshot` — the sandbox's snapshot directory holds a user
 ///   snapshot no local artifact records (a publication that failed after
 ///   writing it), which the eviction would delete. It stays until someone

@@ -161,8 +161,12 @@ what may be the only copy, and a control-plane delete answers `409`. Once the
 filesystem is known to be expendable, an operator on the node discards it
 explicitly. The discard needs a cluster administrator's approval of the
 target, the blast radius, the rollback and the verification plan first. Deploy a sandbox-manager that supports the discard first: an older
-one ignores the flag and runs an ordinary delete, which refuses this sandbox
-but makes none of the checks below and records no reason.
+one ignores the flag and runs an ordinary delete, which refuses a sandbox
+carrying one of the legacy suspend retention reasons (and does not recognize
+`restore_upgrade_retained_backup`), makes none of the checks below, and records
+no reason. Against an older sandbox-manager that cannot confirm
+`restore_upgrade_retained_backup` retention, a newer `space-sbxmgr` CLI refuses
+before sending the delete.
 
 ```bash
 space-sbxmgr delete <sandbox-uuid> --discard-retained-filesystem \
@@ -171,8 +175,8 @@ space-sbxmgr delete <sandbox-uuid> --discard-retained-filesystem \
 
 The command takes the sandbox's full UUID and runs as root or as an account
 sandbox-manager grants its local operator role; a service account, such as
-node-api's, is refused. It applies to a sandbox quarantined or failed with one
-of those suspend retention failure reasons or a row marked with
+node-api's, is refused. It applies to a sandbox in `quarantined` or `failed`
+with either one of those suspend retention failure reasons or
 `restore_upgrade_retained_backup`, and is refused for every other sandbox or
 for a sandbox that isn't on the node. Note that discarding removes the entire
 sandbox and its filesystem, not just the restore-upgrade backup.
