@@ -844,7 +844,7 @@ impl SandboxManagerService {
         };
         // Under the cleanup fence and (for pinned/stale-copy claims) the
         // artifact lock, check for an unretired restore-upgrade backup and any
-        // unrecorded user snapshot in a single off-runtime pass. A
+        // unrecorded user snapshot in a single inline pass off the DB lock. A
         // cluster-deleted sandbox's snapshots went with its cluster row, so
         // only pinned and stale-copy claims check unrecorded snapshots.
         let check_unrecorded = matches!(
