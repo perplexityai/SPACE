@@ -111,6 +111,7 @@ pub(super) enum CleanupAdmissionError {
     },
     RetainedFilesystemOnlyCopy {
         sandbox_id: SandboxId,
+        detail: Option<String>,
     },
     DiscardNotApplicable {
         sandbox_id: SandboxId,
@@ -125,6 +126,35 @@ pub(super) enum CleanupAdmissionError {
 }
 
 impl CleanupAdmissionError {
+    fn retained_episode(sandbox_id: SandboxId) -> Self {
+        let msg = format!(
+            "sandbox {sandbox_id} has an active restore-upgrade retention episode; recover or discard it"
+        );
+        Self::RetainedFilesystemOnlyCopy {
+            sandbox_id,
+            detail: Some(msg),
+        }
+    }
+    fn retained_probe(sandbox_id: SandboxId, probe: &Result<bool, String>) -> Self {
+        let msg = match probe {
+            Err(e) => format!(
+                "sandbox {sandbox_id} cannot verify whether a restore-upgrade backup is retained on disk ({e}); refusing delete"
+            ),
+            Ok(_) => format!(
+                "sandbox {sandbox_id} has an unretired restore-upgrade backup on disk; recover or discard it"
+            ),
+        };
+        Self::RetainedFilesystemOnlyCopy {
+            sandbox_id,
+            detail: Some(msg),
+        }
+    }
+    fn retained_row(sandbox_id: SandboxId, reason: Option<&str>) -> Self {
+        let detail = pplx_space_sbx_mgr_client::is_restore_upgrade_retained_backup_reason(reason)
+            .then(|| format!("sandbox {sandbox_id} holds a retained restore-upgrade backup; recover or discard it"));
+        Self::RetainedFilesystemOnlyCopy { sandbox_id, detail }
+    }
+
     pub(super) fn into_status(self) -> Status {
         match self {
             Self::QuarantineRecoveryInProgress { sandbox_id } => Status::unavailable(format!(
@@ -165,10 +195,13 @@ impl CleanupAdmissionError {
                 );
                 status
             }
-            Self::RetainedFilesystemOnlyCopy { sandbox_id } => {
-                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
-                    "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the delete"
-                ))
+            Self::RetainedFilesystemOnlyCopy { sandbox_id, detail } => {
+                let message = detail.unwrap_or_else(|| {
+                    format!(
+                        "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the delete"
+                    )
+                });
+                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(message)
             }
             Self::DiscardNotApplicable { sandbox_id } => Status::failed_precondition(format!(
                 "sandbox {sandbox_id}'s retained filesystem isn't held as its only copy; a discard \
@@ -1327,7 +1360,7 @@ impl SandboxManagerService {
                 && completion.deletes_row()
                 && !discard_retained_filesystem
             {
-                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                return Err(CleanupAdmissionError::retained_episode(sandbox_id));
             }
             return Err(Status::failed_precondition(
                 "restore-upgrade retention episode owns this sandbox",
@@ -1377,9 +1410,10 @@ impl SandboxManagerService {
                                 });
                             }
                             crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
-                                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                                return Err(CleanupAdmissionError::retained_row(
                                     sandbox_id,
-                                });
+                                    row.failure_reason.as_deref(),
+                                ));
                             }
                             crate::db::SandboxEraseSafety::Safe => {}
                         }
@@ -1387,9 +1421,10 @@ impl SandboxManagerService {
                     if !discard_retained_filesystem
                         && !matches!(restore_upgrade_backup_probe, Ok(false))
                     {
-                        return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                        return Err(CleanupAdmissionError::retained_probe(
                             sandbox_id,
-                        });
+                            &restore_upgrade_backup_probe,
+                        ));
                     }
                 }
                 return Ok(CleanupAdmission::unpersisted(
@@ -1427,7 +1462,7 @@ impl SandboxManagerService {
                     && completion.deletes_row()
                     && !discard_retained_filesystem
                 {
-                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                    return Err(CleanupAdmissionError::retained_episode(sandbox_id));
                 }
                 return Err(Status::failed_precondition(
                     "restore-upgrade retention episode owns this sandbox",
@@ -1474,16 +1509,18 @@ impl SandboxManagerService {
                         "inspect suspend publication during delete admission failed: {error}"
                     ))
                 })?
-                .map(|row| (row.state, row.erase_safety()));
+                .map(|row| (row.state, row.erase_safety(), row.failure_reason));
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
                 // copy (including an unretired restore-upgrade backup on disk
                 // when no suspend publication is pending), and it erases
                 // nothing else.
                 let discard_applicable = match erase_safety {
-                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy)) => true,
-                    Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending)) => false,
-                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {
+                    // DB state already proves retention hold, so emergency
+                    // discard does not depend on re-probing `snapshots/`.
+                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy, _)) => true,
+                    Some((_, crate::db::SandboxEraseSafety::SuspendPublicationPending, _)) => false,
+                    Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {
                         match &restore_upgrade_backup_probe {
                             Ok(has_backup) => *has_backup,
                             Err(detail) => {
@@ -1513,7 +1550,7 @@ impl SandboxManagerService {
                 }
             } else {
                 match erase_safety {
-                    Some((state, crate::db::SandboxEraseSafety::SuspendPublicationPending)) => {
+                    Some((state, crate::db::SandboxEraseSafety::SuspendPublicationPending, _)) => {
                         tracing::info!(
                             sandbox_id = %sandbox_id,
                             state = %state,
@@ -1524,16 +1561,21 @@ impl SandboxManagerService {
                             state,
                         });
                     }
-                    Some((_, crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy)) => {
+                    Some((
+                        _,
+                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
+                        reason,
+                    )) => {
                         tracing::warn!(
                             sandbox_id = %sandbox_id,
-                            "deferring delete: failed suspend filesystem may be the only copy"
+                            "deferring delete: retained filesystem may be the only copy"
                         );
-                        return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                        return Err(CleanupAdmissionError::retained_row(
                             sandbox_id,
-                        });
+                            reason.as_deref(),
+                        ));
                     }
-                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None
+                    Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None
                         if !matches!(restore_upgrade_backup_probe, Ok(false)) =>
                     {
                         let detail = restore_upgrade_backup_probe
@@ -1545,11 +1587,12 @@ impl SandboxManagerService {
                             ?detail,
                             "deferring delete: restore-upgrade backup retained or snapshots unreadable"
                         );
-                        return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                        return Err(CleanupAdmissionError::retained_probe(
                             sandbox_id,
-                        });
+                            &restore_upgrade_backup_probe,
+                        ));
                     }
-                    Some((_, crate::db::SandboxEraseSafety::Safe)) | None => {}
+                    Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {}
                 }
             }
         }
@@ -1715,7 +1758,7 @@ impl SandboxManagerService {
                     && completion.deletes_row()
                     && !discard_retained_filesystem
                 {
-                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy { sandbox_id });
+                    return Err(CleanupAdmissionError::retained_episode(sandbox_id));
                 }
                 return Err(Status::failed_precondition(
                     "restore-upgrade retention episode owns this sandbox",

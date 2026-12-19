@@ -616,9 +616,16 @@ impl SandboxManagerService {
                         super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
                     })
                     .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(false)
+                    .map_err(|error| {
+                        Status::unavailable(format!(
+                            "join restore-upgrade backup inspection for {single_id} failed: {error}"
+                        ))
+                    })?
+                    .map_err(|error| {
+                        Status::unavailable(format!(
+                            "inspect restore-upgrade backup for {single_id} failed: {error}"
+                        ))
+                    })?
                 }
             };
             if mark_retained {
