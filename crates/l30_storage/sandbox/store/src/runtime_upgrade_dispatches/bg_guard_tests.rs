@@ -114,7 +114,7 @@ async fn seed_exec(p: &PgPool, id: SandboxId, n: NodeId, att: Option<ActAtt>) ->
     );
     sqlx::query(q)
         .bind(id)
-        .bind(n.to_string())
+        .bind(format!("ip-test-{n}"))
         .bind(att)
         .execute(p)
         .await?;
@@ -136,7 +136,7 @@ async fn seed_ex(
 async fn mark_draining(p: &PgPool, n: NodeId, uid: &str) -> TestResult {
     let q = sql!(
         "WITH u AS (UPDATE nodes SET drain_phase = 'draining' WHERE id = $1)
-         INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, 'node-' || $1::text, $2)
+         INSERT INTO node_k8s (node_id, k8s_node_name, k8s_node_uid) VALUES ($1, 'ip-test-' || $1::text, $2)
          ON CONFLICT (node_id) DO UPDATE SET k8s_node_uid = EXCLUDED.k8s_node_uid"
     );
     sqlx::query(q).bind(n).bind(uid).execute(p).await?;
@@ -180,7 +180,7 @@ async fn unplace_disp(
     n: NodeId,
 ) -> TestResult<(Uuid, AttemptId)> {
     let q = sql!(
-        "UPDATE sandboxes SET active_node_id = NULL, placement = 'unplaced', updated_at = NOW() WHERE id = $1"
+        "UPDATE sandboxes SET active_node_id = NULL, target_node_id = NULL, placement = 'unplaced', updated_at = NOW() WHERE id = $1"
     );
     sqlx::query(q).bind(id).execute(&mut **tx).await?;
     let (op, pre, disp) = new_disp(id, n, 1);
@@ -193,7 +193,7 @@ async fn commit_w2_aba(p: &PgPool, id: SandboxId, n: NodeId) -> TestResult {
     unplace_disp(&mut tx1, id, n).await?;
     tx1.commit().await?;
     let q = sql!(
-        "UPDATE sandboxes SET active_node_id = $2, placement = 'on_node', updated_at = NOW() WHERE id = $1"
+        "UPDATE sandboxes SET active_node_id = $2, target_node_id = $2, placement = 'on_node', updated_at = NOW() WHERE id = $1"
     );
     sqlx::query(q).bind(id).bind(n).execute(p).await?;
     Ok(())
@@ -559,8 +559,8 @@ async fn r1b_mid_scan_skip_locked_epq_race_on_drain_and_gone_node() -> TestResul
          GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role};
          ALTER TABLE sandboxes ENABLE ROW LEVEL SECURITY; DROP POLICY IF EXISTS r1b_gate ON sandboxes;
          CREATE POLICY r1b_gate ON sandboxes FOR ALL TO {role}
-           USING (CASE WHEN id = '{}'::uuid THEN (pg_advisory_lock_shared({k1}) IS NOT NULL)
-                       WHEN id = '{}'::uuid THEN (pg_advisory_lock_shared({k2}) IS NOT NULL)
+           USING (CASE WHEN id = '{}'::uuid THEN (pg_advisory_xact_lock_shared({k1}) IS NOT NULL)
+                       WHEN id = '{}'::uuid THEN (pg_advisory_xact_lock_shared({k2}) IS NOT NULL)
                        ELSE TRUE END) WITH CHECK (TRUE);",
         g1.as_uuid(), g2.as_uuid()
     );
@@ -579,6 +579,9 @@ async fn r1b_mid_scan_skip_locked_epq_race_on_drain_and_gone_node() -> TestResul
             })
         });
     let (rp, mut gc) = (opts.connect(&db.database_url).await?, p.acquire().await?);
+    sqlx::query(sql!("SET lock_timeout = '10s'"))
+        .execute(&mut *gc)
+        .await?;
     let wq = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND ((classid::bigint << 32) | objid::bigint) = $1)";
     let (lq, uq) = (
         sql!("SELECT pg_advisory_lock($1)"),
@@ -648,7 +651,7 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
     let (jf, js) = (pub_lc(s_stop, "failed"), pub_lc(s_stop, "stopped"));
     let (jp, jr) = (pub_lc(s_exec, "suspended"), pub_r2s(sample));
     let (ja, jb) = (pub_act(s_exec, s_att), pub_rb(s_exec, s_att));
-    let (cand, samp_arr, mut cap) = (cap_cand(s_exec, s_art), [sample], p.acquire().await?);
+    let (cand, stop_arr, mut cap) = (cap_cand(s_exec, s_art), [s_stop], p.acquire().await?);
 
     macro_rules! verify_rows {
         ($lbls:expr, $args:expr, $rows:expr) => {{
@@ -683,8 +686,8 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
     check!("sw::fail_aged"; format!("'k8s', 'restoring', 60, '{s}'"); tx => sw::fail_aged_candidate(&mut *tx, sample, K8S, Life::Restoring, age, FailGuard::Aged));
     check!("sw::converge_restoring"; format!("'k8s', 60, '{s}', 'started', 'k8s'"); tx => sw::converge_restoring(&mut *tx, sample, K8S, Life::Started, age));
     check!("sw::revert_to_suspended"; format!("'k8s', 'restoring', 60, '{s}', NULL, 'k8s'"); tx => sw::revert_to_suspended(&mut *tx, sample, K8S, Life::Restoring, age, None));
-    check!("dr::fail_gone_node"; format!("'{nu}', ARRAY['restoring'], 'k8s-uid-exp', ARRAY['{s}'::uuid], 60, 'draining', 'k8s', ARRAY[]::uuid[]"); tx => dr::fail_resident_sandboxes_on_gone_node(&mut *tx, n, "draining", &["restoring"], Some("k8s-uid-exp"), &samp_arr, D60));
-    check!("dr::lock_failable_gone"; format!("'{nu}', ARRAY['started'], 'k8s', ARRAY['{e}'::uuid]"); tx => dr::lock_failable_residents_on_gone_node(&mut *tx, n, &["started"]));
+    check!("dr::fail_gone_node"; format!("'{nu}', ARRAY['stopping'], 'k8s-uid-exp', ARRAY['{stp}'::uuid], 60, 'draining', 'k8s', ARRAY[]::uuid[]"); tx => dr::fail_resident_sandboxes_on_gone_node(&mut *tx, n, "draining", &["stopping"], Some("k8s-uid-exp"), &stop_arr, D60));
+    check!("dr::lock_failable_gone"; format!("'{nu}', ARRAY['stopping'], 'k8s', ARRAY['{stp}'::uuid]"); tx => dr::lock_failable_residents_on_gone_node(&mut *tx, n, &["stopping"]));
     check!("ig::mark_failed"; format!("'{nu}', '{jf}'::jsonb, 'k8s', ARRAY['{stp}'::uuid]"); tx => ig::mark_published_failed(&mut tx, n, jf.clone()));
     check!("ig::converge_stopped"; format!("'{nu}', '{js}'::jsonb, ARRAY['{stp}'::uuid]"); tx => ig::converge_published_stopped(&mut tx, n, js.clone()));
     check!("ig::converge_r2s"; format!("'{nu}', '{jr}'::jsonb, 'activation_completed', 'k8s', ARRAY['{s}'::uuid]"); tx => ig::converge_published_restoring_to_started(&mut tx, n, jr.clone()));
