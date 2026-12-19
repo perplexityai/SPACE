@@ -4,6 +4,16 @@
 //! Verbs are free functions that run in the executor their caller passes. The
 //! caller owns the transaction, so it can record the idempotent reply of a
 //! create in the transaction that inserts the volume.
+//!
+//! A volume lives [`VOLUME_LIFETIME`] from its `created_at`, and then it is
+//! expired. The table has no state column, so the age of a row, by the
+//! database clock, is all that says so. One SQL predicate in this crate
+//! defines the rule, and every verb that asks whether a row is expired
+//! ([`prune_expired_volumes`], [`count_expired_volumes`],
+//! [`user_volume_rows`], [`org_volume_rows`]) is built from it.
+
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_postgres_pool::{DbError, Executor};
@@ -83,6 +93,142 @@ pub async fn insert_volume(
     .await
     .map_err(DbError::from)?;
     Ok(created_at)
+}
+
+/// How long a volume lives, from its `created_at`: 720 hours. It is a fixed
+/// rule of the volume, not a tombstone retention, and no configuration
+/// changes it.
+pub const VOLUME_LIFETIME: Duration = Duration::from_hours(720);
+
+/// The rule that a volume is expired, as a SQL predicate on a `volumes` row
+/// aliased `v`: its `created_at` is [`VOLUME_LIFETIME`] or more before the
+/// database's `now()`. A row that is exactly that old is expired.
+///
+/// This is the only place that states the rule. `now()` is the start time of
+/// the caller's transaction, so all verbs called in one transaction judge by
+/// the same instant.
+fn expired_sql() -> String {
+    let lifetime_secs = VOLUME_LIFETIME.as_secs();
+    format!("v.created_at <= now() - INTERVAL '{lifetime_secs} seconds'")
+}
+
+/// Delete up to `max_records` expired volumes, oldest first by `created_at`
+/// and then by `id`, and return how many it deleted: 0 when none is expired.
+///
+/// The `DELETE` applies the expiry rule again to the row it deletes, not only
+/// to the rows it selected. A row that is no longer expired when the
+/// statement gets its lock stays. The statement takes no row lock first.
+/// The rule is [`VOLUME_LIFETIME`] alone: the call takes no retention.
+pub async fn prune_expired_volumes(
+    executor: impl Executor<'_>,
+    max_records: i64,
+) -> Result<u64, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "WITH candidates AS (
+                 SELECT v.id
+                   FROM volumes v
+                  WHERE {expired}
+                  ORDER BY v.created_at ASC, v.id ASC
+                  LIMIT $1
+             )
+             DELETE FROM volumes v
+              USING candidates c
+              WHERE v.id = c.id
+                AND {expired}"
+        ))
+    });
+    let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(max_records)
+        .execute(executor.into_sqlx())
+        .await?;
+    Ok(result.rows_affected())
+}
+
+/// The number of expired volume rows that [`prune_expired_volumes`] has not
+/// deleted yet.
+pub async fn count_expired_volumes(executor: impl Executor<'_>) -> Result<i64, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "SELECT COUNT(*)
+               FROM volumes v
+              WHERE {expired}"
+        ))
+    });
+    let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .fetch_one(executor.into_sqlx())
+        .await?;
+    Ok(count)
+}
+
+/// What the `volumes` rows that reference one user, or one organization, are,
+/// as far as deleting that owner goes. Every such row holds the owner's
+/// foreign key, expired or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeRows {
+    /// No row references the owner.
+    None,
+    /// At least one of the rows is not expired.
+    Live,
+    /// Every one of the rows is expired; [`prune_expired_volumes`] deletes
+    /// them.
+    ExpiredOnly,
+}
+
+impl VolumeRows {
+    /// `live` is `bool_or` of "not expired" over the owner's rows: NULL when
+    /// there is no row.
+    const fn from_any_live(live: Option<bool>) -> Self {
+        match live {
+            Some(true) => Self::Live,
+            Some(false) => Self::ExpiredOnly,
+            None => Self::None,
+        }
+    }
+}
+
+/// Classify the volume rows whose `user_id` is `user_id`; see
+/// [`VolumeRows`]. One statement, so the answer is of one snapshot.
+pub async fn user_volume_rows(
+    executor: impl Executor<'_>,
+    user_id: UserId,
+) -> Result<VolumeRows, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "SELECT bool_or(NOT ({expired}))
+               FROM volumes v
+              WHERE v.user_id = $1"
+        ))
+    });
+    let live = sqlx::query_scalar::<_, Option<bool>>(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(user_id)
+        .fetch_one(executor.into_sqlx())
+        .await?;
+    Ok(VolumeRows::from_any_live(live))
+}
+
+/// Classify the volume rows whose `org_id` is `org_id`, whichever users own
+/// them; see [`VolumeRows`]. One statement, so the answer is of one snapshot.
+pub async fn org_volume_rows(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+) -> Result<VolumeRows, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "SELECT bool_or(NOT ({expired}))
+               FROM volumes v
+              WHERE v.org_id = $1"
+        ))
+    });
+    let live = sqlx::query_scalar::<_, Option<bool>>(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(org_id)
+        .fetch_one(executor.into_sqlx())
+        .await?;
+    Ok(VolumeRows::from_any_live(live))
 }
 
 #[cfg(test)]
