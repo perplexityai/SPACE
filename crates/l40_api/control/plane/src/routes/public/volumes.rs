@@ -132,6 +132,29 @@ impl StoredVolume {
         matches!(self.state, VolumeState::Available { .. })
             && now - self.record.created_at >= time::Duration::days(30)
     }
+
+    fn visible_at(&self, org_id: OrgId, id: PublicVolumeId, now: OffsetDateTime) -> bool {
+        self.record.org_id == org_id && self.record.id == id && !self.expired_at(now)
+    }
+
+    /// Check the locked record before removing it, never a prior GET result.
+    pub fn check_delete(
+        &self,
+        org_id: OrgId,
+        id: PublicVolumeId,
+        owner: &VolumeOwner,
+        now: OffsetDateTime,
+    ) -> Result<(), DeleteVolumeError> {
+        if !self.visible_at(org_id, id, now) || &self.record.owner != owner {
+            return Err(DeleteVolumeError::NotFound);
+        }
+        match self.state {
+            VolumeState::Available { .. } => Ok(()),
+            VolumeState::Attaching { .. }
+            | VolumeState::Attached { .. }
+            | VolumeState::FailedBound { .. } => Err(DeleteVolumeError::InUse),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -237,6 +260,16 @@ pub enum VolumeStoreError {
 #[error("volume service temporarily unavailable")]
 pub struct VolumeUnavailable;
 
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteVolumeError {
+    #[error("volume not found")]
+    NotFound,
+    #[error("volume is already reserved or attached")]
+    InUse,
+    #[error(transparent)]
+    Unavailable(#[from] VolumeUnavailable),
+}
+
 pub type VolumeStoreFuture<'a, T = VolumeRecord, E = VolumeStoreError> =
     Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
@@ -248,6 +281,19 @@ pub trait VolumeStore: Send + Sync {
         org_id: OrgId,
         volume_id: PublicVolumeId,
     ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable>;
+
+    /// In one atomic step, check the current row's org, ID, owner, expiry
+    /// and state with [`StoredVolume::check_delete`] and delete only if available.
+    /// Success removes the row but preserves the create replay response.
+    /// Return `NotFound` for a missing, mismatched or expired row before
+    /// exposing state, `InUse` for a matching bound row, or `Unavailable`
+    /// on storage failure. No error removes the row.
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+        owner: VolumeOwner,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError>;
 }
 
 fn volume_store(state: &AppState) -> Result<&dyn VolumeStore, PublicApiError> {
@@ -281,9 +327,7 @@ pub(super) async fn authorize_volume(
         .await
         .map_err(|_| PublicApiError::service_unavailable("Storage temporarily unavailable."))?
         .filter(|volume| {
-            volume.record.org_id == org_id
-                && volume.record.id == id
-                && !volume.expired_at(OffsetDateTime::now_utc())
+            volume.visible_at(org_id, id, OffsetDateTime::now_utc())
                 && match (&volume.record.owner, owner) {
                     (VolumeOwner::Local, None) => true,
                     (VolumeOwner::FederatedIdentity(stored), Some(owner)) => {
@@ -308,6 +352,28 @@ pub(super) async fn get_volume(
         volume.record,
         volume.state,
     )?))
+}
+
+pub(super) async fn delete_volume(
+    State(state): State<AppState>,
+    Extension(AuthorizedVolume(volume)): Extension<AuthorizedVolume>,
+) -> Result<StatusCode, PublicApiError> {
+    let record = volume.record;
+    let store = volume_store(&state)?;
+    match store
+        .delete_available_volume(record.org_id, record.id, record.owner)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(DeleteVolumeError::NotFound) => Err(volume_not_found()),
+        Err(DeleteVolumeError::InUse) => Err(PublicApiError::conflict_with_reason(
+            "Volume is already reserved or attached.",
+            "volume_in_use",
+        )),
+        Err(DeleteVolumeError::Unavailable(_)) => Err(PublicApiError::service_unavailable(
+            "Storage temporarily unavailable.",
+        )),
+    }
 }
 
 pub(super) async fn create_volume(
@@ -370,4 +436,4 @@ pub(super) async fn create_volume(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
