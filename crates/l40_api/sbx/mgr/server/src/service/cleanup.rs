@@ -1451,6 +1451,27 @@ impl SandboxManagerService {
                     Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {}
                 }
             }
+        } else if target_state == SandboxState::Stopping {
+            let retained_reason = crate::db::read::sandbox(&transaction, &sandbox_id_string)
+                .map_err(|error| {
+                    Status::internal(format!(
+                        "inspect retention hold during stop admission failed: {error}"
+                    ))
+                })?
+                .filter(|row| {
+                    row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+                })
+                .map(|row| row.failure_reason);
+            if let Some(reason) = retained_reason {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    "refusing stop: retained filesystem hold would be cleared"
+                );
+                return Err(CleanupAdmissionError::retained_row(
+                    sandbox_id,
+                    reason.as_deref(),
+                ));
+            }
         }
         let current_execution_generation =
             match crate::db::read::sandbox_view(&transaction, &sandbox_id_string)

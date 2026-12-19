@@ -1509,6 +1509,11 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
+                if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
+                    return Err(RestoreError::Other(format!(
+                        "refusing orphan residue removal for {canonical_id}: row carries a retained-filesystem hold"
+                    )));
+                }
                 let snapshots_dir = self.cache_root().join(&canonical_id).join("snapshots");
                 self.refuse_if_unretired_restore_upgrade_backup(
                     &canonical_id,

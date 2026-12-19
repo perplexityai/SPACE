@@ -224,6 +224,13 @@ fn a_discard_is_sent_only_for_a_sandbox_held_as_its_only_copy() {
             true,
         )
         .unwrap();
+        assert!(
+            discard_precheck(
+                &sandbox(SandboxLifecycleState::Suspended, restore_upgrade_reason),
+                true,
+            )
+            .is_err()
+        );
     }
     assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), true).is_err());
     assert!(discard_precheck(&sandbox(SandboxLifecycleState::Suspended, None), false).is_err());

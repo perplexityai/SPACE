@@ -20,7 +20,7 @@ use crate::db::{
     self, QuarantinedEvictionClaim, SUSPEND_CAPTURE_UNRESOLVED, SandboxEraseSafety as EraseSafety,
 };
 use crate::node_manager_transport::fake::{FakeNodeManager, ServedNodeManager};
-use crate::proto::{DeleteRequest, StateRequest};
+use crate::proto::{DeleteRequest, StateRequest, StopRequest};
 use crate::service::activation_support::internal_request;
 use crate::service::cleanup::CleanupAdmissionError;
 use crate::service::eviction::{
@@ -406,6 +406,24 @@ async fn orphan_recovery_reclaim_guard_and_eviction_skips_artifact_io() {
         .to_string();
     assert!(e2.contains("inspect restore-upgrade backup"), "{e2}");
     assert!(orphan.cleanups.lock().unwrap().is_empty());
+    // Marker-only orphan row (no snapshots/ directory on disk) still refuses residue removal.
+    std::fs::remove_file(&snaps).unwrap();
+    orphan
+        .svc
+        .db_conn()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
+            db::fixture::params![&os, client::RESTORE_UPGRADE_RETAINED_BACKUP],
+        )
+        .unwrap();
+    let e3 = svc
+        .run_quarantined_orphan_restore(&claimed, &plan)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e3.contains("retained-filesystem hold"), "{e3}");
+    assert!(orphan.cleanups.lock().unwrap().is_empty());
 
     // Eviction's snapshot scan does not queue behind saturated bulk `artifact_io` permits.
     let ev = H::new();
@@ -426,4 +444,81 @@ async fn orphan_recovery_reclaim_guard_and_eviction_skips_artifact_io() {
     std::fs::remove_dir_all(&bdir).unwrap();
     let r = tokio::time::timeout(t, ev.svc.evict_local_sandbox(&ev.id, claim(), None)).await;
     r.expect("must not stall").unwrap();
+}
+
+#[tokio::test]
+async fn stop_preserves_marked_failed_runtime_and_quarantine_reason_stays_non_suspend() {
+    let h = H::new();
+    let (_, bdir) = h.backup(AttemptId::new());
+    h.svc
+        .db_conn()
+        .unwrap()
+        .execute(
+            "UPDATE sandboxes SET state = 'failed', current_local_artifact_id = NULL, \
+             current_local_artifact_kind = NULL, current_local_artifact_origin = NULL, \
+             failure_reason = ?2 WHERE id = ?1",
+            db::fixture::params![&h.id, client::RESTORE_UPGRADE_RETAINED_BACKUP],
+        )
+        .unwrap();
+    let runtime_dir = h._tmp.path().join(&h.id);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::os::unix::fs::symlink(&h.cache, runtime_dir.join("fc.pid")).unwrap();
+
+    let stop_err = h
+        .svc
+        .stop(internal_request(StopRequest {
+            sandbox_id: h.id.clone(),
+            blocking: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stop_err.code(), Code::FailedPrecondition);
+    assert!(
+        client::is_retained_filesystem_only_copy_status(&stop_err),
+        "{stop_err}"
+    );
+    assert!(client::is_stop_not_admitted(&stop_err), "{stop_err}");
+    assert!(h.cleanups.lock().unwrap().is_empty());
+    let row = h.row();
+    assert_eq!(row.state, SandboxState::Failed.into());
+    assert_eq!(
+        row.failure_reason.as_deref(),
+        Some(client::RESTORE_UPGRADE_RETAINED_BACKUP)
+    );
+    assert_eq!(row.erase_safety(), EraseSafety::RetainedFilesystemOnlyCopy);
+    assert!(client::is_retained_filesystem_only_copy_status(
+        &h.del(None).await.unwrap_err()
+    ));
+    intact(&bdir);
+
+    // Row-intent quarantine completion must not classify restore-upgrade retention as a suspend
+    // snapshot publication failure, while keeping legacy suspend sentinels classified as such.
+    let conn = db::test_conn();
+    for (reason, expected_code) in [
+        (
+            client::RESTORE_UPGRADE_RETAINED_BACKUP,
+            ReasonCode::RuntimeProbeInconsistent,
+        ),
+        (
+            SUSPEND_CAPTURE_UNRESOLVED,
+            ReasonCode::SuspendSnapshotPublicationFailed,
+        ),
+    ] {
+        let sid = SandboxId::new().to_string();
+        db::fixture::insert_test_sandbox(&conn, &sid, SandboxState::Failed);
+        db::mark_cleanup_required(&conn, &sid, true, db::CleanupCompletion::Quarantine, reason)
+            .unwrap();
+        db::complete_row_intent_cleanup(&conn, &sid, db::CleanupCompletion::Quarantine, None)
+            .unwrap();
+        let row = db::read::sandbox(&conn, &sid).unwrap().unwrap();
+        assert_eq!(row.state, SandboxState::Quarantined.into());
+        assert_eq!(row.failure_reason.as_deref(), Some(reason));
+        assert_eq!(
+            db::current_quarantine_reason_wire_value(&conn, &sid)
+                .unwrap()
+                .as_deref(),
+            Some(expected_code.as_str())
+        );
+    }
 }

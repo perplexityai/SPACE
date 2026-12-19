@@ -10,7 +10,7 @@ pub struct QuarantineRecoveryFence {
 
 pub use pplx_space_sbx_mgr_protocol::{
     SUSPEND_CAPTURE_UNRESOLVED, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
-    suspend_evidence_requires_retention,
+    legacy_suspend_evidence_requires_retention, suspend_evidence_requires_retention,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -1549,7 +1549,7 @@ pub fn complete_row_intent_cleanup_for_job(
     let quarantine_reason = if orphan_cleanup {
         SandboxQuarantineReasonCode::OrphanedSandboxRowMissing
     } else if missing_suspend_artifact
-        || suspend_evidence_requires_retention(row.failure_reason.as_deref())
+        || legacy_suspend_evidence_requires_retention(row.failure_reason.as_deref())
     {
         SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed
     } else {

@@ -205,9 +205,11 @@ pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_back
 
 /// Whether `failure_reason` matches one of the two legacy exact suspend
 /// sentinels recognized by older servers that predate restore-upgrade
-/// retention. Used by the CLI's headerless fallback precheck so a discard
+/// retention. Used by the CLI's headerless fallback precheck (so a discard
 /// targeting a rolled-back server never sends an ordinary delete for a
-/// `restore_upgrade_retained_backup` row that server does not recognize.
+/// `restore_upgrade_retained_backup` row that server does not recognize) and
+/// by store quarantine classification so only suspend-capture/publish failures
+/// receive `SuspendSnapshotPublicationFailed`.
 pub fn legacy_suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     matches!(
         failure_reason,
@@ -227,11 +229,12 @@ pub fn is_restore_upgrade_retained_backup_reason(failure_reason: Option<&str>) -
         })
 }
 
-/// The shared retention policy for suspend evidence: whether a quarantined or
-/// failed sandbox with this `failure_reason` keeps its retained filesystem.
-/// An ordinary delete refuses such a row, and so does the eviction that
-/// follows a cluster-deleted report. Only an operator's discard delete
-/// (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
+/// The shared retention policy for erase safety: whether a quarantined or
+/// failed sandbox with this `failure_reason` keeps its retained filesystem
+/// (either suspend capture/publish evidence or a restore-upgrade retained
+/// backup). An ordinary delete or stop refuses such a row, and so does the
+/// eviction that follows a cluster-deleted report. Only an operator's discard
+/// delete (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
 pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     legacy_suspend_evidence_requires_retention(failure_reason)
         || is_restore_upgrade_retained_backup_reason(failure_reason)
