@@ -117,6 +117,7 @@ fn sample_pending_build() -> PendingBuildJob {
         content_hash: None,
         error: None,
         prior_release_ids: Some(vec![uid(R_SEED)]),
+        cluster_verified: true,
     }
 }
 

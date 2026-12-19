@@ -244,6 +244,15 @@ pub(crate) enum StateFileError {
         requested: EnvironmentReference,
     },
     #[error(
+        "rollback state file {path} has {count} pending build(s); run `space-admin-cli runtime upgrade build --settle-pending{flag}` or `--clear-pending{flag}` before resetting",
+        flag = format_state_file_flag(*custom_path, path)
+    )]
+    PendingBuilds {
+        path: PathBuf,
+        custom_path: bool,
+        count: usize,
+    },
+    #[error(
         "rollback state file {path} uses unsupported schema_version {version} (expected {STATE_SCHEMA_VERSION})"
     )]
     UnsupportedSchema { path: PathBuf, version: u64 },
@@ -566,14 +575,33 @@ impl UpgradeStateStore {
     pub(super) fn reset(&self) -> Result<bool, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
         if self.dry_run {
-            return self.load().map(|existing| existing.is_some());
+            let existing = self.load()?;
+            if let Some(state) = &existing
+                && !state.pending_builds.is_empty()
+            {
+                return Err(StateFileError::PendingBuilds {
+                    path: self.path.clone(),
+                    custom_path: self.custom_path,
+                    count: state.pending_builds.len(),
+                });
+            }
+            return Ok(existing.is_some());
         }
         if is_empty_for_reset(&self.path, file_name)? {
             return Ok(false);
         }
         let lock = acquire_state_lock(&self.path, file_name)?;
-        let existed = self.load_with_lock(Some(&lock))?.is_some();
-        remove_state_file(&self.path, file_name, &lock, existed)
+        let existing = self.load_with_lock(Some(&lock))?;
+        if let Some(state) = &existing
+            && !state.pending_builds.is_empty()
+        {
+            return Err(StateFileError::PendingBuilds {
+                path: self.path.clone(),
+                custom_path: self.custom_path,
+                count: state.pending_builds.len(),
+            });
+        }
+        remove_state_file(&self.path, file_name, &lock, existing.is_some())
     }
 }
 

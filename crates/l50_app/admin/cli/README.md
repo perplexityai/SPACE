@@ -44,6 +44,7 @@ space-admin-cli runtime campaign show <campaign> [--json]
 space-admin-cli runtime campaign list [--unfinished] [--json]
 space-admin-cli runtime upgrade state [--capture [--target <environment>] [--dry-run] | --reset [--dry-run]] [--state-file FILE] [--json]
 space-admin-cli runtime upgrade preflight --from <environment> --to <environment> [--report-only] [--json]
+space-admin-cli runtime upgrade build [seed --environment <environment> [--force] [--drill | [--publish-tag TAG]...] | code-runtime --environment <environment> [--base seed@sha256:...] [--force] [--drill | [--publish-tag TAG]...] | --settle-pending | --clear-pending [--force]] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards <snapshot|protect|fence-release|restore-pools|cleanup> [RELEASE_ID...] [--state-file FILE] [--dry-run] [--json]
 space-admin-cli runtime upgrade guards tag <RELEASE_ID> --tag TAG [--expected-current UUID] [--dry-run] [--json]
 space-admin-cli firewall rules show [--json]
@@ -160,6 +161,27 @@ unknown-environment population bindings. It exits 1 when any gate fails unless
 `--report-only` is passed, and still prints the full report or `--json` payload
 on stdout. Deployment-side configuration outside those Admin API endpoints isn't
 checked here.
+
+`runtime upgrade build` submits an idempotent `seed` or `code-runtime` build
+bound to `--environment`, records its pending receipt in the selected state
+file, and binds the completed release ID once the job finishes. `--settle-pending`
+is strictly read-only and requires a recorded `job_id` (verifying cluster
+identity before polling if the post-submit check did not complete); it cannot
+recover a release if the server accepted the `POST` before the CLI exited
+without saving that `job_id`. To recover a key-only receipt with no `job_id`,
+rerun `runtime upgrade build` with the exact original build arguments within the
+23-hour replay window to replay the saved `Idempotency-Key` (older key-only
+receipts are refused without replaying or deleting so you can reconcile build
+history and releases before `--clear-pending --force`). Before running `--clear-pending --force`, inspect
+build history (`/templates/{name}/builds`) and published releases as well as
+active builds: `--clear-pending --force` clears all pending records in the
+selected state file and does not record releases for discarded jobs. For a
+key-only receipt with no `job_id`, `--clear-pending --force` also requires that
+the 25-hour reservation quarantine has elapsed and that no live build is
+visible on `/templates/{name}/builds`. Settle or
+clear all pending builds before downgrading `space-admin-cli` to an earlier
+binary: active pending records fail closed on older CLIs so an older `state
+--reset` cannot delete unsettled receipts.
 
 `firewall` reads the cluster's firewall rules and runs their rollouts through
 `/admin/api/v1/firewall-rules` and `/admin/api/v1/firewall-rollouts`. `rules

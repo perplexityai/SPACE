@@ -117,6 +117,8 @@ pub(super) struct ReleaseWarmPoolRow {
 struct WireTemplateReleaseRow {
     id: Uuid,
     template_name: TemplateName,
+    #[serde(default)]
+    runtime: String,
     content_hash: String,
     tags: Vec<String>,
     #[serde(default)]
@@ -130,6 +132,7 @@ struct WireTemplateReleaseRow {
 pub(super) struct TemplateReleaseRow {
     pub(super) id: Uuid,
     pub(super) template_name: TemplateName,
+    pub(super) runtime: String,
     pub(super) content_hash: ContentHash,
     pub(super) raw_hash: String,
     pub(super) tags: Vec<String>,
@@ -157,6 +160,7 @@ impl TryFrom<WireTemplateReleaseRow> for TemplateReleaseRow {
         Ok(Self {
             id: wire.id,
             template_name: wire.template_name,
+            runtime: wire.runtime,
             content_hash,
             raw_hash: wire.content_hash,
             tags: wire.tags,
@@ -167,6 +171,10 @@ impl TryFrom<WireTemplateReleaseRow> for TemplateReleaseRow {
 }
 
 impl TemplateReleaseRow {
+    pub(super) fn is_firecracker(&self) -> bool {
+        self.runtime.is_empty() || self.runtime == "fc"
+    }
+
     pub(super) fn is_spelling_twin(&self, releases: &[Self]) -> bool {
         let Some(created_at) = self.created_at else {
             return false;
@@ -186,7 +194,6 @@ pub(super) fn api_error(status: u16, body: String) -> CliError {
     CliError::Api { status, body }
 }
 
-#[cfg(test)]
 pub(super) fn has_non_digest_tags(tags: &[String], release_digest: &ContentHash) -> bool {
     has_non_digest_tags_except(tags, release_digest, &BTreeSet::new())
 }
@@ -744,6 +751,14 @@ impl AdminClient {
         request: reqwest::RequestBuilder,
     ) -> Result<(u16, String), CliError> {
         const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+        self.send_raw_with_timeout(request, REQUEST_TIMEOUT).await
+    }
+
+    pub(super) async fn send_raw_with_timeout(
+        &self,
+        request: reqwest::RequestBuilder,
+        timeout: Duration,
+    ) -> Result<(u16, String), CliError> {
         let map_transport = |err: reqwest::Error| {
             let detail = if err.is_timeout() {
                 format!("request timed out: {err}")
@@ -753,7 +768,7 @@ impl AdminClient {
             CliError::Transport(detail)
         };
         let response = request
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await
             .map_err(map_transport)?;
