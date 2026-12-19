@@ -7,6 +7,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::proto::{
     EnqueueArtifactBackupRequest, PromoteSuspendUpload, enqueue_artifact_backup_request::Source,
 };
+use pplx_space_snapshot_model::LocalArtifactId;
 use pplx_space_snapshot_store::upload::{SuspendUpload, pending_suspends};
 
 use super::SandboxController;
@@ -19,9 +20,19 @@ use pplx_space_sbx_mgr_client::proto::{
 
 const HINT_BUDGET: Duration = Duration::from_secs(2);
 
-/// A rollback keeps the pin. A completed resume can clear it, but must
-/// still name the same active execution on the original worker.
-pub(super) fn resident(info: &SandboxInfo, sandbox: &Sandbox, upload: SuspendUpload) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Resident {
+    Confirmed,
+    CheckPin(LocalArtifactId, i64),
+}
+
+/// A paused VM can have rolled back a different suspend on the same pod.
+/// Never use a mismatched pin to authorize a restore or a recovery claim.
+pub(super) fn resident(
+    info: &SandboxInfo,
+    sandbox: &Sandbox,
+    upload: SuspendUpload,
+) -> Option<Resident> {
     if info.sandbox_id != sandbox.id.to_string()
         || !info.runtime_alive
         || info.cleanup.is_some()
@@ -37,18 +48,33 @@ pub(super) fn resident(info: &SandboxInfo, sandbox: &Sandbox, upload: SuspendUpl
             .as_ref()
             .is_some_and(|id| info.activation_attempt_id.as_ref() != Some(&id.to_string()))
     {
-        return false;
+        return None;
     }
     match info.lifecycle() {
-        SandboxLifecycleState::Started => info.execution_generation.is_some_and(|g| g > 0),
-        SandboxLifecycleState::Paused => {
-            upload.local_artifact_id.is_some()
-                && info.current_local_artifact_id
-                    == upload.local_artifact_id.map(|id| id.to_string())
-                && info.current_local_artifact_kind == Some(ArtifactKind::Full as i32)
-                && info.current_local_artifact_origin == Some(ArtifactOrigin::Suspend as i32)
+        SandboxLifecycleState::Started => info
+            .execution_generation
+            .filter(|g| *g > 0)
+            .map(|_| Resident::Confirmed),
+        SandboxLifecycleState::Paused
+            if info.current_local_artifact_kind == Some(ArtifactKind::Full as i32)
+                && info.current_local_artifact_origin == Some(ArtifactOrigin::Suspend as i32) =>
+        {
+            let pin = info
+                .current_local_artifact_id
+                .as_deref()?
+                .parse::<LocalArtifactId>()
+                .ok()?;
+            if pin == upload.local_artifact_id? {
+                return Some(Resident::Confirmed);
+            }
+            let generation = info.execution_generation.filter(|g| *g > 0)?;
+            (sandbox.lifecycle == "started"
+                && sandbox.active_pod_uid.is_some()
+                && upload.source_node_id.is_some()
+                && !pin.as_uuid().is_nil())
+            .then_some(Resident::CheckPin(pin, generation))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -180,12 +206,27 @@ impl LifecycleController {
                 .await
                 .map_err(|error| error.to_string())?
                 .into_inner();
-            Ok::<_, String>(match state.sandboxes.as_slice() {
-                [info] if state.missing_ids.is_empty() && resident(info, sandbox, upload) => {
-                    Some(info.lifecycle())
+            let [info] = state.sandboxes.as_slice() else {
+                return Ok(None);
+            };
+            if !state.missing_ids.is_empty() {
+                return Ok(None);
+            }
+            match resident(info, sandbox, upload) {
+                None => return Ok(None),
+                Some(Resident::Confirmed) => {}
+                Some(Resident::CheckPin(pin, generation)) => {
+                    if !pplx_space_snapshot_store::upload::ready_backup_with_unregistered_pin(
+                        db, id, upload.id, generation, pin,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    {
+                        return Ok(None);
+                    }
                 }
-                _ => None,
-            })
+            }
+            Ok::<_, String>(Some(info.lifecycle()))
         };
         match tokio::time::timeout(HINT_BUDGET, send).await {
             Ok(Ok(proof)) => return proof,

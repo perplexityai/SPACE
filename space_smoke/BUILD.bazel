@@ -117,6 +117,7 @@ py_library(
         "scenarios/local_console_seed_runtime_pair.py",
         "scenarios/local_console_turns_away_non_operators.py",
         "scenarios/local_deferred_btrfs_send_capture_restores_cross_node.py",
+        "scenarios/local_ecw_reconnect_after_suspend_rollback.py",
         "scenarios/local_ecw_template_build_from_oci_boots.py",
         "scenarios/local_encrypted_disk_forks.py",
         "scenarios/local_encrypted_resuspend_preserves_cow.py",

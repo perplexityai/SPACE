@@ -75,6 +75,39 @@ pub async fn reconnect_upload(
         .await?)
 }
 
+/// A suspend can roll back to a live paused VM before registering its pin.
+/// Check the selected backup and the absence of a competing upload together.
+/// This is not a recovery claim: only the worker can resume that resident VM.
+pub async fn ready_backup_with_unregistered_pin(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    selected: SnapshotId,
+    generation: i64,
+    pin: LocalArtifactId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+            SELECT 1 FROM snapshots sn
+             WHERE sn.id = $1 AND sn.sandbox_id = $2 AND sn.generation = $3
+               AND sn.state = 'ready' AND sn.type = 'full' AND sn.artifact_origin = 'suspend'
+               AND NOT EXISTS (
+                   SELECT 1 FROM snapshots other
+                    WHERE other.sandbox_id = $2
+                      AND (other.local_artifact_id = $4 OR
+                           (other.state = 'creating' AND other.type = 'full'
+                            AND (other.artifact_origin = 'suspend' OR other.artifact_origin IS NULL)
+                            AND (other.generation IS NULL OR other.generation = $3)))
+               )
+        )"
+    ))
+    .bind(selected)
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(pin.as_uuid())
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// How long the stalest `creating` snapshot of `sandbox_id` has gone without
 /// upload activity, by the database clock, or `None` when none is in flight.
 /// Fork snapshots don't count; suspend, stop, and named-snapshot backups all

@@ -1625,7 +1625,7 @@ mod response_tests {
 
     #[test]
     fn legacy_worker_proves_pinned_rollback_or_same_generation_resume() {
-        use crate::controllers::sandbox::upload_priority::resident;
+        use crate::controllers::sandbox::upload_priority::{Resident, resident};
         use pplx_space_sbx_mgr_client::proto::{
             ArtifactKind, ArtifactOrigin, SandboxInfo, SandboxLifecycleState,
         };
@@ -1649,16 +1649,92 @@ mod response_tests {
             current_local_artifact_origin: Some(ArtifactOrigin::Suspend as i32),
             ..Default::default()
         };
-        assert!(resident(&info, &sandbox, upload));
+        assert_eq!(resident(&info, &sandbox, upload), Some(Resident::Confirmed));
         info.current_local_artifact_id = None;
-        assert!(!resident(&info, &sandbox, upload));
+        assert_eq!(resident(&info, &sandbox, upload), None);
         info.lifecycle = Some(SandboxLifecycleState::Started as i32);
-        assert!(resident(&info, &sandbox, upload));
+        assert_eq!(resident(&info, &sandbox, upload), Some(Resident::Confirmed));
         info.execution_generation = Some(6);
-        assert!(!resident(&info, &sandbox, upload));
+        assert_eq!(resident(&info, &sandbox, upload), None);
         info.execution_generation = Some(7);
         info.runtime_alive = false;
-        assert!(!resident(&info, &sandbox, upload));
+        assert_eq!(resident(&info, &sandbox, upload), None);
+    }
+
+    #[test]
+    fn mismatched_suspend_pin_requires_a_live_identified_started_carrier() {
+        use crate::controllers::sandbox::upload_priority::{Resident, resident};
+        use pplx_space_sbx_mgr_client::proto::{
+            ArtifactKind, ArtifactOrigin, SandboxInfo, SandboxLifecycleState,
+        };
+        use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
+        let mut sandbox = sandbox_with_network_policy(None, 1, None, None);
+        sandbox.lifecycle = "started".into();
+        sandbox.active_node_id = Some(NodeId::new());
+        sandbox.active_execution_generation = Some(7);
+        sandbox.active_pod_uid = Some(PodUid::parse("pod-7").unwrap());
+        let upload = pplx_space_snapshot_store::upload::SuspendUpload {
+            id: SnapshotId::new(),
+            local_artifact_id: Some(LocalArtifactId::new()),
+            source_node_id: sandbox.active_node_id,
+        };
+        let pin = LocalArtifactId::new();
+        let info = SandboxInfo {
+            sandbox_id: sandbox.id.to_string(),
+            runtime_alive: true,
+            execution_generation: Some(7),
+            pod_uid: Some("pod-7".into()),
+            lifecycle: Some(SandboxLifecycleState::Paused as i32),
+            current_local_artifact_id: Some(pin.to_string()),
+            current_local_artifact_kind: Some(ArtifactKind::Full as i32),
+            current_local_artifact_origin: Some(ArtifactOrigin::Suspend as i32),
+            ..Default::default()
+        };
+        assert_eq!(
+            resident(&info, &sandbox, upload),
+            Some(Resident::CheckPin(pin, 7))
+        );
+        for refused in [
+            SandboxInfo {
+                runtime_alive: false,
+                ..info.clone()
+            },
+            SandboxInfo {
+                state_degraded: true,
+                ..info.clone()
+            },
+            SandboxInfo {
+                cleanup: Some(Default::default()),
+                ..info.clone()
+            },
+            SandboxInfo {
+                execution_generation: Some(8),
+                ..info.clone()
+            },
+            SandboxInfo {
+                pod_uid: Some("replacement".into()),
+                ..info.clone()
+            },
+            SandboxInfo {
+                current_local_artifact_id: None,
+                ..info.clone()
+            },
+            SandboxInfo {
+                current_local_artifact_kind: Some(ArtifactKind::Disk as i32),
+                ..info.clone()
+            },
+            SandboxInfo {
+                current_local_artifact_origin: Some(ArtifactOrigin::Stop as i32),
+                ..info.clone()
+            },
+        ] {
+            assert_eq!(resident(&refused, &sandbox, upload), None);
+        }
+        sandbox.lifecycle = "suspending".into();
+        assert_eq!(resident(&info, &sandbox, upload), None);
+        sandbox.lifecycle = "started".into();
+        sandbox.active_pod_uid = None;
+        assert_eq!(resident(&info, &sandbox, upload), None);
     }
 
     fn sandbox_with_network_policy(

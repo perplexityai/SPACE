@@ -320,6 +320,7 @@ enum MissingPodSuspendMarker {
 #[cfg(feature = "kubernetes")]
 #[derive(Clone, Copy, Debug)]
 enum ConnectSuspendRaceNode {
+    Resident,
     Lost,
     /// An older capture doesn't fence this execution's recovery claim.
     PriorCapture,
@@ -408,12 +409,26 @@ async fn build_kubernetes_app_state_fixture(
             )
         }
     };
+    let mut pods: Vec<_> = initial_pod.into_iter().collect();
+    if matches!(existing_pod, ExistingPod::AtWorker) {
+        let mut api =
+            crate::controllers::substrate::kubernetes::test_fixtures::node_api_pod_on_node(
+                "worker-api",
+                &format!("node-{worker_node_id}"),
+            );
+        api.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            "space.pplx.net/node-api-port".to_owned(),
+            worker.port().to_string(),
+        )]));
+        api.status.as_mut().unwrap().pod_ip = Some("127.0.0.1".to_owned());
+        pods.push(api);
+    }
     let kubernetes =
-        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_proxy_port_and_pod(
+        crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store_client_proxy_port_and_pods(
             pool.clone(),
             client,
             worker.port(),
-            initial_pod,
+            pods,
         );
     let substrate = crate::controllers::substrate::Substrate::from_kubernetes(kubernetes);
     let mut state = AppState::from_pool(pool.clone()).await?;
@@ -607,6 +622,7 @@ async fn missing_pod_suspend_fixture(
         old_snapshot_id,
         SnapshotState::Ready,
         (Some(worker), old_artifact_id),
+        None,
         "s3://space-test/suspend-snapshots/old?region=us-east-1",
     )
     .await?;
@@ -627,6 +643,7 @@ async fn missing_pod_suspend_fixture(
         current_snapshot_id,
         snapshot_state.parse()?,
         (Some(worker), current_artifact_id),
+        None,
         storage_uri,
     )
     .await?;
@@ -664,6 +681,9 @@ async fn connect_suspend_race_fixture(
     #[default(ConnectSuspendRaceNode::Recorded)] node: ConnectSuspendRaceNode,
 ) -> TestResult<ConnectSuspendRaceFixture> {
     let app_state = match node {
+        ConnectSuspendRaceNode::Resident => {
+            build_kubernetes_app_state_fixture(ExistingPod::AtWorker).await?
+        }
         ConnectSuspendRaceNode::Lost => missing_pod_kubernetes_app_state_fixture().await?,
         _ => kubernetes_app_state_fixture().await?,
     };
@@ -682,7 +702,11 @@ async fn connect_suspend_race_fixture(
     .await?;
     let pod = (
         Some(format!("{CONNECT_SUSPEND_RACE_POD_NAME}-uid")),
-        Some("127.0.0.2"),
+        Some(if matches!(node, ConnectSuspendRaceNode::Resident) {
+            "127.0.0.1"
+        } else {
+            "127.0.0.2"
+        }),
     );
     if !matches!(node, ConnectSuspendRaceNode::Unrecorded) {
         track_execution(
@@ -731,20 +755,25 @@ async fn connect_suspend_race_fixture(
         .await?;
     }
     use ConnectSuspendRaceNode::{Lost, Recorded};
-    let source = matches!(node, Recorded | Lost).then_some(worker);
+    let source =
+        matches!(node, Recorded | Lost | ConnectSuspendRaceNode::Resident).then_some(worker);
     insert_suspend_snapshot(
         pool,
         sandbox_id,
         snapshot_id,
         pplx_space_snapshot_model::SnapshotState::Creating,
         (source, artifact_id),
+        matches!(node, ConnectSuspendRaceNode::Resident)
+            .then_some(pplx_space_sandbox_model::ExecutionGeneration::new(1)?),
         storage_uri,
     )
     .await?;
     if matches!(node, ConnectSuspendRaceNode::PriorCapture) {
         start_sandbox(pool, sandbox_id, Some(worker)).await?;
     }
-    set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
+    if !matches!(node, ConnectSuspendRaceNode::Resident) {
+        set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
+    }
     insert_connect_route_observed_state(pool, sandbox_id, worker, "paused").await?;
     let org = seed_organization(&app_state.pool).await?;
     let app = e2b_api_routes()
@@ -5252,6 +5281,7 @@ async fn connect_route_recovers_missing_pod_despite_newer_failed_snapshot_attemp
         failed_attempt,
         pplx_space_snapshot_model::SnapshotState::Creating,
         (Some(fixture.app_state.worker_node_id), failed_artifact),
+        None,
         "s3://space-test/suspend-snapshots/failed-attempt?region=us-east-1",
     )
     .await?;
@@ -5381,6 +5411,64 @@ async fn runtime_client_recovers_missing_suspending_pod(
         Some(fixture.storage_uri)
     );
 
+    Ok(())
+}
+
+#[cfg(feature = "kubernetes")]
+#[rstest]
+#[tokio::test]
+async fn connect_resumes_paused_carrier_after_a_later_capture_failed_before_registration(
+    #[future]
+    #[with(ConnectSuspendRaceNode::Resident)]
+    connect_suspend_race_fixture: TestResult<ConnectSuspendRaceFixture>,
+) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let race = connect_suspend_race_fixture.await?;
+    let pool = &race.app_state.pool;
+    let id = race.sandbox_id;
+    let key = id.to_string();
+    let worker = race.app_state.worker.state();
+    pplx_space_snapshot_store::upload::finalize_attempt(
+        &mut *pool.acquire().await?,
+        race.snapshot_id,
+        pplx_space_snapshot_model::SnapshotState::Ready,
+        None,
+        None,
+    )
+    .await?
+    .ok_or("the previous upload was registered")?;
+    let uid = format!("{CONNECT_SUSPEND_RACE_POD_NAME}-uid");
+    let mut record = pplx_space_node_api_sim::SandboxRecord::new_creating(
+        key.clone(),
+        "seed".into(),
+        "fc".into(),
+        "root".into(),
+        None,
+        false,
+    )
+    .with_allocation(1, &uid, "127.0.0.1");
+    record.status = status::PAUSED.to_owned();
+    worker.insert_new(record).await?;
+    // A later suspend replaced the local pin but failed before registering a backup.
+    worker
+        .stall_promotion_on_paused_vm(key.clone(), Uuid::now_v7().to_string())
+        .await;
+    let request = spawn_connect_request(&race, false).await?;
+    let response = request.await?;
+    let hint = worker
+        .take_suspend_promotion(&key)
+        .await
+        .ok_or("connect reached the source worker")?;
+    assert_eq!(hint.local_artifact_id, race.artifact_id.to_string());
+    let code = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await?;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(worker.get(&key).await?.status, status::RUNNING);
+    let carrier = execution_generation(pool, id, 1).await?;
+    assert!(carrier.active && carrier.state == "running");
+    assert!(race.app_state.pod_creates.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -6306,6 +6394,7 @@ async fn insert_suspend_snapshot(
     snapshot_id: SnapshotId,
     state: pplx_space_snapshot_model::SnapshotState,
     (source_node_id, artifact_id): (Option<NodeId>, Uuid),
+    generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     storage_uri: &str,
 ) -> TestResult {
     pplx_space_snapshot_store::insert(
@@ -6319,6 +6408,7 @@ async fn insert_suspend_snapshot(
             storage_uri.parse()?,
         )
         .with_source_node_id(source_node_id)
+        .with_generation(generation)
         .with_artifact(pplx_space_snapshot_store::SnapshotArtifact::new(
             Some(pplx_space_snapshot_model::LocalArtifactId::from_uuid(
                 artifact_id,
@@ -6421,6 +6511,7 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
         snapshot,
         pplx_space_snapshot_model::SnapshotState::Creating,
         (Some(node), artifact),
+        None,
         "s3://space-test/suspend-snapshots/local?region=us-east-1",
     )
     .await?;
