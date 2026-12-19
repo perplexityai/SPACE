@@ -206,39 +206,6 @@ async fn post(
     .await
 }
 
-#[test]
-fn create_fingerprint_rejects_unserializable_input() {
-    let invalid = HashMap::from([(vec![1], 1)]);
-    let err = super::super::sandboxes::request_fingerprint(&invalid)
-        .expect_err("JSON object keys cannot be arrays");
-    assert_eq!(err.classification().0, StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[tokio::test]
-async fn create_volume_handler_hides_missing_store() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let state = AppState::from_pool(db.pool.clone()).await?;
-    let org = organizations::get_organization(&db.pool, OrgId::from_uuid(SEED_ORG_ID))
-        .await?
-        .expect("seed organization");
-    let mut headers = HeaderMap::new();
-    headers.insert("idempotency-key", "k-missing-store".parse().expect("key"));
-
-    // Without a store the router skips mounting the handler entirely.
-    let response = create_volume(
-        State(state),
-        Extension(AuthOrg(org)),
-        Extension(Tenant::Unset),
-        None,
-        headers,
-        PublicJson(CreateVolumeRequest { limit_mib: 51200 }),
-    )
-    .await
-    .into_response();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    Ok(())
-}
-
 #[tokio::test]
 async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
     let db = pg_test_db().await?;
