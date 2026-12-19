@@ -342,13 +342,17 @@ function releaseTagsDisplay(sandbox: Sandbox) {
   if (tags.length === 0) return '-';
 
   return (
-    <Space wrap size={4}>
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, maxWidth: '100%', minWidth: 0 }}>
       {tags.map((tag) => (
-        <StatusPill key={tag} tone={tag === 'latest' ? 'positive' : 'info'}>
-          {tag}
-        </StatusPill>
+        <Tooltip key={tag} title={tag} trigger={['hover', 'focus']}>
+          <span tabIndex={0} style={{ display: 'inline-flex', maxWidth: '100%', minWidth: 0 }}>
+            <StatusPill tone={tag === 'latest' ? 'positive' : 'info'}>
+              {tag}
+            </StatusPill>
+          </span>
+        </Tooltip>
       ))}
-    </Space>
+    </div>
   );
 }
 

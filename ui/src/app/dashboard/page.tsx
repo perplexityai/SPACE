@@ -16,14 +16,30 @@ import {
   IconX,
 } from '@tabler/icons-react';
 import { adminApi } from '@/lib/api';
+import { runBounded } from '@/lib/drain-preview';
 import { heartbeat as nodeHeartbeat } from '@/lib/node-drain';
-import { getConsoleSandboxList, type AdminOperationRecord } from '@/lib/public-api';
+import {
+  fillOccupancy,
+  occupancyPath,
+  settleOccupancy,
+  type RowOccupancy,
+} from '@/lib/node-occupancy';
+import {
+  getConsoleSandboxList,
+  getSpacedVersionCounts,
+  type AdminOperationRecord,
+} from '@/lib/public-api';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
 import { SANDBOX_LIFECYCLE_STATES } from '@/lib/sandbox-lifecycle';
 import {
   isFailedOrQuarantinedSandbox,
   mergeAttentionResponse,
 } from '@/lib/sandbox-list';
+import {
+  parseServerSpacedCounts,
+  spacedCountsFromServer,
+  type SpacedCounts,
+} from '@/lib/spaced-counts';
 import {
   MetricCard,
   PageHeader,
@@ -332,6 +348,11 @@ export default function DashboardOverviewPage() {
   const [nodes, setNodes] = useState<FeedState<AdminNodeResponse[]>>(() =>
     initialFeed<AdminNodeResponse[]>([]),
   );
+  const [fleetCounts, setFleetCounts] = useState<FeedState<SpacedCounts | null>>(() =>
+    initialFeed<SpacedCounts | null>(null),
+  );
+  const [watchlistOccupancy, setWatchlistOccupancy] = useState<Record<string, RowOccupancy>>({});
+  const watchlistOccupancyAbortRef = useRef<AbortController | null>(null);
   const [opBuckets, setOpBuckets] = useState<OperationBuckets>(() => initialOpBuckets());
   const [warmPools, setWarmPools] = useState<FeedState<ClusterPoolConfig[]>>(() =>
     initialFeed<ClusterPoolConfig[]>([]),
@@ -437,7 +458,7 @@ export default function DashboardOverviewPage() {
         }),
 
       fetchWithTimeout(signal, (reqSignal) =>
-        adminApi.get<AdminNodeResponse[]>('/v1/nodes', { signal: reqSignal }),
+        adminApi.get<AdminNodeResponse[]>('/v1/nodes?include_occupancy=false', { signal: reqSignal }),
       )
         .then((res) => {
           if (current !== requestId.current) return;
@@ -457,6 +478,38 @@ export default function DashboardOverviewPage() {
             loading: false,
             loaded: true,
             error: errorMessage(err, 'Failed to load fleet nodes'),
+          }));
+        }),
+
+      fetchWithTimeout(signal, (reqSignal) => getSpacedVersionCounts(reqSignal))
+        .then((res) => {
+          if (current !== requestId.current) return;
+          const groups = parseServerSpacedCounts(res);
+          if (!groups) {
+            setFleetCounts((prev) => ({
+              ...prev,
+              loading: false,
+              loaded: true,
+              error: 'Unexpected sandbox count response',
+            }));
+            return;
+          }
+          anySucceeded = true;
+          setFleetCounts({
+            data: spacedCountsFromServer(groups),
+            loading: false,
+            loaded: true,
+            lastSuccessAt: Date.now(),
+            error: null,
+          });
+        })
+        .catch((err: unknown) => {
+          if (current !== requestId.current) return;
+          setFleetCounts((prev) => ({
+            ...prev,
+            loading: false,
+            loaded: true,
+            error: errorMessage(err, 'Failed to load cluster sandbox counts'),
           }));
         }),
 
@@ -666,6 +719,44 @@ export default function DashboardOverviewPage() {
       displayedNodes,
     };
   }, [nodes.data, nowMs]);
+
+  const watchlistTargetIds = useMemo(
+    () =>
+      fleetMetrics.displayedNodes
+        .filter(({ node }) => (node.role ?? '').toLowerCase() !== 'cluster')
+        .map(({ node }) => node.id),
+    [fleetMetrics.displayedNodes],
+  );
+  const watchlistTargetKey = watchlistTargetIds.join(',');
+
+  useEffect(() => {
+    watchlistOccupancyAbortRef.current?.abort();
+    if (!nodes.lastSuccessAt || !watchlistTargetKey) return;
+    const ids = watchlistTargetKey.split(',');
+    const controller = new AbortController();
+    watchlistOccupancyAbortRef.current = controller;
+    void fillOccupancy(
+      ids,
+      (nodeId) =>
+        fetchWithTimeout(controller.signal, (reqSignal) =>
+          adminApi.get<AdminNodeResponse>(occupancyPath(nodeId), {
+            signal: reqSignal,
+          }),
+        ),
+      (nodeId, result) => {
+        const atMs = Date.now();
+        setWatchlistOccupancy((prev) => ({
+          ...prev,
+          [nodeId]: settleOccupancy(prev[nodeId], result, atMs),
+        }));
+      },
+      runBounded,
+      controller.signal,
+    ).catch(() => {});
+    return () => {
+      controller.abort();
+    };
+  }, [nodes.lastSuccessAt, watchlistTargetKey]);
 
   const attentionMetrics = useMemo(() => {
     const hasSuccess = attention.lastSuccessAt !== null;
@@ -933,24 +1024,46 @@ export default function DashboardOverviewPage() {
   const nodesHasSuccess = nodes.lastSuccessAt !== null;
   const nodesStale = nodes.error !== null && nodesHasSuccess;
 
-  const activeFleetValue = !nodesHasSuccess
-    ? '-'
-    : fleetMetrics.occupancyStatus === 'unavailable'
-      ? '—'
-      : fleetMetrics.occupancyStatus === 'partial'
-        ? `${formatCompactNumber(fleetMetrics.activeTotal)} (partial)`
-        : formatCompactNumber(fleetMetrics.activeTotal);
+  const fleetCountsHasSuccess = fleetCounts.lastSuccessAt !== null && fleetCounts.data !== null;
+  const fleetCountsStale = fleetCountsHasSuccess && fleetCounts.error !== null;
+
+  const activeFleetValue = fleetCountsHasSuccess
+    ? formatCompactNumber(fleetCounts.data!.running)
+    : !fleetCounts.loaded || !nodesHasSuccess
+      ? '-'
+      : fleetMetrics.occupancyStatus === 'unavailable'
+        ? '—'
+        : fleetMetrics.occupancyStatus === 'partial'
+          ? `${formatCompactNumber(fleetMetrics.activeTotal)} (partial)`
+          : formatCompactNumber(fleetMetrics.activeTotal);
 
   const activeFleetMeta = useMemo(() => {
-    if (!nodesHasSuccess) return nodes.error ?? 'Loading node occupancy...';
+    if (fleetCountsHasSuccess) {
+      const counts = fleetCounts.data!;
+      const nodeSuffix = nodesHasSuccess ? ` across ${fleetMetrics.totalNodes} nodes` : '';
+      const base = `${formatCompactNumber(counts.listed)} non-deleted sandboxes${nodeSuffix}`;
+      return fleetCountsStale ? `Stale · ${fleetCounts.error} (${base})` : base;
+    }
+    if (!fleetCounts.loaded) return 'Loading fleet load...';
+    if (!nodesHasSuccess) return nodes.error ?? 'Loading fleet load...';
     const base =
       fleetMetrics.occupancyStatus === 'unavailable'
-        ? `Occupancy unavailable across ${fleetMetrics.totalNodes} nodes`
+        ? `Per-node occupancy on Nodes page (${fleetMetrics.totalNodes} nodes)`
         : fleetMetrics.occupancyStatus === 'partial'
           ? `Subtotal from ${fleetMetrics.occupancyCountedNodes} of ${fleetMetrics.totalNodes} nodes · ${formatCompactNumber(fleetMetrics.localSnapshotsTotal)} local snapshots`
           : `${formatCompactNumber(fleetMetrics.localSnapshotsTotal)} local snapshots across ${fleetMetrics.totalNodes} nodes`;
     return nodesStale ? `Stale · ${nodes.error} (${base})` : base;
-  }, [nodes.error, nodesHasSuccess, nodesStale, fleetMetrics]);
+  }, [
+    fleetCounts.data,
+    fleetCounts.error,
+    fleetCounts.loaded,
+    fleetCountsHasSuccess,
+    fleetCountsStale,
+    nodes.error,
+    nodesHasSuccess,
+    nodesStale,
+    fleetMetrics,
+  ]);
 
   const fleetNodesTone: 'neutral' | 'positive' | 'warning' | 'negative' = !nodesHasSuccess
     ? 'neutral'
@@ -963,6 +1076,7 @@ export default function DashboardOverviewPage() {
   const anyFeedError = Boolean(
     attention.error ||
       nodes.error ||
+      fleetCounts.error ||
       operationMetrics.anyDegraded ||
       warmPools.error ||
       warmPoolPolicies.error ||
@@ -1010,11 +1124,15 @@ export default function DashboardOverviewPage() {
           value={activeFleetValue}
           meta={activeFleetMeta}
           tone={
-            !nodesHasSuccess
-              ? 'neutral'
-              : nodesStale || fleetMetrics.occupancyStatus !== 'complete'
+            fleetCountsHasSuccess
+              ? fleetCountsStale
                 ? 'warning'
                 : 'neutral'
+              : !nodesHasSuccess
+                ? 'neutral'
+                : nodesStale
+                  ? 'warning'
+                  : 'neutral'
           }
           icon={<IconBox size={16} stroke={1.75} />}
           href={`/dashboard/sandboxes?node=assigned&status=${ACTIVE_FLEET_STATUSES}`}
@@ -1233,9 +1351,13 @@ export default function DashboardOverviewPage() {
         <SectionPanel
           title="Node Watchlist"
           subtitle={
-            fleetMetrics.degradedCount > 0
-              ? `${fleetMetrics.degradedCount} node${fleetMetrics.degradedCount === 1 ? '' : 's'} degraded, draining, stale, or cordoned.`
-              : 'All nodes healthy; showing highest-occupancy workers.'
+            !nodesHasSuccess
+              ? 'Loading fleet nodes...'
+              : fleetMetrics.degradedCount > 0
+                ? `${fleetMetrics.degradedCount} node${fleetMetrics.degradedCount === 1 ? '' : 's'} degraded, draining, stale, or cordoned.`
+                : fleetMetrics.occupancyStatus === 'unavailable'
+                  ? 'All nodes healthy; showing sample worker nodes.'
+                  : 'All nodes healthy; showing highest-occupancy workers.'
           }
           extra={
             <Link
@@ -1309,14 +1431,38 @@ export default function DashboardOverviewPage() {
                               )}
                             </td>
                             <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-                              {node.occupancy_unavailable || node.sandboxes_active === null ? (
-                                <span style={{ color: 'var(--fg-tertiary)' }}>-</span>
-                              ) : (
-                                node.sandboxes_active
-                              )}
+                              {(() => {
+                                const rowOcc = watchlistOccupancy[node.id];
+                                const active = rowOcc?.counted?.sandboxes_active ?? (node.occupancy_unavailable ? null : node.sandboxes_active);
+                                const stale = Boolean(rowOcc?.unavailable && rowOcc.counted);
+                                if (active === null || active === undefined) {
+                                  return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
+                                }
+                                if (stale) {
+                                  return (
+                                    <Tooltip title="Last occupancy read failed; showing previous count">
+                                      <span style={{ color: 'var(--status-warning)' }}>{active} (stale)</span>
+                                    </Tooltip>
+                                  );
+                                }
+                                return active;
+                              })()}
                             </td>
                             <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', color: 'var(--fg-secondary)' }}>
-                              {node.occupancy_unavailable || node.sandboxes_local_snapshots === null ? '-' : node.sandboxes_local_snapshots}
+                              {(() => {
+                                const rowOcc = watchlistOccupancy[node.id];
+                                const snaps = rowOcc?.counted?.sandboxes_local_snapshots ?? (node.occupancy_unavailable ? null : node.sandboxes_local_snapshots);
+                                const stale = Boolean(rowOcc?.unavailable && rowOcc.counted);
+                                if (snaps === null || snaps === undefined) return '-';
+                                if (stale) {
+                                  return (
+                                    <Tooltip title="Last occupancy read failed; showing previous count">
+                                      <span style={{ color: 'var(--status-warning)' }}>{snaps} (stale)</span>
+                                    </Tooltip>
+                                  );
+                                }
+                                return snaps;
+                              })()}
                             </td>
                             <td style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
                               {(node.role ?? '').toLowerCase() === 'cluster'

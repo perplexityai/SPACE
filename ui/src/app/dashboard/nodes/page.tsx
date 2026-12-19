@@ -1331,7 +1331,7 @@ export default function NodesPage() {
     {
       title: 'State',
       dataIndex: 'state',
-      width: 118,
+      width: 136,
       ...sortable('state'),
       render: (value: string | null, record) => {
         const lines = runtimeInstallationLines(record.runtime_installations);
@@ -1448,13 +1448,14 @@ export default function NodesPage() {
     },
     {
       title: 'Liveness',
-      width: 142,
+      width: 186,
       ...sortable('liveness'),
+      onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_, record) => renderNodeLiveness(record, nodeAgeReferenceMs),
     },
     {
       title: 'Drain',
-      width: 175,
+      width: 148,
       ...sortable('drain'),
       render: (_, record) => {
         const previewBadge = renderPreviewBadge(record);

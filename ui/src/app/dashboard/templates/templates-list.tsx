@@ -128,7 +128,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Name',
       ...sortable('name'),
-      width: 205,
+      width: 184,
       fixed: 'left',
       render: (_, row) => (
         <Space orientation="vertical" size={0} style={{ width: '100%' }}>
@@ -149,7 +149,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Organization',
       ...sortable('org'),
-      width: 142,
+      width: 118,
       render: (_, row) => (row.orgId === null ? <Text type="secondary">System</Text> : (
         <Tooltip title={row.orgId}>
           <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{orgLabel(row.orgId)}</span>
@@ -159,7 +159,8 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Current release',
       ...sortable('release'),
-      width: 215,
+      width: 196,
+      onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_, row) => {
         if (row.published === null) {
           return releasesReadError
@@ -242,13 +243,13 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Latest build',
       ...sortable('build'),
-      width: 138,
+      width: 122,
       render: (_, row) => <LatestBuildCell latest={builds.get(row.name)} now={Date.now()} />,
     },
     {
       title: 'Pool',
       ...sortable('pool'),
-      width: 102,
+      width: 94,
       render: (_, row) => {
         const { pool } = row;
         if (!pool.active) {
@@ -278,7 +279,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     },
     {
       title: 'Network',
-      width: 112,
+      width: 102,
       render: (_, row) => {
         const label = compactNetworkPolicyLabel(row.template.network_policy);
         return (
@@ -311,7 +312,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Nodes',
       ...sortable('nodes'),
-      width: 76,
+      width: 72,
       align: 'right',
       render: (_, row) => {
         if (row.nodeCount === null) {
@@ -331,7 +332,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Actions',
       fixed: 'right',
-      width: 96,
+      width: 90,
       render: (_, row) => (
         <Space size={2}>
           {SYSTEM_TEMPLATES.has(row.name) && data.canAdminTemplates ? (
@@ -480,7 +481,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           loading={loadingTemplates}
           size="small"
           tableLayout="fixed"
-          scroll={{ x: 1160 }}
+          scroll={{ x: 1030 }}
           pagination={{
             current: page,
             pageSize: state.size,

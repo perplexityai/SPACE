@@ -1966,7 +1966,8 @@ function SandboxesPage() {
     {
       title: 'Disk',
       dataIndex: 'disk_usage_bytes',
-      width: 64,
+      width: 92,
+      onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (v: number | null) => (
         <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
           {formatBytes(v)}
@@ -1976,7 +1977,7 @@ function SandboxesPage() {
     {
       title: 'Age',
       dataIndex: 'age',
-      width: 85,
+      width: 72,
       render: (v: string) => (
         <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
           {v || '-'}
