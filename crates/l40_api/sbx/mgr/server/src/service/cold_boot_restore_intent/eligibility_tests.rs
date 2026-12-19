@@ -21,8 +21,7 @@ use super::{
     assess_plaintext_upgrade_eligibility,
     assess_plaintext_upgrade_eligibility_with_subvolume_probe, classify_restore_locality,
     dm_mapper_or_loop_present_in, dm_mapper_or_loop_present_in_with,
-    node_cold_boot_restore_gate_open, node_cold_boot_restore_gate_open_with_timeout,
-    open_selected_plaintext_disk,
+    node_cold_boot_restore_gate_open, open_selected_plaintext_disk,
 };
 use crate::node_manager_transport::fake::FakeNodeManager;
 use crate::service::recovery_cross_node::{
@@ -765,6 +764,9 @@ fn c4_search_only_instance_dir_traverses_with_o_path_and_rejects_non_btrfs() {
     // Positive real-btrfs `O_PATH` `fstatfs` coverage lives in
     // `pplx_space_btrfs::fd::tests::is_subvolume_probes_search_only_o_path_btrfs_subvolume`.
     use std::os::unix::fs::PermissionsExt as _;
+    if !pplx_space_test_env::unprivileged_or_skip("enforce search-only directory permissions") {
+        return;
+    }
 
     let (e0, _) = compiled_pair();
     let fx = Fixture::new(&e0);
@@ -945,8 +947,10 @@ fn c4_local_and_remote_restore_locality_classification() {
         rem(None, miss)
     );
     assert_eq!(go(&sbx_id, src, None, st, false), rem(st, sel));
+    assert_eq!(go(&sbx_id, src, st, st, false), rem(st, sel));
     assert_eq!(go(&sbx_id, ro, nw, ol, false), rem(nw, sel));
     assert_eq!(go(&sbx_id, src, nw, ol, true), rem(nw, sel));
+    assert_eq!(go(&sbx_id, src, None, st, true), rem(None, miss));
 }
 
 #[tokio::test]
@@ -980,19 +984,35 @@ async fn c4_live_gate_query_fails_closed_when_capability_absent_or_off() {
             "{label}"
         );
     }
+    let received = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify = std::sync::Arc::clone(&received);
     let stalled = FakeNodeManager::default()
         .unary_async(
             "GetCloneCapabilities",
-            |_: CloneCapabilitiesRequest| async {
-                std::future::pending::<Result<CloneCapabilitiesResponse, Status>>().await
+            move |_: CloneCapabilitiesRequest| {
+                notify.notify_one();
+                std::future::pending::<Result<CloneCapabilitiesResponse, Status>>()
             },
         )
         .serve();
-    assert!(
-        !node_cold_boot_restore_gate_open_with_timeout(
-            &stalled.connector(),
-            Duration::from_millis(50)
-        )
+    let (conn, started) = (stalled.connector(), tokio::time::Instant::now());
+    let probe = node_cold_boot_restore_gate_open(&conn);
+    tokio::pin!(probe);
+    tokio::select! {
+        biased;
+        open = &mut probe => panic!("probe completed before fake received request: {open}"),
+        res = tokio::time::timeout(Duration::from_secs(2), received.notified()) => res.expect("fake never received request"),
+    }
+    tokio::time::pause();
+    let (paused_at, deadline) = (tokio::time::Instant::now(), Duration::from_secs(5));
+    let open = tokio::time::timeout(deadline + Duration::from_secs(1), &mut probe)
         .await
+        .expect("probe outlived 5s deadline");
+    let (from_start, from_pause) = (started.elapsed(), paused_at.elapsed());
+    tokio::time::resume();
+    assert!(!open);
+    assert!(
+        from_start >= deadline && from_pause <= deadline + Duration::from_millis(10),
+        "probe resolved at {from_start:?} from start / {from_pause:?} from pause, expected 5s"
     );
 }

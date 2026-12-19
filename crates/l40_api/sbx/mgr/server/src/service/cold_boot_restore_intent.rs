@@ -144,16 +144,9 @@ const MAX_SIDECAR_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// gate-off behavior matches ordinary E0 restore and refuses cold-boot restore
 /// before any lookup, staging, or mutation.
 pub(super) async fn node_cold_boot_restore_gate_open(node_manager: &NodeManagerConnector) -> bool {
-    node_cold_boot_restore_gate_open_with_timeout(node_manager, NODE_CAPABILITY_PROBE_TIMEOUT).await
-}
-
-async fn node_cold_boot_restore_gate_open_with_timeout(
-    node_manager: &NodeManagerConnector,
-    timeout: Duration,
-) -> bool {
     let mut client = node_manager.lazy();
     match tokio::time::timeout(
-        timeout,
+        NODE_CAPABILITY_PROBE_TIMEOUT,
         client
             .get_clone_capabilities(pplx_space_node_mgr_client::proto::CloneCapabilitiesRequest {}),
     )
