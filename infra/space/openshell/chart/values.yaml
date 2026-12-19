@@ -30,9 +30,10 @@ driver:
     tag: local
     pullPolicy: IfNotPresent
   # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required. The
-  # driver sends the token on every request: use an https:// URL unless the
-  # API is reached over the cluster network.
+  # driver sends the token on every request. Use HTTPS even inside a cluster.
   spaceApiEndpoint: ""
+  # Local development only. Never enable on a shared network.
+  allowInsecureHttp: false
   # Secret key holding the SPACE API bearer token (SPACE_API_TOKEN). Required.
   # The driver creates, lists and deletes sandboxes as this token's
   # organization, and recognizes its own sandboxes by their metadata. Give

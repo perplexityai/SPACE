@@ -39,8 +39,12 @@ async fn create_retried_before_the_sandbox_is_readable_does_not_create_a_second_
         "{timed_out:?}"
     );
 
+    let retry = lifecycle.create(binding("sb-1"));
+    tokio::pin!(retry);
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    assert_eq!(space.create_requests().len(), 2);
     space.finish_creates();
-    let created = lifecycle.create(binding("sb-1")).await.unwrap();
+    let created = retry.await.unwrap();
 
     assert_eq!(
         space.sandboxes().iter().map(|s| s.id).collect::<Vec<_>>(),
@@ -476,15 +480,23 @@ async fn a_listing_that_answers_late_does_not_replace_what_a_newer_one_showed() 
         let lifecycle = lifecycle.clone();
         async move { lifecycle.list().await }
     });
-    while space.listings() == 0 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while space.listings() == 0 {
+            assert!(!stale.is_finished());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("listing did not start");
     lifecycle.create(binding("sb-1")).await.unwrap();
     assert_eq!(lifecycle.list().await.unwrap().len(), 1);
 
     late.release();
 
-    assert!(stale.await.unwrap().unwrap().is_empty());
+    assert!(matches!(
+        stale.await.unwrap(),
+        Err(InventoryError::Superseded)
+    ));
     assert!(lifecycle.get(&id("sb-1")).await.unwrap().is_some());
 }
 
@@ -542,4 +554,97 @@ async fn delete_stops_retrying_once_the_binding_is_removed_in_space() {
     assert_eq!(deleting.await.unwrap().unwrap(), DeleteOutcome::NotBound);
     assert_eq!(space.delete_keys().len(), 1);
     assert_eq!(space.sandboxes().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_create_replays_the_same_request() {
+    let space = FakeSpace::new();
+    space.lose_create_responses(1);
+    let created = driver(&space).create(binding("sb-1")).await.unwrap();
+    assert_eq!(space.create_requests().len(), 2);
+    assert_eq!(space.sandboxes().len(), 1);
+    assert_eq!(space.sandboxes()[0].id, created.sandbox.id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_cannot_report_an_unresolved_create_as_missing() {
+    let space = FakeSpace::new();
+    space.hold_creates();
+    space.lose_create_responses(2);
+    let lifecycle = driver(&space);
+    assert!(matches!(
+        lifecycle.create(binding("sb-1")).await,
+        Err(CreateError::Space(_))
+    ));
+    assert!(matches!(
+        lifecycle.delete(&id("sb-1")).await,
+        Err(DeleteError::Inventory(InventoryError::UnresolvedCreate))
+    ));
+    space.finish_creates();
+    assert_eq!(
+        lifecycle.delete(&id("sb-1")).await.unwrap(),
+        DeleteOutcome::Released
+    );
+    assert!(space.sandboxes().is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_cache_does_not_extend_an_expired_create_key() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    let old = lifecycle.create(binding("sb-1")).await.unwrap();
+    space.remove(old.sandbox.id);
+    space.expire_keys();
+    let replacement = lifecycle
+        .create(Binding {
+            name: "other".into(),
+            ..binding("sb-1")
+        })
+        .await
+        .unwrap();
+    assert_ne!(old.sandbox.id, replacement.sandbox.id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lifecycle_budgets_include_inventory_and_cached_reads() {
+    let space = FakeSpace::new();
+    let budget = Duration::from_secs(1);
+    let lifecycle = SandboxLifecycle::new(
+        space.api(),
+        LifecycleTiming {
+            create_deadline: budget,
+            delete_deadline: budget,
+            ..LifecycleTiming::default()
+        },
+    );
+    let first = lifecycle.create(binding("known")).await.unwrap();
+    space.stall_reads();
+    let started = Instant::now();
+    assert!(matches!(
+        lifecycle.create(first.binding).await,
+        Err(CreateError::TimedOut { .. })
+    ));
+    assert_eq!(started.elapsed(), budget);
+    let started = Instant::now();
+    assert!(matches!(
+        lifecycle.delete(&id("unknown")).await,
+        Err(DeleteError::TimedOut { .. })
+    ));
+    assert_eq!(started.elapsed(), budget);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_binding_read_cannot_authorize_a_delete_retry() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    lifecycle.create(binding("sb-1")).await.unwrap();
+    space.fail_deletes(1);
+    let target = id("sb-1");
+    let delete = lifecycle.delete(&target);
+    tokio::pin!(delete);
+    assert!(futures_util::poll!(&mut delete).is_pending());
+    assert_eq!(space.delete_keys().len(), 1);
+    space.fail_next_sandbox_read();
+    assert!(matches!(delete.await, Err(DeleteError::Space(_))));
+    assert_eq!(space.delete_keys().len(), 1);
 }
