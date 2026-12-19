@@ -31,6 +31,13 @@ driver:
     pullPolicy: IfNotPresent
   # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required.
   spaceApiEndpoint: ""
+  # Secret key holding the SPACE API bearer token (SPACE_API_TOKEN). Required.
+  # The driver creates, lists and deletes sandboxes as this token's
+  # organization, and recognizes its own sandboxes by their metadata.
+  spaceApiToken:
+    existingSecret:
+      name: ""
+      key: token
   # SPACE template advertised as the default sandbox image
   # (SPACE_DEFAULT_IMAGE).
   defaultImage: seed:latest
