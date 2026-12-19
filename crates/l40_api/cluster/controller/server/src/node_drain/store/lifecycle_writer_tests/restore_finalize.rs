@@ -144,6 +144,7 @@ impl WorkerApiInternal for SucceedingWake {
             sandbox_id: request.sandbox_id,
             transition: WakeTransition::Noop as i32,
             route_identity,
+            effective_shape: None,
         }))
     }
 }
@@ -231,6 +232,7 @@ impl WorkerApiInternal for StoppedWake {
             sandbox_id,
             transition: WakeTransition::Restore as i32,
             route_identity: None,
+            effective_shape: None,
         }))
     }
 }
