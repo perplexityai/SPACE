@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use pplx_space_template_model::TemplateReference;
 use url::Url;
 
 /// Default SPACE template advertised as the driver's default sandbox image.
@@ -14,15 +15,19 @@ pub const DEFAULT_SANDBOX_IMAGE: &str = "seed:latest";
 pub enum ConfigError {
     #[error("socket_path must not be empty")]
     EmptySocketPath,
-    #[error("space_api_endpoint must start with http:// or https:// and include a host")]
+    #[error(
+        "space_api_endpoint requires HTTPS without userinfo (HTTP is for local development only)"
+    )]
     InvalidSpaceApiEndpoint,
     #[error("default_image must not be empty")]
     EmptyDefaultImage,
+    #[error("default_image must be a SPACE template reference such as name:tag")]
+    InvalidDefaultImage,
 }
 
 /// Validated base URL of the SPACE native API.
 ///
-/// Parsed once at the CLI/environment boundary. The URL may carry userinfo or
+/// Parsed once at the CLI/environment boundary. The URL may carry
 /// query parameters, so this type has no `Display` and its `Debug` prints only
 /// [`SpaceApiEndpoint::origin_for_log`]; the full URL is reachable only through
 /// [`SpaceApiEndpoint::as_url`].
@@ -35,6 +40,11 @@ impl SpaceApiEndpoint {
     /// The error deliberately omits the rejected input and the parser's reason
     /// so a malformed URL carrying a credential is never echoed.
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        Self::parse_with_transport(raw, false)
+    }
+
+    /// Allow plaintext beyond loopback only for explicitly opted-in local development.
+    pub fn parse_with_transport(raw: &str, allow_insecure_http: bool) -> Result<Self, ConfigError> {
         let raw = raw.trim();
         // The URL parser drops ASCII tabs and newlines wherever they appear, so
         // `https://\t/path` would name the host `path`.
@@ -52,13 +62,22 @@ impl SpaceApiEndpoint {
             return Err(ConfigError::InvalidSpaceApiEndpoint);
         }
         let url = Url::parse(raw).map_err(|_| ConfigError::InvalidSpaceApiEndpoint)?;
-        if url.host_str().is_none_or(str::is_empty) {
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        if url.host_str().is_none_or(str::is_empty)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || (url.scheme() == "http" && !loopback && !allow_insecure_http)
+        {
             return Err(ConfigError::InvalidSpaceApiEndpoint);
         }
         Ok(Self(url))
     }
 
-    /// Returns the full endpoint URL, including any userinfo, path and query.
+    /// Returns the full endpoint URL, including path and query.
     #[must_use]
     pub fn as_url(&self) -> &Url {
         &self.0
@@ -128,6 +147,11 @@ impl DriverConfig {
         }
         if self.default_image.trim().is_empty() {
             return Err(ConfigError::EmptyDefaultImage);
+        }
+        // A sandbox that names no image is created from this one, so a value
+        // SPACE cannot resolve is refused at startup rather than at create.
+        if self.default_image.parse::<TemplateReference>().is_err() {
+            return Err(ConfigError::InvalidDefaultImage);
         }
         Ok(())
     }

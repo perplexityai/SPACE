@@ -1,6 +1,6 @@
 ---
-source: crates/l40_api/api/src/routes/public_docs/tests.rs
-assertion_line: 46
+source: crates/l40_api/control/plane/src/routes/public_docs/tests.rs
+assertion_line: 44
 expression: paths_by_method
 ---
 {
@@ -15,6 +15,9 @@ expression: paths_by_method
   ],
   "/operations/{operation_id}/events": [
     "get"
+  ],
+  "/sandbox-create-lookups": [
+    "post"
   ],
   "/sandboxes": [
     "get",

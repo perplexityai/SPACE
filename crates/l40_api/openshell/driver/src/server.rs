@@ -20,6 +20,7 @@ use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pplx_space_openshell_protocol::openshell::compute::v1::compute_driver_server::ComputeDriverServer;
 use tokio::net::UnixListener;
@@ -29,6 +30,7 @@ use tonic::transport::Server;
 
 use crate::config::{ConfigError, DriverConfig};
 use crate::service::SpaceComputeDriver;
+use crate::space_api::SpaceApi;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -60,9 +62,10 @@ pub enum ServeError {
 }
 
 /// Binds the configured Unix domain socket and serves `ComputeDriver` until
-/// `shutdown_token` is cancelled.
+/// `shutdown_token` is cancelled. Sandboxes run through `space_api`.
 pub async fn serve(
     config: DriverConfig,
+    space_api: Arc<dyn SpaceApi>,
     shutdown_token: CancellationToken,
 ) -> Result<(), ServeError> {
     config.validate()?;
@@ -87,12 +90,32 @@ pub async fn serve(
         "listening for OpenShell Gateway ComputeDriver requests"
     );
 
-    let service = SpaceComputeDriver::new(config, shutdown_token.clone());
-    let result = Server::builder()
+    let service = SpaceComputeDriver::new(config, space_api, shutdown_token.clone());
+    // Learn which sandboxes exist without making the Gateway wait: the socket
+    // already accepts connections, so the read runs beside the server, and
+    // shutdown ends it. A request that needs the answer first reads SPACE
+    // itself, and fails if it cannot.
+    let reconcile = {
+        let service = service.clone();
+        let shutdown_token = shutdown_token.clone();
+        async move {
+            tokio::select! {
+                () = shutdown_token.cancelled() => {}
+                reconciled = service.reconcile() => match reconciled {
+                    Ok(sandboxes) => tracing::info!(sandboxes, "reconciled sandboxes from SPACE"),
+                    Err(error) => tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "could not reconcile sandboxes from SPACE at startup; retrying on demand"
+                    ),
+                },
+            }
+        }
+    };
+    let server = Server::builder()
         .add_service(ComputeDriverServer::new(service))
-        .serve_with_incoming_shutdown(incoming, shutdown_token.cancelled_owned())
-        .await
-        .map_err(ServeError::Transport);
+        .serve_with_incoming_shutdown(incoming, shutdown_token.cancelled_owned());
+    let (result, ()) = tokio::join!(server, reconcile);
+    let result = result.map_err(ServeError::Transport);
 
     match tokio::task::spawn_blocking(move || ownership.release()).await {
         Ok(Ok(())) => {}

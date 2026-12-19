@@ -17,8 +17,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 Rejects values that would start an unusable or silently insecure pair.
 */}}
 {{- define "space-openshell-gateway.validate" -}}
+{{- $db := .Values.gateway.database -}}
+{{- $state := .Values.gateway.state -}}
+{{- if and (not $state.allowEphemeral) (not $db.existingSecret.name) (not (regexMatch "^postgres(ql)?://" $db.url)) -}}
+{{- if or (not $state.existingClaim) (not (hasPrefix "sqlite:/var/openshell/" $db.url)) -}}
+{{- fail "gateway requires durable storage: set gateway.state.existingClaim for SQLite under /var/openshell, or configure an external database; gateway.state.allowEphemeral is for disposable tests only" -}}
+{{- end -}}
+{{- end -}}
 {{- if not .Values.driver.spaceApiEndpoint -}}
 {{- fail "driver.spaceApiEndpoint is required: the SPACE native API base URL" -}}
+{{- end -}}
+{{- if or (not .Values.driver.spaceApiToken.existingSecret.name) (not .Values.driver.spaceApiToken.existingSecret.key) -}}
+{{- fail "driver.spaceApiToken.existingSecret.name and .key are required: the Secret holding the SPACE API token" -}}
 {{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9_-]+$" (.Values.gateway.computeDriverName | default "" | toString)) -}}
 {{- fail (printf "gateway.computeDriverName %q must be non-empty and contain only letters, digits, '_' and '-'" (.Values.gateway.computeDriverName | default "" | toString)) -}}
