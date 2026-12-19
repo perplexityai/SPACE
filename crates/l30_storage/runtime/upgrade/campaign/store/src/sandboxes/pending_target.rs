@@ -17,7 +17,7 @@ use super::{
     TARGET_STARTING, TARGET_STARTING_PREFIX, decode_subject_row, min_uuid_after,
 };
 use crate::items::receipts::{STARTED_HOLD_PREFIX, UNSTARTED_PREFIX};
-use crate::{CampaignId, CampaignPhase, ItemPhase, SubjectKind};
+use crate::{CampaignId, CampaignKind, CampaignPhase, ItemPhase, SubjectKind};
 
 /// One bounded probe window returned by [`started_pending_target_sandboxes`].
 #[derive(Clone, Debug, PartialEq)]
@@ -78,11 +78,12 @@ struct StartedPendingTargetRow {
 // caps the `(campaign_id, phase, subject_id)` index walk to `$19` rows before
 // running per-item joins and lateral snapshot probes, while `window_summary`
 // still returns `(gate_open, probed_count, last_probed)` when zero rows match.
-static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
     let published = publish_carries_execution("o");
     let published_row = publish_carries_execution("o_row");
     let disk_published = publish_carries_execution("disk");
     let node_evidence = pplx_space_node_status_store::environment_evidence("nss");
+    let fr_kind = CampaignKind::SandboxForceRestarts.as_str();
     sql!(format!(
         "WITH in_flight AS (
              SELECT o_if.node_id, count(*) AS items
@@ -92,25 +93,29 @@ static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
              LEFT JOIN LATERAL (
                  SELECT o_row.node_id FROM sandbox_observed_states o_row
                  WHERE NOT (
-                         COALESCE(if_eb.err_body = $20 OR starts_with(if_eb.err_body, $21) OR starts_with(if_eb.err_body, $26) OR starts_with(if_eb.err_body, $27), FALSE)
-                         OR (COALESCE(if_eb.err_body = $22 OR starts_with(if_eb.err_body, $23), FALSE)
-                             AND NOT EXISTS (SELECT 1 FROM sandboxes s_if WHERE s_if.id = i_if.subject_id
-                                 AND NOT (s_if.lifecycle = ANY($28) OR (s_if.lifecycle = ANY($25) AND {published_row} AND o_row.execution_metadata ->> 'environment' IS NOT DISTINCT FROM c_if.to_environment_ref))))
+                         c_if.kind = '{fr_kind}'
+                         AND (
+                             COALESCE(if_eb.err_body = $20 OR starts_with(if_eb.err_body, $21) OR starts_with(if_eb.err_body, $26) OR starts_with(if_eb.err_body, $27), FALSE)
+                             OR (COALESCE(if_eb.err_body = $22 OR starts_with(if_eb.err_body, $23), FALSE)
+                                 AND NOT EXISTS (SELECT 1 FROM sandboxes s_if WHERE s_if.id = i_if.subject_id
+                                     AND NOT (s_if.lifecycle = ANY($28) OR (s_if.lifecycle = ANY($25) AND {published_row} AND o_row.execution_metadata ->> 'environment' IS NOT DISTINCT FROM c_if.to_environment_ref))))
+                         )
                      ) AND o_row.sandbox_id = i_if.subject_id LIMIT 1
              ) o_if ON TRUE
              WHERE i_if.campaign_id = $1 AND i_if.phase = $12 GROUP BY o_if.node_id
          ),
          in_flight_cluster AS (SELECT COALESCE(sum(items), 0)::bigint AS total FROM in_flight),
          campaign_gate AS (
-             SELECT c.id, c.phase, c.to_environment_ref, c.max_in_flight_per_node, c.max_in_flight_per_cluster, ifc.total AS cluster_in_flight
+             SELECT c.id, c.kind, c.phase, c.to_environment_ref, c.max_in_flight_per_node, c.max_in_flight_per_cluster, ifc.total AS cluster_in_flight,
+                    (c.phase = $16 AND EXISTS (SELECT 1 FROM (SELECT sp.subject_id FROM runtime_upgrade_items sp WHERE sp.campaign_id = $1 AND sp.phase = $9 AND sp.started = TRUE AND CASE WHEN sp.last_error IS NULL OR starts_with(sp.last_error, $11) THEN FALSE WHEN sp.attempts > 0 OR sp.last_error = 'run started' OR starts_with(sp.last_error, $31) OR sp.last_error = $20 OR starts_with(sp.last_error, $21) OR sp.last_error = $22 OR starts_with(sp.last_error, $23) OR starts_with(sp.last_error, $26) OR starts_with(sp.last_error, $27) THEN TRUE ELSE FALSE END ORDER BY sp.subject_id LIMIT 1) sp_probe)) AS canary_pinned
              FROM runtime_upgrade_campaigns c CROSS JOIN in_flight_cluster ifc
              WHERE c.id = $1 AND c.phase = ANY($15)
                AND ifc.total < (CASE WHEN c.phase = $16 THEN 1 ELSE c.max_in_flight_per_cluster END)
-               AND (c.phase <> $16 OR NOT EXISTS (SELECT done_i.subject_id FROM runtime_upgrade_items done_i WHERE done_i.campaign_id = $1 AND done_i.phase = $17 ORDER BY done_i.subject_id))
+               AND (c.phase <> $16 OR NOT EXISTS (SELECT 1 FROM (SELECT done_i.subject_id FROM runtime_upgrade_items done_i WHERE done_i.campaign_id = $1 AND done_i.phase = $17 ORDER BY done_i.subject_id LIMIT 1) done_probe))
                AND (SELECT count(*) FROM (SELECT failed_i.subject_id FROM runtime_upgrade_items failed_i WHERE failed_i.campaign_id = $1 AND failed_i.phase = $18 ORDER BY failed_i.subject_id LIMIT GREATEST(c.failure_budget, 0)) capped_failed) < c.failure_budget
          ),
          pending_window AS MATERIALIZED (
-             SELECT i.subject_id, i.last_error FROM runtime_upgrade_items i
+             SELECT i.subject_id, i.last_error, i.attempts, i.started FROM runtime_upgrade_items i
              WHERE EXISTS (SELECT 1 FROM campaign_gate) AND $30 AND i.campaign_id = $1 AND i.phase = $9 AND i.subject_id >= $29
              ORDER BY i.subject_id LIMIT $19
          ),
@@ -120,7 +125,8 @@ static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
              FROM pending_window pw
          ),
          matched_candidates AS (
-             SELECT pw.subject_id AS matched_sandbox_id, rec.settled_rec AS started_on_target,
+             SELECT pw.subject_id AS matched_sandbox_id,
+                    (rec.settled_rec AND (s.id IS NULL OR s.managed_by = $2)) AS started_on_target,
                     ((rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2)) AS starting_on_target,
                     (s.id IS NOT NULL) AS sandbox_present,
                     CASE WHEN ts.nodeless THEN NULL::uuid ELSE o.node_id END AS node_id,
@@ -152,13 +158,16 @@ static STARTED_PENDING_TARGET: LazyLock<String> = LazyLock::new(|| {
                         ($24 AND COALESCE(eb.err_body = $22 OR starts_with(eb.err_body, $23), FALSE)) AS starting_rec
              ) rec
              CROSS JOIN LATERAL (
-                 SELECT (rec.settled_rec OR (rec.cleanup_rec AND (s.id IS NULL OR s.managed_by = $2))
+                 SELECT (cg.kind = '{fr_kind}' AND (
+                     ((rec.settled_rec OR rec.cleanup_rec) AND (s.id IS NULL OR s.managed_by = $2))
                      OR (rec.starting_rec AND (s.id IS NULL OR (s.managed_by = $2 AND (s.lifecycle = ANY($28)
-                         OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))) AS nodeless
+                         OR (s.lifecycle = ANY($25) AND {published} AND o.execution_metadata ->> 'environment' IS NOT DISTINCT FROM cg.to_environment_ref)))))
+                 )) AS nodeless
              ) ts
-             WHERE (NOT $24 OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
+             WHERE (NOT cg.canary_pinned OR (pw.started = TRUE AND CASE WHEN pw.last_error IS NULL OR starts_with(pw.last_error, $11) THEN FALSE WHEN pw.attempts > 0 OR pw.last_error = 'run started' OR starts_with(pw.last_error, $31) OR pw.last_error = $20 OR starts_with(pw.last_error, $21) OR pw.last_error = $22 OR starts_with(pw.last_error, $23) OR starts_with(pw.last_error, $26) OR starts_with(pw.last_error, $27) THEN TRUE ELSE FALSE END))
+               AND (NOT $24 OR (pw.last_error IS NOT NULL AND NOT starts_with(pw.last_error, $11)))
                AND (ts.nodeless OR o.node_id IS NULL OR (nss.reachable IS TRUE AND {node_evidence} AND COALESCE(ifn.items, 0) < cg.max_in_flight_per_node AND NOT (o.node_id = ANY($14))))
-               AND (rec.settled_rec OR ((rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2))
+               AND (((rec.settled_rec OR rec.cleanup_rec OR rec.starting_rec) AND (s.id IS NULL OR s.managed_by = $2))
                    OR (s.id IS NOT NULL AND s.managed_by = $2 AND s.lifecycle = ANY($3) AND (
                        (disk.id IS NOT NULL AND {disk_published} AND (jsonb_typeof(disk.execution_metadata -> 'environment') IS DISTINCT FROM 'string' OR disk.execution_metadata ->> 'environment' = cg.to_environment_ref))
                        OR (NOT (disk.id IS NOT NULL AND {disk_published}) AND {published} AND (jsonb_typeof(o.execution_metadata -> 'environment') IS DISTINCT FROM 'string' OR o.execution_metadata ->> 'environment' = cg.to_environment_ref))

@@ -756,6 +756,13 @@ impl Reconciler {
                 return;
             }
         };
+        if plan.moves
+            && campaign.phase == CampaignPhase::Canary
+            && campaign.kind.paces_per_node()
+            && self.pause_if_canary_blocked(campaign, report).await
+        {
+            return;
+        }
         let progress = self.find_subjects(driver, campaign, plan, report).await;
         if progress == PassProgress::PlanChanged {
             return;
@@ -846,6 +853,37 @@ impl Reconciler {
                     campaign_id = %campaign.id,
                     %error,
                     "runtime_upgrade: checking the failure budget failed; leasing nothing this tick"
+                );
+                true
+            }
+        }
+    }
+
+    /// Pause a node-paced `canary` campaign when its pinned pending item's
+    /// `updated_at` is past `self.config.lease` while its worker is unready
+    /// and no other started canary subject is ready or detached.
+    async fn pause_if_canary_blocked(&self, campaign: &Campaign, report: &mut TickReport) -> bool {
+        match store::pause_if_canary_blocked(&self.pool, campaign.id, self.config.lease).await {
+            Ok(Some(blocked)) => {
+                self.lock_passes().remove(&campaign.id);
+                metrics::campaign_auto_paused(campaign.kind.as_str());
+                tracing::warn!(
+                    campaign_id = %campaign.id,
+                    subject_id = %blocked.subject_id,
+                    node_id = %blocked.node_id,
+                    last_error = ?blocked.last_error,
+                    reason = blocked.reason,
+                    "runtime_upgrade: pausing canary campaign because its pinned subject is blocked on an unready worker"
+                );
+                report.paused.push(campaign.id);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(
+                    campaign_id = %campaign.id,
+                    %error,
+                    "runtime_upgrade: checking canary blocked deadline failed; leasing nothing this tick"
                 );
                 true
             }

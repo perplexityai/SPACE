@@ -203,16 +203,23 @@ async fn nodeless_pacing_unreachable_nodes_cross_kind_handoff_and_selected_lease
     enq(&sdb, n_camp, Sandbox, &[sbx_sat], MAX_ATTEMPTS).await?;
     let mut sat_cur = Some(sbxs[3]);
     assert!(
-        lease_items_after(&sdb, n_camp, &mut sat_cur, LEASE, 1)
+        lease_items_after(&sdb, n_camp, &mut sat_cur, LEASE, 5)
             .await?
             .is_empty()
     );
     assert_eq!(sat_cur, Some(sbxs[3]));
+    let mut full_cur = Some(sbxs[3]);
+    assert!(
+        lease_items_after(&sdb, n_camp, &mut full_cur, LEASE, 1)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(full_cur, Some(sbx_sat));
     enq(&sdb, n_camp, Sandbox, &[sbx_b], MAX_ATTEMPTS).await?;
     let b_claim = lease_items_after(&sdb, n_camp, &mut sat_cur, LEASE, 4).await?;
     assert_eq!(
         (b_claim.len(), b_claim[0].subject_id, sat_cur),
-        (1, sbx_b, Some(sbxs[3]))
+        (1, sbx_b, Some(sbx_b))
     );
     finish_item(&db.pool, &n_claim[0], &out(3, "f1")).await?;
     let sat_claim = lease_items_after(&sdb, n_camp, &mut sat_cur, LEASE, 4).await?;
@@ -425,6 +432,41 @@ async fn partial_move_receipts_canary_serialization_and_finality() -> TestResult
     resume_campaign(&sdb, tpl, &chg, true).await?;
     let tp2 = probe(&db.pool, tpl, TemplateRelease, None).await?;
     assert_eq!(tp2.subject_ids, vec![t_b]);
+
+    // Plain receipt-free retries (started=true, no receipt) must not block mark_leased_partial_move
+    // when a rolling campaign re-enters canary, while a committed receipt still does.
+    let rc = camp(&db.pool, MemDrops, Rolling, 66, 4).await?;
+    let [r_a, r_b] = [0x91, 0x92].map(Uuid::from_u128);
+    enq(&sdb, rc, Sandbox, &[r_a, r_b], 3).await?;
+    let rl = lease(&db, rc).await?;
+    assert!(finish_item(&db.pool, &rl[0], &out(1, "rpc timeout")).await?);
+    assert!(finish_item(&db.pool, &rl[1], &out(1, "rpc timeout")).await?);
+    pause_campaign(&sdb, rc, &chg).await?;
+    resume_campaign(&sdb, rc, &chg, false).await?;
+    let r_can = pick(&sdb, rc, r_a).await?;
+    assert!(stamp(&sdb, Some((rc, MemDrops)), &r_can).await?);
+    assert!(finish_item(&db.pool, &r_can, &out(1, "after drop")).await?);
+    let r_other = pick(&sdb, rc, r_b).await?;
+    assert!(!stamp(&sdb, Some((rc, MemDrops)), &r_other).await?);
+
+    // Mixed-version canary stamp fence: a base-written pending partial-move receipt
+    // (started = FALSE) must still block a second live lease from stamping after re-entering canary.
+    let mc = camp(&db.pool, MemDrops, Rolling, 67, 4).await?;
+    let [m_a, m_b] = [0x93, 0x94].map(Uuid::from_u128);
+    enq(&sdb, mc, Sandbox, &[m_a, m_b], 3).await?;
+    let ml = lease(&db, mc).await?;
+    assert!(stamp(&sdb, Some((mc, MemDrops)), &ml[0]).await?);
+    assert!(finish_item(&db.pool, &ml[0], &out(1, "after drop")).await?);
+    sqlx::query(sql!(
+        "UPDATE runtime_upgrade_items SET started = FALSE WHERE campaign_id = $1 AND subject_id = $2"
+    ))
+    .bind(mc)
+    .bind(m_a)
+    .execute(&db.pool)
+    .await?;
+    pause_campaign(&sdb, mc, &chg).await?;
+    resume_campaign(&sdb, mc, &chg, false).await?;
+    assert!(!stamp(&sdb, Some((mc, MemDrops)), &ml[1]).await?);
     Ok(())
 }
 
@@ -471,6 +513,36 @@ async fn mark_leased_partial_move_fences_item_lock_wait_and_cross_campaign_lease
     hp.rollback().await?;
     assert!(!sp.await??);
     finish_item(&db.pool, &lp, &ItemOutcome::Done).await?;
+
+    // Fast-path re-stamp on an already-stamped rolling Templates item must also recheck expiry after the row lock wait.
+    let tpl_roll = camp(&db.pool, Templates, Rolling, 71, 4).await?;
+    let t_past = Uuid::from_u128(0x95);
+    enq(&sdb, tpl_roll, TemplateRelease, &[t_past], 2).await?;
+    let tl = pick(&sdb, tpl_roll, t_past).await?;
+    assert!(stamp(&sdb, None, &tl).await?);
+    let mut ttries = 0;
+    let (ht, st) = loop {
+        ttries += 1;
+        super::lapse_in(&db.pool, tpl_roll, 600).await?;
+        let htx = lock_row(&db.pool, tpl_roll, t_past).await?;
+        let live: bool = sqlx::query_scalar(sql!(
+            "SELECT lease_expires_at > clock_timestamp() FROM runtime_upgrade_items WHERE campaign_id = $1 AND subject_id = $2"
+        ))
+        .bind(tpl_roll).bind(t_past).fetch_one(&db.pool).await?;
+        if !live {
+            htx.rollback().await?;
+            assert!(ttries < 5);
+            continue;
+        }
+        let (d3, l3) = (sdb.clone(), tl.clone());
+        let t = tokio::spawn(async move { stamp(&d3, None, &l3).await });
+        super::wait_for_lock_waiter(&db.pool).await?;
+        break (htx, t);
+    };
+    super::wait_for_committed_lapse(&db.pool, tpl_roll).await?;
+    ht.rollback().await?;
+    assert!(!st.await??);
+    finish_item(&db.pool, &tl, &ItemOutcome::Done).await?;
 
     let shared = add_sbx(&db.pool, None).await?;
     let holder = camp(&db.pool, MemDrops, Rolling, 72, 4).await?;
