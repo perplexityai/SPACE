@@ -3184,17 +3184,21 @@ impl SandboxManagerService {
         // before `RetainedFilesystemOnlyCopy`) inside the lock.
         let restore_upgrade_backup_probe: Result<bool, String> = if !request.keep_filesystem {
             let snapshots_dir = self.cache_root().join(sandbox_id).join("snapshots");
-            match tokio::task::spawn_blocking(move || {
-                super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
-            })
-            .await
+            match self
+                .blocking_artifact_io(move |_| {
+                    Ok(super::eviction::has_unretired_restore_upgrade_backup(
+                        &snapshots_dir,
+                    ))
+                })
+                .await
             {
                 Ok(Ok(has_backup)) => Ok(has_backup),
                 Ok(Err(error)) => Err(format!(
                     "inspect snapshots for restore-upgrade backups during unpersisted cleanup failed: {error}"
                 )),
                 Err(error) => Err(format!(
-                    "join restore-upgrade backup scan during unpersisted cleanup failed: {error}"
+                    "schedule restore-upgrade backup scan during unpersisted cleanup failed: {}",
+                    error.message()
                 )),
             }
         } else {
@@ -3282,10 +3286,13 @@ impl SandboxManagerService {
                     })?
                     .is_none()
         };
-        self.cancel_route_streams_for_generation(
-            parsed_sandbox_id,
-            admission.expected_execution_generation(parsed_sandbox_id)?,
-        )?;
+        let expected_execution_generation =
+            admission.expected_execution_generation(parsed_sandbox_id)?;
+        // Unpersisted cleanup may be refused by the ownership and retention
+        // checks above; remove monitoring only once cleanup is authorized to run.
+        self.watchdog.remove_sandbox(sandbox_id).await;
+        self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
+        self.cancel_route_streams_for_generation(parsed_sandbox_id, expected_execution_generation)?;
         if row_missing {
             // A late legacy Delete can arrive after durable deletion removed
             // the row: not authority to send an unfenced node cleanup or

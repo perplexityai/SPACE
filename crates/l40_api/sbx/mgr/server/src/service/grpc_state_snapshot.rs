@@ -624,12 +624,15 @@ impl SandboxManagerService {
                 DiscardSupport::ByReason => true,
                 DiscardSupport::CheckDisk { fail_on_error } => {
                     let snapshots_dir = self.cache_root().join(single_id).join("snapshots");
-                    let probe = tokio::task::spawn_blocking(move || {
-                        super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir)
-                    })
-                    .await
-                    .map_err(|error| format!("join failed: {error}"))
-                    .and_then(|res| res.map_err(|error| error.to_string()));
+                    let probe = self
+                        .blocking_artifact_io(move |_| {
+                            Ok(super::eviction::has_unretired_restore_upgrade_backup(
+                                &snapshots_dir,
+                            ))
+                        })
+                        .await
+                        .map_err(|error| error.message().to_string())
+                        .and_then(|res| res.map_err(|error| error.to_string()));
                     match probe {
                         Ok(has_backup) => has_backup,
                         Err(error) => {

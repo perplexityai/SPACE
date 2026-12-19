@@ -803,11 +803,16 @@ impl SandboxManagerService {
                 .await
                 .map_err(|error| not_admitted(error.into_status()))?;
 
-            // Stop sidecar monitoring and snapshot scheduling
-            self.watchdog.remove_sandbox(id).await;
-            self.snapshot_scheduler.remove_sandbox(id).await;
+            let unpersisted = admission.is_unpersisted_for_sandbox(sandbox_id)?;
+            if !unpersisted {
+                // Stop sidecar monitoring and snapshot scheduling once cleanup
+                // owns the authoritative lifecycle row; unpersisted cleanup
+                // removes them only after its fallback safety checks pass.
+                self.watchdog.remove_sandbox(id).await;
+                self.snapshot_scheduler.remove_sandbox(id).await;
+            }
 
-            if admission.is_unpersisted_for_sandbox(sandbox_id)? {
+            if unpersisted {
                 let persistence_error = self
                     .run_cleanup_after_persistence_failure(
                         SynchronousCleanupRequest {
@@ -1077,10 +1082,15 @@ impl SandboxManagerService {
             // Admission owns the authoritative lifecycle row under the
             // per-sandbox cleanup lock. Monitoring is removed only after that
             // claim succeeds, so a deferred delete leaves the sandbox intact.
-            self.watchdog.remove_sandbox(id).await;
-            self.snapshot_scheduler.remove_sandbox(id).await;
+            // Unpersisted deletes remove monitoring only after their fallback
+            // retention and ownership checks pass.
+            let unpersisted = admission.is_unpersisted_for_sandbox(sandbox_id)?;
+            if !unpersisted {
+                self.watchdog.remove_sandbox(id).await;
+                self.snapshot_scheduler.remove_sandbox(id).await;
+            }
 
-            if admission.is_unpersisted_for_sandbox(sandbox_id)? {
+            if unpersisted {
                 let persistence_error = self
                     .run_cleanup_after_persistence_failure(
                         SynchronousCleanupRequest {

@@ -1476,6 +1476,33 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
+                let snapshots_dir = self.cache_root().join(&canonical_id).join("snapshots");
+                // Keep the staging lock alive across the blocking scan even if
+                // this recovery task is cancelled mid-walk.
+                let staging_guard = _staging_guard.take();
+                let (staging_guard, backup_probe) = self
+                    .blocking_artifact_io(move |_| {
+                        let res =
+                            super::eviction::has_unretired_restore_upgrade_backup(&snapshots_dir);
+                        Ok((staging_guard, res))
+                    })
+                    .await
+                    .map_err(|error| {
+                        RestoreError::Other(format!(
+                            "inspect restore-upgrade backup for orphan sandbox {canonical_id}: {}",
+                            error.message()
+                        ))
+                    })?;
+                _staging_guard = staging_guard;
+                if backup_probe.map_err(|error| {
+                    RestoreError::Other(format!(
+                        "inspect restore-upgrade backup for orphan sandbox {canonical_id}: {error}"
+                    ))
+                })? {
+                    return Err(RestoreError::Other(format!(
+                        "refusing to remove orphan residue for sandbox {canonical_id} while an unretired restore-upgrade backup exists"
+                    )));
+                }
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
                     // This is intentionally whole-sandbox disposal, not partial

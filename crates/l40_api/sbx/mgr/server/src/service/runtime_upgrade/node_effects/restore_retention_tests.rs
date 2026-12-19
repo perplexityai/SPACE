@@ -530,3 +530,149 @@ async fn c2_crash_recovery_unsafe_quarantine_and_unreadable_snapshots() {
     H::disk_intact(&orphan_dir);
     assert!(orphan.cleanups.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn orphan_recovery_and_refused_unpersisted_delete_preserve_backups_and_monitoring() {
+    // 1. Automatic orphan quarantine recovery refuses canonical cleanup while an
+    //    unretired restore-upgrade backup exists or snapshots/ is unreadable.
+    let orphan = H::new();
+    let orphan_id = {
+        let db = orphan.svc.db_conn().unwrap();
+        db::test_fixtures::setup_quarantine_recovery_episode(
+            &db,
+            ReasonCode::OrphanedSandboxRowMissing,
+        )
+    };
+    let claimed = {
+        let db = orphan.svc.db_conn().unwrap();
+        let candidate = db::scan_quarantine_recovery_candidates(&db)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .find(|c| c.sandbox_id == orphan_id)
+            .expect("orphan quarantine candidate must be scannable");
+        db::claim_quarantine_recovery_candidate(&db, &candidate, db::PlanRejectionRunEffect::Leaves)
+            .unwrap()
+            .expect("orphan candidate must be claimable")
+    };
+    let plan = crate::snapshot_restore::QuarantineRecoveryPlan {
+        recovery_id: EpisodeId::new(),
+        snapshot_id: pplx_space_snapshot_model::SnapshotId::new(),
+        storage_uri: "s3://bucket/snapshots/orphan/vmstate?region=us-east-1".to_string(),
+        local_artifact_id: None,
+        execution_generation: ExecutionGeneration::new(7).unwrap(),
+        reason_code: ReasonCode::OrphanedSandboxRowMissing,
+    };
+    let orphan_snaps = orphan.cache.join(orphan_id.to_string()).join("snapshots");
+    let backup_dir = orphan_snaps.join(format!(
+        "{RESTORE_UPGRADE_BACKUP_PREFIX}{}",
+        AttemptId::new()
+    ));
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    std::fs::write(backup_dir.join("rootfs.ext4"), DISK_BYTES).unwrap();
+
+    let err = orphan
+        .svc
+        .run_quarantined_orphan_restore(&claimed, &plan)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unretired restore-upgrade backup"), "{err}");
+    H::disk_intact(&backup_dir);
+    assert!(orphan.cleanups.lock().unwrap().is_empty());
+
+    // Unreadable snapshots/ (non-directory) also fails closed without cleanup.
+    std::fs::remove_dir_all(&orphan_snaps).unwrap();
+    std::fs::write(&orphan_snaps, b"not-a-dir").unwrap();
+    let err = orphan
+        .svc
+        .run_quarantined_orphan_restore(&claimed, &plan)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("inspect restore-upgrade backup"), "{err}");
+    assert!(orphan.cleanups.lock().unwrap().is_empty());
+
+    // 2. When an unpersisted Delete is refused during fallback retention recheck,
+    //    both watchdog and snapshot scheduler registrations remain intact.
+    let live = H::new();
+    live.exec(
+        "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
+        &live.id,
+    );
+    live.svc
+        .db_conn()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_delete_claim
+             BEFORE UPDATE OF state ON main.sandboxes
+             WHEN NEW.state = 'deleting'
+             BEGIN
+                 SELECT RAISE(ABORT, 'scripted delete claim refusal');
+             END;",
+        )
+        .unwrap();
+    live.svc.watchdog.rearm_sandbox_from_db(&live.id).await;
+    live.svc
+        .snapshot_scheduler
+        .add_sandbox(live.id.clone(), "default".to_string())
+        .await;
+    assert!(
+        live.svc
+            .watchdog
+            .sidecar_info_for_test(&live.id)
+            .await
+            .is_some()
+    );
+    assert!(live.svc.snapshot_scheduler.is_active(&live.id).await);
+
+    let barrier = Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    *live.svc.cleanup_executor.admission_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+    let svc = live.svc.clone();
+    let id = live.id.clone();
+    let del_task = tokio::spawn(async move {
+        let mut req = internal_request(DeleteRequest {
+            sandbox_id: id,
+            template_filter: None,
+            blocking: true,
+            discard_retained_filesystem_reason: None,
+        });
+        req.extensions_mut()
+            .insert(pplx_space_uds_peer_auth::PeerIdentity::new(0, 0, None));
+        svc.delete(req).await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        barrier.entered.notified(),
+    )
+    .await
+    .expect("unpersisted delete reaches admission barrier");
+    let (_, fallback_backup) = live.backup(AttemptId::new());
+    barrier.release.add_permits(1);
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), del_task)
+        .await
+        .expect("refused delete completes")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        client::is_retained_filesystem_only_copy_status(&err),
+        "{err}"
+    );
+    H::disk_intact(&fallback_backup);
+    assert!(live.cleanups.lock().unwrap().is_empty());
+    assert!(
+        live.svc
+            .watchdog
+            .sidecar_info_for_test(&live.id)
+            .await
+            .is_some(),
+        "watchdog registration must stay intact when unpersisted delete is refused"
+    );
+    assert!(
+        live.svc.snapshot_scheduler.is_active(&live.id).await,
+        "snapshot scheduler registration must stay intact when unpersisted delete is refused"
+    );
+}

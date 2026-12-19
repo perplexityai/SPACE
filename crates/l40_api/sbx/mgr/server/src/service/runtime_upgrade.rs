@@ -2090,8 +2090,6 @@ impl super::SandboxManagerService {
             }
             Err(error) => return Err(error.into_status()),
         };
-        self.watchdog.remove_sandbox(sandbox_id).await;
-        self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
         let request = super::cleanup::SynchronousCleanupRequest {
             sandbox_id,
             uuid8: runtime_label.as_str(),
@@ -2113,6 +2111,8 @@ impl super::SandboxManagerService {
                 )));
             }
         } else {
+            self.watchdog.remove_sandbox(sandbox_id).await;
+            self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
             self.run_admitted_stop_to_completion(request, admission)
                 .await?;
         }
