@@ -1,5 +1,5 @@
 use oci_spec::distribution::Reference as OciReference;
-use oci_spec::image::{Arch as OciArch, Descriptor, ImageIndex, ImageManifest, Os};
+use oci_spec::image::{Descriptor, ImageIndex, ImageManifest, Platform};
 use serde::Deserialize;
 
 use super::{Arch, Digest, ManifestPayload, ManifestSource, RegistryError, ResolvedImage};
@@ -24,7 +24,6 @@ pub(super) async fn resolve(
         .expect("parsed OCI references always have a tag or digest");
     let mut payload = source.fetch(reference.repository(), selector).await?;
     validate_requested_digest(reference, &payload)?;
-    let root_digest = payload.digest;
 
     for _ in 0..MAX_INDEX_DEPTH {
         let document: RegistryDocument = serde_json::from_slice(&payload.body)
@@ -44,8 +43,9 @@ pub(super) async fn resolve(
                     .to_string()
                     .parse()
                     .map_err(|source| RegistryError::InvalidManifestDigest { source })?;
+                // Pin the manifest checked above so the puller has no platform left to select.
                 return Ok(ResolvedImage {
-                    reference: reference.clone_with_digest(root_digest.to_string()),
+                    reference: reference.clone_with_digest(payload.digest.to_string()),
                     config_digest,
                 });
             }
@@ -87,9 +87,10 @@ fn validate_requested_digest(
 
 fn selected_platform(descriptors: &[Descriptor], arch: Arch) -> Result<&Descriptor, RegistryError> {
     let mut matches = descriptors.iter().filter(|descriptor| {
-        descriptor.platform().as_ref().is_some_and(|platform| {
-            platform.os() == &Os::Linux && platform.architecture() == &oci_arch(arch)
-        })
+        descriptor
+            .platform()
+            .as_ref()
+            .is_some_and(|platform| matches_platform(platform, arch))
     });
     let selected = matches
         .next()
@@ -111,9 +112,16 @@ fn reject_alternate_urls(descriptor: &Descriptor) -> Result<(), RegistryError> {
     Ok(())
 }
 
-const fn oci_arch(arch: Arch) -> OciArch {
-    match arch {
-        Arch::X86_64 => OciArch::Amd64,
-        Arch::Aarch64 => OciArch::ARM64,
-    }
+// Spellings containerd's platform matcher normalizes to the same platform, so every entry the
+// puller could select is one this resolver also considers.
+fn matches_platform(platform: &Platform, arch: Arch) -> bool {
+    let arch_names: &[&str] = match arch {
+        Arch::X86_64 => &["amd64", "x86_64", "x86-64"],
+        Arch::Aarch64 => &["arm64", "aarch64"],
+    };
+    let platform_arch = platform.architecture().to_string();
+    platform.os().to_string().eq_ignore_ascii_case("linux")
+        && arch_names
+            .iter()
+            .any(|name| platform_arch.eq_ignore_ascii_case(name))
 }
