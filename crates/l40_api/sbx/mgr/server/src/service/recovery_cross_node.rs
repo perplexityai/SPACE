@@ -766,6 +766,18 @@ fn adopt_restoring_row_under_recovery_claim(
                 },
             );
         }
+        if let Some(execution) = meta.execution.as_ref() {
+            crate::db::upsert_sandbox_execution_metadata_in_transaction(
+                &tx,
+                canonical_id,
+                execution.execution(),
+            )
+            .map_err(|source| {
+                crate::snapshot_restore::RestoreError::PersistRestoringRow {
+                    source: source.into(),
+                }
+            })?;
+        }
     } else {
         insert_restoring_sandbox_row_from_snapshot(
             &tx,
@@ -855,7 +867,20 @@ pub(super) fn insert_restoring_sandbox_row_from_snapshot(
                 )
             },
         )
-        .map_err(|source| crate::snapshot_restore::RestoreError::PersistRestoringRow { source })
+        .map_err(|source| crate::snapshot_restore::RestoreError::PersistRestoringRow { source })?;
+    if let Some(execution) = meta.execution.as_ref() {
+        crate::db::upsert_sandbox_execution_metadata_in_transaction(
+            conn,
+            canonical_id,
+            execution.execution(),
+        )
+        .map_err(
+            |source| crate::snapshot_restore::RestoreError::PersistRestoringRow {
+                source: source.into(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn transition_restored_sandbox_to_suspended(

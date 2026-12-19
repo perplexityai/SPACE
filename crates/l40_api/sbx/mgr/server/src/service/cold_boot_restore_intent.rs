@@ -223,22 +223,10 @@ const CONFLICTING_SNAPSHOT_FILES: &[&str] = &[
     "snapshot.luks",
 ];
 
-/// Durable-copy evidence bound to a specific pinned suspend checkpoint artifact
-/// before an upgrading cold-boot restore may touch the sandbox's disk.
-/// `artifact_id` must match the sandbox's pinned `current_local_artifact_id`
-/// (and `snapshot.json`'s `local_artifact_id`), and at least one durable copy
-/// for that exact artifact must exist:
-/// - `staged_remote_uri`: a valid remote `StorageUri` (non-empty bucket and
-///   region) whose bytes were actually staged as `artifact_id` (never an unused
-///   request URI on a source-local restore, where `decide_suspend_restore` can
-///   pick local bytes for a different capture than a retry's older URI),
-/// - `backup_completed_at`: `local_artifacts.backup_completed_at` for
-///   `artifact_id` (whole Unix seconds, SQLite UTC, or whole-second RFC 3339
-///   via `EpochSeconds::parse`),
-/// - or `c2_local_backup_armed`: a C2-protected local backup
-///   (`snapshots/d-operation-restore-upgrade-*` with
-///   `RESTORE_UPGRADE_RETAINED_BACKUP` quarantine retention armed) for that
-///   checkpoint.
+/// Durable-copy evidence bound to a pinned suspend checkpoint artifact:
+/// `artifact_id` must match the pinned artifact and at least one of
+/// `staged_remote_uri`, `backup_completed_at`, or `c2_local_backup_armed` must
+/// be valid for that artifact.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct DurableCopyEvidence<'a> {
     pub artifact_id: Option<LocalArtifactId>,
@@ -620,125 +608,58 @@ fn open_selected_plaintext_disk_in(
     use nix::fcntl::{OFlag, openat};
     use nix::sys::stat::Mode;
 
-    open_selected_plaintext_disk_in_with(
-        instance_dir,
-        sandbox_id,
-        nix::unistd::geteuid().as_raw(),
-        |dir, name| {
-            openat(
-                dir,
-                name,
-                OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-        },
-    )
+    open_selected_plaintext_disk_in_with(instance_dir, sandbox_id, |dir, name| {
+        openat(
+            dir,
+            name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+    })
 }
 
 fn open_selected_plaintext_disk_in_with(
     instance_dir: &std::fs::File,
     sandbox_id: &str,
-    effective_uid: u32,
     open_ro: impl FnOnce(&std::fs::File, &str) -> nix::Result<std::os::fd::OwnedFd>,
 ) -> Result<SelectedPlaintextDisk, String> {
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    use nix::errno::Errno;
-    use nix::fcntl::AtFlags;
-    use nix::sys::stat::{Mode, SFlag, fstatat};
-
-    let stat =
-        fstatat(instance_dir, "rootfs.ext4", AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|error| {
-            format!("sandbox {sandbox_id} stat instance/rootfs.ext4 failed: {error}")
+    // Never bypass header inspection on `EACCES`: `sandbox-manager` stays
+    // unprivileged and fails closed when it cannot open `instance/rootfs.ext4`
+    // read-only to prove the 6-byte header is readable and non-LUKS.
+    let mut file = open_ro(instance_dir, "rootfs.ext4")
+        .map(std::fs::File::from)
+        .map_err(|error| {
+            format!("sandbox {sandbox_id} open instance/rootfs.ext4 failed: {error}")
         })?;
-    if SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFREG {
+    let meta = file.metadata().map_err(|error| {
+        format!("sandbox {sandbox_id} stat opened instance/rootfs.ext4 failed: {error}")
+    })?;
+    if !meta.file_type().is_file() {
         return Err(format!(
             "sandbox {sandbox_id} instance/rootfs.ext4 is not a regular file"
         ));
     }
-    #[allow(clippy::unnecessary_cast)]
-    let stat_nlink = stat.st_nlink as u64;
-    if stat_nlink != 1 {
-        return Err(format!(
-            "sandbox {sandbox_id} instance/rootfs.ext4 has {stat_nlink} hard links (expected 1)"
-        ));
-    }
-    let stat_len = u64::try_from(stat.st_size).map_err(|_| {
-        format!(
-            "sandbox {sandbox_id} instance/rootfs.ext4 has negative size {}",
-            stat.st_size
-        )
-    })?;
-    if let Err(error) = pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(stat_len) {
-        return Err(format!(
-            "sandbox {sandbox_id} instance/rootfs.ext4 size {stat_len} is invalid: {error}"
-        ));
-    }
-    #[allow(clippy::unnecessary_cast)]
-    let stat_dev = stat.st_dev as u64;
-    #[allow(clippy::unnecessary_cast)]
-    let stat_ino = stat.st_ino as u64;
-
-    // On production worker nodes, `launch_prepare` and `btrfs-send-v1` receive
-    // chown `instance/rootfs.ext4` to the sandbox jail's `uid:uid` (`0o660`)
-    // behind a `02710` `uid:SPACE_CACHE_RW` `instance/` directory. That lets
-    // `sandbox-manager` (`sbxmgr:SPACE_CACHE_RW`) `fstatat` the file while
-    // `openat(O_RDONLY)` returns `EACCES`. When readable, open and check the
-    // 6-byte header for LUKS magic; on foreign-owned owner-readable `EACCES`,
-    // accept the `fstatat`-verified identity since authoritative encryption
-    // signals (`volume_encryption`, `snapshot.json`, `*.luks`, dm-mapper/loop)
-    // have already been enforced and SPACE never formats `rootfs.ext4` as LUKS.
-    let mut file = match open_ro(instance_dir, "rootfs.ext4") {
-        Ok(fd) => std::fs::File::from(fd),
-        Err(Errno::EACCES)
-            if stat.st_uid != effective_uid
-                && Mode::from_bits_truncate(stat.st_mode).contains(Mode::S_IRUSR) =>
-        {
-            return Ok(SelectedPlaintextDisk {
-                dev: stat_dev,
-                ino: stat_ino,
-                len: stat_len,
-            });
-        }
-        Err(error) => {
-            return Err(format!(
-                "sandbox {sandbox_id} open instance/rootfs.ext4 failed: {error}"
-            ));
-        }
-    };
-    let fd_meta = file.metadata().map_err(|error| {
-        format!("sandbox {sandbox_id} stat opened instance/rootfs.ext4 failed: {error}")
-    })?;
-    if !fd_meta.file_type().is_file() {
-        return Err(format!(
-            "sandbox {sandbox_id} opened instance/rootfs.ext4 is not a regular file"
-        ));
-    }
-    if fd_meta.nlink() != 1 {
+    if meta.nlink() != 1 {
         return Err(format!(
             "sandbox {sandbox_id} instance/rootfs.ext4 has {} hard links (expected 1)",
-            fd_meta.nlink()
+            meta.nlink()
         ));
     }
-    if fd_meta.dev() != stat_dev || fd_meta.ino() != stat_ino {
-        return Err(format!(
-            "sandbox {sandbox_id} instance/rootfs.ext4 changed between stat and open"
-        ));
-    }
-    if let Err(error) =
-        pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(fd_meta.len())
+    if let Err(error) = pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(meta.len())
     {
         return Err(format!(
             "sandbox {sandbox_id} instance/rootfs.ext4 size {} is invalid: {error}",
-            fd_meta.len()
+            meta.len()
         ));
     }
     let mut magic = [0u8; 6];
     file.read_exact(&mut magic).map_err(|error| {
         format!(
             "sandbox {sandbox_id} instance/rootfs.ext4 header unreadable (size={}): {error}",
-            fd_meta.len()
+            meta.len()
         )
     })?;
     if &magic == b"LUKS\xba\xbe" {
@@ -747,9 +668,9 @@ fn open_selected_plaintext_disk_in_with(
         ));
     }
     Ok(SelectedPlaintextDisk {
-        dev: fd_meta.dev(),
-        ino: fd_meta.ino(),
-        len: fd_meta.len(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
     })
 }
 
@@ -791,35 +712,62 @@ fn pinned_dir_is_btrfs_subvolume(dir: &std::fs::File) -> std::io::Result<bool> {
     }
 }
 
-/// One unified read-only post-staging skip gate (C4) invoked after ordinary
-/// staging and before `preserve_disk_without_discard`, on both local and remote
-/// routes.
-///
-/// Requires:
-/// 1. Plaintext disk with no conflicting encryption signals (a legacy omitted
-///    `encrypted` flag in `snapshot.json` is allowed when non-conflicting).
-/// 2. Non-composite standalone disk verified through pinned no-follow directory
-///    descriptors (`instance/` verified as a btrfs subvolume and `snapshot/`),
-///    plus single-link regular `instance/rootfs.ext4` within rootfs size bounds,
-///    matching declared `rootfs_size_mib` / `rootfs_size_bytes` capacities, and
-///    free of LUKS magic.
-/// 3. Registered full suspend checkpoint pin (`current_local_artifact_id`,
-///    `ArtifactKind::Full`, `ArtifactOrigin::Suspend`) verified against both
-///    the `local_artifacts` store row and `snapshot.json`, unanimous source
-///    execution and runtime family across the sandbox row,
-///    `snapshot/snapshot.json`, and optional `snapshot/runtime.json` and
-///    `metadata.json` when present, plus compiled-environment validation.
-/// 4. Durable copy evidence (`staged_remote_uri`, `backup_completed_at`, or C2
-///    local backup protection).
+/// Verify `sandboxes` is still suspended with `pinned_artifact_id` and
+/// `local_artifacts` registers that `(sandbox_id, Full, Suspend)` checkpoint,
+/// dropping the SQLite lock before any filesystem probes run.
+fn verify_pinned_suspend_artifact_in_db(
+    db: &crate::db::SharedConnection,
+    sandbox_id: &str,
+    pinned_artifact_id: LocalArtifactId,
+) -> Result<(), String> {
+    let conn = db
+        .lock()
+        .map_err(|_| format!("sandbox {sandbox_id} database lock poisoned"))?;
+    let still_pinned = crate::db::read::sandbox_view(&conn, sandbox_id)
+        .suspended_with_pinned_artifact(&pinned_artifact_id.to_string())
+        .map_err(|e| {
+            format!("sandbox {sandbox_id} verify checkpoint pin {pinned_artifact_id}: {e}")
+        })?;
+    if !still_pinned {
+        return Err(format!(
+            "sandbox {sandbox_id} is no longer suspended with pinned checkpoint {pinned_artifact_id}"
+        ));
+    }
+    let art = crate::db::read::local_artifact(
+        &conn,
+        crate::db::read::LocalArtifactKey::Id(pinned_artifact_id),
+    )
+    .map_err(|e| format!("sandbox {sandbox_id} read local_artifact {pinned_artifact_id}: {e}"))?
+    .ok_or_else(|| {
+        format!("sandbox {sandbox_id} pinned artifact {pinned_artifact_id} is not registered in local_artifacts")
+    })?;
+    if art.sandbox_id != sandbox_id
+        || art.artifact_kind != ArtifactKind::Full
+        || art.artifact_origin != ArtifactOrigin::Suspend
+    {
+        return Err(format!(
+            "sandbox {sandbox_id} local_artifact {pinned_artifact_id} ({}/{:?}/{:?}) disagrees with full suspend checkpoint pin",
+            art.sandbox_id, art.artifact_kind, art.artifact_origin
+        ));
+    }
+    Ok(())
+}
+
+/// Unified read-only post-staging skip gate (C4) invoked before any upgrade
+/// mutation on both local and remote routes. Verifies plaintext layout,
+/// pinned btrfs `instance/` subvolume + regular single-link non-LUKS
+/// `rootfs.ext4`, unanimous execution/allocation metadata, `sandboxes` +
+/// `local_artifacts` pin (pre- and post-I/O without holding SQLite lock across
+/// I/O), and durable copy evidence.
 pub(super) fn assess_plaintext_upgrade_eligibility(
-    conn: &crate::db::Connection,
+    db: &crate::db::SharedConnection,
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
     durable_copy: DurableCopyEvidence<'_>,
 ) -> PlaintextUpgradeEligibility {
     assess_plaintext_upgrade_eligibility_with_subvolume_probe(
-        conn,
+        db,
         cache_root,
         sandbox,
         mapper_present,
@@ -829,7 +777,7 @@ pub(super) fn assess_plaintext_upgrade_eligibility(
 }
 
 fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
-    conn: &crate::db::Connection,
+    db: &crate::db::SharedConnection,
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
@@ -837,7 +785,7 @@ fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
     is_btrfs_subvolume: impl FnMut(&std::fs::File) -> std::io::Result<bool>,
 ) -> PlaintextUpgradeEligibility {
     match check_plaintext_upgrade_eligibility(
-        conn,
+        db,
         cache_root,
         sandbox,
         mapper_present,
@@ -853,7 +801,7 @@ fn assess_plaintext_upgrade_eligibility_with_subvolume_probe(
 }
 
 fn check_plaintext_upgrade_eligibility(
-    conn: &crate::db::Connection,
+    db: &crate::db::SharedConnection,
     cache_root: &Path,
     sandbox: &SandboxRow,
     mapper_present: bool,
@@ -871,6 +819,37 @@ fn check_plaintext_upgrade_eligibility(
             "sandbox {id} has conflicting active dm-mapper or loop device despite volume_encryption=false"
         ));
     }
+
+    // 1. Require known source execution, matching runtime family, and a
+    // registered full suspend checkpoint pin on the sandbox row and in SQLite.
+    // Release the SQLite lock before any filesystem probes run.
+    let row_execution = sandbox.execution_metadata.as_ref().ok_or_else(|| {
+        format!("sandbox {id} has no persisted execution metadata; refusing unknown disk")
+    })?;
+    if row_execution.environment().is_none() {
+        return Err(format!(
+            "sandbox {id} row execution metadata omits environment; refusing unknown disk"
+        ));
+    }
+    if RuntimeKind::parse(&sandbox.runtime).ok() != Some(row_execution.runtime().kind) {
+        return Err(format!(
+            "sandbox {id} row runtime {:?} disagrees with execution runtime {:?}",
+            sandbox.runtime,
+            row_execution.runtime().kind
+        ));
+    }
+    let pinned_artifact_id = sandbox.current_local_artifact_id.ok_or_else(|| {
+        format!("sandbox {id} lacks a registered current_local_artifact_id checkpoint pin")
+    })?;
+    if sandbox.current_local_artifact_kind != Some(ArtifactKind::Full)
+        || sandbox.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
+    {
+        return Err(format!(
+            "sandbox {id} row artifact pin ({:?}/{:?}) is not a full suspend checkpoint",
+            sandbox.current_local_artifact_kind, sandbox.current_local_artifact_origin
+        ));
+    }
+    verify_pinned_suspend_artifact_in_db(db, id, pinned_artifact_id)?;
 
     let sandbox_dir = open_pinned_sandbox_dir(cache_root, id)?;
     let instance_dir = open_pinned_subdir(&sandbox_dir, id, "instance")?;
@@ -910,60 +889,6 @@ fn check_plaintext_upgrade_eligibility(
         }
     }
 
-    // 1. Require known source execution, matching runtime family, and a
-    // registered full suspend checkpoint pin on the sandbox row.
-    let row_execution = sandbox.execution_metadata.as_ref().ok_or_else(|| {
-        format!("sandbox {id} has no persisted execution metadata; refusing unknown disk")
-    })?;
-    if row_execution.environment().is_none() {
-        return Err(format!(
-            "sandbox {id} row execution metadata omits environment; refusing unknown disk"
-        ));
-    }
-    if RuntimeKind::parse(&sandbox.runtime).ok() != Some(row_execution.runtime().kind) {
-        return Err(format!(
-            "sandbox {id} row runtime {:?} disagrees with execution runtime {:?}",
-            sandbox.runtime,
-            row_execution.runtime().kind
-        ));
-    }
-    let pinned_artifact_id = sandbox.current_local_artifact_id.ok_or_else(|| {
-        format!("sandbox {id} lacks a registered current_local_artifact_id checkpoint pin")
-    })?;
-    if sandbox.current_local_artifact_kind != Some(ArtifactKind::Full)
-        || sandbox.current_local_artifact_origin != Some(ArtifactOrigin::Suspend)
-    {
-        return Err(format!(
-            "sandbox {id} row artifact pin ({:?}/{:?}) is not a full suspend checkpoint",
-            sandbox.current_local_artifact_kind, sandbox.current_local_artifact_origin
-        ));
-    }
-    let registered_artifact = crate::db::read::local_artifact(
-        conn,
-        crate::db::read::LocalArtifactKey::Id(pinned_artifact_id),
-    )
-    .map_err(|error| {
-        format!(
-            "sandbox {id} failed to read registered local_artifact {pinned_artifact_id}: {error}"
-        )
-    })?
-    .ok_or_else(|| {
-        format!(
-            "sandbox {id} pinned current_local_artifact_id {pinned_artifact_id} is not registered in local_artifacts"
-        )
-    })?;
-    if registered_artifact.sandbox_id != *id
-        || registered_artifact.artifact_kind != ArtifactKind::Full
-        || registered_artifact.artifact_origin != ArtifactOrigin::Suspend
-    {
-        return Err(format!(
-            "sandbox {id} registered local_artifact {pinned_artifact_id} ({}/{:?}/{:?}) disagrees with full suspend checkpoint pin",
-            registered_artifact.sandbox_id,
-            registered_artifact.artifact_kind,
-            registered_artifact.artifact_origin
-        ));
-    }
-
     // 2. Inspect `snapshot/snapshot.json` through the pinned `snapshot/`
     // descriptor for encryption conflicts, snapshot identity, and source
     // execution agreement.
@@ -975,42 +900,24 @@ fn check_plaintext_upgrade_eligibility(
     .ok_or_else(|| format!("sandbox {id} snapshot/snapshot.json missing"))?;
     let snapshot_value: serde_json::Value = serde_json::from_slice(&snapshot_raw)
         .map_err(|error| format!("sandbox {id} snapshot.json invalid: {error}"))?;
-    if let Some(enc) = snapshot_value.get("encrypted") {
-        match enc.as_bool() {
-            Some(false) => {}
-            Some(true) => {
-                return Err(format!(
-                    "sandbox {id} snapshot.json marks encrypted=true (LUKS-pair)"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "sandbox {id} snapshot.json has non-boolean encrypted field"
-                ));
-            }
+    let check_false_flag = |val: Option<&serde_json::Value>, field: &str| -> Result<(), String> {
+        match val.map(serde_json::Value::as_bool) {
+            None | Some(Some(false)) => Ok(()),
+            Some(Some(true)) => Err(format!("sandbox {id} snapshot.json marks {field}=true")),
+            Some(None) => Err(format!(
+                "sandbox {id} snapshot.json has non-boolean {field}"
+            )),
         }
-    }
-    if let Some(sbx_val) = snapshot_value.get("sandbox")
-        && !sbx_val.is_null()
-    {
-        let sbx_obj = sbx_val.as_object().ok_or_else(|| {
-            format!("sandbox {id} snapshot.json has malformed non-object sandbox field")
-        })?;
-        if let Some(vol_enc) = sbx_obj.get("volume_encryption") {
-            match vol_enc.as_bool() {
-                Some(false) => {}
-                Some(true) => {
-                    return Err(format!(
-                        "sandbox {id} snapshot.json sandbox.volume_encryption=true conflicts with plaintext upgrade"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "sandbox {id} snapshot.json has non-boolean sandbox.volume_encryption field"
-                    ));
-                }
-            }
-        }
+    };
+    check_false_flag(snapshot_value.get("encrypted"), "encrypted")?;
+    if let Some(sbx_val) = snapshot_value.get("sandbox").filter(|v| !v.is_null()) {
+        let sbx_obj = sbx_val
+            .as_object()
+            .ok_or_else(|| format!("sandbox {id} snapshot.json has non-object sandbox field"))?;
+        check_false_flag(
+            sbx_obj.get("volume_encryption"),
+            "sandbox.volume_encryption",
+        )?;
     }
     let snapshot_meta: crate::snapshot_upload::SnapshotMeta = serde_json::from_slice(&snapshot_raw)
         .map_err(|error| {
@@ -1064,11 +971,13 @@ fn check_plaintext_upgrade_eligibility(
     }
     let host_arch = super::tail_support::host_architecture()
         .map_err(|error| format!("host architecture unavailable: {error}"))?;
-    let snapshot_execution = snapshot_meta
+    let snapshot_execution_meta = snapshot_meta
         .execution_metadata(host_arch)
-        .map_err(|error| format!("sandbox {id} snapshot.json execution metadata invalid: {error}"))?
-        .into_execution();
-    if snapshot_execution.environment().is_none() || row_execution != &snapshot_execution {
+        .map_err(|error| {
+            format!("sandbox {id} snapshot.json execution metadata invalid: {error}")
+        })?;
+    let snapshot_execution = snapshot_execution_meta.execution();
+    if snapshot_execution.environment().is_none() || row_execution != snapshot_execution {
         return Err(format!(
             "sandbox {id} row execution ({:?}) disagrees with snapshot.json ({:?})",
             row_execution.environment(),
@@ -1079,22 +988,27 @@ fn check_plaintext_upgrade_eligibility(
     // 3. Inspect optional `snapshot/runtime.json` when present (clean remote
     // staging and ordinary suspend checkpoints omit it and rely on versioned
     // `snapshot.json`); reject symlinks, special files, unreadable, malformed,
-    // or disagreeing overrides.
+    // or disagreeing overrides (including allocation metadata mismatches).
     if let Some(runtime_raw) = read_optional_regular_file_at(
         &snapshot_dir,
         "runtime.json",
         &format!("sandbox {id} snapshot/runtime.json"),
     )? {
-        let runtime_execution = serde_json::from_slice::<
+        let runtime_execution_meta = serde_json::from_slice::<
             pplx_space_execution_spec::SnapshotExecutionMetadata,
         >(&runtime_raw)
-        .map_err(|error| format!("sandbox {id} snapshot/runtime.json invalid: {error}"))?
-        .into_execution();
-        if runtime_execution.environment().is_none() || row_execution != &runtime_execution {
+        .map_err(|error| format!("sandbox {id} snapshot/runtime.json invalid: {error}"))?;
+        let runtime_execution = runtime_execution_meta.execution();
+        if runtime_execution.environment().is_none() || row_execution != runtime_execution {
             return Err(format!(
                 "sandbox {id} row execution ({:?}) disagrees with snapshot/runtime.json ({:?})",
                 row_execution.environment(),
                 runtime_execution.environment()
+            ));
+        }
+        if !snapshot_execution_meta.same_artifact_identity(&runtime_execution_meta) {
+            return Err(format!(
+                "sandbox {id} snapshot/runtime.json allocation metadata disagrees with snapshot.json"
             ));
         }
     }
@@ -1173,6 +1087,11 @@ fn check_plaintext_upgrade_eligibility(
             }
         }
     }
+
+    // 7. Re-verify the pinned checkpoint under a short SQLite lock after
+    //    filesystem inspection so a concurrent state or pin transition cannot
+    //    slip past the read-only gate.
+    verify_pinned_suspend_artifact_in_db(db, id, pinned_artifact_id)?;
 
     Ok((row_execution.clone(), selected_disk))
 }
