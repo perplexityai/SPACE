@@ -35,7 +35,7 @@ from upstream as before.
             others. It ignores copies saved after it fetched main, and deletes
             nothing if main moved meanwhile or its tree cannot be read.
 
-<dir> is the Cargo registry (CARGO_HOME/registry), GOMODCACHE, UV_CACHE_DIR or
+<dir> is CARGO_HOME (holding registry/ and git/), GOMODCACHE, UV_CACHE_DIR or
 npm's cache. The time mark sits beside <dir>, outside what is cached.
 """
 
@@ -62,7 +62,7 @@ from typing import Callable, Iterable, Mapping
 
 KINDS = ("cargo", "go", "uv", "npm")
 UNITS = {
-    "cargo": "crates and index entries",
+    "cargo": "crates, index entries and git objects",
     "go": "module files",
     "uv": "downloaded distributions",
     "npm": "cache entries",
@@ -147,7 +147,7 @@ def marker(root: Path) -> Path:
 
 def cached_paths(kind: str, root: Path) -> list[Path]:
     if kind == "cargo":
-        return [root / "cache", root / "index"]
+        return [root / "registry" / "cache", root / "registry" / "index", root / "git" / "db"]
     if kind == "go":
         return [root / "cache" / "download"]
     return [root]
@@ -163,14 +163,21 @@ def files_under(path: Path, pattern: str = "*") -> Iterable[Path]:
 def added_files(kind: str, root: Path, since: float) -> list[Path]:
     """The files a fetch writes for each package, newer than `since`.
 
-    Cargo's index entries and Go's .mod and .info files count too: a copy that
-    lacks one is incomplete, though the job fetches no archive for it.
+    Cargo's index entries and git/db objects and refs, and Go's .mod and .info
+    files, count too: a copy that lacks one is incomplete, though the job
+    fetches no archive for it.
     """
     if kind == "cargo":
         candidates = (
             p
-            for p in [*files_under(root / "cache", "*.crate"), *files_under(root / "index")]
-            if p.suffix == ".crate" or ".cache" in p.parts
+            for p in [
+                *files_under(root / "registry" / "cache", "*.crate"),
+                *files_under(root / "registry" / "index"),
+                *files_under(root / "git" / "db"),
+            ]
+            if p.suffix == ".crate"
+            or ".cache" in p.parts
+            or ("git" in p.parts and ("objects" in p.parts or "refs" in p.parts))
         )
     elif kind == "go":
         candidates = (
@@ -241,8 +248,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def cargo_git_repos(lockfile: Path) -> set[str]:
+    """Return the Cargo git/db repo name prefixes referenced by Cargo.lock."""
+    lock = tomllib.loads(lockfile.read_text(encoding="utf-8"))
+    repos = set()
+    for package in lock.get("package", []):
+        source = package.get("source", "")
+        if source.startswith("git+"):
+            parsed = urllib.parse.urlparse(source.removeprefix("git+"))
+            name = parsed.path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            if name:
+                repos.add(name)
+    return repos
+
+
 def crate_files(root: Path) -> Iterable[Path]:
-    return files_under(root / "cache", "*.crate")
+    return files_under(root / "registry" / "cache", "*.crate")
 
 
 def verify_cargo(root: Path, lockfile: Path) -> list[Path]:
@@ -258,7 +279,7 @@ def verify_cargo(root: Path, lockfile: Path) -> list[Path]:
 
 
 def trim_cargo(root: Path, lockfile: Path) -> list[Path]:
-    """Delete the .crate archives and index entries Cargo.lock no longer lists."""
+    """Delete the .crate archives, index entries and git/db repos Cargo.lock no longer lists."""
     expected = cargo_packages(lockfile)
     names = {
         package["name"].lower()
@@ -268,12 +289,23 @@ def trim_cargo(root: Path, lockfile: Path) -> list[Path]:
     # Each sparse index entry is a file named after its crate, in lower case.
     removed += [
         p
-        for index in (root / "index").glob("*/.cache")
+        for index in (root / "registry" / "index").glob("*/.cache")
         for p in files_under(index)
         if p.name not in names
     ]
     for path in removed:
         path.unlink()
+    git_repos = cargo_git_repos(lockfile)
+    git_db = root / "git" / "db"
+    if git_db.is_dir():
+        for entry in git_db.iterdir():
+            repo = entry.name.rsplit("-", 1)[0]
+            if not entry.is_dir() or repo not in git_repos:
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+                removed.append(entry)
     return removed
 
 

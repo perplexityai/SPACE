@@ -7,6 +7,12 @@ arch = "run -q --locked -p pplx-space-archcheck --"
 [registry]
 global-min-publish-age = "3 days"
 
+[net]
+# Shell out to the git CLI so GIT_HTTP_LOW_SPEED_* aborts stalled git fetches
+# and Cargo's retry recovers instead of hanging indefinitely in libgit2.
+git-fetch-with-cli = true
+retry = 3
+
 [target.aarch64-unknown-linux-musl]
 linker = "aarch64-linux-musl-gcc"
 rustflags = [
