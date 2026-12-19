@@ -601,6 +601,24 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
         }
     });
     paths.insert(
+        "/volumes/{volume_id}".to_string(),
+        json!({
+            "get": {
+                "summary": "Get a volume and its attachments",
+                "responses": {
+                    "200": {
+                        "description": "Volume",
+                        "content": { "application/json": { "schema": volume } }
+                    },
+                    "400": { "description": "Invalid volume id" },
+                    "401": { "description": "Unauthorized" },
+                    "404": { "description": "Resource not found" },
+                    "503": { "description": "Storage temporarily unavailable" }
+                }
+            }
+        }),
+    );
+    paths.insert(
         "/volumes".to_string(),
         json!({
             "post": {

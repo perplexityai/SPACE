@@ -90,6 +90,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::GET_TEMPLATE, templates::get_template),
         mount(native::CREATE_SANDBOX, sandboxes::create_sandbox),
         mount(native::CREATE_VOLUME, volumes::create_volume),
+        mount(native::GET_VOLUME, volumes::get_volume),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
@@ -265,7 +266,9 @@ async fn native_data_plane(
 pub fn v1_router(state: AppState) -> Router<AppState> {
     let mut operations = mounted_operations();
     if state.volume_store.is_none() {
-        operations.retain(|(operation, _)| *operation != native::CREATE_VOLUME);
+        operations.retain(|(operation, _)| {
+            !matches!(*operation, native::CREATE_VOLUME | native::GET_VOLUME)
+        });
     }
     native_router(state, operations)
 }
@@ -325,11 +328,15 @@ fn native_router(
         // Owner scoping runs per mount rather than router-wide so that the
         // hidden-operation gate can run outside it: a hidden route answers as
         // an unmounted one, whatever sandbox it names.
-        let method_router = method_router.layer(middleware::from_fn_with_state(
-            state.clone(),
-            owner_scope::authorize,
-        ));
         let path = operation.relative_runtime_path();
+        let authorize = middleware::from_fn_with_state(state.clone(), owner_scope::authorize);
+        // A volume lookup on the 405 fallback can disclose existence or
+        // replace the method error with a storage failure. GET also serves HEAD.
+        let method_router = if path == native::GET_VOLUME.relative_runtime_path() {
+            method_router.route_layer(authorize)
+        } else {
+            method_router.layer(authorize)
+        };
         if let Some(hidden) = gate {
             gated_paths
                 .entry(path)

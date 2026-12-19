@@ -199,6 +199,7 @@ native_operations! {
     LIST_SANDBOXES = NativeOperation::new("/v1/sandboxes", Get, "listSandboxes", Stable);
     CREATE_SANDBOX = NativeOperation::new("/v1/sandboxes", Post, "createSandbox", Stable);
     CREATE_VOLUME = NativeOperation::new("/v1/volumes", Post, "createVolume", IncubatingHidden);
+    GET_VOLUME = NativeOperation::new("/v1/volumes/{volume_id}", Get, "getVolume", IncubatingHidden);
     DELETE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Delete, "deleteSandbox", Stable);
     GET_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Get, "getSandbox", Stable);
     UPDATE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Patch, "updateSandbox", Incubating);
