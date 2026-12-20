@@ -461,7 +461,14 @@ function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
                       </StatusPill>
                     ))}
                     <span className="space-tabular">Created {formatDate(key.created_at)}</span>
-                    {key.last_used_at ? <span className="space-tabular">Used {formatDate(key.last_used_at)}</span> : null}
+                    {key.last_used_at !== undefined ? (
+                      <Tooltip title={LAST_USED_CAVEAT}>
+                        <span className="space-tabular" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          Last used: {key.last_used_at ? formatDate(key.last_used_at) : 'Never'}
+                          <IconInfoCircle size={13} stroke={1.75} aria-hidden="true" />
+                        </span>
+                      </Tooltip>
+                    ) : null}
                   </div>
                 </div>
                 );

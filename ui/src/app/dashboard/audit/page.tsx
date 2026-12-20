@@ -394,7 +394,13 @@ export default function AuditPage() {
                         </code>
                         {renderAuditTarget(e)}
                         <div className="space-mobile-row-meta">
-                          <span>{e.actor_email || e.actor_user_id || '-'}</span>
+                          {e.actor_user_id ? (
+                            <Link href={`/dashboard/users/${e.actor_user_id}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                              {e.actor_email || e.actor_user_id}
+                            </Link>
+                          ) : (
+                            <span>{e.actor_email || '-'}</span>
+                          )}
                           <span className="space-tabular">{new Date(e.created_at).toLocaleString()}</span>
                         </div>
                       </div>
