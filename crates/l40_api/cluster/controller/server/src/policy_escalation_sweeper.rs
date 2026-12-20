@@ -6,14 +6,16 @@
 //! LOCKED`), revokes expired grants (starting with `guest_config`
 //! `privilege_elevation`), recomputes `next_policy_escalation_expires_at` from
 //! any remaining future expiries across domains, and enqueues node
-//! reconciliation triggers for active hosting nodes.
+//! reconciliation refs and triggers for active hosting nodes in the same transaction.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use pplx_space_cluster_trigger_queue::enqueue_triggers;
+use pplx_space_control_plane::reconcile_queue::{
+    ReconcileRef, enqueue_sandbox_reconcile_and_trigger_tx,
+};
 use pplx_space_postgres_pool::Db;
-use pplx_space_sandbox_store::policy_escalation;
+use pplx_space_sandbox_store::{SandboxStoreError, policy_escalation};
 use pplx_space_state_reconciliation::ReconcileReason;
 use time::OffsetDateTime;
 use tokio::time::MissedTickBehavior;
@@ -56,51 +58,47 @@ pub async fn run_with_pool(
         tokio::select! {
             () = shutdown_token.cancelled() => break,
             _ = interval.tick() => {
-                sweep_once(&db, i64::from(config.max_records_per_tick)).await;
+                if let Err(error) = sweep_once(&db, i64::from(config.max_records_per_tick)).await {
+                    tracing::warn!(%error, "policy escalation expiry sweep failed");
+                }
             }
         }
     }
 }
 
-async fn sweep_once(db: &Db, max_records: i64) {
-    let now = OffsetDateTime::now_utc();
-    let revoked = match policy_escalation::sweep_expired_escalations(db, now, max_records).await {
-        Ok(revoked) => revoked,
-        Err(error) => {
-            tracing::warn!(%error, "policy escalation expiry sweep failed");
-            return;
+pub(crate) async fn sweep_once(db: &Db, max_records: i64) -> Result<(), SandboxStoreError> {
+    let mut tx = db.begin().await?;
+    let mut revoked = policy_escalation::sweep_expired_escalations(
+        &mut tx,
+        OffsetDateTime::now_utc(),
+        max_records,
+    )
+    .await?;
+
+    // Lock trigger rows in node order. A trigger only wakes the queue drain:
+    // even sandboxes on the same node each need their own desired-state ref.
+    revoked.sort_unstable_by_key(|item| item.active_node_id);
+    let mut node_ids = BTreeSet::new();
+    for item in &revoked {
+        if let Some(node_id) = item.active_node_id {
+            enqueue_sandbox_reconcile_and_trigger_tx(
+                &mut tx,
+                item.sandbox_id,
+                &[ReconcileRef::sandbox_desired_state(item.sandbox_id)],
+                ReconcileReason::SandboxDesiredStateUpdated,
+            )
+            .await?;
+            node_ids.insert(node_id);
         }
-    };
-
-    if revoked.is_empty() {
-        return;
     }
+    tx.commit().await?;
 
-    let revoked_count = revoked.len();
-    let node_ids: BTreeSet<_> = revoked
-        .iter()
-        .filter_map(|item| item.active_node_id)
-        .collect();
-
-    if !node_ids.is_empty()
-        && let Err(error) = enqueue_triggers(
-            db,
-            node_ids.iter().copied(),
-            ReconcileReason::SandboxDesiredStateUpdated,
-        )
-        .await
-    {
-        tracing::warn!(
-            %error,
-            revoked_count,
-            node_count = node_ids.len(),
-            "failed to enqueue node reconcile triggers after policy escalation revocation"
+    if !revoked.is_empty() {
+        tracing::info!(
+            revoked_count = revoked.len(),
+            notified_nodes = node_ids.len(),
+            "revoked expired policy escalations"
         );
     }
-
-    tracing::info!(
-        revoked_count,
-        notified_nodes = node_ids.len(),
-        "revoked expired policy escalations"
-    );
+    Ok(())
 }

@@ -12,6 +12,72 @@ use crate::leader_election::{
     LeaderElectionConfig, LeaseError, LeaseStore, ReconcilerAuthority, campaign,
 };
 
+#[tokio::test(flavor = "current_thread")]
+async fn expiry_sweep_queues_each_sandbox_ref() -> pplx_space_test_env::TestResult {
+    use pplx_space_accounts::NodeId;
+    use pplx_space_cluster_trigger_queue::{queued_triggers, ref_claims::claim_node_refs};
+    use pplx_space_control_plane::reconcile_queue::{ReconcileReason, ReconcileRef};
+    use pplx_space_db_test_fixtures::try_pg_test_db;
+    use pplx_space_node_model::SubstrateKind;
+    use pplx_space_node_test_fixtures::insert_ready_worker_node;
+    use pplx_space_postgres_pool::Db;
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_sandbox_store::guest_config;
+    use pplx_space_sandbox_test_fixtures::{Placement, SandboxSeed, seed_sandbox};
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node = NodeId::new();
+    insert_ready_worker_node(&db.pool, node).await?;
+    let expired = serde_json::from_value(serde_json::json!({
+        "access": {
+            "privilege_elevation": "enabled",
+            "privilege_elevation_expires_at": "2000-01-01T00:00:00Z"
+        }
+    }))?;
+    let mut expected = Vec::new();
+    for _ in 0..2 {
+        let id = seed_sandbox(
+            &db.pool,
+            SandboxSeed {
+                managed_by: SubstrateKind::Kubernetes,
+                lifecycle: SandboxLifecycle::Started.into(),
+                placement: Placement::OnNode,
+                active_node_id: Some(node),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert!(
+            guest_config::set_override(&db.pool, id, Some(&expired))
+                .await?
+                .is_some()
+        );
+        expected.push(ReconcileRef::sandbox_desired_state(id));
+    }
+
+    crate::policy_escalation_sweeper::sweep_once(&Db::from(db.pool.clone()), 2).await?;
+
+    let triggers = queued_triggers(&db.pool, &[node]).await?;
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(
+        triggers[0].reasons,
+        [ReconcileReason::SandboxDesiredStateUpdated.as_str()]
+    );
+    let claimed = claim_node_refs(&db.pool, node, 10, 60, "expiry-sweep").await?;
+    assert_eq!(claimed.len(), expected.len());
+    for desired in expected {
+        assert!(
+            claimed.iter().any(|item| {
+                item.facet == desired.facet_str() && item.element == desired.element_string()
+            }),
+            "missing {desired:?}"
+        );
+    }
+    Ok(())
+}
+
 /// One lease, held by whoever took it first until it's handed over.
 #[derive(Default)]
 struct Lease(Mutex<Option<String>>);

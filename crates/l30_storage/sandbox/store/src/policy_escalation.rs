@@ -7,7 +7,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_guest_config::GuestConfigV1;
-use pplx_space_postgres_pool::{Db, Executor};
+use pplx_space_postgres_pool::{Executor, Tx};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
@@ -46,15 +46,13 @@ struct DuePolicyEscalationRow {
 /// `next_policy_escalation_expires_at <= now` inside one transaction.
 ///
 /// Uses `FOR UPDATE SKIP LOCKED` so concurrent or overlapping ticks never
-/// double-process the same row. Callers should enqueue node reconciliation
-/// triggers for returned rows with `active_node_id.is_some()`.
+/// double-process the same row. The caller must queue reconciliation refs
+/// and triggers for hosted sandboxes before committing the transaction.
 pub async fn sweep_expired_escalations(
-    db: &Db,
+    tx: &mut Tx<'_>,
     now: OffsetDateTime,
     limit: i64,
 ) -> Result<Vec<RevokedPolicyEscalation>, SandboxStoreError> {
-    let mut tx = db.begin().await?;
-
     let due_rows = sqlx::query_as::<_, DuePolicyEscalationRow>(sql!(
         "SELECT id AS sandbox_id,
                 active_node_id,
@@ -68,13 +66,8 @@ pub async fn sweep_expired_escalations(
     ))
     .bind(now)
     .bind(limit)
-    .fetch_all((&mut tx).into_sqlx())
+    .fetch_all((&mut *tx).into_sqlx())
     .await?;
-
-    if due_rows.is_empty() {
-        tx.commit().await?;
-        return Ok(Vec::new());
-    }
 
     let mut revoked = Vec::with_capacity(due_rows.len());
     for row in due_rows {
@@ -98,7 +91,7 @@ pub async fn sweep_expired_escalations(
             .bind(row.sandbox_id)
             .bind(guest_config_override.as_ref().map(Json))
             .bind(next_expiry)
-            .execute((&mut tx).into_sqlx())
+            .execute((&mut *tx).into_sqlx())
             .await?;
 
             revoked.push(RevokedPolicyEscalation {
@@ -115,11 +108,10 @@ pub async fn sweep_expired_escalations(
             ))
             .bind(row.sandbox_id)
             .bind(next_expiry)
-            .execute((&mut tx).into_sqlx())
+            .execute((&mut *tx).into_sqlx())
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(revoked)
 }
