@@ -4,7 +4,7 @@ load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@space_dev_test_rules//:defs.bzl", "py_test", _DEV_TEST_RULES_ENABLED = "ENABLED")
 load("@with_cfg.bzl", "with_cfg")
 
-def rust_graph_test(name, graph, visibility = None):
+def rust_graph_test(name, graph, visibility = None, target_compatible_with = None):
     """Checks a configured Rust graph using its embedded constraints."""
     if not _DEV_TEST_RULES_ENABLED:
         return
@@ -15,6 +15,7 @@ def rust_graph_test(name, graph, visibility = None):
         args = ["$(rlocationpath %s)" % graph],
         data = [graph],
         main = "//bazel:rust_graph_test.py",
+        target_compatible_with = target_compatible_with,
         visibility = visibility,
         deps = ["@rules_python//python/runfiles"],
     )
@@ -97,6 +98,7 @@ rust_normal_graph = rule(
         "forbidden": attr.string_list_dict(),
         "forbidden_crates": attr.string_list(),
         "required": attr.string_list(),
+        "required_features": attr.string_list_dict(),
         "roots": attr.label_list(aspects = [_normal], mandatory = True),
     },
 )

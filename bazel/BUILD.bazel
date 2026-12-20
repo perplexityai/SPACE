@@ -689,6 +689,17 @@ _SBX_GRAPHS = [
 ]
 
 kind_test_hooks_filegroup(
+    name = "kind_image_provider_graph",
+    testonly = True,
+    srcs = ["//crates/l10_foundation/feature/flags:image_provider_graph"],
+)
+
+rust_graph_test(
+    name = "kind_image_provider_test",
+    graph = ":kind_image_provider_graph",
+)
+
+kind_test_hooks_filegroup(
     name = "kind_sbxmgr_graphs",
     testonly = True,
     srcs = _SBX_GRAPHS,
@@ -891,6 +902,7 @@ test_suite(
         ":non_data_plane_discovery_test",
         "//bazel/guest:guest_graph_test",
         "//bazel/seed:seed_rootfs_image_test",
+        "//crates/l10_foundation/feature/flags:image_provider_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
     ],

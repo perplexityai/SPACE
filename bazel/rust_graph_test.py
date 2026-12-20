@@ -93,7 +93,10 @@ def check(graph, policy=None):
     for crate, features in graph["forbidden"].items():
         row = by_name[crate]
         for feature in features:
-            expect(dict(row, features=[feature]), [f"{row['label']} enables {feature}"])
+            expect(
+                dict(row, features=[*row["features"], feature]),
+                [f"{row['label']} enables {feature}"],
+            )
     if policy:
         for workspace, feature, rejected in [
             (True, "test-capture", True),
