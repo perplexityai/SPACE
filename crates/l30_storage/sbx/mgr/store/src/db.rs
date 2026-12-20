@@ -41,6 +41,32 @@ pub use handle::OptionalExtension;
 use handle::db_private_outside_tests;
 pub use handle::{Connection, ConnectionGuard, Error, Result, SharedConnection, Transaction};
 
+/// SQL predicate excluding rows with a retention marker (fails closed on non-text).
+macro_rules! without_retention_marker_sql {
+    ($col:literal) => {
+        concat!(
+            "(", $col, " IS NULL OR (typeof(", $col, ") = 'text' AND ", $col,
+            " NOT IN ('suspend_publish_failed_no_artifact_runtime_gone', 'suspend_capture_unresolved')))"
+        )
+    };
+    () => { without_retention_marker_sql!("failure_reason") };
+}
+const WITHOUT_RETENTION_MARKER_SQL: &str = without_retention_marker_sql!();
+const WITHOUT_S_RETENTION_MARKER_SQL: &str = without_retention_marker_sql!("s.failure_reason");
+
+/// SQL expression preserving retention markers in `sandboxes.failure_reason`.
+macro_rules! preserve_retention_failure_reason_sql {
+    ($incoming:literal) => {
+        concat!(
+            "CASE WHEN typeof(failure_reason) = 'text' AND failure_reason IN (",
+            "'suspend_publish_failed_no_artifact_runtime_gone', 'suspend_capture_unresolved'",
+            ") THEN failure_reason ELSE ",
+            $incoming,
+            " END"
+        )
+    };
+}
+
 pub mod activation_seal;
 pub mod auto_lifecycle_delete_receipts;
 pub mod cleanup_jobs;
@@ -91,20 +117,6 @@ pub use quarantine_scan::PeriodicQuarantineRecoveryScan;
 pub use sandbox_row::SandboxListRow;
 pub use sandbox_row::SandboxRow;
 use sandbox_row::{row_to_list_sandbox, row_to_sandbox};
-
-/// SQL expression preserving retention markers in `sandboxes.failure_reason`
-/// across `UPDATE sandboxes` writes (`concat!`-safe, zero bind renumbering).
-macro_rules! preserve_retention_failure_reason_sql {
-    ($incoming:literal) => {
-        concat!(
-            "CASE WHEN typeof(failure_reason) = 'text' AND failure_reason IN (",
-            "'suspend_publish_failed_no_artifact_runtime_gone', 'suspend_capture_unresolved'",
-            ") THEN failure_reason ELSE ",
-            $incoming,
-            " END"
-        )
-    };
-}
 
 mod auto_lifecycle;
 mod cleanup_episodes;

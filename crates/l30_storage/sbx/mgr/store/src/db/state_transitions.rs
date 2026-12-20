@@ -431,14 +431,14 @@ pub fn mark_teardown_suspend_backup_permanently_failed(
     let changed = conn.execute(
         concat!(
             "UPDATE sandboxes
-         SET failure_reason = ",
-            preserve_retention_failure_reason_sql!("?1"),
-            ",
+         SET failure_reason = ?1,
              updated_at = ?2
          WHERE id = ?3
            AND unowned_state = 'suspending'
            AND current_local_artifact_id = ?4
-           AND (failure_reason IS NULL OR failure_reason != ?1)"
+           AND (failure_reason IS NULL OR failure_reason != ?1)
+           AND ",
+            without_retention_marker_sql!()
         ),
         params![reason, now()?, id, staged_artifact.to_string()],
     )?;

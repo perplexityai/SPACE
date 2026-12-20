@@ -1517,44 +1517,32 @@ impl SandboxManagerService {
                 }
             }
         } else if target_state == SandboxState::Stopping {
-            let (retention, generation_read) =
-                match crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                    .status_and_retention_with_generation()
-                {
-                    Ok(Some(row)) => {
-                        let generation = row.execution_generation.clone();
-                        (Some(row), generation)
-                    }
-                    Ok(None) => (None, Ok(None)),
-                    Err(gen_error) => {
-                        let retention = crate::db::read::sandbox_view(
-                            &transaction,
-                            &sandbox_id_string,
-                        )
-                        .status_and_retention()
-                        .map_err(|error| {
-                            Status::internal(format!(
-                                "inspect sandbox status during stop admission failed: {error}"
-                            ))
-                        })?;
-                        (retention, Err(gen_error.to_string()))
-                    }
-                };
+            let retention = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                .status_and_retention()
+                .map_err(|error| {
+                    Status::internal(format!(
+                        "inspect sandbox status during stop admission failed: {error}"
+                    ))
+                })?;
             if let Some(row) = retention.as_ref() {
                 enforce_retention_status(sandbox_id, row, "stop", false)?;
             }
-            let status = retention
-                .as_ref()
-                .and_then(|row| row.status.as_ref().ok().copied());
-            cached_current_status = Some(status);
-            cached_execution_generation = Some(generation_read);
+            cached_current_status = Some(
+                retention
+                    .as_ref()
+                    .and_then(|row| row.status.as_ref().ok().copied()),
+            );
+            cached_execution_generation = Some(
+                retention
+                    .as_ref()
+                    .map_or(Ok(None), |row| row.execution_generation.clone()),
+            );
         }
-        let generation_read = cached_execution_generation.unwrap_or_else(|| {
+        let current_execution_generation = match cached_execution_generation.unwrap_or_else(|| {
             crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .runtime_execution_generation()
                 .map_err(|error| error.to_string())
-        });
-        let current_execution_generation = match generation_read {
+        }) {
             Ok(generation) => generation,
             Err(error) if require_generation_inspection => {
                 return Err(Status::unavailable(format!(

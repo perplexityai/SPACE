@@ -676,58 +676,56 @@ async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
     };
 
     async fn timed_err<T>(
-        label: &str,
         fut: impl std::future::Future<Output = Result<T, tonic::Status>>,
     ) -> tonic::Status {
-        match tokio::time::timeout(Duration::from_secs(5), fut).await {
-            Ok(Err(status)) => status,
-            Ok(Ok(_)) => panic!("{label} unexpectedly succeeded"),
-            Err(_) => panic!("{label} timed out"),
-        }
+        tokio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .err()
+            .unwrap()
     }
 
     let sandbox_id = SandboxId::new();
-    let stranded = stranded_teardown(
+    let gen3 = ExecutionGeneration::new(3).unwrap();
+    let mut stranded = stranded_teardown(
         sandbox_id,
-        ExecutionGeneration::new(3).unwrap(),
+        gen3,
         Quarantine::StartupRecovery,
         AttemptWindow::Passed,
     );
-    let mut service = stranded.service;
-    let cache = stranded.cache;
     let run_dir = tempfile::tempdir().unwrap();
     let id = sandbox_id.to_string();
     std::fs::create_dir_all(run_dir.path().join(&id)).unwrap();
-    symlink(cache.path(), run_dir.path().join(&id).join("fc.pid")).unwrap();
-    service.cleanup_run_dir = Some(run_dir.path().to_path_buf());
-
+    symlink(
+        stranded.cache.path(),
+        run_dir.path().join(&id).join("fc.pid"),
+    )
+    .unwrap();
+    stranded.service.cleanup_run_dir = Some(run_dir.path().to_path_buf());
+    let service = stranded.service;
     assert!(service.cleanup_executor.disable_for_test());
-    *service.cleanup_executor.dispatch.lock().unwrap() = Some(Arc::new(|_, _| {
-        Box::pin(async { panic!("cleanup dispatch must not run when admission refuses") })
-    }));
+    *service.cleanup_executor.dispatch.lock().unwrap() =
+        Some(Arc::new(|_, _| Box::pin(async { panic!("dispatch") })));
 
-    let stop_req = || {
-        internal_request(StopRequest {
+    let stop = || {
+        service.stop(internal_request(StopRequest {
             sandbox_id: id.clone(),
             template_filter: None,
             blocking: true,
             immediate_kill: true,
-        })
+        }))
     };
-    let delete_req = || {
-        internal_request(DeleteRequest {
+    let del = |r: Option<&str>| {
+        service.delete(internal_request(DeleteRequest {
             sandbox_id: id.clone(),
             template_filter: None,
             blocking: true,
-            discard_retained_filesystem_reason: None,
-        })
+            discard_retained_filesystem_reason: r.map(str::to_owned),
+        }))
     };
     let marker = crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE;
     let exec = |sql: &str| service.db.lock().unwrap().execute(sql, [&id]).unwrap();
-
-    // Pending quarantine or marked MarkSuspended cleanup refuses Stop, ordinary
-    // Delete, and non-terminal discard Delete without dropping the marker.
-    for (state, cs, comp) in [
+    for (st, cs, comp) in [
         ("stopping", "required", "'mark_failed'"),
         ("stopping", "required", "NULL"),
         ("stopping", "failed", "'mark_failed'"),
@@ -736,60 +734,40 @@ async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
         ("suspending", "failed", "'mark_suspended'"),
     ] {
         exec(&format!(
-            "UPDATE sandboxes SET state = '{state}', cleanup_state = '{cs}', \
+            "UPDATE sandboxes SET state = '{st}', cleanup_state = '{cs}', \
              cleanup_completion = {comp}, failure_reason = '{marker}' WHERE id = ?1"
         ));
-        let stop_err = timed_err("stop", service.stop(stop_req())).await;
-        assert!(is_retained(&stop_err) && stop_err.message().contains("retrying the stop"));
+        let se = timed_err(stop()).await;
+        assert!(is_retained(&se) && se.message().contains("retrying the stop"));
         let row = crate::db::get_sandbox(&service.db.lock().unwrap(), &id)
             .unwrap()
             .unwrap();
         assert_eq!(row.failure_reason.as_deref(), Some(marker));
-
-        let del_err = timed_err("delete", service.delete(delete_req())).await;
-        assert!(is_retained(&del_err) && del_err.message().contains("retrying the delete"));
-
-        let disc_err = timed_err(
-            "discard",
-            service.delete(internal_request(discard_request(&id, REASON))),
-        )
-        .await;
-        assert_eq!(disc_err.code(), tonic::Code::FailedPrecondition);
-        assert!(!is_retained(&disc_err));
+        let de = timed_err(del(None)).await;
+        assert!(is_retained(&de) && de.message().contains("retrying the delete"));
+        let disc = timed_err(del(Some(REASON))).await;
+        assert_eq!(disc.code(), tonic::Code::FailedPrecondition);
+        assert!(!is_retained(&disc));
     }
 
-    // Terminal Failed retained row refuses Stop despite corrupt unrelated column,
-    // and refuses Stop/Delete through the failed-BEGIN unpersisted fallback.
     exec(&format!(
         "UPDATE sandboxes SET state = 'failed', cleanup_state = NULL, cleanup_completion = NULL, \
          runtime = 'corrupt-unrelated-runtime', failure_reason = '{marker}' WHERE id = ?1"
     ));
-    assert!(is_retained(
-        &timed_err("stop_failed", service.stop(stop_req())).await
-    ));
+    assert!(is_retained(&timed_err(stop()).await));
 
     service.db.lock().unwrap().execute_batch("BEGIN").unwrap();
-    assert!(is_retained(
-        &timed_err("fb_del", service.delete(delete_req())).await
-    ));
-    assert!(is_retained(
-        &timed_err("fb_stop", service.stop(stop_req())).await
-    ));
-
+    assert!(is_retained(&timed_err(del(None)).await));
+    assert!(is_retained(&timed_err(stop()).await));
     for (cs, comp) in [("NULL", "NULL"), ("'required'", "'mark_suspended'")] {
         exec(&format!(
             "UPDATE sandboxes SET state = 'suspending', cleanup_state = {cs}, \
              cleanup_completion = {comp}, failure_reason = NULL WHERE id = ?1"
         ));
-        assert!(is_pending(
-            &timed_err("fb_pend", service.delete(delete_req())).await
-        ));
+        assert!(is_pending(&timed_err(del(None)).await));
     }
-
     exec("UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1");
-    let corrupt_err = timed_err("fb_corrupt", service.delete(delete_req())).await;
-    assert_eq!(corrupt_err.code(), tonic::Code::Unavailable);
-
+    assert_eq!(timed_err(del(None)).await.code(), tonic::Code::Unavailable);
     service
         .db
         .lock()

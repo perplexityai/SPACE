@@ -2698,13 +2698,15 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
 fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
     use crate::db::{
         self, PlanRejectionRunEffect::Leaves,
-        SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as MARKER,
+        QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch,
+        SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as M,
     };
-    use pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+    use crate::service::recovery::quarantine_recovery_no_progress_reason;
+    use crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy;
+    use pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing as Orphan;
 
     let conn = db::test_conn();
-    let sid =
-        db::test_fixtures::setup_quarantine_recovery_episode(&conn, OrphanedSandboxRowMissing);
+    let sid = db::test_fixtures::setup_quarantine_recovery_episode(&conn, Orphan);
     let id = sid.to_string();
     let cand = db::scan_quarantine_recovery_candidates(&conn)
         .unwrap()
@@ -2715,12 +2717,12 @@ fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
         .unwrap();
     conn.execute(
         "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
-        (&id, MARKER),
+        (&id, M),
     )
     .unwrap();
     let (mut meta, _) = disk_artifact_meta();
     meta.sandbox_id = id.clone();
-    let plan = orphan_plan(OrphanedSandboxRowMissing);
+    let plan = orphan_plan(Orphan);
     let uri = pplx_space_artifact_model::ExactStorageUri::parse(&plan.storage_uri).unwrap();
     let ctx = super::QuarantineRecoveryContext {
         plan: &plan,
@@ -2730,13 +2732,10 @@ fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
     let err =
         super::adopt_restoring_row_under_recovery_claim(&conn, sid, &id, input, Some(&ctx), false)
             .unwrap_err();
-    assert!(matches!(
-        err,
-        crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. }
-    ));
+    assert!(matches!(err, RetainedFilesystemOnlyCopy { .. }));
     assert_eq!(
-        crate::service::recovery::quarantine_recovery_no_progress_reason(&err),
-        crate::db::QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch
+        quarantine_recovery_no_progress_reason(&err),
+        RestoreEvidenceMismatch
     );
     assert_eq!(
         db::get_sandbox(&conn, &id)
@@ -2744,6 +2743,6 @@ fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
             .unwrap()
             .failure_reason
             .as_deref(),
-        Some(MARKER)
+        Some(M)
     );
 }

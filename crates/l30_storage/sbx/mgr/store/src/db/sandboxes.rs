@@ -312,8 +312,7 @@ pub(crate) fn current_status_if_known(
     Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
 }
 
-/// Narrow status and retention view for a sandbox row, optionally including
-/// `space_api_route_execution_generation`.
+/// Narrow status, retention, and execution-generation view for a sandbox row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxRetentionStatus {
     pub status: ReadStatus,
@@ -324,35 +323,28 @@ pub struct SandboxRetentionStatus {
 pub(crate) fn status_and_retention(
     conn: &Connection,
     id: &str,
-    with_generation: bool,
 ) -> Result<Option<SandboxRetentionStatus>> {
-    let sql = if with_generation {
-        "SELECT state, cleanup_state, cleanup_completion, failure_reason, space_api_route_execution_generation FROM sandboxes WHERE id = ?1"
-    } else {
-        "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1"
-    };
-    let Some((state, cleanup_state, cleanup_completion, failure_reason, execution_generation)) =
-        conn.query_row(sql, params![id], |row| {
-            let execution_generation = if !with_generation {
-                Ok(None)
-            } else {
-                match row.get_ref(4)? {
-                    rusqlite::types::ValueRef::Null => Ok(None),
-                    rusqlite::types::ValueRef::Integer(v) => ExecutionGeneration::new(v)
-                        .map(Some)
-                        .map_err(|e| e.to_string()),
-                    other => Err(format!(
-                        "invalid space_api_route_execution_generation type: {:?}",
-                        other.data_type()
-                    )),
-                }
+    use rusqlite::types::ValueRef;
+    let sql = "SELECT state, cleanup_state, cleanup_completion, failure_reason, \
+               space_api_route_execution_generation FROM sandboxes WHERE id = ?1";
+    let Some((state, cleanup_state, completion_raw, failure_reason, execution_generation)) = conn
+        .query_row(sql, params![id], |row| {
+            let exec_gen = match row.get_ref(4)? {
+                ValueRef::Null => Ok(None),
+                ValueRef::Integer(v) => ExecutionGeneration::new(v)
+                    .map(Some)
+                    .map_err(|e| e.to_string()),
+                other => Err(format!(
+                    "invalid execution_generation type: {:?}",
+                    other.data_type()
+                )),
             };
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
-                execution_generation,
+                exec_gen,
             ))
         })
         .optional()?
@@ -360,17 +352,16 @@ pub(crate) fn status_and_retention(
         return Ok(None);
     };
     let Some(status) = SandboxStatus::from_columns(&state, cleanup_state.as_deref()) else {
-        let status = Err(UnknownStatus {
-            state,
-            cleanup_state,
-        });
         return Ok(Some(SandboxRetentionStatus {
-            status,
+            status: Err(UnknownStatus {
+                state,
+                cleanup_state,
+            }),
             erase_safety: None,
             execution_generation,
         }));
     };
-    let completion = cleanup_completion
+    let completion = completion_raw
         .as_deref()
         .map(str::parse::<CleanupCompletion>)
         .transpose()

@@ -1545,10 +1545,12 @@ pub fn complete_row_intent_cleanup_for_job(
         return Ok(CompleteRowIntentCleanupDisposition::Applied);
     }
 
-    let missing_suspend_artifact = completion == CleanupCompletion::MarkSuspended
+    let missing_suspend_artifact = (completion == CleanupCompletion::MarkSuspended
         && (suspend_evidence_requires_retention(row.failure_reason.as_deref())
             || (published_suspend_artifact.is_none()
-                && !sandbox_has_registered_full_suspend_artifact(&tx, &row)?));
+                && !sandbox_has_registered_full_suspend_artifact(&tx, &row)?)))
+        || (completion == CleanupCompletion::MarkStopped
+            && suspend_evidence_requires_retention(row.failure_reason.as_deref()));
     let orphan_cleanup = completion == CleanupCompletion::Quarantine
         && row.template == ORPHANED_SANDBOX_TEMPLATE
         && row.user == ORPHANED_SANDBOX_OWNER;

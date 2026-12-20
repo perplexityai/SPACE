@@ -736,33 +736,35 @@ fn adopt_restoring_row_under_recovery_claim(
         // silently treat a corrupt state as "not quarantined or restoring" for
         // the right reason and a garbage state as the same thing for the wrong
         // one, with no way to tell them apart in the log.
-        if let Some(existing) = existing {
-            if !existing.status.as_ref().is_ok_and(|state| {
+        if let Some(ref existing) = existing
+            && !existing.status.as_ref().is_ok_and(|state| {
                 matches!(
                     state.unowned(),
                     Some(SandboxState::Quarantined | SandboxState::Restoring)
                 )
-            }) {
-                tracing::info!(
-                    %sandbox_id,
-                    state = ?existing.status,
-                    "refusing quarantine recovery adoption: the sandbox left an \
-                     activatable state after the claim was taken"
-                );
-                return Err(
-                    crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded {
-                        sandbox_id,
-                    },
-                );
-            }
-            if existing.erase_safety != Some(crate::db::SandboxEraseSafety::Safe) {
-                return Err(
-                    crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
-                        sandbox_id,
-                        context: "orphan quarantine recovery adoption",
-                    },
-                );
-            }
+            })
+        {
+            tracing::info!(
+                %sandbox_id,
+                state = ?existing.status,
+                "refusing quarantine recovery adoption: the sandbox left an \
+                 activatable state after the claim was taken"
+            );
+            return Err(
+                crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded {
+                    sandbox_id,
+                },
+            );
+        }
+        if let Some(existing) = existing
+            && existing.erase_safety != Some(crate::db::SandboxEraseSafety::Safe)
+        {
+            return Err(
+                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
+                    sandbox_id,
+                    context: "orphan quarantine recovery adoption",
+                },
+            );
         }
     }
     if retrying_interrupted_restore {

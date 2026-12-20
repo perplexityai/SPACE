@@ -115,16 +115,9 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
-    /// Narrow read of status and retention flags.
-    pub fn status_and_retention(&self) -> Result<Option<crate::db::SandboxRetentionStatus>> {
-        crate::db::status_and_retention(self.conn, self.id, false)
-    }
-
     /// Narrow read of status, retention flags, and runtime execution generation.
-    pub fn status_and_retention_with_generation(
-        &self,
-    ) -> Result<Option<crate::db::SandboxRetentionStatus>> {
-        crate::db::status_and_retention(self.conn, self.id, true)
+    pub fn status_and_retention(&self) -> Result<Option<crate::db::SandboxRetentionStatus>> {
+        crate::db::status_and_retention(self.conn, self.id)
     }
 
     /// The route's execution generation, `None` without a row or without a
