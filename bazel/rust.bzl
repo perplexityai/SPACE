@@ -1068,6 +1068,32 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
         **kwargs
     )
 
+def space_rust_path_test(name, test, path_tools, args, env = None, **kwargs):
+    """Run a selection of a same-package path_tools test without rebuilding it.
+
+    Args:
+      name: Name of the new test.
+      test: Name of the space_rust_test declaring the shared binary.
+      path_tools: Executable labels whose directories are prepended to PATH.
+      args: Arguments for this invocation of the test binary.
+      env: Runtime environment for this invocation.
+      **kwargs: Additional sh_test attributes.
+    """
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    binary = ":_" + test + "_raw"
+    test_env = dict(_prefix_manifest_dir(env or {}))
+    test_env["SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS"] = " ".join(["$(rlocationpaths %s)" % tool for tool in path_tools])
+    _sh_test(
+        name = name,
+        srcs = ["//bazel/system_tools:system_tools.sh"],
+        args = ["$(rlocationpath %s)" % binary] + list(args),
+        data = [binary] + list(path_tools),
+        env = test_env,
+        deps = ["@rules_shell//shell/runfiles"],
+        **kwargs
+    )
+
 def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
@@ -1107,20 +1133,17 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
             name = raw_name,
             **dict(kwargs, tags = _raw_test_binary_tags(tags), visibility = ["//visibility:private"])
         )
-        env = dict(_prefix_manifest_dir(kwargs.get("env") or {}))
-        env["SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS"] = " ".join(["$(rlocationpaths %s)" % tool for tool in path_tools])
-        _sh_test(
+        space_rust_path_test(
             name = name,
-            srcs = ["//bazel/system_tools:system_tools.sh"],
-            args = ["$(rlocationpath :" + raw_name + ")"] + list(kwargs.get("args") or []),
-            data = [":" + raw_name] + list(path_tools),
-            env = env,
+            test = name,
+            path_tools = path_tools,
+            args = kwargs.get("args") or [],
+            env = kwargs.get("env"),
             flaky = kwargs.get("flaky"),
             size = kwargs.get("size"),
             tags = tags,
             timeout = kwargs.get("timeout"),
             visibility = kwargs.get("visibility"),
-            deps = ["@rules_shell//shell/runfiles"],
         )
         return
     needs_pg = "service-postgres" in tags

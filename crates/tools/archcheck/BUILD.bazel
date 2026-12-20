@@ -1,4 +1,4 @@
-load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_path_test", "space_rust_test")
 
 space_rust_library(
     name = "lib",
@@ -137,9 +137,18 @@ space_rust_test(
     ],
 )
 
+# Fixtures invoke Cargo metadata and the CLI from temporary directories.
+_CLI_TOOLS = [
+    ":archcheck",
+    "//bazel/system_tools:rust",
+]
+
+_GIT_CASE = "renames_from_git"
+
 space_rust_test(
     name = "integration_cli",
     srcs = ["tests/cli.rs"],
+    args = ["--skip=" + _GIT_CASE],
     compile_data = [":archcheck"],
     crate_name = "cli",
     crate_root = "tests/cli.rs",
@@ -148,12 +157,7 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
-    # Fixtures invoke Cargo metadata, Git, and the CLI from temporary directories.
-    path_tools = [
-        ":archcheck",
-        "//bazel/system_tools:rust",
-        "@git//:git",
-    ],
+    path_tools = _CLI_TOOLS,
     rustc_env = {
         # Command::current_dir changes where relative executables resolve.
         "CARGO_BIN_EXE_archcheck": "archcheck",
@@ -166,6 +170,30 @@ space_rust_test(
         "@crates//:serde_json-1.0.157",
         "@crates//:tempfile-3.27.0",
     ],
+)
+
+# Use host Git deliberately: the base-aware check consumes rename records
+# produced by the runner's own Git. Never cache a result across Git versions.
+space_rust_path_test(
+    name = "integration_cli_renames_from_git",
+    timeout = "short",
+    args = [
+        "--exact",
+        _GIT_CASE,
+    ],
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+        "SPACE_BAZEL_EXACT_RUST_TEST": _GIT_CASE,
+    },
+    path_tools = _CLI_TOOLS,
+    tags = [
+        "external",
+        "functional_test",
+        "no-cache",
+        "no-remote-exec",
+    ],
+    test = "integration_cli",
+    visibility = ["//bazel:__pkg__"],
 )
 
 space_rust_test(

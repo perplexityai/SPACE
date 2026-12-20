@@ -41,4 +41,13 @@ unset SPACE_BAZEL_SYSTEM_TOOLS_PATH
 script_rloc="$1"
 shift
 script_path="$(resolve_runfile "${script_rloc}")"
+if [[ -n "${SPACE_BAZEL_EXACT_RUST_TEST:-}" ]]; then
+  # libtest otherwise exits successfully when a renamed case no longer matches.
+  selected="$("${script_path}" "$@" --list --format terse)"
+  if [[ "${selected%%$'\n'*}" != "${SPACE_BAZEL_EXACT_RUST_TEST}: test" ]]; then
+    echo "Expected exactly ${SPACE_BAZEL_EXACT_RUST_TEST}, got: ${selected}" >&2
+    exit 1
+  fi
+  unset SPACE_BAZEL_EXACT_RUST_TEST
+fi
 exec "${script_path}" "$@"

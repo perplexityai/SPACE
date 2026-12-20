@@ -597,6 +597,7 @@ space_sh_test(
     data = ["//crates/l40_api/node/runtime/manager/server:unit_test"],
     tags = [
         "external",
+        "functional_test",
         "no-cache",
         "no-remote-exec",
         "requires-network",
@@ -606,15 +607,17 @@ space_sh_test(
 
 test_suite(
     name = "dependency_vetting_tests",
+    # Only require tags common to every member. The Git fixture is local
+    # but needs no network; the other members declare their network access.
     tags = [
         "external",
         "no-remote-exec",
-        "requires-network",
     ],
     tests = [
         ":cargo_deny_test",
         ":cargo_vet_test",
         ":runtime_release_pins_test",
+        "//crates/tools/archcheck:integration_cli_renames_from_git",
     ],
     visibility = ["//visibility:public"],
 )
