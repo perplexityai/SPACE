@@ -20,8 +20,7 @@ CREATE TABLE volumes (
     -- Lets a later table reference a volume together with its organization.
     CONSTRAINT volumes_id_org_id_key UNIQUE (id, org_id),
     CONSTRAINT volumes_org_id_fkey FOREIGN KEY (org_id) REFERENCES organizations(id),
-    CONSTRAINT volumes_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id),
-    CONSTRAINT volumes_limit_mib_check CHECK (limit_mib BETWEEN 1 AND 524288)
+    CONSTRAINT volumes_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id)
 );
 
 -- Deleting an organization or a user checks this table for rows that
@@ -39,4 +38,4 @@ COMMENT ON COLUMN volumes.tenant_id IS
 COMMENT ON COLUMN volumes.created_by IS
     'Upstream subject id of a federated creator; NULL for a local owner';
 COMMENT ON COLUMN volumes.limit_mib IS
-    'Size limit in MiB, 1 to 524288 (MAX_VOLUME_MIB, 512 GiB)';
+    'Size limit in MiB; the application keeps it within 1 to 524288 (MAX_VOLUME_MIB, 512 GiB)';

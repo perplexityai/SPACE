@@ -24,8 +24,6 @@ DOWN = UP.with_name(UP.name.replace(".up.", ".down."))
 TABLE = "volumes"
 LOCAL_ORG = uuid.UUID("00000000-0000-0000-0000-000000000001")
 SEED_USER = uuid.UUID(int=0x10)
-# MAX_VOLUME_MIB in crates/l20_domain/public/api/src/limits.rs, 512 GiB.
-MAX_LIMIT_MIB = 524288
 
 
 def volume(**overrides: object) -> dict[str, object]:
@@ -153,9 +151,6 @@ class VolumesTableTest(unittest.TestCase):
                 f"{TABLE}_id_org_id_key": "UNIQUE (id, org_id)",
                 f"{TABLE}_org_id_fkey": "FOREIGN KEY (org_id) REFERENCES organizations(id)",
                 f"{TABLE}_user_id_fkey": "FOREIGN KEY (user_id) REFERENCES users(id)",
-                f"{TABLE}_limit_mib_check": (
-                    f"CHECK (((limit_mib >= 1) AND (limit_mib <= {MAX_LIMIT_MIB})))"
-                ),
             },
         )
 
@@ -238,17 +233,6 @@ class VolumesTableTest(unittest.TestCase):
                 insert_volume(self.conn, row)
             self.assertEqual(caught.exception.diag.column_name, column)
         self.assertEqual(self.row_count(), 0)
-
-    def test_limit_mib_check_accepts_1_to_524288_and_refuses_outside(self) -> None:
-        for limit in (-1, 0, MAX_LIMIT_MIB + 1):
-            self.assert_refused(f"{TABLE}_limit_mib_check", limit_mib=limit)
-
-        insert_volume(self.conn, volume(limit_mib=1))
-        insert_volume(self.conn, volume(limit_mib=MAX_LIMIT_MIB))
-        limits = self.conn.execute(
-            f"SELECT limit_mib FROM {TABLE} ORDER BY limit_mib"
-        ).fetchall()
-        self.assertEqual(limits, [(1,), (MAX_LIMIT_MIB,)])
 
     def test_id_is_unique_and_id_with_org_is_a_foreign_key_target(self) -> None:
         other_org = self.insert_org()
