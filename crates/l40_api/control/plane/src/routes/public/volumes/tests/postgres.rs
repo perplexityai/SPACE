@@ -503,6 +503,9 @@ async fn a_retry_after_a_lost_response_replays_the_volume() -> TestDbResult<()> 
         .fetch_all(&db.pool)
         .await?;
     assert_eq!(created.len(), 1);
+    // The record that the create committed holds what the lost response said.
+    let Stored { record, .. } = store.find(OrgId::from_uuid(SEED_ORG_ID), "lost-1").await;
+    assert_eq!(record.id.as_uuid(), created[0]);
 
     // The retry reaches a service that was rebuilt since.
     let store = TestStore::new(StoreKind::Postgres, &db);
@@ -510,8 +513,18 @@ async fn a_retry_after_a_lost_response_replays_the_volume() -> TestDbResult<()> 
     let (status, _, retry) = post(&app, Some("lost-key"), "lost-1", &[]).await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(
-        retry["id"],
-        PublicVolumeId::from_uuid(created[0]).to_string()
+        retry,
+        json!({
+            "id": record.id.to_string(),
+            "created_by": record.created_by,
+            "limit_mib": record.limit_mib,
+            "lifetime": "sandbox",
+            "state": "available",
+            "failure_reason": null,
+            "latest_operation_id": null,
+            "attachments": [],
+            "created_at": record.created_at.format(&Rfc3339).expect("rfc3339"),
+        })
     );
     assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
     assert_eq!(counts(&db.pool).await, (1, 1));
