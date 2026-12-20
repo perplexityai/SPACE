@@ -32,7 +32,7 @@ build --@rules_rust//rust/settings:pipelined_compilation=True
 build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodegen-units=256,-Cdebug-assertions=off,-Cstrip=symbols,-Cembed-bitcode=no
 
 # Default shadow CI test filter: exclude tests requiring a host btrfs
-# filesystem, host gateway-traffic netns/nftables, KVM/Kind, host Docker guest-
+# filesystem, ext4 loop mounts, gateway-traffic netns/nftables, KVM/Kind, Docker guest-
 # kernel builds, or external host tools, while keeping every target visible to
 # `bazel build //...` without `manual` tags. Postgres/Redis tests run hermetically
 # via `rules_itest` (`//bazel/itest`), and non-btrfs privileged Rust tests
@@ -42,7 +42,7 @@ build --@rules_rust//rust/settings:extra_exec_rustc_flags=-Copt-level=0,-Ccodege
 # builds preserve full debuginfo.
 build:ci --nobuild_runfile_links
 build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
-test:ci --test_tag_filters=-external,-privileged-btrfs,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only
+test:ci --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only
 
 # Report tests whose timeout is far above their measured run time, so the
 # budgets in `bazel/rust.bzl` (`_TEST_TIMEOUTS`) and on shell and Python tests

@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
+      run_ext4: ${{ fromJSON(steps.gate.outputs.groups_json).run_ext4 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,13 +37,15 @@ jobs:
           mode: gate
           groups: |
             run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
+            run_ext4=//templates/firecracker/seed:test_ext4_population,//bazel:run_privileged_test
 
   privileged-btrfs-rust:
     name: Bazel privileged btrfs Rust tests
     needs: [diff-gate]
     if: >-
       !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false')
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false' ||
+       needs.diff-gate.outputs.run_ext4 != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Non-btrfs privileged tests run on BuildBuddy Firecracker RBE in
@@ -55,6 +58,7 @@ jobs:
         with:
           repo-cache: "false"
       - name: Install privileged btrfs test host dependencies
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -73,6 +77,7 @@ jobs:
             echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
           fi
       - name: Run privileged btrfs Rust tests
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false'
         shell: bash
         env:
           SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
@@ -106,6 +111,22 @@ jobs:
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
                 //bazel:privileged_btrfs_rust_tests
+      - name: Test seed ext4 population
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_ext4 != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v setfattr >/dev/null || ! command -v setfacl >/dev/null \
+            || ! command -v setcap >/dev/null || ! command -v mkfs.ext4 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends acl attr libcap2-bin e2fsprogs
+          fi
+          mkdir -p bazel-profiles
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci --profile=bazel-profiles/privileged-ext4.profile.gz \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters=privileged-ext4 --run_under=//bazel:run_privileged_test \
+            --test_output=errors //templates/firecracker/seed:test_ext4_population
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
