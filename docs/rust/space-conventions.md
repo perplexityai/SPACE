@@ -460,9 +460,12 @@ faster and delete its entry; never raise a ceiling.
 
 ## Privileged tests and the CI host
 
-The GitHub Rust test job runs the whole workspace, ignored tests included
-(`ci/scripts/run-rust-checks.sh`), in two containers on one runner
-(`.github/workflows/common-ci.yml`). Everything outside the nextest test group
+`ci/scripts/run-rust-checks.sh` runs the whole workspace, ignored tests
+included, in two containers on one runner. In GitHub CI the Bazel lanes run
+the same tests: `//bazel:suite_parity_test` keeps `bazel/rust_suites.bzl` in
+step with the group below, whose targets run as root on Firecracker RBE or,
+for the btrfs ones, in `.github/workflows/bazel-host-tests-ci.yml`. In the
+script, everything outside the nextest test group
 `privileged` (`.config/nextest.toml`) runs as an unprivileged user with no
 capabilities, no Docker socket and no host network; the runner starts its
 Postgres and Redis. The group then runs from the same build as root in a

@@ -93,8 +93,6 @@ reviews:
           - "!.github/workflows/kind-ci.yml"
           - "!.github/workflows/kind-direct-ci.yml"
           - "!.github/workflows/kind-release-ci.yml"
-          - "!.github/workflows/common-ci.yml"
-          - "!.github/workflows/rust-static-ci.yml"
           - "!.github/workflows/quarantine-ci.yml"
           - "!.github/workflows/dhcp-fuzz-ci.yml"
           - "!.github/workflows/oss-registry.yml"

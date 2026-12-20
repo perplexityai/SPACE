@@ -113,7 +113,7 @@ build:kind-test-hooks --config=kind
 build:kind-test-hooks --//bazel/core:kind_test_hooks=true
 
 # Local (non-sandboxed) privileged Rust test suites matching
-# `.config/nextest.toml` and `common-ci.yml`.
+# `.config/nextest.toml` (`bazel-host-tests-ci.yml` runs the btrfs ones).
 test:local --strategy=TestRunner=local
 test:local --test_arg=--include-ignored
 

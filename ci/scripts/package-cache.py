@@ -28,7 +28,7 @@ from upstream as before.
   trim      before main saves a copy: deletes the Cargo, Go or npm packages the
             current lockfile no longer lists (for npm, that none of the given
             lockfiles lists), so the copy does not grow with every lockfile
-            change. uv's copies are pruned by uv itself (see common-ci.yml).
+            change. uv's copies are pruned by uv itself.
   prune     on main: deletes superseded copies. In each ecosystem, across uv
             releases, it keeps the newest copy for the inputs main's newest
             commit has, whichever run saved last, and the newest OTHERS_KEPT

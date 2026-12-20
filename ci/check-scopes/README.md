@@ -1,5 +1,11 @@
 # Check scopes
 
+No workflow reads these scopes any more: the Bazel lanes that replaced
+Common CI and Rust Static CI rely on BuildBuddy's cache, and Pull CI skips its
+host-runner lanes with `.github/actions/bazel-diff-gate`. `check-needed.sh`,
+its test and `ci/scripts/run-rust-checks.sh` still read them; what follows
+describes how they decide.
+
 Pull CI and the merge queue run a check only when the change touches
 something it reads. `ci/scripts/check-needed.sh` decides inside each job,
 right after the checkout, so no job waits for a separate selection job; a
@@ -47,14 +53,3 @@ Add a `.skip` entry only for a path the check provably does not read: name
 the code or test that would read it, or confirm that none does. For
 `rust.skip`, also confirm that archcheck does not read the path, because
 Main CI never runs archcheck to catch a wrong entry.
-
-## Wiring a new check
-
-- In a matrix job of `rust-static-ci.yml` or `common-ci.yml`, give the entry
-  a `scope:`; the job's decision step reads it.
-- In a job of its own, add a step with `id: scope` right after the checkout,
-  as the other jobs do, naming its scope.
-- Gate every later step on `steps.scope.outputs.needed == 'true'`, inside any
-  existing `always()`, `failure()` or `!cancelled()` condition. The steps that
-  `common-ci.yml` shares through YAML anchors already carry that gate, so a
-  job that uses one needs its `scope` step.

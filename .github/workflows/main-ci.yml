@@ -96,9 +96,22 @@ jobs:
     permissions:
       contents: read
 
-  rust_static:
+  # Bazel build and test of //..., lint, migration guards checked per landed
+  # commit, the main-only tests, the Windows guest tests, and the bazel-diff
+  # base hashes the pull-request gates read. The ci environment gives the
+  # build, test and lint jobs BuildBuddy write access on main only.
+  bazel_ci:
     if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/rust-static-ci.yml
+    uses: ./.github/workflows/bazel-ci.yml
+    permissions:
+      actions: read
+      contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+
+  bazel_host_tests:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-host-tests-ci.yml
     permissions:
       contents: read
 
@@ -113,23 +126,6 @@ jobs:
     uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
     permissions:
       contents: read
-
-  common:
-    if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/common-ci.yml
-    permissions:
-      contents: read
-      packages: read
-    with:
-      base_sha: ${{ github.event.before }}
-      # One push can land a whole merge-queue batch, so before..after can span
-      # several PRs; judge migration isolation and SQLite rollback safety per
-      # landed commit instead.
-      per_commit_migration_isolation: true
-      # Main is the one pipeline that pays for the full-scale runs. Pull
-      # requests and the merge queue keep the default and rely on the
-      # small-scale coverage of the same contracts.
-      main_only_tests: true
 
   artifacts:
     if: github.repository == 'perplexityai/SPACE'
@@ -292,14 +288,16 @@ jobs:
           SPACE_KIND_BUILD_CACHE_WRITE: '1'
         run: bash infra/space/kind/scripts/runtime-image-cache.sh publish
 
-  # Rust jobs on main save each compiler-cache refresh under a new key, and
-  # restores take only the newest snapshot of a job, or of a job's build inputs
-  # for Cargo target directories. Package caches (Cargo registry, Go modules,
-  # uv, npm) are saved under a new key when their inputs change or a copy was
-  # incomplete; see ci/scripts/package-cache.py. Delete the older ones so they
-  # do not fill the repository's cache quota. Only this job holds
-  # actions:write. It is not required by space-ci: a failed deletion leaves
-  # every check correct, and the next main run retries it.
+  # kind_rust_state saves each Kind Rust build state under a new key, and
+  # restores take only the newest state of a build's inputs. The Cargo
+  # registry that bazel_rust_static's Cargo graph checks restore is saved
+  # under a new key when its inputs change or a copy was incomplete; see
+  # ci/scripts/package-cache.py. Delete the older ones so they do not fill
+  # the repository's cache quota; copies of families nothing saves any more
+  # (the legacy compiler caches, Go modules, uv, npm) are kept per the same
+  # rules until GitHub evicts them unused. It is not required by space-ci: a
+  # failed deletion leaves every check correct, and the next main run retries
+  # it.
   # The incremental build state that pull requests' Kind producers restore
   # (kind-ci.yml's rust_artifacts): a cold incremental build of this commit,
   # beside the Kind shards and off their critical path. Building it cold keeps
@@ -406,8 +404,9 @@ jobs:
   rust_cache_cleanup:
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
     name: Delete superseded Rust and package caches
+    # After the Cargo registry's only writer, so it prunes what that saved.
     needs:
-      - common
+      - bazel_rust_static
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -441,10 +440,10 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - bazel_rust_static
-      - rust_static
+      - bazel_ci
+      - bazel_host_tests
       - bazel_dependency_vetting
       - bazel_gateway_traffic
-      - common
       - artifacts
       - guest_kernel
       - bazel_guest_kernel
@@ -453,10 +452,10 @@ jobs:
       - name: Require every applicable main check
         env:
           BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
-          RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
+          BAZEL_CI_RESULT: ${{ needs.bazel_ci.result }}
+          BAZEL_HOST_TESTS_RESULT: ${{ needs.bazel_host_tests.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
-          COMMON_RESULT: ${{ needs.common.result }}
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           GUEST_KERNEL_RESULT: ${{ needs.guest_kernel.result }}
           BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
@@ -465,10 +464,10 @@ jobs:
           set -euo pipefail
           for result in \
             "${BAZEL_RUST_STATIC_RESULT}" \
-            "${RUST_STATIC_RESULT}" \
+            "${BAZEL_CI_RESULT}" \
+            "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
             "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
-            "${COMMON_RESULT}" \
             "${ARTIFACTS_RESULT}" \
             "${GUEST_KERNEL_RESULT}" \
             "${BAZEL_GUEST_KERNEL_RESULT}" \

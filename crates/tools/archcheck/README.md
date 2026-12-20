@@ -1227,8 +1227,9 @@ counted too: check `git status` before `--write-baseline`.
 ## In CI
 
 On pull requests and in the merge queue, the Rust clippy job in
-[`rust-static-ci.yml`](../../../.github/workflows/rust-static-ci.yml) runs
-[`run-archcheck.sh`](../../../ci/scripts/run-archcheck.sh), which runs `cargo
+[`bazel-rust-static-ci.yml`](../../../.github/workflows/bazel-rust-static-ci.yml)
+runs archcheck (`//bazel:archcheck_runner`) with the arguments
+[`run-archcheck.sh`](../../../ci/scripts/run-archcheck.sh) passes to `cargo
 arch --base-baseline <file> --renames <file> --base-architecture <file>`. The
 files are the baseline and `ARCHITECTURE.toml` of a base commit, or an empty
 file for one the base lacks, and the renames git detects from that base to
