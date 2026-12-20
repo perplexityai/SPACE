@@ -1,28 +1,20 @@
 # Check scopes
 
-No workflow reads these scopes any more: the Bazel lanes that replaced
-Common CI and Rust Static CI rely on BuildBuddy's cache, and Pull CI skips its
-host-runner lanes with `.github/actions/bazel-diff-gate`. `check-needed.sh`,
-its test and `ci/scripts/run-rust-checks.sh` still read them; what follows
-describes how they decide.
+No workflow reads these scopes or runs `ci/scripts/check-needed.sh` any
+more: the Bazel lanes that replaced Common CI and Rust Static CI rely on
+BuildBuddy's cache, and Pull CI skips its host-runner lanes with
+`.github/actions/bazel-diff-gate`. `check-needed.sh`, its test and
+`ci/scripts/run-rust-checks.sh` still read the scopes. The rules below say
+what `check-needed.sh` decides when someone runs it.
 
-Pull CI and the merge queue run a check only when the change touches
-something it reads. `ci/scripts/check-needed.sh` decides inside each job,
-right after the checkout, so no job waits for a separate selection job; a
-check it does not need skips its remaining steps and passes, and its log
-says why. Main CI passes no base and runs every check, except archcheck,
-which runs inside Rust clippy only for pull requests and merge groups.
+Given a base, `check-needed.sh` reports a check as needed only when the
+change touches something the check reads. With no base, or when it cannot
+decide, it reports the check as needed.
 
-What counts as the change:
-
-- **Pull CI:** GitHub's synthetic merge against its first parent, the base
-  the run tests. The Kind selector, the migration guards, archcheck and the
-  reuse record (`ci/scripts/pull-ci-reuse.py`) use the same base.
-- **Merge queue:** the entry's merge group against its `base_sha`. Each
-  entry's group is based on the entry ahead of it, so a check skips when this
-  entry's own change touches none of its inputs. That is safe while the merge
-  queue requires every entry's group to pass, as it does today; requiring
-  only the head of a group would let an entry ahead merge without its checks.
+Given a pull request head, it treats GitHub's synthetic merge against its
+first parent as the change. Without one, it compares `HEAD` with the base,
+tree to tree. The legacy jobs used the first form for Pull CI and the second,
+with the merge group's `base_sha`, for the merge queue.
 
 ## Files
 
