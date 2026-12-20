@@ -181,7 +181,7 @@ const NAV_ITEMS: PaletteItem[] = [
   {
     id: 'nav-rate-limits',
     group: 'Navigation',
-    title: 'Rate limits',
+    title: 'Rate Limits',
     subtitle: 'Set the default request rate and per-route overrides',
     href: '/dashboard/rate-limits',
     keywords: 'rate limits requests per second rps throttling',
@@ -735,9 +735,9 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 paddingLeft: 10,
                 paddingRight: 10,
                 borderRadius: 'var(--radius-md)',
-                border: '1px solid var(--status-warning-border)',
-                backgroundColor: 'var(--status-warning-bg)',
-                color: 'var(--status-warning-fg)',
+                border: '1px solid var(--warning-border)',
+                backgroundColor: 'var(--warning-bg-soft)',
+                color: 'var(--warning-fg)',
                 fontSize: 12.5,
               }}
             >
@@ -749,9 +749,9 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 onClick={() => setEntityRetryNonce((n) => n + 1)}
                 style={{
                   flexShrink: 0,
-                  border: '1px solid var(--status-warning-border)',
+                  border: '1px solid var(--warning-border)',
                   borderRadius: 'var(--radius-sm)',
-                  backgroundColor: 'var(--bg-surface)',
+                  backgroundColor: 'var(--bg-raised)',
                   color: 'var(--fg-primary)',
                   fontSize: 12,
                   fontWeight: 'var(--fw-medium)',
@@ -795,9 +795,9 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 paddingLeft: 10,
                 paddingRight: 10,
                 borderRadius: 'var(--radius-md)',
-                border: '1px solid var(--status-danger-border)',
-                backgroundColor: 'var(--status-danger-bg)',
-                color: 'var(--status-danger-fg)',
+                border: '1px solid var(--negative-border)',
+                backgroundColor: 'var(--negative-bg-soft)',
+                color: 'var(--negative-fg)',
                 fontSize: 12.5,
               }}
             >
@@ -809,9 +809,9 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 onClick={() => setSearchRetryNonce((n) => n + 1)}
                 style={{
                   flexShrink: 0,
-                  border: '1px solid var(--status-danger-border)',
+                  border: '1px solid var(--negative-border)',
                   borderRadius: 'var(--radius-sm)',
-                  backgroundColor: 'var(--bg-surface)',
+                  backgroundColor: 'var(--bg-raised)',
                   color: 'var(--fg-primary)',
                   fontSize: 12,
                   fontWeight: 'var(--fw-medium)',

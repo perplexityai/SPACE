@@ -138,12 +138,12 @@ export function NodeSnapshotIcon({ availability }: { availability: TemplateNodeA
 export function formatShortDateTime(value: string) {
   const date = new Date(value);
   if (isNaN(date.getTime())) return value;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return [
-    pad(date.getDate()),
-    pad(date.getMonth() + 1),
-    pad(date.getFullYear() % 100),
-  ].join('/') + ` ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export function warmPoolLabel(pool: TemplateReleaseWarmPool) {

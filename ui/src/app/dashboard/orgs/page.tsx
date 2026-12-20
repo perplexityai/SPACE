@@ -193,15 +193,6 @@ export default function OrgsPage() {
         subtitle="Manage tenant organizations, parent hierarchy, and cluster management ownership"
         actions={
           <>
-            <Tooltip title="Refresh organizations">
-              <Button
-                shape="circle"
-                icon={<IconRefresh size={16} stroke={1.75} />}
-                onClick={load}
-                loading={loading}
-                aria-label="Refresh organizations"
-              />
-            </Tooltip>
             <Button
               type="primary"
               icon={<IconPlus size={16} stroke={1.75} />}
@@ -213,6 +204,15 @@ export default function OrgsPage() {
             >
               Create organization
             </Button>
+            <Tooltip title="Refresh organizations">
+              <Button
+                shape="circle"
+                icon={<IconRefresh size={16} stroke={1.75} />}
+                onClick={load}
+                loading={loading}
+                aria-label="Refresh organizations"
+              />
+            </Tooltip>
           </>
         }
       />

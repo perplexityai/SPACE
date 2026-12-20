@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { Link } from 'wouter';
 import { Tooltip } from 'antd';
-import { IconDeviceDesktop, IconMoon, IconSun } from '@tabler/icons-react';
+import { IconArrowLeft, IconDeviceDesktop, IconMoon, IconSun } from '@tabler/icons-react';
 import { CONSOLE_BRAND } from '../lib/brand-config';
 import type { ThemeMode } from '../lib/theme';
 
@@ -95,15 +95,27 @@ export function PageHeader({
   subtitle,
   actions,
   meta,
+  backHref,
+  backLabel,
 }: {
   title: ReactNode;
   subtitle?: ReactNode;
   actions?: ReactNode;
   meta?: ReactNode;
+  backHref?: string;
+  backLabel?: string;
 }) {
   return (
     <header className="space-page-header">
       <div style={{ minWidth: 0, flex: '1 1 320px' }}>
+        {backHref && backLabel && (
+          <div>
+            <Link href={backHref} className="space-page-back">
+              <IconArrowLeft size={14} stroke={1.75} aria-hidden="true" />
+              <span>{backLabel}</span>
+            </Link>
+          </div>
+        )}
         <h1 className="space-page-title">{title}</h1>
         {subtitle && <p className="space-page-subtitle">{subtitle}</p>}
         {meta && <div style={{ marginTop: 10 }}>{meta}</div>}
@@ -203,15 +215,17 @@ export function StatusPill({
   tone = 'neutral',
   icon,
   children,
+  dataTestId,
 }: {
   tone?: SemanticTone;
   icon?: ReactNode;
   children: ReactNode;
+  dataTestId?: string;
 }) {
   return (
-    <span className="space-status-pill" data-tone={tone}>
+    <span className="space-status-pill" data-tone={tone} data-testid={dataTestId}>
       {icon && <span style={{ display: 'inline-flex', alignItems: 'center', flexShrink: 0 }} aria-hidden="true">{icon}</span>}
-      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{children}</span>
+      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', lineHeight: 1.35 }}>{children}</span>
     </span>
   );
 }

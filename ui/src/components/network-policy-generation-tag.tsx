@@ -1,5 +1,6 @@
 import { IconAlertTriangle } from '@tabler/icons-react';
-import { Tag, Tooltip } from 'antd';
+import { Tooltip } from 'antd';
+import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import { networkPolicyTagText } from '@/lib/network-policy';
 
 interface NetworkPolicyGenerationTagProps {
@@ -56,59 +57,31 @@ export default function NetworkPolicyGenerationTag({
     );
   };
 
+  let tone: SemanticTone = 'neutral';
+  let showAlert = false;
   if (applied === null || applied === undefined) {
-    return (
-      <Tooltip title={tooltipTitle()}>
-        <Tag color="default" style={{ marginRight: 0 }}>
-          {label}
-        </Tag>
-      </Tooltip>
-    );
-  }
-
-  if (applied === 0) {
-    return (
-      <Tooltip title={tooltipTitle()}>
-        <Tag color="orange" style={{ marginRight: 0 }}>
-          {label}
-        </Tag>
-      </Tooltip>
-    );
-  }
-
-  if (!sourceMatches) {
-    return (
-      <Tooltip title={tooltipTitle()}>
-        <Tag color="orange" style={{ marginRight: 0 }}>{label}</Tag>
-      </Tooltip>
-    );
-  }
-
-  if (applied < desired) {
-    const lag = desired - applied;
-    const urgent = lag > 2;
-    return (
-      <Tooltip title={tooltipTitle()}>
-        <Tag color={urgent ? 'red' : 'orange'} icon={urgent ? <IconAlertTriangle size={13} stroke={1.75} /> : undefined} style={{ marginRight: 0 }}>
-          {label}
-        </Tag>
-      </Tooltip>
-    );
-  }
-
-  if (applied > desired) {
-    return (
-      <Tooltip title={tooltipTitle()}>
-        <Tag color="gold" icon={<IconAlertTriangle size={13} stroke={1.75} />} style={{ marginRight: 0 }}>
-          {label}
-        </Tag>
-      </Tooltip>
-    );
+    tone = 'neutral';
+  } else if (applied === 0 || !sourceMatches) {
+    tone = 'warning';
+  } else if (applied < desired) {
+    const urgent = desired - applied > 2;
+    tone = urgent ? 'negative' : 'warning';
+    showAlert = urgent;
+  } else if (applied > desired) {
+    tone = 'warning';
+    showAlert = true;
   }
 
   return (
     <Tooltip title={tooltipTitle()}>
-      <Tag style={{ marginRight: 0 }}>{label}</Tag>
+      <span style={{ display: 'inline-flex' }}>
+        <StatusPill
+          tone={tone}
+          icon={showAlert ? <IconAlertTriangle size={12} stroke={1.75} /> : undefined}
+        >
+          {label}
+        </StatusPill>
+      </span>
     </Tooltip>
   );
 }

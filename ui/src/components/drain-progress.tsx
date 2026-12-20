@@ -1,5 +1,7 @@
 import { Link } from 'wouter';
-import { Alert, Card, Descriptions, Input, Progress, Radio, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Alert, Card, Descriptions, Input, Progress, Radio, Space, Table, Tooltip, Typography } from 'antd';
+
+import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
 
 import {
   HOLD_PRESETS,
@@ -25,16 +27,16 @@ function SandboxRef({ id }: { id: string }) {
   return <Link href={`/dashboard/sandboxes/${publicId}`}><code>{publicId}</code></Link>;
 }
 
-function stateColor(state: DrainProgressState): string {
+function stateTone(state: DrainProgressState): SemanticTone {
   switch (state) {
     case 'finished':
-      return 'green';
+      return 'positive';
     case 'holding':
-      return 'blue';
+      return 'info';
     case 'evacuating':
-      return 'orange';
+      return 'warning';
     default:
-      return 'default';
+      return 'neutral';
   }
 }
 
@@ -56,11 +58,13 @@ export function DrainProgressPanel({ drain, nowMs }: { drain: AdminNodeDrain; no
     <Card size="small" title="Drain progress" id="drain-progress">
       <Space orientation="vertical" size={12} style={{ width: '100%' }}>
         <Space wrap>
-          <Tag color={stateColor(progress.state)}>{progress.headline}</Tag>
-          {drain.fenced ? <Tag color="red">instance fenced for termination</Tag> : null}
+          <StatusPill tone={stateTone(progress.state)}>{progress.headline}</StatusPill>
+          {drain.fenced ? <StatusPill tone="negative">instance fenced for termination</StatusPill> : null}
           {progress.stalledSinceMs !== null ? (
             <Tooltip title="Past its deadline, the node has reported no further sandbox evacuated for 15 minutes. The drain goes on; Last error says what it still waits for.">
-              <Tag color="red">stalled since {new Date(progress.stalledSinceMs).toLocaleString()}</Tag>
+              <span style={{ display: 'inline-flex' }}>
+                <StatusPill tone="negative">stalled since {new Date(progress.stalledSinceMs).toLocaleString()}</StatusPill>
+              </span>
             </Tooltip>
           ) : null}
         </Space>
@@ -108,7 +112,7 @@ export function DrainProgressPanel({ drain, nowMs }: { drain: AdminNodeDrain; no
                 render: (_, row) => (
                   <Space size={4}>
                     <SandboxRef id={row.sandbox_id} />
-                    {row.poolMember ? <Tag color="cyan">{pendingKind(row)}</Tag> : null}
+                    {row.poolMember ? <StatusPill tone="accent">{pendingKind(row)}</StatusPill> : null}
                   </Space>
                 ),
               },
@@ -116,7 +120,7 @@ export function DrainProgressPanel({ drain, nowMs }: { drain: AdminNodeDrain; no
                 title: 'Wait',
                 render: (_, row) => (
                   <Space size={4}>
-                    <Tag>{row.wait}</Tag>
+                    <StatusPill tone="neutral">{row.wait}</StatusPill>
                     {row.running ? <Text type="secondary">running</Text> : null}
                   </Space>
                 ),
@@ -151,7 +155,7 @@ export function DrainProgressPanel({ drain, nowMs }: { drain: AdminNodeDrain; no
               { title: 'Was running', render: (_, row) => (row.wasRunning ? 'yes' : '—') },
               {
                 title: 'Controller',
-                render: (_, row) => <Tag color={row.status === 'recorded' ? 'green' : 'gold'}>{row.status}</Tag>,
+                render: (_, row) => <StatusPill tone={row.status === 'recorded' ? 'positive' : 'warning'}>{row.status}</StatusPill>,
               },
             ]}
           />

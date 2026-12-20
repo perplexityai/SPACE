@@ -363,8 +363,8 @@ function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
           subtitle="Organization-scoped credentials for the SPACE and E2B-compatible APIs"
           actions={
             <>
-              {refreshButton}
               {createButton}
+              {refreshButton}
             </>
           }
         />
@@ -395,8 +395,8 @@ function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
         </div>
         {embedded ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {refreshButton}
             {createButton}
+            {refreshButton}
           </div>
         ) : null}
       </div>

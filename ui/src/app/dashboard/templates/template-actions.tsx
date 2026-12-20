@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
-  Alert, App, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Tag, Tooltip, Typography,
+  Alert, App, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Tooltip, Typography,
 } from 'antd';
 import { IconTag, IconTrash } from '@tabler/icons-react';
 import { adminApi } from '@/lib/api';
@@ -636,16 +636,14 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
           const deleteTagOperation = `delete-tag:${release.id}:${tag}`;
           const deleteTagRunning = templateOperationRunning(deleteTagOperation);
           return (
-            <Tag
+            <span
               key={tag}
-              color={tag === DEFAULT_TEMPLATE_TAG ? 'green' : 'blue'}
+              className="space-status-pill"
+              data-tone={tag === DEFAULT_TEMPLATE_TAG ? 'positive' : 'info'}
               style={{
-                marginInlineEnd: 0,
                 maxWidth: '100%',
                 minWidth: 0,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 2,
+                gap: 4,
               }}
             >
               <Tooltip title={tag}>
@@ -655,6 +653,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                     minWidth: 0,
+                    lineHeight: 1.35,
                   }}
                 >
                   {tag}
@@ -679,7 +678,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
                   />
                 </Popconfirm>
               ) : null}
-            </Tag>
+            </span>
           );
         }) : <Text type="secondary">untagged</Text>}
         {actionsAllowed ? (

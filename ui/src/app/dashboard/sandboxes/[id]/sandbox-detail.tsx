@@ -20,7 +20,6 @@ import type { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import {
   IconAlertTriangle,
-  IconArrowLeft,
   IconBolt,
   IconCamera,
   IconClock,
@@ -1631,29 +1630,15 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
   if (!id) return null;
 
-  const backLink = (
-    <Link
-      href="/dashboard/sandboxes"
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 6,
-        fontSize: 13,
-        color: 'var(--fg-secondary)',
-        textDecoration: 'none',
-        marginBottom: 10,
-      }}
-    >
-      <IconArrowLeft size={14} stroke={1.75} />
-      <span>Sandboxes</span>
-    </Link>
-  );
-
   if (loading && !sandbox) {
     return (
       <div>
-        {backLink}
-        <PageHeader title="Loading sandbox..." subtitle={safeDecodeURIComponent(id)} />
+        <PageHeader
+          backHref="/dashboard/sandboxes"
+          backLabel="Sandboxes"
+          title="Loading sandbox..."
+          subtitle={safeDecodeURIComponent(id)}
+        />
       </div>
     );
   }
@@ -1665,8 +1650,9 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     if (pendingCreate) {
       return (
         <div>
-          {backLink}
           <PageHeader
+            backHref="/dashboard/sandboxes"
+            backLabel="Sandboxes"
             title="Sandbox is being created"
             subtitle={`Create operation is ${pendingCreate.state}. This page keeps checking and loads the sandbox as soon as it appears.`}
             meta={<Text code className="space-mono">{safeDecodeURIComponent(id)}</Text>}
@@ -1684,8 +1670,9 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
     const gone = errorStatus === 404;
     return (
       <div>
-        {backLink}
         <PageHeader
+          backHref="/dashboard/sandboxes"
+          backLabel="Sandboxes"
           title={gone ? 'Sandbox not found' : 'Could not load sandbox'}
           subtitle={error}
           meta={<Text code className="space-mono">{safeDecodeURIComponent(id)}</Text>}
@@ -1751,9 +1738,9 @@ export default function SandboxDetailPage({ dashboardUrl, logsUrl }: { dashboard
 
   return (
     <div>
-      {backLink}
-
       <PageHeader
+        backHref="/dashboard/sandboxes"
+        backLabel="Sandboxes"
         title={sandbox.name || <span className="space-mono">{sandboxLabelOrId(sandbox.id)}</span>}
         meta={(
           <Space size={8} wrap align="center">

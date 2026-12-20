@@ -1,5 +1,6 @@
-import { Button, Descriptions, Space, Switch, Tag, Tooltip, Typography, theme } from 'antd';
+import { Button, Descriptions, Space, Switch, Tooltip, Typography, theme } from 'antd';
 import { IconCircleCheckFilled, IconClock } from '@tabler/icons-react';
+import { StatusPill } from '@/components/ui-primitives';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import { disabledAutoLifecycle, summarizeAutoLifecycle } from '@/components/auto-lifecycle';
@@ -72,7 +73,7 @@ export default function TemplateOverview({ template, current, newest, releaseCou
           <Space size={4} wrap>
             <Tooltip title={current.content_hash}><code>{shortHash(current.content_hash)}</code></Tooltip>
             {visibleTemplateTags(current.tags, current.content_hash).map((tag) => (
-              <Tag key={tag} color={tag === LATEST_TAG ? 'green' : 'blue'} style={{ marginInlineEnd: 0 }}>{tag}</Tag>
+              <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
             ))}
             <Text type="secondary">created {formatShortDateTime(current.created_at)};</Text>
             {releasesLink}
@@ -80,7 +81,7 @@ export default function TemplateOverview({ template, current, newest, releaseCou
         ) : null}
         {releases === 'loaded' && !current && newest ? (
           <Space size={4} wrap>
-            <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>
+            <StatusPill tone="warning">no {LATEST_TAG}</StatusPill>
             <Text type="secondary">
               No release holds {LATEST_TAG}, so creating a sandbox by this template&apos;s name fails. The newest is
             </Text>
@@ -113,9 +114,11 @@ export default function TemplateOverview({ template, current, newest, releaseCou
       <Descriptions.Item label="Default auto lifecycle" span={2}>
         <Space size={4} wrap>
           <Tooltip title={summarizeAutoLifecycle(template.default_auto_lifecycle)}>
-            <Tag color={customLifecycle ? 'blue' : undefined} style={{ marginRight: 0 }}>
-              {customLifecycle ? 'custom' : 'disabled'}
-            </Tag>
+            <span style={{ display: 'inline-flex' }}>
+              <StatusPill tone={customLifecycle ? 'info' : 'neutral'}>
+                {customLifecycle ? 'custom' : 'disabled'}
+              </StatusPill>
+            </span>
           </Tooltip>
           <Text type="secondary">{summarizeAutoLifecycle(template.default_auto_lifecycle)}</Text>
           <Button type="text" size="small" onClick={() => actions.openTemplateLifecycleModal(template)}>
@@ -125,7 +128,7 @@ export default function TemplateOverview({ template, current, newest, releaseCou
       </Descriptions.Item>
       <Descriptions.Item label="Network" span={2}>
         <Space size={4} wrap>
-          <Tag color={networkLabel === 'open' ? 'green' : undefined} style={{ marginRight: 0 }}>{networkLabel}</Tag>
+          <StatusPill tone={networkLabel === 'open' ? 'positive' : 'neutral'}>{networkLabel}</StatusPill>
           <NetworkPolicyGenerationTag
             desired={template.network_policy_generation}
             applied={template.network_policy_status?.observed_generation}

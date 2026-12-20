@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Alert, App, Button, Flex, Input, Modal, Segmented, Space, Table, Typography, theme,
+  Alert, App, Button, Flex, Input, Modal, Space, Table, Tooltip, Typography, theme,
 } from 'antd';
 import {
   IconArrowBackUp, IconArrowRight, IconCode, IconMinus, IconPlus, IconRefresh, IconSearch,
 } from '@tabler/icons-react';
 
+import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import {
@@ -13,7 +14,7 @@ import {
   loadLimits, publicRoutes, repairError, requestGenerations, validRate,
 } from '@/lib/rate-limits';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 const endpoint = '/v1/rate-limits';
 
 function RouteName({ route }: { route: string }) {
@@ -51,9 +52,9 @@ function RateField({ route, value, onEdit, disabled }: {
 }
 
 function Change({ route, saved, draft }: { route: string; saved: Limits; draft: Limits }) {
-  if (!draft.has(route)) return <Text type="danger">{route === 'default' ? 'Reset' : 'Removed'}</Text>;
-  if (!saved.has(route)) return <Text type="success">Added</Text>;
-  return <Text type="warning">Changed</Text>;
+  if (!draft.has(route)) return <StatusPill tone="negative">{route === 'default' ? 'Reset' : 'Removed'}</StatusPill>;
+  if (!saved.has(route)) return <StatusPill tone="positive">Added</StatusPill>;
+  return <StatusPill tone="warning">Changed</StatusPill>;
 }
 
 export default function RateLimitsPage() {
@@ -120,8 +121,16 @@ export default function RateLimitsPage() {
   const fallback = String(stored?.default_rps ?? 1000);
   const defaultRate = draft.get('default') ?? fallback;
   const search = query.trim().toLowerCase();
-  const rows = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...draft.keys()]))
-    .filter(key => key !== 'default' && key.toLowerCase().includes(search))
+  const allRoutes = Array.from(new Set([...saved.keys(), ...(catalog ?? []), ...draft.keys()]))
+    .filter(key => key !== 'default');
+  const routeCounts = {
+    'All routes': allRoutes.length,
+    Overrides: allRoutes.filter(key => draft.has(key) || saved.has(key)).length,
+    'Using default': allRoutes.filter(key => !draft.has(key)).length,
+    Pending: allRoutes.filter(key => changed.has(key)).length,
+  } as const;
+  const rows = allRoutes
+    .filter(key => key.toLowerCase().includes(search))
     .filter(key => filter === 'All routes' || (filter === 'Pending'
       ? changed.has(key) : filter === 'Overrides' ? draft.has(key) || saved.has(key) : !draft.has(key)));
 
@@ -184,111 +193,294 @@ export default function RateLimitsPage() {
   const routeColumn = {
     title: 'Method & route', key: 'route', render: (key: string) => <RouteName route={key} />,
   };
-  const savedColumn = { title: 'Saved RPS', key: 'saved', width: 144, render: (key: string) => rate(saved, key) };
+  const savedColumn = { title: 'Saved RPS', key: 'saved', width: 132, render: (key: string) => rate(saved, key) };
   const changeColumn = {
-    title: 'Override', key: 'change', width: 104,
-    render: (key: string) => changed.has(key) && <Change route={key} saved={saved} draft={draft} />,
+    title: 'Override', key: 'change', width: 108,
+    render: (key: string) => changed.has(key) ? <Change route={key} saved={saved} draft={draft} /> : <Text type="secondary">-</Text>,
   };
   const undo = (key: string) => (
-    <Button type="text" icon={<IconArrowBackUp size={14} stroke={1.75} aria-hidden />} disabled={busy} onClick={() => edit(key, saved.get(key))}>Undo</Button>
+    <Button type="text" size="small" icon={<IconArrowBackUp size={14} stroke={1.75} aria-hidden />} disabled={busy} onClick={() => edit(key, saved.get(key))}>Undo</Button>
   );
-  const panel = {
-    padding: 16, background: token.colorBgContainer, borderRadius: token.borderRadiusLG,
-    border: `1px solid ${token.colorBorderSecondary}`,
-  };
+  const viewTabs: Array<'All routes' | 'Overrides' | 'Using default' | 'Pending'> = [
+    'All routes',
+    'Overrides',
+    'Using default',
+    'Pending',
+  ];
   return (
-    <Flex vertical gap={18}>
-      <Flex justify="space-between" align="center" gap={12} wrap>
-        <div>
-          <Title level={3} style={{ margin: 0 }}>Rate limits</Title>
-          <Text type="secondary">Requests per second (RPS) per public route, shared across the cluster.</Text>
-        </div>
-        <Space>
-          {!repairing && <Button type="text" icon={<IconCode size={14} stroke={1.75} aria-hidden />} disabled={!stored || !valid || busy}
-            onClick={() => setDialog('json')}>View JSON</Button>}
-          <Button icon={<IconRefresh size={14} stroke={1.75} aria-hidden />} onClick={reload} loading={loading} disabled={saving}>Reload</Button>
-        </Space>
+    <div>
+      <PageHeader
+        title="Rate Limits"
+        subtitle="Requests per second (RPS) per public route, shared across the cluster"
+        actions={
+          <>
+            {stored && !repairing && (
+              <Button
+                type="primary"
+                icon={<IconPlus size={15} stroke={1.75} aria-hidden />}
+                disabled={busy || !validRate(defaultRate)}
+                onClick={() => { setCustom(''); setDialog('custom'); }}
+              >
+                Custom route
+              </Button>
+            )}
+            {!repairing && (
+              <Button
+                icon={<IconCode size={15} stroke={1.75} aria-hidden />}
+                disabled={!stored || !valid || busy}
+                onClick={() => setDialog('json')}
+              >
+                View JSON
+              </Button>
+            )}
+            <Tooltip title="Reload rate limits">
+              <Button
+                shape="circle"
+                icon={<IconRefresh size={16} stroke={1.75} aria-hidden />}
+                onClick={reload}
+                loading={loading}
+                disabled={saving}
+                aria-label="Reload rate limits"
+              />
+            </Tooltip>
+          </>
+        }
+      />
+
+      <Flex vertical gap={16}>
+        {error && <Alert type="error" showIcon title={error} />}
+
+        {repairing && (
+          <SectionPanel title="Repair rate limits">
+            <Flex vertical gap={16}>
+              <Alert type="warning" showIcon title="The saved rate limits are invalid."
+                description="Correct the JSON below to reopen the route editor. Saving replaces the entire document." />
+              <Flex vertical gap={6}>
+                <Text strong><label htmlFor="limits-repair">Rate limits JSON</label></Text>
+                <Input.TextArea id="limits-repair" aria-label="Repair rate limits" spellCheck={false}
+                  aria-invalid={!!problem} aria-describedby="repair-status" status={problem ? 'error' : undefined}
+                  style={{ fontFamily: token.fontFamilyCode }} autoSize={{ minRows: 6, maxRows: 18 }}
+                  disabled={busy} value={replacement} onChange={event => setReplacement(event.target.value)} />
+                <Text id="repair-status" type={problem ? 'danger' : 'secondary'}>{problem ?? 'Saving rotates the API pods.'}</Text>
+              </Flex>
+              <Flex justify="end" gap={12}>
+                {dirty && <Button disabled={busy} onClick={() => setReplacement(stored?.limits ?? '')}>Discard changes</Button>}
+                <Button type="primary" disabled={!valid || busy} onClick={() => setDialog('review')}>Review repair</Button>
+              </Flex>
+            </Flex>
+          </SectionPanel>
+        )}
+
+        {stored && !repairing && (
+          <>
+            <SectionPanel>
+              <Flex justify="space-between" align="center" gap={12} wrap>
+                <Flex vertical gap={2}>
+                  <Text strong style={{ fontSize: 15 }}>Default per route</Text>
+                  <Text type="secondary" style={{ fontSize: 13 }}>Applies to every route without an override.</Text>
+                </Flex>
+                <Flex align="center" gap={10} wrap>
+                  {changes.includes('default') && undo('default')}
+                  {draft.has('default') && (
+                    <Button type="text" size="small" disabled={busy} onClick={() => edit('default')}>
+                      Reset to {fallback}
+                    </Button>
+                  )}
+                  <RateField route="default" value={defaultRate} disabled={busy} onEdit={v => edit('default', v)} />
+                  <Text type="secondary" style={{ fontSize: 13 }}>RPS</Text>
+                </Flex>
+              </Flex>
+            </SectionPanel>
+
+            {catalog?.length === 0 && (
+              <Alert type="warning" showIcon
+                title="Route list unavailable. Saved limits are still editable. Add other routes by method and path." />
+            )}
+
+            <div>
+              <div className="space-triage-tabs" role="tablist" aria-label="Filter rate limit routes">
+                {viewTabs.map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === tab}
+                    className="space-triage-pill"
+                    data-active={filter === tab ? 'true' : 'false'}
+                    onClick={() => showRoutes(tab, query)}
+                  >
+                    <span>{tab}</span>
+                    <span className="space-triage-count">{routeCounts[tab]}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="space-filter-bar">
+                <Input
+                  prefix={<IconSearch size={14} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+                  allowClear
+                  placeholder="Search by method or path"
+                  aria-label="Search routes"
+                  value={query}
+                  onChange={e => showRoutes(filter, e.target.value)}
+                  style={{ width: 320, maxWidth: '100%' }}
+                />
+                {search && (
+                  <Button type="link" size="small" onClick={() => showRoutes(filter, '')}>
+                    Clear search
+                  </Button>
+                )}
+              </div>
+
+              <SectionPanel noPadding>
+                <div className="space-desktop-only">
+                  <Table<string>
+                    className="compact-table"
+                    rowKey={key => key}
+                    dataSource={rows}
+                    loading={loading || catalog === null}
+                    size="small"
+                    scroll={{ x: 820 }}
+                    pagination={{
+                      current: page,
+                      onChange: setPage,
+                      pageSize: 25,
+                      showSizeChanger: false,
+                      hideOnSinglePage: true,
+                      showTotal: total => `${total} routes`,
+                    }}
+                    locale={{ emptyText: search ? 'No matching routes' : 'No routes in this view' }}
+                    columns={[
+                      routeColumn,
+                      savedColumn,
+                      {
+                        title: 'Draft RPS',
+                        key: 'draft',
+                        width: 184,
+                        render: key => draft.has(key)
+                          ? <RateField route={key} value={draft.get(key)!} disabled={busy} onEdit={v => edit(key, v)} />
+                          : rate(draft, key),
+                      },
+                      changeColumn,
+                      {
+                        title: '',
+                        key: 'action',
+                        align: 'right',
+                        width: 150,
+                        render: key => changed.has(key)
+                          ? undo(key)
+                          : draft.has(key)
+                            ? <Button size="small" disabled={busy} onClick={() => edit(key)}>Remove override</Button>
+                            : (
+                              <Button
+                                size="small"
+                                icon={<IconPlus size={13} stroke={1.75} aria-hidden />}
+                                disabled={busy || !validRate(defaultRate)}
+                                onClick={() => { edit(key, defaultRate); if (filter === 'Using default') showRoutes('Overrides', key); }}
+                              >
+                                Set limit
+                              </Button>
+                            ),
+                      },
+                    ]}
+                  />
+                </div>
+
+                <div className="space-mobile-only">
+                  {rows.length === 0 ? (
+                    <div className="space-table-empty">
+                      {search ? 'No matching routes' : 'No routes in this view'}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      {rows.slice(0, 40).map((key, idx) => (
+                        <div
+                          key={key}
+                          style={{
+                            padding: '12px 14px',
+                            borderTop: idx === 0 ? 'none' : '1px solid var(--border-soft)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <RouteName route={key} />
+                            </div>
+                            {changed.has(key) && <Change route={key} saved={saved} draft={draft} />}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--fg-secondary)' }}>
+                            <span>Saved: {rate(saved, key)}</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              {draft.has(key) ? (
+                                <RateField route={key} value={draft.get(key)!} disabled={busy} onEdit={v => edit(key, v)} />
+                              ) : (
+                                <Button
+                                  size="small"
+                                  icon={<IconPlus size={13} stroke={1.75} aria-hidden />}
+                                  disabled={busy || !validRate(defaultRate)}
+                                  onClick={() => { edit(key, defaultRate); if (filter === 'Using default') showRoutes('Overrides', key); }}
+                                >
+                                  Set limit
+                                </Button>
+                              )}
+                              {changed.has(key)
+                                ? undo(key)
+                                : draft.has(key)
+                                  ? <Button size="small" disabled={busy} onClick={() => edit(key)}>Remove</Button>
+                                  : null}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </SectionPanel>
+            </div>
+
+            <Text type="secondary" style={{ fontSize: 12.5 }}>
+              {stored.updated_by
+                ? `Last saved by ${stored.updated_by}${stored.updated_at ? ' · ' + new Date(stored.updated_at).toLocaleString() : ''}`
+                : 'No limits saved yet'}
+            </Text>
+
+            <div
+              className="space-panel"
+              style={{
+                position: 'sticky',
+                bottom: 0,
+                zIndex: 2,
+                padding: '14px 18px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <Flex align="center" gap={12} wrap>
+                <StatusPill tone={dirty ? 'warning' : 'neutral'}>
+                  {dirty ? `${changes.length} unsaved change${changes.length === 1 ? '' : 's'}` : 'No unsaved changes'}
+                </StatusPill>
+                <Text type={valid ? 'secondary' : 'danger'} style={{ fontSize: 13 }}>
+                  {valid ? 'Saving rotates the API pods.' : 'Fix invalid rates before saving.'}
+                </Text>
+              </Flex>
+              <Space wrap>
+                {dirty && <Button type="text" disabled={busy} onClick={discard}>Discard changes</Button>}
+                {(dirty || stored.version) && (
+                  <Button type={dirty ? 'primary' : 'default'} disabled={!valid || busy} onClick={() => setDialog('review')}>
+                    {dirty ? 'Review changes' : 'Retry rotation'}
+                  </Button>
+                )}
+              </Space>
+            </div>
+          </>
+        )}
       </Flex>
-      {error && <Alert type="error" showIcon title={error} />}
-      {repairing && <Flex vertical gap={16} style={panel}>
-        <Alert type="warning" showIcon title="The saved rate limits are invalid."
-          description="Correct the JSON below to reopen the route editor. Saving replaces the entire document." />
-        <Flex vertical gap={6}>
-          <Text strong><label htmlFor="limits-repair">Repair rate limits</label></Text>
-          <Input.TextArea id="limits-repair" aria-label="Repair rate limits" spellCheck={false}
-            aria-invalid={!!problem} aria-describedby="repair-status" status={problem ? 'error' : undefined}
-            style={{ fontFamily: token.fontFamilyCode }} autoSize={{ minRows: 6, maxRows: 18 }}
-            disabled={busy} value={replacement} onChange={event => setReplacement(event.target.value)} />
-          <Text id="repair-status" type={problem ? 'danger' : 'secondary'}>{problem ?? 'Saving rotates the API pods.'}</Text>
-        </Flex>
-        <Flex justify="end" gap={12}>
-          {dirty && <Button disabled={busy} onClick={() => setReplacement(stored?.limits ?? '')}>Discard changes</Button>}
-          <Button type="primary" disabled={!valid || busy} onClick={() => setDialog('review')}>Review repair</Button>
-        </Flex>
-      </Flex>}
-      {stored && !repairing && <>
-        <Flex justify="space-between" align="center" gap={12} wrap style={panel}>
-          <Flex vertical>
-            <Text strong style={{ fontSize: 16 }}>Default per route</Text>
-            <Text type="secondary">Applies to every route without an override.</Text>
-          </Flex>
-          <Flex align="center" gap={12} wrap>
-            {changes.includes('default') && undo('default')}
-            {draft.has('default') && <Button type="text" disabled={busy}
-              onClick={() => edit('default')}>Reset to {fallback}</Button>}
-            <RateField route="default" value={defaultRate} disabled={busy} onEdit={v => edit('default', v)} />
-            <Text type="secondary">RPS</Text>
-          </Flex>
-        </Flex>
-        {catalog?.length === 0 && <Alert type="warning" showIcon
-          title="Route list unavailable. Saved limits are still editable. Add other routes by method and path." />}
-        <Flex justify="space-between" align="center" gap={12} wrap>
-          <Input prefix={<IconSearch size={14} stroke={1.75} />} allowClear placeholder="Search by method or path"
-            aria-label="Search routes" value={query} onChange={e => showRoutes(filter, e.target.value)}
-            style={{ width: 340, maxWidth: '100%' }} />
-          <Flex gap={12} wrap>
-            <Segmented options={['All routes', 'Overrides', 'Using default', 'Pending']}
-              value={filter} onChange={view => showRoutes(view, query)} />
-            <Button icon={<IconPlus size={14} stroke={1.75} aria-hidden />} disabled={busy || !validRate(defaultRate)}
-              onClick={() => { setCustom(''); setDialog('custom'); }}>Custom route</Button>
-          </Flex>
-        </Flex>
-        <Table<string> rowKey={key => key} dataSource={rows} loading={loading || catalog === null}
-          size="middle" scroll={{ x: 910 }} style={{ minWidth: 0 }}
-          pagination={{ current: page, onChange: setPage, pageSize: 8, showSizeChanger: false, hideOnSinglePage: true,
-            showTotal: total => `${total} routes` }}
-          locale={{ emptyText: search ? 'No matching routes' : 'No routes in this view' }}
-          columns={[
-            routeColumn, savedColumn,
-            { title: 'Draft RPS', key: 'draft', width: 194, render: key => draft.has(key)
-              ? <RateField route={key} value={draft.get(key)!} disabled={busy} onEdit={v => edit(key, v)} />
-              : rate(draft, key) },
-            changeColumn,
-            { title: '', key: 'action', align: 'right', width: 170, render: key => changed.has(key)
-              ? undo(key)
-              : draft.has(key)
-                ? <Button disabled={busy} onClick={() => edit(key)}>Remove override</Button>
-                : <Button icon={<IconPlus size={14} stroke={1.75} aria-hidden />} disabled={busy || !validRate(defaultRate)}
-                    onClick={() => { edit(key, defaultRate); if (filter === 'Using default') showRoutes('Overrides', key); }}>
-                    Set limit
-                  </Button> },
-          ]} />
-        <Text type="secondary">{stored.updated_by
-          ? `Last saved by ${stored.updated_by}${stored.updated_at ? ' · ' + new Date(stored.updated_at).toLocaleString() : ''}`
-          : 'No limits saved yet'}</Text>
-        <Flex justify="space-between" align="center" gap={12} wrap
-          style={{ ...panel, position: 'sticky', bottom: 0, zIndex: 2 }}>
-          <Flex gap={16} wrap>
-            <Text strong>{dirty ? `${changes.length} unsaved change${changes.length === 1 ? '' : 's'}` : 'No unsaved changes'}</Text>
-            <Text type={valid ? 'secondary' : 'danger'}>{valid ? 'Saving rotates the API pods.' : 'Fix invalid rates before saving.'}</Text>
-          </Flex>
-          <Space wrap>
-            {dirty && <Button type="text" disabled={busy} onClick={discard}>Discard changes</Button>}
-            {(dirty || stored.version) && <Button type={dirty ? 'primary' : 'default'} disabled={!valid || busy}
-              onClick={() => setDialog('review')}>{dirty ? 'Review changes' : 'Retry rotation'}</Button>}
-          </Space>
-        </Flex>
-      </>}
+
       <Modal open={dialog === 'review'} width={840} title={repairing ? 'Replace the saved rate limits?' : dirty
         ? `Review ${changes.length} change${changes.length === 1 ? '' : 's'}` : 'Save again and retry rotation?'}
         onCancel={() => !saving && setDialog(null)} cancelText="Back to editing"
@@ -300,7 +492,7 @@ export default function RateLimitsPage() {
             This replaces all saved limits. Routes without an override will use the default.
             <pre style={{ maxHeight: '40vh', overflow: 'auto' }}>{replacement}</pre>
           </Typography.Paragraph>}
-          {!repairing && dirty && <Table<string> size="middle" dataSource={changes} rowKey={key => key}
+          {!repairing && dirty && <Table<string> className="compact-table" size="small" dataSource={changes} rowKey={key => key}
             pagination={false} scroll={{ x: 720, y: 360 }}
             columns={[routeColumn, changeColumn, savedColumn,
               { key: 'arrow', width: 42, render: () => <IconArrowRight size={14} stroke={1.75} /> },
@@ -331,6 +523,6 @@ export default function RateLimitsPage() {
           </Text>}
         </Flex>
       </Modal>
-    </Flex>
+    </div>
   );
 }
