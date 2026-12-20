@@ -1574,6 +1574,7 @@ function SandboxesPage() {
   const lookupPending = lookupId !== null && !(lookup?.publicId === lookupId && lookup.answered);
   const hasCurrentList = sameScope(loadedScope, selectedScope);
   const showResults = exactLookup ? filteredSandboxes.length > 0 : hasCurrentList;
+  const showPagination = paged && shapeDecided && !exactLookup;
 
   const fragmentScope = useMemo(
     () => (search.kind === 'fragment' && shapeDecided ? fragmentSearchScope(selectedScope, search.prefix) : null),
@@ -2312,8 +2313,8 @@ function SandboxesPage() {
         />
       ) : null}
 
-      {showResults && <SectionPanel noPadding>
-        {(() => {
+      {(showResults || showPagination) && <SectionPanel noPadding>
+        {showResults && (() => {
           const sampledPageCount = Math.max(1, Math.ceil(shownRows.sandboxes.length / sampledPage.pageSize));
           const effectiveSampledPage = Math.min(sampledPage.current, sampledPageCount);
           const mobileSandboxes = paged
@@ -2522,7 +2523,7 @@ function SandboxesPage() {
           );
         })()}
 
-        {paged && !exactLookup ? (
+        {showPagination ? (
           <div className={styles.paginationBar}>
             <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
               Page {position.index + 1}, newest first
