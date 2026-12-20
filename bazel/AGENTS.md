@@ -126,6 +126,11 @@ and Bazel CI workflows in SPACE.
   `MODULE.bazel` (`//bazel/iac:terraform`, `:packer`, `:shellcheck`) or the
   `rules_helm` toolchain (`//bazel/system_tools:helm`). Do not fall back to a
   tool on the host `PATH`; bump the pin instead.
+  The networked checks (`terraform init`/`validate` and `terraform test`, with
+  `-lockfile=readonly`, and `packer init`/`validate` with the amazon plugin
+  pinned in `MODULE.bazel`) are tagged `functional_test` and `external`, so
+  `test:ci` skips them. `oss-registry.yml` and `reference-deployment.yml` run
+  them with `--test_tag_filters=`.
 - **Windows guest tests (exception)**: Bazel cross-compiles the Windows guest
   test binaries, but the `windows-guest` job in `bazel-ci.yml` runs them with
   PowerShell on a Windows runner, because there is no Windows execution

@@ -53,3 +53,15 @@ alias(
     target_compatible_with = _PINNED_PLATFORMS,
     visibility = ["//infra/space:__subpackages__"],
 )
+
+alias(
+    name = "packer_plugin_amazon",
+    actual = select({
+        "//bazel:darwin_arm64": "@packer_plugin_amazon_1_8_2_darwin_arm64//:packer-plugin-amazon_v1.8.2_x5.0_darwin_arm64",
+        "//bazel:darwin_x86_64": "@packer_plugin_amazon_1_8_2_darwin_x86_64//:packer-plugin-amazon_v1.8.2_x5.0_darwin_amd64",
+        "//bazel:linux_aarch64": "@packer_plugin_amazon_1_8_2_linux_aarch64//:packer-plugin-amazon_v1.8.2_x5.0_linux_arm64",
+        "//conditions:default": "@packer_plugin_amazon_1_8_2_linux_x86_64//:packer-plugin-amazon_v1.8.2_x5.0_linux_amd64",
+    }),
+    target_compatible_with = _PINNED_PLATFORMS,
+    visibility = ["//infra/space:__subpackages__"],
+)

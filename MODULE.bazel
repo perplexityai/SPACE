@@ -259,6 +259,40 @@ http_archive(
     urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_arm64.zip"],
 )
 
+# The amazon plugin both node AMI recipes require (version = "= 1.8.2"). The
+# packer validate test installs it from here, so packer init downloads nothing.
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_linux_x86_64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_amd64"])\n',
+    dev_dependency = True,
+    sha256 = "1b0f7af5fec3cfdb843c3dcf2fb9ab70bc634e6e27670893890af42b4a73e8bd",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_linux_aarch64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_arm64"])\n',
+    dev_dependency = True,
+    sha256 = "2887caaabb783ae4e98a6266e34ad7af700924ee9cad9e49b316f85a3fa388f6",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_darwin_x86_64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_amd64"])\n',
+    dev_dependency = True,
+    sha256 = "92d6ca4c8e60eab97b514a1d96a7531e52ad5be7cbd295c301efe621aba032e1",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_darwin_arm64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_arm64"])\n',
+    dev_dependency = True,
+    sha256 = "f0bfdedf37d840d82f2a9a75445d2878ee6561d5fa2158a4def1d2970d088f34",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_arm64.zip"],
+)
+
 http_archive(
     name = "shellcheck_0_11_0_linux_x86_64",
     build_file_content = 'exports_files(["shellcheck"])\n',

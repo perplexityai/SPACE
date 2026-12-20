@@ -22,6 +22,11 @@ source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
 #   static_check.sh packer-fmt PACKER DIR --srcs KEY...
 #   static_check.sh helm-lint HELM CHART_DIR [HELM_LINT_ARGS...] --srcs KEY...
 #   static_check.sh shellcheck SHELLCHECK FILE... --srcs KEY...
+#
+# Network modes (functional tests: Terraform downloads the locked providers):
+#   static_check.sh terraform-validate TERRAFORM DIR... --srcs KEY...
+#   static_check.sh terraform-test TERRAFORM DIR LOCK --srcs KEY...
+#   static_check.sh packer-validate PACKER PLUGIN DIR RECIPE... --srcs KEY...
 set -euo pipefail
 
 # Terraform and Packer otherwise call home to check for newer releases.
@@ -97,6 +102,49 @@ case "${mode}" in
     for dir in "$@"; do
       require "${dir}" '*.tf'
       (cd "${work}" && "${terraform}" fmt -check -recursive -diff "${dir}")
+    done
+    ;;
+  terraform-validate)
+    terraform="$(tool "$1")"
+    shift
+    "${terraform}" version
+    # The roots pin the same providers; download each once per test.
+    export TF_PLUGIN_CACHE_DIR="${work}/.terraform-plugin-cache"
+    mkdir -p "${TF_PLUGIN_CACHE_DIR}"
+    for dir in "$@"; do
+      require "${dir}" '*.tf'
+      if [[ ! -f "${work}/${dir}/.terraform.lock.hcl" ]]; then
+        echo "static_check: ${dir} has no .terraform.lock.hcl for -lockfile=readonly" >&2
+        exit 1
+      fi
+      "${terraform}" -chdir="${work}/${dir}" init -backend=false -input=false -lockfile=readonly
+      "${terraform}" -chdir="${work}/${dir}" validate
+    done
+    ;;
+  terraform-test)
+    terraform="$(tool "$1")"
+    dir="$2"
+    lock="$3"
+    "${terraform}" version
+    require "${dir}" '*.tftest.hcl'
+    # A module keeps no lock file of its own; use the lock of a root that
+    # calls it. Its tests mock every provider, so no credentials.
+    cp "${work}/${lock}" "${work}/${dir}/.terraform.lock.hcl"
+    "${terraform}" -chdir="${work}/${dir}" init -backend=false -input=false -lockfile=readonly
+    "${terraform}" -chdir="${work}/${dir}" test
+    ;;
+  packer-validate)
+    packer="$(tool "$1")"
+    plugin="$(tool "$2")"
+    dir="$3"
+    shift 3
+    "${packer}" version
+    export PACKER_CONFIG_DIR="${work}/.packer/config" PACKER_PLUGIN_PATH="${work}/.packer/plugins" PACKER_CACHE_DIR="${work}/.packer/cache"
+    require "${dir}" '*.pkr.hcl'
+    # Install the pinned plugin, so packer init finds it and downloads nothing.
+    "${packer}" plugins install --path "${plugin}" github.com/hashicorp/amazon
+    for recipe in "$@"; do
+      (cd "${work}/${dir}" && "${packer}" init "${recipe}" && "${packer}" validate -var kubernetes_version=1.36 "${recipe}")
     done
     ;;
   packer-fmt)
