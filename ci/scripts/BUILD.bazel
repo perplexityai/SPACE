@@ -17,11 +17,20 @@ exports_files(
         "resolve-migration-base.sh",
         "run-python-tests.sh",
         "run-rust-checks.sh",
-        "run-space-bundle-builds.py",
         "sccache-snapshot.py",
         "tfswitch-lite.sh",
     ],
     visibility = ["//scripts/tests:__pkg__"],
+)
+
+# The legacy image publisher; //bazel:main_ci_image_push_plan_test pins the
+# Bazel publisher's plan against it.
+exports_files(
+    ["run-space-bundle-builds.py"],
+    visibility = [
+        "//bazel:__pkg__",
+        "//scripts/tests:__pkg__",
+    ],
 )
 
 # Run by bazel-host-tests-ci.yml around `bazel test`, so no test depends on

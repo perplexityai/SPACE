@@ -81,6 +81,7 @@ jobs:
             //bazel:main_ci_artifacts \
             //bazel:main_ci_artifact_tests \
             //bazel:main_ci_artifact_parity_test \
+            //bazel:main_ci_image_publish \
             //bazel:main_ci_image_parity
       # Both parity steps run //bazel:main_ci_image_parity, built by the step
       # above with the same flags, so they only read the remote cache.

@@ -3,6 +3,7 @@
 # gazelle:ignore
 
 load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
@@ -17,6 +18,7 @@ load("//bazel:go_proto.bzl", "executable_file")
 load(
     "//bazel:main_ci_artifacts.bzl",
     "MAIN_CI_BUNDLE_IMAGES",
+    "MAIN_CI_BUNDLE_REPOSITORIES",
     "MAIN_CI_NON_BAZEL_FEATURES",
 )
 load("//bazel:pytest.bzl", "space_py_test")
@@ -695,6 +697,8 @@ test_suite(
     ] + [
         ":main_ci_image_differences_test",
         ":main_ci_image_parity_unit_test",
+        ":main_ci_image_publish_unit_test",
+        ":main_ci_image_push_plan_test",
         "//bazel/seed:seed_rootfs_image_test",
         "//docker:worker_runtime_base_test",
         "//shim:shim_elf_test",
@@ -728,8 +732,122 @@ py_test(
 )
 
 # ---------------------------------------------------------------------------
-# Main CI image parity with the legacy Dockerfile images
+# Main CI image publishing (`artifact-ci.yml` `bundle_images` replacement)
 # ---------------------------------------------------------------------------
+
+# The one registry tag of every published image: the full commit under
+# `--config=release`, `unstamped` otherwise (which the publisher refuses).
+expand_template(
+    name = "main_ci_image_tag",
+    out = "main_ci_image_tag.txt",
+    stamp = -1,
+    stamp_substitutions = {
+        "{TAG}": "{{STABLE_GIT_SHA}}",
+    },
+    substitutions = {
+        "{TAG}": "unstamped",
+    },
+    template = [
+        "{TAG}",
+        "",
+    ],
+    visibility = ["//docker:__pkg__"],
+)
+
+_MAIN_CI_IMAGE_PUBLISH_ARGS = [
+    "--tag-file",
+    "$(rlocationpath :main_ci_image_tag)",
+] + [
+    arg
+    for feature, image in sorted(MAIN_CI_BUNDLE_IMAGES.items())
+    for arg in (
+        "--image",
+        "{}={}=$(rlocationpath //docker:{})=$(rlocationpath //docker:{}_push)".format(
+            feature,
+            MAIN_CI_BUNDLE_REPOSITORIES[feature],
+            image,
+            image,
+        ),
+    )
+]
+
+_MAIN_CI_IMAGE_PUBLISH_DATA = [":main_ci_image_tag"] + [
+    "//docker:{}{}".format(image, suffix)
+    for image in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+    for suffix in ("", "_push")
+]
+
+_MAIN_CI_IMAGE_PUBLISH_SRCS = [
+    "publish_main_ci_images.py",
+    "verify_oci_image.py",
+]
+
+# `bazel run --config=release --config=release-opt
+# //bazel:main_ci_image_publish -- --registry <host> --expect-sha <commit>`
+# pushes every Main CI bundle image (the same flags as the parity check, so
+# the pushed build is the compared one); add `--dry-run` to print the plan
+# only. Pushing needs the network and registry credentials, so it carries the
+# functional-target tags and never caches.
+py_binary(
+    name = "main_ci_image_publish",
+    srcs = _MAIN_CI_IMAGE_PUBLISH_SRCS,
+    args = _MAIN_CI_IMAGE_PUBLISH_ARGS,
+    data = _MAIN_CI_IMAGE_PUBLISH_DATA,
+    main = "publish_main_ci_images.py",
+    # These sources are shared with other //bazel targets; precompiling
+    # them here would generate the same .pyc from two actions.
+    precompile = "disabled",
+    tags = [
+        "external",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# Hermetic: plans the publish without a registry and pins the repositories,
+# tag scheme and platform against the legacy publisher's own code.
+py_test(
+    name = "main_ci_image_push_plan_test",
+    size = "small",
+    srcs = [
+        "main_ci_image_push_plan_test.py",
+    ] + _MAIN_CI_IMAGE_PUBLISH_SRCS,
+    args = _MAIN_CI_IMAGE_PUBLISH_ARGS,
+    data = _MAIN_CI_IMAGE_PUBLISH_DATA + [
+        "//ci:space-helm-release-images.json",
+        "//ci/scripts:run-space-bundle-builds.py",
+        "//docker:Dockerfile.api",
+        "//docker:Dockerfile.builder-bundle",
+        "//docker:Dockerfile.cluster-controller",
+        "//docker:Dockerfile.data-plane",
+        "//docker:Dockerfile.openshell-driver",
+        "//docker:Dockerfile.space-rollout-mng",
+        "//docker:Dockerfile.ui",
+        "//docker:Dockerfile.worker",
+        "//docker:build_git_sha",
+    ],
+    main = "main_ci_image_push_plan_test.py",
+    # These sources are shared with other //bazel targets; precompiling
+    # them here would generate the same .pyc from two actions.
+    precompile = "disabled",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+space_py_test(
+    name = "main_ci_image_publish_unit_test",
+    size = "small",
+    srcs = [
+        "main_ci_image_publish_test.py",
+        "oci_test_images.py",
+    ] + _MAIN_CI_IMAGE_PUBLISH_SRCS,
+    imports = ["."],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
 
 # `bazel run --config=release --config=release-opt
 # //bazel:main_ci_image_parity -- --legacy-dir <inventories>` compares the

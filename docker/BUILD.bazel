@@ -1,6 +1,6 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
@@ -614,6 +614,27 @@ filegroup(
             image = ":" + name,
             platform = None if name == "builder_bundle_image" else "linux/amd64",
         ),
+    )
+    for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+]
+
+# `bazel run` publishes an image: `//bazel:main_ci_image_publish` runs these
+# with `--repository <registry>/<repository>` and checks the remote digest.
+# The only tag is the stamped commit (`--config=release`); unstamped builds
+# carry `unstamped`, which the publisher refuses. Building a push target is
+# hermetic; running it is not, so it carries the functional-target tags.
+[
+    oci_push(
+        name = name + "_push",
+        image = ":" + name,
+        remote_tags = "//bazel:main_ci_image_tag",
+        tags = [
+            "external",
+            "no-cache",
+            "no-remote-exec",
+            "requires-network",
+        ],
+        visibility = ["//bazel:__pkg__"],
     )
     for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
 ]

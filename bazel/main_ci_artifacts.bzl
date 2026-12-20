@@ -17,3 +17,13 @@ MAIN_CI_BUNDLE_IMAGES = {
 
 # Features of that matrix with no Bazel OCI image. Empty: every one has one.
 MAIN_CI_NON_BAZEL_FEATURES = []
+
+# Registry repository each Main CI bundle image is published to, under the
+# registry host the publisher is given. Matches the legacy publisher's
+# `repository_name_for_feature` (`ci/space-helm-release-images.json`, else
+# `space/<feature>`); `//bazel:main_ci_image_push_plan_test` pins the two
+# against each other.
+MAIN_CI_BUNDLE_REPOSITORIES = {
+    feature: "space/" + feature
+    for feature in MAIN_CI_BUNDLE_IMAGES
+}
