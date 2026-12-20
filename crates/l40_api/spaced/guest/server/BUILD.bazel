@@ -55,15 +55,20 @@ space_rust_library(
         "//crates/l40_api/spaced/guest/port/forward:lib": "pplx_space_spaced_guest_port_forward",
         "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
     },
-    crate_features = [
-        "datadog",
-        "datadog-otel",
-        "default",
-        "loopback-diagnostic",
-        "otel",
-        "pplx-space-service-host",
-        "service-entrypoint",
-    ],
+    # Image context is narrower than the generated workspace union.
+    # keep
+    crate_features = select({
+        "//bazel/core:guest_context": ["service-entrypoint"],
+        "//conditions:default": [
+            "datadog",
+            "datadog-otel",
+            "default",
+            "loopback-diagnostic",
+            "otel",
+            "pplx-space-service-host",
+            "service-entrypoint",
+        ],
+    }),
     crate_name = "pplx_space_spaced_guest_server",
     crate_root = "src/lib.rs",
     edition = "2024",

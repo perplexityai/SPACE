@@ -628,16 +628,30 @@ def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_vis
             deps = _doc_test_deps(variant.get("deps") or []),
         )
 
-def space_rust_library(name, **kwargs):
+def space_rust_library(name, context_excluded_dep_prefixes = None, **kwargs):
     """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
     Args:
       name: Name of the library target.
+      context_excluded_dep_prefixes: Config settings to optional dependency
+        prefixes to omit on the main library only. Keep Gazelle's full list
+        available to the isolated feature and test variants.
       **kwargs: Additional attributes forwarded to `rust_library`.
     """
     _register_crate_sources()
     linted = _with_lint_config(kwargs)
     lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
+    if context_excluded_dep_prefixes:
+        lib_kwargs = dict(lib_kwargs)
+        for key in ["deps", "aliases"]:
+            if not lib_kwargs.get(key):
+                continue
+            if type(lib_kwargs[key]) != ("list" if key == "deps" else "dict"):
+                fail("context exclusions require non-configurable " + key)
+            choices = {"//conditions:default": lib_kwargs[key]}
+            for config, prefixes in context_excluded_dep_prefixes.items():
+                choices[config] = _with_isolated_feature_variant(linted, [], prefixes)[key]
+            lib_kwargs[key] = select(choices)
     _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs))
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(

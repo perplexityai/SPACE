@@ -22,15 +22,33 @@ space_rust_library(
         "src/traces/status_messages.rs",
         "src/warning_tap.rs",
     ],
-    crate_features = [
-        "datadog",
-        "datadog-otel",
-        "default",
-        "opentelemetry-otlp",
-        "otel",
-        "otlp-metrics",
-        "test-capture",
-    ],
+    context_excluded_dep_prefixes = {
+        "//bazel/core:guest_context": [
+            "@crates//:datadog-opentelemetry-",
+            "@crates//:http-",
+            "@crates//:opentelemetry-",
+            "@crates//:opentelemetry_sdk-",
+            "@crates//:tokio-",
+            "@crates//:tonic-",
+            "@crates//:tracing-opentelemetry-",
+        ],
+    },
+    # Image context is narrower than the generated workspace union.
+    # keep
+    crate_features = select({
+        "//bazel/core:guest_context": [],
+        "//conditions:default": [
+            "datadog",
+            "datadog-otel",
+            "default",
+            "opentelemetry-otlp",
+            "otel",
+            "otlp-metrics",
+        ],
+    }) + select({
+        "//bazel/core:workspace_test_features": ["test-capture"],
+        "//conditions:default": [],
+    }),
     crate_name = "pplx_space_observability",
     crate_root = "src/lib.rs",
     edition = "2024",

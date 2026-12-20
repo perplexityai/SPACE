@@ -54,13 +54,18 @@ space_rust_library(
         "//crates/l40_api/spaced/guest/file/watch:lib": "pplx_space_spaced_guest_file_watch",
         "//crates/l40_api/spaced/guest/rpc/status:lib": "pplx_space_spaced_guest_rpc_status",
     },
-    crate_features = [
-        "datadog",
-        "default",
-        "otel",
-        "pplx-space-service-host",
-        "telemetry",
-    ],
+    # Image context is narrower than the generated workspace union.
+    # keep
+    crate_features = select({
+        "//bazel/core:guest_context": ["telemetry"],
+        "//conditions:default": [
+            "datadog",
+            "default",
+            "otel",
+            "pplx-space-service-host",
+            "telemetry",
+        ],
+    }),
     crate_name = "pplx_space_spaced_guest_execution",
     crate_root = "src/lib.rs",
     edition = "2024",

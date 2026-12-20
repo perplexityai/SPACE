@@ -23,6 +23,8 @@ def release_policy(text):
 
 def violations(row, graph, policy):
     crate = row["crate"]
+    if crate in graph.get("forbidden_crates", []):
+        yield f"{row['label']} includes forbidden crate {crate}"
     for dep in row["deps"]:
         if dep in graph["allowed"] and crate not in graph["allowed"][dep]:
             yield f"{row['label']} directly depends on {dep}"
@@ -54,6 +56,11 @@ def check(graph, policy=None):
             raise AssertionError(f"expected {expected}, got {actual}")
 
     by_name = {row["crate"]: row for row in rows}
+    for crate in graph.get("forbidden_crates", []):
+        expect(
+            {"crate": crate, "label": "fixture", "deps": [], "features": []},
+            [f"fixture includes forbidden crate {crate}"],
+        )
     for dep in graph["allowed"]:
         row = next(row for row in rows if dep in row["deps"])
         expect(
