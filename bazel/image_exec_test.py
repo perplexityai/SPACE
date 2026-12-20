@@ -103,6 +103,38 @@ def probe(runtime: str, path: str, env: dict[str, str], *, seed=False):
         )
 
 
+def extract_seed(root, seed, debugfs, env):
+    result = subprocess.run(
+        [str(debugfs), "-R", "rdump / .", str(seed)],
+        cwd=root,
+        env=env,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=90,
+    )
+    # Rootless extraction cannot chown to the seed's numeric IDs. The
+    # invoking uid maps to root in the guest probe. debugfs can return zero
+    # on other extraction errors, so check every line before launching.
+    ownership = re.compile(
+        r"(?:dump_file|rdump): Operation not permitted while changing ownership of \./(?:/.+)?"
+    )
+    warnings = 0
+    errors = []
+    for line in result.stderr.splitlines():
+        if ownership.fullmatch(line):
+            warnings += 1
+        elif re.fullmatch(r"debugfs \d+\.\d+\.\d+ \(\d+-[A-Za-z]+-\d{4}\)", line):
+            print(line)
+        else:
+            errors.append(line)
+    print(f"Rootless ownership warnings: {warnings}")
+    if errors or result.returncode:
+        raise RuntimeError(
+            f"debugfs failed ({result.returncode}):\n" + "\n".join(errors)
+        )
+
+
 def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
     # The host container runtime needs user namespaces, not runner credentials.
     # Use a fresh rootless store. No cloud variables or registry auth inherited.
@@ -120,13 +152,7 @@ def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
     root = tmp / "seed"
     root.mkdir()
     start = time.monotonic()
-    subprocess.run(
-        [str(debugfs), "-R", "rdump / .", str(seed)],
-        cwd=root,
-        env=env,
-        check=True,
-        timeout=90,
-    )
+    extract_seed(root, seed, debugfs, env)
     print(f"Seed extraction: {time.monotonic() - start:.3f}s")
     loaded = {}
     for (image, path), scope in sorted(plan.items()):
@@ -139,7 +165,7 @@ def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
             # consulting a registry or mutating the host Docker daemon.
             start = time.monotonic()
             ref = subprocess.check_output(
-                ["podman", "pull", "--quiet", "oci:" + str(layouts[runtime])],
+                ["podman", "pull", "--quiet", "oci:" + str(layouts[image])],
                 env=env,
                 text=True,
                 timeout=180,
