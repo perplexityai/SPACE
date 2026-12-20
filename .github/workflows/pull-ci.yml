@@ -297,10 +297,16 @@ jobs:
           done
           if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ] && [ "${KIND_NEEDED}" != deferred ]; then
             if [ -n "${RECORD}" ] || [ "${all_top_cancelled}" = true ]; then
-              candidates="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
+              candidates="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&per_page=100" \
                 --jq ".workflow_runs[] | select(.id > ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
                   and any(.pull_requests[]; .number == ${PR_NUMBER} and .base.sha == \"${BASE_SHA}\")) | .id")"
               for candidate in ${candidates}; do
+                # A shadow job can fail or still be running after the required
+                # check passes. Look for that exact check across all job pages.
+                jobs="$(gh api --paginate --slurp "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100")"
+                if ! jq -e 'any(.[].jobs[]; .name == "space-pull-ci" and .conclusion == "success")' <<< "${jobs}" >/dev/null; then
+                  continue
+                fi
                 if [ -n "${RECORD}" ]; then
                   has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
                     --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"
@@ -308,8 +314,7 @@ jobs:
                     continue
                   fi
                   if [ "${KIND_NEEDED}" = true ]; then
-                    has_kind="$(gh api "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100" \
-                      --jq 'any(.jobs[]; (.name | startswith("kind_smoke /")) and .conclusion == "success")')"
+                    has_kind="$(jq 'any(.[].jobs[]; (.name | startswith("kind_smoke /")) and .conclusion == "success")' <<< "${jobs}")"
                     if [ "${has_kind}" != true ]; then
                       continue
                     fi
