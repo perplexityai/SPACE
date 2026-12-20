@@ -23,11 +23,23 @@
 # - symlink-target: compare symlink targets after resolving them, since `x`,
 #   `./x` and an absolute path to the same file name one target (100 worker
 #   differences); targets with `..` still compare as written;
-# - rust-elf-size: requires an integer percent (0–99). Only for listed
-#   stripped Rust placements with matching class, machine and interpreter,
+# - rust-elf-size: requires image, path, reason and integer percent (0–99).
+#   For scoped stripped Rust files with matching class, machine and interpreter,
 #   replace content hash equality with that two-sided per-file size limit.
 #   DT_NEEDED, scripts, modes and derived digests are judged separately.
 normalizations: []
+
+# These scopes remain checked after a linker difference is resolved.
+elf_scopes:
+  - image: [api, cluster-controller, data-plane, openshell-driver]
+    path: "/space/bin/space-{*-svc,cluster-controller,db-migrator,template-publish}"
+  - image: builder
+    path: "/bundle/space/bin/space-*"
+  - image: worker
+    path: "/opt/space/bin/space-{*-svc,buildmgr,db-migrator,nodectl,rtmgr,sbxmgr,tmplmgr,volmgr}"
+  - image: worker
+    path: "/opt/space/data/spaced/{spaced,spaced-svc}"
+
 differences:
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
     kind: "config"

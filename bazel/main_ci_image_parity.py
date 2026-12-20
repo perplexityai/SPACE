@@ -160,11 +160,11 @@ def load_differences(raw: Any, features: set[str], where: str) -> list[Entry]:
     if (
         not isinstance(raw, dict)
         or "differences" not in raw
-        or set(raw) - {"differences", "normalizations"}
+        or set(raw) - {"differences", "normalizations", "elf_scopes"}
     ):
         raise ValueError(
             f"{where}: expected a mapping with `differences` and optional"
-            " `normalizations`"
+            " `normalizations` and `elf_scopes`"
         )
     entries: list[Entry] = []
     for index, item in enumerate(raw["differences"] or []):
@@ -206,29 +206,68 @@ NORMALIZATIONS = {
 }
 
 
-def load_normalizations(raw: Any, where: str) -> dict[str, int | None]:
-    items = (raw or {}).get("normalizations") or []
-    rules = {}
-    for index, item in enumerate(items):
+def load_normalizations(raw: Any, where: str) -> frozenset[str]:
+    names = set()
+    for index, item in enumerate((raw or {}).get("normalizations") or []):
         at = f"{where}: normalizations[{index}]"
         if not isinstance(item, dict) or not {"rule", "reason"} <= set(item):
             raise ValueError(f"{at}: expected `rule` and `reason`")
-        if item["rule"] not in NORMALIZATIONS:
-            raise ValueError(f"{at}: unknown rule {item['rule']!r}")
-        reason = item["reason"]
+        name, reason = item["rule"], item["reason"]
+        if name not in NORMALIZATIONS:
+            raise ValueError(f"{at}: unknown rule {name!r}")
         if not isinstance(reason, str) or not reason.strip() or "\n" in reason.strip():
             raise ValueError(f"{at}: needs a one-line `reason`")
-        name = item["rule"]
         keys = {"rule", "reason"}
         if name == "rust-elf-size":
-            keys.add("percent")
+            keys.update({"image", "path", "percent"})
             pct = item.get("percent")
             if type(pct) is not int or not 0 <= pct < 100:
                 raise ValueError(f"{at}: percent must be an integer from 0 to 99")
-        if set(item) != keys or name in rules:
+            name += f" {item.get('image')} {item.get('path')} ±{pct}%"
+        if set(item) != keys or name in names:
             raise ValueError(f"{at}: unexpected keys or duplicate rule")
-        rules[name] = item.get("percent")
+        names.add(name)
+    return frozenset(names)
+
+
+def elf_rules(raw, images):
+    config = raw or {}
+    scopes = config.get("elf_scopes", [])
+    if not isinstance(scopes, list) or any(
+        not isinstance(s, dict) or set(s) != {"image", "path"} for s in scopes
+    ):
+        raise ValueError("elf_scopes must list image and path pairs")
+    rules = defaultdict(list)
+    sizes = [
+        r for r in config.get("normalizations") or [] if r["rule"] == "rust-elf-size"
+    ]
+    for item in scopes + sizes:
+        path = item["path"]
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise ValueError("expected an absolute ELF path glob")
+        for image in _as_list(item["image"], "image", "ELF"):
+            if image not in images:
+                raise ValueError(f"unknown ELF image {image}")
+            if "percent" in item and not rules[image]:
+                raise ValueError(f"no ELF scope for {image}")
+            rules[image].append((glob_to_regex(path), item.get("percent")))
     return rules
+
+
+def elf_paths(rules, files):
+    """Resolve scopes before tolerances so a size rule cannot grow the scope."""
+    paths = {}
+    for pattern, percent in rules:
+        matches = {
+            p for p, f in files.items() if f["type"] == "file" and pattern.fullmatch(p)
+        }
+        if not matches:
+            raise ValueError(f"ELF pattern matches no Bazel file: {pattern.pattern}")
+        for path in matches:
+            if percent is not None and (path not in paths or paths[path] is not None):
+                raise ValueError(f"outside ELF scope or overlapping size rules: {path}")
+            paths[path] = percent
+    return paths
 
 
 def _compare_payload(
@@ -236,10 +275,11 @@ def _compare_payload(
     path: str,
     old: dict[str, Any],
     new: dict[str, Any],
-    percent: int | None,
+    elf: Mapping[str, int | None],
 ) -> list[Difference]:
     diffs = []
-    if path in oci_inventory.RUST_PLACEMENTS.get(image, ()) and "elf" in old:
+    if path in elf and "elf" in old:
+        percent = elf[path]
         left, right = old.get("elf") or {}, new.get("elf") or {}
         if not all(key in left and key in right for key in ELF_FIELDS):
             # A partial record is malformed, not a pre-ELF inventory.
@@ -274,9 +314,9 @@ def compare(
     image: str,
     legacy: dict[str, Any],
     bazel: dict[str, Any],
-    normalizations: Mapping[str, int | None] | None = None,
+    normalizations: frozenset[str] = frozenset(),
+    elf: Mapping[str, int | None] | None = None,
 ) -> list[Difference]:
-    normalizations = normalizations or {}
     diffs: list[Difference] = []
     legacy_config, bazel_config = legacy["config"], bazel["config"]
     for key in sorted((set(legacy_config) | set(bazel_config)) - {"Env", "Labels"}):
@@ -334,11 +374,7 @@ def compare(
                     )
                 )
         if old["type"] == new["type"] == "file":
-            diffs.extend(
-                _compare_payload(
-                    image, path, old, new, normalizations.get("rust-elf-size")
-                )
-            )
+            diffs.extend(_compare_payload(image, path, old, new, elf or {}))
     return diffs
 
 
@@ -393,18 +429,12 @@ def render_report(
     skipped: list[str],
     legacy_commit: str,
     bazel_commit: str,
-    normalizations: Mapping[str, int | None] | None = None,
+    normalizations: frozenset[str] = frozenset(),
     gated: bool = True,
     source_commit: str = "",
     skipped_elf: tuple[str, ...] = (),
 ) -> str:
-    rules = (
-        ", ".join(
-            f"`{name}`" + (f" (±{value}%)" if value is not None else "")
-            for name, value in sorted((normalizations or {}).items())
-        )
-        or "none"
-    )
+    rules = ", ".join(f"`{name}`" for name in sorted(normalizations)) or "none"
     lines = ["## Main CI image parity", ""]
     if skipped_elf:
         lines += [
@@ -569,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     raw = yaml.safe_load(differences_path.read_text(encoding="utf-8"))
     entries = load_differences(raw, set(images), str(args.differences))
     normalizations = load_normalizations(raw, str(args.differences))
+    scopes = elf_rules(raw, set(images))
     if args.validate_only:
         print(
             f"{len(entries)} difference entries for {len(images)} images are well formed"
@@ -596,9 +627,10 @@ def main(argv: list[str] | None = None) -> int:
             (args.bazel_inventory_dir / f"{feature}.json").write_text(
                 json.dumps(bazel, indent=1, sort_keys=True) + "\n"
             )
-        results[feature] = compare(feature, legacy, bazel, normalizations)
-        for path in oci_inventory.RUST_PLACEMENTS.get(feature, ()):
-            if path not in legacy["files"] or path not in bazel["files"]:
+        scoped = elf_paths(scopes[feature], bazel["files"])
+        results[feature] = compare(feature, legacy, bazel, normalizations, scoped)
+        for path in scoped:
+            if path not in legacy["files"]:
                 continue
             if "elf" in legacy["files"][path]:
                 compared_elf.add((feature, path))

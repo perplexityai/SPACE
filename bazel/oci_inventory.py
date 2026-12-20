@@ -65,49 +65,6 @@ _HASH_CHUNK = 1024 * 1024
 DPKG_STATUS = "/var/lib/dpkg/status"
 DPKG_STATUS_DIR = "/var/lib/dpkg/status.d/"
 
-# Only actual Rust payloads. Scripts, tools and digest-addressed copies in
-# these same images must not inherit the binary size comparison rule.
-RUST_PLACEMENTS = {
-    "api": {
-        "/space/bin/space-" + name
-        for name in ("api-svc", "db-migrator", "template-publish")
-    },
-    "builder": {
-        "/bundle/space/bin/space-" + name
-        for name in ("buildmgr", "db-migrator", "tmplmgr")
-    },
-    "cluster-controller": {"/space/bin/space-cluster-controller"},
-    "data-plane": {"/space/bin/space-data-plane-svc"},
-    "openshell-driver": {"/space/bin/space-openshell-driver-svc"},
-    "worker": {
-        "/opt/space/bin/space-" + name
-        for name in [
-            "buildmgr",
-            "buildmgr-svc",
-            "credmgr-svc",
-            "db-migrator",
-            "internal-api-svc",
-            "netgtw-svc",
-            "node-api-svc",
-            "nodectl",
-            "nodectl-svc",
-            "nodemgr-svc",
-            "rtmgr",
-            "rtmgr-svc",
-            "runtime-supervisor-svc",
-            "sbxmgr",
-            "sbxmgr-svc",
-            "spaced-host-svc",
-            "tmplmgr",
-            "tmplmgr-svc",
-            "volmgr",
-            "volmgr-svc",
-        ]
-    }
-    | {"/opt/space/data/spaced/spaced", "/opt/space/data/spaced/spaced-svc"},
-}
-_RUST_PATHS = set().union(*RUST_PLACEMENTS.values())
-
 
 def elf_facts(data: bytes) -> dict[str, Any]:
     """Read Linux ELF64 little-endian executable metadata, never run the file."""
@@ -325,30 +282,25 @@ def _hash_layer_files(
                 raise ValueError(f"cannot read {member.name} from {layer_path}")
             digest = hashlib.sha256()
             keep = [entry.path for entry in entries if _is_dpkg_status(entry.path)]
-            payloads = [entry.path for entry in entries if entry.path in _RUST_PATHS]
-            if keep or payloads:
-                data = extracted.read()
-                if payloads:
-                    try:
-                        facts = elf_facts(data)
-                    except ValueError as exc:
-                        raise ValueError(f"{payloads[0]}: {exc}") from exc
-                    for path in payloads:
-                        binaries[path] = facts
+            prefix = extracted.read(4)
+            if prefix == b"\x7fELF":
+                data = prefix + extracted.read()
+                try:
+                    facts = elf_facts(data)
+                except ValueError as exc:
+                    facts = {"error": str(exc)}
+                for entry in entries:
+                    binaries[entry.path] = facts
+                digest.update(data)
+            elif keep or (commit_bytes and member.size <= COMMIT_NORMALISE_MAX_BYTES):
+                data = prefix + extracted.read()
                 for path in keep:
                     dpkg[path] = data
-                if (
-                    not payloads
-                    and commit_bytes
-                    and member.size <= COMMIT_NORMALISE_MAX_BYTES
-                ):
+                if commit_bytes and member.size <= COMMIT_NORMALISE_MAX_BYTES:
                     data = data.replace(commit_bytes, COMMIT_PLACEHOLDER.encode())
                 digest.update(data)
-            elif commit_bytes and member.size <= COMMIT_NORMALISE_MAX_BYTES:
-                digest.update(
-                    extracted.read().replace(commit_bytes, COMMIT_PLACEHOLDER.encode())
-                )
             else:
+                digest.update(prefix)
                 while chunk := extracted.read(_HASH_CHUNK):
                     digest.update(chunk)
             for entry in entries:

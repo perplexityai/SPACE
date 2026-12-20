@@ -41,19 +41,8 @@ def executable() -> bytes:
     for index, (kind, start, size) in enumerate(
         [(1, 0, 1000), (3, 240, 7), (2, 256, 80)]
     ):
-        struct.pack_into(
-            "<IIQQQQQQ",
-            data,
-            64 + 56 * index,
-            kind,
-            4,
-            start,
-            4096 + start,
-            0,
-            size,
-            size,
-            1,
-        )
+        header = (kind, 4, start, 4096 + start, 0, size, size, 1)
+        struct.pack_into("<IIQQQQQQ", data, 64 + 56 * index, *header)
     data[240:247] = b"/ld.so\0"
     for index, (tag, value) in enumerate(
         [(1, 5), (1, 0), (5, 4096 + 352), (10, 10), (0, 0)]
@@ -103,24 +92,17 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(files["/usr/bin/tool-hard"]["sha256"], tool["sha256"])
 
     def test_elf_inventory_across_formats(self) -> None:
-        path = "/space/bin/space-api-svc"
+        path = "/arbitrary/payload"
         data = executable()
-        layer = _layer([_member(path[1:], data=data)])
+        layer = _layer([_member(path[1:], data=data), _member("bad", data=data[:50])])
         for archive in (True, False):
-            files = self.inventory(str(archive), layers=[layer], archive=archive)[
-                "files"
-            ]
-            self.assertEqual(
-                files[path]["elf"],
-                {
-                    "class": 64,
-                    "machine": 62,
-                    "interpreter": "/ld.so",
-                    "needed": ["a.so", "z.so"],
-                    "debug": [],
-                    "symtab": False,
-                },
-            )
+            inv = self.inventory(str(archive), layers=[layer], archive=archive)
+            self.assertIn("error", inv["files"]["/bad"]["elf"])
+            facts = inv["files"][path]["elf"]
+            self.assertEqual(facts["needed"], ["a.so", "z.so"])
+            self.assertEqual(facts["interpreter"], "/ld.so")
+            self.assertEqual((facts["class"], facts["machine"]), (64, 62))
+            self.assertFalse(facts["debug"] or facts["symtab"])
         debug = bytearray(data)
         struct.pack_into("<II", debug, 640, 11, 2)
         facts = oci_inventory.elf_facts(debug)
@@ -145,27 +127,34 @@ class InventoryTests(unittest.TestCase):
             "sha256": "old",
             "elf": oci_inventory.elf_facts(executable()),
         }
-        rule = parity.load_normalizations(
-            {
-                "normalizations": [
-                    {"rule": "rust-elf-size", "percent": 10, "reason": "fixture"}
-                ]
-            },
-            "test",
-        )
+        path = "/space/bin/space-api-svc"
+        scope = {"image": "api", "path": "/space/bin/space-*"}
+        limit = dict(scope, rule="rust-elf-size", percent=10, reason="fixture")
+        raw = {"elf_scopes": [scope], "normalizations": [limit]}
+        parity.load_normalizations(raw, "test")
+        scopes = parity.elf_rules(raw, {"api"})
+        files = {path: record, "/other": record}
+        rule = parity.elf_paths(scopes["api"], files)
+        self.assertEqual(rule, {path: 10})
+        self.assertEqual(parity.elf_paths(scopes["worker"], files), {})
+        for override in (dict(limit, path="/other"), dict(limit, path=path)):
+            raw["normalizations"] = [limit, override]
+            with self.assertRaises(ValueError):
+                parity.elf_paths(parity.elf_rules(raw, {"api"})["api"], files)
+        with self.assertRaises(ValueError):
+            parity.elf_paths(scopes["api"], {})
 
-        def kinds(new, image="api", path="/space/bin/space-api-svc", rules=rule):
-            old_image = {"config": {}, "files": {path: record}}
-            new_image = {"config": {}, "files": {path: new}}
-            return [d.kind for d in parity.compare(image, old_image, new_image, rules)]
+        def kinds(new, target=path, rules=rule):
+            old_image = {"config": {}, "files": {target: record}}
+            new_image = {"config": {}, "files": {target: new}}
+            return [
+                d.kind for d in parity.compare("api", old_image, new_image, elf=rules)
+            ]
 
         changed = dict(record, sha256="new")
         self.assertEqual(kinds(changed, rules={}), ["content"])
-        self.assertEqual(
-            kinds(dict(changed, size=1051), rules={"rust-elf-size": 5}), ["elf-size"]
-        )
-        self.assertEqual(kinds(changed, image="worker"), ["content"])
-        self.assertEqual(kinds(changed, path="/space/bin/other"), ["content"])
+        self.assertEqual(kinds(dict(changed, size=1051), rules={path: 5}), ["elf-size"])
+        self.assertEqual(kinds(changed, "/other"), ["content"])
         for size in (900, 1100):
             self.assertEqual(kinds(dict(changed, size=size)), [])
         for size in (899, 1101):
@@ -436,6 +425,7 @@ class ParityTests(unittest.TestCase):
         )
         legacy = oci_inventory.inventory(self.bazel_layout)
         rule = """\
+            elf_scopes: [{image: api, path: /space/bin/space-*}]
             differences:
               - image: api
                 kind: elf-needed
