@@ -15,12 +15,23 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use super::error::PublicApiError;
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the Postgres store is not wired into the service yet"
+    )
+)]
+mod postgres;
 use crate::{
     federated_identity::FederatedOwner,
     middleware::auth::{AuthFederatedOwner, AuthOrg, AuthUser},
     public_operations::HttpOperationMethod,
     routes::{AppState, mirror},
 };
+#[cfg(test)]
+use postgres::PostgresVolumeStore;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CreateVolumeRequest {
