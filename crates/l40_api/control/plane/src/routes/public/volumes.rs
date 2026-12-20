@@ -148,16 +148,18 @@ pub trait VolumeStore: Send + Sync {
     /// Create the volume and record the request under the effective
     /// organization, method, path and idempotency key, as one atomic step.
     /// For a request with an asserted owner, the route has already made the
-    /// key that owner's own. Within 24 hours of the create, a call with the
-    /// same key and request fingerprint must return the first record as
-    /// stored, also when the client never received the first response. The
-    /// reply comes from the record of the first request and does not read the
-    /// volume, so it is the same when the volume no longer exists. In that
-    /// time, the same key with another fingerprint must return an idempotency
-    /// conflict. Tenant attribution is not part of the key. A store that
-    /// replicas share must hold this across replicas and restarts. The
-    /// in-memory test store holds it within one process: it keeps only the
-    /// record, and a key replays there for as long as the store lives.
+    /// key that owner's own, so the same key from another owner is another
+    /// request. Within 24 hours of the volume's `created_at`, a call of the
+    /// same organization with the same key and request fingerprint must
+    /// return the first record as stored, also when the client never received
+    /// the first response. The reply comes from the record of the first
+    /// request and does not read the volume, so it is the same when the
+    /// volume no longer exists. In that time, the same key with another
+    /// fingerprint must return an idempotency conflict. Tenant attribution is
+    /// not part of the key. A store that replicas share must hold this across
+    /// replicas and restarts. The in-memory test store holds it within one
+    /// process: it keeps only the record, and a key replays there for as long
+    /// as the store lives.
     ///
     /// The handler builds the response from four fields of the record: `id`,
     /// `created_by`, `limit_mib` and `created_at`. The other five fields are
