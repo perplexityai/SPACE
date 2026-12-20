@@ -323,13 +323,17 @@ impl FakeDrive {
 impl DriveBackend for FakeDrive {
     fn prepare(&mut self) -> Result<Attachment, DriveError> {
         let mut device = lock(&self.device);
-        let node = device.node.try_clone().map_err(DriveError::Io)?;
+        // The node is opened only where a pin is taken. With an endpoint
+        // pinned, a backend without a fault has no call here that can fail.
         if !device.present && (self.pin.is_none() || self.fault == Fault::PrepareNeedsThePath) {
-            self.pin = (self.fault == Fault::FailedPreparePins).then_some(node);
+            self.pin = None;
+            if self.fault == Fault::FailedPreparePins {
+                self.pin = Some(device.node.try_clone().map_err(DriveError::Io)?);
+            }
             return Err(DriveError::Missing);
         }
         if self.pin.is_none() || self.fault == Fault::PrepareFollowsSwap {
-            self.pin = Some(node);
+            self.pin = Some(device.node.try_clone().map_err(DriveError::Io)?);
         } else if self.fault == Fault::PrepareRepins {
             self.pin = Some(UnixStream::pair().map_err(DriveError::Io)?.0.into());
         }
