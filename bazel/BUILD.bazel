@@ -679,7 +679,7 @@ test_suite(
     ] + [
         "//bazel/seed:seed_rootfs_image_test",
         "//docker:worker_runtime_base_test",
-        "//shim:shim_elf_test",
+        "//shim/tests:shim_elf_test",
     ],
 )
 

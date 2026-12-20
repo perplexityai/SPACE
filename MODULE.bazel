@@ -5,6 +5,7 @@ module(
 )
 
 bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "bazel_lib", version = "3.7.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "gazelle", version = "0.53.0")
 bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
@@ -17,7 +18,6 @@ bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
 bazel_dep(name = "aspect_rules_js", version = "3.6.1", dev_dependency = True)
 bazel_dep(name = "aspect_rules_ts", version = "3.10.1", dev_dependency = True)
-bazel_dep(name = "bazel_lib", version = "3.7.0", dev_dependency = True)
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.1", dev_dependency = True)
 bazel_dep(name = "container_structure_test", version = "1.22.1", dev_dependency = True)
 bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1", dev_dependency = True)
@@ -557,24 +557,13 @@ go_sdk.nogo(
     nogo = "@rules_go//:tools_nogo",
 )
 
-go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//shim:go.mod")
-
-# rules_helm transitively pulls google.golang.org/protobuf v1.36.12-0... (which
-# embeds PreRelease = "devel" in protoc-gen-go headers). Pin to shim/go.mod's
-# release tag v1.36.11 so go_proto_library output matches checked-in .pb.go files.
-go_deps.archive_override(
-    path = "google.golang.org/protobuf",
-    sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8",
-    strip_prefix = "protobuf-go-1.36.11",
-    urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"],
-)
 go_deps.module(
     path = "google.golang.org/grpc/cmd/protoc-gen-go-grpc",
     sum = "h1:/WILD1UcXj/ujCxgoL/DvRgt2CP3txG8+FwkUbb9110=",
     version = "v1.6.1",
 )
-go_deps.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 use_repo(
     go_deps,
     "com_github_containerd_cgroups_v3",
@@ -602,6 +591,21 @@ use_repo(
     "org_golang_google_protobuf",
     "org_golang_x_sys",
 )
+
+# Root-module-only go_deps overrides and Gazelle defaults must live on a
+# dev_dependency extension so non-root Bzlmod consumers can resolve @space//shim.
+go_deps_dev = use_extension("@gazelle//:extensions.bzl", "go_deps", dev_dependency = True)
+
+# rules_helm transitively pulls google.golang.org/protobuf v1.36.12-0... (which
+# embeds PreRelease = "devel" in protoc-gen-go headers). Pin to shim/go.mod's
+# release tag v1.36.11 so go_proto_library output matches checked-in .pb.go files.
+go_deps_dev.archive_override(
+    path = "google.golang.org/protobuf",
+    sha256 = "517b935001f3d43640489cd1aab531a3ed5927fb34379fa6cb1c1a514e9cb8e8",
+    strip_prefix = "protobuf-go-1.36.11",
+    urls = ["https://github.com/protocolbuffers/protobuf-go/archive/refs/tags/v1.36.11.tar.gz"],
+)
+go_deps_dev.gazelle_default_attributes(directives = ["gazelle:proto disable_global"])
 
 # Register windows_x86_64 after @platforms//host so cross-compiling Windows test
 # targets resolves @bazel_tools//tools/test:default_test_toolchain_type without
