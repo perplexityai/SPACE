@@ -116,7 +116,7 @@ and Bazel CI workflows in SPACE.
 - **Local git hooks (`lefthook.yaml`)**: Install hooks with `lefthook install`.
   `pre-commit` auto-fixes `buildifier` and `rustfmt` (`stage_fixed: true`) and
   checks shell syntax (`bash -n`), while `pre-push` runs Gazelle drift,
-  `repo_structure_test`, and Rust/Go static checks. `Bazel shadow lint` enforces
+  `repo_structure_test`, and Rust/Go static checks. `Bazel lint` enforces
   zero drift in CI (`lefthook validate` and
   `lefthook run pre-commit --all-files --command buildifier --command shell-syntax`).
 - **Module upgrades**: When upgrading Bazel, rulesets, or BCR modules, drop
@@ -125,7 +125,7 @@ and Bazel CI workflows in SPACE.
 ## CI Performance and Cache-Correctness Rules
 
 - **Opt out of monolithic `repo-cache` on lightweight/static lanes**: Do not
-  attach the ~4 GB `bazel-repo-contents-cache` archive to every shadow workflow.
+  attach the ~4 GB `bazel-repo-contents-cache` archive to every Bazel workflow.
   Pass `repo-cache: "false"` to `./.github/actions/setup-buildbuddy` on static,
   vetting, and RBE-only lanes where downloading and restoring the tarball on
   4-core runners costs more than fetching needed repo rules; keep `repo-cache`

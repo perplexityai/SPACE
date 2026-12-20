@@ -1,19 +1,20 @@
-name: Bazel Shadow CI
+name: Bazel CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
+    secrets:
+      BB_RW_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
+# The event is in the group so that a manual run never queues behind, or
+# displaces, the call a required check is waiting on for the same commit.
 concurrency:
-  group: bazel-shadow-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -21,7 +22,7 @@ env:
 
 jobs:
   bazel:
-    name: Bazel shadow build and test
+    name: Bazel build and test
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 60
     outputs:
@@ -87,8 +88,8 @@ jobs:
           name: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-guest-tests/
           retention-days: 1
-      # The docs preview the legacy Documentation site job retains, as the tar
-      # //docs:site builds.
+      # The private docs preview, as the tar //docs:site builds. Nothing in
+      # this repository downloads it; it is kept for a day for reviewers.
       - name: Retain private preview assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -106,7 +107,7 @@ jobs:
           if-no-files-found: ignore
 
   lint:
-    name: Bazel shadow lint (Gazelle, Buildifier, gofmt & migrations)
+    name: Bazel lint (Gazelle, Buildifier, gofmt & migrations)
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 30
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
@@ -227,16 +228,13 @@ jobs:
             "$LEFTHOOK_BIN" run pre-push --no-auto-install --no-tty --all-files --command migration-guards
 
   windows-guest:
-    name: Bazel shadow Windows guest tests
+    name: Bazel Windows guest tests
     needs: bazel
     # Runs whenever the binaries were uploaded, including when a later step of
     # the build and test job failed.
     if: ${{ !cancelled() && needs.bazel.outputs.windows_guest_tests_uploaded == 'true' }}
     runs-on: windows-2025
     timeout-minutes: 15
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # Windows guest parity; make it required once Bazel replaces the legacy CI
-    # job.
     steps:
       - name: Download cross-compiled Windows guest test binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

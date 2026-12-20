@@ -68,7 +68,6 @@ _SH_TEST_DATA = {
     ],
     "test-check-needed.sh": [
         "check-needed.sh",
-        "//:.github/workflows/common-ci.yml",
         "//:.github/workflows/pull-ci.yml",
         "//ci:check_scopes",
     ],

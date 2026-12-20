@@ -2,7 +2,12 @@
 # Develop the SPACE CI pipeline
 
 GitHub Actions workflows live in `.github/workflows/`; shared runners live in
-`ci/scripts/`. Cargo artifacts remain separately cached through sccache.
+`ci/scripts/`. Pull CI, the merge queue and Main CI build and test through the
+Bazel lanes they call (`bazel-ci.yml`, `bazel-host-tests-ci.yml`,
+`bazel-rust-static-ci.yml` and the other `bazel-*-ci.yml` workflows). The
+Rust, Python and shell test runners described below
+(`ci/scripts/run-rust-checks.sh`, `run-python-tests.sh`, `run-shell-tests.sh`)
+no longer run in any workflow; they remain for local use.
 
 GitHub Actions jobs get the same kind of image through `ci/scripts/ci-image.sh`.
 Its tag hashes `ci/Dockerfile.ci`, `rust-toolchain.toml`, and
