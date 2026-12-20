@@ -101,6 +101,9 @@ pre-push:
         Repository structure check failed.
         Run `bazel test //bazel:repo_structure_test` (or `cargo arch`) to inspect violations.
 
+    archcheck-base:
+      run: bash bazel/archcheck_base.sh
+
     migration-guards:
       only:
         - run: |
