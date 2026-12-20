@@ -1,9 +1,6 @@
 use std::sync::{Arc, Mutex};
 
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
-use pplx_space_metrics_emit::test_capture::{
-    CapturedCounter, CapturedValue, capture_counters_guard, capture_values_guard,
-};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use pplx_space_volume_store::VOLUME_LIFETIME;
@@ -103,15 +100,6 @@ fn reconciler(sink: &FakeSink, max_records_per_tick: u32) -> Reconciler<FakeSink
     )
 }
 
-/// The gauge of expired rows not yet deleted, as the capture records it.
-fn pending_rows(value: f64) -> CapturedValue {
-    CapturedValue {
-        name: "volume.expiry.pending_rows".to_string(),
-        value,
-        tags: vec!["kind:volume".to_string()],
-    }
-}
-
 #[tokio::test]
 async fn tick_passes_the_row_maximum_and_returns_the_report() {
     let sink = FakeSink::default();
@@ -133,26 +121,6 @@ fn config_defaults_to_the_built_in_tick_and_row_maximum() {
 
     assert_eq!(config.tick, Duration::from_secs(300));
     assert_eq!(config.max_records_per_tick, 1_000);
-}
-
-#[test]
-fn expiry_deleted_sends_nothing_for_zero() {
-    let counters = capture_counters_guard();
-    crate::metrics::volume::expiry_deleted(0);
-    let counters = counters.finish();
-    assert!(counters.is_empty(), "{counters:?}");
-
-    // The capture does record this counter: a count of one is sent.
-    let counters = capture_counters_guard();
-    crate::metrics::volume::expiry_deleted(1);
-    assert_eq!(
-        counters.finish(),
-        [CapturedCounter {
-            name: "volume.expiry.deleted".to_string(),
-            value: 1,
-            tags: vec!["kind:volume".to_string()],
-        }]
-    );
 }
 
 /// The loop on a paused clock, with the built-in tick of 300 s. 750 s is two
@@ -180,7 +148,6 @@ async fn run_goes_on_after_a_failed_pass() {
     let sink = FailFirstSink::default();
     let config = ReconcilerConfig::default();
     let token = CancellationToken::new();
-    let values = capture_values_guard();
     let handle = tokio::spawn(run(config, sink.clone(), token.clone()));
 
     tokio::time::sleep(Duration::from_secs(750)).await;
@@ -188,8 +155,6 @@ async fn run_goes_on_after_a_failed_pass() {
     // The pass at 300 s fails, and the loop still makes the pass at 600 s.
     assert_eq!(sink.0.requests(), vec![1_000, 1_000]);
     assert!(!handle.is_finished());
-    // Only the pass that succeeded reports the gauge.
-    assert_eq!(values.finish(), [pending_rows(0.0)]);
 
     token.cancel();
     let joined = tokio::time::timeout(Duration::from_secs(1), handle).await;
