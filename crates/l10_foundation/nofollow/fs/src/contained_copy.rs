@@ -137,11 +137,27 @@ pub fn stage_disk_file_contained(
 /// I/O by the caller.
 ///
 /// A symlink below `root`, a `..`, and a path not beneath `root` are
-/// [`ContainedCopyError::Escape`]. Anything else is [`ContainedCopyError::Io`]
-/// with the OS error: a missing file, or a `root` whose own last component is
-/// a symlink, however it is spelled (the open of `root` asks for a directory
-/// and fails).
+/// [`ContainedCopyError::Escape`]. So is a `root` or a `path` that is not
+/// absolute, before anything is opened: a relative pair that matches would
+/// otherwise be opened from the working directory. Anything else is
+/// [`ContainedCopyError::Io`] with the OS error: a missing file, or a `root`
+/// whose own last component is a symlink, however it is spelled (the open of
+/// `root` asks for a directory and fails).
 pub fn open_contained(root: &Path, path: &Path) -> Result<File, ContainedCopyError> {
+    if !root.is_absolute() || !path.is_absolute() {
+        return Err(ContainedCopyError::escape(
+            root,
+            path,
+            "the root and the path must be absolute",
+        ));
+    }
+    open_beneath(root, path)
+}
+
+/// [`open_contained`] without its refusal of a `root` or a `path` that is not
+/// absolute. The copy opens its source with this, so it takes the roots and
+/// paths it took before.
+fn open_beneath(root: &Path, path: &Path) -> Result<File, ContainedCopyError> {
     let (dir, name) = resolve_parent(root, path)?;
     let fd = openat(
         &dir,
@@ -191,7 +207,7 @@ fn stage_contained(
     dst: &Path,
     refuse_empty: bool,
 ) -> Result<File, ContainedCopyError> {
-    let src_file = open_contained(root, src)?;
+    let src_file = open_beneath(root, src)?;
     let src_meta = require_single_link_regular_file(root, src, &src_file)?;
     if refuse_empty && src_meta.len() == 0 {
         return Err(ContainedCopyError::escape(

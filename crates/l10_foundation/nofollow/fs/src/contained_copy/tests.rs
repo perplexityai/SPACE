@@ -596,6 +596,63 @@ fn open_rejects_a_relative_path() {
     );
 }
 
+/// `path` as the working directory names it: up to `/`, then down.
+fn relative(path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap();
+    let up = cwd
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)));
+    let up: PathBuf = up.map(|_| "..").collect();
+    up.join(path.strip_prefix("/").unwrap())
+}
+
+/// A relative root and a relative path that starts with it pass the prefix
+/// check, and the OS would open them from the working directory.
+#[test]
+fn open_rejects_a_root_or_a_path_that_is_not_absolute() {
+    let (_tmp, root, _outside) = open_fixture();
+    let path = root.join("work/deep/disk");
+    let (relative_root, relative_path) = (relative(&root), relative(&path));
+    assert_eq!(inode_at(&relative_path), inode_at(&path));
+
+    let mut wrong = Vec::new();
+    for (what, root, path) in [
+        (
+            "a relative pair that matches",
+            &relative_root,
+            &relative_path,
+        ),
+        ("a relative root", &relative_root, &path),
+        ("a relative path", &root, &relative_path),
+    ] {
+        match open_contained(root, path) {
+            Err(ContainedCopyError::Escape { detail, .. }) if detail.contains("absolute") => {}
+            other => wrong.push(format!("{what}: {other:?}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "must be refused as not absolute:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The callers of the copy pass absolute names. What the copy does with a
+/// relative pair that matches is pinned here: changing it is its own decision.
+#[test]
+fn a_copy_takes_a_relative_root_and_path_that_match() {
+    let (_tmp, root) = setup();
+    std::fs::write(root.join("staging/cow.luks"), b"sealed-bytes").unwrap();
+    let root_from_here = relative(&root);
+    let src = root_from_here.join("staging/cow.luks");
+
+    stage_file_contained(&root_from_here, &src, &root_from_here.join("work/file")).unwrap();
+    stage_disk_file_contained(&root_from_here, &src, &root_from_here.join("work/disk")).unwrap();
+    for copy in ["work/file", "work/disk"] {
+        assert_eq!(std::fs::read(root.join(copy)).unwrap(), b"sealed-bytes");
+    }
+}
+
 #[test]
 fn open_reports_a_missing_file_or_directory_as_not_found() {
     let (_tmp, root, _outside) = open_fixture();
