@@ -126,6 +126,9 @@ pub fn stage_disk_file_contained(
 /// it. Symlinks above `root` are followed, and `root` is opened again on every
 /// call, so the result is what the path names now. `..` is refused; `.`
 /// components and repeated or trailing slashes are dropped before the walk.
+/// They are dropped from `root` too before it is opened: after `root/` or
+/// `root/.` the OS would follow a symlink at `root`. A `..` in `root` is left
+/// to the OS, as a link above `root` is, and `path` must spell it the same.
 ///
 /// The last component may be any file type and is opened `O_NONBLOCK`, so a
 /// FIFO there cannot block the open: check the type on the returned
@@ -136,7 +139,8 @@ pub fn stage_disk_file_contained(
 /// A symlink below `root`, a `..`, and a path not beneath `root` are
 /// [`ContainedCopyError::Escape`]. Anything else is [`ContainedCopyError::Io`]
 /// with the OS error: a missing file, or a `root` whose own last component is
-/// a symlink (the open of `root` asks for a directory and fails).
+/// a symlink, however it is spelled (the open of `root` asks for a directory
+/// and fails).
 pub fn open_contained(root: &Path, path: &Path) -> Result<File, ContainedCopyError> {
     let (dir, name) = resolve_parent(root, path)?;
     let fd = openat(
@@ -300,7 +304,10 @@ fn resolve_parent(root: &Path, path: &Path) -> Result<(OwnedFd, OsString), Conta
     };
 
     let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut dir = open(root, dir_flags, Mode::empty())
+    // A trailing separator or `.` makes the OS follow a symlink at the root's
+    // last name whatever the flags ask; the root's components have neither.
+    let root_dir: PathBuf = root.components().collect();
+    let mut dir = open(root_dir.as_path(), dir_flags, Mode::empty())
         .map_err(|errno| ContainedCopyError::io("open", root, errno.into()))?;
     let mut walked = root.to_path_buf();
     for name in dirs {

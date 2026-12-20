@@ -460,6 +460,95 @@ fn open_fails_on_a_root_that_is_a_symlink_but_follows_links_above_it() {
     }
 }
 
+/// `root` with `tail` added to its text.
+fn spelled(root: &Path, tail: &str) -> PathBuf {
+    let mut text = root.as_os_str().to_os_string();
+    text.push(tail);
+    PathBuf::from(text)
+}
+
+/// After a trailing separator or `.` the OS follows a link at the name before
+/// it, whatever the open flags ask. The root is opened without them, so the
+/// open and the copy fail at the root as they do for the bare name.
+#[test]
+fn a_symlinked_root_fails_the_open_however_it_is_spelled() {
+    let (tmp, root, _outside) = open_fixture();
+    let link = tmp.path().join("link");
+    symlink(&root, &link).unwrap();
+
+    let mut wrong = Vec::new();
+    for tail in ["/", "/.", "//"] {
+        let link = spelled(&link, tail);
+        let path = link.join("work/deep/disk");
+        let copy = link.join("work/copy");
+        for (call, result) in [
+            ("open", open_contained(&link, &path)),
+            ("copy", stage_file_contained(&link, &path, &copy)),
+            ("disk copy", stage_disk_file_contained(&link, &path, &copy)),
+        ] {
+            match result {
+                Err(ContainedCopyError::Io {
+                    op: "open",
+                    path: at,
+                    source,
+                }) if at == link
+                    && (matches!(source.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+                        || !cfg!(target_os = "linux")) => {}
+                other => wrong.push(format!("{call}, root ending in {tail:?}: {other:?}")),
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a symlinked root must fail the open of the root:\n{}",
+        wrong.join("\n")
+    );
+    assert!(!root.join("work/copy").exists());
+}
+
+#[test]
+fn a_root_that_is_a_directory_opens_however_it_is_spelled() {
+    let (_tmp, root, _outside) = open_fixture();
+    let inside = inode_at(&root.join("work/deep/disk"));
+
+    for tail in ["/", "/.", "//"] {
+        let root = spelled(&root, tail);
+        let file = open_contained(&root, &root.join("work/deep/disk")).unwrap();
+        assert_eq!(inode(&file), inside, "{tail}");
+    }
+}
+
+#[test]
+fn the_filesystem_root_is_a_root() {
+    let (_tmp, root, _outside) = open_fixture();
+    // The walk starts at `/`, so no name on the way down may be a link.
+    let path = root.canonicalize().unwrap().join("work/deep/disk");
+
+    for slash in ["/", "//", "/."] {
+        let file = open_contained(Path::new(slash), &path).unwrap();
+        assert_eq!(inode(&file), inode_at(&path), "{slash}");
+    }
+}
+
+/// A `..` in the root is left to the OS, as a link above the root is: after a
+/// link it names the parent of the link's target. The path must spell it too.
+#[test]
+fn a_parent_dir_in_the_root_is_resolved_by_the_os() {
+    let (tmp, root, _outside) = open_fixture();
+    let inside = inode_at(&root.join("work/deep/disk"));
+    let link = tmp.path().join("link");
+    symlink(root.join("work"), &link).unwrap();
+
+    for root in [root.join("work/.."), link.join("..")] {
+        let file = open_contained(&root, &root.join("work/deep/disk")).unwrap();
+        assert_eq!(inode(&file), inside, "{}", root.display());
+    }
+    assert_escape(
+        open_contained(&root.join("work/.."), &root.join("work/deep/disk")),
+        "path that does not spell the root's `..`",
+    );
+}
+
 #[test]
 fn open_rejects_a_symlink_as_the_last_component() {
     let (_tmp, root, outside) = open_fixture();
