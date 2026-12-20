@@ -1,3 +1,4 @@
+import { ConfirmAction } from '@/components/confirm-action';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -8,14 +9,14 @@ import {
   Input,
   Modal,
   Select,
-  Segmented,
+  Radio,
   Space,
   Switch,
   Table,
   Tooltip,
   Typography,
 } from 'antd';
-import { StatusPill, type SemanticTone } from './ui-primitives';
+import { StatusPill, stackColumns, type SemanticTone } from './ui-primitives';
 import {
   IconCode,
   IconFlask,
@@ -471,23 +472,18 @@ export default function NetworkPolicyDesigner({
     [defaultAction, initialPolicy, rules],
   );
 
-  const options = targetKind === 'sandbox'
-    ? [
-        { label: 'Inherit template', value: 'inherit', icon: modeIcon('inherit') },
-        { label: 'Open', value: 'open', icon: modeIcon('open') },
-        { label: 'Closed', value: 'closed', icon: modeIcon('closed') },
-        { label: 'Detailed', value: 'detailed', icon: modeIcon('detailed') },
-      ]
-    : [
-        { label: 'Open', value: 'open', icon: modeIcon('open') },
-        { label: 'Closed', value: 'closed', icon: modeIcon('closed') },
-        { label: 'Detailed', value: 'detailed', icon: modeIcon('detailed') },
-      ];
+  const options: { label: string; value: DesignerMode }[] = [
+    { label: 'Open', value: 'open' },
+    { label: 'Closed', value: 'closed' },
+    { label: 'Detailed', value: 'detailed' },
+  ];
+  if (targetKind === 'sandbox') options.unshift({ label: 'Inherit template', value: 'inherit' });
 
   const handleModeChange = (nextMode: DesignerMode) => {
     if (mode === 'detailed' && nextMode !== 'detailed' && detailedDraftChanged) {
       modal.confirm({
-        title: 'Discard detailed rules?',
+        title: `Discard detailed rules for ${targetKind} ${targetName}?`,
+        focusable: { autoFocusButton: 'cancel' },
         content: 'Switching modes saves only the selected preset and drops detailed allow and deny rules.',
         okText: 'Discard',
         okType: 'danger',
@@ -558,7 +554,7 @@ export default function NetworkPolicyDesigner({
       render: (_, rule) => (
         <Space orientation="vertical" size={0}>
           <Text>{rule.pattern}</Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>{rule.matchKind}</Text>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{rule.matchKind}</Text>
         </Space>
       ),
     },
@@ -589,31 +585,32 @@ export default function NetworkPolicyDesigner({
       width={1040}
       destroyOnHidden
       footer={[
-        targetKind === 'sandbox' && !inherited ? (
-          <Button key="clear" danger onClick={async () => {
-            setSaving(true);
-            try {
-              await onClear?.();
-            } finally {
-              setSaving(false);
-            }
-          }}>
-            Clear override
-          </Button>
-        ) : null,
         <Button key="cancel" onClick={onClose}>Cancel</Button>,
-        <Button
-          key="save"
-          type="primary"
-          loading={saving}
-          disabled={validationErrors.length > 0}
-          onClick={handleSave}
-        >
-          {mode === 'inherit' ? 'Clear override' : 'Save'}
-        </Button>,
+        mode === 'inherit' ? (
+          <ConfirmAction
+            key={targetName}
+            title={`Clear network policy override for sandbox ${targetName}?`}
+            description="This sandbox will follow its template’s network policy."
+            okText="Clear override"
+            okType="danger"
+            onConfirm={handleSave}
+          >
+            <Button danger disabled={inherited || !onClear} loading={saving}>Clear override</Button>
+          </ConfirmAction>
+        ) : (
+          <Button
+            key="save"
+            type="primary"
+            loading={saving}
+            disabled={validationErrors.length > 0}
+            onClick={handleSave}
+          >
+            Save
+          </Button>
+        ),
       ]}
     >
-      <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+      <Space className="space-policy-editor" orientation="vertical" size={16} style={{ width: '100%' }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <StatusPill tone="neutral" icon={<IconGitBranch size={12} stroke={1.75} />}>source: {source}</StatusPill>
           <StatusPill tone={networkPolicyTone(effectivePolicy)}>
@@ -645,12 +642,18 @@ export default function NetworkPolicyDesigner({
           </Space>
         </div>
 
-        <Segmented
-          block
+        <Radio.Group
+          aria-label="Network policy mode"
           value={mode}
-          options={options}
-          onChange={(value) => handleModeChange(value as DesignerMode)}
-        />
+          onChange={(event) => handleModeChange(event.target.value)}
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}
+        >
+          {options.map((option) => (
+            <Radio key={option.value} value={option.value} style={{ minHeight: 36, margin: 0 }}>
+              <Space size={4}>{modeIcon(option.value)}{option.label}</Space>
+            </Radio>
+          ))}
+        </Radio.Group>
 
         {mode !== 'detailed' ? (
           <div style={{ border: '1px solid var(--ant-color-border)', borderRadius: 8, padding: 16 }}>
@@ -759,15 +762,17 @@ export default function NetworkPolicyDesigner({
                   <Button size="small" icon={<IconPlus size={14} stroke={1.75} />} onClick={addRule}>Add rule</Button>
                 </Space>
                 <Table
-                  className="compact-table"
-                  columns={columns}
+                  className="compact-table space-stacked-table"
+                  columns={stackColumns(columns)}
                   dataSource={rules}
                   rowKey="id"
                   size="small"
-                  scroll={{ x: 540 }}
+                  scroll={{ x: 640 }}
                   pagination={false}
                   rowSelection={{
                     type: 'radio',
+                    getCheckboxProps: (rule) => ({ title: rule.pattern, 'aria-label': `Select rule for ${rule.pattern}` }),
+                    onCell: () => ({ className: 'space-rule-select', 'data-label': 'Select rule' }),
                     selectedRowKeys: selectedRule ? [selectedRule.id] : [],
                     onChange: (keys) => setSelectedRuleId(String(keys[0])),
                   }}
@@ -812,7 +817,7 @@ export default function NetworkPolicyDesigner({
                       aria-label="Rule pattern"
                     />
                     {selectedRuleErrors.map((error) => (
-                      <Text key={error.message} type="danger" style={{ fontSize: 12 }}>
+                      <Text key={error.message} type="danger" style={{ fontSize: 'var(--type-caption)' }}>
                         {error.message}
                       </Text>
                     ))}

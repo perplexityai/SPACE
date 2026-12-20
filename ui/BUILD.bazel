@@ -46,6 +46,7 @@ space_vite_build(
         "//:package_json",
         "//ui/src",
         "//ui/src:globals_css",
+        "//ui/src/app/dashboard/nodes:node_css",
         "//ui/src/app/dashboard/sandboxes:inventory_css",
     ] + glob(
         ["public/**"],

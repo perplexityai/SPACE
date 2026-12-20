@@ -1,7 +1,7 @@
 import { Link } from 'wouter';
 import { Alert, Button, Card, Descriptions, Progress, Space, Table, Typography } from 'antd';
 
-import { StatusPill, type SemanticTone } from './ui-primitives';
+import { StatusPill, stackColumns, type SemanticTone } from './ui-primitives';
 
 import {
   PREVIEW_TOOLTIP,
@@ -11,6 +11,8 @@ import {
   readinessSummary,
   refusalsText,
   type DrainPreview,
+  type DrainPreviewPending,
+  type PreviewReason,
   type PreviewFailure,
   type Readiness,
 } from '@/lib/drain-preview';
@@ -122,21 +124,23 @@ export function DrainPreviewPanel({
         <div data-testid="drain-preview-reasons" style={{ marginBottom: 12 }}>
           <Title level={5}>Reasons</Title>
           <Table
+            className="compact-table space-stacked-table"
             size="small"
             styles={evidenceTableStyles}
             dataSource={byPosition(result.reasons)}
             pagination={result.reasons.length > 20 ? { pageSize: 20 } : false}
-            columns={[
+            columns={stackColumns<PreviewReason & { key: number }>([
               { title: 'Reason', dataIndex: 'code', render: (code: string) => code.replaceAll('_', ' ') },
               { title: 'Sandbox', dataIndex: 'sandbox_id', render: (id?: string) => id ? <SandboxRef id={id} /> : null },
               { title: 'Source', dataIndex: 'source' },
               { title: 'Detail', dataIndex: 'detail' },
-            ]}
+            ])}
           />
         </div>
       ) : null}
       {result?.blocked?.length ? (
         <Table
+          className="compact-table"
           size="small"
           styles={evidenceTableStyles}
           dataSource={byPosition(result.blocked)}
@@ -177,17 +181,18 @@ export function DrainPreviewPanel({
 
           <Title level={5} style={{ marginTop: 12 }}>Planned evacuation and waits ({pending.length})</Title>
           <Table
+            className="compact-table space-stacked-table"
             size="small"
             styles={evidenceTableStyles}
             dataSource={byPosition(pending)}
             pagination={pending.length > 20 ? { pageSize: 20 } : false}
             locale={{ emptyText: 'Nothing to do or wait for' }}
-            columns={[
+            columns={stackColumns<DrainPreviewPending & { key: number }>([
               { title: 'Sandbox', dataIndex: 'sandbox_id', render: (v: string) => <SandboxRef id={v} /> },
               { title: 'Wait', dataIndex: 'wait', render: (v: string) => waitTag(v) },
               { title: 'Running', dataIndex: 'running', render: (v: boolean) => (v ? 'yes' : 'no') },
               { title: 'Reason', dataIndex: 'reason', render: (v: string | undefined) => v ?? <Text type="secondary">—</Text> },
-            ]}
+            ])}
           />
         </>
       ) : !result && !loading ? (
