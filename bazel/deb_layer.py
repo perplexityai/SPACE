@@ -9,7 +9,8 @@ them, and without the metadata of directories that already exist. It runs no
 maintainer scripts and writes no dpkg database.
 
 The package list must be exact: the tool fails if a package is already
-installed in the base, or if a path is already provided.
+installed in the base, or if a Depends or Pre-Depends of a listed package is
+met neither by the base nor by the list.
 
 Usage:
     deb_layer.py --base-oci-dir DIR --out layer.tar \
@@ -72,6 +73,133 @@ def parse_paragraphs(text: str) -> list[dict[str, str]]:
         if fields:
             result.append(fields)
     return result
+
+
+def _order(c: str) -> int:
+    if c == "~":
+        return -1
+    if c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _compare_part(a: str, b: str) -> int:
+    while a or b:
+        a_text = re.match(r"[^0-9]*", a).group()
+        b_text = re.match(r"[^0-9]*", b).group()
+        for i in range(max(len(a_text), len(b_text))):
+            ac = _order(a_text[i]) if i < len(a_text) else 0
+            bc = _order(b_text[i]) if i < len(b_text) else 0
+            if ac != bc:
+                return ac - bc
+        a, b = a[len(a_text) :], b[len(b_text) :]
+        a_num = re.match(r"[0-9]*", a).group()
+        b_num = re.match(r"[0-9]*", b).group()
+        if int(a_num or 0) != int(b_num or 0):
+            return int(a_num or 0) - int(b_num or 0)
+        a, b = a[len(a_num) :], b[len(b_num) :]
+    return 0
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Compare two Debian versions like `dpkg --compare-versions`."""
+
+    def split(v: str) -> tuple[int, str, str]:
+        # Like lib/dpkg/parsehelp.c: the epoch ends at the first colon and
+        # the revision starts after the last hyphen.
+        epoch, _, rest = v.partition(":") if ":" in v else ("0", "", v)
+        upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch), upstream, revision
+
+    (ae, au, ar), (be, bu, br) = split(a), split(b)
+    return (ae - be) or _compare_part(au, bu) or _compare_part(ar, br)
+
+
+_OPS = {
+    "<<": lambda c: c < 0,
+    "<=": lambda c: c <= 0,
+    "=": lambda c: c == 0,
+    ">=": lambda c: c >= 0,
+    ">>": lambda c: c > 0,
+    # Obsolete spellings dpkg still reads: "<" is "<=" and ">" is ">=".
+    "<": lambda c: c <= 0,
+    ">": lambda c: c >= 0,
+}
+# Binary package relations, as lib/dpkg/fields.c reads them. Architecture
+# restriction lists ([amd64]) and build profiles (<!nocheck>) belong to
+# source packages only, so they do not parse and the tool fails.
+_PROVIDES = re.compile(r"\s*([^\s:(]+)\s*(?:\(\s*=\s*([^)\s]+)\s*\))?\s*")
+_RELATION = re.compile(
+    r"\s*([^\s:(]+)(?::([^\s(]+))?\s*"
+    r"(?:\(\s*(<<|<=|<|=|>=|>>|>)\s*([^)\s]+)\s*\))?\s*"
+)
+
+
+def _parse(pattern: re.Pattern, package: str, text: str) -> tuple:
+    m = pattern.fullmatch(text)
+    if m is None:
+        raise SystemExit(f"deb_layer: {package}: cannot parse relation {text!r}")
+    return m.groups()
+
+
+_NATIVE_ARCH = "amd64"
+
+
+def _arch_satisfied(
+    arch: str, multi_arch: str, dep_arch: str | None, depender_arch: str
+) -> bool:
+    """lib/dpkg/depcon.c deparchsatisfied, for one native architecture."""
+    if dep_arch is None and multi_arch == "foreign":
+        return True
+    if dep_arch == "any":
+        if multi_arch == "allowed":
+            return True
+    elif dep_arch is None:
+        dep_arch = depender_arch
+    native = {"all": _NATIVE_ARCH, "": _NATIVE_ARCH}
+    return native.get(dep_arch, dep_arch) == native.get(arch, arch)
+
+
+def unmet_dependencies(
+    installed: list[dict[str, str]], packages: list[dict[str, str]]
+) -> list[str]:
+    """Return the Depends/Pre-Depends of `packages` that nothing provides.
+
+    `installed` holds the base's installed status paragraphs. Each candidate,
+    real or virtual, is (version or None, Architecture, Multi-Arch).
+    """
+    candidates: dict[str, list[tuple[str | None, str, str]]] = {}
+    for fields in [*installed, *packages]:
+        arch, multi_arch = fields.get("Architecture", ""), fields.get("Multi-Arch", "")
+        candidates.setdefault(fields["Package"], []).append(
+            (fields["Version"], arch, multi_arch)
+        )
+        for item in filter(None, fields.get("Provides", "").split(",")):
+            name, version = _parse(_PROVIDES, fields["Package"], item)
+            candidates.setdefault(name, []).append((version, arch, multi_arch))
+    unmet = []
+    for fields in packages:
+        depender_arch = fields.get("Architecture", "")
+        relations = ", ".join(
+            filter(None, (fields.get("Pre-Depends"), fields.get("Depends")))
+        )
+        for group in filter(None, (g.strip() for g in relations.split(","))):
+            for alternative in group.split("|"):
+                name, dep_arch, op, version = _parse(
+                    _RELATION, fields["Package"], alternative
+                )
+                if any(
+                    _arch_satisfied(arch, multi_arch, dep_arch, depender_arch)
+                    and (
+                        op is None
+                        or (v is not None and _OPS[op](compare_versions(v, version)))
+                    )
+                    for v, arch, multi_arch in candidates.get(name, [])
+                ):
+                    break
+            else:
+                unmet.append(f"{fields['Package']}: {group}")
+    return unmet
 
 
 def _config_value(line: str) -> tuple[str, str | None]:
@@ -154,6 +282,7 @@ def build_layer(
         for name in listed
         if name in installed_names
     ]
+    errors += unmet_dependencies(installed, controls)
     if errors:
         raise SystemExit(
             "deb_layer: package list does not match the base:\n  " + "\n  ".join(errors)

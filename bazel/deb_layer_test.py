@@ -14,11 +14,27 @@ from oci_test_images import _layer, _member, make_config, write_oci_layout
 
 STATUS = b"""Package: libc6
 Status: install ok installed
+Architecture: amd64
+Multi-Arch: same
 Version: 2.36-9+deb12u10
+
+Package: mawk
+Status: install ok installed
+Architecture: amd64
+Multi-Arch: foreign
+Version: 1.3.4-1
+Provides: awk
+
+Package: python3
+Status: install ok installed
+Architecture: amd64
+Multi-Arch: allowed
+Version: 3.11.2-1
 
 Package: gone
 Status: deinstall ok config-files
 Version: 1.0
+Provides: gone-virtual
 """
 # Both spellings dpkg accepts; Ubuntu's base uses "path-exclude=/...".
 FILTERS = b"""path-exclude /usr/share/doc/*
@@ -169,6 +185,44 @@ class DebLayerTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "libc6: already installed in the base"):
             deb_layer.build_layer(self.base, [libc, self.libfoo], self.out)
 
+    def test_rejects_missing_dependencies(self) -> None:
+        with self.assertRaisesRegex(SystemExit, r"foo: libfoo \(= 1:2.0-1\)"):
+            deb_layer.build_layer(self.base, [self.foo], self.out)
+        old = _deb(
+            self.root, "old", "Package: old\nVersion: 1\nDepends: libc6 (>= 2.37)\n", []
+        )
+        with self.assertRaisesRegex(SystemExit, r"old: libc6 \(>= 2.37\)"):
+            deb_layer.build_layer(self.base, [old], self.out)
+        gone = _deb(self.root, "x", "Package: x\nVersion: 1\nPre-Depends: gone\n", [])
+        with self.assertRaisesRegex(SystemExit, "x: gone"):
+            deb_layer.build_layer(self.base, [gone], self.out)
+
+    def _check(self, depends: str) -> list[str]:
+        return deb_layer.unmet_dependencies(
+            [
+                f
+                for f in deb_layer.parse_paragraphs(STATUS.decode())
+                if f["Status"].endswith(" installed")
+            ],
+            [
+                {
+                    "Package": "x",
+                    "Version": "1",
+                    "Architecture": "amd64",
+                    "Depends": depends,
+                }
+            ],
+        )
+
+    def test_base_provides_and_architectures(self) -> None:
+        # Installed base packages provide virtual packages; removed ones don't.
+        self.assertEqual(self._check("awk"), [])
+        self.assertEqual(self._check("gone-virtual"), ["x: gone-virtual"])
+        # One native architecture, with dpkg's qualifier rules.
+        self.assertEqual(self._check("libc6:amd64, python3:any, mawk"), [])
+        for depends in ("libc6:arm64", "libc6:any", "awk (>= 1)"):
+            self.assertEqual(self._check(depends), [f"x: {depends}"])
+
     def _unpack(self, *debs: tuple[str, list[tarfile.TarInfo]]) -> None:
         deb_layer.build_layer(
             self.base,
@@ -243,6 +297,35 @@ class DebLayerTest(unittest.TestCase):
         ]
         with self.assertRaisesRegex(SystemExit, "not a file in the layer"):
             self._unpack(("a", early))
+
+    def test_relation_grammar(self) -> None:
+        for depends in (
+            "libc6:amd64(>=2.34)",
+            "libc6(>=2.34)",
+            "libc6 ( >= 2.34 )",
+            "nope | libc6 (> 2.34)",
+            "libc6 (< 2.37), libc6 (<< 2.37)",
+            "awk",
+        ):
+            self.assertEqual(self._check(depends), [], depends)
+        for depends in ("libc6 [amd64]", "libc6 <!nocheck>", "libc6 (~ 1)", "a ||b"):
+            with self.assertRaisesRegex(SystemExit, "cannot parse relation"):
+                self._check(depends)
+
+    def test_compare_versions(self) -> None:
+        ordered = ["1.0~rc1", "1.0", "1.0-1", "1.0-1+deb12u1", "1.0a", "1.0.1", "1:0.9"]
+        for i, a in enumerate(ordered):
+            for j, b in enumerate(ordered):
+                got = deb_layer.compare_versions(a, b)
+                self.assertEqual((got > 0) - (got < 0), (i > j) - (i < j), (a, b))
+        # The epoch ends at the first colon; the upstream part may hold more.
+        self.assertEqual(deb_layer.compare_versions("1:2:3-1", "1:2:3-1"), 0)
+        self.assertGreater(deb_layer.compare_versions("1:2:3-1", "1:2:2-1"), 0)
+        # The revision starts at the last hyphen; a missing one equals "0".
+        self.assertLess(deb_layer.compare_versions("1.0-rc-2", "1.0-rc-10"), 0)
+        self.assertGreater(deb_layer.compare_versions("1.0-rd-1", "1.0-rc-2"), 0)
+        self.assertEqual(deb_layer.compare_versions("1.0", "1.0-0"), 0)
+        self.assertGreater(deb_layer.compare_versions("1:0", "9.9-9"), 0)
 
     def test_cli(self) -> None:
         argv = ["--base-oci-dir", str(self.base), "--out", str(self.out)]
