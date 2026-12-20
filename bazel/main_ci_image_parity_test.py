@@ -436,6 +436,9 @@ class ParityTests(unittest.TestCase):
         inv = self.legacy_dir / "api.json"
         inv.write_text(json.dumps(legacy))
         self.assertEqual(self.run_parity(rule)[0], 1)  # Stale, same libraries.
+        code, report = self.run_parity(rule.replace(path, "/space/bin/space-typo-svc"))
+        self.assertEqual(code, 1)
+        self.assertIn("Stale entries", report)
         del legacy["files"][path]["elf"]
         inv.write_text(json.dumps(legacy))
         code, report = self.run_parity(rule)
@@ -446,10 +449,22 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(self.run_parity(rule)[0], 1)
 
     def test_size_rule_requires_an_explicit_percent(self) -> None:
+        item = {
+            "rule": "rust-elf-size",
+            "reason": "fixture",
+            "image": "api",
+            "path": "/space/bin/space-*",
+        }
+        self.assertTrue(
+            parity.load_normalizations(
+                {"normalizations": [dict(item, percent=10)]}, "test"
+            )
+        )
         for percent in (None, True, -1, 100, "10"):
-            item = {"rule": "rust-elf-size", "reason": "fixture", "percent": percent}
-            with self.assertRaises(ValueError):
-                parity.load_normalizations({"normalizations": [item]}, "test")
+            with self.assertRaisesRegex(ValueError, "percent"):
+                parity.load_normalizations(
+                    {"normalizations": [dict(item, percent=percent)]}, "test"
+                )
 
     def test_stale_entries_fail(self) -> None:
         code, report = self.run_parity("""\

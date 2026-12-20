@@ -610,7 +610,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results: dict[str, list[Difference]] = {}
     with_packages: set[str] = set()
-    compared_elf: set[tuple[str, str]] = set()
+    elf_available: dict[tuple[str, str], bool] = {}
     skipped_elf: Counter[str] = Counter()
     skipped: list[str] = []
     for feature, location in sorted(images.items()):
@@ -632,9 +632,9 @@ def main(argv: list[str] | None = None) -> int:
         for path in scoped:
             if path not in legacy["files"]:
                 continue
-            if "elf" in legacy["files"][path]:
-                compared_elf.add((feature, path))
-            else:
+            available = "elf" in legacy["files"][path]
+            elf_available[feature, path] = available
+            if not available:
                 skipped_elf[feature] += 1
         if "packages" in legacy and "packages" in bazel:
             with_packages.add(feature)
@@ -653,11 +653,14 @@ def main(argv: list[str] | None = None) -> int:
     # inventories to have recorded packages (older ones did not).
     def judgeable(entry: Entry) -> bool:
         if all(kind.startswith("elf-") for kind in entry.kinds):
-            return any(
-                ("*" in entry.images or image in entry.images)
+            availability = [
+                available
+                for (image, path), available in elf_available.items()
+                if ("*" in entry.images or image in entry.images)
                 and entry.pattern.fullmatch(path)
-                for image, path in compared_elf
-            )
+            ]
+            if availability:  # No matching placement falls through to stale checking.
+                return any(availability)
         compared = with_packages if "package" in entry.kinds else set(results)
         return bool(compared) and (
             "*" in entry.images or bool(set(entry.images) & compared)
