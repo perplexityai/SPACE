@@ -1,0 +1,100 @@
+# Static checks for the AWS Terraform roots, the shared ECR module, and the
+# reference add-on charts. They need no network or credentials: the tools are
+# pinned downloads (//bazel/iac) and every check reads only checked-in files.
+# init, validate and terraform test need provider downloads and are not here.
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+_STATIC_CHECK = "//bazel/iac:static_check.sh"
+
+_TERRAFORM_DIRS = [
+    "infra/space/aws/oss-registry",
+    "infra/space/aws/modules/ecr-repositories",
+    "infra/space/aws/reference",
+]
+
+sh_test(
+    name = "terraform_fmt_test",
+    size = "small",
+    srcs = [_STATIC_CHECK],
+    args = [
+        "terraform-fmt",
+        "$(rootpath //bazel/iac:terraform)",
+    ] + _TERRAFORM_DIRS,
+    data = [
+        "//bazel/iac:terraform",
+    ] + glob(
+        [
+            "modules/ecr-repositories/**/*.tf",
+            "oss-registry/**/*.tf",
+            "reference/**/*.tf",
+        ],
+        # Local `terraform init` output; never checked in.
+        exclude = ["**/.terraform/**"],
+    ),
+)
+
+sh_test(
+    name = "ecr_module_no_provider_backend_test",
+    size = "small",
+    srcs = [_STATIC_CHECK],
+    args = [
+        "no-provider-backend",
+        "infra/space/aws/modules/ecr-repositories",
+    ],
+    data = glob(
+        ["modules/ecr-repositories/**/*.tf"],
+        exclude = ["**/.terraform/**"],
+    ),
+)
+
+sh_test(
+    name = "postgresql_chart_lint_test",
+    size = "small",
+    srcs = [_STATIC_CHECK],
+    args = [
+        "helm-lint",
+        "$(rootpath //bazel/system_tools:helm)",
+        "infra/space/aws/reference/addons/charts/postgresql",
+        "--set",
+        "credentials.password=lint",
+        "--set",
+        "image=lint",
+    ],
+    data = [
+        "//bazel/system_tools:helm",
+    ] + glob(["reference/addons/charts/postgresql/**"]),
+)
+
+sh_test(
+    name = "valkey_chart_lint_test",
+    size = "small",
+    srcs = [_STATIC_CHECK],
+    args = [
+        "helm-lint",
+        "$(rootpath //bazel/system_tools:helm)",
+        "infra/space/aws/reference/addons/charts/valkey",
+        "--set",
+        "password=lint",
+        "--set",
+        "image=lint",
+    ],
+    data = [
+        "//bazel/system_tools:helm",
+    ] + glob(["reference/addons/charts/valkey/**"]),
+)
+
+sh_test(
+    name = "addons_verify_shellcheck_test",
+    size = "small",
+    srcs = [_STATIC_CHECK],
+    args = [
+        "shellcheck",
+        "$(rootpath //bazel/iac:shellcheck)",
+        "infra/space/aws/reference/addons/verify.sh",
+    ],
+    data = [
+        "reference/addons/verify.sh",
+        "//bazel/iac:shellcheck",
+    ],
+)

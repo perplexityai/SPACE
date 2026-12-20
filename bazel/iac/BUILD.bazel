@@ -1,0 +1,45 @@
+# Pinned infrastructure tools and the shared check script for the hermetic
+# Terraform, Packer, Helm and ShellCheck tests in //infra/space/aws and
+# //infra/space/packer. Each tool is a checksummed download from MODULE.bazel;
+# the tests run it by runfiles path and never fall back to the host PATH.
+
+exports_files(
+    ["static_check.sh"],
+    visibility = ["//infra/space:__subpackages__"],
+)
+
+_LINUX_ONLY = select({
+    "//bazel:linux_aarch64": [],
+    "//bazel:linux_x86_64": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+alias(
+    name = "terraform",
+    actual = select({
+        "//bazel:linux_aarch64": "@terraform_1_14_9_linux_aarch64//:terraform",
+        "//conditions:default": "@terraform_1_14_9_linux_x86_64//:terraform",
+    }),
+    target_compatible_with = _LINUX_ONLY,
+    visibility = ["//infra/space:__subpackages__"],
+)
+
+alias(
+    name = "packer",
+    actual = select({
+        "//bazel:linux_aarch64": "@packer_1_15_3_linux_aarch64//:packer",
+        "//conditions:default": "@packer_1_15_3_linux_x86_64//:packer",
+    }),
+    target_compatible_with = _LINUX_ONLY,
+    visibility = ["//infra/space:__subpackages__"],
+)
+
+alias(
+    name = "shellcheck",
+    actual = select({
+        "//bazel:linux_aarch64": "@shellcheck_0_11_0_linux_aarch64//:shellcheck",
+        "//conditions:default": "@shellcheck_0_11_0_linux_x86_64//:shellcheck",
+    }),
+    target_compatible_with = _LINUX_ONLY,
+    visibility = ["//infra/space:__subpackages__"],
+)

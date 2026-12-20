@@ -1,0 +1,18 @@
+# Static format check for the node AMI recipes. packer init and validate need
+# the amazon plugin from GitHub and are not here.
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "packer_fmt_test",
+    size = "small",
+    srcs = ["//bazel/iac:static_check.sh"],
+    args = [
+        "packer-fmt",
+        "$(rootpath //bazel/iac:packer)",
+        "infra/space/packer/aws",
+    ],
+    data = [
+        "//bazel/iac:packer",
+    ] + glob(["aws/*.pkr.hcl"]),
+)

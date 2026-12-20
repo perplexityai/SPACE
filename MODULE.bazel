@@ -190,6 +190,60 @@ http_file(
     urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
 )
 
+# Pinned infrastructure tools for //infra/space/aws and //infra/space/packer
+# checks (//bazel/iac). Terraform matches infra/space/aws/*/.terraform-version;
+# Packer matches reference-deployment.yml. Checksums are from each release's
+# SHA256SUMS file.
+http_archive(
+    name = "terraform_1_14_9_linux_x86_64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "2e5cffc20a0b48a67a76268723bd5a10b8666f69b2aa4f04906e206726bedd63",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_linux_aarch64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "863002085b886453795d9ff4b8989b8468784478150b70ba8a1df3e3ad66da99",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_linux_x86_64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "9ed712c9a8f223c7985d7d21c6b65744bf1c66b8aca333232b96f5ae3fd9c90d",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_linux_aarch64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "ebf06f8f30a7e3bc69fa33ac8a5dfffefd70187df4541cccc6ef3f325b8ae4f1",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_linux_x86_64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_linux_aarch64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.aarch64.tar.gz"],
+)
+
 # Pinned squawk v2.69.0 binary for Postgres migration linting (matches
 # SQUAWK_CLI_PACKAGE=squawk-cli==2.69.0 in scripts/check-postgres-migrations-squawk.sh).
 http_file(
