@@ -1,5 +1,5 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library")
-load("//bazel:ts.bzl", "space_ts_library", "space_ts_test")
+load("//bazel:ts.bzl", "space_ts_library")
 
 js_library(
     name = "inventory_css",
@@ -9,10 +9,7 @@ js_library(
 
 space_ts_library(
     name = "sandboxes",
-    srcs = [
-        "actions.ts",
-        "page.tsx",
-    ],
+    srcs = ["page.tsx"],
     visibility = ["//visibility:public"],
     deps = [
         "//:node_modules/@tabler/icons-react",
@@ -22,15 +19,5 @@ space_ts_library(
         "//:node_modules/wouter",
         "//ui/src/components",
         "//ui/src/lib",
-    ],
-)
-
-space_ts_test(
-    name = "sandboxes_test",
-    srcs = ["actions.test.ts"],
-    tsconfig_types = ["node"],
-    deps = [
-        ":sandboxes",
-        "//:node_modules/@types/node",
     ],
 )

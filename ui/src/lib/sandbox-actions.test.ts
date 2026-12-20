@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { actionConfirmation, sandboxActions } from './actions.ts';
+import { actionConfirmation, sandboxActions } from './sandbox-actions.ts';
 
 const managed = (status: string | null) => sandboxActions({ status, resource_type: 'sandbox' });
 

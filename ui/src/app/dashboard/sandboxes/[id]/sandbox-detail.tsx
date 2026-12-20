@@ -1,5 +1,5 @@
 import { ConfirmAction } from '@/components/confirm-action';
-import { actionConfirmation, actionTargetKey, sandboxActions, type DestructiveAction, type SandboxAction } from '../actions';
+import { actionConfirmation, actionTargetKey, sandboxActions, type DestructiveAction, type SandboxAction } from '@/lib/sandbox-actions';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useParams } from 'wouter';
 import { CONSOLE_BRAND } from '@/lib/brand-config';

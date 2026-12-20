@@ -1,5 +1,5 @@
-import { bringUpAction } from '../../../lib/sandbox-lifecycle.ts';
-import type { Sandbox } from '../../../lib/types.ts';
+import { bringUpAction } from './sandbox-lifecycle.ts';
+import type { Sandbox } from './types.ts';
 
 type Routine = NonNullable<ReturnType<typeof bringUpAction>> | { action: 'pause'; label: 'Pause' };
 export type DestructiveAction = 'stop' | 'kill' | 'delete';

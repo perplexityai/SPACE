@@ -2,7 +2,7 @@ import { ConfirmAction } from '@/components/confirm-action';
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'wouter';
 import styles from './inventory.module.css';
-import { actionConfirmation, actionTargetKey, sandboxActions, type SandboxAction } from './actions';
+import { actionConfirmation, actionTargetKey, sandboxActions, type SandboxAction } from '@/lib/sandbox-actions';
 import { lookupScopeText, orgOptionLabels, parseOrgParam, scopedRefreshKey } from '@/lib/org-filter';
 import {
   STORED_LIFECYCLE_FILTER_STATES,
