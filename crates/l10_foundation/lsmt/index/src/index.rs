@@ -1,5 +1,4 @@
-// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L1-116 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L126-138 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L1-183 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 // Differs from the ported source by one check: `SegmentMapping::check_physical_range` and
@@ -139,6 +138,15 @@ impl SegmentMapping {
     pub fn backward_end_to(&mut self, x: u64) {
         self.segment.backward_end_to(x);
     }
+
+    fn can_merge_with(&self, next: &Self) -> bool {
+        self.end() == next.offset()
+            && self.zeroed == next.zeroed
+            && self.tag == next.tag
+            && self.has_physical_range() == next.has_physical_range()
+            && self.mend() == next.moffset
+            && u64::from(self.length()) + u64::from(next.length()) <= u64::from(Segment::MAX_LENGTH)
+    }
 }
 
 /// Known quirk, kept from upstream: the order looks at the offset only, while `==`
@@ -153,6 +161,46 @@ impl PartialOrd for SegmentMapping {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Merges each mapping into the one before it when the two are adjacent in the
+/// virtual disk and in the layer file, agree on `zeroed` and `tag`, and together
+/// are at most [`Segment::MAX_LENGTH`] long. Returns the new length of `mapping`.
+///
+/// Known quirk, kept from upstream: the input is not checked. Unsorted or
+/// overlapping mappings stay as they are, in the order given.
+pub fn compress_raw_index(mapping: &mut Vec<SegmentMapping>) -> usize {
+    // `Vec::dedup_by` runs the upstream loop without indexing: it hands the closure
+    // each element `m_j` with the last kept element `m_i`, and removes `m_j` on `true`.
+    mapping.dedup_by(|m_j, m_i| {
+        let merge = m_i.can_merge_with(m_j);
+        if merge {
+            m_i.segment.length += m_j.length();
+        }
+        merge
+    });
+    mapping.len()
+}
+
+/// The length [`compress_raw_index`] would return for `mapping`, without changing it.
+pub fn compress_raw_index_predict(mapping: &[SegmentMapping]) -> usize {
+    let Some((first, rest)) = mapping.split_first() else {
+        return 0;
+    };
+
+    let mut i = 0;
+    let mut m = *first;
+
+    for item in rest {
+        if m.can_merge_with(item) {
+            m.segment.length += item.length();
+        } else {
+            m = *item;
+            i += 1;
+        }
+    }
+
+    i + 1
 }
 
 /// Why a record or an index operation was refused.
