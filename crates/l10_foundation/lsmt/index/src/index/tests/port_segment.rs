@@ -28,9 +28,20 @@ fn partial_cmp_agrees_with_cmp() {
     assert_eq!(b.partial_cmp(&a), Some(Ordering::Greater));
 }
 
-/// The value `f` returns, or `None` if it panics.
+/// The value `f` returns, or `None` if it panics as an overflowing `+` does.
+/// Any other panic is not the quirk and fails the test.
 fn caught<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
-    std::panic::catch_unwind(f).ok()
+    match std::panic::catch_unwind(f) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(message, Some("attempt to add with overflow"));
+            None
+        }
+    }
 }
 
 /// Plain `a + b` under this build's overflow setting: `None` where it panics

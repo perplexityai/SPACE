@@ -1,5 +1,5 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L1-291 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-639 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-714 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 // Differs from the ported source by one check: `SegmentMapping::check_physical_range` is not in
@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::format::NO_PHYSICAL_OFFSET;
 
@@ -455,6 +456,85 @@ impl LogIndex for MutableIndex {
             if mp.length() > 0 {
                 dst.push(mp);
             }
+        }
+
+        dst.len() - start_len
+    }
+}
+
+pub struct ComboIndex {
+    pub upper: MutableIndex,
+    pub lower: Option<Arc<ReadOnlyIndex>>,
+}
+
+impl ComboIndex {
+    pub fn new(
+        mut upper: MutableIndex,
+        lower: Option<Arc<ReadOnlyIndex>>,
+        ro_layers_count: u8,
+    ) -> Self {
+        // Known quirk, kept from upstream: `tag += ro_layers_count` is unchecked. Past
+        // `u8::MAX` it panics when overflow checks are on and wraps when they are off.
+        if ro_layers_count > 0 {
+            // FIXME: why do not alter upper directly?
+            let old_mappings: Vec<_> = upper.mappings.iter().cloned().collect();
+            upper.mappings.clear();
+            for mut m in old_mappings {
+                m.tag += ro_layers_count;
+                upper.mappings.insert(m);
+            }
+        }
+        Self { upper, lower }
+    }
+
+    /// Known quirk, kept from upstream: `m.tag` is stored as given. Only `new` adds
+    /// `ro_layers_count` to a tag; a mapping inserted later keeps its own.
+    ///
+    /// Not in the ported source: refuses a mapping as [`MutableIndex::insert`] does.
+    pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
+        self.upper.insert(m)
+    }
+
+    pub fn upper_len(&self) -> usize {
+        self.upper.len()
+    }
+}
+
+impl LogIndex for ComboIndex {
+    fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
+        if query.length == 0 {
+            return 0;
+        }
+
+        let start_len = dst.len();
+
+        let mut upper_results = Vec::new();
+        self.upper.lookup(query, &mut upper_results);
+
+        let Some(lower) = self.lower.as_ref() else {
+            dst.extend(upper_results);
+            return dst.len() - start_len;
+        };
+
+        let mut current_pos = query.offset;
+        let end_pos = query.end();
+
+        for m in upper_results {
+            if m.offset() > current_pos {
+                let gap_len = (m.offset() - current_pos) as u32;
+                let gap_segment = Segment::new(current_pos, gap_len);
+                lower.lookup(gap_segment, dst);
+            }
+
+            dst.push(m);
+
+            current_pos = m.end();
+        }
+
+        if current_pos < end_pos {
+            let gap_len = (end_pos - current_pos) as u32;
+            let gap_segment = Segment::new(current_pos, gap_len);
+            lower.lookup(gap_segment, dst);
         }
 
         dst.len() - start_len

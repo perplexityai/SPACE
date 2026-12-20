@@ -27,6 +27,7 @@ space_rust_test(
         "src/format/tests/port_format.rs",
         "src/index.rs",
         "src/index/tests.rs",
+        "src/index/tests/carried_combo.rs",
         "src/index/tests/carried_compress.rs",
         "src/index/tests/carried_index_rw.rs",
         "src/index/tests/carried_segment.rs",

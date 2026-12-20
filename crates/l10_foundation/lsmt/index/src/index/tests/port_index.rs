@@ -3,7 +3,10 @@
 
 use super::carried_index_rw::{sm, sm_tag};
 use crate::format::NO_PHYSICAL_OFFSET;
-use crate::index::{IndexError, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping};
+use crate::index::{
+    ComboIndex, IndexError, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
+};
+use std::sync::Arc;
 
 /// Known quirk: `new` keeps its input order; it does not sort.
 #[test]
@@ -183,4 +186,92 @@ fn zeroed_mapping_that_reaches_the_marker_is_normalized_or_refused() {
         length: 2,
     };
     assert_eq!(MutableIndex::new().insert(zero), Err(refused));
+}
+fn caught<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
+    std::panic::catch_unwind(f).ok()
+}
+
+/// Plain `a + b` under this build's overflow setting: `None` where it panics
+/// (overflow checks on), the wrapped sum where they are off.
+fn plain_add(a: u8, b: u8) -> Option<u8> {
+    caught(|| std::hint::black_box(a) + std::hint::black_box(b))
+}
+
+fn upper_of(mappings: &[(u64, u8)]) -> MutableIndex {
+    let mut upper = MutableIndex::new();
+    for &(offset, tag) in mappings {
+        upper.insert(sm_tag(offset, 8, offset, tag)).unwrap();
+    }
+    upper
+}
+
+/// Known quirk: `new` adds the layer count to each upper tag with a plain `+`,
+/// so past `u8::MAX` it panics or wraps as `+` does, never saturates.
+#[test]
+fn combo_new_adds_the_layer_count_as_plain_addition() {
+    let upper = upper_of(&[(0, 200)]);
+    match std::panic::catch_unwind(move || ComboIndex::new(upper, None, 100)) {
+        Ok(index) => {
+            assert_eq!(index.upper.dump()[0].tag, 44);
+            assert_eq!(plain_add(200, 100), Some(44));
+        }
+        Err(payload) => {
+            // Any other panic is not the quirk and fails the test.
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(message, Some("attempt to add with overflow"));
+            assert_eq!(plain_add(200, 100), None);
+        }
+    }
+}
+
+/// Known quirk: `insert` stores the tag as given; only `new` adds the layer
+/// count.
+#[test]
+fn combo_insert_keeps_the_tag_as_given() {
+    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 3);
+    ci.insert(sm_tag(8, 8, 8, 0)).unwrap();
+    assert_eq!(ci.upper_len(), 2);
+    assert_eq!(ci.upper.dump(), [sm_tag(0, 8, 0, 3), sm_tag(8, 8, 8, 0)]);
+}
+
+/// Not in the ported source: `insert` refuses what `MutableIndex::insert` refuses.
+#[test]
+fn combo_insert_refuses_a_mapping_that_reaches_the_marker() {
+    let mut ci = ComboIndex::new(upper_of(&[(0, 0)]), None, 0);
+    let refused = IndexError::PhysicalRangePastMarker {
+        moffset: NO_PHYSICAL_OFFSET - 1,
+        length: 2,
+    };
+    assert_eq!(ci.insert(sm(8, 2, NO_PHYSICAL_OFFSET - 1)), Err(refused));
+    assert_eq!(ci.upper.dump(), [sm(0, 8, 0)]);
+}
+
+/// The count is of the mappings added, with and without a lower index.
+#[test]
+fn combo_lookup_counts_only_the_mappings_it_adds() {
+    let lower = Arc::new(ReadOnlyIndex::new(vec![sm(0, 32, 100)]).unwrap());
+    let with_lower = vec![
+        sm(2, 2, 102),
+        sm(4, 8, 4),
+        sm(12, 4, 112),
+        sm(16, 8, 16),
+        sm(24, 6, 124),
+    ];
+    for (lower, expected) in [
+        (None, vec![sm(4, 8, 4), sm(16, 8, 16)]),
+        (Some(lower), with_lower),
+    ] {
+        let ci = ComboIndex::new(upper_of(&[(4, 0), (16, 0)]), lower, 0);
+        let mut out = vec![sm(999, 1, 0)];
+        assert_eq!(ci.lookup(Segment::new(2, 28), &mut out), expected.len());
+        assert_eq!(out[1..], expected);
+        assert_eq!(ci.lookup(Segment::new(2, 0), &mut out), 0);
+        // A query that ends inside an upper mapping leaves no gap at the end.
+        out.clear();
+        assert_eq!(ci.lookup(Segment::new(18, 4), &mut out), 1);
+        assert_eq!(out, [sm(18, 4, 18)]);
+    }
 }
