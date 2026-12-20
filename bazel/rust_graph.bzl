@@ -82,6 +82,9 @@ def _graph_impl(ctx):
         "allowed": getattr(ctx.attr, "allowed", {}),
         "forbidden": getattr(ctx.attr, "forbidden", {}),
         "forbidden_crates": getattr(ctx.attr, "forbidden_crates", []),
+        "forbidden_deps": getattr(ctx.attr, "forbidden_deps", {}),
+        "required_deps": getattr(ctx.attr, "required_deps", {}),
+        "required_features": getattr(ctx.attr, "required_features", {}),
         "required": ctx.attr.required,
         "rows": depset(transitive = [root[_GraphInfo].rows for root in ctx.attr.roots]).to_list(),
     }))
@@ -95,6 +98,18 @@ rust_normal_graph = rule(
         "forbidden_crates": attr.string_list(),
         "required": attr.string_list(),
         "roots": attr.label_list(aspects = [_normal], mandatory = True),
+    },
+)
+
+rust_shipped_graph = rule(
+    implementation = _graph_impl,
+    attrs = {
+        "forbidden": attr.string_list_dict(),
+        "forbidden_deps": attr.string_list_dict(),
+        "required": attr.string_list(),
+        "required_deps": attr.string_list_dict(),
+        "required_features": attr.string_list_dict(),
+        "roots": attr.label_list(aspects = [_image], mandatory = True),
     },
 )
 

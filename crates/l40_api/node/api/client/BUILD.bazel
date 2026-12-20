@@ -1,4 +1,6 @@
+load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
 load("//bazel:rust.bzl", "space_cargo_build_script", "space_rust_library", "space_rust_test")
+load("//bazel:rust_graph.bzl", "rust_graph_test", "rust_shipped_graph")
 
 space_cargo_build_script(
     name = "build_script",
@@ -9,11 +11,7 @@ space_cargo_build_script(
         "PROTOC": "$(execpath //bazel/core:protoc)",
         "PROTOC_INCLUDE": "$(execpath //bazel/core:protoc_include_dir)",
     },
-    crate_features = [
-        "default",
-        "kubernetes",
-        "pplx-space-grpc-lb",
-    ],
+    crate_features = ["default"],
     crate_name = "pplx_space_node_api_client_build_script",
     data = [
         "Cargo.toml",
@@ -57,14 +55,18 @@ space_rust_library(
         "//crates/l40_api/sbx/mgr/client:lib": "pplx_space_sbx_mgr_client",
         "//crates/l40_api/template/mgr/client:lib": "pplx_space_template_mgr_client",
     },
-    crate_features = [
-        "default",
-        "kubernetes",
-        "pplx-space-grpc-lb",
-    ],
+    crate_features = ["default"],
     crate_name = "pplx_space_node_api_client",
     crate_root = "src/lib.rs",
     edition = "2024",
+    optional_variant = (
+        "discovery",
+        [
+            "kubernetes",
+            "pplx-space-grpc-lb",
+        ],
+        ["//crates/l10_foundation/grpc/lb:lib"],
+    ),
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep
@@ -92,6 +94,31 @@ space_rust_library(
         "@crates//:tonic-prost-0.14.6",  # keep
         "@crates//:tracing-0.1.44",
     ],
+)
+
+rust_shipped_graph(
+    name = "non_data_plane_graph",
+    forbidden = {"pplx_space_node_api_client": [
+        "kubernetes",
+        "pplx-space-grpc-lb",
+    ]},
+    forbidden_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required = ["space_buildmgr"],
+    roots = [
+        "//docker:" + image
+        for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+        if feature != "data-plane"
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "non_data_plane_discovery_test",
+    graph = ":non_data_plane_graph",
+    visibility = ["//bazel:__pkg__"],
 )
 
 space_rust_test(
