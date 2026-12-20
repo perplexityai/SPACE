@@ -70,11 +70,6 @@ differences:
     path: "/usr/{lib/python3.11,share/python3}/{,**/}__pycache__{,/*}"
     status: open
     reason: "py3compile writes the bytecode cache from the python3 postinst; reproducing it would need running the target interpreter in an action."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
-    kind: "missing"
-    path: "/var/lib/dpkg/info/*"
-    status: open
-    reason: "dpkg records each installed package's file list, checksums and scripts; Bazel unpacks the packages without writing the dpkg database."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
     kind: "missing"
     path: "/var/{cache/apt/archives{,/lock,/partial},cache/ldconfig/aux-cache,log/apt/history.log,log/apt/term.log,log/dpkg.log}"
@@ -85,16 +80,21 @@ differences:
     path: "/usr/{lib/x86_64-linux-gnu/{engines-3/*.so,libcrypto.so.3,libexpat.so.1.8.10,libexpatw.so.1.8.10,libssl.so.3,ossl-modules/legacy.so},share/ca-certificates/mozilla/{Comodo_AAA_Services_root,emSign_ECC_Root_CA_-_G3}.crt}"
     status: open
     reason: "Version only: the pinned snapshot has newer bookworm security updates than these legacy images (ca-certificates 20250419~deb12u2, libssl3 and openssl 3.0.22-1~deb12u2, libexpat1 2.5.0-1+deb12u6, against deb12u1 and deb12u4)."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
+  - image: ["api", "data-plane"]
+    kind: "content"
+    path: "/var/lib/dpkg/info/{ca-certificates.{config,list,md5sums},libexpat1:amd64.{md5sums,symbols},libssl3:amd64.md5sums,openssl.md5sums}"
+    status: open
+    reason: "Version only: dpkg's records of the newer bookworm security updates above (ca-certificates, libexpat1, libssl3 and openssl)."
+  - image: ["api", "data-plane"]
     kind: "package"
     path: "*"
     status: open
-    reason: "Bazel unpacks the same packages that legacy apt-get installs, but writes no dpkg status records for them."
+    reason: "Version only: the pinned snapshot has the newer bookworm security updates above; the package sets are the same."
   - image: "rollout-mng"
     kind: "package"
     path: "*"
     status: open
-    reason: "Bazel unpacks the same packages that legacy apt-get installs for curl, but writes no dpkg status records for them."
+    reason: "Version only: the pinned snapshot has the newer trixie updates of libbrotli1, krb5 and libnghttp2-14; the package sets are the same."
   - image: "worker"
     kind: "package"
     path: "*"
@@ -205,6 +205,11 @@ differences:
     path: "/usr/lib/x86_64-linux-gnu/{krb5/plugins/preauth/spake.so,libbrotli{common,dec,enc}.so.1.1.0,libkrb5.so.3.3}"
     status: open
     reason: "Version only: the pinned snapshot has newer trixie updates than the legacy image (libbrotli1 1.1.0-2+deb13u1, krb5 1.21.3-5+deb13u2, libnghttp2-14 1.64.0-1.1+deb13u2, against +b7, deb13u1 and deb13u1)."
+  - image: ["rollout-mng"]
+    kind: "content"
+    path: "/var/lib/dpkg/info/{libbrotli1:amd64.{list,md5sums,triggers},lib{gssapi-krb5-2,k5crypto3,krb5-3,krb5support0,nghttp2-14}:amd64.md5sums}"
+    status: open
+    reason: "Version only: dpkg's records of the newer trixie updates above (libbrotli1, krb5 and libnghttp2-14)."
   - image: ["rollout-mng"]
     kind: "missing"
     path: "/tmp/uv-*.lock"

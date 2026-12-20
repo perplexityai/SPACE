@@ -185,12 +185,17 @@ _IMAGE_DEBS = {
             for package in packages
             for part in ("control", "data")
         ],
-        outs = [prefix + "_debs_layer.tar"],
+        outs = [
+            prefix + "_debs_layer.tar",
+            prefix + "_debs_status.tar",
+        ],
         args = [
             "--base-oci-dir",
             "$(execpath {})".format(base),
             "--out",
             "$(execpath {}_debs_layer.tar)".format(prefix),
+            "--status-out",
+            "$(execpath {}_debs_status.tar)".format(prefix),
         ] + [
             arg
             for package in packages
@@ -204,6 +209,37 @@ _IMAGE_DEBS = {
         tool = "//bazel:deb_layer",
     )
     for prefix, (base, repo, packages) in sorted(_IMAGE_DEBS.items())
+]
+
+# The base's /var/lib/dpkg/status plus the unpacked packages' records, as
+# dpkg leaves it after installing them.
+[
+    run_binary(
+        name = prefix + "_dpkg_status",
+        srcs = [
+            base,
+            prefix + "_debs_status.tar",
+        ],
+        outs = [prefix + "_status/status"],
+        args = [
+            "$(execpath {})".format(base),
+            "$(execpath {}_debs_status.tar)".format(prefix),
+            "$(execpath {}_status/status)".format(prefix),
+        ],
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        tool = "//bazel:merge_dpkg_status",
+    )
+    for prefix, (base, _, _) in sorted(_IMAGE_DEBS.items())
+]
+
+[
+    pkg_tar(
+        name = prefix + "_dpkg_status_layer",
+        srcs = [prefix + "_dpkg_status"],
+        mode = "0644",
+        package_dir = "/var/lib/dpkg",
+    )
+    for prefix in sorted(_IMAGE_DEBS)
 ]
 
 # `rm -rf /var/lib/apt/lists/*` after the install.
@@ -300,7 +336,8 @@ oci_image(
     labels = ":api_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
-        ":api_debs_layer",
+        ":api_debs_layer.tar",
+        ":api_dpkg_status_layer",
         ":api_bins_layer",
         ":api_scripts_layer",
         ":api_smoke_runner_layer",
@@ -331,7 +368,8 @@ oci_image(
     labels = ":data_plane_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
-        ":data_plane_debs_layer",
+        ":data_plane_debs_layer.tar",
+        ":data_plane_dpkg_status_layer",
         ":ca_certificates_layer",
         ":data_plane_bins_layer",
         ":etc_build_git_sha_layer",
@@ -358,7 +396,8 @@ oci_image(
     labels = ":cluster_controller_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
-        ":cluster_controller_debs_layer",
+        ":cluster_controller_debs_layer.tar",
+        ":cluster_controller_dpkg_status_layer",
         ":ca_certificates_layer",
         ":cluster_controller_bins_layer",
         ":etc_build_git_sha_layer",
@@ -388,7 +427,8 @@ oci_image(
     labels = ":openshell_driver_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
-        ":openshell_driver_debs_layer",
+        ":openshell_driver_debs_layer.tar",
+        ":openshell_driver_dpkg_status_layer",
         ":ca_certificates_layer",
         ":openshell_driver_bins_layer",
         ":etc_build_git_sha_layer",
@@ -642,7 +682,8 @@ oci_image(
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
         ":apt_lists_removed_layer",
-        ":rollout_mng_debs_layer",
+        ":rollout_mng_debs_layer.tar",
+        ":rollout_mng_dpkg_status_layer",
         ":rollout_mng_py_layer",
         ":rollout_mng_kubectl_layer",
     ],

@@ -24,6 +24,9 @@ fileExistenceTests:
   - name: "curl package"
     path: "/usr/bin/curl"
     shouldExist: true
+  - name: "curl dpkg file list"
+    path: "/var/lib/dpkg/info/curl.list"
+    shouldExist: true
   - name: "apt lists removed"
     path: "/var/lib/apt/lists/lock"
     shouldExist: false

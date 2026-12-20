@@ -62,9 +62,11 @@ def _base(root: Path) -> Path:
     return oci
 
 
-def _deb(root: Path, name: str, control: str, members) -> tuple[Path, Path]:
+def _deb(root: Path, name: str, control: str, members, extra=()) -> tuple[Path, Path]:
     control_tar = root / f"{name}.control.tar"
-    control_tar.write_bytes(_layer([_member("./control", data=control.encode())]))
+    control_tar.write_bytes(
+        _layer([_member("./control", data=control.encode()), *extra])
+    )
     data_tar = root / f"{name}.data.tar"
     data_tar.write_bytes(_layer(members))
     return control_tar, data_tar
@@ -136,9 +138,52 @@ class DebLayerTest(unittest.TestCase):
                 ("usr/share/doc/libfoo", "", 0o755),
                 ("usr/share/doc/libfoo/copyright", "", 0o644),
                 ("usr/share/doc/libfoo/NEWS.gz", "changelog.gz", 0o644),
+                ("var/lib/dpkg/info/libfoo.list", "", 0o644),
                 ("usr/bin/foo", "", 0o755),
+                ("var/lib/dpkg/info/foo.list", "", 0o644),
             ],
         )
+        with tarfile.open(self.out) as tf:
+            listed = tf.extractfile("var/lib/dpkg/info/libfoo.list").read()
+        # dpkg lists every payload path, including the filtered ones.
+        self.assertEqual(listed.splitlines()[:2], [b"/.", b"/lib"])
+        self.assertIn(b"/usr/share/man/man1/foo.1.gz", listed.splitlines())
+
+    def test_writes_dpkg_database(self) -> None:
+        conf = _deb(
+            self.root,
+            "libconf",
+            "Package: libconf\nVersion: 1\nArchitecture: amd64\nX-Extra: y\n"
+            "Description: conf\n more\nMulti-Arch: same\nDepends: libc6\n"
+            "Maintainer: m\n",
+            [_member("./etc/conf.cfg", data=b"cfg")],
+            extra=[
+                _member("./conffiles", data=b"/etc/conf.cfg\n"),
+                _member("./postinst", mode=0o755, data=b"#!/bin/sh\n"),
+            ],
+        )
+        status_out = self.root / "status.tar"
+        deb_layer.build_layer(self.base, [self.libfoo, conf], self.out, status_out)
+        info = "var/lib/dpkg/info/libconf:amd64."
+        self.assertEqual(
+            _members(self.out)[-4:],
+            [
+                ("etc/conf.cfg", "", 0o644),
+                (info + "list", "", 0o644),
+                (info + "conffiles", "", 0o644),
+                (info + "postinst", "", 0o755),
+            ],
+        )
+        with tarfile.open(status_out) as tf:
+            status = tf.extractfile("var/lib/dpkg/status").read().decode()
+        md5 = "011134986548f3458aa3e7e2a7fceb8d"
+        self.assertEqual(
+            status.split("\n\n")[0],
+            "Package: libconf\nStatus: install ok installed\nMaintainer: m\n"
+            "Architecture: amd64\nMulti-Arch: same\nVersion: 1\nDepends: libc6\n"
+            f"Conffiles:\n /etc/conf.cfg {md5}\nDescription: conf\n more\nX-Extra: y",
+        )
+        self.assertTrue(status.split("\n\n")[1].startswith("Package: libfoo\n"))
 
     def _config_rules(self, files: dict[str, bytes]) -> list[tuple[bool, str]]:
         oci = self.root / "config"
@@ -364,7 +409,7 @@ class DebLayerTest(unittest.TestCase):
         for control, data in (self.libfoo, self.foo):
             argv += ["--deb", str(control), str(data)]
         subprocess.run([sys.executable, deb_layer.__file__, *argv], check=True)
-        self.assertEqual(len(_members(self.out)), 8)
+        self.assertEqual(len(_members(self.out)), 10)
 
 
 if __name__ == "__main__":

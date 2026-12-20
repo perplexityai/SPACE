@@ -103,6 +103,16 @@ py_library(
 )
 
 py_binary(
+    name = "merge_dpkg_status",
+    srcs = ["merge_dpkg_status.py"],
+    visibility = [
+        "//bazel/worker:__pkg__",
+        "//docker:__pkg__",
+    ],
+    deps = [":oci_image_reader"],
+)
+
+py_binary(
     name = "verify_oci_image",
     srcs = ["verify_oci_image.py"],
     main = "verify_oci_image.py",

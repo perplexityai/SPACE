@@ -61,6 +61,15 @@ fileExistenceTests:
   - name: "ca-certificates package"
     path: "/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt"
     shouldExist: true
+  - name: "ca-certificates dpkg file list"
+    path: "/var/lib/dpkg/info/ca-certificates.list"
+    shouldExist: true
+  - name: "openssl dpkg file list"
+    path: "/var/lib/dpkg/info/openssl.list"
+    shouldExist: true
+  - name: "python3.11 dpkg file list"
+    path: "/var/lib/dpkg/info/python3.11.list"
+    shouldExist: true
   - name: "python3.11 package"
     path: "/usr/bin/python3.11"
     shouldExist: true

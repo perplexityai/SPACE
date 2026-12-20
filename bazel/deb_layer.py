@@ -5,8 +5,12 @@ The layer holds what `dpkg --unpack` writes for packages that are not yet
 installed in the base: each package's data.tar payload, filtered by the
 base's dpkg.cfg.d and dpkg.cfg path-exclude and path-include rules, with paths
 under the base's directory symlinks (such as /lib -> usr/lib) written through
-them, and without the metadata of directories that already exist. It runs no
-maintainer scripts and writes no dpkg database.
+them, and without the metadata of directories that already exist. It also
+writes what dpkg keeps under /var/lib/dpkg/info for each package (the .list of
+every payload path, including filtered ones, plus the control members such as
+md5sums and maintainer scripts), and with --status-out a tar holding only the
+listed packages' /var/lib/dpkg/status records, in dpkg's field order, for
+merge_dpkg_status. It runs no maintainer scripts.
 
 The package list must be exact: the tool fails if a package is already
 installed in the base, or if a Depends or Pre-Depends of a listed package is
@@ -14,6 +18,7 @@ met neither by the base nor by the list.
 
 Usage:
     deb_layer.py --base-oci-dir DIR --out layer.tar \
+        [--status-out status.tar] \
         --deb CONTROL_TAR DATA_TAR [--deb CONTROL_TAR DATA_TAR ...]
 """
 
@@ -21,6 +26,8 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import io
 import posixpath
 import re
 import tarfile
@@ -56,6 +63,17 @@ _KINDS = {
     tarfile.BLKTYPE: "blk",
     tarfile.FIFOTYPE: "fifo",
 }
+_DPKG_INFO = "/var/lib/dpkg/info/"
+# lib/dpkg/parse.c field order; dpkg writes other fields after these, in the
+# order the control file lists them.
+_STATUS_FIELDS = (
+    *("Package", "Essential", "Protected", "Status", "Priority", "Section"),
+    *("Installed-Size", "Origin", "Maintainer", "Bugs", "Architecture"),
+    *("Multi-Arch", "Source", "Version", "Config-Version", "Replaces"),
+    *("Provides", "Depends", "Pre-Depends", "Recommends", "Suggests", "Breaks"),
+    *("Conflicts", "Enhances", "Conffiles", "Description", "Triggers-Pending"),
+    "Triggers-Awaited",
+)
 
 
 def parse_paragraphs(text: str) -> list[dict[str, str]]:
@@ -269,19 +287,47 @@ def filtered_out(
     return skip
 
 
+def status_record(control: dict[str, str], conffiles: list[tuple[str, str]]) -> str:
+    """Render the dpkg status record of an installed package."""
+    fields = dict(control, Status="install ok installed")
+    if conffiles:
+        fields["Conffiles"] = "".join(f"\n {p} {md5}" for p, md5 in conffiles)
+    known = [k for k in _STATUS_FIELDS if k in fields]
+    names = known + [k for k in control if k not in _STATUS_FIELDS]
+    return "".join(
+        f"{k}:{fields[k]}\n" if fields[k].startswith("\n") else f"{k}: {fields[k]}\n"
+        for k in names
+    )
+
+
+def _add_bytes(dst: tarfile.TarFile, path: str, data: bytes, mode: int, mtime: int):
+    info = tarfile.TarInfo(path.lstrip("/"))
+    info.mode, info.mtime, info.size = mode, mtime, len(data)
+    info.uname = info.gname = "root"
+    dst.addfile(info, io.BytesIO(data))
+
+
 def build_layer(
     base_oci_dir: Path,
     debs: list[tuple[Path, Path]],
     out: Path,
+    status_out: Path | None = None,
 ) -> None:
     _, layers = load_oci_image(base_oci_dir, "linux/amd64")
     entries = replay_layers(layers)
     status = parse_paragraphs(read_entry_bytes(entries[_DPKG_STATUS]).decode())
     installed = [f for f in status if f.get("Status", "").endswith(" installed")]
-    controls = []
+    controls, members = [], []
     for control_tar, _ in debs:
         with tarfile.open(control_tar) as tf:
             control = tf.extractfile("./control").read().decode()
+            members.append(
+                [
+                    (m, tf.extractfile(m).read())
+                    for m in tf.getmembers()
+                    if m.isfile() and m.name != "./control"
+                ]
+            )
         controls.append(parse_paragraphs(control)[0])
     listed = {c["Package"]: c["Version"] for c in controls}
     installed_names = {f["Package"] for f in installed}
@@ -300,11 +346,20 @@ def build_layer(
     # The base plus what this layer has written so far, so later members
     # resolve through earlier symlinks and collide with earlier entries.
     view = dict(entries)
+    records = []
     with tarfile.open(out, "w", format=tarfile.GNU_FORMAT) as dst:
-        for _, data_tar in debs:
+        for control, control_members, (_, data_tar) in zip(controls, members, debs):
+            listed_paths, md5 = [], {}
+            control_files = {m.name: d for m, d in control_members}
+            conffile_paths = control_files.get("./conffiles", b"").decode().split()
             with tarfile.open(data_tar) as src:
                 for member in src:
                     path = normalize_path(member.name)
+                    listed_paths.append("/." if path == "/" else path)
+                    if member.isfile() and path in conffile_paths:
+                        md5[path] = hashlib.md5(
+                            src.extractfile(member).read(), usedforsecurity=False
+                        ).hexdigest()
                     if path == "/" or filtered_out(path, member, rules):
                         continue
                     path = _resolve_parent_path(view, path)
@@ -357,12 +412,29 @@ def build_layer(
                         dst.addfile(info, src.extractfile(member))
                     else:
                         dst.addfile(info)
+            name = control["Package"]
+            if control.get("Multi-Arch") == "same":
+                name += ":" + control["Architecture"]
+            info_dir = _resolve_parent_path(entries, _DPKG_INFO + name)
+            mtime = max((m.mtime for m, _ in control_members), default=0)
+            list_bytes = "".join(p + "\n" for p in listed_paths).encode()
+            _add_bytes(dst, info_dir + ".list", list_bytes, 0o644, mtime)
+            for member, data in control_members:
+                suffix = member.name.removeprefix("./")
+                _add_bytes(dst, f"{info_dir}.{suffix}", data, member.mode, member.mtime)
+            conffiles = [(p, md5[p]) for p in conffile_paths]
+            records.append((control["Package"], status_record(control, conffiles)))
+    if status_out is not None:
+        status = "".join(r + "\n" for _, r in sorted(records)).encode()
+        with tarfile.open(status_out, "w", format=tarfile.GNU_FORMAT) as dst:
+            _add_bytes(dst, _DPKG_STATUS, status, 0o644, 0)
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-oci-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--status-out", type=Path)
     parser.add_argument(
         "--deb",
         nargs=2,
@@ -372,7 +444,7 @@ def main(argv: list[str] | None = None) -> None:
         metavar=("CONTROL", "DATA"),
     )
     args = parser.parse_args(argv)
-    build_layer(args.base_oci_dir, args.deb, args.out)
+    build_layer(args.base_oci_dir, args.deb, args.out, args.status_out)
 
 
 if __name__ == "__main__":
