@@ -29,10 +29,12 @@ if [[ -n "${SPACE_PRIVILEGED_TEST_FILTERS:-}" ]]; then
   # Undo only the split target's own skips, not additional developer skips.
   export SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
   mapfile -t filters <<<"$SPACE_PRIVILEGED_TEST_FILTERS"
+  remaining=("${filters[@]}")
   forwarded=()
   for arg in "$@"; do
-    for filter in "${filters[@]}"; do
-      if [[ "$arg" == "--skip=$filter" ]]; then
+    for i in "${!remaining[@]}"; do
+      if [[ "$arg" == "--skip=${remaining[i]}" ]]; then
+        unset 'remaining[i]'
         continue 2
       fi
     done

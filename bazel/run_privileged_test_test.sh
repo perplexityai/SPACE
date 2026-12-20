@@ -23,6 +23,8 @@ unset TESTBRIDGE_TEST_ONLY
 run=(bash "$1" "$0" --skip=fixture::mount --skip=fixture::volume --skip=other)
 export EXPECTED="--skip=other fixture::mount fixture::volume"
 [[ "$("${run[@]}")" == elevated ]]
+export EXPECTED="--skip=other --skip=fixture::volume fixture::mount fixture::volume"
+[[ "$("${run[@]}" --skip=fixture::volume)" == elevated ]]
 export EXPECTED="--skip=other fixture::mount"
 [[ "$("${run[@]}" fixture::mount)" == elevated ]]
 [[ "$(TESTBRIDGE_TEST_ONLY=fixture::mount "${run[@]}")" == elevated ]]
