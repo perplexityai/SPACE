@@ -1,8 +1,8 @@
 # What the maintainer scripts of the service images' Debian packages
 # (_IMAGE_DEBS in BUILD.bazel) leave in the image, for //bazel:deb_script_outputs.
-# Every added package with a preinst, postinst or interest trigger needs an
-# entry: outputs that reproduce the scripts' files, and a reason for anything
-# they do that is not reproduced.
+# Every added package with a preinst, postinst or interest trigger, and every
+# trigger they activate, needs an entry: outputs that reproduce the scripts'
+# files, and a reason for anything they do that is not reproduced.
 packages:
   ca-certificates:
     outputs:
@@ -42,3 +42,7 @@ packages:
     no_image_effect: Copies /usr/etc/gss/mech only on upgrades from before 1.12.1.
   openssl:
     no_image_effect: The payload already has /usr/lib/ssl, so it links nothing.
+triggers:
+  ldconfig:
+    outputs: [{ld-cache: {}}]
+    left_open: ldconfig's /var/cache/ldconfig/aux-cache records inodes and mtimes.

@@ -95,7 +95,7 @@ differences:
     path: "/etc/ssl/certs/ca-certificates.crt"
     status: open
     reason: "Legacy generates the bundle with update-ca-certificates from the Debian package; the Bazel worker ships a different upstream bundle."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
+  - image: "worker"
     kind: "content"
     path: "/etc/ld.so.cache"
     status: open

@@ -1,9 +1,10 @@
 """Unit tests for deb_script_outputs.
 
-Only what the action's own base self-check cannot cover: which packages the
-config must cover, the heredoc rules, trigger interest lines, that outputs
-never replace a path, and that the self-check fails. ca-rehash's links, bundle
-and subject hashes are checked in every action whose base has ca-certificates.
+Only what the action's own base self-check cannot cover: what the config must
+cover (packages and activated triggers), the heredoc rules, trigger interest
+lines, that outputs never replace a path, and that the self-check fails. Every
+action checks ld-cache's format and order, and ca-rehash's links, bundle and
+subject hashes, against its base.
 """
 
 from __future__ import annotations
@@ -46,6 +47,9 @@ CONFIG = """packages:
     outputs: [{trigger-interests: {}}]
   unused:
     no_image_effect: not in this image
+triggers:
+  act: {no_image_effect: x}
+  /usr/share/watched: {left_open: x}
 """
 
 
@@ -62,8 +66,11 @@ class DebScriptOutputsTest(unittest.TestCase):
                     _member(info + "foo.postinst", mode=0o755, data=POSTINST),
                     _member(info + "foo.triggers", data=b"interest-noawait shared\n"),
                     _member(info + "libbar:amd64.list", data=b"/.\n"),
-                    _member(info + "libbar:amd64.triggers", data=b"interest new\n"),
-                    _member(info + "plain.list", data=b"/.\n"),
+                    _member(
+                        info + "libbar:amd64.triggers",
+                        data=b"interest new\nactivate-noawait act\n",
+                    ),
+                    _member(info + "plain.list", data=b"/.\n/usr/share/watched/x\n"),
                     _member("etc/existing", data=b"x"),
                 ]
             )
@@ -88,6 +95,7 @@ class DebScriptOutputsTest(unittest.TestCase):
             ),
             _member("var/lib/dpkg/triggers", kind=DIR, mode=0o755),
             _member("var/lib/dpkg/triggers/shared", data=b"other\n"),
+            _member("var/lib/dpkg/triggers/File", data=b"/usr/share/watched w\n"),
         ]
         write_oci_layout(base, make_config(), [_layer(layer)])
         (self.root / "c.yaml").write_text(config)
@@ -122,7 +130,8 @@ class DebScriptOutputsTest(unittest.TestCase):
             "libbar: interest triggers need", CONFIG.replace("[{trigger-in", "[{x")
         )
         self._fails(
-            "plain: has no maintainer scripts", CONFIG + "  plain: {left_open: x}\n"
+            "plain: has no maintainer scripts",
+            CONFIG.replace("  unused:", "  plain: {left_open: x}\n  unused:"),
         )
 
     def test_every_entry_says_what_it_covers(self):
@@ -139,6 +148,10 @@ class DebScriptOutputsTest(unittest.TestCase):
         self._fails(
             "mode 448 must be a quoted", CONFIG.replace('mode: "0700"', "mode: 0700")
         )
+
+    def test_every_activated_trigger_is_covered(self):
+        self._fails("trigger act: activated", CONFIG.replace("  act:", "  x:"))
+        self._fails("trigger /usr/share/watched:", CONFIG.replace("/watched:", "/x:"))
 
     def test_heredoc_without_expansion(self):
         self._fails(

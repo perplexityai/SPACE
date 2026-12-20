@@ -11,12 +11,16 @@ caller says which package uses which:
         outputs: [{<mechanism>: {<args>}}, ...]
         no_image_effect: <why the scripts change nothing in the image>
         left_open: <what the scripts do that no output reproduces>
+    triggers:
+      <name>: {same keys, for what the interested packages do when triggered}
 
-Every added package with a preinst, postinst or `interest` trigger must have an
-entry; entries for packages no layer adds are ignored, so one config can serve
-several images. Outputs never replace a path the image already has.
+Every added package with a preinst, postinst or `interest` trigger, and every
+trigger an added package activates (explicitly or through a file trigger), must
+have an entry; other entries are ignored, so one config can serve several
+images. Outputs never replace a path the image already has, except ld-cache.
 
-Before anything else, the action checks ca-rehash against the base: when the
+Before anything else, the action checks its mechanisms against the base: the
+base's /etc/ld.so.cache must equal ld-cache of the base alone, and when the
 base has ca-certificates installed, the links and bundle derived from its own
 /etc/ca-certificates.conf must equal its /etc/ssl/certs.
 
@@ -29,10 +33,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
+import functools
 import hashlib
 import io
 import posixpath
 import re
+import struct
 import tarfile
 from pathlib import Path
 
@@ -250,6 +257,160 @@ def trigger_interests(image: Image, package: str, triggers: str) -> None:
         image.write(path, "file", 0o644, old + line.encode(), replace=True)
 
 
+# ASCII digits only, like glibc's _dl_cache_libcmp.
+_DIGITS = "0123456789"
+_HWCAP_DIRS = {"glibc-hwcaps", "haswell", "i686", "tls", "x86_64", "xeon_phi"}
+_LD_CACHE = "/etc/ld.so.cache"
+_LD_MAGIC = b"glibc-ld.so.cache1.1"
+
+
+def _libcmp(a: str, b: str) -> int:
+    """glibc _dl_cache_libcmp: compare names, digit runs as numbers."""
+    i = j = 0
+    while i < len(a):
+        if a[i] in _DIGITS:
+            if j >= len(b) or b[j] not in _DIGITS:
+                return 1
+            si, sj = i, j
+            while i < len(a) and a[i] in _DIGITS:
+                i += 1
+            while j < len(b) and b[j] in _DIGITS:
+                j += 1
+            if int(a[si:i]) != int(b[sj:j]):
+                return int(a[si:i]) - int(b[sj:j])
+            continue
+        if j < len(b) and b[j] in _DIGITS:
+            return -1
+        if j >= len(b) or a[i] != b[j]:
+            return ord(a[i]) - (ord(b[j]) if j < len(b) else 0)
+        i, j = i + 1, j + 1
+    return -(ord(b[j]) if j < len(b) else 0)
+
+
+def _soname(elf: bytes) -> tuple[bool, str | None]:
+    """(is an x86-64 shared object ldconfig caches, its DT_SONAME)."""
+    if elf[:5] != b"\x7fELF\x02" or struct.unpack_from("<HH", elf, 16) != (3, 62):
+        return False, None
+    (phoff,) = struct.unpack_from("<Q", elf, 32)
+    size, count = struct.unpack_from("<HH", elf, 54)
+    phdrs = [
+        struct.unpack_from("<IIQQQQQQ", elf, phoff + k * size) for k in range(count)
+    ]
+    dynamic = [p for p in phdrs if p[0] == 2]  # PT_DYNAMIC
+    if not dynamic or dynamic[0][5] == 0:
+        return False, None
+    tags, off = {}, dynamic[0][2]
+    while (tag := struct.unpack_from("<qQ", elf, off))[0] != 0:
+        tags.setdefault(tag[0], tag[1])
+        off += 16
+    if 5 not in tags:  # DT_STRTAB
+        return False, None
+    load = next((p for p in phdrs if p[0] == 1 and p[3] <= tags[5] < p[3] + p[5]), None)
+    if 14 not in tags:  # DT_SONAME
+        return True, None
+    start = tags[5] - (load[3] - load[2] if load else 0) + tags[14]
+    return True, elf[start : elf.index(b"\0", start)].decode()
+
+
+def _ld_dirs(image: Image, conf: str = "/etc/ld.so.conf") -> list[str]:
+    dirs = []
+    for line in image.read(conf).decode().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.startswith(("include ", "include\t")):
+            for pattern in line[8:].split():
+                parent, glob = posixpath.split(pattern)
+                if not parent.startswith("/") or re.search(r"[*?[]", parent):
+                    fail(f"{conf}: unsupported include {pattern}")
+                for name in image.listdir(parent):
+                    if fnmatch.fnmatchcase(name, glob):
+                        dirs += _ld_dirs(image, f"{parent}/{name}")
+        elif line.startswith(("hwcap ", "hwcap\t")):
+            fail(f"{conf}: hwcap lines are not supported")
+        elif line:
+            dirs.append(line.rstrip("/"))
+    return dirs
+
+
+def ld_cache(image: Image) -> bytes:
+    """What ldconfig writes to /etc/ld.so.cache; fails if it would add links."""
+    base = image.read(_LD_CACHE)
+    if not base.startswith(_LD_MAGIC):
+        fail(f"{_LD_CACHE} is not in the glibc-ld.so.cache1.1 format")
+    seen, libs = set(), []
+    dirs = _ld_dirs(image) + ["/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"]
+    for d in dirs:
+        entry = image.get(d)
+        if entry is None or entry.kind != "dir" or entry.path in seen:
+            continue
+        seen.add(entry.path)
+        found = {}  # soname -> (name, is_link)
+        for name in image.listdir(d):
+            target = image.get(f"{d}/{name}")
+            if target is not None and target.kind == "dir" and name in _HWCAP_DIRS:
+                fail(f"hwcap subdirectory {d}/{name} is not supported")
+            dso = name.startswith(("ld.so.", "ld64.so.")) or (
+                name.startswith(("lib", "ld-")) and ".so" in name
+            )
+            if target is None or target.kind != "file" or not dso:
+                continue
+            ok, soname = _soname(image.read(target.path))
+            if not ok:
+                continue
+            soname = soname or name
+            real = posixpath.basename(target.path)
+            is_link = image.entries[f"{entry.path}/{name}"].kind == "symlink" and (
+                real == soname or (real.endswith(".so") and soname.startswith(real))
+            )
+            soname = name if is_link else soname
+            old = found.get(soname)
+            if (
+                old is None
+                or (not is_link and old[1])
+                or (is_link == old[1] and _libcmp(old[0], name) < 0)
+            ):
+                found[soname] = (name, is_link)
+        for soname, (name, _) in found.items():
+            link = image.get(f"{d}/{soname}")
+            if link is None or link.path != image.get(f"{d}/{name}").path:
+                fail(f"ldconfig would link {d}/{soname} to {name}")
+            libs.append((soname, f"{d}/{soname}"))
+    # glibc's compare(): descending library name, entries in input order.
+    libs.sort(key=functools.cmp_to_key(lambda a, b: _libcmp(b[0], a[0])))
+    # The string table is sorted by suffix so tails are shared.
+    strings, table, offsets = (
+        sorted({s for lib in libs for s in lib}, key=lambda s: s[::-1]),
+        b"",
+        {},
+    )
+    prev = b""
+    for s in reversed(strings):
+        raw = s.encode()
+        if prev.endswith(raw):
+            offsets[s] = offsets[prev.decode()] + len(prev) - len(raw)
+        else:
+            offsets[s], prev = len(table), raw
+            table += raw + b"\0"
+    header = 48 + 24 * len(libs)
+    ext = (header + len(table) + 3) // 4 * 4
+    out = _LD_MAGIC + struct.pack("<IIB3xI3I", len(libs), len(table), 2, ext, 0, 0, 0)
+    for soname, path in libs:  # FLAG_ELF_LIBC6 | FLAG_X8664_LIB64
+        out += struct.pack(
+            "<iIIIQ", 0x0303, header + offsets[soname], header + offsets[path], 0, 0
+        )
+    out = (out + table).ljust(ext, b"\0")
+    # The generator extension section, copied from the base's cache.
+    base_ext = struct.unpack_from("<I", base, 32)[0]
+    magic, count = struct.unpack_from("<II", base, base_ext)
+    sections = [
+        struct.unpack_from("<IIII", base, base_ext + 8 + 16 * k) for k in range(count)
+    ]
+    if magic != 0xEAA42174 or [t for t, *_ in sections] != [0]:
+        fail(f"{_LD_CACHE}: unsupported extension sections")
+    generator = base[sections[0][2] : sections[0][2] + sections[0][3]]
+    out += struct.pack("<II4I", magic, 1, 0, 0, ext + 24, len(generator))
+    return out + generator
+
+
 def run_outputs(image: Image, package: str, scripts: dict[str, str], outputs) -> None:
     for item in outputs:
         ((mechanism, args),) = item.items()
@@ -272,6 +433,8 @@ def run_outputs(image: Image, package: str, scripts: dict[str, str], outputs) ->
             image.write(args["path"], "file", mode, data)
         elif mechanism == "ca-rehash" and args.get("enable") == "all":
             ca_rehash(image, args["conf"])
+        elif mechanism == "ld-cache":
+            image.write(_LD_CACHE, "file", 0o644, ld_cache(image), replace=True)
         elif mechanism == "trigger-interests":
             trigger_interests(image, package, scripts.get("triggers", ""))
         else:
@@ -279,7 +442,9 @@ def run_outputs(image: Image, package: str, scripts: dict[str, str], outputs) ->
 
 
 def check_base(base: Image) -> None:
-    """Fail unless ca-rehash reproduces what the base's own scripts wrote."""
+    """Fail unless ld-cache and ca-rehash reproduce what the base's scripts wrote."""
+    if base.get(_LD_CACHE) and ld_cache(base) != base.read(_LD_CACHE):
+        fail(f"ld-cache does not reproduce the base's {_LD_CACHE}")
     status = base.read("/var/lib/dpkg/status").decode()
     if not re.search(
         r"^Package: ca-certificates\n(.+\n)*Status: .* installed$", status, re.MULTILINE
@@ -298,19 +463,31 @@ def build(base_oci_dir: Path, layers: list[Path], config_path: Path, out: Path) 
     _, base_layers = oci.load_oci_image(base_oci_dir, "linux/amd64")
     check_base(Image(oci.replay_layers(base_layers)))
     image = Image(oci.replay_layers(base_layers + layers))
-    packages = (yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}).get(
-        "packages", {}
-    )
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    packages, triggers = config.get("packages", {}), config.get("triggers", {})
     keys = {"outputs", "no_image_effect", "left_open"}
-    errors = [f"{p}: unknown keys" for p, e in packages.items() if set(e) - keys]
+    errors = [
+        f"{p}: unknown keys"
+        for p, e in {**packages, **triggers}.items()
+        if set(e) - keys
+    ]
     errors += [
         f"{p}: needs outputs or a no_image_effect/left_open reason"
-        for p, e in packages.items()
+        for p, e in {**packages, **triggers}.items()
         if not e.get("outputs")
         and not any(
             str(e.get(k) or "").strip() for k in ("no_image_effect", "left_open")
         )
     ]
+    file_triggers = (
+        [
+            line.split()[0]
+            for line in image.read("/var/lib/dpkg/triggers/File").decode().splitlines()
+        ]
+        if image.get("/var/lib/dpkg/triggers/File")
+        else []
+    )
+    activated = set()
     added = sorted(
         p.removesuffix(".list")
         for p, e in image.entries.items()
@@ -321,6 +498,14 @@ def build(base_oci_dir: Path, layers: list[Path], config_path: Path, out: Path) 
             s: image.read(f"{info}.{s}").decode()
             for s in ("preinst", "postinst", "triggers")
             if f"{info}.{s}" in image.entries
+        }
+        for line in scripts.get("triggers", "").splitlines():
+            words = line.split("#")[0].split()
+            if words and words[0].startswith("activate"):
+                activated.add(words[1])
+        paths = image.read(f"{info}.list").decode().splitlines()
+        activated |= {
+            t for t in file_triggers for p in paths if p == t or p.startswith(t + "/")
         }
         name = posixpath.basename(info)  # with :arch for Multi-Arch: same
         package = name.split(":")[0]
@@ -337,6 +522,11 @@ def build(base_oci_dir: Path, layers: list[Path], config_path: Path, out: Path) 
             errors.append(f"{package}: interest triggers need trigger-interests")
         else:
             run_outputs(image, name, scripts, entry.get("outputs", []))
+    for trigger in sorted(activated):  # dpkg runs triggers after configuring
+        if trigger not in triggers:
+            errors.append(f"trigger {trigger}: activated but not covered by the config")
+        else:
+            run_outputs(image, trigger, {}, triggers[trigger].get("outputs", []))
     if errors:
         fail("config does not match the packages:\n  " + "\n  ".join(errors))
 
