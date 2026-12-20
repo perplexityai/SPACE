@@ -8,7 +8,7 @@
     "build": "vite build && vite build --config legacy/vite.config.ts",
     "build:new": "vite build",
     "build:legacy": "vite build --config legacy/vite.config.ts",
-    "test": "node --experimental-strip-types --test src/lib/*.test.ts",
+    "test": "node --experimental-strip-types --test \"src/**/*.test.ts\"",
     "start": "node server.js"
   },
   "dependencies": {

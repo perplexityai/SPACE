@@ -1,0 +1,150 @@
+.space-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.space-detail-wide {
+  grid-column: 1 / -1;
+}
+
+.space-detail-wide:empty {
+  display: none;
+}
+
+.space-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border-soft);
+}
+
+.space-summary-group {
+  min-width: 0;
+  background: var(--bg-raised);
+  padding: var(--panel-inset);
+  overflow-wrap: anywhere;
+}
+
+.space-summary-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: var(--space-2);
+}
+
+.space-summary-lead {
+  font-size: var(--type-compact);
+  margin-bottom: var(--space-2);
+}
+
+.space-panel .ant-descriptions-item-container:has(> .ant-descriptions-item-label + .ant-descriptions-item-content) {
+  display: grid;
+  grid-template-columns: min(34%, 130px) minmax(0, 1fr);
+  column-gap: 12px;
+}
+
+.space-panel .ant-descriptions-item-container > .ant-descriptions-item-label {
+  max-width: 100%;
+  padding-inline-end: 0;
+}
+
+.space-panel .ant-descriptions-item-label::after {
+  content: none;
+}
+
+.space-panel .ant-descriptions-item-label {
+  color: var(--fg-secondary);
+  font-size: var(--type-compact);
+  line-height: 1.5;
+  padding-inline-end: 8px;
+}
+
+.space-panel .ant-descriptions-item-content,
+.space-summary-lead .ant-typography {
+  font-size: var(--type-compact);
+  line-height: 1.5;
+}
+
+/* Bound nested flex items, not the text: IDs and metadata remain selectable. */
+.ant-descriptions-item-content :where(.ant-space, .ant-space-item, .ant-typography, code),
+.space-panel-header :where(.ant-space, .ant-space-item),
+.space-page-header :where(.ant-space, .ant-space-item),
+.space-policy-editor :where(.ant-space, .ant-space-item) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.ant-descriptions-item-content .space-status-pill,
+.space-policy-editor .space-status-pill {
+  border-radius: var(--radius-sm);
+}
+
+.space-panel .ant-descriptions-row:has(> th) > th {
+  padding-bottom: 2px;
+}
+
+.space-panel .ant-descriptions-row:has(> th) + tr:not(:last-child) > td {
+  padding-bottom: 14px;
+}
+
+@media (max-width: 800px) {
+  .space-detail-grid,
+  .space-summary-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Descriptions: keep values bounded inside cells so long pills/hashes never collide across columns or clip cards */
+.ant-descriptions .ant-descriptions-view table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.ant-descriptions .ant-descriptions-item-container {
+  min-width: 0;
+  align-items: baseline;
+}
+
+.ant-descriptions .ant-descriptions-item-label {
+  flex-shrink: 0;
+  max-width: 48%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ant-descriptions .ant-descriptions-item-content {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.space-key-details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font-size: var(--type-compact);
+  font-variant-numeric: tabular-nums;
+}
+
+.space-key-details dt {
+  color: var(--fg-secondary);
+}
+
+.space-key-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 374px) {
+  .space-panel .space-account-details .ant-descriptions-item-container:has(> .ant-descriptions-item-label + .ant-descriptions-item-content) {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 4px;
+  }
+}
