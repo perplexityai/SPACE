@@ -316,6 +316,17 @@ py_binary(
     deps = ["@rules_python//python/runfiles"],
 )
 
+py_test(
+    name = "nonroot_runner_test",
+    size = "small",
+    srcs = [
+        "nonroot_runner.py",
+        "nonroot_runner_test.py",
+        "verify_suite_parity.py",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)
+
 py_binary(
     name = "rust_error_policy_test_runner",
     srcs = ["rust_error_policy_test.py"],

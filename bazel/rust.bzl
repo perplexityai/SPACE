@@ -723,6 +723,10 @@ def _privileged_rbe_env(existing):
         env.update(existing)
     return env
 
+def _unprivileged_env(existing):
+    # Ordinary OCI workers may have uid 0 without the privileges of a VM.
+    return dict(existing or {}, SPACE_CI_REQUIRE_TEST_PRIVILEGE = "unprivileged")
+
 def _merge_env_inherit(existing, extra):
     merged = list(existing or [])
     for var in extra:
@@ -788,7 +792,7 @@ def _nonroot_test(name, binary, kwargs, companion, services = None, data = None,
         "name": "nonroot_" + name,
         "args": args + list(kwargs.get("args") or []),
         "data": inputs + list(data or []),
-        "env": _prefix_manifest_dir(env or kwargs.get("env") or {}),
+        "env": _prefix_manifest_dir(_unprivileged_env(env or kwargs.get("env"))),
         "exec_properties": props,
         "tags": ["unprivileged-rust"],
         "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
@@ -870,8 +874,6 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, companio
     user_data = kwargs.get("data")
     service_data = [":" + raw_name] + extra_service_data + (list(user_data) if type(user_data) == "list" else [])
     if is_priv_rbe or is_priv_btrfs:
-        nonroot_env = dict(itest_env)
-        nonroot_env.pop("SPACE_CI_REQUIRE_TEST_PRIVILEGE", None)
         _nonroot_test(
             name,
             ":" + raw_name,
@@ -879,7 +881,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, companio
             companion,
             services = services,
             data = service_data[1:],
-            env = nonroot_env,
+            env = itest_env,
         )
 
     service_kwargs = {
@@ -995,6 +997,24 @@ def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_fi
     if "privileged-rbe" not in merged_tags:
         merged_tags.append("privileged-rbe")
     merged_data = [test_target] + list(data or [])
+    if default_filters:
+        # This split wrapper has no nonroot companion. Validate its own
+        # libtest filters against the compiled inventory without running tests.
+        _sh_test(
+            name = name + "_filters_test",
+            srcs = ["//bazel/itest:service_test_wrapper.sh"],
+            args = [
+                "$(rlocationpath //bazel:nonroot_runner)",
+                "--binary=$(rlocationpath %s)" % test_target,
+                "--manifest=$(rlocationpath :Cargo.toml)",
+                "--nextest=$(rlocationpath //:.config/nextest.toml)",
+                "--target=unit_test",
+            ] + ["--check-filter=" + pattern for pattern in default_filters],
+            data = [test_target, ":Cargo.toml", "//:.config/nextest.toml", "//bazel:nonroot_runner"],
+            size = "small",
+            target_compatible_with = ["@platforms//os:linux"],
+            deps = ["@rules_shell//shell/runfiles"],
+        )
     wrapper_args = []
     for pattern in (default_filters or []):
         wrapper_args.extend(["--default-filter", pattern])
@@ -1038,12 +1058,12 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
             "@rules_rust//rust/toolchain:current_cargo_files",
             "@rules_rust//rust/toolchain:current_rustc_files",
         ],
-        env = {
+        env = _unprivileged_env({
             "ARCHCHECK_RLOCATION": "$(rlocationpath %s)" % binary,
             "CARGO_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
             "CARGO_TOML_RLOCATION": "$(rlocationpath //:Cargo.toml)",
             "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-        },
+        }),
         deps = ["@rules_shell//shell/runfiles"],
         **kwargs
     )
@@ -1078,6 +1098,8 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     needs_redis_cluster = "service-redis-cluster" in tags
     is_priv_rbe = "privileged-rbe" in tags
     is_priv_btrfs = "privileged-btrfs" in tags
+    if not is_priv_rbe and not is_priv_btrfs:
+        kwargs["env"] = _unprivileged_env(kwargs.get("env"))
     companion = struct(
         firecracker = nonroot_firecracker,
         install_root = nonroot_install_root,
