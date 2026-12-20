@@ -25,14 +25,20 @@ if [[ -f "${test_bin_abs}.runfiles_manifest" ]]; then
   ln -s "${test_bin_abs}.runfiles_manifest" "${staged_bin}.runfiles_manifest"
 fi
 
-if [[ "${test_bin}" == "crates/l40_api/sbx/mgr/server/unit_test" || "${test_bin}" == *"/crates/l40_api/sbx/mgr/server/unit_test" ]]; then
-  # Only run the privileged test clauses from `.config/nextest.toml` as root:
-  # running the full 2,164-test unprivileged suite as root lets `create_dir_all`
-  # succeed under `/space/cache/sandboxes`, which causes unprivileged
-  # `service::runtime_upgrade::rpc::tests` to enter `volmgr`'s 180s
-  # `VOLUME_MANAGER_RESTART_BUDGET` retry loop against the absent volmgr socket.
-  # All unprivileged `sbx/mgr/server:unit_test` cases already run in the main
-  # sandboxed Bazel test job.
+if [[ -n "${SPACE_PRIVILEGED_TEST_FILTERS:-}" ]]; then
+  # Undo only the split target's own skips, not additional developer skips.
+  export SPACE_CI_REQUIRE_TEST_PRIVILEGE=1
+  mapfile -t filters <<<"$SPACE_PRIVILEGED_TEST_FILTERS"
+  forwarded=()
+  for arg in "$@"; do
+    for filter in "${filters[@]}"; do
+      if [[ "$arg" == "--skip=$filter" ]]; then
+        continue 2
+      fi
+    done
+    forwarded+=("$arg")
+  done
+  set -- "${forwarded[@]}"
   has_positional_filter=0
   skip_next=0
   after_double_dash=0
@@ -60,12 +66,15 @@ if [[ "${test_bin}" == "crates/l40_api/sbx/mgr/server/unit_test" || "${test_bin}
         ;;
     esac
   done
-  if [[ -z "${TESTBRIDGE_TEST_ONLY:-}" ]] && (( ! has_positional_filter )); then
-    set -- "$@" \
-      transfer_directory::tests::distinct_service_uids_can_exchange_downloads \
-      snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group \
-      snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group \
-      service::guest_update::tests::driver::
+  if [[ -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+    set -- "$@" "$TESTBRIDGE_TEST_ONLY"
+  elif (( ! has_positional_filter )); then
+    set -- "$@" "${filters[@]}"
+  fi
+  # libtest succeeds on empty selections. Check the final arguments before sudo.
+  if ! "$staged_bin" --list "$@" | grep -E ': test$' >/dev/null; then
+    echo "No privileged tests selected for $test_bin" >&2
+    exit 1
   fi
 fi
 

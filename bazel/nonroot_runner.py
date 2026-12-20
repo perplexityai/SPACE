@@ -145,6 +145,11 @@ def main() -> None:
             full = list_tests(exe, ["--include-ignored"])
         check_inventory(package, patterns, full, args.check_filter)
         if args.check_filter:
+            privileged = set(list_tests(exe, ["--include-ignored", *args.check_filter]))
+            ordinary = set(list_tests(exe, [f"--skip={f}" for f in args.check_filter]))
+            if not privileged or ordinary != set(full) - privileged:
+                raise SystemExit(f"{package}: invalid libtest partition")
+            print(f"{package}: {len(ordinary)} ordinary, {len(privileged)} privileged")
             return
     if not tests:
         raise SystemExit(f"no libtest inventory for {binary}")

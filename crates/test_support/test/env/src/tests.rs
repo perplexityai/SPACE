@@ -17,7 +17,9 @@ fn unlisted_root_test_fails_even_as_container_root() {
     }
     let required = Some(OsStr::new("1"));
     assert!(check_root("mount a fixture", true, required));
-    assert!(std::panic::catch_unwind(|| check_root("mount a fixture", false, required)).is_err());
+    let failure =
+        std::panic::catch_unwind(|| check_root("mount a fixture", false, required)).unwrap_err();
+    assert!(panic_message(&failure).contains("requires root to mount a fixture"));
 }
 
 #[test]

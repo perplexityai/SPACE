@@ -1068,7 +1068,7 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, **kwargs):
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
@@ -1082,6 +1082,8 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         by unit_test.
       variant_doc_test_visibility: Map from isolated feature variant suffix
         to a visibility list for its otherwise private doctest.
+      privileged_filters: Libtest substrings reserved for a separate privileged
+        wrapper and restored by the local privileged runner.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
         `service-postgres` / `service-redis` / `service-redis-cluster` /
         `private-cgroup-ns` targets,
@@ -1100,6 +1102,9 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     is_priv_btrfs = "privileged-btrfs" in tags
     if not is_priv_rbe and not is_priv_btrfs:
         kwargs["env"] = _unprivileged_env(kwargs.get("env"))
+    if privileged_filters:
+        kwargs["args"] = list(kwargs.get("args") or []) + ["--skip=" + f for f in privileged_filters]
+        kwargs["env"] = dict(kwargs.get("env") or {}, SPACE_PRIVILEGED_TEST_FILTERS = "\n".join(privileged_filters))
     companion = struct(
         firecracker = nonroot_firecracker,
         install_root = nonroot_install_root,

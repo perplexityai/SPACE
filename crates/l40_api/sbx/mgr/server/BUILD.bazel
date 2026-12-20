@@ -786,7 +786,7 @@ space_rust_test(
         "//crates/l40_api/volmgr/client:lib": "pplx_space_volmgr_client",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
-    args = ["--test-threads=1"] + ["--skip=" + pattern for pattern in _PRIVILEGED_FILTERS],
+    args = ["--test-threads=1"],
     compile_data = [
         "src/service/template_apps/observe.sh",
         "//proto:srcs",
@@ -804,6 +804,7 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",
     },
+    privileged_filters = _PRIVILEGED_FILTERS,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",

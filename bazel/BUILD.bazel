@@ -295,6 +295,15 @@ test_suite(
     tests = PRIVILEGED_RUST_TESTS,
 )
 
+sh_test(
+    name = "run_privileged_test_test",
+    size = "small",
+    srcs = ["run_privileged_test_test.sh"],
+    args = ["$(location :run_privileged_test.sh)"],
+    data = [":run_privileged_test.sh"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
 sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
