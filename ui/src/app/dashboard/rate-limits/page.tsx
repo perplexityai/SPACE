@@ -393,7 +393,7 @@ export default function RateLimitsPage() {
                     </div>
                   ) : (
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      {rows.slice(0, 40).map((key, idx) => (
+                      {rows.map((key, idx) => (
                         <div
                           key={key}
                           style={{
