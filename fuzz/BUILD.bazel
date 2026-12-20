@@ -68,7 +68,7 @@ sh_test(
 # `rustup`/`clang`/`protoc`, and must never be cached.
 sh_test(
     name = "slot_dhcp_fuzz_test",
-    timeout = "long",
+    timeout = "moderate",
     srcs = ["slot_dhcp_fuzz_test.sh"],
     data = [
         "//:Cargo.toml",
@@ -85,6 +85,9 @@ sh_test(
             "target/**",
         ],
     ),
+    # Deliberately inherit PATH so this non-hermetic functional test uses the
+    # runner's host rustup, clang, and protoc.
+    env_inherit = ["PATH"],
     tags = [
         "external",
         "functional_test",

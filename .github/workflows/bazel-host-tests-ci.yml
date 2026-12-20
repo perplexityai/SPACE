@@ -158,10 +158,11 @@ jobs:
           fi
           mkdir -p bazel-profiles
           # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          # Disable retries so a crash that does not reproduce on retry fails instead of passing as FLAKY.
           bazel test --config=ci --profile=bazel-profiles/dhcp-fuzz.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=functional_test \
-            --test_env=PATH \
+            --flaky_test_attempts=1 \
             --test_output=all \
             //fuzz:slot_dhcp_fuzz_test
       - name: Upload failing fuzz inputs
