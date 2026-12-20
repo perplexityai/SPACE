@@ -36,21 +36,10 @@ type ReplayKey = (OrgId, &'static str, &'static str, String);
 #[derive(Default)]
 struct InMemoryVolumeStore {
     entries: Mutex<HashMap<ReplayKey, (RequestFingerprint, VolumeRecord)>>,
-    create_calls: AtomicUsize,
-    fail_next: AtomicUsize,
-    inputs: Mutex<Vec<CreateVolumeStoreInput>>,
-}
-
-impl InMemoryVolumeStore {
-    fn len(&self) -> usize {
-        self.entries.lock().expect("lock").len()
-    }
 }
 
 impl VolumeStore for InMemoryVolumeStore {
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
-        self.create_calls.fetch_add(1, Ordering::SeqCst);
-        self.inputs.lock().expect("lock").push(input.clone());
         Box::pin(async move {
             let mut entries = self.entries.lock().expect("lock");
             let key = (
@@ -65,13 +54,6 @@ impl VolumeStore for InMemoryVolumeStore {
                 } else {
                     Err(VolumeStoreError::IdempotencyConflict)
                 };
-            }
-            if self
-                .fail_next
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Err(VolumeStoreError::ServiceUnavailable);
             }
             let record = VolumeRecord {
                 id: PublicVolumeId::new(),
@@ -88,7 +70,7 @@ impl VolumeStore for InMemoryVolumeStore {
     }
 }
 
-/// The store a test runs against.
+/// The store a test runs against. Every create test runs against both.
 #[derive(Clone, Copy, Debug)]
 enum StoreKind {
     InMemory,
@@ -104,15 +86,17 @@ enum Backend {
 struct Stored {
     key_org: OrgId,
     idempotency_key: String,
+    fingerprint: String,
     record: VolumeRecord,
 }
 
 /// One of the two stores, behind what a test observes from outside it: the
-/// calls and their inputs.
+/// calls, their inputs, and a failure on request before the store is called.
 struct TestStore {
     backend: Backend,
     pool: sqlx::PgPool,
     create_calls: AtomicUsize,
+    fail_next: AtomicUsize,
     inputs: Mutex<Vec<CreateVolumeStoreInput>>,
 }
 
@@ -127,6 +111,7 @@ impl TestStore {
             },
             pool: db.pool.clone(),
             create_calls: AtomicUsize::new(0),
+            fail_next: AtomicUsize::new(0),
             inputs: Mutex::default(),
         })
     }
@@ -136,9 +121,10 @@ impl TestStore {
         match &self.backend {
             Backend::InMemory(store) => {
                 let entries = store.entries.lock().expect("lock");
-                let stored = entries.iter().map(|(key, (_, record))| Stored {
+                let stored = entries.iter().map(|(key, (fingerprint, record))| Stored {
                     key_org: key.0,
                     idempotency_key: key.3.clone(),
+                    fingerprint: fingerprint.as_str().to_owned(),
                     record: record.clone(),
                 });
                 stored.collect()
@@ -163,6 +149,13 @@ impl VolumeStore for TestStore {
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
         self.inputs.lock().expect("lock").push(input.clone());
+        if self
+            .fail_next
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Box::pin(async { Err(VolumeStoreError::ServiceUnavailable) });
+        }
         match &self.backend {
             Backend::InMemory(store) => store.create_volume(input),
             Backend::Postgres(store) => store.create_volume(input),
@@ -170,7 +163,7 @@ impl VolumeStore for TestStore {
     }
 }
 
-/// Declares each listed test twice: against the in-memory store and against
+/// Declares each create test twice: against the in-memory store and against
 /// the Postgres store.
 macro_rules! on_both_stores {
     ($($test:ident),* $(,)?) => {
@@ -189,7 +182,16 @@ macro_rules! on_both_stores {
     };
 }
 
-on_both_stores!(create_volume_keeps_a_forged_owner_key_in_its_own_org);
+on_both_stores!(
+    create_volume_contract_replay_and_conflict,
+    create_volume_two_orgs_auth_and_federated_attribution,
+    create_volume_requires_an_asserted_owner_in_a_federated_org,
+    create_volume_passes_the_authenticated_user_to_the_store,
+    create_volume_refuses_a_credential_without_a_user,
+    create_volume_size_bounds,
+    create_volume_validation_retry_and_gating_parity,
+    create_volume_keeps_a_forged_owner_key_in_its_own_org,
+);
 
 async fn seed_key(
     db: &TestDb,
@@ -314,13 +316,12 @@ async fn post(
     .await
 }
 
-#[tokio::test]
-async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
+async fn create_volume_contract_replay_and_conflict(kind: StoreKind) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let key = "vol-key-1";
     seed_key(&db, org_id, key, false).await?;
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(
         &db,
         EnabledOrgs::Listed(BTreeSet::from([org_id])),
@@ -334,11 +335,14 @@ async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
     let headers = [("x-tenant-id", label.as_str())];
     let (st, _, first) = post(&app, Some(key), "k1", &headers).await;
     assert_eq!(st, StatusCode::CREATED);
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.len().await, 1);
     let id = first["id"].as_str().expect("volume ID");
     {
-        let entries = store.entries.lock().expect("lock");
-        let (fingerprint, record) = &entries[&(org_id, "POST", "/v1/volumes", "k1".to_owned())];
+        let Stored {
+            fingerprint,
+            record,
+            ..
+        } = store.find(org_id, "k1").await;
         assert_eq!(id, record.id.to_string());
         assert_eq!(record.org_id, org_id);
         assert_eq!(record.tenant_id, Some(tenant));
@@ -377,21 +381,24 @@ async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
     assert_eq!(st, StatusCode::CREATED);
     assert!(replay.get("tenant_id").is_none());
     assert_eq!(replay, first);
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.len().await, 1);
 
-    // RFC 3339 cannot represent a UTC offset with a seconds component.
-    {
-        let mut entries = store.entries.lock().expect("lock");
-        let (_, record) = entries
-            .get_mut(&(org_id, "POST", "/v1/volumes", "k1".to_owned()))
-            .expect("stored volume");
-        assert_eq!(record.tenant_id, Some(tenant));
-        let offset = time::UtcOffset::from_whole_seconds(1).expect("valid offset");
-        record.created_at = record.created_at.to_offset(offset);
+    // RFC 3339 cannot represent a UTC offset with a seconds component. Only
+    // the in-memory store can hold such a time: a stored replay cannot.
+    if let Backend::InMemory(memory) = &store.backend {
+        {
+            let mut entries = memory.entries.lock().expect("lock");
+            let (_, record) = entries
+                .get_mut(&(org_id, "POST", "/v1/volumes", "k1".to_owned()))
+                .expect("stored volume");
+            assert_eq!(record.tenant_id, Some(tenant));
+            let offset = time::UtcOffset::from_whole_seconds(1).expect("valid offset");
+            record.created_at = record.created_at.to_offset(offset);
+        }
+        let (st, _, err) = post(&app, Some(key), "k1", &[]).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err["code"], "internal");
     }
-    let (st, _, err) = post(&app, Some(key), "k1", &[]).await;
-    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(err["code"], "internal");
 
     let (r1, r2) = tokio::join!(
         send(
@@ -415,7 +422,7 @@ async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
     );
     assert_eq!((r1.0, r2.0), (StatusCode::CREATED, StatusCode::CREATED));
     assert_eq!(r1.2, r2.2);
-    assert_eq!(store.len(), 2);
+    assert_eq!(store.len().await, 2);
 
     let (st, _, err) = send(
         &app,
@@ -432,15 +439,16 @@ async fn create_volume_contract_replay_and_conflict() -> TestDbResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult<()> {
+async fn create_volume_two_orgs_auth_and_federated_attribution(
+    kind: StoreKind,
+) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_a = OrgId::from_uuid(SEED_ORG_ID);
     let org_b = OrgId::from_uuid(Uuid::from_u128(2));
     seed_key(&db, org_a, "ka", true).await?;
     seed_key(&db, org_b, "kb", false).await?;
 
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
 
     let (st, _, err) = post(
@@ -501,7 +509,7 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
             subject_id: subject.parse().unwrap(),
         })
     };
-    let entries = store.entries.lock().expect("lock");
+    let entries = store.stored().await;
     for (body, expected_org, owner) in [
         (&ba, org_a, VolumeOwner::Local),
         (&bb, org_b, VolumeOwner::Local),
@@ -509,11 +517,13 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
         (&v2, effective.org.id, named("456")),
     ] {
         assert!(body.get("tenant_id").is_none());
-        let (key, (_, record)) = entries
+        let Stored {
+            key_org, record, ..
+        } = entries
             .iter()
-            .find(|(_, (_, record))| body["id"] == record.id.to_string())
+            .find(|stored| body["id"] == stored.record.id.to_string())
             .expect("stored volume");
-        assert_eq!(key.0, expected_org);
+        assert_eq!(*key_org, expected_org);
         assert_eq!(record.org_id, expected_org);
         assert_eq!(record.owner, owner);
         assert_eq!(record.tenant_id, None);
@@ -525,8 +535,9 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
     Ok(())
 }
 
-#[tokio::test]
-async fn create_volume_requires_an_asserted_owner_in_a_federated_org() -> TestDbResult<()> {
+async fn create_volume_requires_an_asserted_owner_in_a_federated_org(
+    kind: StoreKind,
+) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let owner = crate::federated_identity::FederatedOwner {
         issuer: "test-issuer".parse()?,
@@ -539,7 +550,7 @@ async fn create_volume_requires_an_asserted_owner_in_a_federated_org() -> TestDb
     )
     .await?;
     seed_key(&db, effective.org_id, "local-only", false).await?;
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
     let (status, _, error) = post(&app, Some("local-only"), "no-owner", &[]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -552,8 +563,9 @@ async fn create_volume_requires_an_asserted_owner_in_a_federated_org() -> TestDb
     Ok(())
 }
 
-#[tokio::test]
-async fn create_volume_passes_the_authenticated_user_to_the_store() -> TestDbResult<()> {
+async fn create_volume_passes_the_authenticated_user_to_the_store(
+    kind: StoreKind,
+) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let key = "vol-owner-user";
@@ -563,7 +575,7 @@ async fn create_volume_passes_the_authenticated_user_to_the_store() -> TestDbRes
             .bind(crate::auth::hash_token(key))
             .fetch_one(&db.pool)
             .await?;
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
 
     // One key and one body: only the asserted owner changes between requests.
@@ -620,13 +632,12 @@ async fn create_volume_passes_the_authenticated_user_to_the_store() -> TestDbRes
     Ok(())
 }
 
-#[tokio::test]
-async fn create_volume_refuses_a_credential_without_a_user() -> TestDbResult<()> {
+async fn create_volume_refuses_a_credential_without_a_user(kind: StoreKind) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(Uuid::from_u128(2));
     let key = "vol-no-user";
     seed_key(&db, org_id, key, false).await?;
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
     let (status, _, _) = post(&app, Some(key), "with-user", &[]).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -649,16 +660,15 @@ async fn create_volume_refuses_a_credential_without_a_user() -> TestDbResult<()>
         "this operation requires an effective owner; a service credential cannot call it"
     );
     assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.len().await, 1);
     Ok(())
 }
 
-#[tokio::test]
-async fn create_volume_size_bounds() -> TestDbResult<()> {
+async fn create_volume_size_bounds(kind: StoreKind) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let key = "vol-size";
     seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
 
     // 2^44 MiB would overflow a u64 byte count.
@@ -695,14 +705,13 @@ async fn create_volume_size_bounds() -> TestDbResult<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> {
+async fn create_volume_validation_retry_and_gating_parity(kind: StoreKind) -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let key = "vol-key-val";
     seed_key(&db, org_id, key, false).await?;
 
-    let store = Arc::new(InMemoryVolumeStore::default());
+    let store = TestStore::new(kind, &db);
     let app = build_app(
         &db,
         EnabledOrgs::Listed(BTreeSet::from([org_id])),
@@ -801,13 +810,13 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(err["code"], json!("service_unavailable"));
     assert_eq!(err["retryable"], json!(true));
-    assert_eq!(store.len(), 0);
+    assert_eq!(store.len().await, 0);
 
     let (st, _, created) = post(&app, Some(key), "k-retry", &[]).await;
     let (strp, _, replayed) = post(&app, Some(key), "k-retry", &[]).await;
     assert_eq!((st, strp), (StatusCode::CREATED, StatusCode::CREATED));
     assert_eq!(replayed, created);
-    assert_eq!(store.len(), 1);
+    assert_eq!(store.len().await, 1);
 
     let app_off = build_app(&db, EnabledOrgs::None, Some(store.clone()), false).await?;
     let app_no_store = build_app(
