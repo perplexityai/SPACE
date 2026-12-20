@@ -20,9 +20,10 @@ Package: gone
 Status: deinstall ok config-files
 Version: 1.0
 """
+# Both spellings dpkg accepts; Ubuntu's base uses "path-exclude=/...".
 FILTERS = b"""path-exclude /usr/share/doc/*
-path-include /usr/share/doc/*/copyright
-path-exclude /usr/share/man/*
+path-include=/usr/share/doc/*/copyright
+path-exclude=/usr/share/man/*
 """
 
 
@@ -120,6 +121,44 @@ class DebLayerTest(unittest.TestCase):
                 ("usr/bin/foo", "", 0o755),
             ],
         )
+
+    def _config_rules(self, files: dict[str, bytes]) -> list[tuple[bool, str]]:
+        oci = self.root / "config"
+        layer = _layer([_member(path, data=data) for path, data in files.items()])
+        write_oci_layout(oci, make_config(), [layer])
+        _, layers = deb_layer.load_oci_image(oci, "linux/amd64")
+        return deb_layer.dpkg_filters(deb_layer.replay_layers(layers))
+
+    def test_reads_dpkg_config_like_dpkg(self) -> None:
+        rules = self._config_rules(
+            {
+                "etc/dpkg/dpkg.cfg": b"path-include /a/last\n",
+                "etc/dpkg/dpkg.cfg.d/b": (
+                    b"# path-exclude /comment\n\n"
+                    b"path-exclude = /b/spaced  \n"
+                    b'path-exclude="/b/quoted"\n'
+                    b"path-include\t/b/tab\n"
+                    b"no-debsig\n"
+                    b" path-exclude /indented\n"
+                ),
+                "etc/dpkg/dpkg.cfg.d/a_1": b"path-exclude=/a/*\n",
+                # dpkg skips names with other characters, like conffile backups.
+                "etc/dpkg/dpkg.cfg.d/a.dpkg-old": b"path-exclude /old\n",
+            }
+        )
+        # dpkg.cfg.d files in name order, then dpkg.cfg.
+        self.assertEqual(
+            rules,
+            [
+                (False, "/a/*"),
+                (False, "/b/spaced"),
+                (False, "/b/quoted"),
+                (True, "/b/tab"),
+                (True, "/a/last"),
+            ],
+        )
+        with self.assertRaisesRegex(SystemExit, "unbalanced quotes"):
+            self._config_rules({"etc/dpkg/dpkg.cfg": b"path-exclude '/x\n"})
 
     def test_rejects_packages_the_base_has(self) -> None:
         libc = _deb(

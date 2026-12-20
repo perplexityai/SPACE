@@ -3,7 +3,7 @@
 
 The layer holds what `dpkg --unpack` writes for packages that are not yet
 installed in the base: each package's data.tar payload, filtered by the
-base's /etc/dpkg/dpkg.cfg.d path-exclude and path-include rules, with paths
+base's dpkg.cfg.d and dpkg.cfg path-exclude and path-include rules, with paths
 under the base's directory symlinks (such as /lib -> usr/lib) written through
 them, and without the metadata of directories that already exist. It runs no
 maintainer scripts and writes no dpkg database.
@@ -43,6 +43,7 @@ except ImportError:  # pragma: no cover - standalone pytest from the repo root
     )
 
 _DPKG_CFG_DIR = "/etc/dpkg/dpkg.cfg.d/"
+_DPKG_CFG = "/etc/dpkg/dpkg.cfg"
 _DPKG_STATUS = "/var/lib/dpkg/status"
 
 
@@ -149,16 +150,45 @@ def unmet_dependencies(
     return unmet
 
 
+def _config_value(line: str) -> tuple[str, str | None]:
+    """Split a dpkg config line like lib/dpkg/options.c does."""
+    name = re.match(r"[A-Za-z0-9-]*", line).group()
+    rest = line[len(name) :]
+    if not rest:
+        return name, None
+    # One separator character, then an optional "=", then spaces.
+    rest = rest[1:]
+    rest = rest.removeprefix("=").lstrip(" \t\n\v\f\r")
+    if rest[:1] in ("'", '"'):
+        if len(rest) < 2 or rest[-1] != rest[0]:
+            raise SystemExit(f"deb_layer: unbalanced quotes in {line!r}")
+        rest = rest[1:-1]
+    return name, rest
+
+
 def dpkg_filters(entries) -> list[tuple[bool, str]]:
-    """Return (include, pattern) rules from the base's dpkg.cfg.d, in dpkg order."""
+    """Return (include, pattern) rules from the base's dpkg config, in dpkg order.
+
+    dpkg reads /etc/dpkg/dpkg.cfg.d/* (names of [A-Za-z0-9_-] only, sorted)
+    and then /etc/dpkg/dpkg.cfg.
+    """
+    files = sorted(
+        p
+        for p in entries
+        if p.startswith(_DPKG_CFG_DIR)
+        and re.fullmatch(r"[A-Za-z0-9_-]+", p[len(_DPKG_CFG_DIR) :])
+    )
     rules = []
-    for path in sorted(p for p in entries if p.startswith(_DPKG_CFG_DIR)):
-        if entries[path].kind != "file":
+    for path in [*files, _DPKG_CFG]:
+        if path not in entries or entries[path].kind != "file":
             continue
         for line in read_entry_bytes(entries[path]).decode().splitlines():
-            words = line.split()
-            if len(words) == 2 and words[0] in ("path-exclude", "path-include"):
-                rules.append((words[0] == "path-include", words[1]))
+            line = line.rstrip(" \t\n\v\f\r")
+            if not line or line.startswith("#"):
+                continue
+            name, value = _config_value(line)
+            if name in ("path-exclude", "path-include") and value is not None:
+                rules.append((name == "path-include", value))
     return rules
 
 
