@@ -50,6 +50,9 @@ def claim(sandbox_id: uuid.UUID, **overrides: object) -> dict[str, object]:
         "artifact_bound_at": None,
         "preferred_cohort_key": "space.pplx.net/rollout-cohort",
         "preferred_cohort_value": "green-20261220",
+        "destination_node_id": None,
+        "destination_execution_id": None,
+        "used_fallback": None,
         "claimed_at": CLAIMED_AT,
         "settled_at": None,
     }
@@ -142,6 +145,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                 ("artifact_bound_at", "timestamp with time zone", "YES"),
                 ("preferred_cohort_key", "text", "YES"),
                 ("preferred_cohort_value", "text", "YES"),
+                ("destination_node_id", "uuid", "YES"),
+                ("destination_execution_id", "uuid", "YES"),
+                ("used_fallback", "boolean", "YES"),
                 ("claimed_at", "timestamp with time zone", "NO"),
                 ("updated_at", "timestamp with time zone", "NO"),
                 ("settled_at", "timestamp with time zone", "YES"),
@@ -216,22 +222,47 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         ).fetchone()[0]
         self.assertGreaterEqual(after_bind_updated, initial_updated)
 
-        # Explicit completion clears active_sandbox_id and sets settled_at.
+        # Explicit completion clears active_sandbox_id, records non-source
+        # destination + fallback outcome, and sets settled_at. With no
+        # preferred_cohort_key, used_fallback must be FALSE.
         self.conn.execute(
             f"UPDATE {TABLE}"
             " SET status = 'completed',"
             "     active_sandbox_id = NULL,"
+            "     destination_node_id = %s,"
+            "     destination_execution_id = %s,"
+            "     used_fallback = FALSE,"
             "     settled_at = %s"
             " WHERE claim_nonce = %s",
-            (SETTLED_AT, no_cohort["claim_nonce"]),
+            (uuid.uuid4(), uuid.uuid4(), SETTLED_AT, no_cohort["claim_nonce"]),
         )
 
-        # Safe cancellation before artifact bind (all bound_* remain NULL) on gen 2,
+        # With a preferred cohort, completion accepts both used_fallback=False
+        # (landed on preferred green cohort) and used_fallback=True (fallback).
+        for gen, used_fallback in ((2, False), (3, True)):
+            insert_claim(
+                self.conn,
+                claim(
+                    self.sandbox,
+                    claim_generation=gen,
+                    status="completed",
+                    active_sandbox_id=None,
+                    bound_snapshot_id=uuid.uuid4(),
+                    bound_local_artifact_id=uuid.uuid4(),
+                    artifact_bound_at=BOUND_AT,
+                    destination_node_id=uuid.uuid4(),
+                    destination_execution_id=uuid.uuid4(),
+                    used_fallback=used_fallback,
+                    settled_at=SETTLED_AT,
+                ),
+            )
+
+        # Safe cancellation before artifact bind (all bound_* remain NULL) on gen 4,
         # reusing the same source execution identity after a pre-drain cancel.
         src_exec_id = uuid.uuid4()
         pre_bind_cancel = claim(
             self.sandbox,
-            claim_generation=2,
+            claim_generation=4,
             source_execution_id=src_exec_id,
             source_execution_generation=4,
             status="cancelled",
@@ -240,10 +271,10 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         )
         insert_claim(self.conn, pre_bind_cancel)
 
-        # Re-enrolling the same still-running execution at generation 3 succeeds.
+        # Re-enrolling the same still-running execution at generation 5 succeeds.
         re_enrolled = claim(
             self.sandbox,
-            claim_generation=3,
+            claim_generation=5,
             source_execution_id=src_exec_id,
             source_execution_generation=4,
             status="cancelled",
@@ -258,7 +289,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         count = self.conn.execute(
             f"SELECT COUNT(*) FROM {TABLE} WHERE sandbox_id = %s", (self.sandbox,)
         ).fetchone()[0]
-        self.assertEqual(count, 3)
+        self.assertEqual(count, 5)
 
     def test_uniqueness_idempotency_and_generation_fencing(self) -> None:
         first = claim(self.sandbox, claim_generation=1)
@@ -385,6 +416,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
+            destination_node_id=uuid.uuid4(),
+            destination_execution_id=uuid.uuid4(),
+            used_fallback=False,
             settled_at=SETTLED_AT,
         )
         self.assert_refused(
@@ -394,6 +428,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
+            destination_node_id=uuid.uuid4(),
+            destination_execution_id=uuid.uuid4(),
+            used_fallback=False,
             settled_at=None,
         )
         self.assert_refused(
@@ -450,6 +487,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             bound_snapshot_id=None,
             bound_local_artifact_id=None,
             artifact_bound_at=None,
+            destination_node_id=uuid.uuid4(),
+            destination_execution_id=uuid.uuid4(),
+            used_fallback=False,
             settled_at=SETTLED_AT,
         )
         self.assert_refused(
@@ -484,6 +524,62 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             preferred_cohort_value=" ",
         )
 
+        # Completion outcome columns (destination_node_id, destination_execution_id, used_fallback).
+        # Must all be NULL on non-completed statuses.
+        for bad_non_completed in (
+            {"status": "claimed", "destination_node_id": uuid.uuid4()},
+            {"status": "claimed", "destination_execution_id": uuid.uuid4()},
+            {"status": "claimed", "used_fallback": False},
+            {
+                "status": "artifact_bound",
+                "bound_snapshot_id": uuid.uuid4(),
+                "bound_local_artifact_id": uuid.uuid4(),
+                "artifact_bound_at": BOUND_AT,
+                "destination_node_id": uuid.uuid4(),
+            },
+            {
+                "status": "cancelled",
+                "active_sandbox_id": None,
+                "settled_at": SETTLED_AT,
+                "used_fallback": False,
+            },
+        ):
+            self.assert_refused(
+                f"{TABLE}_completion_outcome_check", **bad_non_completed
+            )
+
+        # Must all be NOT NULL on completed, with non-source destination and
+        # used_fallback = FALSE whenever preferred_cohort_key IS NULL.
+        src_node = uuid.uuid4()
+        src_exec = uuid.uuid4()
+        completed_base = {
+            "status": "completed",
+            "active_sandbox_id": None,
+            "source_node_id": src_node,
+            "source_execution_id": src_exec,
+            "bound_snapshot_id": uuid.uuid4(),
+            "bound_local_artifact_id": uuid.uuid4(),
+            "artifact_bound_at": BOUND_AT,
+            "destination_node_id": uuid.uuid4(),
+            "destination_execution_id": uuid.uuid4(),
+            "used_fallback": False,
+            "settled_at": SETTLED_AT,
+        }
+        for bad_completed in (
+            {**completed_base, "destination_node_id": None},
+            {**completed_base, "destination_execution_id": None},
+            {**completed_base, "used_fallback": None},
+            {**completed_base, "destination_node_id": src_node},
+            {**completed_base, "destination_execution_id": src_exec},
+            {
+                **completed_base,
+                "preferred_cohort_key": None,
+                "preferred_cohort_value": None,
+                "used_fallback": True,
+            },
+        ):
+            self.assert_refused(f"{TABLE}_completion_outcome_check", **bad_completed)
+
         # Monotonic timestamps.
         self.assert_refused(
             f"{TABLE}_timestamps_check",
@@ -505,6 +601,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
+            destination_node_id=uuid.uuid4(),
+            destination_execution_id=uuid.uuid4(),
+            used_fallback=False,
             settled_at=BOUND_AT - timedelta(seconds=1),
         )
 
@@ -553,9 +652,14 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         # auditable until pruned by settled_at.
         self.conn.execute(
             f"UPDATE {TABLE}"
-            " SET status = 'completed', active_sandbox_id = NULL, settled_at = %s"
+            " SET status = 'completed',"
+            "     active_sandbox_id = NULL,"
+            "     destination_node_id = %s,"
+            "     destination_execution_id = %s,"
+            "     used_fallback = FALSE,"
+            "     settled_at = %s"
             " WHERE claim_nonce = %s",
-            (SETTLED_AT, active["claim_nonce"]),
+            (uuid.uuid4(), uuid.uuid4(), SETTLED_AT, active["claim_nonce"]),
         )
         self.conn.execute("DELETE FROM sandboxes WHERE id = %s", (self.sandbox,))
 
@@ -626,6 +730,42 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         ).fetchone()
         self.assertEqual(surviving, ("artifact_bound", node_id, exec_id, snap_id))
 
+        # Completing onto a destination node/execution and later deleting them
+        # neither blocks cleanup nor cascades away settled claim history.
+        dst_node_id = uuid.uuid4()
+        self.conn.execute(
+            "INSERT INTO nodes (id, role, managed_by) VALUES (%s, 'worker', 'k8s')",
+            (dst_node_id,),
+        )
+        dst_exec_id = uuid.uuid4()
+        self.conn.execute(
+            "INSERT INTO sandbox_k8s_executions"
+            " (id, sandbox_id, generation, pod_name, pod_namespace, state, active)"
+            " VALUES (%s, %s, 4, %s, 'space', 'running', true)",
+            (dst_exec_id, self.sandbox, f"space-sbx-{self.sandbox.hex}-g4"),
+        )
+        self.conn.execute(
+            f"UPDATE {TABLE}"
+            " SET status = 'completed',"
+            "     active_sandbox_id = NULL,"
+            "     destination_node_id = %s,"
+            "     destination_execution_id = %s,"
+            "     used_fallback = FALSE,"
+            "     settled_at = %s"
+            " WHERE claim_nonce = %s",
+            (dst_node_id, dst_exec_id, SETTLED_AT, row["claim_nonce"]),
+        )
+        self.conn.execute(
+            "DELETE FROM sandbox_k8s_executions WHERE id = %s", (dst_exec_id,)
+        )
+        self.conn.execute("DELETE FROM nodes WHERE id = %s", (dst_node_id,))
+        completed = self.conn.execute(
+            f"SELECT status, destination_node_id, destination_execution_id, used_fallback"
+            f" FROM {TABLE} WHERE claim_nonce = %s",
+            (row["claim_nonce"],),
+        ).fetchone()
+        self.assertEqual(completed, ("completed", dst_node_id, dst_exec_id, False))
+
     def test_down_refuses_active_claims_including_concurrent_race(self) -> None:
         # Active 'claimed' row blocks rollback.
         row = claim(self.sandbox, claim_generation=1)
@@ -653,9 +793,14 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         # claim insert while DOWN is waiting on the sandboxes lock.
         self.conn.execute(
             f"UPDATE {TABLE}"
-            " SET status = 'completed', active_sandbox_id = NULL, settled_at = %s"
+            " SET status = 'completed',"
+            "     active_sandbox_id = NULL,"
+            "     destination_node_id = %s,"
+            "     destination_execution_id = %s,"
+            "     used_fallback = FALSE,"
+            "     settled_at = %s"
             " WHERE claim_nonce = %s",
-            (SETTLED_AT, row["claim_nonce"]),
+            (uuid.uuid4(), uuid.uuid4(), SETTLED_AT, row["claim_nonce"]),
         )
 
         racer = psycopg.connect(self.url, autocommit=False)
@@ -703,6 +848,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                 bound_snapshot_id=uuid.uuid4(),
                 bound_local_artifact_id=uuid.uuid4(),
                 artifact_bound_at=BOUND_AT,
+                destination_node_id=uuid.uuid4(),
+                destination_execution_id=uuid.uuid4(),
+                used_fallback=False,
                 settled_at=SETTLED_AT,
             ),
         )

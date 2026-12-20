@@ -21,10 +21,11 @@ SET LOCAL statement_timeout = '5s';
 -- and tombstone retention proceed without touching settled claim history, and
 -- settled rows can be pruned independently by settled_at.
 --
--- source_node_id, source_execution_id, bound_snapshot_id, and
--- bound_local_artifact_id carry no foreign keys so source worker termination,
--- execution retirement, or snapshot retention neither cascade away an active
--- claim nor are blocked by settled claim history.
+-- source_node_id, source_execution_id, bound_snapshot_id,
+-- bound_local_artifact_id, destination_node_id, and destination_execution_id
+-- carry no foreign keys so worker termination, execution retirement, or
+-- snapshot retention neither cascade away an active claim nor are blocked by
+-- settled claim history.
 --
 -- Claims never unlock by expiry or silent deletion: every active claim remains
 -- exclusive until explicit completion or safe cancellation sets status and
@@ -47,6 +48,9 @@ CREATE TABLE sandbox_migration_claims (
     artifact_bound_at TIMESTAMPTZ,
     preferred_cohort_key TEXT,
     preferred_cohort_value TEXT,
+    destination_node_id UUID,
+    destination_execution_id UUID,
+    used_fallback BOOLEAN,
     claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     settled_at TIMESTAMPTZ,
@@ -108,6 +112,20 @@ CREATE TABLE sandbox_migration_claims (
             AND btrim(preferred_cohort_key, E' \t\r\n') <> ''
             AND btrim(preferred_cohort_value, E' \t\r\n') <> ''
         )
+    ),
+    CONSTRAINT sandbox_migration_claims_completion_outcome_check CHECK (
+        CASE
+            WHEN status = 'completed'
+                THEN destination_node_id IS NOT NULL
+                    AND destination_execution_id IS NOT NULL
+                    AND used_fallback IS NOT NULL
+                    AND destination_node_id <> source_node_id
+                    AND destination_execution_id <> source_execution_id
+                    AND (preferred_cohort_key IS NOT NULL OR NOT used_fallback)
+            ELSE destination_node_id IS NULL
+                AND destination_execution_id IS NULL
+                AND used_fallback IS NULL
+        END
     ),
     CONSTRAINT sandbox_migration_claims_timestamps_check CHECK (
         (artifact_bound_at IS NULL OR artifact_bound_at >= claimed_at)
@@ -175,5 +193,11 @@ COMMENT ON COLUMN sandbox_migration_claims.preferred_cohort_key IS
     'Optional preferred destination cohort label/taint key; preference only, not required for scheduling. Paired with preferred_cohort_value.';
 COMMENT ON COLUMN sandbox_migration_claims.preferred_cohort_value IS
     'Optional preferred destination cohort value paired with preferred_cohort_key.';
+COMMENT ON COLUMN sandbox_migration_claims.destination_node_id IS
+    'Actual non-source destination nodes.id where the restored sandbox landed; NULL until completed, must differ from source_node_id, no foreign key.';
+COMMENT ON COLUMN sandbox_migration_claims.destination_execution_id IS
+    'Actual non-source destination sandbox_k8s_executions.id created on restoration; NULL until completed, must differ from source_execution_id, no foreign key.';
+COMMENT ON COLUMN sandbox_migration_claims.used_fallback IS
+    'Whether restoration fell back off the preferred target cohort; NULL until completed, always FALSE when preferred_cohort_key is NULL.';
 COMMENT ON COLUMN sandbox_migration_claims.settled_at IS
     'NULL while active; set on explicit completion or safe cancellation.';
