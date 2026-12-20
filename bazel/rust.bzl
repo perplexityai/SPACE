@@ -340,6 +340,20 @@ def _with_kind_test_hooks(name, kwargs):
             "//conditions:default": [],
         })
         return updated
+
+    # Gazelle's per-package feature lists include features requested by dev
+    # dependencies. Keep those for tests, but not in deployable artifacts.
+    # Do this before adding the independent Kind select below.
+    features = kwargs.get("crate_features")
+    if type(features) == "list":
+        production = [f for f in features if not f.startswith("test-")]
+        if len(production) != len(features):
+            kwargs = dict(kwargs)
+            kwargs["crate_features"] = select({
+                "//bazel/core:release": production,
+                "//conditions:default": features,
+            })
+
     extra_features = _KIND_TEST_HOOKS_EXTRA_FEATURES.get(key)
     extra_deps = _KIND_TEST_HOOKS_EXTRA_DEPS.get(key)
     if not extra_features and not extra_deps:

@@ -1,0 +1,74 @@
+"""Extract configured Rust dependency and feature facts, without compiling the roots."""
+
+_GraphInfo = provider("Configured Rust crate and transitive graph rows.", fields = ["crate", "rows"])
+
+# filegroup -> oci_image -> pkg_tar -> rust_binary, then normal, proc macro
+# and build-script deps. Scope the normal graph separately (no image edges).
+_IMAGE_EDGES = ["srcs", "tars", "base", "deps", "proc_macro_deps", "build_script", "crate"]
+
+def _collect(target, ctx, edges):
+    attrs = ctx.rule.attr
+    children = []
+    deps = []
+    for edge in edges:
+        value = getattr(attrs, edge, None)
+        for child in value if type(value) == "list" else [value]:
+            if type(child) != "Target" or _GraphInfo not in child:
+                continue
+            graph = child[_GraphInfo]
+            children.append(graph.rows)
+            if edge == "deps" and graph.crate:
+                deps.append(graph.crate)
+
+    rows = []
+    crate = ""
+    if hasattr(attrs, "crate_features"):
+        crate = getattr(attrs, "crate_name", "") or target.label.name.replace("-", "_")
+        rows.append(json.encode({
+            "crate": crate,
+            "deps": deps,
+            "features": attrs.crate_features,
+            "label": str(target.label),
+            "workspace": target.label.repo_name == Label("//:Cargo.toml").repo_name,
+        }))
+    return [_GraphInfo(crate = crate, rows = depset(rows, transitive = children))]
+
+def _normal_impl(target, ctx):
+    # rules_rust also carries the output of cargo_build_script in deps.
+    if "build_script" in ctx.rule.kind or "proc_macro" in ctx.rule.kind:
+        return [_GraphInfo(crate = "", rows = depset())]
+    return _collect(target, ctx, ["deps"])
+
+def _image_impl(target, ctx):
+    return _collect(target, ctx, _IMAGE_EDGES)
+
+_normal = aspect(implementation = _normal_impl, attr_aspects = ["deps"])
+_image = aspect(implementation = _image_impl, attr_aspects = _IMAGE_EDGES)
+
+def _graph_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".json")
+    ctx.actions.write(out, json.encode({
+        "allowed": getattr(ctx.attr, "allowed", {}),
+        "forbidden": getattr(ctx.attr, "forbidden", {}),
+        "required": ctx.attr.required,
+        "rows": depset(transitive = [root[_GraphInfo].rows for root in ctx.attr.roots]).to_list(),
+    }))
+    return [DefaultInfo(files = depset([out]))]
+
+rust_normal_graph = rule(
+    implementation = _graph_impl,
+    attrs = {
+        "allowed": attr.string_list_dict(),
+        "forbidden": attr.string_list_dict(),
+        "required": attr.string_list(),
+        "roots": attr.label_list(aspects = [_normal], mandatory = True),
+    },
+)
+
+rust_image_graph = rule(
+    implementation = _graph_impl,
+    attrs = {
+        "required": attr.string_list(),
+        "roots": attr.label_list(aspects = [_image], mandatory = True),
+    },
+)

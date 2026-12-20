@@ -30,6 +30,14 @@ protoc_vars(
     visibility = ["//visibility:public"],
 )
 
+# Match the same release switch as the image layers, including Kind's
+# explicit --nostamp override. Rust binaries themselves do not embed status.
+config_setting(
+    name = "release",
+    values = {"stamp": "true"},
+    visibility = ["//visibility:public"],
+)
+
 # Build setting for Kind test-hooks Rust builds (`--config=kind-test-hooks`).
 # Default is False so normal and release builds never compile test-only hooks.
 bool_flag(
