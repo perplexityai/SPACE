@@ -10842,226 +10842,240 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 #[test]
-fn pending_quarantine_cleanup_retains_erase_safety_and_preserves_failure_markers() {
+fn sandbox_erase_safety_fails_closed_for_every_state_with_retention_marker() {
+    fn next_state(state: SandboxState) -> Option<SandboxState> {
+        match state {
+            SandboxState::Creating => Some(SandboxState::Created),
+            SandboxState::Created => Some(SandboxState::Starting),
+            SandboxState::Starting => Some(SandboxState::Started),
+            SandboxState::Started => Some(SandboxState::Stopping),
+            SandboxState::Stopping => Some(SandboxState::Stopped),
+            SandboxState::Stopped => Some(SandboxState::Deleting),
+            SandboxState::Deleting => Some(SandboxState::Pausing),
+            SandboxState::Pausing => Some(SandboxState::Paused),
+            SandboxState::Paused => Some(SandboxState::Resuming),
+            SandboxState::Resuming => Some(SandboxState::Checkpointing),
+            SandboxState::Checkpointing => Some(SandboxState::Suspending),
+            SandboxState::Suspending => Some(SandboxState::Suspended),
+            SandboxState::Suspended => Some(SandboxState::Restoring),
+            SandboxState::Restoring => Some(SandboxState::Quarantined),
+            SandboxState::Quarantined => Some(SandboxState::Failed),
+            SandboxState::Failed => None,
+        }
+    }
+
+    let sql = preserve_retention_failure_reason_sql!("?1");
+    assert!(sql.contains(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE));
+    assert!(sql.contains(SUSPEND_CAPTURE_UNRESOLVED));
+
+    let completions = [
+        None,
+        Some(CleanupCompletion::MarkCreated),
+        Some(CleanupCompletion::MarkStopped),
+        Some(CleanupCompletion::MarkSuspended),
+        Some(CleanupCompletion::Quarantine),
+        Some(CleanupCompletion::DeleteRow),
+        Some(CleanupCompletion::DeletePoolClone),
+    ];
     for marker in [
         SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
         SUSPEND_CAPTURE_UNRESOLVED,
     ] {
-        for (status, completion) in [
-            (
-                SandboxStatus::owned(Teardown::Stopping, CleanupState::Required),
-                Some(CleanupCompletion::Quarantine),
-            ),
-            (
-                SandboxStatus::owned(Teardown::Stopping, CleanupState::Failed),
-                Some(CleanupCompletion::Quarantine),
-            ),
-            (
-                SandboxStatus::owned(Teardown::Stopping, CleanupState::Required),
-                None,
-            ),
-            (
-                SandboxStatus::owned(Teardown::Stopping, CleanupState::Failed),
-                None,
-            ),
-        ] {
-            assert_eq!(
-                sandbox_erase_safety(status, completion, Some(marker)),
-                SandboxEraseSafety::RetainedFilesystemOnlyCopy,
-                "status={status:?} completion={completion:?} marker={marker}"
-            );
+        let mut cursor = Some(SandboxState::Creating);
+        while let Some(state) = cursor {
+            let mut statuses = vec![SandboxStatus::Unowned(state)];
+            if let Some(teardown) = Teardown::of(state) {
+                statuses.push(SandboxStatus::owned(teardown, CleanupState::Required));
+                statuses.push(SandboxStatus::owned(teardown, CleanupState::Failed));
+            }
+            for status in statuses {
+                for completion in completions {
+                    let s = sandbox_erase_safety(status, completion, Some(marker));
+                    assert_eq!(s, SandboxEraseSafety::RetainedFilesystemOnlyCopy);
+                    assert_ne!(s, SandboxEraseSafety::Safe);
+                }
+            }
+            cursor = next_state(state);
         }
+    }
+}
 
+#[test]
+fn pending_quarantine_cleanup_retains_erase_safety_and_preserves_failure_markers() {
+    use CleanupCompletion as Cc;
+    use SandboxEraseSafety::RetainedFilesystemOnlyCopy as Retained;
+    let quarantined = SandboxStatus::Unowned(SandboxState::Quarantined);
+    for marker in [
+        SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+        SUSPEND_CAPTURE_UNRESOLVED,
+    ] {
         let conn = test_conn();
         let id = SandboxId::new().to_string();
+        let row = || get_sandbox(&conn, &id).unwrap().unwrap();
+        let reason = || row().failure_reason;
+        let set = |sql: &str| conn.execute(sql, [&id]).unwrap();
         insert_test_sandbox(
             &conn,
             TestSandboxInsert::new(&id, "ret001", SandboxState::Stopping),
         );
-        conn.execute(
-            "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-            params![marker, &id],
-        )
-        .unwrap();
+        set(&format!(
+            "UPDATE sandboxes SET failure_reason = '{marker}' WHERE id = ?1"
+        ));
 
-        assert!(
-            mark_cleanup_required_if_no_intent(
-                &conn,
-                &id,
-                true,
-                CleanupCompletion::Quarantine,
-                "generic quarantine failure",
-            )
+        assert!(mark_cleanup_required_if_no_intent(&conn, &id, true, Cc::Quarantine, "g").unwrap());
+        assert_eq!(reason().as_deref(), Some(marker));
+        mark_cleanup_required(&conn, &id, true, Cc::Quarantine, "g2").unwrap();
+        assert_eq!(reason().as_deref(), Some(marker));
+        assert!(mark_cleanup_failed(&conn, &id, true, Cc::Quarantine, "rpc").unwrap());
+        assert_eq!(reason().as_deref(), Some(marker));
+
+        // Folded generation read keeps retention even when generation is malformed.
+        set("UPDATE sandboxes SET space_api_route_execution_generation = 7 WHERE id = ?1");
+        let folded = read::sandbox_view(&conn, &id)
+            .status_and_retention_with_generation()
             .unwrap()
-        );
+            .unwrap();
+        assert_eq!(folded.erase_safety, Some(Retained));
         assert_eq!(
-            get_sandbox(&conn, &id)
-                .unwrap()
-                .unwrap()
-                .failure_reason
-                .as_deref(),
-            Some(marker),
-            "mark_cleanup_required_if_no_intent must preserve {marker}"
+            folded.execution_generation,
+            Ok(Some(ExecutionGeneration::new(7).unwrap()))
         );
+        set("UPDATE sandboxes SET space_api_route_execution_generation = 'bad' WHERE id = ?1");
+        let bad = read::sandbox_view(&conn, &id)
+            .status_and_retention_with_generation()
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad.erase_safety, Some(Retained));
+        let _ = bad.execution_generation.unwrap_err();
 
-        mark_cleanup_required(
+        // MarkSuspended retry failure, refused backup quarantine, and row-intent completion.
+        let artifact = LocalArtifactId::new();
+        insert_local_artifact(
             &conn,
             &id,
-            true,
-            CleanupCompletion::Quarantine,
-            "second quarantine failure",
+            artifact,
+            ArtifactKind::Full,
+            ArtifactOrigin::Suspend,
+            None,
+            "/s",
         )
         .unwrap();
-        assert_eq!(
-            get_sandbox(&conn, &id)
-                .unwrap()
-                .unwrap()
-                .failure_reason
-                .as_deref(),
-            Some(marker),
-            "mark_cleanup_required must preserve {marker}"
-        );
-
+        let reset = || {
+            set(&format!(
+                "UPDATE sandboxes SET state = 'suspending', cleanup_state = 'required', \
+                 cleanup_completion = 'mark_suspended', cleanup_keep_filesystem = 1, \
+                 current_local_artifact_id = '{artifact}', current_local_artifact_kind = 'full', \
+                 current_local_artifact_origin = 'suspend', \
+                 space_api_route_execution_generation = 7, failure_reason = '{marker}' WHERE id = ?1"
+            ));
+        };
+        reset();
+        assert!(mark_cleanup_failed(&conn, &id, true, Cc::MarkSuspended, "rpc").unwrap());
+        assert_eq!(reason().as_deref(), Some(marker));
         assert!(
-            mark_cleanup_failed(
-                &conn,
-                &id,
-                true,
-                CleanupCompletion::Quarantine,
-                "node-manager cleanup rpc failed",
-            )
-            .unwrap()
+            quarantine_refused_suspend_backup(&conn, &row(), artifact, "refused", None).unwrap()
         );
         assert_eq!(
-            get_sandbox(&conn, &id)
-                .unwrap()
-                .unwrap()
-                .failure_reason
-                .as_deref(),
-            Some(marker),
-            "mark_cleanup_failed must preserve {marker}"
+            (row().state, reason().as_deref()),
+            (quarantined, Some(marker))
         );
 
-        // Non-quarantine cleanup still records its own failure reason.
-        mark_cleanup_required(
-            &conn,
-            &id,
-            true,
-            CleanupCompletion::MarkStopped,
-            "stop cleanup reason",
-        )
-        .unwrap();
+        reset();
         assert_eq!(
-            get_sandbox(&conn, &id)
-                .unwrap()
-                .unwrap()
-                .failure_reason
-                .as_deref(),
-            Some("stop cleanup reason")
+            complete_row_intent_cleanup_for_job(&conn, &id, Cc::MarkSuspended, None, None, None)
+                .unwrap(),
+            CompleteRowIntentCleanupDisposition::Quarantined(marker)
         );
+        assert_eq!(
+            (row().state, reason().as_deref()),
+            (quarantined, Some(marker))
+        );
+
+        // Marked rows keep marker across MarkStopped; unmarked rows record their reason.
+        set(
+            "UPDATE sandboxes SET state = 'stopping', cleanup_state = NULL, cleanup_completion = NULL, cleanup_keep_filesystem = NULL WHERE id = ?1",
+        );
+        mark_cleanup_required(&conn, &id, true, Cc::MarkStopped, "stop reason").unwrap();
+        assert_eq!(reason().as_deref(), Some(marker));
+        set("UPDATE sandboxes SET failure_reason = NULL WHERE id = ?1");
+        mark_cleanup_required(&conn, &id, true, Cc::MarkStopped, "stop reason").unwrap();
+        assert_eq!(reason().as_deref(), Some("stop reason"));
     }
 }
 
 #[test]
 fn adopt_quarantine_cleanup_episode_refuses_mid_flight_retention_and_non_text_reason() {
-    for (label, sql) in [
-        (
-            "suspend_publish_failed",
-            format!(
-                "UPDATE sandboxes SET failure_reason = '{SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE}' WHERE id = ?1"
-            ),
-        ),
-        (
-            "suspend_capture_unresolved",
-            format!(
-                "UPDATE sandboxes SET failure_reason = '{SUSPEND_CAPTURE_UNRESOLVED}' WHERE id = ?1"
-            ),
-        ),
-        (
-            "non_text_blob",
-            "UPDATE sandboxes SET failure_reason = X'01' WHERE id = ?1".to_owned(),
-        ),
-        (
-            "invalid_utf8_text",
-            "UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1".to_owned(),
-        ),
+    for expr in [
+        format!("'{SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE}'"),
+        format!("'{SUSPEND_CAPTURE_UNRESOLVED}'"),
+        "X'01'".to_owned(),
+        "CAST(X'FF' AS TEXT)".to_owned(),
     ] {
         let conn = test_conn();
-        let sandbox_id = SandboxId::new();
-        let sandbox_id_string = sandbox_id.to_string();
-        let local_artifact_id = LocalArtifactId::new();
+        let id = SandboxId::new().to_string();
+        let art = LocalArtifactId::new();
         insert_test_sandbox(
             &conn,
-            TestSandboxInsert::new(&sandbox_id_string, "adopt01", SandboxState::Restoring),
+            TestSandboxInsert::new(&id, "adopt01", SandboxState::Restoring),
         );
         insert_local_artifact(
             &conn,
-            &sandbox_id_string,
-            local_artifact_id,
+            &id,
+            art,
             ArtifactKind::Full,
             ArtifactOrigin::Suspend,
             None,
-            "/space/cache/sandboxes/test/snapshot",
+            "/s",
         )
         .unwrap();
         conn.execute(
-            "UPDATE sandboxes
-                SET current_local_artifact_id = ?1,
-                    current_local_artifact_kind = 'full',
-                    current_local_artifact_origin = 'suspend',
-                    space_api_route_execution_generation = 7
-              WHERE id = ?2",
-            params![local_artifact_id.to_string(), sandbox_id_string],
+            &format!(
+                "UPDATE sandboxes SET current_local_artifact_id = '{art}', current_local_artifact_kind = 'full', \
+                 current_local_artifact_origin = 'suspend', space_api_route_execution_generation = 7 WHERE id = ?1"
+            ),
+            [&id],
         )
         .unwrap();
         assert!(
             mark_restoring_quarantined(
                 &conn,
-                &sandbox_id_string,
+                &id,
                 SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
-                "restore rollout interrupted",
+                "x"
             )
             .unwrap()
         );
-        let [candidate] = scan_quarantine_recovery_candidates(&conn)
+        let [cand] = scan_quarantine_recovery_candidates(&conn)
             .unwrap()
             .candidates
             .try_into()
             .unwrap();
         let claimed =
-            claim_quarantine_recovery_candidate(&conn, &candidate, PlanRejectionRunEffect::Leaves)
+            claim_quarantine_recovery_candidate(&conn, &cand, PlanRejectionRunEffect::Leaves)
                 .unwrap()
                 .unwrap();
-
-        conn.execute(&sql, params![&sandbox_id_string]).unwrap();
-
-        let execution = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
+        conn.execute(
+            &format!("UPDATE sandboxes SET failure_reason = {expr} WHERE id = ?1"),
+            [&id],
+        )
+        .unwrap();
+        let exec = ExecutionMetadata::initial_firecracker(Arch::Aarch64, vec![]);
+        let outcome = adopt_quarantine_cleanup_episode(
+            &conn,
+            &claimed,
+            adoption_witness(&claimed),
+            ExecutionGeneration::new(7).unwrap(),
+            SandboxCleanupEpisodeId::new(),
+            &exec,
+            "/s",
+        )
+        .unwrap();
+        assert_eq!(outcome, QuarantineAdoptionOutcome::FenceChanged, "{expr}");
+        assert!(cleanup_episode(&conn, &id).unwrap().is_none(), "{expr}");
         assert_eq!(
-            adopt_quarantine_cleanup_episode(
-                &conn,
-                &claimed,
-                adoption_witness(&claimed),
-                ExecutionGeneration::new(7).unwrap(),
-                SandboxCleanupEpisodeId::new(),
-                &execution,
-                "/space/cache/sandboxes/test/snapshot",
-            )
-            .unwrap(),
-            QuarantineAdoptionOutcome::FenceChanged,
-            "{label}"
-        );
-        assert!(
-            cleanup_episode(&conn, &sandbox_id_string)
-                .unwrap()
-                .is_none(),
-            "{label}: no cleanup episode may be inserted"
-        );
-        assert_eq!(
-            read::sandbox_view(&conn, &sandbox_id_string)
-                .current_status()
-                .unwrap(),
+            read::sandbox_view(&conn, &id).current_status().unwrap(),
             Some(Ok(SandboxStatus::from(SandboxState::Quarantined))),
-            "{label}: row must remain quarantined"
+            "{expr}"
         );
     }
 }

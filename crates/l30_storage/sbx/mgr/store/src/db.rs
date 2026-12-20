@@ -92,6 +92,20 @@ pub use sandbox_row::SandboxListRow;
 pub use sandbox_row::SandboxRow;
 use sandbox_row::{row_to_list_sandbox, row_to_sandbox};
 
+/// SQL expression preserving retention markers in `sandboxes.failure_reason`
+/// across `UPDATE sandboxes` writes (`concat!`-safe, zero bind renumbering).
+macro_rules! preserve_retention_failure_reason_sql {
+    ($incoming:literal) => {
+        concat!(
+            "CASE WHEN typeof(failure_reason) = 'text' AND failure_reason IN (",
+            "'suspend_publish_failed_no_artifact_runtime_gone', 'suspend_capture_unresolved'",
+            ") THEN failure_reason ELSE ",
+            $incoming,
+            " END"
+        )
+    };
+}
+
 mod auto_lifecycle;
 mod cleanup_episodes;
 mod eviction;

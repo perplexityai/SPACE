@@ -589,9 +589,12 @@ pub fn recover_pause_failed_quarantine(
     };
     let target_state = target.sandbox_state();
     let changed = tx.execute(
-        "UPDATE sandboxes
+        concat!(
+            "UPDATE sandboxes
             SET state = ?1,
-                failure_reason = NULL,
+                failure_reason = ",
+            preserve_retention_failure_reason_sql!("NULL"),
+            ",
                 state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
                 updated_at = ?2
           WHERE id = ?3
@@ -603,7 +606,8 @@ pub fn recover_pause_failed_quarantine(
                    AND quarantine_id = ?4
                    AND source = ?5
                    AND reason_code = ?6
-            )",
+            )"
+        ),
         params![
             target_state.as_str(),
             now()?,
@@ -803,10 +807,13 @@ fn mark_quarantined_inner(
 
     let tx = Transaction::deferred(conn)?;
     let changed = tx.execute(
-        "UPDATE sandboxes
+        concat!(
+            "UPDATE sandboxes
          SET state = 'quarantined',
              cleanup_state = NULL,
-             failure_reason = ?1,
+             failure_reason = ",
+            preserve_retention_failure_reason_sql!("?1"),
+            ",
              suspend_predecessor_artifact_id = NULL,
              restore_origin = NULL,
              restore_phase = NULL,
@@ -820,7 +827,8 @@ fn mark_quarantined_inner(
              state_changed_at = CASE WHEN state != 'quarantined' THEN ?2 ELSE state_changed_at END,
              updated_at = ?2
          WHERE id = ?3
-           AND (?4 IS NULL OR (state = ?4 AND cleanup_state IS ?5))",
+           AND (?4 IS NULL OR (state = ?4 AND cleanup_state IS ?5))"
+        ),
         params![
             failure_reason,
             ts,

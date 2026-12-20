@@ -847,14 +847,17 @@ fn write_state_from_in_transaction(
     // cleanup state the row held; leaving a cleanup changes the status even
     // when the lifecycle under it is the target.
     let changed = conn.execute(
-        "UPDATE sandboxes
+        concat!(
+            "UPDATE sandboxes
          SET state = ?1,
              cleanup_state = NULL,
              state_changed_at = CASE
                  WHEN unowned_state IS NOT ?1 THEN ?2
                  ELSE state_changed_at
              END,
-             failure_reason = NULL,
+             failure_reason = CASE WHEN ?1 = 'deleting' THEN NULL ELSE ",
+            preserve_retention_failure_reason_sql!("NULL"),
+            " END,
              restore_origin = CASE WHEN ?1 = 'restoring' THEN restore_origin ELSE NULL END,
              restore_phase = CASE WHEN ?1 = 'restoring' THEN restore_phase ELSE NULL END,
              restore_storage_uri = CASE WHEN ?1 = 'restoring' THEN restore_storage_uri ELSE NULL END,
@@ -887,7 +890,8 @@ fn write_state_from_in_transaction(
            AND (
                unowned_state IN (SELECT value FROM json_each(?4))
                OR cleanup_state IN (SELECT value FROM json_each(?5))
-           )",
+           )"
+        ),
         params![to.as_str(), now()?, id, from_lifecycles, from_cleanups],
     )?;
     if changed == 0 {

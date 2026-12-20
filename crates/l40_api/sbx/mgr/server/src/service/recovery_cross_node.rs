@@ -755,7 +755,7 @@ fn adopt_restoring_row_under_recovery_claim(
                     },
                 );
             }
-            if existing.retained_failure_reason.is_some() {
+            if existing.erase_safety != Some(crate::db::SandboxEraseSafety::Safe) {
                 return Err(
                     crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
                         sandbox_id,
@@ -1484,11 +1484,17 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
-                if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
-                    return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                        sandbox_id,
-                        context: "orphan residue removal",
-                    });
+                match row.erase_safety() {
+                    crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
+                        return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                            sandbox_id,
+                            context: "orphan residue removal",
+                        });
+                    }
+                    crate::db::SandboxEraseSafety::SuspendPublicationPending => {
+                        return Err(RestoreError::QuarantineRecoveryClaimSuperseded { sandbox_id });
+                    }
+                    crate::db::SandboxEraseSafety::Safe => {}
                 }
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
@@ -1504,23 +1510,29 @@ impl SandboxManagerService {
                         let db = self.db_conn().map_err(|_| {
                             crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
                         })?;
-                        let view = crate::db::read::sandbox_view(&db, &canonical_id);
-                        if !view.quarantine().claim_is_current(recovery.claim).map_err(
-                            |source| RestoreError::ReadQuarantineRecoveryClaim { source },
-                        )? {
-                            return Err(RestoreError::QuarantineRecoveryClaimSuperseded {
-                                sandbox_id,
-                            });
-                        }
-                        if view
-                            .retained_filesystem_failure_reason()
-                            .map_err(|source| RestoreError::ReadSandboxRow { source })?
-                            .is_some()
-                        {
-                            return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                                sandbox_id,
-                                context: "orphan residue removal",
-                            });
+                        match crate::db::read::sandbox_view(&db, &canonical_id)
+                            .quarantine()
+                            .claim_erase_safety(recovery.claim)
+                            .map_err(|source| RestoreError::ReadQuarantineRecoveryClaim {
+                                source,
+                            })? {
+                            crate::db::QuarantineClaimEraseCheck::Safe => {}
+                            crate::db::QuarantineClaimEraseCheck::ClaimSuperseded => {
+                                return Err(RestoreError::QuarantineRecoveryClaimSuperseded {
+                                    sandbox_id,
+                                });
+                            }
+                            crate::db::QuarantineClaimEraseCheck::RetainedFilesystemOnlyCopy => {
+                                return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                                    sandbox_id,
+                                    context: "orphan residue removal",
+                                });
+                            }
+                            crate::db::QuarantineClaimEraseCheck::UnknownStatus(unknown) => {
+                                return Err(RestoreError::Other(format!(
+                                    "refusing orphan residue removal for {canonical_id}: unknown sandbox status '{unknown}'"
+                                )));
+                            }
                         }
                     }
                     super::cleanup_support::cleanup_sandbox_via_node(

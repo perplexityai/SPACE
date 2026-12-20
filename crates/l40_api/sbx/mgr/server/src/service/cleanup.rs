@@ -438,10 +438,47 @@ pub(super) enum CleanupCompletionError {
     RowIntent(#[from] crate::db::CompleteRowIntentCleanupError),
 }
 
+fn enforce_retention_status(
+    sandbox_id: SandboxId,
+    row: &crate::db::SandboxRetentionStatus,
+    operation: &'static str,
+    refuse_suspend_pending: bool,
+) -> Result<(), CleanupAdmissionError> {
+    let status = row.status.as_ref().copied().map_err(|unknown| {
+        Status::unavailable(format!(
+            "inspect sandbox status during {operation} admission failed: unknown sandbox status '{unknown}'"
+        ))
+    })?;
+    match row.erase_safety {
+        Some(crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy) => {
+            Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+                sandbox_id,
+                operation,
+            })
+        }
+        Some(crate::db::SandboxEraseSafety::SuspendPublicationPending)
+            if refuse_suspend_pending =>
+        {
+            Err(CleanupAdmissionError::SuspendPublicationPending {
+                sandbox_id,
+                state: status,
+            })
+        }
+        Some(
+            crate::db::SandboxEraseSafety::Safe
+            | crate::db::SandboxEraseSafety::SuspendPublicationPending,
+        ) => Ok(()),
+        None => Err(Status::unavailable(format!(
+            "inspect sandbox status during {operation} admission failed: missing erase safety"
+        ))
+        .into()),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CleanupCompletionDisposition {
     Applied,
-    Quarantined,
+    Quarantined(&'static str),
     Superseded,
 }
 
@@ -603,7 +640,7 @@ impl CleanupCompletionDisposition {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
-            Self::Quarantined => "quarantined",
+            Self::Quarantined(_) => "quarantined",
             Self::Superseded => "superseded",
         }
     }
@@ -1330,25 +1367,25 @@ impl SandboxManagerService {
                     ))
                     .into());
                 }
-                if ((target_state == SandboxState::Deleting && completion.deletes_row())
-                    || target_state == SandboxState::Stopping)
-                    && crate::db::read::sandbox_view(&db, &sandbox_id_string)
-                        .retained_filesystem_failure_reason()
+                if (target_state == SandboxState::Deleting && completion.deletes_row())
+                    || target_state == SandboxState::Stopping
+                {
+                    let retention = crate::db::read::sandbox_view(&db, &sandbox_id_string)
+                        .status_and_retention()
                         .map_err(|read_error| {
                             Status::unavailable(format!(
                                 "inspect retained filesystem before unpersisted cleanup failed: {read_error}"
                             ))
-                        })?
-                        .is_some()
-                {
-                    return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
-                        sandbox_id,
-                        operation: if target_state == SandboxState::Stopping {
-                            "stop"
-                        } else {
-                            "delete"
-                        },
-                    });
+                        })?;
+                    if let Some(row) = retention.as_ref() {
+                        let is_stop = target_state == SandboxState::Stopping;
+                        enforce_retention_status(
+                            sandbox_id,
+                            row,
+                            if is_stop { "stop" } else { "delete" },
+                            !is_stop,
+                        )?;
+                    }
                 }
                 return Ok(CleanupAdmission::unpersisted(
                     sandbox_id,
@@ -1412,29 +1449,27 @@ impl SandboxManagerService {
             }
         }
         let mut cached_current_status = None;
+        let mut cached_execution_generation = None;
         if target_state == SandboxState::Deleting && completion.deletes_row() {
-            let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
-                .map_err(|error| {
+            let row =
+                crate::db::read::sandbox(&transaction, &sandbox_id_string).map_err(|error| {
                     Status::internal(format!(
                         "inspect suspend publication during delete admission failed: {error}"
                     ))
-                })?
-                .map(|row| (row.state, row.erase_safety(), row.failure_reason));
+                })?;
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
                 // copy, and it erases nothing else. Keep it restricted to
-                // terminal rows while pending quarantine cleanup settles.
-                if !matches!(
-                    erase_safety,
-                    Some((
-                        state,
-                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
-                        _
-                    )) if matches!(
-                        state.unowned(),
-                        Some(SandboxState::Failed | SandboxState::Quarantined)
-                    )
-                ) {
+                // terminal unowned rows while actively recoverable quarantine
+                // cleanup settles.
+                let discardable = row.as_ref().is_some_and(|row| {
+                    row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+                        && matches!(
+                            row.state.unowned(),
+                            Some(SandboxState::Failed | SandboxState::Quarantined)
+                        )
+                });
+                if !discardable {
                     return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
                 }
                 // Nor may it race a capture that can still finish. The window
@@ -1452,7 +1487,7 @@ impl SandboxManagerService {
                     });
                 }
             } else {
-                match erase_safety {
+                match row.as_ref().map(|row| (row.state, row.erase_safety(), row.failure_reason)) {
                     Some((state, crate::db::SandboxEraseSafety::SuspendPublicationPending, _)) => {
                         tracing::info!(
                             sandbox_id = %sandbox_id,
@@ -1482,54 +1517,63 @@ impl SandboxManagerService {
                 }
             }
         } else if target_state == SandboxState::Stopping {
-            let retention = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .status_and_retention()
-                .map_err(|error| {
-                    Status::internal(format!(
-                        "inspect sandbox status during stop admission failed: {error}"
-                    ))
-                })?;
+            let (retention, generation_read) =
+                match crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                    .status_and_retention_with_generation()
+                {
+                    Ok(Some(row)) => {
+                        let generation = row.execution_generation.clone();
+                        (Some(row), generation)
+                    }
+                    Ok(None) => (None, Ok(None)),
+                    Err(gen_error) => {
+                        let retention = crate::db::read::sandbox_view(
+                            &transaction,
+                            &sandbox_id_string,
+                        )
+                        .status_and_retention()
+                        .map_err(|error| {
+                            Status::internal(format!(
+                                "inspect sandbox status during stop admission failed: {error}"
+                            ))
+                        })?;
+                        (retention, Err(gen_error.to_string()))
+                    }
+                };
+            if let Some(row) = retention.as_ref() {
+                enforce_retention_status(sandbox_id, row, "stop", false)?;
+            }
             let status = retention
                 .as_ref()
                 .and_then(|row| row.status.as_ref().ok().copied());
             cached_current_status = Some(status);
-            if retention
-                .as_ref()
-                .is_some_and(|row| row.retained_failure_reason.is_some())
-            {
-                tracing::warn!(
-                    sandbox_id = %sandbox_id,
-                    "refusing stop: retained filesystem may be the only copy"
-                );
-                return Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
-                    sandbox_id,
-                    operation: "stop",
-                });
-            }
+            cached_execution_generation = Some(generation_read);
         }
-        let current_execution_generation =
-            match crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+        let generation_read = cached_execution_generation.unwrap_or_else(|| {
+            crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .runtime_execution_generation()
-            {
-                Ok(generation) => generation,
-                Err(error) if require_generation_inspection => {
-                    return Err(Status::unavailable(format!(
-                        "inspect runtime generation during fenced cleanup admission failed: {error}"
-                    ))
-                    .into());
-                }
-                Err(error) => {
-                    return Ok(CleanupAdmission::unpersisted(
-                        sandbox_id,
-                        None,
-                        Some(format!(
-                            "inspect runtime generation during cleanup admission failed: {error}"
-                        )),
-                        guest_flush_forbidden,
-                        fence,
-                    ));
-                }
-            };
+                .map_err(|error| error.to_string())
+        });
+        let current_execution_generation = match generation_read {
+            Ok(generation) => generation,
+            Err(error) if require_generation_inspection => {
+                return Err(Status::unavailable(format!(
+                    "inspect runtime generation during fenced cleanup admission failed: {error}"
+                ))
+                .into());
+            }
+            Err(error) => {
+                return Ok(CleanupAdmission::unpersisted(
+                    sandbox_id,
+                    None,
+                    Some(format!(
+                        "inspect runtime generation during cleanup admission failed: {error}"
+                    )),
+                    guest_flush_forbidden,
+                    fence,
+                ));
+            }
+        };
         if let Some(observed_execution_generation) = mode.observed_execution_generation()
             && current_execution_generation != observed_execution_generation
         {
@@ -2414,8 +2458,8 @@ impl SandboxManagerService {
             crate::db::CompleteRowIntentCleanupDisposition::Applied => {
                 CleanupCompletionDisposition::Applied
             }
-            crate::db::CompleteRowIntentCleanupDisposition::Quarantined => {
-                CleanupCompletionDisposition::Quarantined
+            crate::db::CompleteRowIntentCleanupDisposition::Quarantined(reason) => {
+                CleanupCompletionDisposition::Quarantined(reason)
             }
             crate::db::CompleteRowIntentCleanupDisposition::Superseded => {
                 CleanupCompletionDisposition::Superseded
@@ -2967,7 +3011,7 @@ impl SandboxManagerService {
                                         let identity_changed = matches!(
                                             disposition,
                                             CleanupCompletionDisposition::Applied
-                                                | CleanupCompletionDisposition::Quarantined
+                                                | CleanupCompletionDisposition::Quarantined(_)
                                         );
                                         (disposition, identity_changed)
                                     })
@@ -2983,10 +3027,8 @@ impl SandboxManagerService {
                     CleanupCompletionDisposition::Superseded => {
                         return Ok(CleanupOutcome::Superseded);
                     }
-                    CleanupCompletionDisposition::Quarantined => {
-                        return Ok(CleanupOutcome::Quarantined(
-                            crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE.to_owned(),
-                        ));
+                    CleanupCompletionDisposition::Quarantined(reason) => {
+                        return Ok(CleanupOutcome::Quarantined(reason.to_owned()));
                     }
                 }
             }

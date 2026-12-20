@@ -312,49 +312,65 @@ pub(crate) fn current_status_if_known(
     Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
 }
 
-/// Narrow read of a sandbox row's status and retention witness, decoded from
-/// only `state`, `cleanup_state`, `cleanup_completion`, and `failure_reason`.
+/// Narrow status and retention view for a sandbox row, optionally including
+/// `space_api_route_execution_generation`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxRetentionStatus {
     pub status: ReadStatus,
-    pub retained_failure_reason: Option<Option<String>>,
+    pub erase_safety: Option<super::SandboxEraseSafety>,
+    pub execution_generation: std::result::Result<Option<ExecutionGeneration>, String>,
 }
 
-/// Reads a row's status and whether it classifies as
-/// [`super::SandboxEraseSafety::RetainedFilesystemOnlyCopy`] in one primary-key
-/// lookup. Fails closed on non-UTF-8 `failure_reason` or an unrecognized
-/// `cleanup_completion`.
 pub(crate) fn status_and_retention(
     conn: &Connection,
     id: &str,
+    with_generation: bool,
 ) -> Result<Option<SandboxRetentionStatus>> {
-    let Some((state, cleanup_state, cleanup_completion, failure_reason)) = conn
-        .query_row(
-            "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
+    let sql = if with_generation {
+        "SELECT state, cleanup_state, cleanup_completion, failure_reason, space_api_route_execution_generation FROM sandboxes WHERE id = ?1"
+    } else {
+        "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1"
+    };
+    let Some((state, cleanup_state, cleanup_completion, failure_reason, execution_generation)) =
+        conn.query_row(sql, params![id], |row| {
+            let execution_generation = if !with_generation {
+                Ok(None)
+            } else {
+                match row.get_ref(4)? {
+                    rusqlite::types::ValueRef::Null => Ok(None),
+                    rusqlite::types::ValueRef::Integer(v) => ExecutionGeneration::new(v)
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                    other => Err(format!(
+                        "invalid space_api_route_execution_generation type: {:?}",
+                        other.data_type()
+                    )),
+                }
+            };
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                execution_generation,
+            ))
+        })
         .optional()?
     else {
         return Ok(None);
     };
     let Some(status) = SandboxStatus::from_columns(&state, cleanup_state.as_deref()) else {
+        let status = Err(UnknownStatus {
+            state,
+            cleanup_state,
+        });
         return Ok(Some(SandboxRetentionStatus {
-            status: Err(UnknownStatus {
-                state,
-                cleanup_state,
-            }),
-            retained_failure_reason: None,
+            status,
+            erase_safety: None,
+            execution_generation,
         }));
     };
-    let cleanup_completion = cleanup_completion
+    let completion = cleanup_completion
         .as_deref()
         .map(str::parse::<CleanupCompletion>)
         .transpose()
@@ -365,34 +381,16 @@ pub(crate) fn status_and_retention(
                 "unknown cleanup_completion".into(),
             ))
         })?;
-    let retained_failure_reason =
-        (super::sandbox_erase_safety(status, cleanup_completion, failure_reason.as_deref())
-            == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy)
-            .then_some(failure_reason);
+    let erase_safety = Some(super::sandbox_erase_safety(
+        status,
+        completion,
+        failure_reason.as_deref(),
+    ));
     Ok(Some(SandboxRetentionStatus {
         status: Ok(status),
-        retained_failure_reason,
+        erase_safety,
+        execution_generation,
     }))
-}
-
-/// Returns `Some(failure_reason)` when the row classifies as
-/// [`super::SandboxEraseSafety::RetainedFilesystemOnlyCopy`], decoding only
-/// `state`, `cleanup_state`, `cleanup_completion`, and `failure_reason`.
-pub(crate) fn retained_filesystem_failure_reason(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<Option<String>>> {
-    let Some(row) = status_and_retention(conn, id)? else {
-        return Ok(None);
-    };
-    if let Err(unknown) = row.status {
-        return Err(Error::from(rusqlite::Error::FromSqlConversionFailure(
-            0,
-            Type::Text,
-            format!("unknown sandbox status '{unknown}'").into(),
-        )));
-    }
-    Ok(row.retained_failure_reason)
 }
 
 db_private_outside_tests! {
@@ -798,7 +796,8 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
         .map_err(Error::to_sql_conversion)?;
 
     let rows_affected = conn.execute(
-        "INSERT INTO sandboxes (id, uuid8, state, template, template_hash, user, runtime, snapshots_enabled, rootfs_size_mb, pool_template, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, network_policy_override_json, network_policy_generation, network_policy_authority, auto_lifecycle_authority, volume_encryption, created_at, updated_at, state_changed_at, restore_origin, restore_phase, restore_storage_uri, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, node_execution_retired, guest_image_contract_json)
+        concat!(
+            "INSERT INTO sandboxes (id, uuid8, state, template, template_hash, user, runtime, snapshots_enabled, rootfs_size_mb, pool_template, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, network_policy_override_json, network_policy_generation, network_policy_authority, auto_lifecycle_authority, volume_encryption, created_at, updated_at, state_changed_at, restore_origin, restore_phase, restore_storage_uri, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, node_execution_retired, guest_image_contract_json)
          VALUES (?1, ?2, 'restoring', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?23, ?18, ?18, ?18, 'remote', ?24, ?25, ?26, ?27, ?28, 1, ?29)
          ON CONFLICT(id) DO UPDATE SET
              uuid8 = excluded.uuid8,
@@ -841,7 +840,9 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
              next_auto_event_at = excluded.next_auto_event_at,
              auto_lifecycle_delete_block_reason = NULL,
              auto_lifecycle_delete_blocked_at = NULL,
-             failure_reason = NULL,
+             failure_reason = ",
+            preserve_retention_failure_reason_sql!("NULL"),
+            ",
              cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
              network_tx_bytes = 0,
@@ -885,7 +886,8 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
            AND sandboxes.applied_network_policy_generation = 0
            AND sandboxes.applied_network_policy_source = ''
            AND sandboxes.network_policy_authority = 'cluster'
-           AND sandboxes.auto_lifecycle_authority = 'cluster'",
+           AND sandboxes.auto_lifecycle_authority = 'cluster'"
+        ),
         params![
             id,
             uuid8.as_str(),

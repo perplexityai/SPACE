@@ -115,19 +115,16 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
-    /// The status and retention classification in one narrow primary-key read,
-    /// decoding only `state`, `cleanup_state`, `cleanup_completion`, and
-    /// `failure_reason`.
+    /// Narrow read of status and retention flags.
     pub fn status_and_retention(&self) -> Result<Option<crate::db::SandboxRetentionStatus>> {
-        crate::db::status_and_retention(self.conn, self.id)
+        crate::db::status_and_retention(self.conn, self.id, false)
     }
 
-    /// Returns `Some(failure_reason)` when the row classifies as
-    /// [`crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy`], decoding
-    /// only `state`, `cleanup_state`, `cleanup_completion`, and
-    /// `failure_reason`.
-    pub fn retained_filesystem_failure_reason(&self) -> Result<Option<Option<String>>> {
-        crate::db::retained_filesystem_failure_reason(self.conn, self.id)
+    /// Narrow read of status, retention flags, and runtime execution generation.
+    pub fn status_and_retention_with_generation(
+        &self,
+    ) -> Result<Option<crate::db::SandboxRetentionStatus>> {
+        crate::db::status_and_retention(self.conn, self.id, true)
     }
 
     /// The route's execution generation, `None` without a row or without a
@@ -467,6 +464,15 @@ impl QuarantineFacet<'_> {
     /// that sandbox's state and cleanup episode; `false` without a row.
     pub fn claim_is_current(self, claimed: &ClaimedQuarantineRecoveryCandidate) -> Result<bool> {
         crate::db::quarantine_recovery_claim_is_current(self.0.conn, claimed)
+    }
+
+    /// Single-query claim currency and erase-safety check before removing
+    /// canonical orphan residue.
+    pub fn claim_erase_safety(
+        self,
+        claimed: &ClaimedQuarantineRecoveryCandidate,
+    ) -> Result<crate::db::QuarantineClaimEraseCheck> {
+        crate::db::quarantine_recovery_claim_erase_safety(self.0.conn, claimed)
     }
 }
 

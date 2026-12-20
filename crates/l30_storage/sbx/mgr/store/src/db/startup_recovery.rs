@@ -94,7 +94,10 @@ pub fn settle_startup_resident(
     // Preserve a matching healthy acknowledgement across recovery, but retire
     // every receipt on quarantine in the same transaction as its evidence.
     tx.execute(
-        "UPDATE sandboxes SET state = ?1, cleanup_state = NULL, failure_reason = ?2,
+        concat!(
+            "UPDATE sandboxes SET state = ?1, cleanup_state = NULL, failure_reason = ",
+            preserve_retention_failure_reason_sql!("?2"),
+            ",
              transition_receipt_id = CASE
                  WHEN ?1 != 'quarantined' AND ?1 = transition_receipt_target_state THEN transition_receipt_id
                  ELSE NULL
@@ -119,7 +122,8 @@ pub fn settle_startup_resident(
                  WHEN ?1 != 'quarantined' AND ?1 = transition_receipt_target_state THEN transition_receipt_reason_code
                  ELSE NULL
              END,
-             state_changed_at = ?3, updated_at = ?3 WHERE id = ?4",
+             state_changed_at = ?3, updated_at = ?3 WHERE id = ?4"
+        ),
         params![target.as_str(), error, timestamp, observed.id],
     )?;
     if let StartupResidentSettlement::Quarantined {

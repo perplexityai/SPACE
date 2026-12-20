@@ -2697,7 +2697,8 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
 #[test]
 fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
     use crate::db::{
-        self, PlanRejectionRunEffect::Leaves, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE,
+        self, PlanRejectionRunEffect::Leaves,
+        SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as MARKER,
     };
     use pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
 
@@ -2714,7 +2715,7 @@ fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
         .unwrap();
     conn.execute(
         "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
-        (&id, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE),
+        (&id, MARKER),
     )
     .unwrap();
     let (mut meta, _) = disk_artifact_meta();
@@ -2743,6 +2744,6 @@ fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
             .unwrap()
             .failure_reason
             .as_deref(),
-        Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
+        Some(MARKER)
     );
 }
