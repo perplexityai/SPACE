@@ -100,6 +100,7 @@ fn patch_sets_and_clears_section_independently() {
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::Set {
                 value: PrivilegeElevation::Enabled,
+                timeout: None,
             }),
         }),
     });
@@ -131,6 +132,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::Set {
                 value: PrivilegeElevation::Enabled,
+                timeout: None,
             }),
         }),
     };
@@ -161,6 +163,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::Set {
                 value: PrivilegeElevation::Disabled,
+                timeout: None,
             }),
         }),
     });
@@ -205,4 +208,134 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     // Unknown enum values and unknown patch fields must fail deserialization.
     let _ = serde_json::from_str::<PrivilegeElevation>(r#""sudo""#).unwrap_err();
     let _ = serde_json::from_str::<GuestConfigPatch>(r#"{"unknown":true}"#).unwrap_err();
+}
+
+#[test]
+fn escalation_timeout_defaults_to_five_minutes_and_revokes_on_expiry() {
+    let t0 = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid timestamp");
+    let mut config = GuestConfigV1::default();
+
+    // Omitting `timeout` when enabling privilege elevation defaults to 300s.
+    config.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::Set {
+                    value: PrivilegeElevation::Enabled,
+                    timeout: None,
+                }),
+            }),
+        },
+        t0,
+    );
+    let expected_expiry = t0 + Duration::seconds(DEFAULT_ESCALATION_TIMEOUT_SECS as i64);
+    assert_eq!(
+        config.privilege_elevation_expires_at(),
+        Some(expected_expiry)
+    );
+    assert_eq!(config.next_escalation_expires_at(), Some(expected_expiry));
+
+    // Before expiry, effective value is Enabled with expires_at populated.
+    let before = resolve_guest_config_at(
+        PrivilegeElevation::Disabled,
+        None,
+        None,
+        Some(&config),
+        t0 + Duration::seconds(60),
+    );
+    assert_eq!(
+        before.access.privilege_elevation.value,
+        PrivilegeElevation::Enabled
+    );
+    assert_eq!(
+        before.access.privilege_elevation.expires_at,
+        Some(expected_expiry)
+    );
+
+    // At or after expiry, effective value resolves to Disabled immediately.
+    let at_expiry = resolve_guest_config_at(
+        PrivilegeElevation::Enabled,
+        None,
+        None,
+        Some(&config),
+        expected_expiry,
+    );
+    assert_eq!(
+        at_expiry.access.privilege_elevation.value,
+        PrivilegeElevation::Disabled
+    );
+    assert_eq!(at_expiry.access.privilege_elevation.expires_at, None);
+
+    // Revoking expired escalations mutates the document to explicit Disabled.
+    assert!(config.revoke_expired_escalations(expected_expiry));
+    assert_eq!(
+        config.privilege_elevation(),
+        Some(PrivilegeElevation::Disabled)
+    );
+    assert_eq!(config.privilege_elevation_expires_at(), None);
+    assert!(!config.revoke_expired_escalations(expected_expiry));
+}
+
+#[test]
+fn escalation_timeout_none_grants_permanent_elevation() {
+    let t0 = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid timestamp");
+    let mut config = GuestConfigV1::default();
+
+    config.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::Set {
+                    value: PrivilegeElevation::Enabled,
+                    timeout: Some(EscalationTimeout::None),
+                }),
+            }),
+        },
+        t0,
+    );
+    assert_eq!(
+        config.privilege_elevation(),
+        Some(PrivilegeElevation::Enabled)
+    );
+    assert_eq!(config.privilege_elevation_expires_at(), None);
+    assert!(!config.revoke_expired_escalations(t0 + Duration::days(365)));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn escalation_timeout_serde_round_trip_and_bounds() {
+    let timed: GuestConfigPatch = serde_json::from_str(
+        r#"{"access":{"privilege_elevation":{"mode":"set","value":"enabled","timeout":45}}}"#,
+    )
+    .expect("parse finite timeout");
+    assert_eq!(
+        timed.access.as_ref().and_then(|a| a.privilege_elevation),
+        Some(SettingPatch::Set {
+            value: PrivilegeElevation::Enabled,
+            timeout: Some(EscalationTimeout::Seconds(45)),
+        })
+    );
+
+    let permanent: GuestConfigPatch = serde_json::from_str(
+        r#"{"access":{"privilege_elevation":{"mode":"set","value":"enabled","timeout":"none"}}}"#,
+    )
+    .expect("parse permanent timeout");
+    assert_eq!(
+        permanent
+            .access
+            .as_ref()
+            .and_then(|a| a.privilege_elevation),
+        Some(SettingPatch::Set {
+            value: PrivilegeElevation::Enabled,
+            timeout: Some(EscalationTimeout::None),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&permanent).expect("serialize permanent"),
+        r#"{"access":{"privilege_elevation":{"mode":"set","value":"enabled","timeout":"none"}}}"#
+    );
+
+    // Invalid timeouts are rejected.
+    let _ = serde_json::from_str::<EscalationTimeout>("0").unwrap_err();
+    let _ = serde_json::from_str::<EscalationTimeout>("-5").unwrap_err();
+    let _ = serde_json::from_str::<EscalationTimeout>("86401").unwrap_err();
+    let _ = serde_json::from_str::<EscalationTimeout>(r#""forever""#).unwrap_err();
 }

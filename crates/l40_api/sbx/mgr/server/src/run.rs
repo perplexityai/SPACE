@@ -1030,6 +1030,7 @@ pub async fn run_with(
     service.start_automatic_guest_updates(shutdown_token.child_token(), &task_tracker);
     service.start_guest_update_recovery(shutdown_token.child_token(), &task_tracker);
     service.start_guest_configuration_observation(shutdown_token.child_token(), &task_tracker);
+    service.start_guest_config_expiry_enforcer(shutdown_token.child_token(), &task_tracker);
     service.start_teardown_suspend_resumer(shutdown_token.child_token(), &task_tracker);
     task_tracker.spawn(crate::earlier_release_state::run(
         PathBuf::from(pplx_space_host_layout::paths::SANDBOX_CACHE_DIR),

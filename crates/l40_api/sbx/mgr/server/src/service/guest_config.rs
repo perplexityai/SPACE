@@ -185,4 +185,27 @@ impl SandboxManagerService {
             guest_capabilities_json,
         }))
     }
+
+    /// Background loop that locally enforces time-bound `guest_config`
+    /// escalation expirations against `spaced` from node-local SQLite state.
+    pub(crate) fn start_guest_config_expiry_enforcer(
+        &self,
+        shutdown_token: tokio_util::sync::CancellationToken,
+        task_tracker: &tokio_util::task::TaskTracker,
+    ) {
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+        let db = self.db.clone();
+        task_tracker.spawn(async move {
+            let mut interval = tokio::time::interval(POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = shutdown_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        crate::guest_config::enforce_expired_guest_configs_once(&db).await;
+                    }
+                }
+            }
+        });
+    }
 }

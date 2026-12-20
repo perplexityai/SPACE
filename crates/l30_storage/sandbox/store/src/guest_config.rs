@@ -12,6 +12,7 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 
 use crate::SandboxStoreError;
+use crate::policy_escalation::next_policy_escalation_expires_at;
 
 /// Desired and observed guest configuration for a sandbox, including its
 /// template's default configuration.
@@ -100,25 +101,29 @@ pub async fn get(
 }
 
 /// Update a sandbox's `guest_config_override`, bump `guest_config_generation`,
-/// and mark apply state `pending`. Returns the new generation, or `None` if
-/// the sandbox does not exist.
+/// mark apply state `pending`, and recompute
+/// `next_policy_escalation_expires_at`. Returns the new generation, or `None`
+/// if the sandbox does not exist.
 pub async fn set_override(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     override_config: Option<&GuestConfigV1>,
 ) -> Result<Option<i64>, SandboxStoreError> {
+    let next_expiry = next_policy_escalation_expires_at(override_config);
     let generation = sqlx::query_scalar::<_, i64>(sql!(
         "UPDATE sandboxes
          SET guest_config_override = $2,
              guest_config_generation = guest_config_generation + 1,
              guest_config_apply_state = 'pending',
              guest_config_apply_error = NULL,
+             next_policy_escalation_expires_at = $3,
              updated_at = NOW()
          WHERE id = $1
          RETURNING guest_config_generation"
     ))
     .bind(sandbox_id)
     .bind(override_config.map(Json))
+    .bind(next_expiry)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(generation)

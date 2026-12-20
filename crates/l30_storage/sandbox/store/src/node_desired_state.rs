@@ -47,12 +47,22 @@ fn merge_guest_config_layers(
     template_default: Option<&GuestConfigV1>,
     sandbox_override: Option<&GuestConfigV1>,
 ) -> GuestConfigV1 {
-    let privilege_elevation = sandbox_override
-        .and_then(GuestConfigV1::privilege_elevation)
-        .or_else(|| template_default.and_then(GuestConfigV1::privilege_elevation));
+    let (privilege_elevation, privilege_elevation_expires_at) =
+        if let Some(value) = sandbox_override.and_then(GuestConfigV1::privilege_elevation) {
+            (
+                Some(value),
+                sandbox_override.and_then(GuestConfigV1::privilege_elevation_expires_at),
+            )
+        } else {
+            (
+                template_default.and_then(GuestConfigV1::privilege_elevation),
+                None,
+            )
+        };
     GuestConfigV1 {
         access: privilege_elevation.map(|privilege_elevation| GuestAccessConfigV1 {
             privilege_elevation: Some(privilege_elevation),
+            privilege_elevation_expires_at,
             ..Default::default()
         }),
         ..Default::default()
@@ -178,5 +188,25 @@ mod tests {
             Some(PrivilegeElevation::Enabled)
         );
         assert_eq!(row.guest_config_generation, 4);
+    }
+
+    #[test]
+    fn timed_sandbox_override_preserves_expiry_for_node_local_enforcement() {
+        let expiry = time::OffsetDateTime::from_unix_timestamp(1_800_000_300).expect("timestamp");
+        let override_cfg = GuestConfigV1 {
+            access: Some(GuestAccessConfigV1 {
+                privilege_elevation: Some(PrivilegeElevation::Enabled),
+                privilege_elevation_expires_at: Some(expiry),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let row = row_with_guest_config(None, Some(override_cfg), 2);
+        let config = row.guest_config.expect("override emitted");
+        assert_eq!(
+            config.privilege_elevation(),
+            Some(PrivilegeElevation::Enabled)
+        );
+        assert_eq!(config.privilege_elevation_expires_at(), Some(expiry));
     }
 }
