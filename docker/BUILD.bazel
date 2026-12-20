@@ -1,4 +1,5 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
@@ -95,6 +96,122 @@ pkg_tar(
     package_dir = "/etc/space",
 )
 
+# ---------------------------------------------------------------------------
+# Debian packages the Dockerfiles' `apt-get install` adds to each base image:
+# the packages themselves and every dependency the base lacks. The tool fails
+# if a listed package is already in the base or a dependency is left unmet.
+# Maintainer scripts and the dpkg database are not reproduced here.
+# ---------------------------------------------------------------------------
+
+# ca-certificates and its dependencies on bookworm-slim.
+_SERVICE_DEBS = [
+    "ca-certificates",
+    "libssl3",
+    "openssl",
+]
+
+# image prefix: (base image, dependency set, packages)
+_IMAGE_DEBS = {
+    # bash ca-certificates python3
+    "api": (
+        "@oci_debian_bookworm_slim",
+        "service_bookworm_apt",
+        [
+            "ca-certificates",
+            "libexpat1",
+            "libgssapi-krb5-2",
+            "libk5crypto3",
+            "libkeyutils1",
+            "libkrb5-3",
+            "libkrb5support0",
+            "libncursesw6",
+            "libnsl2",
+            "libpython3-stdlib",
+            "libpython3.11-minimal",
+            "libpython3.11-stdlib",
+            "libreadline8",
+            "libsqlite3-0",
+            "libssl3",
+            "libtirpc-common",
+            "libtirpc3",
+            "media-types",
+            "openssl",
+            "python3",
+            "python3-minimal",
+            "python3.11",
+            "python3.11-minimal",
+            "readline-common",
+        ],
+    ),
+    "cluster_controller": ("@oci_debian_bookworm_slim", "service_bookworm_apt", _SERVICE_DEBS),
+    "data_plane": ("@oci_debian_bookworm_slim", "service_bookworm_apt", _SERVICE_DEBS),
+    "openshell_driver": ("@oci_debian_bookworm_slim", "service_bookworm_apt", _SERVICE_DEBS),
+    # bash ca-certificates curl; bash and ca-certificates are in the base.
+    "rollout_mng": (
+        "@oci_python_3_14_slim",
+        "rollout_trixie_apt",
+        [
+            "curl",
+            "libbrotli1",
+            "libcom-err2",
+            "libcurl4t64",
+            "libgnutls30t64",
+            "libgssapi-krb5-2",
+            "libidn2-0",
+            "libk5crypto3",
+            "libkeyutils1",
+            "libkrb5-3",
+            "libkrb5support0",
+            "libldap2",
+            "libnghttp2-14",
+            "libnghttp3-9",
+            "libp11-kit0",
+            "libpsl5t64",
+            "librtmp1",
+            "libsasl2-2",
+            "libsasl2-modules-db",
+            "libssh2-1t64",
+            "libtasn1-6",
+            "libunistring5",
+        ],
+    ),
+}
+
+[
+    run_binary(
+        name = prefix + "_debs_layer",
+        srcs = [base] + [
+            "@{}//{}:{}".format(repo, package, part)
+            for package in packages
+            for part in ("control", "data")
+        ],
+        outs = [prefix + "_debs_layer.tar"],
+        args = [
+            "--base-oci-dir",
+            "$(execpath {})".format(base),
+            "--out",
+            "$(execpath {}_debs_layer.tar)".format(prefix),
+        ] + [
+            arg
+            for package in packages
+            for arg in (
+                "--deb",
+                "$(execpath @{}//{}:control)".format(repo, package),
+                "$(execpath @{}//{}:data)".format(repo, package),
+            )
+        ],
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        tool = "//bazel:deb_layer",
+    )
+    for prefix, (base, repo, packages) in sorted(_IMAGE_DEBS.items())
+]
+
+# `rm -rf /var/lib/apt/lists/*` after the install.
+pkg_tar(
+    name = "apt_lists_removed_layer",
+    empty_files = ["var/lib/apt/lists/.wh..wh..opq"],
+)
+
 pkg_tar(
     name = "ca_certificates_layer",
     srcs = ["@ca_certificates_bundle//file"],
@@ -183,6 +300,7 @@ oci_image(
     labels = ":api_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
+        ":api_debs_layer",
         ":api_bins_layer",
         ":api_scripts_layer",
         ":api_smoke_runner_layer",
@@ -213,6 +331,7 @@ oci_image(
     labels = ":data_plane_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
+        ":data_plane_debs_layer",
         ":ca_certificates_layer",
         ":data_plane_bins_layer",
         ":etc_build_git_sha_layer",
@@ -239,6 +358,7 @@ oci_image(
     labels = ":cluster_controller_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
+        ":cluster_controller_debs_layer",
         ":ca_certificates_layer",
         ":cluster_controller_bins_layer",
         ":etc_build_git_sha_layer",
@@ -268,6 +388,7 @@ oci_image(
     labels = ":openshell_driver_image_labels",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
+        ":openshell_driver_debs_layer",
         ":ca_certificates_layer",
         ":openshell_driver_bins_layer",
         ":etc_build_git_sha_layer",
@@ -520,7 +641,8 @@ oci_image(
     },
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
-        ":ca_certificates_layer",
+        ":apt_lists_removed_layer",
+        ":rollout_mng_debs_layer",
         ":rollout_mng_py_layer",
         ":rollout_mng_kubectl_layer",
     ],

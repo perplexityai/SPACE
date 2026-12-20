@@ -795,6 +795,115 @@ apt.install(
 )
 use_repo(apt, "seed_resolute_apt")
 
+# Service image packages: what the apt-get installs in docker/Dockerfile.*
+# add to each base image (//docker:*_debs_layer). One snapshot for both
+# suites, chosen so that no package is older than any legacy image's.
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = ["main"],
+    suites = [
+        "bookworm",
+        "bookworm-updates",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.debian.org/archive/debian/20261220T000000Z"],
+)
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = ["main"],
+    suites = ["bookworm-security"],
+    types = ["deb"],
+    uris = ["https://snapshot.debian.org/archive/debian-security/20261220T000000Z"],
+)
+apt.install(
+    dependency_set = "service_bookworm_apt",
+    packages = [
+        "ca-certificates",
+        "libexpat1",
+        "libgssapi-krb5-2",
+        "libk5crypto3",
+        "libkeyutils1",
+        "libkrb5-3",
+        "libkrb5support0",
+        "libncursesw6",
+        "libnsl2",
+        "libpython3.11-minimal",
+        "libpython3.11-stdlib",
+        "libpython3-stdlib",
+        "libreadline8",
+        "libsqlite3-0",
+        "libssl3",
+        "libtirpc-common",
+        "libtirpc3",
+        "media-types",
+        "openssl",
+        "python3",
+        "python3.11",
+        "python3.11-minimal",
+        "python3-minimal",
+        "readline-common",
+    ],
+    suites = [
+        "bookworm",
+        "bookworm-updates",
+        "bookworm-security",
+    ],
+)
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = ["main"],
+    suites = [
+        "trixie",
+        "trixie-updates",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.debian.org/archive/debian/20261220T000000Z"],
+)
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = ["main"],
+    suites = ["trixie-security"],
+    types = ["deb"],
+    uris = ["https://snapshot.debian.org/archive/debian-security/20261220T000000Z"],
+)
+apt.install(
+    dependency_set = "rollout_trixie_apt",
+    packages = [
+        "curl",
+        "libbrotli1",
+        "libcom-err2",
+        "libcurl4t64",
+        "libgnutls30t64",
+        "libgssapi-krb5-2",
+        "libidn2-0",
+        "libk5crypto3",
+        "libkeyutils1",
+        "libkrb5-3",
+        "libkrb5support0",
+        "libldap2",
+        "libnghttp2-14",
+        "libnghttp3-9",
+        "libp11-kit0",
+        "libpsl5t64",
+        "librtmp1",
+        "libsasl2-2",
+        "libsasl2-modules-db",
+        "libssh2-1t64",
+        "libtasn1-6",
+        "libunistring5",
+    ],
+    suites = [
+        "trixie",
+        "trixie-updates",
+        "trixie-security",
+    ],
+)
+use_repo(apt, "rollout_trixie_apt", "service_bookworm_apt")
+
 http_archive(
     name = "aws_cli_linux_x86_64",
     build_file_content = """

@@ -21,6 +21,12 @@ fileExistenceTests:
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
+  - name: "curl package"
+    path: "/usr/bin/curl"
+    shouldExist: true
+  - name: "apt lists removed"
+    path: "/var/lib/apt/lists/lock"
+    shouldExist: false
 
 fileContentTests:
   - name: "space_rollout_mng uses shell bootstrap without system python3"

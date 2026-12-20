@@ -21,6 +21,12 @@ fileExistenceTests:
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
+  - name: "openssl package"
+    path: "/usr/bin/openssl"
+    shouldExist: true
+  - name: "ca-certificates package"
+    path: "/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt"
+    shouldExist: true
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
