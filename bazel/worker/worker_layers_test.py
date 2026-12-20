@@ -77,8 +77,51 @@ class WorkerLayersTest(unittest.TestCase):
                 self.assertEqual(tf.extractfile("./usr/bin/ip").read(), b"elf-bytes")
                 self.assertEqual(tf.getmember("./usr/sbin/ip").linkname, "/bin/ip")
 
+    def test_worker_installed_permissions_and_usrmerge_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.tar")
+            dst = os.path.join(tmp, "out.tar")
+            with tarfile.open(src, "w") as archive:
+                for name in ("etc/sudoers", "usr/bin/ssh-agent", "usr/bin/ssh"):
+                    item = tarfile.TarInfo(name)
+                    item.mode = 0o644 if name == "etc/sudoers" else 0o755
+                    item.gname = "root"
+                    archive.addfile(item)
+                marker = tarfile.TarInfo("lib.usr-is-merged")
+                marker.type = tarfile.DIRTYPE
+                marker.mode = 0o755
+                archive.addfile(marker)
+            args = ["--input", src, "--output", dst]
+            with self.assertRaisesRegex(ValueError, "did not match"):
+                usrmerge_layer.main([*args, "--chmod", "/missing=0440"])
+            usrmerge_layer.main(
+                [
+                    *args,
+                    "--chmod",
+                    "/etc/sudoers=0440",
+                    "--chmod",
+                    "/usr/bin/ssh-agent=2755",
+                    "--chgrp",
+                    "/usr/bin/ssh-agent=101",
+                ]
+            )
+            with tarfile.open(dst) as archive:
+                self.assertEqual(archive.getmember("./etc/sudoers").mode, 0o440)
+                agent = archive.getmember("./usr/bin/ssh-agent")
+                self.assertEqual(
+                    (agent.mode, agent.uid, agent.gid, agent.gname),
+                    (0o2755, 0, 101, ""),
+                )
+                ssh = archive.getmember("./usr/bin/ssh")
+                self.assertEqual((ssh.mode, ssh.gid), (0o755, 0))
+                for prefix in ("bin", "lib", "sbin"):
+                    path = f"./{prefix}.usr-is-merged"
+                    self.assertEqual(archive.getnames().count(path), 1)
+                    self.assertTrue(archive.getmember(path).isdir())
+                    self.assertEqual(archive.getmember(path).mode, 0o755)
+
     def test_parse_identities(self) -> None:
-        sample = '''
+        sample = """
 SPACE_BUILDCLIENTS_GROUP=space-buildclients
 SPACE_GROUP_SPECS="
 space-buildclients:990
@@ -87,7 +130,7 @@ space-sidecarclients:991
 SPACE_USER_SPECS="
 volmgr:space-volmgr:992:$SPACE_BUILDCLIENTS_GROUP
 "
-'''
+"""
         groups, users = node_identities_layer.parse_node_identities(sample)
         self.assertEqual(
             groups,

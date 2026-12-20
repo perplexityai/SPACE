@@ -177,26 +177,11 @@ differences:
     reason: "Legacy sets the build shell to bash -o pipefail -c; Bazel leaves it unset."
   - image: ["worker"]
     kind: ["content", "missing", "extra", "link"]
-    path: "/{usr/{bin,lib,libexec,local/sbin,local/share,sbin,share},etc,var,run,bin.usr-is-merged,lib.usr-is-merged,sbin.usr-is-merged}/**"
+    path: "/{usr/{bin,lib,libexec,local/sbin,local/share,sbin,share},etc,var,run}/**"
     status: open
     reason: "Legacy installs the Ubuntu package set with apt at build time; Bazel's pinned package set differs in versions, members and dpkg state."
-  - image: ["worker"]
-    kind: ["missing", "extra", "link"]
-    path: "/{bin,lib,sbin}.usr-is-merged"
-    status: open
-    reason: "Legacy has the usrmerge marker directories; Bazel does not."
   - image: ["worker"]
     kind: "content"
     path: "/usr/local/aws-cli/v2/2.27.41/dist/awscli/data/metadata.json"
     status: open
     reason: "The pinned AWS CLI ZIP identifies its distribution_source as exe; the legacy AWS CLI container identifies it as docker."
-  - image: ["worker"]
-    kind: ["mode", "owner"]
-    path: "/usr/bin/ssh-agent"
-    status: open
-    reason: "Legacy ssh-agent is setgid 2755 group 101; Bazel drops setgid and the group."
-  - image: ["worker"]
-    kind: "mode"
-    path: "/etc/sudoers"
-    status: open
-    reason: "Legacy /etc/sudoers is 0440; Bazel ships 0644."

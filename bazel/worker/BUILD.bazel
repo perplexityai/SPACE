@@ -200,6 +200,13 @@ run_binary(
         "$(execpath @worker_noble_apt//:flat)",
         "--output",
         "$(execpath worker_noble_apt_usrmerge.tar)",
+        # Match installed file metadata without executing package postinst scripts.
+        "--chmod",
+        "/etc/sudoers=0440",
+        "--chmod",
+        "/usr/bin/ssh-agent=2755",
+        "--chgrp",
+        "/usr/bin/ssh-agent=101",
     ],
     tool = ":usrmerge_layer_bin",
 )

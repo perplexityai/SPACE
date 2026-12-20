@@ -13,15 +13,19 @@ import argparse
 import os
 import tarfile
 
-from usrmerge_lib import (
-    PRUNED_PREFIXES as _PRUNED_PREFIXES,
-    USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
-    is_pruned_path,
-    rewrite_usrmerge_path as rewrite_path,
-)
+from usrmerge_lib import is_pruned_path
+from usrmerge_lib import rewrite_usrmerge_path as rewrite_path
 
 
-def normalize_tar(src_path: str, dst_path: str) -> None:
+def normalize_tar(
+    src_path: str,
+    dst_path: str,
+    *,
+    modes: dict[str, int] | None = None,
+    groups: dict[str, int] | None = None,
+) -> None:
+    modes = dict(modes or {})
+    groups = dict(groups or {})
     seen: set[str] = set()
     os.makedirs(os.path.dirname(dst_path) or ".", exist_ok=True)
     with (
@@ -43,6 +47,11 @@ def normalize_tar(src_path: str, dst_path: str) -> None:
             info.gname = member.gname
             info.mtime = member.mtime
             info.size = member.size
+            if member.isfile() and new_name in modes:
+                info.mode = modes.pop(new_name)
+            if member.isfile() and new_name in groups:
+                info.gid = groups.pop(new_name)
+                info.gname = ""
             if member.islnk():
                 info.linkname = rewrite_path(member.linkname)
             elif member.issym():
@@ -53,14 +62,43 @@ def normalize_tar(src_path: str, dst_path: str) -> None:
             else:
                 dst.addfile(info)
             seen.add(new_name)
+        if modes or groups:
+            raise ValueError(
+                f"Overrides did not match regular files: {sorted(modes.keys() | groups.keys())}"
+            )
+        for prefix in ("bin", "lib", "sbin"):
+            name = f"./{prefix}.usr-is-merged"
+            if name not in seen:
+                marker = tarfile.TarInfo(name)
+                marker.type = tarfile.DIRTYPE
+                marker.mode = 0o755
+                dst.addfile(marker)
 
 
-def main() -> None:
+def _overrides(values: list[str], base: int) -> dict[str, int]:
+    overrides = {}
+    for value in values:
+        path, number = value.rsplit("=", 1)
+        key = rewrite_path(path)
+        if key in overrides:
+            raise ValueError(f"Duplicate override for {key}")
+        overrides[key] = int(number, base)
+    return overrides
+
+
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="Input tar layer")
     parser.add_argument("--output", required=True, help="Output merged-usr tar layer")
-    args = parser.parse_args()
-    normalize_tar(args.input, args.output)
+    parser.add_argument("--chmod", action="append", default=[], metavar="PATH=OCTAL")
+    parser.add_argument("--chgrp", action="append", default=[], metavar="PATH=GID")
+    args = parser.parse_args(argv)
+    normalize_tar(
+        args.input,
+        args.output,
+        modes=_overrides(args.chmod, 8),
+        groups=_overrides(args.chgrp, 10),
+    )
 
 
 if __name__ == "__main__":

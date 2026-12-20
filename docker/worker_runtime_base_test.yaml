@@ -1,6 +1,26 @@
 schemaVersion: "2.0.0"
 
 fileExistenceTests:
+  - name: "sudoers"
+    path: "/etc/sudoers"
+    shouldExist: true
+    permissions: "-r--r-----"
+  - name: "ssh-agent"
+    path: "/usr/bin/ssh-agent"
+    shouldExist: true
+    permissions: "-rwxr-sr-x"
+  - name: "merged bin"
+    path: "/bin.usr-is-merged"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+  - name: "merged lib"
+    path: "/lib.usr-is-merged"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+  - name: "merged sbin"
+    path: "/sbin.usr-is-merged"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
   - name: "node-identities.sh"
     path: "/opt/space/etc/node-identities.sh"
     shouldExist: true
