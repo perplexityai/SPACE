@@ -166,6 +166,28 @@ space_rust_test(
     ],
 )
 
+space_rust_test(
+    name = "integration_repository",
+    srcs = ["tests/repository.rs"],
+    crate_name = "repository",
+    crate_root = "tests/repository.rs",
+    edition = "2024",
+    env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
+    },
+    # Context::load needs regular source files and an offline Cargo toolchain.
+    tags = ["archcheck-workspace"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:toml-1.1.6+spec-1.1.0",
+    ],
+)
+
 exports_files(
     [
         "README.md",

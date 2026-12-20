@@ -83,4 +83,10 @@ export RUSTC="${rustc_bin}"
 export CARGO_HOME="${TEST_TMPDIR}/cargo-home"
 export PATH="${cargo_dir}:${rustc_dir}:${PATH}"
 
+if [[ "${1:-}" == --repository-test ]]; then
+  shift
+  # repository.rs resolves its compile-time CARGO_MANIFEST_DIR from the cwd.
+  cd "${ws}"
+  exec "${archcheck_bin}" "$@"
+fi
 exec "${archcheck_bin}" --root "${ws}"

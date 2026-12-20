@@ -931,6 +931,42 @@ def space_privileged_rbe_test_wrapper(name, test_target, args = None, default_fi
         **kwargs
     )
 
+def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
+    """Runs the archcheck CLI or its Rust tests against a staged Cargo workspace.
+
+    Args:
+      name: Public test name.
+      binary: Executable label.
+      repository_test: Run a libtest harness instead of the CLI.
+      **kwargs: Additional sh_test attributes.
+    """
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    _sh_test(
+        name = name,
+        srcs = ["//bazel:archcheck_test.sh"],
+        args = ["--repository-test"] if repository_test else [],
+        data = [
+            "//:ARCHITECTURE.toml",
+            "//:Cargo.lock",
+            "//:Cargo.toml",
+            "//:architecture-baseline.toml",
+            "//:db_inputs",
+            "//:workspace_crate_sources",
+            binary,
+            "@rules_rust//rust/toolchain:current_cargo_files",
+            "@rules_rust//rust/toolchain:current_rustc_files",
+        ],
+        env = {
+            "ARCHCHECK_RLOCATION": "$(rlocationpath %s)" % binary,
+            "CARGO_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
+            "CARGO_TOML_RLOCATION": "$(rlocationpath //:Cargo.toml)",
+            "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
+        },
+        deps = ["@rules_shell//shell/runfiles"],
+        **kwargs
+    )
+
 def space_rust_test(name, **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
@@ -952,6 +988,20 @@ def space_rust_test(name, **kwargs):
     needs_redis_cluster = "service-redis-cluster" in tags
     is_priv_rbe = "privileged-rbe" in tags
     is_priv_btrfs = "privileged-btrfs" in tags
+    if "archcheck-workspace" in tags:
+        raw_name = "_" + name + "_raw"
+        _space_rust_test(
+            name = raw_name,
+            **dict(kwargs, tags = _raw_test_binary_tags(tags), visibility = ["//visibility:private"])
+        )
+        archcheck_workspace_test(
+            name = name,
+            binary = ":" + raw_name,
+            repository_test = True,
+            tags = tags,
+            visibility = kwargs.get("visibility"),
+        )
+        return
     if needs_pg or needs_redis or needs_redis_cluster:
         _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
         return
