@@ -1,6 +1,7 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:pytest.bzl", "space_py_test")
 
 py_binary(
     name = "input_hash_tool",
@@ -35,20 +36,18 @@ run_binary(
 # Hermetic check proving `//:firecracker_kernel` covers every file read by the
 # guest-kernel Dockerfile/scripts and stays aligned with `ci.sh`'s `KERNEL_DIR`
 # and `.gitignore`. Runs on RBE in standard `bazel test //...` (`test:ci`).
-py_test(
+space_py_test(
     name = "input_parity_test",
     size = "small",
     srcs = ["input_parity_test.py"],
-    args = [
-        "--hash-file",
-        "$(rootpath :input_hash)",
-        "$(rootpaths //:firecracker_kernel)",
-    ],
     data = [
         ":input_hash",
         "//:firecracker_kernel",
     ],
-    main = "input_parity_test.py",
+    env = {
+        "FIRECRACKER_KERNEL_PATHS": "$(rootpaths //:firecracker_kernel)",
+        "INPUT_HASH_PATH": "$(rootpath :input_hash)",
+    },
 )
 
 # Non-hermetic functional test: verifies `:input_hash` parity against `ci.sh

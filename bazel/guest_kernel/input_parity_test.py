@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Hermetic parity test for Firecracker guest-kernel Bazel inputs.
 
 Proves that `//:firecracker_kernel` covers every file read by the guest-kernel
@@ -9,9 +8,8 @@ and `templates/firecracker/kernel/ci.sh`'s `KERNEL_DIR`, and yields a valid
 
 from __future__ import annotations
 
-import argparse
+import os
 import re
-import sys
 from pathlib import Path
 
 KERNEL_DIR = "templates/firecracker/kernel"
@@ -51,16 +49,13 @@ def parse_dockerfile_copy_sources(dockerfile_text: str) -> set[str]:
     return sources
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hash-file", required=True, help="Path to :input_hash output")
-    parser.add_argument("inputs", nargs="+", help="Paths from //:firecracker_kernel")
-    args = parser.parse_args()
+def test_firecracker_kernel_inputs_parity() -> None:
+    hash_file = os.environ["INPUT_HASH_PATH"]
+    raw_inputs = os.environ["FIRECRACKER_KERNEL_PATHS"].split()
+    assert raw_inputs, "FIRECRACKER_KERNEL_PATHS must be non-empty"
 
-    input_set = set(args.inputs)
-    assert len(input_set) == len(args.inputs), (
-        "duplicate paths in //:firecracker_kernel"
-    )
+    input_set = set(raw_inputs)
+    assert len(input_set) == len(raw_inputs), "duplicate paths in //:firecracker_kernel"
 
     for rel_path in sorted(input_set):
         assert rel_path.startswith(f"{KERNEL_DIR}/"), (
@@ -103,13 +98,7 @@ def main() -> int:
         f"Dockerfile COPY sources missing from //:firecracker_kernel: {sorted(missing_copy)}"
     )
 
-    digest = Path(args.hash_file).read_text(encoding="utf-8").strip()
+    digest = Path(hash_file).read_text(encoding="utf-8").strip()
     assert re.fullmatch(r"[0-9a-f]{16}", digest), (
         f"unexpected :input_hash digest: {digest!r}"
     )
-
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
