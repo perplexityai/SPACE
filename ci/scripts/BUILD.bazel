@@ -89,6 +89,7 @@ _SH_TEST_DATA = {
     ],
     "test-guest-kernel-publish.sh": [
         "run-guest-kernel-publish.sh",
+        "//:firecracker_kernel",
     ],
     "test-kind-pull-needed.sh": [
         "kind-pull-needed.sh",
