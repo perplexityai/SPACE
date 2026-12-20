@@ -710,7 +710,9 @@ apt.install(
         "nftables",
         "openssh-client",
         "procps",
-        "sudo",
+        # rules_distroless checks virtual providers first. Require the
+        # snapshot's concrete sudo version, not sudo-ldap's unversioned Provide.
+        "sudo (= 1.9.15p5-3ubuntu5.24.04.2)",
         "util-linux",
     ],
     suites = [
