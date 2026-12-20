@@ -9,6 +9,7 @@ space_ts_library(
         "//:node_modules/@types/react",
         "//:node_modules/antd",
         "//:node_modules/react",
+        "//ui/src/components",
         "//ui/src/lib",
     ],
 )

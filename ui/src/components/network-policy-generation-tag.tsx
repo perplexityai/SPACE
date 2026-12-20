@@ -1,6 +1,6 @@
 import { IconAlertTriangle } from '@tabler/icons-react';
 import { Tooltip } from 'antd';
-import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { StatusPill, type SemanticTone } from './ui-primitives';
 import { networkPolicyTagText } from '@/lib/network-policy';
 
 interface NetworkPolicyGenerationTagProps {

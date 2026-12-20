@@ -2,7 +2,7 @@ import { Space, Tooltip, Typography } from 'antd';
 import { IconInfoCircle } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
-import { StatusPill } from '@/components/ui-primitives';
+import { StatusPill } from './ui-primitives';
 import { LAST_USED_CAVEAT, keyActorText } from '@/lib/api-keys';
 import type { ApiKeyMetadata, ApiSurface } from '@/lib/types';
 

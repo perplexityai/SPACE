@@ -1,7 +1,7 @@
 import { Link } from 'wouter';
 import { Alert, Card, Descriptions, Input, Progress, Radio, Space, Table, Tooltip, Typography } from 'antd';
 
-import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { StatusPill, type SemanticTone } from './ui-primitives';
 
 import {
   HOLD_PRESETS,

@@ -1,7 +1,7 @@
 import { Link } from 'wouter';
 import { Alert, Button, Card, Descriptions, Progress, Space, Table, Typography } from 'antd';
 
-import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { StatusPill, type SemanticTone } from './ui-primitives';
 
 import {
   PREVIEW_TOOLTIP,
