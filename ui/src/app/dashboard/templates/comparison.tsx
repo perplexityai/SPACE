@@ -91,6 +91,7 @@ export function useComparison(data: TemplatesData) {
   }
 
   function renderCoverage(key: string) {
+    if (inventoryLoaded && loadingInventory) return <Text type="secondary">Refreshing coverage…</Text>;
     if (!inventoryLoaded) return <Text type="secondary">{inventoryError ? 'Unavailable' : 'Loading…'}</Text>;
     const { numerator, denominator, useWorkers, workers, holding, snapshots } = coverage(key);
     if (!denominator) return <Text type="secondary">No reachable nodes</Text>;
@@ -136,7 +137,7 @@ export function useComparison(data: TemplatesData) {
         {open && (
           <>
             {tags()}
-            {snapshots > 0 && <Text type="secondary">{snapshots} with base snapshot</Text>}
+            {!loadingInventory && snapshots > 0 && <Text type="secondary">{snapshots} with base snapshot</Text>}
           </>
         )}
       </>

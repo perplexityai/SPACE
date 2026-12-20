@@ -408,7 +408,8 @@ export function useTemplatesData({ viewKey, templateName, inventoryMode }: Optio
     const previous = inventoryWanted.current;
     inventoryWanted.current = inventoryMode;
     if (inventoryMode !== 'off' && (previous === 'off' || inventoryError)) {
-      void refreshInventory({ showLoading: !inventoryLoaded, mode: 'poll' }).catch(() => undefined);
+      // A retained snapshot may predate the time spent on a different tab.
+      void refreshInventory({ mode: 'poll' }).catch(() => undefined);
     }
   }, [inventoryMode]);
 
@@ -422,15 +423,17 @@ export function useTemplatesData({ viewKey, templateName, inventoryMode }: Optio
     spaced = false,
     mode = 'next',
   }: RefreshOptions & { spaced?: boolean } = {}) => {
-    // Releases surfaces slow or failed coverage separately, with its own Retry.
-    if (inventoryWanted.current === 'coverage') {
-      void refreshInventory({ showLoading, mode }).catch(() => undefined);
-    }
+    // Hold the shared refresh lock through the inventory read. Coverage is
+    // optional on Releases: it has its own error and retry, unlike Nodes.
+    const inventoryMode = inventoryWanted.current;
+    const inventoryRead = inventoryMode === 'off'
+      ? Promise.resolve()
+      : refreshInventory({ showLoading, mode });
     await refreshAll([
       refreshTemplateReleases({ showLoading, mode }),
       spaced ? refreshSpacedCounts(mode) : Promise.resolve(),
       refreshTemplates({ showLoading, includeBaseSnapshotPolicies, mode }),
-      inventoryWanted.current === 'required' ? refreshInventory({ showLoading, mode }) : Promise.resolve(),
+      inventoryMode === 'coverage' ? inventoryRead.catch(() => undefined) : inventoryRead,
       refreshClusterPools(mode),
       refreshWarmPoolPolicies(mode),
       refreshWarmPoolPolicyCapabilities(mode),
