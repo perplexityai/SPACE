@@ -768,13 +768,18 @@ def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None
     ):
         props.update(_FIRECRACKER_EXEC_PROPERTIES)
 
-    # Guest tests resolve the user's writable home via getpwuid, not HOME.
-    props["test.dockerUser"] = "buildbuddy"
     if native.package_name() == "crates/l40_api/node/mgr/server":
+        # The runner prepares the same empty /space as ci/Dockerfile.ci,
+        # then drops privileges before touching the Rust binary.
+        args.append("--node-fixture")
+
         # ext4_rootfs_grows_without_a_block_device operates on a regular file.
         for tool in ("mkfs.ext4", "dumpe2fs", "e2fsck", "resize2fs"):
             inputs.append("//bazel/worker:" + tool)
             args.append("--tool=$(rlocationpath //bazel/worker:%s)" % tool)
+    else:
+        # Guest tests resolve the user's writable home via getpwuid, not HOME.
+        props["test.dockerUser"] = "buildbuddy"
     attrs = {
         "name": "nonroot_" + name,
         "args": args + list(kwargs.get("args") or []),
