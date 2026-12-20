@@ -14,5 +14,12 @@ sh_test(
     ],
     data = [
         "//bazel/iac:packer",
-    ] + glob(["aws/*.pkr.hcl"]),
+    ] + glob(
+        [
+            "aws/*.pkr.hcl",
+            "aws/*.pkrvars.hcl",
+        ],
+        # No variable files are checked in yet.
+        allow_empty = True,
+    ),
 )

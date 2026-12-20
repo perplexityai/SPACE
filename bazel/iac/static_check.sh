@@ -38,7 +38,7 @@ copy_dir() {
   local dir="$1" name="$2" count
   mkdir -p "${work}/${dir}"
   cp -RL "${dir}/." "${work}/${dir}/"
-  count="$(find "${work}/${dir}" -type f -name "${name}" | wc -l)"
+  count="$(find "${work}/${dir}" -type f -name "${name}" | wc -l | tr -d "[:space:]")"
   if ((count == 0)); then
     echo "static_check: ${dir} has no ${name} files; the check would test nothing" >&2
     exit 1
@@ -60,7 +60,7 @@ case "${mode}" in
     dir="$1"
     copy_dir "${dir}" '*.tf'
     # A provider or backend block would stop other roots from calling the module.
-    if grep -rnE '^[[:space:]]*(provider|backend)[[:space:]]+"' --include='*.tf' "${work}/${dir}"; then
+    if grep -rnE '^[[:space:]]*(provider|backend)[[:space:]]*"' --include='*.tf' "${work}/${dir}"; then
       echo "static_check: ${dir} must not declare a provider or backend block" >&2
       exit 1
     fi

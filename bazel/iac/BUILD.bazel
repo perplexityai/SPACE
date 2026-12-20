@@ -1,45 +1,64 @@
 # Pinned infrastructure tools and the shared check script for the hermetic
 # Terraform, Packer, Helm and ShellCheck tests in //infra/space/aws and
-# //infra/space/packer. Each tool is a checksummed download from MODULE.bazel;
-# the tests run it by runfiles path and never fall back to the host PATH.
+# //infra/space/packer. Each tool is a checksummed download from MODULE.bazel
+# for Linux and macOS on x86_64 and arm64; the tests run it by runfiles path
+# and never fall back to the host PATH.
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files(
     ["static_check.sh"],
     visibility = ["//infra/space:__subpackages__"],
 )
 
-_LINUX_ONLY = select({
+_PINNED_PLATFORMS = select({
+    "//bazel:darwin_arm64": [],
+    "//bazel:darwin_x86_64": [],
     "//bazel:linux_aarch64": [],
     "//bazel:linux_x86_64": [],
+    # No release is pinned for other platforms.
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
 alias(
     name = "terraform",
     actual = select({
+        "//bazel:darwin_arm64": "@terraform_1_14_9_darwin_arm64//:terraform",
+        "//bazel:darwin_x86_64": "@terraform_1_14_9_darwin_x86_64//:terraform",
         "//bazel:linux_aarch64": "@terraform_1_14_9_linux_aarch64//:terraform",
         "//conditions:default": "@terraform_1_14_9_linux_x86_64//:terraform",
     }),
-    target_compatible_with = _LINUX_ONLY,
+    target_compatible_with = _PINNED_PLATFORMS,
     visibility = ["//infra/space:__subpackages__"],
 )
 
 alias(
     name = "packer",
     actual = select({
+        "//bazel:darwin_arm64": "@packer_1_15_3_darwin_arm64//:packer",
+        "//bazel:darwin_x86_64": "@packer_1_15_3_darwin_x86_64//:packer",
         "//bazel:linux_aarch64": "@packer_1_15_3_linux_aarch64//:packer",
         "//conditions:default": "@packer_1_15_3_linux_x86_64//:packer",
     }),
-    target_compatible_with = _LINUX_ONLY,
+    target_compatible_with = _PINNED_PLATFORMS,
     visibility = ["//infra/space:__subpackages__"],
 )
 
 alias(
     name = "shellcheck",
     actual = select({
+        "//bazel:darwin_arm64": "@shellcheck_0_11_0_darwin_arm64//:shellcheck",
+        "//bazel:darwin_x86_64": "@shellcheck_0_11_0_darwin_x86_64//:shellcheck",
         "//bazel:linux_aarch64": "@shellcheck_0_11_0_linux_aarch64//:shellcheck",
         "//conditions:default": "@shellcheck_0_11_0_linux_x86_64//:shellcheck",
     }),
-    target_compatible_with = _LINUX_ONLY,
+    target_compatible_with = _PINNED_PLATFORMS,
     visibility = ["//infra/space:__subpackages__"],
+)
+
+sh_test(
+    name = "static_check_test",
+    size = "small",
+    srcs = ["static_check_test.sh"],
+    data = ["static_check.sh"] + glob(["testdata/**"]),
 )

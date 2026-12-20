@@ -193,7 +193,8 @@ http_file(
 # Pinned infrastructure tools for //infra/space/aws and //infra/space/packer
 # checks (//bazel/iac). Terraform matches infra/space/aws/*/.terraform-version;
 # Packer matches reference-deployment.yml. Checksums are from each release's
-# SHA256SUMS file.
+# SHA256SUMS file (ShellCheck: its GitHub release asset digests), for Linux
+# and macOS on x86_64 and arm64.
 http_archive(
     name = "terraform_1_14_9_linux_x86_64",
     build_file_content = 'exports_files(["terraform"])\n',
@@ -208,6 +209,22 @@ http_archive(
     dev_dependency = True,
     sha256 = "863002085b886453795d9ff4b8989b8468784478150b70ba8a1df3e3ad66da99",
     urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_darwin_x86_64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "c15326e1af102d2767d40208a0157d1402057f80192991f56803b66457304cf3",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_darwin_arm64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "5bc0b11b7a63c8984a41d82523356df46f7833c2e9651a39a7f8919422de5cde",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_arm64.zip"],
 )
 
 http_archive(
@@ -227,6 +244,22 @@ http_archive(
 )
 
 http_archive(
+    name = "packer_1_15_3_darwin_x86_64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "7718bee4a580d7c486263f10a28d00db7e8c600af08102ae118592ee30a50892",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_darwin_arm64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "cca1601f2d187b084aa875183ae70e85521df0475fc0f61a7380e46df8980289",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_arm64.zip"],
+)
+
+http_archive(
     name = "shellcheck_0_11_0_linux_x86_64",
     build_file_content = 'exports_files(["shellcheck"])\n',
     dev_dependency = True,
@@ -242,6 +275,24 @@ http_archive(
     sha256 = "68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc",
     strip_prefix = "shellcheck-v0.11.0",
     urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.aarch64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_darwin_x86_64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_darwin_arm64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.aarch64.tar.gz"],
 )
 
 # Pinned squawk v2.69.0 binary for Postgres migration linting (matches

@@ -7,10 +7,17 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 _STATIC_CHECK = "//bazel/iac:static_check.sh"
 
-_TERRAFORM_DIRS = [
-    "infra/space/aws/oss-registry",
-    "infra/space/aws/modules/ecr-repositories",
-    "infra/space/aws/reference",
+_TERRAFORM_ROOTS = [
+    "modules/ecr-repositories",
+    "oss-registry",
+    "reference",
+]
+
+_TERRAFORM_FMT_EXTENSIONS = [
+    ".tf",
+    ".tfmock.hcl",
+    ".tftest.hcl",
+    ".tfvars",
 ]
 
 sh_test(
@@ -20,15 +27,18 @@ sh_test(
     args = [
         "terraform-fmt",
         "$(rootpath //bazel/iac:terraform)",
-    ] + _TERRAFORM_DIRS,
+    ] + ["infra/space/aws/" + root for root in _TERRAFORM_ROOTS],
     data = [
         "//bazel/iac:terraform",
     ] + glob(
+        # Every file type `terraform fmt -recursive` formats.
         [
-            "modules/ecr-repositories/**/*.tf",
-            "oss-registry/**/*.tf",
-            "reference/**/*.tf",
+            root + "/**/*" + ext
+            for root in _TERRAFORM_ROOTS
+            for ext in _TERRAFORM_FMT_EXTENSIONS
         ],
+        # Not every root has every file type yet.
+        allow_empty = True,
         # Local `terraform init` output; never checked in.
         exclude = ["**/.terraform/**"],
     ),
