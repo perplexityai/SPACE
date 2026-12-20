@@ -201,5 +201,43 @@ pub fn admit_privilege_elevation(
     }
 }
 
+/// Persisted observed guest capabilities reported by a hosting node for a
+/// sandbox. Used by control-plane admission to replace hardcoded platform
+/// assumptions once a node has observed the running guest.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedGuestCapabilities {
+    pub isolation_class: IsolationClass,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub guest_os: Option<GuestOperatingSystem>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub supported_settings: Vec<GuestSettingKey>,
+}
+
+impl ObservedGuestCapabilities {
+    /// View these observed capabilities as a [`GuestConfigEnvironment`] for
+    /// setting support and admission evaluation.
+    pub fn as_environment(&self) -> GuestConfigEnvironment<'_> {
+        GuestConfigEnvironment {
+            isolation: self.isolation_class,
+            guest_os: self.guest_os,
+            supported_settings: &self.supported_settings,
+        }
+    }
+
+    /// Fallback capabilities used before a hosting node has reported observed
+    /// capabilities (for example, pre-boot creates or older nodes).
+    pub fn default_hardware_vm_linux() -> Self {
+        Self {
+            isolation_class: IsolationClass::HardwareVm,
+            guest_os: Some(GuestOperatingSystem::Linux),
+            supported_settings: vec![GuestSettingKey::PrivilegeElevation],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -1692,6 +1692,18 @@ impl ClusterApi for ClusterApiService {
                     "guest_config Applied report requires applied_generation == attempted_generation",
                 ));
             }
+            let guest_capabilities = item
+                .guest_capabilities_json
+                .as_deref()
+                .map(|raw| {
+                    serde_json::from_str::<pplx_space_guest_config::ObservedGuestCapabilities>(raw)
+                        .map_err(|err| {
+                            Status::invalid_argument(format!(
+                                "invalid guest_capabilities_json for sandbox {sandbox_id}: {err}"
+                            ))
+                        })
+                })
+                .transpose()?;
             parsed.push((
                 sandbox_id,
                 attempted_generation,
@@ -1699,6 +1711,7 @@ impl ClusterApi for ClusterApiService {
                 apply_state,
                 item.error,
                 item.service_generation,
+                guest_capabilities,
             ));
         }
 
@@ -1712,6 +1725,7 @@ impl ClusterApi for ClusterApiService {
                     apply_state,
                     error,
                     service_generation,
+                    guest_capabilities,
                 )| {
                     pplx_space_sandbox_store::guest_config::GuestConfigApplyReport {
                         sandbox_id: *sandbox_id,
@@ -1720,6 +1734,7 @@ impl ClusterApi for ClusterApiService {
                         apply_state: *apply_state,
                         error: error.as_deref(),
                         service_generation: service_generation.as_deref(),
+                        guest_capabilities: guest_capabilities.as_ref(),
                     }
                 },
             )

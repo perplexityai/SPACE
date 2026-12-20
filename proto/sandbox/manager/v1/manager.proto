@@ -562,6 +562,7 @@ message SetGuestConfigResponse {
   string apply_state = 2;
   optional string error = 3;
   optional string service_generation = 4;
+  optional string guest_capabilities_json = 5;
 }
 
 message CreateResponse {

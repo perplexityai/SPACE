@@ -22,6 +22,6 @@ pub use config::{
 pub use registry::{
     AdmissionOutcome, GuestConfigAdmissionError, GuestConfigEnvironment, GuestConfigSupport,
     GuestConfigSupportParseError, GuestSettingDescriptor, GuestSettingKey,
-    GuestSettingKeyParseError, REGISTERED_SETTINGS, admit_privilege_elevation,
-    evaluate_setting_support, setting_descriptor,
+    GuestSettingKeyParseError, ObservedGuestCapabilities, REGISTERED_SETTINGS,
+    admit_privilege_elevation, evaluate_setting_support, setting_descriptor,
 };

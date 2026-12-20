@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use pplx_space_guest_config::{ApplyState, GuestConfigV1, PrivilegeElevation};
+use pplx_space_execution_spec::{GuestOperatingSystem, IsolationClass};
+use pplx_space_guest_config::{
+    ApplyState, GuestConfigV1, GuestSettingKey, ObservedGuestCapabilities, PrivilegeElevation,
+};
 use pplx_space_sbx_mgr_store::db;
 
 const GUEST_CONFIG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +43,28 @@ pub(crate) struct GuestConfigApplyOutcome {
     pub apply_state: ApplyState,
     pub error: Option<String>,
     pub service_generation: Option<String>,
+    pub guest_capabilities: Option<ObservedGuestCapabilities>,
+}
+
+/// Probe the sandbox's running `spaced` guest version string for
+/// `not_applicable` cache invalidation across live `spaced` upgrades.
+pub(crate) async fn probe_spaced_guest_version(sandbox_id: &str) -> Option<String> {
+    let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
+    let client_config = pplx_space_spaced_host_client::SpacedHostClientConfig::default()
+        .with_socket_path(socket_path);
+    let client = tokio::time::timeout(
+        GUEST_CONFIG_RPC_TIMEOUT,
+        pplx_space_spaced_host_client::SpacedHostClient::new_with_config(client_config),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let status = tokio::time::timeout(GUEST_CONFIG_RPC_TIMEOUT, client.get_status())
+        .await
+        .ok()?
+        .ok()?;
+    let version = status.guest_version?.version;
+    (!version.is_empty()).then_some(version)
 }
 
 /// Apply `config` at `generation` to the sandbox's running `spaced` host
@@ -50,12 +75,11 @@ pub(crate) async fn apply_guest_config_to_spaced(
     config: &GuestConfigV1,
     generation: u64,
 ) -> GuestConfigApplyOutcome {
-    // An omitted `privilege_elevation` resolves to the platform default
-    // (`Disabled`); always send it to `spaced` so clearing an override revokes
-    // any previously enabled sudoers drop-in.
+    // Match the control-plane platform default (`Enabled` until the image
+    // default flip) if an older control plane sends an empty `GuestConfigV1`.
     let privilege_elevation = config
         .privilege_elevation()
-        .unwrap_or(PrivilegeElevation::Disabled);
+        .unwrap_or(PrivilegeElevation::Enabled);
 
     let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
     let client_config = pplx_space_spaced_host_client::SpacedHostClientConfig::default()
@@ -73,6 +97,7 @@ pub(crate) async fn apply_guest_config_to_spaced(
                 apply_state: ApplyState::Failed,
                 error: Some(format!("connect spaced host bridge: {error}")),
                 service_generation: None,
+                guest_capabilities: None,
             };
         }
         Err(_) => {
@@ -81,6 +106,7 @@ pub(crate) async fn apply_guest_config_to_spaced(
                 apply_state: ApplyState::Failed,
                 error: Some("connect spaced host bridge timed out".to_string()),
                 service_generation: None,
+                guest_capabilities: None,
             };
         }
     };
@@ -98,24 +124,47 @@ pub(crate) async fn apply_guest_config_to_spaced(
             error: None,
             service_generation: (!response.service_generation.is_empty())
                 .then_some(response.service_generation),
+            guest_capabilities: Some(ObservedGuestCapabilities {
+                isolation_class: IsolationClass::HardwareVm,
+                guest_os: Some(GuestOperatingSystem::Linux),
+                supported_settings: vec![GuestSettingKey::PrivilegeElevation],
+            }),
         },
-        Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => GuestConfigApplyOutcome {
-            applied_generation: generation,
-            apply_state: ApplyState::NotApplicable,
-            error: Some(status.message().to_string()),
-            service_generation: None,
-        },
+        Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
+            // Capture the guest spaced version as `service_generation` so a
+            // live spaced upgrade invalidates the cached `not_applicable` state.
+            let guest_version = tokio::time::timeout(GUEST_CONFIG_RPC_TIMEOUT, client.get_status())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|resp| resp.guest_version)
+                .map(|info| info.version)
+                .filter(|version| !version.is_empty());
+            GuestConfigApplyOutcome {
+                applied_generation: generation,
+                apply_state: ApplyState::NotApplicable,
+                error: Some(status.message().to_string()),
+                service_generation: guest_version,
+                guest_capabilities: Some(ObservedGuestCapabilities {
+                    isolation_class: IsolationClass::HardwareVm,
+                    guest_os: Some(GuestOperatingSystem::Linux),
+                    supported_settings: Vec::new(),
+                }),
+            }
+        }
         Ok(Err(status)) => GuestConfigApplyOutcome {
             applied_generation: 0,
             apply_state: ApplyState::Failed,
             error: Some(format!("{}: {}", status.code(), status.message())),
             service_generation: None,
+            guest_capabilities: None,
         },
         Err(_) => GuestConfigApplyOutcome {
             applied_generation: 0,
             apply_state: ApplyState::Failed,
             error: Some("spaced ConfigureGuest RPC timed out".to_string()),
             service_generation: None,
+            guest_capabilities: None,
         },
     }
 }

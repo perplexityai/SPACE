@@ -89,3 +89,38 @@ fn setting_key_serde_matches_canonical_string() {
     assert_eq!(decoded, key);
     assert_eq!(key.as_str(), "access.privilege_elevation");
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn observed_guest_capabilities_round_trip_and_drive_admission() {
+    let supported = ObservedGuestCapabilities::default_hardware_vm_linux();
+    let json = serde_json::to_string(&supported).expect("serialize ObservedGuestCapabilities");
+    let decoded: ObservedGuestCapabilities =
+        serde_json::from_str(&json).expect("deserialize ObservedGuestCapabilities");
+    assert_eq!(decoded, supported);
+    assert_eq!(
+        admit_privilege_elevation(PrivilegeElevation::Enabled, decoded.as_environment()),
+        Ok(AdmissionOutcome::Apply {
+            support: GuestConfigSupport::Supported
+        })
+    );
+
+    let legacy_spaced = ObservedGuestCapabilities {
+        isolation_class: IsolationClass::HardwareVm,
+        guest_os: Some(GuestOperatingSystem::Linux),
+        supported_settings: Vec::new(),
+    };
+    assert_eq!(
+        admit_privilege_elevation(PrivilegeElevation::Enabled, legacy_spaced.as_environment()),
+        Err(GuestConfigAdmissionError::CannotEnable {
+            setting: GuestSettingKey::PrivilegeElevation,
+            support: GuestConfigSupport::Unsupported,
+        })
+    );
+    assert_eq!(
+        admit_privilege_elevation(PrivilegeElevation::Disabled, legacy_spaced.as_environment()),
+        Ok(AdmissionOutcome::SatisfiedByConstruction {
+            support: GuestConfigSupport::Unsupported,
+        })
+    );
+}

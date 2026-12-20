@@ -1149,6 +1149,9 @@ message SandboxGuestConfigApplyState {
   // Desired generation that this apply attempt targeted (distinct from
   // applied_generation when apply_state is failed or pending).
   uint64 attempted_generation = 6;
+  // Observed guest capabilities JSON (`ObservedGuestCapabilities`) reported by
+  // the hosting node for control-plane admission.
+  optional string guest_capabilities_json = 7;
 }
 
 message SandboxGuestConfigApplyStateError {
