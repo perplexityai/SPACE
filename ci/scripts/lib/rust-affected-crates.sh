@@ -72,7 +72,7 @@ def unread_by_rust(path):
 # Outside every crate, paths that a Rust check may read but no crate's lint
 # does: archcheck's files, nextest's configuration, the workflows, and CI
 # scripts other than the lint's own (run-rust-checks.sh, this file and the
-# image it runs in, ci/Dockerfile.ci).
+# tool version pins in ci/Dockerfile.ci).
 UNREAD_BY_LINT = (
     "architecture-baseline.toml",
     "ARCHITECTURE.toml",

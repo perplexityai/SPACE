@@ -9,14 +9,10 @@ Rust, Python and shell test runners described below
 (`ci/scripts/run-rust-checks.sh`, `run-python-tests.sh`, `run-shell-tests.sh`)
 no longer run in any workflow; they remain for local use.
 
-GitHub Actions jobs get the same kind of image through `ci/scripts/ci-image.sh`.
-Its tag hashes `ci/Dockerfile.ci`, `rust-toolchain.toml`, and
-`docker/build-btrfs-progs.sh`. Only main pushes publish it to
-`ghcr.io/perplexityai/space-ci`.
-Other jobs pull that tag and build locally when it is new or unavailable, so a
-change to any input is still tested before it merges. Keep tools that every
-run needs, such as cargo-vet and cargo-deny, in the Dockerfile rather than
-installing them in a job.
+Main CI runs `//ci/scripts:infra_images` to refresh the mirror and publish
+the Kind node image. These are host Docker operations, not cacheable build
+actions. Bazel Kind uses service tarballs and a seed rootfs built by Bazel,
+not a BuildKit registry layer cache.
 
 Every third-party image GitHub CI pulls or builds from is listed in
 `ci/mirrored-images.txt`, pinned by digest: the test containers, the SDK
@@ -43,8 +39,8 @@ Preserve the runner's complete workspace test inventory, including ignored
 tests and doc tests. Do not narrow CI selectors because local checks were
 sufficient for a focused change.
 
-GitHub's Rust tests job runs that inventory in two containers on one runner,
-from one build. `run-rust-checks.sh tests-unprivileged` runs as the CI image's
+The legacy container runner split the inventory across two containers
+from one build. `run-rust-checks.sh tests-unprivileged` runs as the image's
 `space-ci` user (the runner user's uid) with `--cap-drop=ALL`,
 `no-new-privileges`, no host network and no Docker socket, on a bridge network
 where the runner started Postgres and Redis (`ci/scripts/ci-test-services.sh`);
