@@ -29,9 +29,15 @@ case "${SPACE_ARCHCHECK_EVENT:-}" in
 esac
 
 if base="$("${base_cmd[@]}")"; then
+  # CI compares the checked-out commit. Locally archcheck also reads staged
+  # and unstaged changes, so detect renames against the working tree.
+  diff_revisions=("${base}")
+  if [[ -n "${SPACE_ARCHCHECK_EVENT:-}" ]]; then
+    diff_revisions+=(HEAD)
+  fi
   base_copy base-baseline architecture-baseline.toml
   if ((${#missing[@]} == 0)); then
-    if git diff -z --name-status --find-renames -l20000 --diff-filter=R "${base}" HEAD \
+    if git diff -z --name-status --find-renames -l20000 --diff-filter=R "${diff_revisions[@]}" \
       >"${base_dir}/archcheck-renames" 2>"${base_dir}/archcheck-renames.stderr"; then
       cat "${base_dir}/archcheck-renames.stderr" >&2
       base_args+=(--renames "${base_dir}/archcheck-renames")
