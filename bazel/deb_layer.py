@@ -128,7 +128,9 @@ _OPS = {
 # Binary package relations, as lib/dpkg/fields.c reads them. Architecture
 # restriction lists ([amd64]) and build profiles (<!nocheck>) belong to
 # source packages only, so they do not parse and the tool fails.
-_PROVIDES = re.compile(r"\s*([^\s:(]+)\s*(?:\(\s*=\s*([^)\s]+)\s*\))?\s*")
+_PROVIDES = re.compile(
+    r"\s*([^\s:(]+)(?::([^\s(]+))?\s*(?:\(\s*=\s*([^)\s]+)\s*\))?\s*"
+)
 _RELATION = re.compile(
     r"\s*([^\s:(]+)(?::([^\s(]+))?\s*"
     r"(?:\(\s*(<<|<=|<|=|>=|>>|>)\s*([^)\s]+)\s*\))?\s*"
@@ -169,36 +171,42 @@ def unmet_dependencies(
     real or virtual, is (version or None, Architecture, Multi-Arch).
     """
     candidates: dict[str, list[tuple[str | None, str, str]]] = {}
+    # deb822 field names are case-insensitive.
+    installed = [{k.lower(): v for k, v in f.items()} for f in installed]
+    packages = [{k.lower(): v for k, v in f.items()} for f in packages]
     for fields in [*installed, *packages]:
-        arch, multi_arch = fields.get("Architecture", ""), fields.get("Multi-Arch", "")
-        candidates.setdefault(fields["Package"], []).append(
-            (fields["Version"], arch, multi_arch)
+        arch, multi_arch = fields.get("architecture", ""), fields.get("multi-arch", "")
+        candidates.setdefault(fields["package"], []).append(
+            (fields["version"], arch, multi_arch)
         )
-        for item in filter(None, fields.get("Provides", "").split(",")):
-            name, version = _parse(_PROVIDES, fields["Package"], item)
-            candidates.setdefault(name, []).append((version, arch, multi_arch))
+        for item in filter(None, fields.get("provides", "").split(",")):
+            name, qualifier, version = _parse(_PROVIDES, fields["package"], item)
+            candidates.setdefault(name, []).append(
+                (version, qualifier or arch, multi_arch)
+            )
     unmet = []
     for fields in packages:
-        depender_arch = fields.get("Architecture", "")
+        depender_arch = fields.get("architecture", "")
         relations = ", ".join(
-            filter(None, (fields.get("Pre-Depends"), fields.get("Depends")))
+            filter(None, (fields.get("pre-depends"), fields.get("depends")))
         )
         for group in filter(None, (g.strip() for g in relations.split(","))):
-            for alternative in group.split("|"):
-                name, dep_arch, op, version = _parse(
-                    _RELATION, fields["Package"], alternative
+            # Parse the whole group first, so syntax errors never depend on
+            # which alternative happens to be installed.
+            alternatives = [
+                _parse(_RELATION, fields["package"], alternative)
+                for alternative in group.split("|")
+            ]
+            if not any(
+                _arch_satisfied(arch, multi_arch, dep_arch, depender_arch)
+                and (
+                    op is None
+                    or (v is not None and _OPS[op](compare_versions(v, version)))
                 )
-                if any(
-                    _arch_satisfied(arch, multi_arch, dep_arch, depender_arch)
-                    and (
-                        op is None
-                        or (v is not None and _OPS[op](compare_versions(v, version)))
-                    )
-                    for v, arch, multi_arch in candidates.get(name, [])
-                ):
-                    break
-            else:
-                unmet.append(f"{fields['Package']}: {group}")
+                for name, dep_arch, op, version in alternatives
+                for v, arch, multi_arch in candidates.get(name, [])
+            ):
+                unmet.append(f"{fields['package']}: {group}")
     return unmet
 
 

@@ -308,9 +308,41 @@ class DebLayerTest(unittest.TestCase):
             "awk",
         ):
             self.assertEqual(self._check(depends), [], depends)
-        for depends in ("libc6 [amd64]", "libc6 <!nocheck>", "libc6 (~ 1)", "a ||b"):
+        # A satisfied alternative does not hide a malformed one.
+        for depends in (
+            "libc6 [amd64]",
+            "libc6 <!nocheck>",
+            "libc6 (~ 1)",
+            "a ||b",
+            "libc6 || missing",
+            "libc6 | missing [amd64]",
+        ):
             with self.assertRaisesRegex(SystemExit, "cannot parse relation"):
                 self._check(depends)
+
+    def test_field_names_and_qualified_provides(self) -> None:
+        installed = [
+            {
+                "package": "mawk",
+                "version": "1",
+                "architecture": "amd64",
+                "PROVIDES": "awk:amd64 (= 1), awk-api",
+            }
+        ]
+        package = {"Package": "x", "Version": "1", "Architecture": "amd64"}
+        for field in ("depends", "PRE-DEPENDS"):
+            self.assertEqual(
+                deb_layer.unmet_dependencies(
+                    installed, [dict(package, **{field: "nope"})]
+                ),
+                ["x: nope"],
+            )
+        self.assertEqual(
+            deb_layer.unmet_dependencies(
+                installed, [dict(package, depends="awk (= 1), awk-api")]
+            ),
+            [],
+        )
 
     def test_compare_versions(self) -> None:
         ordered = ["1.0~rc1", "1.0", "1.0-1", "1.0-1+deb12u1", "1.0a", "1.0.1", "1:0.9"]
