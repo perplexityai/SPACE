@@ -1,5 +1,7 @@
+import { ConfirmAction } from '@/components/confirm-action';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useParams, useSearchParams } from 'wouter';
+import styles from '../nodes.module.css';
 import {
   Alert,
   App,
@@ -11,7 +13,6 @@ import {
   Space,
   Switch,
   Table,
-  Tabs,
   Tooltip,
   Typography,
   type TableColumnsType,
@@ -54,13 +55,15 @@ import {
   terminateRefusal,
   type ActionRefusal,
   type AuditEventRow,
+  type DrainHistoryEntry,
   type NodeHold,
   type NodeHoldsResponse,
 } from '@/lib/node-drain';
 import { TypedConfirmModal } from '@/components/typed-confirm-modal';
 import { DrainPreviewPanel } from '@/components/drain-preview';
 import { DrainProgressPanel, DrainProgressUnreadable, HoldPicker } from '@/components/drain-progress';
-import { MetricCard, PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { SectionTabs } from '@/components/section-tabs';
+import { MetricCard, PageHeader, SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 import {
   DRAIN_CHANGED,
   HOLD_PRESETS,
@@ -93,7 +96,7 @@ import {
 import { serialReads, withTimeout, type SerialReads } from '@/lib/serial-reads';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
 import { STORED_LIFECYCLE_FILTER_STATES } from '@/lib/sandbox-lifecycle';
-import type { AdminNodeResponse, NodeHealthStatus } from '@/lib/types';
+import type { AdminNodeResponse, NodeHealthStatus, ReconciliationStatus } from '@/lib/types';
 import { cordonedText, runtimeInstallationLines } from '@/lib/node-state';
 
 const { Text, Title } = Typography;
@@ -504,30 +507,19 @@ export default function NodeDetailPage() {
       });
   };
 
-  const runAction = (item: NodeAction) => {
-    if (item.typed) {
-      if (item.hold) {
-        setHoldChoice(HOLD_PRESETS[1].seconds);
-        setHoldCustom('');
-      }
-      if (node) {
-        setTypedSeen(drainSeen({
-          drain_engine: node.drain_engine,
-          drain_phase: node.drain_phase,
-          drain: isV2Drain(node) ? readDrain(node.drain) : null,
-        }));
-      }
-      setTypedAction(item);
-      return;
+  const openTypedAction = (item: NodeAction) => {
+    if (item.hold) {
+      setHoldChoice(HOLD_PRESETS[1].seconds);
+      setHoldCustom('');
     }
-    modal.confirm({
-      title: `${item.label} ${node?.name ?? id}?`,
-      content: item.confirm,
-      okText: item.label,
-      okButtonProps: { danger: item.dangerous },
-      focusable: { autoFocusButton: item.dangerous ? 'cancel' : 'ok' },
-      onOk: () => send(item),
-    });
+    if (node) {
+      setTypedSeen(drainSeen({
+        drain_engine: node.drain_engine,
+        drain_phase: node.drain_phase,
+        drain: isV2Drain(node) ? readDrain(node.drain) : null,
+      }));
+    }
+    setTypedAction(item);
   };
 
   if (error) {
@@ -543,7 +535,7 @@ export default function NodeDetailPage() {
                 Retry
               </Button>
             ) : null}
-            <Link href="/dashboard/nodes" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Link className={styles.target} href="/dashboard/nodes" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <IconArrowLeft size={15} stroke={1.75} /> Nodes
             </Link>
           </Space>
@@ -572,6 +564,33 @@ export default function NodeDetailPage() {
   const elapsed = drainElapsedMs(node, nowMs);
   const kubeNode = kubeNodePresence(node);
   const history = events ? drainHistory(events, node.id) : [];
+  const target = node.name ? `${node.name} · ${node.id}` : node.id;
+  const actionButton = (item: NodeAction, size?: 'small') => {
+    const button = (
+      <Button
+        key={item.label}
+        size={size}
+        danger={item.dangerous}
+        loading={busy === item.label}
+        disabled={!!busy}
+        onClick={item.typed ? () => openTypedAction(item) : undefined}
+      >
+        {item.label}
+      </Button>
+    );
+    return item.typed ? button : (
+      <ConfirmAction
+        key={`${node.id}:${item.label}`}
+        title={`${item.label} node ${target}?`}
+        description={item.confirm}
+        okText={item.label}
+        okButtonProps={{ danger: item.dangerous }}
+        onConfirm={() => send(item)}
+      >
+        {button}
+      </ConfirmAction>
+    );
+  };
   const actions = nodeActions(node, substrate);
   const uploadAction = actions.find((item) => item.action === 'force-upload-local-snapshots');
   const stage = drainStage(node);
@@ -594,7 +613,7 @@ export default function NodeDetailPage() {
       dataIndex: 'sandbox_id',
       width: 300,
       render: (sid: string) => (
-        <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}>
+        <Link className={styles.target} href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}>
           <code>{publicSandboxIdFromAny(sid)}</code>
         </Link>
       ),
@@ -635,9 +654,9 @@ export default function NodeDetailPage() {
       label: 'Overview & Health',
       children: (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', gap: 16 }}>
+          <div className={styles.overview}>
             <SectionPanel title="Node Metadata">
-              <Descriptions size="small" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+              <Descriptions size="small" layout="vertical" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
                 <Descriptions.Item label="ID" span={2}>
                   <Text code copyable>{node.id}</Text>
                 </Descriptions.Item>
@@ -673,7 +692,7 @@ export default function NodeDetailPage() {
                   <Descriptions.Item label="Runtime installations" span={2}>
                     {runtimeLines.length ? (
                       <Space orientation="vertical" size={0}>
-                        {runtimeLines.map((line) => <Text key={line} className="space-mono" style={{ fontSize: 12 }}>{line}</Text>)}
+                        {runtimeLines.map((line) => <Text key={line} className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{line}</Text>)}
                       </Space>
                     ) : <Text type="secondary">none reported</Text>}
                   </Descriptions.Item>
@@ -682,7 +701,7 @@ export default function NodeDetailPage() {
             </SectionPanel>
 
             <SectionPanel title="Occupancy">
-              <Descriptions size="small" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
+              <Descriptions size="small" layout="vertical" column={{ xs: 1, sm: 2, md: 2, lg: 2, xl: 2, xxl: 2 }}>
                 <Descriptions.Item label="Active sandboxes">
                   <span className="space-tabular">{countLabel(counts?.sandboxes_active, countsFailed)}</span>
                 </Descriptions.Item>
@@ -722,7 +741,7 @@ export default function NodeDetailPage() {
                     </StatusPill>
                   )}
                   {status?.observed_at ? (
-                    <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                    <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
                       as of {new Date(status.observed_at).toLocaleString()}{status.stale ? ' (stale)' : ''}
                     </Text>
                   ) : null}
@@ -752,19 +771,19 @@ export default function NodeDetailPage() {
                     </Space>
                   ) : null}
                   <Table
-                    className="compact-table"
+                    className="compact-table space-stacked-table"
                     size="small"
                     rowKey="name"
                     pagination={false}
-                    scroll={{ x: 640 }}
+                    scroll={{ x: 880 }}
                     dataSource={health.node_ctl?.reconciliations ?? []}
                     locale={{ emptyText: health.node_ctl ? 'No reconcilers reported' : 'node-ctl not reachable' }}
-                    columns={[
-                      { title: 'Reconciler', dataIndex: 'name' },
-                      { title: 'Last success', dataIndex: 'last_success_at_unix_secs', render: formatUnix },
-                      { title: 'Next due', dataIndex: 'next_due_at_unix_secs', render: formatUnix },
+                    columns={stackColumns<ReconciliationStatus>([
+                      { title: 'Reconciler', width: 140, dataIndex: 'name' },
+                      { title: 'Last success', width: 143, dataIndex: 'last_success_at_unix_secs', render: formatUnix },
+                      { title: 'Next due', width: 143, dataIndex: 'next_due_at_unix_secs', render: formatUnix },
                       {
-                        title: 'Seen (templates / sandboxes)',
+                        title: 'Seen (templates / sandboxes)', width: 230,
                         render: (_, r) => <span className="space-tabular">{`${r.templates_seen} / ${r.sandboxes_seen}`}</span>,
                       },
                       {
@@ -772,7 +791,7 @@ export default function NodeDetailPage() {
                         dataIndex: 'last_error',
                         render: (v: string) => (v ? <Text type="danger">{v}</Text> : '-'),
                       },
-                    ]}
+                    ])}
                   />
                 </div>
               ) : null}
@@ -800,7 +819,7 @@ export default function NodeDetailPage() {
                   {refusal.sandboxIds?.length ? (
                     <Space wrap size={4} style={{ marginTop: 8 }} data-testid="drain-refusal-sandboxes">
                       {refusal.sandboxIds.map((sandboxId) => (
-                        <Link key={sandboxId} href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sandboxId)}`}>
+                        <Link className={styles.target} key={sandboxId} href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sandboxId)}`}>
                           {publicSandboxIdFromAny(sandboxId)}
                         </Link>
                       ))}
@@ -808,7 +827,7 @@ export default function NodeDetailPage() {
                   ) : null}
                   {refusal.counts ? (
                     <div style={{ marginTop: 8 }}>
-                      <a href="#node-holds">See what holds this node</a>
+                      <a className={styles.target} href="#node-holds">See what holds this node</a>
                       {holds ? (
                         <Text>
                           {': '}the panel counts {holds.term_counts.active_resident} occupying and {holds.term_counts.drain_blocker} held for the node
@@ -833,16 +852,16 @@ export default function NodeDetailPage() {
 
           {hasHealth ? (
             <>
-              <div id="drain">
+              <div id="drain" className={styles.drain}>
                 <SectionPanel
                   title="Drain Status"
                   extra={loadedAtMs ? (
-                    <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                    <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
                       updated {new Date(loadedAtMs).toLocaleTimeString()}, every {NODE_POLL_MS / 1000}s
                     </Text>
                   ) : null}
                 >
-                  <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }}>
+                  <Descriptions size="small" layout="vertical" column={{ xs: 1, sm: 2, lg: 3 }}>
                     <Descriptions.Item label="Phase">
                       {node.drain_phase ? (
                         <StatusPill tone={drainPhaseTone(node.drain_phase)}>{node.drain_phase}</StatusPill>
@@ -899,7 +918,7 @@ export default function NodeDetailPage() {
                               <span className="space-tabular">{group.title} {group.rows.length}</span>
                             </StatusPill>
                           ))}
-                          <a href="#node-holds">what holds it</a>
+                          <a className={styles.target} href="#node-holds">what holds it</a>
                         </Space>
                       ) : (
                         <Text type="secondary">{nothingHolds}</Text>
@@ -917,7 +936,7 @@ export default function NodeDetailPage() {
                       <Tooltip title={residency.tooltip}>
                         <span style={{ display: 'inline-flex' }}><StatusPill tone="neutral">residency: {residency.label}</StatusPill></span>
                       </Tooltip>
-                      <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+                      <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
                         every {HISTORY_POLL_MS / 1000}s
                       </Text>
                       <Button size="small" icon={<IconRefresh size={14} stroke={1.75} />} onClick={() => void loadHolds()}>
@@ -946,21 +965,13 @@ export default function NodeDetailPage() {
                   {holdGroups.map((group) => (
                     <div key={group.key} data-hold-group={group.key} style={{ marginTop: 14 }}>
                       <Space align="center" style={{ marginBottom: 6 }} wrap>
-                        <Title level={5} style={{ margin: 0, fontSize: 13.5 }}>{group.title}</Title>
+                        <Title level={5} style={{ margin: 0, fontSize: 'var(--type-body)' }}>{group.title}</Title>
                         <StatusPill tone="neutral"><span className="space-tabular">{group.rows.length}</span></StatusPill>
                         {uploadAction && group.rows.some((h) => h.reason === 'local_only_snapshot') ? (
-                          <Button
-                            size="small"
-                            danger
-                            loading={busy === uploadAction.label}
-                            disabled={!!busy}
-                            onClick={() => runAction(uploadAction)}
-                          >
-                            {uploadAction.label}
-                          </Button>
+                          actionButton(uploadAction, 'small')
                         ) : null}
                       </Space>
-                      <Table className="compact-table" size="small" rowKey="sandbox_id" pagination={false} scroll={{ x: 640 }} dataSource={group.rows} columns={holdColumns} />
+                      <Table className="compact-table space-stacked-table" size="small" rowKey="sandbox_id" pagination={false} scroll={{ x: 950 }} dataSource={group.rows} columns={stackColumns(holdColumns)} />
                     </div>
                   ))}
                   <Collapse
@@ -969,9 +980,9 @@ export default function NodeDetailPage() {
                     style={{ marginTop: 12 }}
                     items={[{
                       key: 'holds-caveat',
-                      label: <Text type="secondary" style={{ fontSize: 12.5 }}>About drain and terminate hold gates</Text>,
+                      label: <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>About drain and terminate hold gates</Text>,
                       children: (
-                        <Text type="secondary" style={{ fontSize: 12.5 }}>
+                        <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>
                           The sandboxes the drain and terminate gates count against this node, as the API reads them now. The drain also waits for the evacuations it has in flight, which only the cluster-controller knows; a sandbox an evacuation is moving still shows here, as evacuating. Whether the drain also waits on a row only terminate counts depends on the cluster-controller&apos;s termination-blocking gate, which the API does not report.
                         </Text>
                       ),
@@ -992,7 +1003,7 @@ export default function NodeDetailPage() {
                   />
                 ) : null}
                 <Table
-                  className="compact-table"
+                  className="compact-table space-stacked-table"
                   size="small"
                   rowKey="id"
                   loading={events === null && !eventsError}
@@ -1000,7 +1011,7 @@ export default function NodeDetailPage() {
                   pagination={false}
                   scroll={{ x: 680 }}
                   locale={{ emptyText: events === null ? 'Not loaded' : 'No actions on this node among the audit events read' }}
-                  columns={[
+                  columns={stackColumns<DrainHistoryEntry>([
                     {
                       title: 'When',
                       dataIndex: 'at',
@@ -1020,7 +1031,7 @@ export default function NodeDetailPage() {
                     {
                       title: 'Operator',
                       dataIndex: 'actor',
-                      render: (v: string, e) => (e.actorUserId ? <Link href={`/dashboard/users/${e.actorUserId}`}>{v}</Link> : v),
+                      render: (v: string, e) => (e.actorUserId ? <Link className={styles.target} href={`/dashboard/users/${e.actorUserId}`}>{v}</Link> : v),
                     },
                     {
                       title: 'Result',
@@ -1032,10 +1043,10 @@ export default function NodeDetailPage() {
                         </StatusPill>
                       ),
                     },
-                  ]}
+                  ])}
                 />
                 {events && historyMayBeTruncated(events.length, AUDIT_EVENT_MAX_LIMIT) ? (
-                  <Text type="warning" style={{ display: 'block', marginTop: 10, fontSize: 12.5 }}>
+                  <Text type="warning" style={{ display: 'block', marginTop: 10, fontSize: 'var(--type-compact)' }}>
                     Only the newest {AUDIT_EVENT_MAX_LIMIT} recorded admin API requests were searched; older actions on this node may be missing.
                   </Text>
                 ) : null}
@@ -1045,9 +1056,9 @@ export default function NodeDetailPage() {
                   style={{ marginTop: 6 }}
                   items={[{
                     key: 'audit-caveat',
-                    label: <Text type="secondary" style={{ fontSize: 12.5 }}>About admin audit log coverage</Text>,
+                    label: <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>About admin audit log coverage</Text>,
                     children: (
-                      <Text type="secondary" style={{ fontSize: 12.5 }}>
+                      <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>
                         From the admin audit log, which records admin API writes and their HTTP result, but not their body (a gentle and a forced drain look the same), and keeps them for a limited time. Phase changes the drain reconciler and the drained-node terminator make on their own are not recorded there.
                       </Text>
                     ),
@@ -1096,7 +1107,7 @@ export default function NodeDetailPage() {
                       setCursor(undefined);
                     }}
                   />
-                  <Text style={{ fontSize: 13 }}>Failed during this drain</Text>
+                  <Text style={{ fontSize: 'var(--type-compact)' }}>Failed during this drain</Text>
                 </Space>
               </Tooltip>
             </Space>
@@ -1134,7 +1145,7 @@ export default function NodeDetailPage() {
 
           <SectionPanel noPadding>
             <Table
-              className="compact-table"
+              className="compact-table space-stacked-table"
               size="small"
               rowKey="id"
               loading={page === null && !pageError}
@@ -1148,12 +1159,12 @@ export default function NodeDetailPage() {
                     ? 'No sandboxes match the filter'
                     : 'No sandboxes placed on this node',
               }}
-              columns={[
+              columns={stackColumns<NodeSandboxPage['sandboxes'][number]>([
                 {
                   title: 'Sandbox',
                   dataIndex: 'id',
                   render: (sid: string) => (
-                    <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}>
+                    <Link className={styles.target} href={`/dashboard/sandboxes/${publicSandboxIdFromAny(sid)}`}>
                       <code>{publicSandboxIdFromAny(sid)}</code>
                     </Link>
                   ),
@@ -1186,7 +1197,7 @@ export default function NodeDetailPage() {
                     row.target_node_id === node.id ? 'target' : '',
                   ].filter(Boolean).join(', ') || '-',
                 },
-              ]}
+              ])}
             />
           </SectionPanel>
         </div>
@@ -1199,13 +1210,21 @@ export default function NodeDetailPage() {
       <PageHeader
         backHref="/dashboard/nodes"
         backLabel="Nodes"
+        backAction={(
+          <Tooltip title="Refresh node">
+            <Button
+              shape="circle"
+              icon={<IconRefresh size={16} stroke={1.75} />}
+              onClick={refreshAll}
+              disabled={!!busy}
+              aria-label="Refresh node"
+            />
+          </Tooltip>
+        )}
         title={node.name || node.address || node.id}
         meta={(
           <Space size={6} wrap>
             <StatusPill tone={roleTone(node.role)}>{node.role}</StatusPill>
-            <StatusPill tone={node.scheduling_status === 'ready' ? 'positive' : 'neutral'}>
-              {node.scheduling_status ?? 'unknown'}
-            </StatusPill>
             {hasHealth ? (
               <StatusPill tone={beat.state === 'stale' ? 'negative' : beat.state === 'no-status' ? 'neutral' : 'positive'}>
                 <span className="space-tabular">
@@ -1217,27 +1236,12 @@ export default function NodeDetailPage() {
                 </span>
               </StatusPill>
             ) : null}
-            {node.drain_phase ? (
-              <StatusPill tone={drainPhaseTone(node.drain_phase)}>
-                {node.drain_phase} · {v2Drain ? 'v2' : otherEngine ?? node.drain_mode ?? 'gentle'}
-              </StatusPill>
-            ) : null}
             {node.cordoned ? <StatusPill tone="warning">cordoned</StatusPill> : null}
           </Space>
         )}
-        actions={(
+        actions={actions.length || previewable ? (
           <>
-            {actions.map((item) => (
-              <Button
-                key={item.label}
-                danger={item.dangerous}
-                loading={busy === item.label}
-                disabled={!!busy}
-                onClick={() => runAction(item)}
-              >
-                {item.label}
-              </Button>
-            ))}
+            {actions.map((item) => actionButton(item))}
             {previewable ? (
               <Tooltip title={PREVIEW_TOOLTIP}>
                 <Button icon={<IconEye size={16} stroke={1.75} />} loading={previewing} onClick={runPreview}>
@@ -1245,17 +1249,8 @@ export default function NodeDetailPage() {
                 </Button>
               </Tooltip>
             ) : null}
-            <Tooltip title="Refresh node">
-              <Button
-                shape="circle"
-                icon={<IconRefresh size={16} stroke={1.75} />}
-                onClick={refreshAll}
-                disabled={!!busy}
-                aria-label="Refresh node"
-              />
-            </Tooltip>
           </>
-        )}
+        ) : null}
       />
 
       {refreshError ? (
@@ -1322,7 +1317,7 @@ export default function NodeDetailPage() {
         />
       ) : null}
 
-      <Tabs
+      <SectionTabs
         activeKey={activeTab}
         onChange={(key) => setTab(key as NodeDetailTab)}
         items={tabItems}
@@ -1330,7 +1325,7 @@ export default function NodeDetailPage() {
 
       <TypedConfirmModal
         open={typedAction !== null}
-        title={typedAction ? `${typedAction.label} ${node.name ?? node.id}?` : ''}
+        title={typedAction ? `${typedAction.label} node ${target}?` : ''}
         explanation={typedAction?.confirm ?? ''}
         phrase={confirmationPhrase(node)}
         okText={typedAction?.label ?? 'OK'}

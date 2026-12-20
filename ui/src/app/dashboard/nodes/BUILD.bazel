@@ -1,4 +1,11 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("//bazel:ts.bzl", "space_ts_library")
+
+js_library(
+    name = "node_css",
+    srcs = ["nodes.module.css"],
+    visibility = ["//ui:__subpackages__"],
+)
 
 space_ts_library(
     name = "nodes",

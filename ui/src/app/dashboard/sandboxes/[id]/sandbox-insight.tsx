@@ -36,7 +36,7 @@ import { tablePagination } from '@/lib/table-pagination';
 import { actorsToLookUp } from '@/lib/operation-list';
 import { operationResult } from '@/lib/sandbox-summary';
 import type { AdminUser, Organization } from '@/lib/types';
-import { SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 
 const { Text } = Typography;
 
@@ -142,13 +142,13 @@ export function PlacementCard({ view }: { view: DebugView }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
             <Tooltip title={name}>
-              <Text code copyable={{ text: name }} className="space-mono" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
+              <Text code copyable={{ text: name }} className="space-mono" style={{ fontSize: 'var(--type-caption)', overflowWrap: 'anywhere' }}>
                 {name.length > 34 ? `${name.slice(0, 18)}…${name.slice(-10)}` : name}
               </Text>
             </Tooltip>
             {pod.active ? <StatusPill tone="positive">active</StatusPill> : null}
           </div>
-          <Text type="secondary" style={{ fontSize: 11.5 }}>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
             {pod.pod_namespace} · gen {pod.generation}
           </Text>
         </div>
@@ -159,8 +159,8 @@ export function PlacementCard({ view }: { view: DebugView }) {
       dataIndex: 'k8s_node_name',
       render: (v: string | null, pod) => (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-          <span style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>{v || '-'}</span>
-          {pod.pod_ip ? <span className="space-mono" style={{ fontSize: 11.5, color: 'var(--fg-tertiary)' }}>{pod.pod_ip}</span> : null}
+          <span style={{ fontSize: 'var(--type-compact)', overflowWrap: 'anywhere' }}>{v || '-'}</span>
+          {pod.pod_ip ? <span className="space-mono" style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>{pod.pod_ip}</span> : null}
         </div>
       ),
     },
@@ -185,11 +185,11 @@ export function PlacementCard({ view }: { view: DebugView }) {
     <SectionPanel title={title('Pods')}>
       <SectionError what="pods" error={podsState.error} />
       <Table
-        columns={podColumns}
+        columns={stackColumns(podColumns)}
         dataSource={pods}
         rowKey="id"
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={false}
         scroll={pods.length > 0 ? { x: 420 } : undefined}
         loading={podsState.pending}
@@ -238,7 +238,7 @@ export function ResourcesCard({ view }: { view: DebugView }) {
             <Space size={4} wrap>
               {envKeys.map((key) => (
                 <StatusPill key={key} tone="neutral">
-                  <span className="space-mono" style={{ fontSize: 11.5 }}>{key}</span>
+                  <span className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{key}</span>
                 </StatusPill>
               ))}
             </Space>
@@ -249,7 +249,7 @@ export function ResourcesCard({ view }: { view: DebugView }) {
             <Space size={4} wrap>
               {metadata.map(([key, value]) => (
                 <StatusPill key={key} tone="neutral">
-                  <span className="space-mono" style={{ fontSize: 11.5 }}>{`${key}=${formatMetadataValue(value)}`}</span>
+                  <span className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>{`${key}=${formatMetadataValue(value)}`}</span>
                 </StatusPill>
               ))}
             </Space>
@@ -257,13 +257,13 @@ export function ResourcesCard({ view }: { view: DebugView }) {
         </Descriptions.Item>
       </Descriptions>
       <Table
-        columns={portColumns}
+        columns={stackColumns(portColumns)}
         dataSource={ports}
         rowKey={(port) => `${port.protocol}:${port.guest_port}`}
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={false}
-        scroll={ports.length > 0 ? { x: 420 } : undefined}
+        scroll={ports.length > 0 ? { x: 440 } : undefined}
         loading={portsState.pending}
         locale={{ emptyText: portsState.error ? 'Could not load ports' : 'No exposed ports' }}
         style={{ marginTop: 12 }}
@@ -342,13 +342,13 @@ export function QuarantineCard({ view, nowMs }: { view: DebugView; nowMs: number
         </Descriptions>
       ) : null}
       <Table
-        columns={columns}
+        columns={stackColumns(columns)}
         dataSource={history}
         rowKey="id"
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={false}
-        scroll={{ x: 640 }}
+        scroll={{ x: 800 }}
         locale={{ emptyText: state.error ? 'Could not load quarantine events' : 'No quarantine events' }}
       />
     </SectionPanel>
@@ -393,7 +393,7 @@ export function TimelineCard({ view, nowMs }: { view: DebugView; nowMs: number }
           <span>Timeline</span>
         </span>
       )}
-      extra={capped ? <Text type="secondary" style={{ fontSize: 12 }}>Newest {TIMELINE_CAP} events; older ones are not shown.</Text> : null}
+      extra={capped ? <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>Newest {TIMELINE_CAP} events; older ones are not shown.</Text> : null}
       noPadding
     >
       {timelineState.error ? (
@@ -402,11 +402,11 @@ export function TimelineCard({ view, nowMs }: { view: DebugView; nowMs: number }
         </div>
       ) : null}
       <Table
-        columns={columns}
+        columns={stackColumns(columns)}
         dataSource={rows}
         rowKey="rowKey"
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={tablePagination('events', 10)}
         scroll={{ x: 640 }}
         loading={timelineState.pending}
@@ -461,16 +461,17 @@ export function OperationsCard({
     {
       title: 'State',
       dataIndex: 'state',
-      width: 110,
+      width: 126,
       render: (v: string) => <StatusPill tone={OPERATION_TONES[v] ?? 'neutral'}>{v}</StatusPill>,
     },
     { title: 'Via', dataIndex: 'api_product', width: 84, render: (v: string | null) => v || '-' },
     {
       // Admin-surface creates record the sandbox's owner here, not the
       // operator who issued them; the admin audit log records the operator.
+      onCell: () => ({ 'data-label': 'Recorded for', className: 'space-tabular' }),
       title: <Tooltip title="The user the operation was recorded for. Creates through the admin API record the sandbox owner.">Recorded for</Tooltip>,
       dataIndex: 'actor_user_id',
-      width: 220,
+      width: 232,
       render: (v: string | null, op) => <UserAnchor userId={v} email={op.actor_email ?? (v ? actorEmails.get(v) : null)} />,
     },
     { title: 'Attempts', dataIndex: 'attempts', width: 84, render: (v: number) => <span className="space-tabular">{v}</span> },
@@ -492,7 +493,7 @@ export function OperationsCard({
         </span>
       )}
       extra={(
-        <Text type="secondary" style={{ fontSize: 12 }}>
+        <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
           {more ? `Newest ${operations.length} shown; older ones exist. ` : ''}
           Finished operations are removed 7 days after they were requested; unfinished ones are kept.
         </Text>
@@ -505,13 +506,14 @@ export function OperationsCard({
         </div>
       ) : null}
       <Table
-        columns={columns}
+        columns={stackColumns(columns)}
         dataSource={operations}
+        tableLayout="fixed"
         rowKey="id"
         size="small"
-        className="compact-table"
+        className="compact-table space-stacked-table"
         pagination={tablePagination('operations', 10)}
-        scroll={{ x: 900 }}
+        scroll={{ x: 990 }}
         loading={!loaded && !error}
         locale={{ emptyText: error ? 'Could not load operations' : 'No operations recorded' }}
       />

@@ -899,6 +899,16 @@ class ConsoleAssertions:
 
     # --- detail completeness ---------------------------------------------------
 
+    def _sandbox_state_shown(self, session: ConsoleSession, state: str) -> bool:
+        header = session.page.locator("header.space-page-header")
+        return self._visible(header.locator(".space-status-pill", has_text=re.compile(rf"^{re.escape(state)}$")))
+
+    def _expand_sandbox_controls(self, session: ConsoleSession) -> Locator:
+        controls = session.page.locator("[data-console-section='controls']")
+        controls.get_by_role("button", name="More actions", exact=True, expanded=False).click()
+        controls.get_by_role("button", name="Fewer actions", exact=True, expanded=True).wait_for()
+        return controls
+
     def expect_detail_complete(self, session: ConsoleSession, sandbox_id: str, state: str) -> list[RecordedOperation]:
         """The detail page shows what the admin API knows of the sandbox in `state`.
 
@@ -928,11 +938,10 @@ class ConsoleAssertions:
         node = record.get("active_node") or None
         session.open(f"/dashboard/sandboxes/{public_id}")
         self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what=f"the {state} sandbox's page")
-        page = session.page
-        header_state = self._visible(page.locator("header.space-page-header .space-status-pill, .ant-tag", has_text=re.compile(rf"^{re.escape(state)}$")).first)
+        header_state = self._sandbox_state_shown(session, state)
         expected_fields = {
             "Template": str(record.get("template") or ""),
-            "Org": str(org["name"]),
+            "Organization": str(org["name"]),
             "Owner": str(owner["email"]),
             "Node": str(node.get("name") or node.get("address") or node["id"][:8]) if node else "unassigned",
         }
@@ -948,13 +957,13 @@ class ConsoleAssertions:
                 self._wait(0.5)
             shown_fields[label] = text
         links = {
-            "Org": self._description(session, "Org").locator("a").first.get_attribute("href"),
+            "Organization": self._description(session, "Organization").locator("a").first.get_attribute("href"),
             "Owner": self._description(session, "Owner").locator("a").first.get_attribute("href"),
         }
         complete = all(expected in shown_fields[label] for label, expected in expected_fields.items())
         self._fixture.verify(
             header_state and complete
-            and links["Org"] == f"/dashboard/orgs/{record['org_id']}"
+            and links["Organization"] == f"/dashboard/orgs/{record['org_id']}"
             and links["Owner"] == f"/dashboard/users/{record['user_id']}",
             f"the {state} sandbox's page does not show what the admin API records",
             console_header_state_shown=header_state,
@@ -963,12 +972,13 @@ class ConsoleAssertions:
             console_links=links,
             failure_evidence=self._evidence(session),
         )
-        controls = page.locator("[data-console-section='controls']").or_(page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$"))))
-        enabled = {
-            label: _button(controls, label).is_enabled()
-            for label in LIFECYCLE_MOVES
-        }
-        expected_moves = {label: label in LIFECYCLE_MOVES_FROM.get(state, ()) for label in LIFECYCLE_MOVES}
+        controls = self._expand_sandbox_controls(session)
+        enabled = sorted(
+            button.inner_text().strip()
+            for button in controls.get_by_role("button").all()
+            if button.is_visible() and button.is_enabled()
+        )
+        expected_moves = sorted((*LIFECYCLE_MOVES_FROM[state], "Fewer actions"))
         self._fixture.verify(
             enabled == expected_moves,
             f"the {state} sandbox's page offers lifecycle moves that state does not have",
@@ -1085,7 +1095,7 @@ class ConsoleAssertions:
         else:
             session.open(f"/dashboard/sandboxes/{public_id}")
             self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what="the deleted sandbox's page")
-            shown = self._visible(session.page.locator("header.space-page-header .space-status-pill, .ant-tag", has_text=re.compile(r"^deleted$")).first)
+            shown = self._sandbox_state_shown(session, "deleted")
             self._fixture.verify(shown, "the deleted sandbox's page does not show it deleted", failure_evidence=self._evidence(session))
             operations = self.expect_operations_listed(session, public_id, record.get("org_id"))
         self._fixture.verify(
@@ -1106,16 +1116,15 @@ class ConsoleAssertions:
         public_id = public_sandbox_id(sandbox_id)
         session.open(f"/dashboard/sandboxes/{public_id}")
         self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what="the foreign sandbox's page")
-        page = session.page
-        org_shown = self._visible(self._description(session, "Org").get_by_text(tenant.name, exact=True))
+        org_shown = self._visible(self._description(session, "Organization").get_by_text(tenant.name, exact=True))
         self._fixture.verify(
             org_shown,
             "the foreign sandbox's page does not name its organization",
             console_expected_org=tenant.name,
             failure_evidence=self._evidence(session),
         )
-        controls = page.locator("[data-console-section='controls']").or_(page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$"))))
-        _button(controls, "Suspend").click()
+        controls = self._expand_sandbox_controls(session)
+        controls.get_by_role("button", name="Suspend", exact=True).click()
         record = self._await_status(public_id, "suspended")
         self._fixture.verify(
             record.get("org_id") == tenant.org_id and record.get("user_id") == owner.user_id,
@@ -1125,7 +1134,7 @@ class ConsoleAssertions:
             expected_org_id=tenant.org_id,
             expected_user_id=owner.user_id,
         )
-        shown = self._visible(page.locator("header.space-page-header .space-status-pill, .ant-tag", has_text=re.compile(r"^suspended$")).first)
+        shown = self._sandbox_state_shown(session, "suspended")
         self._fixture.verify(
             shown,
             "the foreign sandbox's page does not show it suspended",
@@ -1164,9 +1173,9 @@ class ConsoleAssertions:
         session.open(f"/dashboard/sandboxes/{public_id}")
         self.expect_page_resolved(session, f"/dashboard/sandboxes/{public_id}", shows=public_id, what="the sandbox's page")
         page = session.page
-        controls = page.locator("[data-console-section='controls']").or_(page.locator(".ant-card", has=page.locator(".ant-card-head-title", has_text=re.compile(r"^Controls$"))))
-        delete = _button(controls, "Delete")
-        dialog = page.locator(".ant-popconfirm:visible", has_text="Delete this sandbox?")
+        controls = self._expand_sandbox_controls(session)
+        delete = controls.get_by_role("button", name="Delete", exact=True)
+        dialog = page.get_by_role("dialog", name=f"Delete sandbox {public_id}?", exact=True)
         with self._cancelled_confirmation(
             session, "deleting the sandbox", dialog, _button(dialog, "Cancel")
         ):
@@ -1180,7 +1189,7 @@ class ConsoleAssertions:
         before = len(session.writes)
         delete.click()
         self._fixture.verify(self._visible(dialog), "delete did not ask for confirmation again", failure_evidence=self._evidence(session))
-        dialog.locator("button", has_text=re.compile(r"^\s*(?:Delete|OK)\s*$")).first.click()
+        dialog.get_by_role("button", name="Delete", exact=True).click()
         self._fixture.verify(
             self._await_gone(public_id),
             "the confirmed delete did not delete the sandbox",
@@ -1317,7 +1326,7 @@ class ConsoleAssertions:
         org_page = f"/dashboard/orgs/{record['org_id']}"
         session.open(detail)
         self.expect_page_resolved(session, detail, shows=public_id, what="the sandbox's page")
-        link = self._description(session, "Org").locator("a").first
+        link = self._description(session, "Organization").locator("a").first
         self.follow(session, link, org_page, shows=str(org["name"]), what="the sandbox's organization link")
         session.page.get_by_role("tab", name="Sandboxes", exact=True).click()
         back = session.page.locator(f'.ant-tabs-tabpane-active a[href="{detail}"]').first
@@ -1400,10 +1409,9 @@ class ConsoleAssertions:
 # The lifecycle buttons on a sandbox's page, and the ones each state offers:
 # SPACE's lifecycle vocabulary (stop/start, pause/resume, suspend/restore).
 # Wake accepts any valid start, resume or restore path.
-LIFECYCLE_MOVES = ("Start", "Wake", "Pause", "Resume", "Suspend", "Restore", "Stop")
 LIFECYCLE_MOVES_FROM: dict[str, tuple[str, ...]] = {
-    "started": ("Pause", "Suspend", "Stop"),
-    "suspended": ("Wake", "Restore"),
+    "started": ("Pause", "Suspend", "Stop", "Kill", "Delete"),
+    "suspended": ("Wake", "Restore", "Delete"),
 }
 
 ROLE_LABELS = {"member": "Member", "organization_admin": "Organization Admin"}
