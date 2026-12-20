@@ -1352,14 +1352,6 @@ async fn a_route_to_a_started_sandbox_with_no_node_asks_for_recovery_paced()
         pplx_space_test_env::TestResult::Ok((sandbox_id, session_id))
     };
     let resolve = |owner, requests, session_id| refused_route(pool, owner, requests, session_id);
-    let outcomes = |capture: pplx_space_metrics_emit::test_capture::CounterCaptureGuard| {
-        capture
-            .finish()
-            .into_iter()
-            .filter(|counter| counter.name == "internal_api.session_route.started_recovery.request")
-            .flat_map(|counter| counter.tags)
-            .collect::<Vec<_>>()
-    };
 
     // Switch off: no recovery request.
     let (_, session_id) = seed(false).await?;
@@ -1367,10 +1359,10 @@ async fn a_route_to_a_started_sandbox_with_no_node_asks_for_recovery_paced()
     resolve(&owner, None, &session_id).await;
     assert!(owner.0.lock().unwrap().is_empty(), "the switch is off");
 
-    // Switch on: one request per backoff step.
+    // Switch on: one request however often the route is polled, until
+    // its backoff (pinned in `started_recovery`'s tests) ends.
     let requests =
-        StartedRecoveryRequests::with_backoff(Duration::from_millis(200), Duration::from_secs(10));
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+        StartedRecoveryRequests::with_backoff(Duration::from_secs(600), Duration::from_secs(600));
     for _ in 0..3 {
         resolve(&owner, Some(&requests), &session_id).await;
     }
@@ -1379,30 +1371,12 @@ async fn a_route_to_a_started_sandbox_with_no_node_asks_for_recovery_paced()
         vec![ImplicitWakeActivity::Command],
         "the route asks once, as the session's activity"
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    resolve(&owner, Some(&requests), &session_id).await;
-    assert_eq!(
-        owner.0.lock().unwrap().len(),
-        2,
-        "it asks again after its backoff"
-    );
-    assert_eq!(
-        outcomes(capture),
-        [
-            "outcome:sent",
-            "outcome:backed_off",
-            "outcome:backed_off",
-            "outcome:sent"
-        ],
-    );
 
     // A revoked session the internal refresh still resolves asks for nothing.
     let (revoked_sandbox, revoked_session) = seed(true).await?;
     let owner = QueuingOwner::default();
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     resolve(&owner, Some(&requests), &revoked_session).await;
     assert!(owner.0.lock().unwrap().is_empty(), "{revoked_sandbox}");
-    assert_eq!(outcomes(capture), ["outcome:session_inactive"]);
     assert_eq!(
         requests.tracked(),
         1,

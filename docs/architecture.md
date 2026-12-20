@@ -224,8 +224,8 @@ after activation, within the original request deadline. Behind
 `SPACE_SESSION_ROUTE_STARTED_RECOVERY_ENABLED` (default off), a session route
 to a `started` sandbox with no node sends that owner the session's implicit
 wake, paced per sandbox; the owner decides whether the row is stranded and runs
-started recovery as that wake, so the sandbox's wake policy still governs a
-restore a suspend re-drives. The cluster API does
+started recovery as that wake, so a suspend that supersedes it re-drives the
+restore only if the sandbox's wake policy allows that activity. The cluster API does
 not construct a Kubernetes substrate or retain the sandbox-pod reflector cache.
 Accepted activation remains owned by the API's tracked lifecycle tasks and
 existing execution leases; a caller timeout only ends its wait. Transport idle

@@ -2974,23 +2974,27 @@ mod kubernetes_tests {
         finalization.commit().await?;
         let redrive = tokio::time::timeout(Duration::from_secs(5), access).await?;
 
-        // Assert. The redrive restores the snapshot as the implicit wake it
-        // was, so the node's implicit-wake gate answers it (the simulator's
-        // gate refuses a source it has no resident policy for), where the
-        // same race through an explicit access redrive is woken (see
-        // `started_access_redrives_when_suspend_finalization_retires_execution`).
-        let error = redrive?.expect_err("the node's implicit-wake gate refuses the redrive");
+        // Assert. The redrive is the implicit wake it was, which the
+        // sandbox's disabled policy refuses before any restore is driven,
+        // where the same race through an explicit access redrive is woken
+        // (see `started_access_redrives_when_suspend_finalization_retires_execution`).
+        let error = redrive?.expect_err("the disabled wake policy refuses the redrive");
         assert!(
-            error.to_string().contains("sandbox not resident"),
-            "the refusal comes from the node's implicit-wake gate: {error:?}"
+            matches!(error, SubstrateError::FailedPrecondition { .. }),
+            "{error:?}"
+        );
+        assert!(
+            pod_creates
+                .lock()
+                .expect("capture mutex poisoned")
+                .is_empty(),
+            "no restore pod is created"
         );
         let sandbox = fetch_sandbox(&pool, sandbox_id)
             .await?
             .ok_or("sandbox row must exist")?;
-        assert_eq!(
-            sandbox.active_node_id, None,
-            "the refused wake places nothing"
-        );
+        assert_eq!(sandbox.lifecycle, "suspended");
+        assert_eq!(sandbox.active_node_id, None);
 
         Ok(())
     }

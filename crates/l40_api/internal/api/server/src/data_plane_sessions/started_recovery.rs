@@ -222,13 +222,12 @@ mod tests {
     }
 
     /// Concurrent resolves for one sandbox share its in-flight request, and a
-    /// resolved route forgets the sandbox and records the restoration.
+    /// resolved route forgets the sandbox.
     #[tokio::test(flavor = "current_thread")]
     async fn requests_coalesce_while_in_flight_and_end_when_the_route_resolves() {
         let requests = StartedRecoveryRequests::default();
         let owner = HeldOwner::default();
         let sandbox_id = SandboxId::new();
-        let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
         let first = requests.request(
             &owner,
             sandbox_id,
@@ -254,27 +253,35 @@ mod tests {
 
         requests.restored(sandbox_id);
         assert_eq!(requests.tracked(), 0);
-        let names: Vec<_> = capture
-            .finish()
-            .into_iter()
-            .map(|counter| (counter.name, counter.tags))
-            .collect();
-        assert_eq!(
-            names,
-            [
-                (
-                    "internal_api.session_route.started_recovery.request".to_owned(),
-                    vec!["outcome:coalesced".to_owned()]
-                ),
-                (
-                    "internal_api.session_route.started_recovery.request".to_owned(),
-                    vec!["outcome:sent".to_owned()]
-                ),
-                (
-                    "internal_api.session_route.started_recovery.restored".to_owned(),
-                    vec![]
-                ),
-            ]
-        );
+    }
+
+    /// After each answered request the next waits out a backoff that doubles
+    /// up to its bound.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_backoff_between_requests_doubles_up_to_its_bound() {
+        let requests =
+            StartedRecoveryRequests::with_backoff(Duration::from_secs(1), Duration::from_secs(2));
+        let owner = HeldOwner::default();
+        owner.release.notify_one();
+        let sandbox_id = SandboxId::new();
+        let asked = || owner.asked.load(std::sync::atomic::Ordering::SeqCst);
+        let ask = || {
+            owner.release.notify_one();
+            requests.request(
+                &owner,
+                sandbox_id,
+                ImplicitWakeActivity::Command,
+                Duration::from_secs(5),
+            )
+        };
+        let mut seen = Vec::new();
+        // Polled every half second for six seconds: asks at 0 s, then after
+        // 1 s, 2 s and 2 s.
+        for _ in 0..13 {
+            ask().await;
+            seen.push(asked());
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4]);
     }
 }

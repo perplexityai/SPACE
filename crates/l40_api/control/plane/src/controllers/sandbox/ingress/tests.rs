@@ -731,7 +731,6 @@ async fn session_route_started_recovery_runs_once_per_sandbox() {
         1,
     ));
     *backend.eligibility.lock().unwrap() = started_recovery::Eligibility::Eligible;
-    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
     for _ in 0..3 {
         assert!(
             activator
@@ -785,27 +784,6 @@ async fn session_route_started_recovery_runs_once_per_sandbox() {
         .await
         .unwrap();
     assert_eq!(backend.wakes_asked.lock().unwrap().len(), 2);
-    let decisions: Vec<Vec<String>> = capture
-        .finish()
-        .into_iter()
-        .filter(|counter| counter.name == "internal_api.ingress.started_recovery.decision")
-        .map(|counter| counter.tags)
-        .collect();
-    assert_eq!(
-        decisions,
-        [
-            ("accepted", "none"),
-            ("joined", "none"),
-            ("joined", "none"),
-            ("declined", "capacity"),
-            ("accepted", "none"),
-            ("declined", "settling"),
-        ]
-        .map(|(decision, reason)| vec![
-            pplx_space_metrics_emit::tag("decision", decision),
-            pplx_space_metrics_emit::tag("reason", reason),
-        ])
-    );
     backend.recovery_release.notify_one();
 }
 
@@ -838,12 +816,20 @@ fn started_recovery_judges_settled_unplaced_started_rows() {
             Eligibility::Declined(StartedRecoveryDeclineReason::ActivationPending),
         ),
         ("started", true, settled, false, Eligibility::NotStranded),
-        ("suspended", false, settled, false, Eligibility::NotStranded),
     ] {
         assert_eq!(
             judge(lifecycle, placed, changed, pending, now),
             expected,
             "{lifecycle} placed={placed} changed={changed:?} pending={pending}"
+        );
+    }
+    // Only a `started` row is this path's, whatever else holds.
+    for lifecycle in pplx_space_sandbox_store::StoredSandboxLifecycle::all() {
+        let lifecycle = lifecycle.as_str();
+        assert_eq!(
+            judge(lifecycle, false, settled, false, now) == Eligibility::Eligible,
+            lifecycle == "started",
+            "{lifecycle}"
         );
     }
 }
