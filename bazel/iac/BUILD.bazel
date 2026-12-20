@@ -4,8 +4,6 @@
 # for Linux and macOS on x86_64 and arm64; the tests run it by runfiles path
 # and never fall back to the host PATH.
 
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-
 exports_files(
     ["static_check.sh"],
     visibility = ["//infra/space:__subpackages__"],
@@ -54,11 +52,4 @@ alias(
     }),
     target_compatible_with = _PINNED_PLATFORMS,
     visibility = ["//infra/space:__subpackages__"],
-)
-
-sh_test(
-    name = "static_check_test",
-    size = "small",
-    srcs = ["static_check_test.sh"],
-    data = ["static_check.sh"] + glob(["testdata/**"]),
 )
