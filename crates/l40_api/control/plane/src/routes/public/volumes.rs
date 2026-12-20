@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use pplx_space_accounts::OrgId;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_public_api::{IdempotencyKey, PublicVolumeId, RequestFingerprint, routes as native};
 use pplx_space_public_api_http::PublicJson;
@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::error::PublicApiError;
 use crate::{
     federated_identity::FederatedOwner,
-    middleware::auth::{AuthFederatedOwner, AuthOrg},
+    middleware::auth::{AuthFederatedOwner, AuthOrg, AuthUser},
     public_operations::HttpOperationMethod,
     routes::{AppState, mirror},
 };
@@ -111,6 +111,9 @@ impl VolumeResponse {
 #[derive(Debug, Clone)]
 pub struct CreateVolumeStoreInput {
     pub org_id: OrgId,
+    // The effective user, a member of `org_id`. A durable store keeps it with
+    // the organization, as sandboxes do. It is never returned by the API.
+    pub owner_user_id: UserId,
     pub owner: VolumeOwner,
     pub tenant: Tenant,
     pub method: &'static str,
@@ -137,6 +140,7 @@ pub trait VolumeStore: Send + Sync {
 pub(super) async fn create_volume(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
     Extension(tenant): Extension<Tenant>,
     federated_owner: Option<Extension<AuthFederatedOwner>>,
     headers: HeaderMap,
@@ -166,6 +170,7 @@ pub(super) async fn create_volume(
 
     let input = CreateVolumeStoreInput {
         org_id: org.id,
+        owner_user_id: user.id,
         owner,
         tenant,
         method: HttpOperationMethod::Post.as_str(),
