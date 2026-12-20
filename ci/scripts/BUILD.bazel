@@ -90,7 +90,6 @@ _SH_TEST_DATA = {
     "test-guest-kernel-publish.sh": [
         "run-guest-kernel-publish.sh",
         "//:firecracker_kernel",
-        "@aws_cli_linux_x86_64//:dist",
     ],
     "test-kind-pull-needed.sh": [
         "kind-pull-needed.sh",
@@ -169,6 +168,14 @@ _MODERATE_SH_TESTS = {
     "test-setup-nextest-postgres.sh": True,
 }
 
+# Checks the AWS CLI and curl of the machine it runs on (`aws configure
+# export-credentials`, `curl --aws-sigv4`), so it runs locally rather than on
+# RBE: bazel-host-tests-ci.yml runs it on the GitHub host runner, with the
+# runner's own tools.
+_EXTERNAL_SH_TESTS = {
+    "test-guest-kernel-publish.sh": True,
+}
+
 _SH_TEST_SRCS = sorted(glob(["test-*.sh"]))
 
 assert_sh_test_parity(
@@ -180,6 +187,7 @@ assert_sh_test_parity(
         "_ZSTD_SH_TESTS": _ZSTD_SH_TESTS,
         "_PYTHON_SH_TESTS": _PYTHON_SH_TESTS,
         "_MODERATE_SH_TESTS": _MODERATE_SH_TESTS,
+        "_EXTERNAL_SH_TESTS": _EXTERNAL_SH_TESTS,
     },
 )
 
@@ -197,17 +205,12 @@ assert_sh_test_parity(
             ["//bazel/system_tools:zstd"] if src in _ZSTD_SH_TESTS else []
         ) + (
             ["//bazel/system_tools:python3"] if src in _PYTHON_SH_TESTS else []
-        ) + (
-            # Real CLI checks against a loopback server precede the fake retry tests.
-            [
-                "@aws_cli_linux_x86_64//:aws/dist/aws",
-                "@curl_cli_linux_x86_64//:curl",
-            ] if src == "test-guest-kernel-publish.sh" else []
         ),
-        target_compatible_with = select({
-            "//bazel:linux_x86_64": [],
-            "//conditions:default": ["@platforms//:incompatible"],
-        }) if src == "test-guest-kernel-publish.sh" else [],
+        tags = [
+            "external",
+            "local",
+            "no-remote",
+        ] if src in _EXTERNAL_SH_TESTS else [],
     )
     for src in _SH_TEST_SRCS
 ]
