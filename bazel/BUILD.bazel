@@ -714,7 +714,19 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# The artifact lane requests this test explicitly. If --config=release stops
+_GUEST_GRAPH = "//crates/l50_app/spaced/guest:guest_graph"
+
+py_test(
+    name = "guest_graph_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = ["$(rlocationpath %s)" % _GUEST_GRAPH],
+    data = [_GUEST_GRAPH],
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+# The publisher requests this test explicitly. If --config=release stops
 # setting release_features, Bazel must reject that invocation as incompatible.
 # Wildcard test invocations in the default test configuration skip it.
 _RELEASE_ONLY = select({
@@ -838,6 +850,7 @@ test_suite(
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
+        ":guest_graph_test",
         "//bazel/seed:seed_rootfs_image_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",

@@ -65,6 +65,7 @@ def _graph_impl(ctx):
     ctx.actions.write(out, json.encode({
         "allowed": getattr(ctx.attr, "allowed", {}),
         "forbidden": getattr(ctx.attr, "forbidden", {}),
+        "forbidden_crates": getattr(ctx.attr, "forbidden_crates", []),
         "required": ctx.attr.required,
         "rows": depset(transitive = [root[_GraphInfo].rows for root in ctx.attr.roots]).to_list(),
     }))
@@ -75,6 +76,7 @@ rust_normal_graph = rule(
     attrs = {
         "allowed": attr.string_list_dict(),
         "forbidden": attr.string_list_dict(),
+        "forbidden_crates": attr.string_list(),
         "required": attr.string_list(),
         "roots": attr.label_list(aspects = [_normal], mandatory = True),
     },

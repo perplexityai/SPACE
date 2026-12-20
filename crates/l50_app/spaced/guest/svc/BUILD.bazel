@@ -7,12 +7,17 @@ space_rust_binary(
         "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
         "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
     },
-    crate_features = [
-        "datadog",
-        "datadog-otel",
-        "default",
-        "otel",
-    ],
+    # Image context is narrower than the generated workspace union.
+    # keep
+    crate_features = select({
+        "//bazel/core:guest_context": ["default"],
+        "//conditions:default": [
+            "datadog",
+            "datadog-otel",
+            "default",
+            "otel",
+        ],
+    }),
     crate_name = "spaced_svc",
     crate_root = "src/main.rs",
     edition = "2024",
