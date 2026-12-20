@@ -1897,9 +1897,7 @@ function SandboxesPage() {
               </span>
             </Tooltip>
             {showRuntime ? (
-              <Tag style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', flexShrink: 0 }}>
-                {record.runtime}
-              </Tag>
+              <StatusPill tone="neutral">{record.runtime}</StatusPill>
             ) : null}
           </div>
         );
@@ -2150,7 +2148,7 @@ function SandboxesPage() {
           {nodesError ? (
             <span
               role="alert"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--status-error)' }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--negative-fg)' }}
               title={nodesError}
             >
               <span>Nodes unavailable</span>
@@ -2403,7 +2401,7 @@ function SandboxesPage() {
 
               <div className="space-mobile-only">
                 {!mobileScopeStale && (loading || lookupPending) && mobileSandboxes.length > 0 ? (
-                  <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--fg-tertiary)', borderBottom: '1px solid var(--border-subtle)' }}>
+                  <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--fg-tertiary)', borderBottom: '1px solid var(--border-soft)' }}>
                     Refreshing sandboxes...
                   </div>
                 ) : null}
@@ -2522,7 +2520,7 @@ function SandboxesPage() {
                               justifyContent: 'flex-end',
                               gap: 4,
                               paddingTop: 6,
-                              borderTop: '1px solid var(--border-subtle)',
+                              borderTop: '1px solid var(--border-soft)',
                             }}
                             onClick={(e) => e.stopPropagation()}
                           >

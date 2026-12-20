@@ -129,7 +129,7 @@ function TemplatesPage() {
     },
     ...(data.supportsClusterPools ? [{
       key: 'policies',
-      label: 'Warm pools',
+      label: 'Warm Pools',
       children: <WarmPoolPoliciesTable data={data} actions={actions} />,
     }] : []),
     {
@@ -167,7 +167,7 @@ function TemplatesPage() {
       children: <SpacedVersions data={data} />,
     }, {
       key: 'system',
-      label: 'System templates',
+      label: 'System Templates',
       children: <SystemTemplates data={data} actions={actions} />,
     }] : []),
   ];

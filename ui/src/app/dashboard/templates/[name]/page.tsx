@@ -187,7 +187,7 @@ function TemplateDetailPage() {
     },
     {
       key: 'pool',
-      label: 'Warm pool',
+      label: 'Warm Pool',
       children: <TemplatePool template={template} current={row?.current ?? null} data={data} actions={actions} />,
     },
     {
@@ -219,8 +219,9 @@ function TemplateDetailPage() {
 
   return (
     <div className="compact-table">
-      <div style={{ marginBottom: 10 }}>{back}</div>
       <PageHeader
+        backHref="/dashboard/templates"
+        backLabel="Templates"
         title={template.name}
         meta={(
           <Space size={6} wrap>

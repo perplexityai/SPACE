@@ -155,7 +155,7 @@ function buildBreadcrumbs(pathname: string): BreadcrumbSegment[] {
     case 'access':
       return [{ label: 'Admin' }, { label: 'Access & Security' }];
     case 'rate-limits':
-      return [{ label: 'Admin' }, { label: 'Rate limits' }];
+      return [{ label: 'Admin' }, { label: 'Rate Limits' }];
     case 'users':
       return detail
         ? [
@@ -446,7 +446,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           {
             key: '/dashboard/rate-limits',
             href: '/dashboard/rate-limits',
-            label: 'Rate limits',
+            label: 'Rate Limits',
             icon: <IconGauge size={18} stroke={1.75} />,
           },
         ],
@@ -560,9 +560,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                             style={
                               item.badgeMuted
                                 ? {
-                                    backgroundColor: 'var(--status-warning-bg)',
-                                    color: 'var(--status-warning-fg)',
-                                    border: '1px solid var(--status-warning-border)',
+                                    backgroundColor: 'var(--warning-bg-soft)',
+                                    color: 'var(--warning-fg)',
+                                    border: '1px solid var(--warning-border)',
                                   }
                                 : undefined
                             }
@@ -575,7 +575,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                         <span
                           className="space-nav-dot"
                           aria-label={item.badgeAriaLabel ?? `${item.badge} needing attention`}
-                          style={item.badgeMuted ? { backgroundColor: 'var(--status-warning-fg)' } : undefined}
+                          style={item.badgeMuted ? { backgroundColor: 'var(--warning-fg)' } : undefined}
                         />
                       )}
                     </Link>
@@ -622,7 +622,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 params.set('ui', 'legacy');
                 return `${pathname}?${params.toString()}`;
               })()}
-              className="space-nav-item"
+              className="space-nav-link"
               style={{
                 width: collapsed ? 'auto' : '100%',
                 color: 'var(--fg-tertiary)',

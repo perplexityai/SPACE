@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
-import { Button, Space, Table, Tag, Tooltip, Typography } from 'antd';
-import { SectionPanel } from '@/components/ui-primitives';
+import { Button, Space, Table, Tooltip, Typography } from 'antd';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { visibleTemplateTags } from '@/lib/template-list';
 import type { Template, TemplateRelease, TemplateReleaseWarmPool } from '@/lib/types';
@@ -64,7 +64,9 @@ export default function TemplatePool({ template, current, data, actions }: Props
               render: (_, row) => (
                 <Space size={4}>
                   <Tooltip title={row.release.content_hash}><code>{shortHash(row.release.content_hash)}</code></Tooltip>
-                  {visibleTemplateTags(row.release.tags, row.release.content_hash).map((tag) => <Tag key={tag} style={{ marginInlineEnd: 0 }}>{tag}</Tag>)}
+                  {visibleTemplateTags(row.release.tags, row.release.content_hash).map((tag) => (
+                    <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
+                  ))}
                 </Space>
               ),
             },
@@ -72,12 +74,11 @@ export default function TemplatePool({ template, current, data, actions }: Props
               title: 'Pool',
               render: (_, row) => (
                 <Tooltip title={warmPoolTooltip(row.pool, Boolean(warmPoolPolicyCapabilities.disk_capacity))}>
-                  <Tag
-                    color={!row.pool.enabled ? undefined : row.pool.managed_by === 'autoscaler' ? 'cyan' : 'gold'}
-                    style={{ marginRight: 0 }}
-                  >
-                    {warmPoolLabel(row.pool)} {row.pool.managed_by}
-                  </Tag>
+                  <span style={{ display: 'inline-flex' }}>
+                    <StatusPill tone={!row.pool.enabled ? 'neutral' : row.pool.managed_by === 'autoscaler' ? 'accent' : 'warning'}>
+                      {warmPoolLabel(row.pool)} {row.pool.managed_by}
+                    </StatusPill>
+                  </span>
                 </Tooltip>
               ),
             },

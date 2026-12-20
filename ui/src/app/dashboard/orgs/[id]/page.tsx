@@ -431,6 +431,8 @@ export default function OrgDetailPage() {
   return (
     <div>
       <PageHeader
+        backHref="/dashboard/orgs"
+        backLabel="Organizations"
         title={org.name}
         subtitle={
           <Space size={10} wrap>

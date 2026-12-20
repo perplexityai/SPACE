@@ -303,8 +303,8 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
           subtitle="Manage organization accounts, operator roles, and password login status"
           actions={
             <>
-              {refreshButton}
               {createButton}
+              {refreshButton}
             </>
           }
         />
@@ -336,8 +336,8 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
         </div>
         {embedded ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {refreshButton}
             {createButton}
+            {refreshButton}
           </div>
         ) : null}
       </div>

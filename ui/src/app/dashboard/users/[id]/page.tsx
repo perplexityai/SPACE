@@ -226,6 +226,8 @@ export default function UserDetailPage() {
   return (
     <div>
       <PageHeader
+        backHref="/dashboard/users"
+        backLabel="Users"
         title={user.display_name}
         subtitle={user.email}
         meta={

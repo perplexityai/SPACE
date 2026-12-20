@@ -1,5 +1,7 @@
 import { Link } from 'wouter';
-import { Alert, Button, Card, Descriptions, Progress, Space, Table, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Descriptions, Progress, Space, Table, Typography } from 'antd';
+
+import { StatusPill, type SemanticTone } from './ui-primitives';
 
 import {
   PREVIEW_TOOLTIP,
@@ -27,16 +29,16 @@ function SandboxRef({ id }: { id: string }) {
 // also says why the check failed and what `:drain` would refuse.
 export function ReadinessBadge({ result, failure }: { result?: Readiness; failure?: PreviewFailure | null }) {
   if (!result) return <Text type="secondary">Not checked</Text>;
-  const [label, color] = {
-    clean: ['CLEAN', 'green'],
-    not_clean: ['NOT CLEAN', 'red'],
-    unknown: ['UNKNOWN', 'gold'],
-  }[result.verdict];
+  const [label, tone]: readonly [string, SemanticTone] = ({
+    clean: ['CLEAN', 'positive'],
+    not_clean: ['NOT CLEAN', 'negative'],
+    unknown: ['UNKNOWN', 'warning'],
+  } as const)[result.verdict];
   const summary = readinessSummary(result, failure);
   const refusals = refusalsText(failure?.refusals ?? result.refusals ?? []);
   return (
     <Space orientation="vertical" size={0}>
-      <Tag color={color} data-testid="drain-preview-verdict-tag">{label}</Tag>
+      <StatusPill tone={tone} dataTestId="drain-preview-verdict-tag">{label}</StatusPill>
       {summary ? <Text type={result.activityOnly ? undefined : 'secondary'}>{summary}</Text> : null}
       {failure ? (
         <Typography.Paragraph ellipsis={{ rows: 3 }} style={{ margin: 0 }} data-testid="drain-preview-failure">
@@ -65,7 +67,7 @@ function byPosition<T extends object>(rows: T[]): (T & { key: number })[] {
 
 // What a pending sandbox waits on, colored by whether a drain moves it.
 function waitTag(wait: string) {
-  return <Tag color={isWait(wait) ? 'gold' : undefined}>{wait}</Tag>;
+  return <StatusPill tone={isWait(wait) ? 'warning' : 'neutral'}>{wait}</StatusPill>;
 }
 
 // The node page's panel: the last preview's verdict, every blocker, and what

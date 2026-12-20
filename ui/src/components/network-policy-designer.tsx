@@ -12,10 +12,10 @@ import {
   Space,
   Switch,
   Table,
-  Tag,
   Tooltip,
   Typography,
 } from 'antd';
+import { StatusPill, type SemanticTone } from './ui-primitives';
 import {
   IconCode,
   IconFlask,
@@ -112,6 +112,10 @@ export function networkPolicyColor(policy?: NetworkPolicyV1 | null): string {
   return networkPolicyMode(policy) === 'open' ? 'green' : 'default';
 }
 
+export function networkPolicyTone(policy?: NetworkPolicyV1 | null): SemanticTone {
+  return networkPolicyMode(policy) === 'open' ? 'positive' : 'neutral';
+}
+
 export function summarizeNetworkPolicy(policy?: NetworkPolicyV1 | null): string {
   if (!policy) return 'unknown';
   const mode = networkPolicyMode(policy);
@@ -136,12 +140,12 @@ function decisionLabel(decision: DraftDecision): string {
   }
 }
 
-function decisionColor(decision: DraftDecision): string {
+function decisionTone(decision: DraftDecision): SemanticTone {
   switch (decision) {
     case 'allow':
-      return 'green';
+      return 'positive';
     case 'deny':
-      return 'red';
+      return 'negative';
   }
 }
 
@@ -347,13 +351,13 @@ export function NetworkPolicyDetails({ policy }: { policy?: NetworkPolicyV1 | nu
     <Space orientation="vertical" size={4} style={{ width: '100%' }}>
       <Space size={4} wrap>
         <Text type="secondary">default</Text>
-        <Tag color={decisionColor(policy.egress.default_action)}>
+        <StatusPill tone={decisionTone(policy.egress.default_action)}>
           {decisionLabel(policy.egress.default_action)}
-        </Tag>
+        </StatusPill>
       </Space>
       <Space size={4} wrap>
         <Text type="secondary">TLS interception</Text>
-        <Tag>{tlsInterceptionMode(policy) === 'on' ? 'On' : 'Off'}</Tag>
+        <StatusPill tone="neutral">{tlsInterceptionMode(policy) === 'on' ? 'On' : 'Off'}</StatusPill>
       </Space>
       {(['allow', 'deny'] as DraftDecision[]).map((decision) => {
         const entries = destinationDecisionEntries(policy, decision);
@@ -363,12 +367,12 @@ export function NetworkPolicyDetails({ policy }: { policy?: NetworkPolicyV1 | nu
           <Space key={decision} size={4} wrap>
             <Text type="secondary">{decision}</Text>
             {entries.map((entry, index) => (
-              <Tag
+              <StatusPill
                 key={`${decision}-${index}-${destinationTagLabel(entry)}`}
-                color={decisionColor(decision)}
+                tone={decisionTone(decision)}
               >
                 {destinationTagLabel(entry)}
-              </Tag>
+              </StatusPill>
             ))}
           </Space>
         );
@@ -561,7 +565,7 @@ export default function NetworkPolicyDesigner({
     {
       title: 'Decision',
       width: 120,
-      render: (_, rule) => <Tag color={decisionColor(rule.decision)}>{decisionLabel(rule.decision)}</Tag>,
+      render: (_, rule) => <StatusPill tone={decisionTone(rule.decision)}>{decisionLabel(rule.decision)}</StatusPill>,
     },
     {
       title: 'Script',
@@ -611,11 +615,11 @@ export default function NetworkPolicyDesigner({
     >
       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <Tag icon={<IconGitBranch size={13} stroke={1.75} />}>source: {source}</Tag>
-          <Tag color={networkPolicyColor(effectivePolicy)}>
+          <StatusPill tone="neutral" icon={<IconGitBranch size={12} stroke={1.75} />}>source: {source}</StatusPill>
+          <StatusPill tone={networkPolicyTone(effectivePolicy)}>
             effective: {summarizeNetworkPolicy(effectivePolicy)}
-          </Tag>
-          <Tag>mode: {inherited ? 'inherited' : targetKind}</Tag>
+          </StatusPill>
+          <StatusPill tone="neutral">mode: {inherited ? 'inherited' : targetKind}</StatusPill>
         </div>
 
         <div
@@ -633,9 +637,9 @@ export default function NetworkPolicyDesigner({
             <Text type="secondary">Always blocked by SPACE before this policy is evaluated.</Text>
             <Space wrap>
               {PLATFORM_GUARDRAILS.map((guardrail) => (
-                <Tag key={guardrail.cidr}>
+                <StatusPill key={guardrail.cidr} tone="neutral">
                   {guardrail.label}: {guardrail.cidr}
-                </Tag>
+                </StatusPill>
               ))}
             </Space>
           </Space>
@@ -738,11 +742,11 @@ export default function NetworkPolicyDesigner({
                   <Text type="secondary">Result:</Text>
                   {matchedRule ? (
                     <>
-                      <Tag>{matchedRule.pattern}</Tag>
-                      <Tag color={decisionColor(matchedRule.decision)}>{decisionLabel(matchedRule.decision)}</Tag>
+                      <StatusPill tone="neutral">{matchedRule.pattern}</StatusPill>
+                      <StatusPill tone={decisionTone(matchedRule.decision)}>{decisionLabel(matchedRule.decision)}</StatusPill>
                     </>
                   ) : (
-                    <Tag color={decisionColor(defaultAction)}>{decisionLabel(defaultAction)}</Tag>
+                    <StatusPill tone={decisionTone(defaultAction)}>{decisionLabel(defaultAction)}</StatusPill>
                   )}
                 </Space>
               </Space>
@@ -863,9 +867,9 @@ export default function NetworkPolicyDesigner({
                 <Space orientation="vertical" size={10} style={{ width: '100%' }}>
                   <Text strong><IconHelpCircle size={14} stroke={1.75} style={{ verticalAlign: -2 }} /> Ask-user prompt</Text>
                   <Text>75588b18 wants to connect to wallet.bitcoin.com:443</Text>
-                  <Tag>rule: *.bitcoin.com</Tag>
-                  <Tag>process: python /app/scraper.py</Tag>
-                  <Tag>template: {templateName || targetName}</Tag>
+                  <StatusPill tone="neutral">rule: *.bitcoin.com</StatusPill>
+                  <StatusPill tone="neutral">process: python /app/scraper.py</StatusPill>
+                  <StatusPill tone="neutral">template: {templateName || targetName}</StatusPill>
                   <Space wrap>
                     <Button size="small" disabled>Allow once</Button>
                     <Button size="small" danger disabled>Deny</Button>

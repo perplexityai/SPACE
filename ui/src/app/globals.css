@@ -657,6 +657,22 @@ samp,
   margin-bottom: 20px;
 }
 
+.space-page-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: var(--fw-medium);
+  color: var(--fg-secondary);
+  text-decoration: none;
+  transition: color 120ms ease;
+}
+
+.space-page-back:hover {
+  color: var(--fg-primary);
+}
+
 .space-page-title {
   margin: 0;
   font-family: var(--font-sans);
@@ -805,13 +821,12 @@ samp,
   gap: 5px;
   max-width: 100%;
   min-width: 0;
-  height: 24px;
-  padding-left: 9px;
-  padding-right: 9px;
+  min-height: 24px;
+  padding: 2px 9px;
   border-radius: var(--radius-pill);
   font-size: 12px;
   font-weight: var(--fw-medium);
-  line-height: 1;
+  line-height: 1.35;
   white-space: nowrap;
   border: 1px solid var(--border-base);
   background-color: var(--bg-subtle);

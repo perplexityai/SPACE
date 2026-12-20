@@ -1,6 +1,6 @@
 import { Link } from 'wouter';
-import { Space, Table, Tag, Tooltip, Typography } from 'antd';
-import { SectionPanel } from '@/components/ui-primitives';
+import { Space, Table, Tooltip, Typography } from 'antd';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { linkableTemplates } from '@/lib/system-template-rebuild';
 import { firstReadError } from '@/lib/template-reads';
@@ -58,8 +58,8 @@ export default function SystemTemplates({ data, actions }: { data: TemplatesData
               render: (_, row) => {
                 if (readError) return <Text type="warning">not read</Text>;
                 if (!data.templatesLoaded || !data.releasesLoaded) return <Text type="secondary">…</Text>;
-                if (!row.template) return <Tag style={{ marginInlineEnd: 0 }}>not built yet</Tag>;
-                if (!row.latest) return <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>;
+                if (!row.template) return <StatusPill tone="neutral">not built yet</StatusPill>;
+                if (!row.latest) return <StatusPill tone="warning">no {LATEST_TAG}</StatusPill>;
                 return <Tooltip title={row.latest.content_hash}><code>{shortHash(row.latest.content_hash)}</code></Tooltip>;
               },
             },

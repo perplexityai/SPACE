@@ -1196,23 +1196,9 @@ export default function NodeDetailPage() {
 
   return (
     <div className="compact-table">
-      <div style={{ marginBottom: 10 }}>
-        <Link
-          href="/dashboard/nodes"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 6,
-            fontSize: 13,
-            color: 'var(--fg-secondary)',
-            textDecoration: 'none',
-          }}
-        >
-          <IconArrowLeft size={14} stroke={1.75} /> Nodes
-        </Link>
-      </div>
-
       <PageHeader
+        backHref="/dashboard/nodes"
+        backLabel="Nodes"
         title={node.name || node.address || node.id}
         meta={(
           <Space size={6} wrap>
