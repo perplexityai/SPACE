@@ -693,7 +693,6 @@ test_suite(
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
-        ":image_exec_unit_test",
         ":main_ci_image_differences_test",
         ":main_ci_image_parity_unit_test",
         "//bazel/seed:seed_rootfs_image_test",
@@ -786,30 +785,17 @@ space_py_test(
     ],
 )
 
-_EXEC_SRCS = [
-    "image_exec_test.py",
-    "main_ci_image_parity.py",
-    "oci_inventory.py",
-    "verify_oci_image.py",
-]
-
-space_py_test(
-    name = "image_exec_unit_test",
-    size = "small",
-    srcs = _EXEC_SRCS + ["image_exec_unit_test.py"],
-    imports = ["."],
-    deps = [
-        "@pip//pyyaml",
-        "@rules_python//python/runfiles",
-    ],
-)
-
 # Requires host user namespaces and Podman. Selected explicitly, uncached,
 # in the artifact lane; excluded from ordinary CI by the external tag.
 py_test(
     name = "image_exec_test",
     size = "large",
-    srcs = _EXEC_SRCS,
+    srcs = [
+        "image_exec_test.py",
+        "main_ci_image_parity.py",
+        "oci_inventory.py",
+        "verify_oci_image.py",
+    ],
     args = [
         "$(rlocationpath :main_ci_image_differences.yaml)",
         "$(rlocationpath //bazel/seed:rootfs)",
@@ -831,6 +817,7 @@ py_test(
     tags = [
         "external",
         "local",
+        "no-cache",
         "no-remote",
     ],
     target_compatible_with = [

@@ -49,6 +49,7 @@ jobs:
         with:
           repo-cache: "false"
       - name: Build and verify stamped Main CI OCI images and shim artifact
+        id: artifacts
         shell: bash
         env:
           BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -82,13 +83,6 @@ jobs:
             //bazel:main_ci_artifact_tests \
             //bazel:main_ci_artifact_parity_test \
             //bazel:main_ci_image_parity
-          # Exercise the actual binaries locally. Do not reuse a passing
-          # result from a different host runtime, even for identical images.
-          bazel test --config=ci "${RELEASE_FLAGS[@]}" \
-            --output_groups=-clippy_checks,-rustfmt_checks \
-            --test_tag_filters=external --noskip_incompatible_explicit_targets \
-            --nocache_test_results --test_output=all \
-            //bazel:image_exec_test
       # Both parity steps run //bazel:main_ci_image_parity, built by the step
       # above with the same flags, so they only read the remote cache.
       - name: Find the legacy image inventories
@@ -164,6 +158,23 @@ jobs:
           path: ${{ runner.temp }}/image-parity
           retention-days: 14
           if-no-files-found: ignore
+      - name: Execute packaged Rust binaries in their runtime filesystems
+        if: ${{ !cancelled() && steps.artifacts.outcome == 'success' }}
+        shell: bash
+        env:
+          BB_READ_ONLY: "1"
+          RELEASE_OPTIMIZED: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          RELEASE_FLAGS=(--config=release)
+          if [[ "${RELEASE_OPTIMIZED}" == "true" ]]; then
+            RELEASE_FLAGS+=(--config=release-opt)
+          fi
+          bazel test --config=ci "${RELEASE_FLAGS[@]}" \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters=external --noskip_incompatible_explicit_targets \
+            --nocache_test_results --test_output=all \
+            //bazel:image_exec_test
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

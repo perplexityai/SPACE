@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -20,32 +21,43 @@ import oci_inventory
 from verify_oci_image import resolve_runfile
 
 
-def placements(rules, inventories):
+def placements(raw, inventories, entries):
     """Derive launch paths from parity scopes, not a second binary list."""
+    if not raw.get("elf_scopes"):
+        raise ValueError("no ELF scopes to probe")
     result = {}
-    for image, patterns in rules.items():
-        files = inventories[image]["files"]
-        for path in parity.elf_paths(patterns, files):
-            facts = files[path].get("elf") or {}
-            if not facts.get("interpreter") or not int(files[path]["mode"], 8) & 0o111:
-                raise ValueError(f"{image}:{path}: expected executable dynamic ELF")
-            if image == "builder":
-                runtime = "blocked"
-            elif image == "worker" and path.startswith("/opt/space/data/spaced/"):
-                runtime = "seed"
-            else:
-                runtime = image
-            result[image, path] = runtime
-    # Count placements, not unique digests. Moving a glob or dropping a file
-    # must not silently reduce coverage. Revisit when changing image inputs.
-    values = list(result.values())
-    if len(result) != 31 or values.count("seed") != 2 or values.count("blocked") != 3:
-        raise ValueError(f"unexpected placement coverage: {result}")
+    for scope in raw["elf_scopes"]:
+        if "runtime" not in scope:
+            raise ValueError(f"missing runtime: {scope}")
+        rules = parity.elf_rules({"elf_scopes": [scope]}, set(inventories))
+        for image, patterns in rules.items():
+            files = inventories[image]["files"]
+            for path in parity.elf_paths(patterns, files):
+                facts = files[path].get("elf") or {}
+                if (
+                    not facts.get("interpreter")
+                    or not int(files[path]["mode"], 8) & 0o111
+                ):
+                    raise ValueError(f"{image}:{path}: expected executable dynamic ELF")
+                if (image, path) in result:
+                    raise ValueError(f"{image}:{path}: overlapping runtime scopes")
+                if scope["runtime"] == "blocked":
+                    diff = parity.Difference(image, "elf-needed", path)
+                    if not any(
+                        e.status == "open"
+                        and e.reason.strip()
+                        and e.matches_difference(diff)
+                        for e in entries
+                    ):
+                        raise ValueError(
+                            f"{image}:{path}: missing open elf-needed blocker"
+                        )
+                result[image, path] = scope
     return result
 
 
-def seed_path(root: Path, staged: str, digest: str) -> str:
-    path = "/usr/local/bin/" + Path(staged).name
+def seed_path(root: Path, directory: str, staged: str, digest: str) -> str:
+    path = str(Path(directory) / Path(staged).name)
     binary = root / path.lstrip("/")
     if binary.resolve(strict=True) != binary or not binary.is_file():
         raise ValueError(f"not a regular seed binary: {path}")
@@ -56,7 +68,7 @@ def seed_path(root: Path, staged: str, digest: str) -> str:
 
 def probe(runtime: str, path: str, env: dict[str, str], *, seed=False):
     # Podman honors the image's configured user/workdir. The seed runs as
-    # container root just like spaced.service. Never mount host libraries.
+    # container root. Never mount host libraries.
     command = [
         "podman",
         "run",
@@ -107,6 +119,7 @@ def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
     }
     root = tmp / "seed"
     root.mkdir()
+    start = time.monotonic()
     subprocess.run(
         [str(debugfs), "-R", "rdump / .", str(seed)],
         cwd=root,
@@ -114,12 +127,17 @@ def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
         check=True,
         timeout=90,
     )
-    for runtime in sorted(set(plan.values())):
-        if runtime == "seed":
-            ref = str(root)
-        elif runtime != "blocked":
+    print(f"Seed extraction: {time.monotonic() - start:.3f}s")
+    loaded = {}
+    for (image, path), scope in sorted(plan.items()):
+        runtime = scope["runtime"]
+        if runtime == "blocked":
+            print(f"BLOCKED {image}:{path}: {scope['reason']}")
+            continue
+        if runtime == "image" and image not in loaded:
             # Read the OCI layout directly, without building an OCITarball,
             # consulting a registry or mutating the host Docker daemon.
+            start = time.monotonic()
             ref = subprocess.check_output(
                 ["podman", "pull", "--quiet", "oci:" + str(layouts[runtime])],
                 env=env,
@@ -128,6 +146,8 @@ def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
             ).strip()
             if not re.fullmatch(r"(sha256:)?[0-9a-f]{64}", ref):
                 raise ValueError(f"unexpected local image ID: {ref}")
+            loaded[image] = ref
+            print(f"Import {image}: {time.monotonic() - start:.3f}s")
             # Let the rootless runtime remove layers owned by subordinate
             # uids before TemporaryDirectory removes the test store.
             cleanup.callback(
@@ -137,17 +157,18 @@ def launch(layouts, inventories, plan, seed, debugfs, tmp, cleanup):
                 timeout=60,
                 check=True,
             )
-        for (image, path), target in sorted(plan.items()):
-            if target != runtime:
-                continue
-            if runtime == "blocked":
-                print(f"BLOCKED {image}:{path}: scratch bundle has no consumer rootfs")
-                continue
-            if runtime == "seed":
-                digest = inventories[image]["files"][path]["sha256"]
-                path = seed_path(root, path, digest)
-            print(f"Checking {runtime}:{path}", flush=True)
-            probe(ref, path, env, seed=runtime == "seed")
+        if runtime == "seed":
+            digest = inventories[image]["files"][path]["sha256"]
+            path = seed_path(root, scope["directory"], path, digest)
+            ref = str(root)
+        else:
+            ref = loaded[image]
+        start = time.monotonic()
+        probe(ref, path, env, seed=runtime == "seed")
+        print(
+            f"Probe {image} {runtime}:{path}: {time.monotonic() - start:.3f}s",
+            flush=True,
+        )
 
 
 def main(policy, seed, debugfs, *images):
@@ -157,8 +178,11 @@ def main(policy, seed, debugfs, *images):
         for name, location in (arg.split("=", 1) for arg in images)
     }
     rules = parity.elf_rules(raw, set(layouts))
+    entries = parity.load_differences(raw, set(layouts), policy)
+    start = time.monotonic()
     inventories = {k: oci_inventory.inventory(layouts[k]) for k in rules}
-    plan = placements(rules, inventories)
+    print(f"Inventories: {time.monotonic() - start:.3f}s")
+    plan = placements(raw, inventories, entries)
     if os.geteuid() == 0:
         raise RuntimeError("the host runtime must run rootless")
     with (

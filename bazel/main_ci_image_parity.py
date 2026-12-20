@@ -234,9 +234,33 @@ def elf_rules(raw, images):
     config = raw or {}
     scopes = config.get("elf_scopes", [])
     if not isinstance(scopes, list) or any(
-        not isinstance(s, dict) or set(s) != {"image", "path"} for s in scopes
+        not isinstance(scope, dict) for scope in scopes
     ):
         raise ValueError("elf_scopes must list image and path pairs")
+    for scope in scopes:
+        keys = {"image", "path"}
+        if "runtime" in scope:
+            keys.add("runtime")
+            if scope["runtime"] == "seed":
+                keys.add("directory")
+                directory = scope.get("directory")
+                if (
+                    not isinstance(directory, str)
+                    or not directory.startswith("/")
+                    or ".." in Path(directory).parts
+                ):
+                    raise ValueError("expected absolute seed directory")
+            elif scope["runtime"] == "blocked":
+                keys.add("reason")
+                if (
+                    not isinstance(scope.get("reason"), str)
+                    or not scope["reason"].strip()
+                ):
+                    raise ValueError("blocked runtime needs a reason")
+            elif scope["runtime"] != "image":
+                raise ValueError("unknown ELF runtime")
+        if set(scope) != keys:
+            raise ValueError("unexpected ELF scope keys")
     rules = defaultdict(list)
     sizes = [
         r for r in config.get("normalizations") or [] if r["rule"] == "rust-elf-size"

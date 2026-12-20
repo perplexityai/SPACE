@@ -33,12 +33,18 @@ normalizations: []
 elf_scopes:
   - image: [api, cluster-controller, data-plane, openshell-driver]
     path: "/space/bin/space-{*-svc,cluster-controller,db-migrator,template-publish}"
+    runtime: image
   - image: builder
     path: "/bundle/space/bin/space-*"
+    runtime: blocked
+    reason: &scratch "Blocked: the scratch bundle has no loader and the consumer root filesystem has not been identified."
   - image: worker
     path: "/opt/space/bin/space-{*-svc,buildmgr,db-migrator,nodectl,rtmgr,sbxmgr,tmplmgr,volmgr}"
+    runtime: image
   - image: worker
     path: "/opt/space/data/spaced/{spaced,spaced-svc}"
+    runtime: seed
+    directory: /usr/local/bin
 
 differences:
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
@@ -250,7 +256,7 @@ differences:
     kind: elf-needed
     path: "/bundle/space/bin/space-*"
     status: open
-    reason: "The linker dependency change must be verified on the host consuming the scratch bundle."
+    reason: *scratch
   - image: worker
     kind: elf-needed
     path: "/opt/space/bin/space-*"
