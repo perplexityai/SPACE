@@ -3,7 +3,9 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_guest_config::{GuestAccessConfigV1, GuestConfigV1};
+use pplx_space_guest_config::{
+    GuestAccessConfigV1, GuestConfigV1, PrivilegeElevation, resolve_guest_config,
+};
 use pplx_space_postgres_pool::Executor;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
@@ -61,12 +63,30 @@ impl From<DesiredStateRow> for SandboxDesiredStateRow {
     fn from(row: DesiredStateRow) -> Self {
         let generation = row.guest_config_generation.unwrap_or(0);
         let guest_config = if row.assigned_here {
-            let merged = merge_guest_config_layers(
-                row.template_guest_config.as_ref().map(|j| &j.0),
-                row.guest_config_override.as_ref().map(|j| &j.0),
-            );
+            let template_default = row.template_guest_config.as_ref().map(|j| &j.0);
+            let sandbox_override = row.guest_config_override.as_ref().map(|j| &j.0);
+            let merged = merge_guest_config_layers(template_default, sandbox_override);
             if merged.is_empty() && generation == 0 {
                 None
+            } else if merged.is_empty() {
+                // An explicit override was previously applied and then cleared
+                // (`inherit_template_default`) on a template with no explicit
+                // `guest_config`. Resolve the control-plane platform default
+                // (`Enabled` until the image default flip) so the node restores
+                // the same effective state that `GET guest-config` reports.
+                let resolved = resolve_guest_config(
+                    PrivilegeElevation::Enabled,
+                    None,
+                    template_default,
+                    sandbox_override,
+                );
+                Some(GuestConfigV1 {
+                    access: Some(GuestAccessConfigV1 {
+                        privilege_elevation: Some(resolved.access.privilege_elevation.value),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
             } else {
                 Some(merged)
             }
@@ -118,4 +138,45 @@ pub async fn partition(
     .into_iter()
     .map(SandboxDesiredStateRow::from)
     .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_with_guest_config(
+        template_guest_config: Option<GuestConfigV1>,
+        guest_config_override: Option<GuestConfigV1>,
+        generation: i64,
+    ) -> SandboxDesiredStateRow {
+        SandboxDesiredStateRow::from(DesiredStateRow {
+            sandbox_id: SandboxId::new(),
+            assigned_here: true,
+            snapshots_enabled_desired: None,
+            auto_lifecycle_json: None,
+            template_guest_config: template_guest_config.map(Json),
+            guest_config_override: guest_config_override.map(Json),
+            guest_config_generation: Some(generation),
+        })
+    }
+
+    #[test]
+    fn untouched_empty_guest_config_stays_none() {
+        let row = row_with_guest_config(None, None, 0);
+        assert!(row.guest_config.is_none());
+        assert_eq!(row.guest_config_generation, 0);
+    }
+
+    #[test]
+    fn cleared_override_on_empty_template_resolves_platform_default() {
+        let row = row_with_guest_config(Some(GuestConfigV1::default()), None, 4);
+        let config = row
+            .guest_config
+            .expect("cleared override must emit resolved default");
+        assert_eq!(
+            config.privilege_elevation(),
+            Some(PrivilegeElevation::Enabled)
+        );
+        assert_eq!(row.guest_config_generation, 4);
+    }
 }

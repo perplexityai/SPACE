@@ -210,6 +210,7 @@ pub(super) async fn refresh_sandbox_desired_state(
                         error: resp.error,
                         service_generation: resp.service_generation,
                         attempted_generation,
+                        guest_capabilities_json: resp.guest_capabilities_json,
                     });
                 }
                 Err(error) => {

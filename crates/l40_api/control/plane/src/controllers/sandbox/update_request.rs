@@ -157,10 +157,7 @@ impl SandboxController {
         sandbox: &Sandbox,
         patch: pplx_space_guest_config::GuestConfigPatch,
     ) -> Result<(), ControllerError> {
-        use pplx_space_execution_spec::{GuestOperatingSystem, IsolationClass};
-        use pplx_space_guest_config::{
-            GuestConfigEnvironment, GuestSettingKey, admit_privilege_elevation,
-        };
+        use pplx_space_guest_config::{ObservedGuestCapabilities, admit_privilege_elevation};
 
         let mut tx = db
             .begin()
@@ -186,14 +183,11 @@ impl SandboxController {
         let mut next_override = existing.sandbox_override.clone().unwrap_or_default();
         next_override.apply_patch(patch);
 
-        // Stack 1 targets Firecracker Linux sandboxes; observed guest OS and
-        // advertised `supported_settings` capability persistence arrive in Stack 2.
-        let supported = [GuestSettingKey::PrivilegeElevation];
-        let env = GuestConfigEnvironment {
-            isolation: IsolationClass::HardwareVm,
-            guest_os: Some(GuestOperatingSystem::Linux),
-            supported_settings: &supported,
-        };
+        let capabilities = existing
+            .guest_capabilities
+            .clone()
+            .unwrap_or_else(ObservedGuestCapabilities::default_hardware_vm_linux);
+        let env = capabilities.as_environment();
         if let Some(requested) = next_override.privilege_elevation() {
             admit_privilege_elevation(requested, env).map_err(|err| {
                 ControllerError::bad_request(format!("guest_config rejected: {err}"))

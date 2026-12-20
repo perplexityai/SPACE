@@ -1,6 +1,9 @@
 //! `SetGuestConfig` RPC handler on `SandboxManagerService`.
 
-use pplx_space_guest_config::{ApplyState, GuestConfigV1};
+use pplx_space_execution_spec::{GuestOperatingSystem, IsolationClass};
+use pplx_space_guest_config::{
+    ApplyState, GuestConfigV1, GuestSettingKey, ObservedGuestCapabilities,
+};
 use pplx_space_sbx_mgr_store::db;
 use pplx_space_sbx_mgr_store::state::{SandboxState, SandboxStatus};
 use tonic::{Request, Response, Status};
@@ -9,6 +12,19 @@ use crate::proto::{SetGuestConfigRequest, SetGuestConfigResponse};
 
 use super::SandboxManagerService;
 use super::peer_allow_lists::ALLOW_SANDBOX_GUEST_CONFIG_OPERATOR;
+
+fn cached_capabilities_json(supported: bool) -> Option<String> {
+    let caps = ObservedGuestCapabilities {
+        isolation_class: IsolationClass::HardwareVm,
+        guest_os: Some(GuestOperatingSystem::Linux),
+        supported_settings: if supported {
+            vec![GuestSettingKey::PrivilegeElevation]
+        } else {
+            Vec::new()
+        },
+    };
+    serde_json::to_string(&caps).ok()
+}
 
 impl SandboxManagerService {
     pub(in crate::service) async fn set_guest_config(
@@ -30,38 +46,72 @@ impl SandboxManagerService {
 
         let _apply_guard = crate::guest_config::lock_sandbox_guest_config(&req.sandbox_id).await;
 
-        let (
-            accepted,
-            is_running,
-            existing_applied,
-            existing_service_gen,
-            stored_apply_state,
-            stored_apply_error,
-        ) = {
+        let (is_running, cached_not_applicable) = {
             let conn = self.db_conn()?;
             let sandbox = db::read::sandbox(&conn, &req.sandbox_id)
                 .map_err(|error| Status::internal(format!("db error: {error}")))?
                 .ok_or_else(|| {
                     Status::not_found(format!("sandbox {} not found", req.sandbox_id))
                 })?;
-            if let Some(existing) = db::guest_config::get_guest_config(&conn, &req.sandbox_id)
-                .map_err(|error| Status::internal(format!("read guest_config: {error}")))?
+            let existing = db::guest_config::get_guest_config(&conn, &req.sandbox_id)
+                .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
+            if let Some(ref existing) = existing
                 && existing.generation == req.generation
                 && existing.config_json.as_deref() == Some(req.config_json.as_str())
-                && matches!(
-                    existing.apply_state.as_deref(),
-                    Some("applied" | "not_applicable")
-                )
+                && existing.apply_state.as_deref() == Some("applied")
             {
                 return Ok(Response::new(SetGuestConfigResponse {
                     applied_generation: existing.applied_generation,
-                    apply_state: existing
-                        .apply_state
-                        .unwrap_or_else(|| ApplyState::Applied.as_str().to_string()),
-                    error: existing.apply_error,
-                    service_generation: existing.service_generation,
+                    apply_state: ApplyState::Applied.as_str().to_string(),
+                    error: existing.apply_error.clone(),
+                    service_generation: existing.service_generation.clone(),
+                    guest_capabilities_json: cached_capabilities_json(true),
                 }));
             }
+            let cached_not_applicable = existing.filter(|existing| {
+                existing.generation == req.generation
+                    && existing.config_json.as_deref() == Some(req.config_json.as_str())
+                    && existing.apply_state.as_deref() == Some("not_applicable")
+            });
+            (
+                sandbox.state == SandboxStatus::Unowned(SandboxState::Started),
+                cached_not_applicable,
+            )
+        };
+
+        if let Some(existing) = cached_not_applicable {
+            if !is_running {
+                return Ok(Response::new(SetGuestConfigResponse {
+                    applied_generation: existing.applied_generation,
+                    apply_state: ApplyState::NotApplicable.as_str().to_string(),
+                    error: existing.apply_error,
+                    service_generation: existing.service_generation,
+                    guest_capabilities_json: cached_capabilities_json(false),
+                }));
+            }
+            if existing.service_generation.is_some() {
+                let live_version =
+                    crate::guest_config::probe_spaced_guest_version(&req.sandbox_id).await;
+                if live_version.is_some() && live_version == existing.service_generation {
+                    return Ok(Response::new(SetGuestConfigResponse {
+                        applied_generation: existing.applied_generation,
+                        apply_state: ApplyState::NotApplicable.as_str().to_string(),
+                        error: existing.apply_error,
+                        service_generation: existing.service_generation,
+                        guest_capabilities_json: cached_capabilities_json(false),
+                    }));
+                }
+            }
+        }
+
+        let (
+            accepted,
+            existing_applied,
+            existing_service_gen,
+            stored_apply_state,
+            stored_apply_error,
+        ) = {
+            let conn = self.db_conn()?;
             let accepted = db::guest_config::set_guest_config_desired(
                 &conn,
                 &req.sandbox_id,
@@ -73,7 +123,6 @@ impl SandboxManagerService {
                 .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
             (
                 accepted,
-                sandbox.state == SandboxStatus::Unowned(SandboxState::Started),
                 local.as_ref().map_or(0, |s| s.applied_generation),
                 local.as_ref().and_then(|s| s.service_generation.clone()),
                 local.as_ref().and_then(|s| s.apply_state.clone()),
@@ -88,6 +137,7 @@ impl SandboxManagerService {
                     .unwrap_or_else(|| ApplyState::Pending.as_str().to_string()),
                 error: stored_apply_error,
                 service_generation: existing_service_gen,
+                guest_capabilities_json: None,
             }));
         }
 
@@ -97,6 +147,7 @@ impl SandboxManagerService {
                 apply_state: ApplyState::Pending.as_str().to_string(),
                 error: None,
                 service_generation: existing_service_gen,
+                guest_capabilities_json: None,
             }));
         }
 
@@ -121,11 +172,17 @@ impl SandboxManagerService {
             .map_err(|error| Status::internal(format!("record guest_config apply: {error}")))?;
         }
 
+        let guest_capabilities_json = outcome
+            .guest_capabilities
+            .as_ref()
+            .and_then(|caps| serde_json::to_string(caps).ok());
+
         Ok(Response::new(SetGuestConfigResponse {
             applied_generation: existing_applied.max(outcome.applied_generation),
             apply_state: outcome.apply_state.as_str().to_string(),
             error: outcome.error,
             service_generation: outcome.service_generation.or(existing_service_gen),
+            guest_capabilities_json,
         }))
     }
 }

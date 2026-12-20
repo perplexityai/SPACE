@@ -2,7 +2,8 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_guest_config::{
-    ApplyState, EffectiveGuestConfig, GuestConfigV1, PrivilegeElevation, resolve_guest_config,
+    ApplyState, EffectiveGuestConfig, GuestConfigV1, ObservedGuestCapabilities, PrivilegeElevation,
+    resolve_guest_config,
 };
 use pplx_space_postgres_pool::Executor;
 use pplx_space_sandbox_model::SandboxId;
@@ -23,6 +24,7 @@ pub struct SandboxGuestConfigRow {
     pub apply_state: Option<ApplyState>,
     pub apply_error: Option<String>,
     pub service_generation: Option<String>,
+    pub guest_capabilities: Option<ObservedGuestCapabilities>,
 }
 
 impl SandboxGuestConfigRow {
@@ -51,6 +53,7 @@ struct RawGuestConfigRow {
     apply_state: Option<String>,
     apply_error: Option<String>,
     service_generation: Option<String>,
+    guest_capabilities: Option<Json<ObservedGuestCapabilities>>,
 }
 
 pub fn parse_apply_state(raw: &str) -> Option<ApplyState> {
@@ -74,7 +77,8 @@ pub async fn get(
                 s.guest_config_applied_generation AS applied_generation,
                 s.guest_config_apply_state AS apply_state,
                 s.guest_config_apply_error AS apply_error,
-                s.guest_config_service_generation AS service_generation
+                s.guest_config_service_generation AS service_generation,
+                s.guest_capabilities AS guest_capabilities
          FROM sandboxes s
          LEFT JOIN templates t ON t.name = s.template_id
          WHERE s.id = $1"
@@ -91,6 +95,7 @@ pub async fn get(
         apply_state: row.apply_state.as_deref().and_then(parse_apply_state),
         apply_error: row.apply_error,
         service_generation: row.service_generation,
+        guest_capabilities: row.guest_capabilities.map(|json| json.0),
     }))
 }
 
@@ -128,6 +133,7 @@ pub struct GuestConfigApplyReport<'a> {
     pub apply_state: ApplyState,
     pub error: Option<&'a str>,
     pub service_generation: Option<&'a str>,
+    pub guest_capabilities: Option<&'a ObservedGuestCapabilities>,
 }
 
 /// Record node-reported guest configuration apply outcomes, fenced on the
@@ -153,12 +159,16 @@ pub async fn record_apply_states(
     let errors: Vec<Option<&str>> = reports.iter().map(|r| r.error).collect();
     let service_generations: Vec<Option<&str>> =
         reports.iter().map(|r| r.service_generation).collect();
+    let guest_capabilities: Vec<Option<Json<ObservedGuestCapabilities>>> = reports
+        .iter()
+        .map(|r| r.guest_capabilities.cloned().map(Json))
+        .collect();
 
     let updated: Vec<SandboxId> = sqlx::query_scalar::<_, SandboxId>(sql!(
         "WITH input AS (
              SELECT *
-             FROM UNNEST($2::uuid[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[])
-                 AS u(sandbox_id, attempted_generation, applied_generation, apply_state, apply_error, service_generation)
+             FROM UNNEST($2::uuid[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::jsonb[])
+                 AS u(sandbox_id, attempted_generation, applied_generation, apply_state, apply_error, service_generation, guest_capabilities)
          )
          UPDATE sandboxes s
          SET guest_config_applied_generation = GREATEST(s.guest_config_applied_generation, i.applied_generation),
@@ -177,6 +187,11 @@ pub async fn record_apply_states(
                  THEN COALESCE(i.service_generation, s.guest_config_service_generation)
                  ELSE s.guest_config_service_generation
              END,
+             guest_capabilities = CASE
+                 WHEN i.attempted_generation >= s.guest_config_generation
+                 THEN COALESCE(i.guest_capabilities, s.guest_capabilities)
+                 ELSE s.guest_capabilities
+             END,
              updated_at = NOW()
          FROM input i
          WHERE s.id = i.sandbox_id
@@ -194,6 +209,7 @@ pub async fn record_apply_states(
     .bind(&apply_states)
     .bind(&errors)
     .bind(&service_generations)
+    .bind(&guest_capabilities)
     .fetch_all(executor.into_sqlx())
     .await?;
 

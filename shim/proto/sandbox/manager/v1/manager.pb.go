@@ -3002,13 +3002,14 @@ func (x *SetGuestConfigRequest) GetGeneration() uint64 {
 }
 
 type SetGuestConfigResponse struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	AppliedGeneration uint64                 `protobuf:"varint,1,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
-	ApplyState        string                 `protobuf:"bytes,2,opt,name=apply_state,json=applyState,proto3" json:"apply_state,omitempty"`
-	Error             *string                `protobuf:"bytes,3,opt,name=error,proto3,oneof" json:"error,omitempty"`
-	ServiceGeneration *string                `protobuf:"bytes,4,opt,name=service_generation,json=serviceGeneration,proto3,oneof" json:"service_generation,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state                 protoimpl.MessageState `protogen:"open.v1"`
+	AppliedGeneration     uint64                 `protobuf:"varint,1,opt,name=applied_generation,json=appliedGeneration,proto3" json:"applied_generation,omitempty"`
+	ApplyState            string                 `protobuf:"bytes,2,opt,name=apply_state,json=applyState,proto3" json:"apply_state,omitempty"`
+	Error                 *string                `protobuf:"bytes,3,opt,name=error,proto3,oneof" json:"error,omitempty"`
+	ServiceGeneration     *string                `protobuf:"bytes,4,opt,name=service_generation,json=serviceGeneration,proto3,oneof" json:"service_generation,omitempty"`
+	GuestCapabilitiesJson *string                `protobuf:"bytes,5,opt,name=guest_capabilities_json,json=guestCapabilitiesJson,proto3,oneof" json:"guest_capabilities_json,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *SetGuestConfigResponse) Reset() {
@@ -3065,6 +3066,13 @@ func (x *SetGuestConfigResponse) GetError() string {
 func (x *SetGuestConfigResponse) GetServiceGeneration() string {
 	if x != nil && x.ServiceGeneration != nil {
 		return *x.ServiceGeneration
+	}
+	return ""
+}
+
+func (x *SetGuestConfigResponse) GetGuestCapabilitiesJson() string {
+	if x != nil && x.GuestCapabilitiesJson != nil {
+		return *x.GuestCapabilitiesJson
 	}
 	return ""
 }
@@ -14304,15 +14312,17 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"configJson\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x03 \x01(\x04R\n" +
-	"generation\"\xd8\x01\n" +
+	"generation\"\xb1\x02\n" +
 	"\x16SetGuestConfigResponse\x12-\n" +
 	"\x12applied_generation\x18\x01 \x01(\x04R\x11appliedGeneration\x12\x1f\n" +
 	"\vapply_state\x18\x02 \x01(\tR\n" +
 	"applyState\x12\x19\n" +
 	"\x05error\x18\x03 \x01(\tH\x00R\x05error\x88\x01\x01\x122\n" +
-	"\x12service_generation\x18\x04 \x01(\tH\x01R\x11serviceGeneration\x88\x01\x01B\b\n" +
+	"\x12service_generation\x18\x04 \x01(\tH\x01R\x11serviceGeneration\x88\x01\x01\x12;\n" +
+	"\x17guest_capabilities_json\x18\x05 \x01(\tH\x02R\x15guestCapabilitiesJson\x88\x01\x01B\b\n" +
 	"\x06_errorB\x15\n" +
-	"\x13_service_generation\"\xa0\x05\n" +
+	"\x13_service_generationB\x1a\n" +
+	"\x18_guest_capabilities_json\"\xa0\x05\n" +
 	"\x0eCreateResponse\x12%\n" +
 	"\venvironment\x18\n" +
 	" \x01(\tH\x00R\venvironment\x88\x01\x01\x12\x1d\n" +
