@@ -1,8 +1,9 @@
 """Unit tests for deb_script_outputs.
 
-Only what the service images' actions cannot show: which packages the config
-must cover, the heredoc rules, trigger interest lines, and that outputs never
-replace a path.
+Only what the action's own base self-check cannot cover: which packages the
+config must cover, the heredoc rules, trigger interest lines, that outputs
+never replace a path, and that the self-check fails. ca-rehash's links, bundle
+and subject hashes are checked in every action whose base has ca-certificates.
 """
 
 from __future__ import annotations
@@ -71,11 +72,20 @@ class DebScriptOutputsTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _build(self, config=CONFIG):
+    def _build(self, config=CONFIG, *, ca_bundle=None):
         base = self.root / "base"
+        status = b"Package: ca-certificates\nStatus: install ok installed\n"
+        ca = [
+            _member("etc/ca-certificates.conf", data=b"# none enabled\n"),
+            _member("etc/ssl/certs", kind=DIR, mode=0o755),
+            _member("etc/ssl/certs/ca-certificates.crt", data=ca_bundle or b""),
+        ]
         layer = [
             _member("etc", kind=DIR, mode=0o755),
-            _member("var/lib/dpkg/status", data=b""),
+            *(ca if ca_bundle is not None else []),
+            _member(
+                "var/lib/dpkg/status", data=status if ca_bundle is not None else b""
+            ),
             _member("var/lib/dpkg/triggers", kind=DIR, mode=0o755),
             _member("var/lib/dpkg/triggers/shared", data=b"other\n"),
         ]
@@ -89,9 +99,9 @@ class DebScriptOutputsTest(unittest.TestCase):
         with tarfile.open(out) as tf:
             return {m.name: tf.extractfile(m).read() if m.isfile() else m for m in tf}
 
-    def _fails(self, message: str, config=CONFIG):
+    def _fails(self, message: str, config=CONFIG, **kwargs):
         with self.assertRaises(SystemExit) as err:
-            self._build(config)
+            self._build(config, **kwargs)
         self.assertIn(message, str(err.exception))
 
     def test_outputs(self):
@@ -141,6 +151,10 @@ class DebScriptOutputsTest(unittest.TestCase):
             "already exists", CONFIG.replace("/etc/foo.d/empty", "/etc/existing")
         )
         self._fails("parent is not a directory", CONFIG.replace("/etc/foo.d,", "/x/y,"))
+
+    def test_base_self_check(self):
+        self._build(ca_bundle=b"")
+        self._fails("does not reproduce the base's /etc/ssl/certs", ca_bundle=b"x")
 
 
 if __name__ == "__main__":

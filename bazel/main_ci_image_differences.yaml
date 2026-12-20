@@ -55,11 +55,6 @@ differences:
     path: "/space{,/bin,/bin/*,/smoke,/smoke/**}"
     status: open
     reason: "Legacy chowns /space to the service user; Bazel leaves it root-owned."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
-    kind: "missing"
-    path: "/etc/{ca-certificates.conf,ssl/certs/*}"
-    status: open
-    reason: "ca-certificates' postinst runs update-ca-certificates, which writes these; deb_script_outputs does not reproduce it yet."
   - image: ["api"]
     kind: "missing"
     path: "/usr/{lib/python3.11,share/python3}/{,**/}__pycache__{,/*}"
@@ -72,7 +67,7 @@ differences:
     reason: "Running apt-get, dpkg and ldconfig leaves these caches and timestamped logs; Bazel runs none of them."
   - image: ["api", "data-plane"]
     kind: ["content", "missing"]
-    path: "/usr/{lib/x86_64-linux-gnu/{engines-3/*.so,libcrypto.so.3,libexpat.so.1.8.10,libexpatw.so.1.8.10,libssl.so.3,ossl-modules/legacy.so},share/ca-certificates/mozilla/{Comodo_AAA_Services_root,emSign_ECC_Root_CA_-_G3}.crt}"
+    path: "/{etc/{ca-certificates.conf,ssl/certs/{ca-certificates.crt,14bc7599.0,ee64a828.0,Comodo_AAA_Services_root.pem,emSign_ECC_Root_CA_-_G3.pem}},usr/{lib/x86_64-linux-gnu/{engines-3/*.so,libcrypto.so.3,libexpat.so.1.8.10,libexpatw.so.1.8.10,libssl.so.3,ossl-modules/legacy.so},share/ca-certificates/mozilla/{Comodo_AAA_Services_root,emSign_ECC_Root_CA_-_G3}.crt}}"
     status: open
     reason: "Version only: the pinned snapshot has newer bookworm security updates than these legacy images (ca-certificates 20250419~deb12u2, libssl3 and openssl 3.0.22-1~deb12u2, libexpat1 2.5.0-1+deb12u6, against deb12u1 and deb12u4)."
   - image: ["api", "data-plane"]
@@ -95,11 +90,11 @@ differences:
     path: "*"
     status: open
     reason: "Legacy installs the Ubuntu package set with apt at build time; Bazel's pinned package set differs in members and versions."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "worker"]
+  - image: "worker"
     kind: "content"
     path: "/etc/ssl/certs/ca-certificates.crt"
     status: open
-    reason: "Legacy generates the bundle with update-ca-certificates from the Debian package; Bazel ships a different upstream bundle."
+    reason: "Legacy generates the bundle with update-ca-certificates from the Debian package; the Bazel worker ships a different upstream bundle."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
     kind: "content"
     path: "/etc/ld.so.cache"

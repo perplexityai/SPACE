@@ -16,6 +16,10 @@ Every added package with a preinst, postinst or `interest` trigger must have an
 entry; entries for packages no layer adds are ignored, so one config can serve
 several images. Outputs never replace a path the image already has.
 
+Before anything else, the action checks ca-rehash against the base: when the
+base has ca-certificates installed, the links and bundle derived from its own
+/etc/ca-certificates.conf must equal its /etc/ssl/certs.
+
 Usage:
     deb_script_outputs.py --base-oci-dir DIR --layer TAR [--layer TAR ...] \\
         --config YAML --out layer.tar
@@ -24,6 +28,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import io
 import posixpath
 import re
@@ -38,6 +44,10 @@ except ImportError:  # pragma: no cover - Bazel runfiles import path
     from bazel import verify_oci_image as oci
 
 _INFO = "/var/lib/dpkg/info/"
+_CA_SHARE = "/usr/share/ca-certificates"
+_CA_LOCAL = "/usr/local/share/ca-certificates"
+_CERTS = "/etc/ssl/certs"
+_BUNDLE = _CERTS + "/ca-certificates.crt"
 _TAR_TYPES = {
     "dir": tarfile.DIRTYPE,
     "symlink": tarfile.SYMTYPE,
@@ -96,6 +106,53 @@ class Image:
         self.outputs[path] = data
 
 
+def _tlv(der: bytes, i: int) -> tuple[int, int, int]:
+    tag, n, i = der[i], der[i + 1], i + 2
+    if n & 0x80:
+        n, i = int.from_bytes(der[i : i + (n & 0x7F)], "big"), i + (n & 0x7F)
+    return tag, i, i + n
+
+
+def _der(tag: int, value: bytes) -> bytes:
+    n = len(value)
+    if n < 0x80:
+        return bytes([tag, n]) + value
+    size = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + value
+
+
+# ASN.1 string types OpenSSL converts to UTF8String before hashing.
+_STRINGS = dict.fromkeys((0x13, 0x14, 0x16, 0x1A), "latin-1")
+_STRINGS |= {0x0C: "utf-8", 0x1C: "utf-32-be", 0x1E: "utf-16-be"}
+_LOWER = bytes.maketrans(bytes(range(65, 91)), bytes(range(97, 123)))
+
+
+def subject_hash(der: bytes) -> str:
+    """`openssl x509 -subject_hash` (X509_NAME_hash) of a DER certificate."""
+    i = _tlv(der, _tlv(der, 0)[1])[1]
+    tag, _, end = _tlv(der, i)
+    i = end if tag == 0xA0 else i  # explicit version
+    for _ in range(4):  # serial, signature, issuer, validity
+        i = _tlv(der, i)[2]
+    _, i, end = _tlv(der, i)
+    canon = b""
+    while i < end:  # each RDN: canonicalized attributes in DER SET order
+        _, j, rdn_end = _tlv(der, i)
+        attrs = []
+        while j < rdn_end:
+            _, k, j = _tlv(der, j)
+            oid_end = _tlv(der, k)[2]
+            tag, vs, ve = _tlv(der, oid_end)
+            value = der[oid_end:ve]
+            if tag in _STRINGS:  # trim, collapse whitespace, ASCII lowercase
+                words = der[vs:ve].decode(_STRINGS[tag]).encode().split()
+                value = _der(0x0C, b" ".join(words).translate(_LOWER))
+            attrs.append(_der(0x30, der[k:oid_end] + value))
+        canon += _der(0x31, b"".join(sorted(attrs)))
+        i = rdn_end
+    return hashlib.sha1(canon).digest()[3::-1].hex()
+
+
 def heredoc(script: str, path: str) -> bytes:
     """The body of the script's one `cat > PATH <<EOF` that needs no expansion.
 
@@ -122,6 +179,60 @@ def heredoc(script: str, path: str) -> bytes:
     if not quote and re.search(r"[$`\\]", "".join(body)):
         fail(f"heredoc for {path} needs shell expansion")
     return "".join(body).encode()
+
+
+def ca_links(image: Image, conf: bytes) -> tuple[dict[str, str], bytes]:
+    """update-ca-certificates' /etc/ssl/certs/*.pem links and bundle for conf."""
+    lines = [line.strip() for line in conf.decode().splitlines()]
+    paths = [f"{_CA_SHARE}/{c}" for c in lines if c and c[0] not in "#!"]
+    paths += [
+        f"{_CA_LOCAL}/{n}" for n in image.listdir(_CA_LOCAL) if n.endswith(".crt")
+    ]
+    links, bundle = {}, b""
+    for path in paths:
+        # sed -e 's/ /_/g' -e 's/[()]/=/g' -e 's/,/_/g'
+        name = posixpath.basename(path).removesuffix(".crt").replace(" ", "_")
+        links[re.sub("[()]", "=", name).replace(",", "_") + ".pem"] = path
+        data = image.read(path)
+        bundle += data if data.endswith(b"\n") else data + b"\n"
+    return links, bundle
+
+
+def hash_links(image: Image, names: list[str]) -> dict[str, str]:
+    """`openssl rehash` links for /etc/ssl/certs holding these names."""
+    links, seen = {}, {}
+    for name in sorted(names):
+        if not re.search(r"\.(pem|crt|cer|crl)$", name):
+            continue
+        text = image.read(f"{_CERTS}/{name}").decode("latin-1")
+        if "-----BEGIN X509 CRL-----" in text:
+            fail(f"{_CERTS}/{name}: CRLs are not supported")
+        pems = re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END", text, re.DOTALL)
+        if len(pems) != 1:
+            continue  # rehash skips files without exactly one certificate
+        der = base64.b64decode("".join(pems[0].split()))
+        digests = seen.setdefault(subject_hash(der), [])
+        if hashlib.sha1(der).digest() not in digests:
+            links[f"{subject_hash(der)}.{len(digests)}"] = name
+            digests.append(hashlib.sha1(der).digest())
+    return links
+
+
+def ca_rehash(image: Image, conf_path: str) -> None:
+    """update-ca-certificates after a fresh install that enables every certificate."""
+    crts = sorted(
+        p[len(_CA_SHARE) + 1 :]
+        for p, e in image.entries.items()
+        if p.startswith(_CA_SHARE + "/") and p.endswith(".crt") and e.kind == "file"
+    )
+    conf = image.read(conf_path) + "".join(c + "\n" for c in crts).encode()
+    image.write(conf_path, "file", 0o644, conf, replace=True)
+    links, bundle = ca_links(image, conf)
+    image.write(_BUNDLE, "file", 0o644, bundle)
+    for name, target in links.items():
+        image.write(f"{_CERTS}/{name}", "symlink", 0o777, target=target)
+    for name, target in hash_links(image, image.listdir(_CERTS)).items():
+        image.write(f"{_CERTS}/{name}", "symlink", 0o777, target=target)
 
 
 def trigger_interests(image: Image, package: str, triggers: str) -> None:
@@ -159,14 +270,33 @@ def run_outputs(image: Image, package: str, scripts: dict[str, str], outputs) ->
         elif mechanism == "extract-postinst-heredoc":
             data = heredoc(scripts.get("postinst", ""), args["path"])
             image.write(args["path"], "file", mode, data)
+        elif mechanism == "ca-rehash" and args.get("enable") == "all":
+            ca_rehash(image, args["conf"])
         elif mechanism == "trigger-interests":
             trigger_interests(image, package, scripts.get("triggers", ""))
         else:
             fail(f"{package}: unsupported output {item}")
 
 
+def check_base(base: Image) -> None:
+    """Fail unless ca-rehash reproduces what the base's own scripts wrote."""
+    status = base.read("/var/lib/dpkg/status").decode()
+    if not re.search(
+        r"^Package: ca-certificates\n(.+\n)*Status: .* installed$", status, re.MULTILINE
+    ):
+        return
+    links, bundle = ca_links(base, base.read("/etc/ca-certificates.conf"))
+    names = base.listdir(_CERTS)
+    links |= hash_links(base, names)
+    entries = [base.entries[f"{_CERTS}/{n}"] for n in names]
+    actual = {posixpath.basename(e.path): e.linkname for e in entries if e.linkname}
+    if links != actual or base.read(_BUNDLE) != bundle:
+        fail(f"ca-rehash does not reproduce the base's {_CERTS}")
+
+
 def build(base_oci_dir: Path, layers: list[Path], config_path: Path, out: Path) -> None:
     _, base_layers = oci.load_oci_image(base_oci_dir, "linux/amd64")
+    check_base(Image(oci.replay_layers(base_layers)))
     image = Image(oci.replay_layers(base_layers + layers))
     packages = (yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}).get(
         "packages", {}

@@ -6,12 +6,12 @@
 packages:
   ca-certificates:
     outputs:
+      - extract-postinst-heredoc: {path: /etc/ca-certificates.conf}
       # mkdir -m $(stat -L -c %a /usr/local), group of /usr/local.
       - make-dir: {path: /usr/local/share/ca-certificates, mode: "0755"}
+      # debconf ca-certificates/enable_crts defaults to every certificate.
+      - ca-rehash: {conf: /etc/ca-certificates.conf, enable: all}
       - trigger-interests: {}
-    left_open: >-
-      update-ca-certificates writes /etc/ca-certificates.conf and the
-      /etc/ssl/certs links and bundle.
   readline-common:
     outputs:
       - copy-file: {from: /usr/share/readline/inputrc, to: /etc/inputrc}
