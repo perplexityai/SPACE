@@ -23,37 +23,48 @@ jobs:
     if: github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main'
     name: Publish CI mirror and Kind node images
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    # Reserve both publish budgets even if checkout, setup and analysis
+    # take their full time, with five minutes for runner overhead.
+    timeout-minutes: 75
     permissions:
       contents: read
       packages: write
     steps:
       - name: Check out SPACE
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Bazel
-        id: setup
+        timeout-minutes: 5
         uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
         with:
           bazelisk-cache: true
           repository-cache: false
 
+      # Prepare the runfiles and launcher once without registry credentials.
+      - name: Prepare the infrastructure image publisher
+        id: launcher
+        timeout-minutes: 10
+        run: bazel run --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
+
       - name: Copy missing digests to the CI mirror
         timeout-minutes: 20
         env:
           GHCR_TOKEN: ${{ github.token }}
-        run: bazel run //ci/scripts:infra_images -- publish-mirror
+        run: '"$RUNNER_TEMP/infra-images" publish-mirror'
 
-      # The node builder can still take its pinned base from the source.
+      # Keep the two publishes independent as when they ran in separate
+      # jobs. Even if mirroring fails, the node can pull its pinned base
+      # directly. Do not run on cancellation or without a ready launcher.
       - name: Publish the Kind node image if its tag is new
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
         timeout-minutes: 30
         env:
           GHCR_TOKEN: ${{ github.token }}
           SPACE_CI_IMAGE_MIRROR: ghcr
-        run: bazel run //ci/scripts:infra_images -- publish-node
+        run: '"$RUNNER_TEMP/infra-images" publish-node'
 
   bazel_rust_static:
     if: github.repository == 'perplexityai/SPACE'
