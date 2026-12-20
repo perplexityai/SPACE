@@ -124,10 +124,12 @@ export function resolveConsoleOperatorDisplay(
   const extEmail = externalIdentity?.email?.trim() || null;
   const extName = externalIdentity?.display_name?.trim() || null;
   const email = extEmail || user.email;
-  const label = extName || extEmail || user.display_name?.trim() || user.email;
-  const initials = initialsForIdentity(extName || (extEmail ? null : user.display_name), email);
-  const subtitle = authMode?.mode === 'external' ? `Via ${authMode.providerName}` : formattedRole;
   const actingAsShared = Boolean(extEmail && extEmail !== user.email);
+  // Never borrow a shared account's name for the person acting through it.
+  const name = extName || (actingAsShared ? null : user.display_name?.trim());
+  const label = name || email;
+  const initials = initialsForIdentity(name, email);
+  const subtitle = authMode?.mode === 'external' ? `Via ${authMode.providerName}` : formattedRole;
   const tooltip = actingAsShared
     ? `${extEmail} · ${subtitle} (as ${user.display_name?.trim() || user.email} · ${formattedRole})`
     : `${label} · ${subtitle}`;

@@ -19,6 +19,7 @@ import {
   IconShieldLock,
   IconTag,
   IconUsers,
+  IconX,
 } from '@tabler/icons-react';
 import { adminApi } from '@/lib/api';
 import { getConsoleSandboxList } from '@/lib/public-api';
@@ -127,7 +128,7 @@ const NAV_ITEMS: PaletteItem[] = [
   {
     id: 'nav-templates',
     group: 'Navigation',
-    title: 'Templates & Warm Pools',
+    title: 'Templates & Pools',
     subtitle: 'Template catalog, warm pools, and policies',
     href: '/dashboard/templates',
     keywords: 'templates warm pools policies images catalog',
@@ -626,32 +627,13 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
       footer={null}
       closable={false}
       width={600}
-      centered={false}
-      style={{ top: 72 }}
-      styles={{ body: { padding: 0 } }}
+      centered
+      aria-label="Quick jump"
+      className="space-quick-jump"
       destroyOnHidden
     >
-      <div
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          backgroundColor: 'var(--bg-raised)',
-          borderRadius: 'var(--radius-xl)',
-          overflow: 'hidden',
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            paddingTop: 12,
-            paddingBottom: 12,
-            paddingLeft: 16,
-            paddingRight: 16,
-            borderBottom: '1px solid var(--border-soft)',
-          }}
-        >
+      <div className="space-quick-jump-panel">
+        <div className="space-quick-jump-header">
           <span style={{ display: 'inline-flex', color: 'var(--fg-tertiary)', flexShrink: 0 }} aria-hidden="true">
             <IconSearch size={18} stroke={1.75} />
           </span>
@@ -670,27 +652,12 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Jump to sandbox, node, template, organization, or page..."
+            placeholder="Search or paste an ID"
             aria-label="Quick jump search"
-            style={{
-              flex: 1,
-              minWidth: 0,
-              height: 32,
-              border: '1px solid transparent',
-              borderRadius: 'var(--radius-md)',
-              backgroundColor: 'transparent',
-              color: 'var(--fg-primary)',
-              fontFamily: 'var(--font-sans)',
-              fontSize: 14,
-              outline: 'none',
-            }}
           />
-          {(searchingSandboxes || loadingEntities) && (
-            <span style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', flexShrink: 0 }}>
-              {searchingSandboxes ? 'Searching sandboxes...' : 'Syncing...'}
-            </span>
-          )}
-          <kbd className="space-kbd">ESC</kbd>
+          <button type="button" className="space-quick-jump-close" aria-label="Close quick jump" onClick={onClose}>
+            <IconX size={18} aria-hidden />
+          </button>
         </div>
 
         <div
@@ -698,7 +665,10 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
           id={listboxId}
           role="listbox"
           aria-label="Quick jump results"
+          aria-busy={searchingSandboxes || loadingEntities}
           style={{
+            minHeight: 0,
+            overscrollBehavior: 'contain',
             maxHeight: 420,
             overflowY: 'auto',
             paddingTop: 8,
@@ -707,18 +677,18 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
             paddingRight: 8,
           }}
         >
-          {query.trim().length < 2 && (
+          {(query.trim().length < 2 || searchingSandboxes || loadingEntities) && (
             <div
               style={{
                 paddingTop: 6,
                 paddingBottom: 8,
                 paddingLeft: 10,
                 paddingRight: 10,
-                fontSize: 12,
+                fontSize: 'var(--type-caption)',
                 color: 'var(--fg-tertiary)',
               }}
             >
-              Type 2+ chars to search sandboxes server-side, or paste sbx_ / op_ ID
+              {searchingSandboxes ? 'Searching sandboxes…' : loadingEntities ? 'Loading results…' : 'Type at least two characters to search sandboxes.'}
             </div>
           )}
           {entityLoadErrors.length > 0 && !loadingEntities && (
@@ -738,7 +708,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 border: '1px solid var(--warning-border)',
                 backgroundColor: 'var(--warning-bg-soft)',
                 color: 'var(--warning-fg)',
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
               }}
             >
               <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -753,7 +723,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                   borderRadius: 'var(--radius-sm)',
                   backgroundColor: 'var(--bg-raised)',
                   color: 'var(--fg-primary)',
-                  fontSize: 12,
+                  fontSize: 'var(--type-caption)',
                   fontWeight: 'var(--fw-medium)',
                   paddingTop: 3,
                   paddingBottom: 3,
@@ -774,7 +744,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 paddingBottom: 6,
                 paddingLeft: 10,
                 paddingRight: 10,
-                fontSize: 12,
+                fontSize: 'var(--type-caption)',
                 color: 'var(--fg-tertiary)',
               }}
             >
@@ -798,7 +768,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 border: '1px solid var(--negative-border)',
                 backgroundColor: 'var(--negative-bg-soft)',
                 color: 'var(--negative-fg)',
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
               }}
             >
               <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -813,7 +783,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                   borderRadius: 'var(--radius-sm)',
                   backgroundColor: 'var(--bg-raised)',
                   color: 'var(--fg-primary)',
-                  fontSize: 12,
+                  fontSize: 'var(--type-caption)',
                   fontWeight: 'var(--fw-medium)',
                   paddingTop: 3,
                   paddingBottom: 3,
@@ -834,7 +804,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                 paddingBottom: 32,
                 textAlign: 'center',
                 color: 'var(--fg-secondary)',
-                fontSize: 13.5,
+                fontSize: 'var(--type-body)',
               }}
             >
               {searchingSandboxes
@@ -852,7 +822,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                     paddingBottom: 4,
                     paddingLeft: 10,
                     paddingRight: 10,
-                    fontSize: 11,
+                    fontSize: 'var(--type-caption)',
                     fontWeight: 'var(--fw-medium)',
                     color: 'var(--fg-tertiary)',
                     letterSpacing: '0.01em',
@@ -868,6 +838,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                       id={optionId(index)}
                       type="button"
                       role="option"
+                      tabIndex={-1}
                       aria-selected={active}
                       data-palette-idx={index}
                       onMouseEnter={() => setActiveIndex(index)}
@@ -907,7 +878,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                         <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
                           <span
                             style={{
-                              fontSize: 13.5,
+                              fontSize: 'var(--type-body)',
                               fontWeight: 'var(--fw-medium)',
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
@@ -919,7 +890,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                           {item.subtitle && (
                             <span
                               style={{
-                                fontSize: 12,
+                                fontSize: 'var(--type-caption)',
                                 color: active ? 'var(--fg-secondary)' : 'var(--fg-tertiary)',
                                 whiteSpace: 'nowrap',
                                 overflow: 'hidden',
@@ -936,7 +907,7 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
                           <span
                             className="space-mono"
                             style={{
-                              fontSize: 11,
+                              fontSize: 'var(--type-caption)',
                               paddingTop: 2,
                               paddingBottom: 2,
                               paddingLeft: 7,
@@ -964,24 +935,10 @@ export default function CommandPalette({ open, onClose, sessionKey = '' }: Comma
           )}
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            paddingTop: 8,
-            paddingBottom: 8,
-            paddingLeft: 16,
-            paddingRight: 16,
-            borderTop: '1px solid var(--border-soft)',
-            backgroundColor: 'var(--bg-subtle)',
-            fontSize: 11.5,
-            color: 'var(--fg-tertiary)',
-          }}
-        >
-          <span>Use Up and Down arrows to navigate, Enter to open.</span>
-          <span className="space-mono">sbx_... or op_... for direct jump</span>
+        <div className="space-quick-jump-footer">
+          <span>↑ ↓ Navigate</span>
+          <span>Enter to open</span>
+          <span>Esc to close</span>
         </div>
       </div>
     </Modal>

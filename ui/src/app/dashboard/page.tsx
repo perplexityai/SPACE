@@ -1253,7 +1253,7 @@ export default function DashboardOverviewPage() {
                         const shortNode = nodeLabel ? nodeLabel.replace(/\.ec2\.internal$/, '') : null;
                         return (
                           <tr key={sbx.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
-                            <td style={{ padding: '9px 14px', overflow: 'hidden' }}>
+                            <td data-label="Sandbox" style={{ padding: '9px 14px', overflow: 'hidden' }}>
                               <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}>
                                 <Tooltip title={sbx.name ? `${sbx.name} (${publicId})` : publicId}>
                                   <Link
@@ -1295,7 +1295,7 @@ export default function DashboardOverviewPage() {
                                 </Tooltip>
                               )}
                             </td>
-                            <td style={{ padding: '9px 10px', overflow: 'hidden', whiteSpace: 'nowrap' }}>
+                            <td data-label="State" style={{ padding: '9px 10px', overflow: 'hidden', whiteSpace: 'nowrap' }}>
                               {observedDiffersFromStored ? (
                                 <Tooltip title={`Stored lifecycle is failed or quarantined; node observation reports "${state}".`}>
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: 2, alignItems: 'flex-start', maxWidth: '100%' }}>
@@ -1318,7 +1318,7 @@ export default function DashboardOverviewPage() {
                                 <StatusPill tone={sandboxStateTone(state)}>{state}</StatusPill>
                               )}
                             </td>
-                            <td style={{ padding: '9px 10px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            <td data-label="Node" style={{ padding: '9px 10px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                               {activeNodeId ? (
                                 <Tooltip title={nodeLabel ?? activeNodeId}>
                                   <Link
@@ -1333,7 +1333,7 @@ export default function DashboardOverviewPage() {
                                 <span style={{ color: 'var(--fg-tertiary)' }}>unassigned</span>
                               )}
                             </td>
-                            <td style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                            <td data-label="Age" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
                               {formatRelativeTime(sbx.updated_at || sbx.created_at, nowMs)}
                             </td>
                           </tr>
@@ -1409,7 +1409,7 @@ export default function DashboardOverviewPage() {
                         const quarantinedSlots = node.network_slots?.quarantined ?? 0;
                         return (
                           <tr key={node.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
-                            <td style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
+                            <td data-label="Node" style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
                               <Link
                                 href={`/dashboard/nodes/${encodeURIComponent(node.id)}`}
                                 className="space-mono"
@@ -1422,7 +1422,7 @@ export default function DashboardOverviewPage() {
                                 {node.node_group_id ? ` · ${node.node_group_id}` : ''}
                               </div>
                             </td>
-                            <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
+                            <td data-label="Health" style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
                               <StatusPill tone={health.tone}>{health.label}</StatusPill>
                               {quarantinedSlots > 0 && health.category !== 'quarantined' && (
                                 <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--negative-fg)' }}>
@@ -1430,7 +1430,7 @@ export default function DashboardOverviewPage() {
                                 </span>
                               )}
                             </td>
-                            <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+                            <td data-label="Active" style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
                               {(() => {
                                 const rowOcc = watchlistOccupancy[node.id];
                                 const active = rowOcc?.counted?.sandboxes_active ?? (node.occupancy_unavailable ? null : node.sandboxes_active);
@@ -1448,7 +1448,7 @@ export default function DashboardOverviewPage() {
                                 return active;
                               })()}
                             </td>
-                            <td style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', color: 'var(--fg-secondary)' }}>
+                            <td data-label="Snapshots" style={{ padding: '9px 10px', textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', color: 'var(--fg-secondary)' }}>
                               {(() => {
                                 const rowOcc = watchlistOccupancy[node.id];
                                 const snaps = rowOcc?.counted?.sandboxes_local_snapshots ?? (node.occupancy_unavailable ? null : node.sandboxes_local_snapshots);
@@ -1464,7 +1464,7 @@ export default function DashboardOverviewPage() {
                                 return snaps;
                               })()}
                             </td>
-                            <td style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                            <td data-label="Seen" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
                               {(node.role ?? '').toLowerCase() === 'cluster'
                                 ? '-'
                                 : formatRelativeTime(node.status?.observed_at || node.last_heartbeat, nowMs)}
@@ -1558,7 +1558,7 @@ export default function DashboardOverviewPage() {
                         const detail = extractOperationDetail(op);
                         return (
                           <tr key={op.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
-                            <td style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
+                            <td data-label="Kind" style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
                               <Link
                                 href={`/dashboard/operations?op=${encodeURIComponent(op.id)}`}
                                 style={{ color: 'var(--fg-primary)', textDecoration: 'none', fontWeight: 500 }}
@@ -1566,12 +1566,12 @@ export default function DashboardOverviewPage() {
                                 {op.kind}
                               </Link>
                             </td>
-                            <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
+                            <td data-label="State" style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
                               <StatusPill tone={tone} icon={icon}>
                                 {op.state}
                               </StatusPill>
                             </td>
-                            <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
+                            <td data-label="Target" style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
                               {target.href ? (
                                 <Link
                                   href={target.href}
@@ -1586,7 +1586,7 @@ export default function DashboardOverviewPage() {
                                 </span>
                               )}
                             </td>
-                            <td style={{ padding: '9px 10px', maxWidth: 260 }}>
+                            <td data-label="Detail" style={{ padding: '9px 10px', maxWidth: 260 }}>
                               <Tooltip title={detail !== '-' ? detail : undefined}>
                                 <span
                                   style={{
@@ -1602,7 +1602,7 @@ export default function DashboardOverviewPage() {
                                 </span>
                               </Tooltip>
                             </td>
-                            <td style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                            <td data-label="Created" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
                               {formatRelativeTime(op.created_at, nowMs)}
                             </td>
                           </tr>
@@ -1796,10 +1796,10 @@ export default function DashboardOverviewPage() {
                   <tbody>
                     {auditEvents.data.map((ev) => (
                       <tr key={ev.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
-                        <td style={{ padding: '8px 14px', whiteSpace: 'nowrap' }}>
+                        <td data-label="Method" style={{ padding: '8px 14px', whiteSpace: 'nowrap' }}>
                           <StatusPill tone={auditMethodTone(ev.method)}>{ev.method}</StatusPill>
                         </td>
-                        <td style={{ padding: '8px 10px', maxWidth: 360 }}>
+                        <td data-label="Endpoint" style={{ padding: '8px 10px', maxWidth: 360 }}>
                           <Tooltip title={ev.path}>
                             <span
                               className="space-mono"
@@ -1816,13 +1816,13 @@ export default function DashboardOverviewPage() {
                             </span>
                           </Tooltip>
                         </td>
-                        <td style={{ padding: '8px 10px', whiteSpace: 'nowrap', color: 'var(--fg-secondary)', fontSize: 12 }}>
+                        <td data-label="Actor" style={{ padding: '8px 10px', whiteSpace: 'nowrap', color: 'var(--fg-secondary)', fontSize: 12 }}>
                           {ev.actor_email || ev.actor_user_id || '-'}
                         </td>
-                        <td style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>
+                        <td data-label="Status" style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>
                           <StatusPill tone={ev.success ? 'positive' : 'negative'}>{ev.status_code}</StatusPill>
                         </td>
-                        <td style={{ padding: '8px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                        <td data-label="When" style={{ padding: '8px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
                           {formatRelativeTime(ev.created_at, nowMs)}
                         </td>
                       </tr>
