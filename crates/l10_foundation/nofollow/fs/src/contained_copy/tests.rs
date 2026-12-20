@@ -738,30 +738,74 @@ fn open_does_not_follow_a_directory_replaced_by_a_symlink_between_opens() {
 /// A check of the name followed by an open of the name would pass every test
 /// above. Here another thread exchanges the directory and a symlink to the
 /// outside all the time; an open may fail, but never reaches the outside file.
+/// The opens go on until the other thread has made enough exchanges since the
+/// first open and the result of an open, a file or a refusal, has differed
+/// from the result of the open before it often enough; a run that does not
+/// get there within the time limit fails: it reports an open that reached the
+/// outside file first, else the counts.
 #[cfg(target_os = "linux")]
 #[test]
 fn open_never_follows_a_directory_exchanged_with_a_symlink_during_the_walk() {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    const OPENS: u64 = 10_000;
+    const EXCHANGES: u64 = 10_000;
+    const CHANGES: u64 = 100;
+    // The burst is odd, so each burst leaves the name changed. The pause is
+    // there so that, with one CPU, the wake-up of the exchange thread
+    // interrupts an open at any point.
+    const BURST: u64 = 101;
+    const PAUSE: Duration = Duration::from_micros(500);
+    const LIMIT: Duration = Duration::from_secs(30);
     let (_tmp, root, outside) = open_fixture();
     let (dir, link) = (root.join("work"), root.join("work.link"));
     symlink(&outside, &link).unwrap();
     let path = root.join("work/deep/disk");
     let inside = inode_at(&path);
 
-    let stop = AtomicBool::new(false);
-    let followed = std::thread::scope(|scope| {
+    let (stop, exchanges) = (AtomicBool::new(false), AtomicU64::new(0));
+    let (mut returned, mut refused, mut followed) = (0_u64, 0_u64, 0_u64);
+    let (mut changes, mut last) = (0_u64, None);
+    let (complete, exchanged) = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 renameat_with(CWD, &dir, CWD, &link, RenameFlags::EXCHANGE).unwrap();
+                if exchanges.fetch_add(1, Ordering::Relaxed) % BURST == BURST - 1 {
+                    std::thread::sleep(PAUSE);
+                }
             }
         });
-        let followed = (0..10_000)
-            .filter_map(|_| open_contained(&root, &path).ok())
-            .filter(|file| inode(file) != inside)
-            .count();
+        let (start, before) = (Instant::now(), exchanges.load(Ordering::Relaxed));
+        let result = loop {
+            let is_file = match open_contained(&root, &path) {
+                Ok(file) => {
+                    returned += 1;
+                    followed += u64::from(inode(&file) != inside);
+                    true
+                }
+                Err(_) => {
+                    refused += 1;
+                    false
+                }
+            };
+            changes += u64::from(last.is_some_and(|earlier| earlier != is_file));
+            last = Some(is_file);
+            let exchanged = exchanges.load(Ordering::Relaxed) - before;
+            if returned + refused >= OPENS && exchanged >= EXCHANGES && changes >= CHANGES {
+                break (true, exchanged);
+            }
+            if start.elapsed() > LIMIT {
+                break (false, exchanged);
+            }
+        };
         stop.store(true, Ordering::Relaxed);
-        followed
+        result
     });
     assert_eq!(followed, 0, "opens that reached the outside file");
+    assert!(
+        complete,
+        "time limit reached with {exchanged} exchanges, {returned} opens that returned a file, \
+         {refused} refused opens and {changes} changes of the result"
+    );
 }
