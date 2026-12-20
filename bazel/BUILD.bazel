@@ -848,6 +848,8 @@ test_suite(
     ] + [
         "//bazel/guest:guest_graph_test",
         "//bazel/seed:seed_rootfs_image_test",
+        "//crates/l40_api/node/api/client:non_data_plane_discovery_test",
+        "//crates/l50_app/data/plane/svc:data_plane_discovery_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
     ],
