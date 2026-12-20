@@ -1118,6 +1118,7 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
             data = [":" + raw_name] + tools,
             env = {"SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS": " ".join(["$(rlocationpaths %s)" % tool for tool in tools])},
             tags = kwargs["tags"],
+            timeout = _with_test_timeout(name, kwargs).get("timeout"),
             visibility = kwargs.get("visibility"),
             deps = ["@rules_shell//shell/runfiles"],
         )
