@@ -17,11 +17,11 @@ oci_py_binary, _oci_py_binary_internal = (
         .build()
 )
 
-def _guest_update_catalog_dir_impl(ctx):
-    out_dir = ctx.actions.declare_directory(ctx.label.name)
+def _guest_update_catalog_tar_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".tar")
     args = ctx.actions.args()
     args.add(ctx.info_file)
-    args.add(out_dir.path)
+    args.add(out.path)
     args.add(ctx.file.spaced)
     args.add(ctx.file.spaced_svc)
     args.add(ctx.file.required_since)
@@ -42,14 +42,14 @@ def _guest_update_catalog_dir_impl(ctx):
             ctx.attr.agent_bundle_tool[DefaultInfo].files_to_run,
             ctx.attr.install_agent_bundle_tool[DefaultInfo].files_to_run,
         ],
-        outputs = [out_dir],
+        outputs = [out],
         mnemonic = "GuestUpdateCatalog",
         progress_message = "Building guest-update catalog for %{label}",
     )
-    return [DefaultInfo(files = depset([out_dir]))]
+    return [DefaultInfo(files = depset([out]))]
 
-guest_update_catalog_dir = rule(
-    implementation = _guest_update_catalog_dir_impl,
+guest_update_catalog_tar = rule(
+    implementation = _guest_update_catalog_tar_impl,
     attrs = {
         "agent_bundle_tool": attr.label(
             cfg = "exec",
@@ -75,7 +75,7 @@ guest_update_catalog_dir = rule(
             executable = True,
         ),
     },
-    doc = "Generate the stamped guest-update descriptor, payload, and catalog tree.",
+    doc = "Package the stamped guest-update descriptor, payload, and catalog.",
 )
 
 def space_oci_image_test(

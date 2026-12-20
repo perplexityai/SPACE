@@ -116,11 +116,6 @@ differences:
     status: open
     reason: "These files embed binary digests and follow the Rust binary bytes."
   - image: ["builder", "worker"]
-    kind: "mode"
-    path: "/{bundle/space,opt/space}/templates/firecracker/recipes/**"
-    status: open
-    reason: "Legacy recipe files are 0644; Bazel makes them 0555."
-  - image: ["builder", "worker"]
     kind: "missing"
     path: "/{bundle/space,opt/space}/templates/firecracker/recipes/BUILD.bazel"
     status: open
@@ -130,11 +125,6 @@ differences:
     path: "/etc/space/nftables/BUILD.bazel"
     status: open
     reason: "Legacy copies the nftables directory including its Bazel package file."
-  - image: ["worker"]
-    kind: "mode"
-    path: "/{etc/space/**,opt/space/data/spaced/artifact.json}"
-    status: open
-    reason: "Legacy config and data files are 0644 (install.lock 0600); Bazel makes them 0555."
   - image: ["ui"]
     kind: "env"
     path: "NEXT_PUBLIC_{API,DATA_PLANE}_URL"
@@ -150,16 +140,6 @@ differences:
     path: "org.opencontainers.image.revision"
     status: open
     reason: "Bazel labels the UI image with the commit; the legacy UI image has no revision label."
-  - image: ["builder"]
-    kind: "config"
-    path: "WorkingDir"
-    status: open
-    reason: "Legacy sets WorkingDir /; Bazel leaves it unset."
-  - image: ["builder"]
-    kind: "env"
-    path: "PATH"
-    status: open
-    reason: "Legacy sets the default PATH; Bazel sets none."
   - image: ["rollout-mng"]
     kind: "config"
     path: "Entrypoint"

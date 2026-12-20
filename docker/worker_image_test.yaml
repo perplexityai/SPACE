@@ -16,6 +16,14 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "worker recipe"
+    path: "/opt/space/templates/firecracker/recipes/seed.toml"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+  - name: "worker nftables guardrails"
+    path: "/etc/space/nftables/sandbox-pre-tproxy-guardrails.json"
+    shouldExist: true
+    permissions: "-rw-r--r--"
   - name: "grpc_health_probe"
     path: "/opt/space/bin/grpc_health_probe"
     shouldExist: true

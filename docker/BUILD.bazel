@@ -6,7 +6,7 @@ load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", _py_test = "py_test")
 load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
-load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary", "space_oci_image_test")
+load("//bazel:oci.bzl", "guest_update_catalog_tar", "oci_py_binary", "space_oci_image_test")
 
 exports_files(
     [
@@ -295,6 +295,7 @@ pkg_tar(
 pkg_tar(
     name = "builder_bundle_recipes_layer",
     srcs = ["//:firecracker_recipes"],
+    mode = "0644",
     package_dir = "/bundle/space/templates/firecracker/recipes",
     strip_prefix = "/templates/firecracker/recipes",
 )
@@ -312,6 +313,7 @@ oci_image(
         "@platforms//cpu:aarch64": "arm64",
         "//conditions:default": "amd64",
     }),
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
     labels = ":builder_bundle_image_labels",
     os = "linux",
     target_compatible_with = ["@platforms//os:linux"],
@@ -321,6 +323,7 @@ oci_image(
         ":builder_bundle_sha_layer",
     ],
     visibility = ["//visibility:public"],
+    workdir = "/",
 )
 
 # ---------------------------------------------------------------------------
@@ -390,7 +393,7 @@ pkg_mkdirs(
     ],
 )
 
-guest_update_catalog_dir(
+guest_update_catalog_tar(
     name = "worker_guest_update_catalog",
     agent_bundle_tool = ":agent_bundle_tool",
     arch = select({
@@ -405,14 +408,15 @@ guest_update_catalog_dir(
 )
 
 pkg_tar(
+    name = "worker_guest_update_empty_layer",
+    srcs = [":worker_guest_update_empty_dirs"],
+)
+
+alias(
     name = "worker_guest_update_layer",
-    srcs = select({
-        ":stamped": [":worker_guest_update_catalog"],
-        "//conditions:default": [":worker_guest_update_empty_dirs"],
-    }),
-    strip_prefix = select({
-        ":stamped": "/docker/worker_guest_update_catalog",
-        "//conditions:default": ".",
+    actual = select({
+        ":stamped": ":worker_guest_update_catalog",
+        "//conditions:default": ":worker_guest_update_empty_layer",
     }),
 )
 
@@ -432,6 +436,7 @@ pkg_tar(
 pkg_tar(
     name = "worker_nftables_layer",
     srcs = ["//:nftables_inputs"],
+    mode = "0644",
     package_dir = "/etc/space/nftables",
     strip_prefix = "/docker/space/nftables",
 )
@@ -454,6 +459,7 @@ pkg_tar(
 pkg_tar(
     name = "worker_recipes_layer",
     srcs = ["//:firecracker_recipes"],
+    mode = "0644",
     package_dir = "/opt/space/templates/firecracker/recipes",
     strip_prefix = "/templates/firecracker/recipes",
 )

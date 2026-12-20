@@ -4,6 +4,12 @@ fileExistenceTests:
   - name: "spaced artifact.json"
     path: "/opt/space/data/spaced/artifact.json"
     shouldExist: true
+    permissions: "-rw-r--r--"
   - name: "guest-update policy.json"
     path: "/etc/space/guest-update/policy.json"
     shouldExist: true
+    permissions: "-rw-r--r--"
+  - name: "guest-update install lock"
+    path: "/etc/space/guest-update/install.lock"
+    shouldExist: true
+    permissions: "-rw-------"

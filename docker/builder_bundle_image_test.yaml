@@ -1,6 +1,10 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  workdir: "/"
+  envVars:
+    - key: "PATH"
+      value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   labels:
     - key: "org.opencontainers.image.title"
       value: "space-buildmgr-bundle"
@@ -12,6 +16,10 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "builder recipe"
+    path: "/bundle/space/templates/firecracker/recipes/seed.toml"
+    shouldExist: true
+    permissions: "-rw-r--r--"
   - name: "space-buildmgr"
     path: "/bundle/space/bin/space-buildmgr"
     shouldExist: true
