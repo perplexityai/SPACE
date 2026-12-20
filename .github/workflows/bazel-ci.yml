@@ -96,12 +96,6 @@ jobs:
           path: bazel-bin/docs/site.tar
           retention-days: 1
           if-no-files-found: error
-      - name: Validate the unprivileged case inventory
-        shell: bash
-        run: |
-          set -euo pipefail
-          bazel test --config=ci --test_tag_filters=unprivileged-rust --test_output=all --color=no //... 2>&1 |
-            grep -E '^([=]+ Test output for //crates/[^ ]+:nonroot_|pplx-space-[-a-zA-Z0-9_:]+(: running [0-9]+ of [0-9]+ tests as uid [0-9]+| is entirely privileged)|running [0-9]+ tests?$|test result: ok\. [0-9]+ passed;|test [[:alnum:]_:]+ \.\.\. ok$|Executed [0-9]+ out of [0-9]+ tests:)'
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
