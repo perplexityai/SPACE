@@ -1092,6 +1092,11 @@ async fn get_volume_exposes_mount_state_and_applies_original_expiry_after_cleanu
         let validator = jsonschema::validator_for(schema).expect("volume response schema");
         assert!(validator.is_valid(&body), "{method} {route}");
         assert!(!validator.is_valid(&leaked), "{method} {route}");
+        assert_eq!(
+            spec["paths"][route][method]["responses"]["403"]["description"],
+            "Owner assertion rejected",
+            "{method} {route}"
+        );
     }
 
     // Two attachments, each with its own operation, and a latest operation
@@ -1197,6 +1202,40 @@ async fn get_volume_exposes_mount_state_and_applies_original_expiry_after_cleanu
             created_at
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_volume_rejects_an_untrusted_owner_assertion_before_the_store() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "vol-untrusted";
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+    let (status, _, created) = post(&app, Some(key), "create-for-refusal", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/volumes/{}", created["id"].as_str().unwrap());
+    let asserted = [
+        (
+            FEDERATED_ORG_ID_HEADER,
+            "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01",
+        ),
+        (FEDERATED_USER_ID_HEADER, "123"),
+    ];
+    // The same key reads its own volume when it asserts no owner, so the
+    // refusal below is for the assertion and not for the key or the volume.
+    let before = store.get_calls.load(Ordering::SeqCst);
+    let (status, _, body) = send(&app, Method::GET, &path, Some(key), None, &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, created);
+    assert_eq!(store.get_calls.load(Ordering::SeqCst), before + 1);
+
+    let before = store.get_calls.load(Ordering::SeqCst);
+    let (status, _, error) = send(&app, Method::GET, &path, Some(key), None, &asserted, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error["code"], "forbidden");
+    assert_eq!(error["message"], "this credential may not assert an owner");
+    assert_eq!(store.get_calls.load(Ordering::SeqCst), before);
     Ok(())
 }
 

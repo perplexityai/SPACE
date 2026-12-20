@@ -637,6 +637,7 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
                     },
                     "400": { "description": "Invalid volume id" },
                     "401": { "description": "Unauthorized" },
+                    "403": { "description": "Owner assertion rejected" },
                     "404": { "description": "Resource not found" },
                     "503": { "description": "Storage temporarily unavailable" }
                 }
