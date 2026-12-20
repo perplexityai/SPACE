@@ -44,7 +44,9 @@ and reproducible:
 
 Configured in [`.bazelrc`](../../.bazelrc):
 
-- `--config=kind-release`: optimized `opt` compilation using Bazel-specific
+- `--config=kind-release`: selects the same production Rust features as
+  `--config=release` independently of stamping (`--//bazel/core:release_features=true`).
+  It uses optimized `opt` compilation with Bazel-specific
   Kind settings — matching `docker/Dockerfile.rust-build-kind` on `lto=off`
   and `-Cstrip=symbols`, while overriding `codegen_units=64` (vs. 16 in the
   Docker build) and `-Copt-level=1` (vs. Cargo's release profile default) with
@@ -57,7 +59,8 @@ Configured in [`.bazelrc`](../../.bazelrc):
 - `--config=kind-direct`: alias for `--config=kind` used by the Direct
   substrate lane.
 - `--config=kind-test-hooks`: composes `--config=kind` with
-  `--//bazel:kind_test_hooks=true` to compile workspace `test-hooks` features
+  `--//bazel/core:release_features=false` and `--//bazel/core:kind_test_hooks=true`
+  to compile workspace `test-hooks` features
   into Kind Rust binaries and label OCI images with
   `space.pplx.net/kind-rust-build=test-hooks`.
 - `--config=ci`: default shadow CI test filter (`test:ci`) that excludes
@@ -318,14 +321,14 @@ binaries.
 
 ### How `--config=kind-test-hooks` works
 
-1. [`bazel/BUILD.bazel`](../BUILD.bazel) defines a
+1. [`bazel/core/BUILD.bazel`](../core/BUILD.bazel) defines a
    `bool_flag(name = "kind_test_hooks", build_setting_default = False)` and a
    matching `config_setting(name = "kind_test_hooks_enabled")`.
 2. [`.bazelrc`](../../.bazelrc) defines `build:kind-test-hooks` and
    `test:kind-test-hooks`, which inherit `--config=kind` and set
-   `--//bazel:kind_test_hooks=true`.
+   `--//bazel/core:release_features=false` and `--//bazel/core:kind_test_hooks=true`.
 3. [`bazel/rust.bzl`](../rust.bzl) wires
-   `select({"//bazel:kind_test_hooks_enabled": ...})` into `space_rust_library`
+   `select({"//bazel/core:kind_test_hooks_enabled": ...})` into `space_rust_library`
    and `space_rust_binary` via `_with_kind_test_hooks` using
    `_KIND_TEST_HOOKS_EXTRA_FEATURES` and `_KIND_TEST_HOOKS_EXTRA_DEPS` (for
    example, `crates/l10_foundation/test/hooks`,

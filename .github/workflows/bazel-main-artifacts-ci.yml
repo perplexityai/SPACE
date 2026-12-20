@@ -54,7 +54,7 @@ jobs:
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --config=release \
             --profile=bazel-profiles/main-artifacts.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
-            --build_tests_only=false --test_output=errors \
+            --build_tests_only=false --test_output=errors --noskip_incompatible_explicit_targets \
             //bazel:main_ci_artifacts \
             //bazel:main_ci_artifact_tests \
             //bazel:release_features_test \

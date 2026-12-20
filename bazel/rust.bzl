@@ -350,7 +350,7 @@ def _with_kind_test_hooks(name, kwargs):
         if len(production) != len(features):
             kwargs = dict(kwargs)
             kwargs["crate_features"] = select({
-                "//bazel/core:release": production,
+                "//bazel/core:release_features_enabled": production,
                 "//conditions:default": features,
             })
 
