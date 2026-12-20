@@ -1,17 +1,23 @@
-name: Bazel Kind Matrix CI (shadow)
+name: Bazel Kind Matrix CI
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
+    secrets:
+      BB_RW_KEY:
+        required: false
+    inputs:
+      run_kind_smoke:
+        type: boolean
+        required: true
+      run_kind_firewall_rules:
+        type: boolean
+        default: false
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
     inputs:
       run_kind_smoke:
-        description: Run the 14-shard shadow Kind/Firecracker smoke matrix
+        description: Run the 14-shard Kind/Firecracker smoke matrix
         type: boolean
         default: true
       release_smoke:
@@ -19,12 +25,12 @@ on:
         type: boolean
         default: false
       run_kind_firewall_rules:
-        description: Run the 4-scenario shadow Kind firewall rules smoke matrix
+        description: Run the 4-scenario Kind firewall rules smoke matrix
         type: boolean
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event_name }}-${{ inputs.run_kind_smoke }}-${{ inputs.release_smoke }}-${{ inputs.run_kind_firewall_rules }}
+  group: bazel-kind-matrix-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event_name }}-${{ inputs.run_kind_smoke }}-${{ inputs.release_smoke }}-${{ inputs.run_kind_firewall_rules }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -37,20 +43,20 @@ env:
 
 jobs:
   warm-kind-cache:
-    name: Warm BuildBuddy cache (Kind smoke, Bazel systemtest shadow)
+    name: Warm BuildBuddy cache (Kind smoke, Bazel systemtest)
     if: >-
       github.repository == 'perplexityai/SPACE' &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
-    # Shadow lane: non-blocking cache warmup that holds `BB_RW_KEY` so the 14
+    # Non-blocking cache warmup that holds `BB_RW_KEY` so the 14
     # Kind smoke shards never receive it during host bootstrap. It runs
     # alongside the shards rather than ahead of them: a shard that misses the
     # cache runs the same remote actions while its Kind cluster comes up, which
     # costs less wall time than waiting for this job to finish first. This job
     # still saves the Kind repository contents cache that later runs restore.
-    # Weakened Safeguards Are Justified: intentional shadow mode until cutover.
+    # Weakened Safeguards Are Justified: cache warming is not a test.
     continue-on-error: true
     environment: ci
     steps:
@@ -94,45 +100,11 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  diff-gate:
-    name: Bazel diff gate (Kind smoke matrix)
-    if: >-
-      github.repository == 'perplexityai/SPACE' &&
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.draft == false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      should_run: ${{ fromJSON(steps.gate.outputs.groups_json).should_run }}
-      firewall: ${{ fromJSON(steps.gate.outputs.groups_json).firewall }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: gate
-        uses: ./.github/actions/bazel-diff-gate
-        with:
-          mode: gate
-          groups: |
-            firewall=//*:kind_firewall_inputs
-            should_run=//bazel/systemtest:kind_smoke_shard_1_test,//bazel/systemtest:kind_smoke_shard_2_test,//bazel/systemtest:kind_smoke_shard_3_test,//bazel/systemtest:kind_smoke_shard_4_test,//bazel/systemtest:kind_smoke_shard_5_test,//bazel/systemtest:kind_smoke_shard_6_test,//bazel/systemtest:kind_smoke_shard_7_test,//bazel/systemtest:kind_smoke_shard_8_test,//bazel/systemtest:kind_smoke_shard_9_test,//bazel/systemtest:kind_smoke_shard_10_test,//bazel/systemtest:kind_smoke_shard_11_test,//bazel/systemtest:kind_smoke_shard_12_test,//bazel/systemtest:kind_smoke_shard_13_test,//bazel/systemtest:kind_smoke_shard_14_test
-
   kind-smoke:
-    name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest shadow)
-    needs: [diff-gate]
-    if: >-
-      always() && !cancelled() &&
-      github.repository == 'perplexityai/SPACE' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.run_kind_smoke == true) ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.draft == false &&
-       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')))
+    name: Kind / Firecracker Smoke (${{ format('{0}/14', matrix.shard) }}, Bazel systemtest)
+    if: github.repository == 'perplexityai/SPACE' && inputs.run_kind_smoke
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 180
-    # Shadow lane: not a required check during migration while the Bazel-native
-    # `rules_oci` + `rules_systemtest` 14-shard Kind matrix proves parity with `kind-ci.yml`.
     env:
       BB_READ_ONLY: "1"
     strategy:
@@ -331,24 +303,14 @@ jobs:
             bazel-kind-diagnostics/
 
   kind-firewall-rules-smoke:
-    name: Kind Firewall Rules (${{ matrix.scenario }}, Bazel systemtest shadow)
-    needs: [diff-gate]
+    name: Kind Firewall Rules (${{ matrix.scenario }}, Bazel systemtest)
     if: >-
-      always() && !cancelled() &&
       github.repository == 'perplexityai/SPACE' &&
-      (github.event_name == 'schedule' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.draft == false &&
-       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.firewall != 'false')) ||
-      (github.event_name == 'workflow_dispatch' && inputs.run_kind_firewall_rules == true))
+      (github.event_name == 'schedule' || inputs.run_kind_firewall_rules)
     env:
       BB_READ_ONLY: "1"
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 240
-    # Shadow lane: parity for all 4 scenarios from
-    # `kind-firewall-rules-ci.yml` via the Bazel-native `rules_oci` +
-    # `rules_systemtest` Kind fixture using `--config=kind-test-hooks`. Not a
-    # required check.
     strategy:
       fail-fast: false
       matrix:

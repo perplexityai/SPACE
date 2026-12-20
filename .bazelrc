@@ -129,7 +129,7 @@ build:kind-direct --config=kind
 
 # Kind test-hooks lane: enables workspace `test-hooks` features in Kind Rust
 # binaries and labels OCI service images with `kind-rust-build=test-hooks`
-# (matching `kind-ci.yml` and `kind-firewall-rules-ci.yml`) without altering
+# (used by the Bazel Kind workflows) without altering
 # default `--config=release` or `--config=kind` builds.
 build:kind-test-hooks --config=kind
 build:kind-test-hooks --//bazel/core:release_features=false

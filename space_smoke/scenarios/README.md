@@ -431,10 +431,8 @@ Remove an entry when deployed coverage establishes its contract.
   projected caller. Live negative coverage of TokenReview/fallback wiring is
   absent; no bypass has been demonstrated.
 - **Browser console scenarios in CI.** Kind CI currently withholds the
-  browser scenarios. Pull CI's selector can require them for paths in
-  `ci/kind-console-paths.txt`, behind the `SPACE_KIND_CONSOLE_SMOKE` switch in
-  `.github/workflows/pull-ci.yml`. That switch remains off until the Kind
-  runners carry the optional console dependency group and Chromium. Framework
+  browser scenarios. Enabling them requires the optional console dependency group,
+  Chromium and a deployed UI. Framework
   and API checks do not establish the browser behavior those scenarios assert.
 
 ## Current scenario index

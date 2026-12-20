@@ -83,16 +83,12 @@ reviews:
           # .github/ holds files GitHub and CodeRabbit read as security policy
           # or review guidance. The workflows excluded below hold no secrets
           # and grant no write access of their own, so they are approved on
-          # their rating, with the pull request template. Kind CI still runs
-          # with Main CI's package write access when Main CI calls it. The
+          # their rating, with the pull request template. The
           # "Workflow privileges need a person" check fails a change that
           # could give a workflow more access, and a new workflow stays with a
           # person until it is excluded here.
           - ".github/**"
           - "!.github/workflows/pull-ci.yml"
-          - "!.github/workflows/kind-ci.yml"
-          - "!.github/workflows/kind-direct-ci.yml"
-          - "!.github/workflows/kind-release-ci.yml"
           - "!.github/workflows/quarantine-ci.yml"
           - "!.github/workflows/oss-registry.yml"
           - "!.github/pull_request_template.md"
@@ -573,8 +569,11 @@ reviews:
             ci/kind-direct-known-failures.txt;
           - raises a Bazel test `timeout` or `size`, or adds a target to the
             timeout overrides in bazel/rust.bzl;
-          - adds `continue-on-error: true` to a workflow step, or removes a
-            path from a ci/kind-*-paths.txt file;
+          - adds `continue-on-error: true` to a workflow step;
+          - removes or narrows a Kind target group in `kind_gate` in
+            .github/workflows/pull-ci.yml, or removes an input from
+            //:kind_host_inputs, //:bazel_ci_config, or the Kind systemtest
+            data or dependency lists in bazel/systemtest/BUILD.bazel;
           - sets SPACE_TEST_DEPS_OPTIONAL in CI or test configuration;
           - removes a lint, or lowers its level, in a Cargo.toml `[lints]` or
             `[workspace.lints]` table;
@@ -582,7 +581,7 @@ reviews:
             or guards;
           - makes a CI script ignore a check's failure, for example with
             `|| true` or `set +e`;
-          - changes which checks run (ci/scripts/kind-pull-needed.sh,
+          - changes which checks run (.github/workflows/pull-ci.yml,
             .github/actions/bazel-diff-gate/) so a check stops
             running for paths it reads;
           - removes or loosens a rule in an AGENTS.md or CLAUDE.md file, a

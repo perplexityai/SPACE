@@ -113,7 +113,7 @@ jobs:
         run: >-
           python3 ci/scripts/package-cache.py restored cargo "${RUNNER_TEMP}/cargo-home/registry"
           "${CARGO_KEY}" --lockfile Cargo.lock
-      - name: Run sbx-mgr graph guards, release feature check, and Kind exclusion check
+      - name: Run sbx-mgr graph guards and release feature check
         shell: bash
         env:
           CARGO_HOME: ${{ runner.temp }}/cargo-home
@@ -129,14 +129,6 @@ jobs:
           bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/cargo-graph-checks.profile.gz --config=ci --remote_download_outputs=toplevel \
             //bazel:cargo_env_runner -- bash -euo pipefail -c \
             'bash ci/scripts/check-sbxmgr-dependency-graph.sh && bash ci/scripts/check-release-build-features.sh'
-          kind_inputs="$(mktemp)"
-          trap 'rm -f "${kind_inputs}"' EXIT
-          prod_rust='kind("^(rust_library|rust_binary|rust_proc_macro|rust_shared_library|rust_static_library|cargo_build_script) rule$", //...) except attr(testonly, 1, //...)'
-          prod_build_scripts='kind("^cargo_build_script rule$", //...) except attr(testonly, 1, //...)'
-          bazel query \
-            "filter(\"^//\", kind(\"^source file$\", deps(labels(srcs, ${prod_rust}) union labels(compile_data, ${prod_rust}) union labels(data, ${prod_build_scripts}))))" \
-            | sed -E 's|^//([^:]*):|\1/|; s|^/||' >"${kind_inputs}"
-          python3 -I ci/scripts/check-kind-exclusions.py --file-list "${kind_inputs}" ci/kind-*-paths.txt
       # This job is the Cargo registry cache's only reader and, on main, its
       # only writer (ci/scripts/package-cache.py); Main CI's
       # rust_cache_cleanup deletes the copies a save supersedes.

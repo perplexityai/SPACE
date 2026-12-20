@@ -2,7 +2,7 @@
 # smoke-kind-parallel.sh — the whole typed Kind smoke on one host, as N
 # isolated benches side by side instead of N shards one after another.
 #
-# Each bench is one CI smoke shard's runner (kind-ci.yml, job `smoke`): its own
+# Each bench is one CI smoke shard's runner (Bazel Kind matrix): its own
 # network namespace, dockerd, HOME and TMPDIR (scripts/tests/lib/kind-bench.sh),
 # on which the unmodified bring-up and typed smoke run with every default name
 # and port. Bench i of N runs CI's baseline step and then
@@ -678,7 +678,7 @@ prepare_host() {
     source "$REPO_ROOT/scripts/lib/space-loop-devices.sh" || return 1
   space_loop_stage_pool log
   # Kind nodes share the host kernel and cannot load modules; CI loads the
-  # BYOK targets on the runner the same way (kind-ci.yml, load-byok-targets).
+  # BYOK targets on the runner the same way (Bazel Kind host preparation).
   # shellcheck source=../lib/space-smoke-prereqs.sh
   source "$REPO_ROOT/scripts/lib/space-smoke-prereqs.sh" || return 1
   space_smoke_prepare_encrypted_targets || return 1
@@ -863,7 +863,7 @@ bench_env() {
   kind_bench_write_env "$i" "$file" || return 1
   {
     printf 'SPACE_VENDOR_ROOT=%s\n' "$SPACE_VENDOR_ROOT"
-    # CI's smoke job environment (kind-ci.yml), pinned the same way.
+    # CI's smoke job environment (Bazel Kind matrix), pinned the same way.
     printf 'SPACE_KIND_TELEMETRY_MODE=%s\n' "${SPACE_KIND_TELEMETRY_MODE:-otel}"
     printf 'SPACE_KIND_OBSERVABILITY_LAYOUT=%s\n' "${SPACE_KIND_OBSERVABILITY_LAYOUT:-ci}"
     smoke_selection_env
@@ -921,7 +921,7 @@ run_bench() {
   await shared-images || return 1
   phase "bench$i" load_images bx docker load -q -i "$HOST/shared-images.tar" || return 1
   # Everything up to the Rust handoff is Rust-independent, so it overlaps the
-  # host's build, in kind-ci.yml's order. CI's UI pre-build has no step here:
+  # host's build. There is no separate UI pre-build here:
   # the layer cache holds the host's whole UI build (UI_CACHE_SCOPE).
   # SPACE_CI_IMAGE_MIRROR for the cluster preparation only (--prepare-mirror):
   # with it the bring-up loads the infra charts' third-party images into the
