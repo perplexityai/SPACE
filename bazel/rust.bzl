@@ -212,6 +212,23 @@ def _with_lint_config(kwargs):
     updated["lint_config"] = lint_config
     return updated
 
+# Mirror the independent no-default-feature runs in rust-side-checks.sh.
+# Keep the SDK and Tokio dev-dependencies even in the featureless test.
+_OBSERVABILITY_NO_METRICS = (
+    "@crates//:datadog-",
+    "@crates//:http-",
+    # Distinguish opentelemetry itself from the opentelemetry-proto dev-dep.
+    "@crates//:opentelemetry-0.",
+    "@crates//:opentelemetry-otlp-",
+    "@crates//:tonic-",
+    "@crates//:tracing-opentelemetry-",
+)
+_OBSERVABILITY_METRICS_VARIANTS = (
+    ("feature_otlp_metrics", ["otlp-metrics"], ("@crates//:datadog-", "@crates//:tracing-opentelemetry-")),
+    ("feature_otel", ["opentelemetry-otlp", "otel", "otlp-metrics"], ("@crates//:datadog-",)),
+    ("feature_datadog", ["datadog", "opentelemetry-otlp", "otel", "otlp-metrics"], ()),
+)
+
 # Isolated-feature library and unit-test variants matching the
 # `--no-default-features` Clippy checks in `ci/scripts/run-rust-checks.sh`.
 # Emitting these variants in `bazel/rust.bzl` avoids duplicating
@@ -243,24 +260,14 @@ _ISOLATED_FEATURE_VARIANTS = {
             ),
         ),
     ),
-    # `cargo clippy -p pplx-space-observability --no-default-features
-    # --features otel`: vendor-neutral observability has to compile with no
-    # Datadog SDK to link. `//bazel:observability_otel_datadog_free_test`
-    # asserts the same for the variant's whole dependency graph.
     ("crates/l10_foundation/observability", "lib"): (
-        (
-            "feature_otel",
-            ["opentelemetry-otlp", "otel", "otlp-metrics"],
-            ("@crates//:datadog-",),
-        ),
-    ),
+        ("no_default_features", [], _OBSERVABILITY_NO_METRICS + ("@crates//:opentelemetry_sdk-", "@crates//:tokio-")),
+    ) + _OBSERVABILITY_METRICS_VARIANTS,
     ("crates/l10_foundation/observability", "unit_test"): (
-        (
-            "feature_otel",
-            ["opentelemetry-otlp", "otel", "otlp-metrics"],
-            ("@crates//:datadog-",),
-        ),
-    ),
+        ("no_default_features", [], _OBSERVABILITY_NO_METRICS),
+    ) + _OBSERVABILITY_METRICS_VARIANTS,
+    # The entire integration crate is gated on otlp-metrics.
+    ("crates/l10_foundation/observability", "integration_otlp_process_lifecycle"): _OBSERVABILITY_METRICS_VARIANTS,
     ("crates/l10_foundation/job/id", "lib"): (
         ("feature_serde", ["serde"], ("//crates/l10_foundation/sql/codec:lib",)),
         ("feature_sqlx", ["pplx-space-sql-codec", "sqlx"], ("@crates//:serde-",)),
@@ -1112,9 +1119,13 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         return
     _space_rust_test(name = name, **kwargs)
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
+        variant = _with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes)
+        if name.startswith("integration_"):
+            # A feature-selected integration test must link the matching library.
+            variant["deps"] = [":lib_" + suffix if dep == ":lib" else dep for dep in variant["deps"]]
         _space_rust_test(
             name = name + "_" + suffix,
-            **_with_isolated_feature_variant(kwargs, features, excluded_dep_prefixes)
+            **variant
         )
 
 # @rules_rs//rs:rust_proc_macro.bzl exports a Starlark function rather than a
