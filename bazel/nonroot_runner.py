@@ -69,6 +69,9 @@ def main() -> None:
         print(f"{binary} is entirely privileged")
         return
     if args.tool:
+        # Node-manager checks the ancestry of its artifacts. The sandbox's
+        # sticky /tmp is suitable; the group-writable execroot is not.
+        os.environ["TMPDIR"] = "/tmp"
         os.environ["PATH"] = os.pathsep.join(
             [*(str(resolve(t).parent) for t in args.tool), os.environ["PATH"]]
         )

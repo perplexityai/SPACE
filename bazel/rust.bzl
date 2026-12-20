@@ -746,7 +746,7 @@ def _raw_test_binary_tags(tags):
     return raw_tags
 
 def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None):
-    """Reuse a privileged test binary on ordinary OCI executors without its host requirements."""
+    """Reuse a privileged test binary on RBE without granting the test root."""
     if not _DEV_TEST_RULES_ENABLED:
         return
     inputs = [binary, ":Cargo.toml", "//:.config/nextest.toml", "//bazel:nonroot_runner"]
@@ -757,6 +757,19 @@ def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None
         "--nextest=$(rlocationpath //:.config/nextest.toml)",
         "--target=" + name,
     ]
+
+    # Guest process spawning uses kernel interfaces unavailable in OCI.
+    # Keep the same RBE isolation for these binaries, but run as a normal user.
+    props = {}
+    if (native.package_name(), name) in (
+        ("crates/l40_api/spaced/guest/execution", "unit_test"),
+        ("crates/l40_api/spaced/guest/server", "integration_it"),
+        ("crates/l50_app/spaced/host/cli", "integration_output"),
+    ):
+        props.update(_FIRECRACKER_EXEC_PROPERTIES)
+
+    # Guest tests resolve the user's writable home via getpwuid, not HOME.
+    props["test.dockerUser"] = "buildbuddy"
     if native.package_name() == "crates/l40_api/node/mgr/server":
         # ext4_rootfs_grows_without_a_block_device operates on a regular file.
         for tool in ("mkfs.ext4", "dumpe2fs", "e2fsck", "resize2fs"):
@@ -767,8 +780,7 @@ def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None
         "args": args + list(kwargs.get("args") or []),
         "data": inputs + list(data or []),
         "env": _prefix_manifest_dir(env or kwargs.get("env") or {}),
-        # Guest tests resolve the user's writable home via getpwuid, not HOME.
-        "exec_properties": {"test.dockerUser": "buildbuddy"},
+        "exec_properties": props,
         "tags": ["unprivileged-rust"],
         "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
         "visibility": kwargs.get("visibility"),
