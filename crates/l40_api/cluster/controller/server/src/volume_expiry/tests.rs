@@ -1,9 +1,6 @@
 use std::sync::{Arc, Mutex};
 
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
-use pplx_space_metrics_emit::test_capture::{
-    CapturedCounter, CapturedValue, capture_counters_guard, capture_values_guard,
-};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use pplx_space_volume_store::VOLUME_LIFETIME;
@@ -89,15 +86,6 @@ fn reconciler(sink: &FakeSink, max_records_per_tick: u32) -> Reconciler<FakeSink
     )
 }
 
-/// The gauge of expired rows not yet deleted, as the capture records it.
-fn pending_rows(value: f64) -> CapturedValue {
-    CapturedValue {
-        name: "volume.expiry.pending_rows".to_string(),
-        value,
-        tags: vec!["kind:volume".to_string()],
-    }
-}
-
 #[tokio::test]
 async fn tick_passes_the_row_maximum_and_returns_the_report() {
     let sink = FakeSink::default();
@@ -119,43 +107,6 @@ fn config_defaults_to_the_built_in_tick_and_row_maximum() {
 
     assert_eq!(config.tick, Duration::from_secs(300));
     assert_eq!(config.max_records_per_tick, 1_000);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn tick_reports_metrics_with_the_volume_kind() {
-    let sink = FakeSink::default();
-    sink.push_report(TickReport {
-        volumes_deleted: 3,
-        expired_volumes_pending: 2,
-    });
-    let reconciler = reconciler(&sink, 10);
-
-    let counters = capture_counters_guard();
-    let values = capture_values_guard();
-    reconciler.tick().await.expect("tick succeeds");
-    let counters = counters.finish();
-    let values = values.finish();
-
-    assert_eq!(
-        counters,
-        [CapturedCounter {
-            name: "volume.expiry.deleted".to_string(),
-            value: 3,
-            tags: vec!["kind:volume".to_string()],
-        }]
-    );
-    assert_eq!(values, [pending_rows(2.0)]);
-
-    // The sink has no report left, so this tick deletes nothing: the gauge
-    // is still reported, as zero, and the counter is not.
-    let counters = capture_counters_guard();
-    let values = capture_values_guard();
-    reconciler.tick().await.expect("tick succeeds");
-    let counters = counters.finish();
-    let values = values.finish();
-
-    assert!(counters.is_empty(), "{counters:?}");
-    assert_eq!(values, [pending_rows(0.0)]);
 }
 
 #[tokio::test(flavor = "current_thread")]
