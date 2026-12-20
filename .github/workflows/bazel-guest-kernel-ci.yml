@@ -45,7 +45,7 @@ jobs:
           mode: gate
           base-sha: ${{ github.event_name == 'push' && github.event.before || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || '') }}
           groups: |
-            should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//bazel/guest_kernel:input_parity_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+            should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//bazel/guest_kernel:input_parity_test,//bazel/guest_kernel:mirror_fallback_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
 
   guest-kernel:
     name: Guest Kernel Smoke (Bazel)
@@ -104,6 +104,7 @@ jobs:
             --flaky_test_attempts=1 \
             --test_timeout=60,300,900,9000 \
             //bazel/guest_kernel:input_parity_test \
+            //bazel/guest_kernel:mirror_fallback_test \
             //scripts/tests:test_firecracker_kernel_build \
             //ci/scripts:test_guest_kernel_ci \
             //bazel/guest_kernel:guest_kernel_smoke_test

@@ -55,7 +55,7 @@ moby/buildkit:v0.32.2@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3
 docker.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea sha256:198cd28b4ba92b20fe849d5d8b119ace1bd28423d9e82e9c4de5ee1300d453a0 ghcr.io/perplexityai/space-ci-mirror:rust-1.100.0-bookworm public.ecr.aws/docker/library/rust
 
 # Base of the guest kernel build, templates/firecracker/kernel/Dockerfile
-# (Main CI's guest_kernel job).
+# (bazel-guest-kernel-ci.yml's guest-kernel job).
 ubuntu:24.04@sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc sha256:a2d43bffc46670d7108bb3c0468c67c5557c4c92e83e1e34cbff1322ad1b94dc ghcr.io/perplexityai/space-ci-mirror:ubuntu-24.04-guest-kernel public.ecr.aws/docker/library/ubuntu
 
 # Base of the seed builder, templates/firecracker/seed/Dockerfile (Kind).

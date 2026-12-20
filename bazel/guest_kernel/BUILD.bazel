@@ -50,6 +50,20 @@ space_py_test(
     },
 )
 
+# Hermetic unit test for `mirror_fallback.sh`: verifies bounded single retry on
+# registry fetch errors, fatal failure without retry on compile errors, no retry
+# on success, and direct single execution when mirror options are empty.
+sh_test(
+    name = "mirror_fallback_test",
+    size = "small",
+    srcs = ["mirror_fallback_test.sh"],
+    data = ["mirror_fallback.sh"],
+    env = {
+        "MIRROR_FALLBACK_RLOCATION": "$(rlocationpath mirror_fallback.sh)",
+    },
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
 # Non-hermetic functional test: verifies `:input_hash` parity against `ci.sh
 # hash`, builds the default Firecracker Linux guest kernel via Docker
 # (`templates/firecracker/kernel/build.sh`), verifies `vmlinux.bin.sha256`, and
@@ -62,11 +76,13 @@ sh_test(
     timeout = "eternal",
     srcs = ["guest_kernel_smoke_test.sh"],
     data = [
+        "mirror_fallback.sh",
         ":input_hash",
         "//:firecracker_kernel",
     ],
     env = {
         "INPUT_HASH_RLOCATION": "$(rlocationpath :input_hash)",
+        "MIRROR_FALLBACK_RLOCATION": "$(rlocationpath mirror_fallback.sh)",
     },
     env_inherit = [
         "DOCKER_HOST",
