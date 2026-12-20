@@ -1,10 +1,12 @@
-// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L1-183 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L1-291 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-639 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source by one check: `SegmentMapping::check_physical_range` and
-// `IndexError` are not in it.
+// Differs from the ported source by one check: `SegmentMapping::check_physical_range` is not in
+// it, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that fails it.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use super::format::NO_PHYSICAL_OFFSET;
 
@@ -209,6 +211,254 @@ pub enum IndexError {
     /// A backed mapping fails [`SegmentMapping::check_physical_range`].
     #[error("physical range of {length} sectors at {moffset} is not below the no-backing marker")]
     PhysicalRangePastMarker { moffset: u64, length: u32 },
+    #[error("lower index tag {tag} has no room under a new top layer")]
+    LowerTagFull { tag: u8 },
+}
+
+pub trait LogIndex: Send + Sync {
+    fn lookup(&self, segment: Segment, dst: &mut Vec<SegmentMapping>) -> usize;
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ReadOnlyIndex {
+    mappings: Vec<SegmentMapping>,
+}
+
+impl ReadOnlyIndex {
+    /// Known quirk, kept from upstream: `mappings` is not sorted or checked for
+    /// overlaps here, and `lookup` gives wrong results unless it is sorted and free
+    /// of overlaps. A zero-length mapping is not dropped either: one that lies
+    /// inside another mapping breaks the order of ends that `lookup` searches. With
+    /// the mappings (offset, length) `(0, 10)`, `(5, 0)`, `(10, 10)` a one-sector
+    /// lookup of each of the sectors 5 to 9 returns nothing.
+    ///
+    /// Not in the ported source: refuses a mapping that fails
+    /// [`SegmentMapping::check_physical_range`] once the zeroed ones are normalized.
+    pub fn new(mut mappings: Vec<SegmentMapping>) -> Result<Self, IndexError> {
+        // Lower layers never lend physical space to a writable upper. Legacy
+        // zero offsets are arbitrary placeholders; normalize before lookup or
+        // merge can interpret them as backed zeros. This constructor is also
+        // used when loading a premerged index artifact. RW replay must not do
+        // this, since it must preserve backed-zero offsets across reopen.
+        for mapping in &mut mappings {
+            if mapping.zeroed {
+                mapping.moffset = NO_PHYSICAL_OFFSET;
+            }
+            mapping.check_physical_range()?;
+        }
+        Ok(Self { mappings })
+    }
+
+    /// Known quirk, kept from upstream: the tag is the position in `indexes` cut to
+    /// its low 8 bits, so with more than 256 indexes two layers share a tag.
+    pub fn merge(indexes: &[&ReadOnlyIndex]) -> Self {
+        let mut mi = MutableIndex::new();
+
+        for (i, idx) in indexes.iter().enumerate().rev() {
+            for m in &idx.mappings {
+                let mut m_new = *m;
+                // tag = 0 means the newest/top layer
+                // The smaller the tag is, the newer the data is
+                m_new.tag = i as u8;
+                mi.insert_checked(m_new);
+            }
+        }
+
+        // Every mapping came out of a `ReadOnlyIndex`: normalized and checked.
+        Self {
+            mappings: mi.dump(),
+        }
+    }
+
+    /// Stack `self`, a single layer, as the new top (tag 0) of `lower`, an
+    /// index already merged from its layers. This gives the same index as
+    /// merging every layer again, without loading the lower indexes: `merge`
+    /// inserts the layers from the bottom up, so inserting `lower` with its
+    /// tags shifted by one and then `self` repeats its final step.
+    ///
+    /// Fails when a lower tag has no room to shift, i.e. `lower` already holds
+    /// a mapping with tag `u8::MAX`.
+    pub fn stack_onto(&self, lower: &ReadOnlyIndex) -> Result<Self, IndexError> {
+        let mut mi = MutableIndex::new();
+        for m in &lower.mappings {
+            let mut m_new = *m;
+            let Some(tag) = m.tag.checked_add(1) else {
+                return Err(IndexError::LowerTagFull { tag: m.tag });
+            };
+            m_new.tag = tag;
+            mi.insert_checked(m_new);
+        }
+        for m in &self.mappings {
+            let mut m_new = *m;
+            m_new.tag = 0;
+            mi.insert_checked(m_new);
+        }
+        // As in `merge`: every mapping is normalized and checked.
+        Ok(Self {
+            mappings: mi.dump(),
+        })
+    }
+
+    pub fn mappings(&self) -> &[SegmentMapping] {
+        &self.mappings
+    }
+}
+
+impl LogIndex for ReadOnlyIndex {
+    fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
+        if query.length == 0 || self.mappings.is_empty() {
+            return 0;
+        }
+        let end_offset = query.end();
+
+        let idx = self.mappings.partition_point(|m| m.end() <= query.offset);
+
+        let start_len = dst.len();
+
+        for m in self.mappings.iter().skip(idx) {
+            if m.offset() >= end_offset {
+                break;
+            }
+
+            let mut mp = *m;
+            if mp.offset() < query.offset {
+                mp.forward_offset_to(query.offset);
+            }
+            if mp.end() > end_offset {
+                mp.backward_end_to(end_offset);
+            }
+
+            if mp.length() > 0 {
+                dst.push(mp);
+            }
+        }
+
+        dst.len() - start_len
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MutableIndex {
+    mappings: BTreeSet<SegmentMapping>,
+}
+
+impl MutableIndex {
+    pub fn new() -> Self {
+        Self {
+            mappings: BTreeSet::new(),
+        }
+    }
+
+    /// Not in the ported source: refuses a mapping that fails
+    /// [`SegmentMapping::check_physical_range`], and leaves the index as it was.
+    pub fn insert(&mut self, m: SegmentMapping) -> Result<(), IndexError> {
+        m.check_physical_range()?;
+        self.insert_checked(m);
+        Ok(())
+    }
+
+    /// `insert` without the check, for a mapping that an index has checked before.
+    fn insert_checked(&mut self, m: SegmentMapping) {
+        if m.length() == 0 {
+            return;
+        }
+
+        let mut to_remove = Vec::new();
+
+        let scan_end_key = SegmentMapping {
+            segment: Segment::new(m.end(), 0),
+            moffset: 0,
+            zeroed: false,
+            tag: 0,
+        };
+
+        for other in self.mappings.range(..scan_end_key).rev() {
+            if other.end() <= m.offset() {
+                break;
+            }
+            to_remove.push(*other);
+        }
+
+        for old in to_remove {
+            self.mappings.remove(&old);
+
+            if old.offset() < m.offset() {
+                // old overlay with m like:
+                // old: [============
+                // m  :      [=============]
+                let mut left = old;
+                left.backward_end_to(m.offset());
+                if left.length() > 0 {
+                    self.mappings.insert(left);
+                }
+            }
+
+            if old.end() > m.end() {
+                // old overlay with m like:
+                // old:          ==========]
+                // m  :      [=========]
+                let mut right = old;
+                right.forward_offset_to(m.end());
+                if right.length() > 0 {
+                    self.mappings.insert(right);
+                }
+            }
+        }
+
+        self.mappings.insert(m);
+    }
+
+    pub fn len(&self) -> usize {
+        self.mappings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mappings.is_empty()
+    }
+
+    pub fn dump(&self) -> Vec<SegmentMapping> {
+        self.mappings.iter().cloned().collect()
+    }
+}
+
+impl LogIndex for MutableIndex {
+    fn lookup(&self, query: Segment, dst: &mut Vec<SegmentMapping>) -> usize {
+        if query.length == 0 {
+            return 0;
+        }
+        let end_offset = query.end();
+        let start_len = dst.len();
+
+        let query_start_key = SegmentMapping::new(query.offset, 0, 0, false, 0);
+        if let Some(left) = self.mappings.range(..query_start_key).next_back()
+            && left.end() > query.offset
+        {
+            let mut mp = *left;
+            if mp.offset() < query.offset {
+                mp.forward_offset_to(query.offset);
+            }
+            if mp.end() > end_offset {
+                mp.backward_end_to(end_offset);
+            }
+            if mp.length() > 0 {
+                dst.push(mp);
+            }
+        }
+
+        let scan_end_key = SegmentMapping::new(end_offset, 0, 0, false, 0);
+        for m in self.mappings.range(query_start_key..scan_end_key) {
+            let mut mp = *m;
+            // Here mp.offset >= query.offset, so the front needs no clipping.
+            if mp.end() > end_offset {
+                mp.backward_end_to(end_offset);
+            }
+            if mp.length() > 0 {
+                dst.push(mp);
+            }
+        }
+
+        dst.len() - start_len
+    }
 }
 
 #[cfg(test)]
