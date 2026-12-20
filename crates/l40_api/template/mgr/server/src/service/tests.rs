@@ -13,6 +13,7 @@ mod export;
 mod lookup_rpc;
 mod manifest_write;
 mod partitions;
+mod policy_read;
 mod register_race;
 mod schema_guards;
 

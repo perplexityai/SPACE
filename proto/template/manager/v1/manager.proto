@@ -51,6 +51,12 @@ service TemplateManager {
   // Get template build metadata, resolve tag/hash, match snapshot.
   rpc GetTemplate(GetTemplateRequest) returns (GetTemplateResponse);
 
+  // Read a template's network policy from its settings, without resolving or
+  // pulling a build. NOT_FOUND when this template-manager holds no settings
+  // for the template, which GetTemplate seeds when it pulls a build. A server
+  // that predates it answers Unimplemented.
+  rpc GetTemplateNetworkPolicy(GetTemplateNetworkPolicyRequest) returns (GetTemplateNetworkPolicyResponse);
+
   // Delete a specific build (refuses if referenced by sandboxes/pools).
   // Refuses with a retryable ABORTED while a pull, import, registration,
   // compression, delete or startup check holds the digest; pulls, imports
@@ -289,6 +295,17 @@ message GetTemplateResponse {
   // checks. A caller that needs them treats an answer without it, such as one
   // from a template-manager that predates cached_only, as no answer.
   bool cached_only = 21;
+}
+
+message GetTemplateNetworkPolicyRequest {
+  string template = 1;
+}
+
+// The policy, generation and authority GetTemplate answers with.
+message GetTemplateNetworkPolicyResponse {
+  space.net.policy.v1.NetworkPolicyV1 network_policy = 1;
+  uint64 network_policy_generation = 2;
+  space.net.policy.v1.PolicyAuthority network_policy_authority = 3;
 }
 
 message UpdateTemplateSettingsRequest {
