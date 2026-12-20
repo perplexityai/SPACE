@@ -45,12 +45,66 @@ jobs:
     permissions:
       contents: read
 
-  bazel_guest_kernel:
+  # One graph walk on a standard runner. Never use the union for either lane.
+  diff-gate:
+    name: Bazel diff gate
     if: github.repository == 'perplexityai/SPACE'
+    env:
+      # Weakened Safeguards Are Justified: PRs including forks only get read-only cache access.
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      guest: ${{ steps.selection.outputs.guest }}
+      artifacts: ${{ steps.selection.outputs.artifacts }}
+      probe: ${{ steps.selection.outputs.probe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            guest=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+            probe=//bazel:image_exec_test
+            artifacts=//bazel:main_ci_artifacts,//bazel:main_ci_artifact_tests,//bazel:main_ci_artifact_parity_test,//bazel:main_ci_image_parity,//bazel:image_exec_test
+      - id: selection
+        env:
+          DECISIONS: ${{ steps.gate.outputs.groups_json }}
+        run: |
+          # Only an explicit string "false" certifies a skip. Missing, malformed
+          # or unexpected output leaves the corresponding work enabled.
+          jq -rs '
+            (if length == 1 and (.[0] | type) == "object" then .[0] else {} end) as $groups |
+            ("guest", "artifacts", "probe") as $name |
+            "\($name)=\($groups[$name] != "false")"
+          ' <<< "$DECISIONS" >> "$GITHUB_OUTPUT" || echo "::warning::Invalid gate output; running all groups"
+
+  bazel_guest_kernel:
+    needs: diff-gate
+    if: >-
+      ${{ !cancelled() && github.repository == 'perplexityai/SPACE' &&
+          (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.guest != 'false') }}
     uses: ./.github/workflows/bazel-guest-kernel-ci.yml
     permissions:
       contents: read
       packages: read
+
+  # Call even on a negative: the reusable job reports a skipped check rather
+  # than leaving a required context pending. Still outside space-pull-ci.
+  bazel_main_artifacts:
+    needs: diff-gate
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
+    uses: ./.github/workflows/bazel-main-artifacts-ci.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      skip_artifacts: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.artifacts == 'false' }}
+      skip_probe: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.probe == 'false' }}
 
   # The gateway's traffic suites run via Bazel, on a host runner.
   bazel_gateway_traffic:
@@ -181,18 +235,24 @@ jobs:
       - bazel_rust_static
       - rust_static
       - bazel_dependency_vetting
+      - diff-gate
       - bazel_guest_kernel
       - bazel_gateway_traffic
       - common
       - kind_paths
       - kind_smoke
+    env:
+      # Normalize only a certified guest skip, for both the check and the record.
+      BAZEL_GUEST_KERNEL_RESULT: >-
+        ${{ needs.bazel_guest_kernel.result == 'skipped' &&
+            needs.diff-gate.result == 'success' && needs.diff-gate.outputs.guest == 'false' &&
+            'success' || needs.bazel_guest_kernel.result }}
     steps:
       - name: Require every pull-request check
         env:
           BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
           RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
-          BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           COMMON_RESULT: ${{ needs.common.result }}
           KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
@@ -288,7 +348,7 @@ jobs:
         if: >-
           needs.kind_paths.outputs.record != '' &&
           needs.bazel_rust_static.result == 'success' && needs.rust_static.result == 'success' &&
-          needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
+          needs.bazel_dependency_vetting.result == 'success' && env.BAZEL_GUEST_KERNEL_RESULT == 'success' &&
           needs.common.result == 'success'
         env:
           RECORD: ${{ needs.kind_paths.outputs.record }}
@@ -298,7 +358,7 @@ jobs:
         if: >-
           needs.kind_paths.outputs.record != '' &&
           needs.bazel_rust_static.result == 'success' && needs.rust_static.result == 'success' &&
-          needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
+          needs.bazel_dependency_vetting.result == 'success' && env.BAZEL_GUEST_KERNEL_RESULT == 'success' &&
           needs.common.result == 'success'
         continue-on-error: true
         # This job made no network call before; a stalled upload must not
