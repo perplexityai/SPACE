@@ -1279,6 +1279,7 @@ impl ClusterApi for ClusterApiService {
             data_plane_sessions::resolve_session_route(
                 budget,
                 self.ingress_activation.as_deref(),
+                self.session_route_started_recovery.as_deref(),
                 &self.db,
                 self.route_ed25519_authority.as_deref(),
                 refresh_authority,

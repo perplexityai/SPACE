@@ -210,3 +210,52 @@ pub fn runtime_provisioning_recipe_environments(environments: usize, catalog: Re
         &[tag("catalog", catalog)],
     );
 }
+
+metric_vocabulary!(
+    /// What a session route waiting on a `started` sandbox with no node did
+    /// about asking the lifecycle owner for its started recovery, behind
+    /// `SPACE_SESSION_ROUTE_STARTED_RECOVERY_ENABLED`. One value per resolve
+    /// that saw such a row; the owner's own
+    /// `internal_api.ingress.started_recovery.decision` says what it did with
+    /// a request.
+    SessionRouteStartedRecoveryRequest {
+        /// Asked, and the owner answered.
+        Sent => "sent",
+        /// Asked, and the request failed; the route keeps polling and asks
+        /// again after its backoff.
+        SendFailed => "send_failed",
+        /// A request for the sandbox from this process was in flight.
+        Coalesced => "coalesced",
+        /// The sandbox's last request is still inside its backoff.
+        BackedOff => "backed_off",
+        /// The session is revoked or its token expired, so it may not cause
+        /// recovery.
+        SessionInactive => "session_inactive",
+        /// This process already paces as many sandboxes as it keeps.
+        Untracked => "untracked",
+    }
+);
+
+pub fn session_route_started_recovery_request(outcome: SessionRouteStartedRecoveryRequest) {
+    counter(
+        "internal_api.session_route.started_recovery.request",
+        1,
+        &[tag("outcome", outcome)],
+    );
+}
+
+/// A session route this process had asked started recovery for resolved:
+/// one count, and the time from that process's first request to the
+/// resolve.
+pub fn session_route_started_recovery_restored(elapsed: std::time::Duration) {
+    counter(
+        "internal_api.session_route.started_recovery.restored",
+        1,
+        &[],
+    );
+    distribution(
+        "internal_api.session_route.started_recovery.restore_ms",
+        elapsed.as_secs_f64() * 1000.0,
+        &[],
+    );
+}
