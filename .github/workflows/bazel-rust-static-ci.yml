@@ -135,6 +135,37 @@ jobs:
             "filter(\"^//\", kind(\"^source file$\", deps(labels(srcs, ${prod_rust}) union labels(compile_data, ${prod_rust}) union labels(data, ${prod_build_scripts}))))" \
             | sed -E 's|^//([^:]*):|\1/|; s|^/||' >"${kind_inputs}"
           python3 -I ci/scripts/check-kind-exclusions.py --file-list "${kind_inputs}" ci/kind-*-paths.txt
+      # This job is the Cargo registry cache's only reader and, on main, its
+      # only writer (ci/scripts/package-cache.py); Main CI's
+      # rust_cache_cleanup deletes the copies a save supersedes.
+      - name: Report the Cargo registry
+        id: report-cargo-registry
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_KEY: ${{ steps.cargo-cache-keys.outputs.cargo-key }}
+          CARGO_MATCHED_KEY: ${{ steps.restore-cargo-registry.outputs.cache-matched-key }}
+        run: >-
+          python3 -I ci/scripts/package-cache.py report cargo "${RUNNER_TEMP}/cargo-home/registry"
+          --decide "${CARGO_KEY}" --matched-key "${CARGO_MATCHED_KEY}"
+      # The registry only saves the next run's downloads: Clippy has already
+      # passed when this runs. A trim that fails (a damaged archive, a full
+      # disk) skips the upload rather than failing main's required check;
+      # the next main run saves a copy instead.
+      - name: Trim the Cargo registry for upload
+        id: trim-cargo-registry
+        if: >-
+          ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.report-cargo-registry.outputs.cargo-save == 'true' }}
+        continue-on-error: true
+        run: python3 -I ci/scripts/package-cache.py trim cargo "${RUNNER_TEMP}/cargo-home/registry" Cargo.lock
+      - name: Save the Cargo registry
+        if: steps.trim-cargo-registry.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-home/registry/cache
+            ${{ runner.temp }}/cargo-home/registry/index
+          key: ${{ steps.cargo-cache-keys.outputs.cargo-key }}
       - name: Locate pinned Lefthook
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash

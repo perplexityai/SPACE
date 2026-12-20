@@ -106,7 +106,7 @@ assert_needed true go .github/workflows/pull-ci.yml
 assert_needed true go ci/scripts/run-shim-checks.sh
 assert_needed true go rust-toolchain.toml
 assert_needed true go docker/build-btrfs-progs.sh
-assert_needed true console .github/workflows/common-ci.yml
+assert_needed true console .github/workflows/main-ci.yml
 
 # The change is tree to tree: a later console-only commit does not hide an
 # earlier Rust one.

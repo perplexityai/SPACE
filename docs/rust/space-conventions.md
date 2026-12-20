@@ -460,9 +460,14 @@ faster and delete its entry; never raise a ceiling.
 
 ## Privileged tests and the CI host
 
-The GitHub Rust test job runs the whole workspace, ignored tests included
-(`ci/scripts/run-rust-checks.sh`), in two containers on one runner
-(`.github/workflows/common-ci.yml`). Everything outside the nextest test group
+`ci/scripts/run-rust-checks.sh` runs the whole workspace, ignored tests
+included, in two containers on one runner. In GitHub CI the Bazel lanes run
+these tests except the targets tagged `external`, which `test:ci`'s tag filter
+in `.bazelrc` leaves out, and the ignored tests that need the network:
+`//bazel:suite_parity_test` keeps `bazel/rust_suites.bzl` in
+step with the group below, whose targets run as root on Firecracker RBE or,
+for the btrfs ones, in `.github/workflows/bazel-host-tests-ci.yml`. In the
+script, everything outside the nextest test group
 `privileged` (`.config/nextest.toml`) runs as an unprivileged user with no
 capabilities, no Docker socket and no host network; the runner starts its
 Postgres and Redis. The group then runs from the same build as root in a
@@ -489,8 +494,11 @@ A test of what an unprivileged caller is refused has the opposite need, since
 root bypasses permission checks: call
 `pplx_space_test_env::unprivileged_or_skip(...)` and return when it returns
 false, so a root run prints a SKIPPED line instead of passing silently. The
-unprivileged CI step refuses to run as root, so these tests run there.
-Both CI steps keep `/tmp` on a tmpfs, which buffers O_DIRECT without
+script's unprivileged step refuses to run as root, so these tests run there.
+The Bazel lanes run a privileged target as root, where such a test prints
+SKIPPED, and also run its `nonroot_<name>` companion as a non-root user over
+the tests outside the group, where it runs.
+Both of the script's steps keep `/tmp` on a tmpfs, which buffers O_DIRECT without
 checking alignment. A test whose meaning depends on the filesystem enforcing
 O_DIRECT takes its directory from `pplx_space_test_env::disk_tempdir()`,
 which CI points at the workspace disk through `SPACE_TEST_DISK_TMPDIR`.

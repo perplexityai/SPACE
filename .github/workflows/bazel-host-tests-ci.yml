@@ -1,18 +1,17 @@
 name: Bazel Host Tests CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  merge_group:
-    types: [checks_requested]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A literal prefix: under workflow_call, github.workflow is the caller's name.
+# The event is in the group so that a manual run never queues behind, or
+# displaces, the call a required check is waiting on for the same commit.
 concurrency:
-  group: bazel-host-tests-ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-host-tests-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -26,6 +25,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
+      run_ext4: ${{ fromJSON(steps.gate.outputs.groups_json).run_ext4 }}
+      run_publish: ${{ fromJSON(steps.gate.outputs.groups_json).run_publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,18 +38,20 @@ jobs:
           mode: gate
           groups: |
             run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
+            run_ext4=//templates/firecracker/seed:test_ext4_population,//bazel:run_privileged_test
+            run_publish=//ci/scripts:test_guest_kernel_publish
 
   privileged-btrfs-rust:
-    name: Bazel shadow privileged btrfs Rust tests
+    name: Bazel privileged btrfs Rust tests
     needs: [diff-gate]
     if: >-
       !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false')
+      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false' ||
+       needs.diff-gate.outputs.run_ext4 != 'false' || needs.diff-gate.outputs.run_publish != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # host-local btrfs privileged Rust test parity; non-btrfs privileged tests
-    # run on BuildBuddy Firecracker RBE in `.github/workflows/bazel-ci.yml`.
+    # Non-btrfs privileged tests run on BuildBuddy Firecracker RBE in
+    # `.github/workflows/bazel-ci.yml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,6 +60,7 @@ jobs:
         with:
           repo-cache: "false"
       - name: Install privileged btrfs test host dependencies
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -75,6 +79,7 @@ jobs:
             echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
           fi
       - name: Run privileged btrfs Rust tests
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false'
         shell: bash
         env:
           SPACE_CI_REQUIRE_TEST_PRIVILEGE: "1"
@@ -108,6 +113,37 @@ jobs:
                 --run_under=//bazel:run_privileged_test \
                 --test_output=errors \
                 //bazel:privileged_btrfs_rust_tests
+      - name: Test seed ext4 population
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_ext4 != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v setfattr >/dev/null || ! command -v setfacl >/dev/null \
+            || ! command -v setcap >/dev/null || ! command -v mkfs.ext4 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends acl attr libcap2-bin e2fsprogs
+          fi
+          mkdir -p bazel-profiles
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci --profile=bazel-profiles/privileged-ext4.profile.gz \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters=privileged-ext4 --run_under=//bazel:run_privileged_test \
+            --test_output=errors //templates/firecracker/seed:test_ext4_population
+      # The guest kernel publisher's test checks the AWS CLI and curl it signs
+      # uploads with, so it runs here on the host, with the runner's own
+      # tools, rather than on RBE (it is tagged external, local and
+      # no-remote).
+      - name: Test the guest kernel publisher
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_publish != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci --profile=bazel-profiles/guest-kernel-publish.profile.gz \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters=external --test_output=all \
+            //ci/scripts:test_guest_kernel_publish
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -28,16 +28,21 @@ jobs:
     permissions:
       contents: read
 
-  # Native windows-2025 guest checks; Linux static checks moved to bazel_rust_static.
-  rust_static:
+  # Bazel build and test of //..., lint and migration guards, and the
+  # Windows guest tests on a native windows-2025 runner.
+  bazel_ci:
     if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/rust-static-ci.yml
+    uses: ./.github/workflows/bazel-ci.yml
+    permissions:
+      actions: read
+      contents: read
+
+  # The privileged btrfs Rust tests, on a host runner.
+  bazel_host_tests:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-host-tests-ci.yml
     permissions:
       contents: read
-    # Each check skips when the change touches nothing it reads
-    # (ci/check-scopes/README.md).
-    with:
-      scope_base: ${{ github.event.pull_request.base.sha }}
 
   bazel_dependency_vetting:
     if: github.repository == 'perplexityai/SPACE'
@@ -58,17 +63,6 @@ jobs:
     uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
     permissions:
       contents: read
-
-  # Reads the CI image from this repository's GHCR package; see ci/scripts/ci-image.sh.
-  common:
-    if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/common-ci.yml
-    permissions:
-      contents: read
-      packages: read
-    with:
-      base_sha: ${{ github.event.pull_request.base.sha }}
-      scope_base: ${{ github.event.pull_request.base.sha }}
 
   # Without the kind-smoke label, the Kind smoke runs only when the PR changes
   # a path it exercises (ci/kind-pull-paths.txt, ci/kind-placement-paths.txt).
@@ -179,22 +173,22 @@ jobs:
       actions: read
     needs:
       - bazel_rust_static
-      - rust_static
+      - bazel_ci
+      - bazel_host_tests
       - bazel_dependency_vetting
       - bazel_guest_kernel
       - bazel_gateway_traffic
-      - common
       - kind_paths
       - kind_smoke
     steps:
       - name: Require every pull-request check
         env:
           BAZEL_RUST_STATIC_RESULT: ${{ needs.bazel_rust_static.result }}
-          RUST_STATIC_RESULT: ${{ needs.rust_static.result }}
+          BAZEL_CI_RESULT: ${{ needs.bazel_ci.result }}
+          BAZEL_HOST_TESTS_RESULT: ${{ needs.bazel_host_tests.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
-          COMMON_RESULT: ${{ needs.common.result }}
           KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
           KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
           KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
@@ -217,18 +211,18 @@ jobs:
           cancelled_any=false
           failed_any=false
           all_top_cancelled=true
-          for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
+          for result in "${BAZEL_RUST_STATIC_RESULT}" "${BAZEL_CI_RESULT}" \
+            "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
-            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
-            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}"; do
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" "${KIND_PATHS_RESULT}"; do
             if [ "${result}" != cancelled ]; then
               all_top_cancelled=false
             fi
           done
-          for result in "${BAZEL_RUST_STATIC_RESULT}" "${RUST_STATIC_RESULT}" \
+          for result in "${BAZEL_RUST_STATIC_RESULT}" "${BAZEL_CI_RESULT}" \
+            "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" "${BAZEL_GUEST_KERNEL_RESULT}" \
-            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
-            "${COMMON_RESULT}" "${KIND_PATHS_RESULT}" "${KIND_SMOKE_RESULT}"; do
+            "${BAZEL_GATEWAY_TRAFFIC_RESULT}" "${KIND_PATHS_RESULT}" "${KIND_SMOKE_RESULT}"; do
             case "${result}" in
               cancelled) cancelled_any=true ;;
               success|skipped) ;;
@@ -261,11 +255,11 @@ jobs:
             fi
           fi
           test "${BAZEL_RUST_STATIC_RESULT}" = success
-          test "${RUST_STATIC_RESULT}" = success
+          test "${BAZEL_CI_RESULT}" = success
+          test "${BAZEL_HOST_TESTS_RESULT}" = success
           test "${BAZEL_DEPENDENCY_VETTING_RESULT}" = success
           test "${BAZEL_GUEST_KERNEL_RESULT}" = success
           test "${BAZEL_GATEWAY_TRAFFIC_RESULT}" = success
-          test "${COMMON_RESULT}" = success
           # An unknown selection fails rather than skipping Kind.
           test "${KIND_PATHS_RESULT}" = success
           case "${KIND_NEEDED}" in
@@ -287,9 +281,10 @@ jobs:
         # the gate above.
         if: >-
           needs.kind_paths.outputs.record != '' &&
-          needs.bazel_rust_static.result == 'success' && needs.rust_static.result == 'success' &&
+          needs.bazel_rust_static.result == 'success' && needs.bazel_ci.result == 'success' &&
+          needs.bazel_host_tests.result == 'success' &&
           needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
-          needs.common.result == 'success'
+          needs.bazel_gateway_traffic.result == 'success'
         env:
           RECORD: ${{ needs.kind_paths.outputs.record }}
         run: printf '%s\n' "${RECORD}" >"${RUNNER_TEMP}/pull-ci-passed.txt"
@@ -297,9 +292,10 @@ jobs:
       - name: Publish the record
         if: >-
           needs.kind_paths.outputs.record != '' &&
-          needs.bazel_rust_static.result == 'success' && needs.rust_static.result == 'success' &&
+          needs.bazel_rust_static.result == 'success' && needs.bazel_ci.result == 'success' &&
+          needs.bazel_host_tests.result == 'success' &&
           needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
-          needs.common.result == 'success'
+          needs.bazel_gateway_traffic.result == 'success'
         continue-on-error: true
         # This job made no network call before; a stalled upload must not
         # hold the required check.

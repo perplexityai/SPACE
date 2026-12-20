@@ -175,7 +175,7 @@ windows_guest_genrule(
 )
 
 # ---------------------------------------------------------------------------
-# Gateway traffic runner & wiring verification (`common-ci.yml` Gateway traffic)
+# Gateway traffic runner & wiring verification (`bazel-gateway-traffic-ci.yml`)
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -297,7 +297,10 @@ test_suite(
 sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
-    visibility = ["//crates:__subpackages__"],
+    visibility = [
+        "//crates:__subpackages__",
+        "//templates/firecracker/seed:__pkg__",
+    ],
 )
 
 _PARITY_CARGO_TOMLS = sorted({
@@ -373,7 +376,7 @@ py_test(
 )
 
 # ---------------------------------------------------------------------------
-# Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
+# Rust dependency vetting (`bazel-dependency-vetting-ci.yml`)
 # ---------------------------------------------------------------------------
 
 # Build setting aliases for backward compatibility; canonical targets live in
@@ -597,7 +600,7 @@ filegroup(
 )
 
 # ---------------------------------------------------------------------------
-# Repository structure check (`rust-static-ci.yml` archcheck parity)
+# Repository structure check (archcheck, `bazel-rust-static-ci.yml`)
 # ---------------------------------------------------------------------------
 
 sh_binary(
