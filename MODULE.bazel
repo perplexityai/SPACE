@@ -721,6 +721,10 @@ apt.install(
         "noble-security",
     ],
 )
+apt.package_template(
+    dependency_sets = ["worker_noble_apt"],
+    template_file = "//bazel/worker:package.BUILD.tmpl",
+)
 use_repo(apt, "worker_noble_apt")
 
 # Hermetic Firecracker seed rootfs packages (Ubuntu 26.04 resolute) via

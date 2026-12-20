@@ -1,0 +1,20 @@
+# Keep rules_distroless's data targets unchanged. Its dpkg_status rule asks
+# only the requested packages for controls, so include the same dependencies
+# here that the worker installs from each package's data filegroup.
+alias(
+    name = "data",
+    actual = {data_targets},
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "control",
+    srcs = [{control_targets}] + [dep.removesuffix(":data") + ":control" for dep in {deps}],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "{target_name}",
+    srcs = {deps} + [":data"],
+    visibility = ["//visibility:public"],
+)

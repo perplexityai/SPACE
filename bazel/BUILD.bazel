@@ -9,7 +9,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_import.bzl", "java_import")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
@@ -91,6 +91,25 @@ py_binary(
     name = "guest_update_catalog",
     srcs = ["guest_update_catalog.py"],
     visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "oci_image_reader",
+    srcs = ["verify_oci_image.py"],
+    # The CLI already precompiles this source in the same package.
+    precompile = "disabled",
+    visibility = ["//bazel/worker:__pkg__"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_binary(
+    name = "merge_dpkg_status",
+    srcs = ["merge_dpkg_status.py"],
+    visibility = [
+        "//bazel/worker:__pkg__",
+        "//docker:__pkg__",
+    ],
+    deps = [":oci_image_reader"],
 )
 
 py_binary(
@@ -696,6 +715,7 @@ test_suite(
         ":main_ci_image_differences_test",
         ":main_ci_image_parity_unit_test",
         "//bazel/seed:seed_rootfs_image_test",
+        "//bazel/worker:worker_status_test",
         "//docker:worker_runtime_base_test",
         "//shim:shim_elf_test",
     ],

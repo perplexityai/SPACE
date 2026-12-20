@@ -74,7 +74,7 @@ differences:
     kind: "package"
     path: "*"
     status: open
-    reason: "Legacy installs the Ubuntu package set with apt at build time; Bazel's pinned package set differs in members and versions."
+    reason: "Legacy installs Ubuntu packages with apt at build time; the worker pins a snapshot with different package versions."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
     kind: "content"
     path: "/etc/ssl/certs/ca-certificates.crt"
@@ -179,7 +179,7 @@ differences:
     kind: ["content", "missing", "extra", "link"]
     path: "/{usr/{bin,lib,libexec,local/sbin,local/share,sbin,share},etc,var,run}/**"
     status: open
-    reason: "Legacy installs the Ubuntu package set with apt at build time; Bazel's pinned package set differs in versions, members and dpkg state."
+    reason: "Legacy apt runs package installation scripts; the worker layers pinned deb payloads with different versions and dpkg state."
   - image: ["worker"]
     kind: "content"
     path: "/usr/local/aws-cli/v2/2.27.41/dist/awscli/data/metadata.json"
