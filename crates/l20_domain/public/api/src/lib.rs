@@ -24,6 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 #[cfg(any(feature = "schema", feature = "serde"))]
 mod command;
 pub mod limits;
+pub mod mounts;
 pub mod routes;
 mod sandbox;
 #[cfg(feature = "schema")]
