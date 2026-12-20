@@ -11,16 +11,12 @@ space_rust_library(
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
         "//crates/l40_api/grpc/server:lib": "pplx_space_grpc_server",
     },
-    # Image context is narrower than the generated workspace union.
-    # keep
-    crate_features = select({
-        "//bazel/core:guest_context": ["default"],
-        "//conditions:default": [
-            "datadog",
-            "default",
-            "otel",
-        ],
-    }),
+    context_crate_features = {"//bazel/core:guest_context": ["default"]},
+    crate_features = [
+        "datadog",
+        "default",
+        "otel",
+    ],
     crate_name = "pplx_space_service_host",
     crate_root = "src/lib.rs",
     edition = "2024",

@@ -1,5 +1,5 @@
 load("//bazel:oci.bzl", "image_rust_input")
-load("//bazel:rust_graph.bzl", "rust_normal_graph")
+load("//bazel:rust_graph.bzl", "rust_graph_test", "rust_normal_graph")
 
 # Feed the installed binaries, update catalog and seed from the same pair.
 image_rust_input(
@@ -58,5 +58,10 @@ rust_normal_graph(
         ":spaced",
         ":spaced-svc",
     ],
+)
+
+rust_graph_test(
+    name = "guest_graph_test",
+    graph = ":guest_graph",
     visibility = ["//bazel:__pkg__"],
 )

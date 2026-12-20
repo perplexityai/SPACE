@@ -24,9 +24,6 @@ image_rust_input = rule(
     attrs = {
         "context": attr.string(mandatory = True),
         "deps": attr.label_list(cfg = _rust_context, mandatory = True),
-        "_allowlist_function_transition": attr.label(
-            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
-        ),
     },
 )
 

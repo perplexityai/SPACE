@@ -1,7 +1,21 @@
 """Extract configured Rust dependency and feature facts, without compiling the roots."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
+
+def rust_graph_test(name, graph, visibility = None):
+    """Checks a configured Rust graph using its embedded constraints."""
+    py_test(
+        name = name,
+        size = "small",
+        srcs = ["//bazel:rust_graph_test.py"],
+        args = ["$(rlocationpath %s)" % graph],
+        data = [graph],
+        main = "//bazel:rust_graph_test.py",
+        visibility = visibility,
+        deps = ["@rules_python//python/runfiles"],
+    )
 
 # Check the release feature closure without stamping the lint build.
 # buildifier: disable=unused-variable
