@@ -42,9 +42,9 @@ jobs:
           # rustfmt/clippy aspects; skipping them avoids loading @rules_itest,
           # Go/nogo, and compiling gazelle go_repository_tools on Rust lint lanes.
           bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rustfmt-build.profile.gz --config=ci --config=rustfmt \
-            --build_tag_filters=-itest-wrapper //crates/... //scripts:env_contract_generator
-          bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-format-test.profile.gz --config=ci --build_tests_only --test_tag_filters=rust-error-policy,env-contract --test_output=errors \
-            //crates/... //scripts/... //shim:env_contract_generated_test
+            --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator
+          bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-format-test.profile.gz --config=ci --build_tests_only --test_tag_filters=rust-error-policy,env-contract,rust-format --test_output=errors \
+            //crates/... //fuzz/... //scripts/... //shim:env_contract_generated_test
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -82,7 +82,7 @@ jobs:
           # Go/nogo, and compiling gazelle go_repository_tools on Rust lint lanes.
           bazel build "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/rust-clippy-build.profile.gz --config=ci --config=clippy \
             --build_tag_filters=-itest-wrapper \
-            //crates/... //scripts:env_contract_generator \
+            //crates/... //fuzz/... //scripts:env_contract_generator \
             //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
             --test_tag_filters= --test_output=errors \

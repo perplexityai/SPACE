@@ -42,6 +42,7 @@ exports_files([
     "pytest_main.py",
     "requirements_test.txt",
     "rust_suites.bzl",
+    "rustfmt_check_test.sh",
     "verify_kind_artifacts.py",
     "verify_oci_image.py",
     "verify_suite_parity.py",
