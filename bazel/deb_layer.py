@@ -27,6 +27,7 @@ from pathlib import Path
 
 try:
     from verify_oci_image import (
+        FsEntry,
         _resolve_parent_path,
         load_oci_image,
         normalize_path,
@@ -35,6 +36,7 @@ try:
     )
 except ImportError:  # pragma: no cover - standalone pytest from the repo root
     from bazel.verify_oci_image import (
+        FsEntry,
         _resolve_parent_path,
         load_oci_image,
         normalize_path,
@@ -45,6 +47,13 @@ except ImportError:  # pragma: no cover - standalone pytest from the repo root
 _DPKG_CFG_DIR = "/etc/dpkg/dpkg.cfg.d/"
 _DPKG_CFG = "/etc/dpkg/dpkg.cfg"
 _DPKG_STATUS = "/var/lib/dpkg/status"
+_KINDS = {
+    tarfile.DIRTYPE: "dir",
+    tarfile.SYMTYPE: "symlink",
+    tarfile.CHRTYPE: "chr",
+    tarfile.BLKTYPE: "blk",
+    tarfile.FIFOTYPE: "fifo",
+}
 
 
 def parse_paragraphs(text: str) -> list[dict[str, str]]:
@@ -94,7 +103,9 @@ def compare_versions(a: str, b: str) -> int:
     """Compare two Debian versions like `dpkg --compare-versions`."""
 
     def split(v: str) -> tuple[int, str, str]:
-        epoch, _, rest = v.rpartition(":") if ":" in v else ("0", "", v)
+        # Like lib/dpkg/parsehelp.c: the epoch ends at the first colon and
+        # the revision starts after the last hyphen.
+        epoch, _, rest = v.partition(":") if ":" in v else ("0", "", v)
         upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
         return int(epoch), upstream, revision
 
@@ -109,40 +120,61 @@ _OPS = {
     ">=": lambda c: c >= 0,
     ">>": lambda c: c > 0,
 }
+_NATIVE_ARCH = "amd64"
+
+
+def _arch_satisfied(
+    arch: str, multi_arch: str, dep_arch: str | None, depender_arch: str
+) -> bool:
+    """lib/dpkg/depcon.c deparchsatisfied, for one native architecture."""
+    if dep_arch is None and multi_arch == "foreign":
+        return True
+    if dep_arch == "any":
+        if multi_arch == "allowed":
+            return True
+    elif dep_arch is None:
+        dep_arch = depender_arch
+    native = {"all": _NATIVE_ARCH, "": _NATIVE_ARCH}
+    return native.get(dep_arch, dep_arch) == native.get(arch, arch)
 
 
 def unmet_dependencies(
-    installed: dict[str, str], packages: list[dict[str, str]]
+    installed: list[dict[str, str]], packages: list[dict[str, str]]
 ) -> list[str]:
-    """Return the Depends/Pre-Depends of `packages` that nothing provides."""
-    versions = dict(installed)
-    provides: dict[str, list[str | None]] = {}
-    for fields in packages:
-        versions[fields["Package"]] = fields["Version"]
-    for fields in packages:
+    """Return the Depends/Pre-Depends of `packages` that nothing provides.
+
+    `installed` holds the base's installed status paragraphs. Each candidate,
+    real or virtual, is (version or None, Architecture, Multi-Arch).
+    """
+    candidates: dict[str, list[tuple[str | None, str, str]]] = {}
+    for fields in [*installed, *packages]:
+        arch, multi_arch = fields.get("Architecture", ""), fields.get("Multi-Arch", "")
+        candidates.setdefault(fields["Package"], []).append(
+            (fields["Version"], arch, multi_arch)
+        )
         for item in filter(None, fields.get("Provides", "").split(",")):
             m = re.fullmatch(r"\s*([^\s(]+)\s*(?:\(\s*=\s*([^)\s]+)\s*\))?\s*", item)
-            provides.setdefault(m.group(1), []).append(m.group(2))
+            candidates.setdefault(m.group(1), []).append((m.group(2), arch, multi_arch))
     unmet = []
     for fields in packages:
+        depender_arch = fields.get("Architecture", "")
         relations = ", ".join(
             filter(None, (fields.get("Pre-Depends"), fields.get("Depends")))
         )
         for group in filter(None, (g.strip() for g in relations.split(","))):
             for alternative in group.split("|"):
                 m = re.fullmatch(
-                    r"\s*([^\s:(]+)(?::\S+)?\s*(?:\(\s*(<<|<=|=|>=|>>)\s*([^)\s]+)\s*\))?\s*",
+                    r"\s*([^\s:(]+)(?::(\S+))?\s*(?:\(\s*(<<|<=|=|>=|>>)\s*([^)\s]+)\s*\))?\s*",
                     alternative,
                 )
-                name, op, version = m.groups()
-                if name in versions and (
-                    op is None or _OPS[op](compare_versions(versions[name], version))
-                ):
-                    break
+                name, dep_arch, op, version = m.groups()
                 if any(
-                    op is None
-                    or (v is not None and _OPS[op](compare_versions(v, version)))
-                    for v in provides.get(name, [])
+                    _arch_satisfied(arch, multi_arch, dep_arch, depender_arch)
+                    and (
+                        op is None
+                        or (v is not None and _OPS[op](compare_versions(v, version)))
+                    )
+                    for v, arch, multi_arch in candidates.get(name, [])
                 ):
                     break
             else:
@@ -217,19 +249,18 @@ def build_layer(
     _, layers = load_oci_image(base_oci_dir, "linux/amd64")
     entries = replay_layers(layers)
     status = parse_paragraphs(read_entry_bytes(entries[_DPKG_STATUS]).decode())
-    installed = {
-        f["Package"]: f["Version"]
-        for f in status
-        if f.get("Status", "").endswith(" installed")
-    }
+    installed = [f for f in status if f.get("Status", "").endswith(" installed")]
     controls = []
     for control_tar, _ in debs:
         with tarfile.open(control_tar) as tf:
             control = tf.extractfile("./control").read().decode()
         controls.append(parse_paragraphs(control)[0])
     listed = {c["Package"]: c["Version"] for c in controls}
+    installed_names = {f["Package"] for f in installed}
     errors = [
-        f"{name}: already installed in the base" for name in listed if name in installed
+        f"{name}: already installed in the base"
+        for name in listed
+        if name in installed_names
     ]
     errors += unmet_dependencies(installed, controls)
     if errors:
@@ -238,7 +269,9 @@ def build_layer(
         )
 
     rules = dpkg_filters(entries)
-    seen: set[str] = set()
+    # The base plus what this layer has written so far, so later members
+    # resolve through earlier symlinks and collide with earlier entries.
+    view = dict(entries)
     with tarfile.open(out, "w", format=tarfile.GNU_FORMAT) as dst:
         for _, data_tar in debs:
             with tarfile.open(data_tar) as src:
@@ -246,18 +279,24 @@ def build_layer(
                     path = normalize_path(member.name)
                     if path == "/" or filtered_out(path, member, rules):
                         continue
-                    path = _resolve_parent_path(entries, path)
-                    existing = entries.get(path)
-                    if member.isdir() and (
-                        path in seen
-                        or (
-                            existing is not None and existing.kind in ("dir", "symlink")
-                        )
+                    path = _resolve_parent_path(view, path)
+                    existing = view.get(path)
+                    if (
+                        member.isdir()
+                        and existing is not None
+                        and existing.kind in ("dir", "symlink")
                     ):
                         continue
-                    if path in seen or existing is not None:
+                    if existing is not None:
                         raise SystemExit(f"deb_layer: {path} is already provided")
-                    seen.add(path)
+                    view[path] = FsEntry(
+                        path,
+                        _KINDS.get(member.type, "file"),
+                        member.mode,
+                        member.uid,
+                        member.gid,
+                        member.linkname if member.issym() else "",
+                    )
                     info = tarfile.TarInfo(path.lstrip("/"))
                     info.type, info.mode, info.mtime = (
                         member.type,
@@ -268,7 +307,7 @@ def build_layer(
                     info.uname, info.gname = member.uname, member.gname
                     if member.islnk():
                         info.linkname = _resolve_parent_path(
-                            entries, normalize_path(member.linkname)
+                            view, normalize_path(member.linkname)
                         ).lstrip("/")
                     elif member.issym():
                         info.linkname = member.linkname
