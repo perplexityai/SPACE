@@ -164,20 +164,27 @@ class DebLayerTest(unittest.TestCase):
                     data=b"/etc/conf.cfg\n\nremove-on-upgrade /etc/old.conf  \n",
                 ),
                 _member("./postinst", mode=0o755, data=b"#!/bin/sh\n"),
+                # Linked scripts become regular files with the target's mode.
+                _member("./prerm", kind=tarfile.LNKTYPE, link="./postinst"),
+                _member("./postrm", kind=tarfile.SYMTYPE, link="postinst"),
             ],
         )
         status_out = self.root / "status.tar"
         deb_layer.build_layer(self.base, [self.libfoo, conf], self.out, status_out)
         info = "var/lib/dpkg/info/libconf:amd64."
         self.assertEqual(
-            _members(self.out)[-4:],
+            _members(self.out)[-6:],
             [
                 ("etc/conf.cfg", "", 0o644),
                 (info + "list", "", 0o644),
                 (info + "conffiles", "", 0o644),
                 (info + "postinst", "", 0o755),
+                (info + "prerm", "", 0o755),
+                (info + "postrm", "", 0o755),
             ],
         )
+        with tarfile.open(self.out) as tf:
+            self.assertEqual(tf.extractfile(info + "postrm").read(), b"#!/bin/sh\n")
         with tarfile.open(status_out) as tf:
             status = tf.extractfile("var/lib/dpkg/status").read().decode()
         md5 = "011134986548f3458aa3e7e2a7fceb8d"

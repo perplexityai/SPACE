@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import fnmatch
 import hashlib
 import io
@@ -335,6 +336,27 @@ def _add_bytes(dst: tarfile.TarFile, path: str, data: bytes, mode: int, mtime: i
     dst.addfile(info, io.BytesIO(data))
 
 
+def _control_member(tf: tarfile.TarFile, member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Return `member` with the mode and mtime of the file it links to.
+
+    dpkg-deb may store a maintainer script as a hardlink or symlink to another
+    control member. The info database holds each one as a regular file, so a
+    link is written with its target's contents (read through `extractfile`),
+    mode and mtime.
+    """
+    if not (member.islnk() or member.issym()):
+        return member
+    # tarfile resolves links the same way inside extractfile().
+    target = tf._find_link_target(member)
+    resolved = copy.copy(member)
+    resolved.type, resolved.mode, resolved.mtime = (
+        tarfile.REGTYPE,
+        target.mode,
+        target.mtime,
+    )
+    return resolved
+
+
 def build_layer(
     base_oci_dir: Path,
     debs: list[tuple[Path, Path]],
@@ -351,9 +373,9 @@ def build_layer(
             control = tf.extractfile("./control").read().decode()
             members.append(
                 [
-                    (m, tf.extractfile(m).read())
+                    (_control_member(tf, m), tf.extractfile(m).read())
                     for m in tf.getmembers()
-                    if m.isfile() and m.name != "./control"
+                    if (m.isfile() or m.islnk() or m.issym()) and m.name != "./control"
                 ]
             )
         controls.append(parse_paragraphs(control)[0])
