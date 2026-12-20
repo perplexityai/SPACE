@@ -1,4 +1,7 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+_FUZZ_RUST_SRCS = glob(["**/*.rs"])
 
 filegroup(
     name = "slot_dhcp_seeds",
@@ -29,4 +32,30 @@ space_rust_test(
         ":space_fuzz",
         "//crates/l20_domain/net/common:lib",
     ],
+)
+
+# `fuzz/fuzz_targets/*.rs` depend on `libfuzzer-sys` (which lives only in the
+# separate `fuzz/Cargo.lock`, not in the root `@crates` hub), so they have no
+# Bazel Rust compile target for `rustfmt_aspect` to visit. Check every `.rs`
+# source under `fuzz/` directly with Bazel's pinned `rustfmt`.
+sh_test(
+    name = "fuzz_rustfmt_test",
+    size = "small",
+    srcs = ["//bazel:rustfmt_check_test.sh"],
+    args = [
+        "--rustfmt",
+        "$(rlocationpath @rules_rust//rust/toolchain:current_rustfmt_files)",
+        "--edition",
+        "2024",
+        "--",
+    ] + [
+        "$(rlocationpath %s)" % src
+        for src in _FUZZ_RUST_SRCS
+    ],
+    data = [
+        "@rules_rust//rust/toolchain:current_rustc_lib_files",
+        "@rules_rust//rust/toolchain:current_rustfmt_files",
+    ] + _FUZZ_RUST_SRCS,
+    tags = ["rust-format"],
+    deps = ["@rules_shell//shell/runfiles"],
 )
