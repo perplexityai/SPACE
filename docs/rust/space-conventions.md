@@ -494,8 +494,12 @@ A test of what an unprivileged caller is refused has the opposite need, since
 root bypasses permission checks: call
 `pplx_space_test_env::unprivileged_or_skip(...)` and return when it returns
 false, so a root run prints a SKIPPED line instead of passing silently. The
-unprivileged CI step refuses to run as root, so these tests run there.
-Both CI steps keep `/tmp` on a tmpfs, which buffers O_DIRECT without
+script's unprivileged step refuses to run as root, so these tests run there.
+The Bazel lanes run every test of a privileged target as root, so such a test
+in one skips there: the netns target's
+`entering_its_own_namespace_unprivileged_is_refused_and_not_missing`, for
+example, returns before its assertions.
+Both of the script's steps keep `/tmp` on a tmpfs, which buffers O_DIRECT without
 checking alignment. A test whose meaning depends on the filesystem enforcing
 O_DIRECT takes its directory from `pplx_space_test_env::disk_tempdir()`,
 which CI points at the workspace disk through `SPACE_TEST_DISK_TMPDIR`.
