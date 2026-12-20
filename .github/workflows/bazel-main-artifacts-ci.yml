@@ -38,9 +38,18 @@ jobs:
         shell: bash
         env:
           BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+          # Main and manual dispatches build what would ship: the optimized
+          # profile the legacy artifact images use. Pull requests and the
+          # merge queue keep the fastbuild profile, whose Rust actions are
+          # already cached by the primary Bazel CI job.
+          RELEASE_OPTIMIZED: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles
+          RELEASE_FLAGS=(--config=release)
+          if [[ "${RELEASE_OPTIMIZED}" == "true" ]]; then
+            RELEASE_FLAGS+=(--config=release-opt)
+          fi
           PROFILE_FLAGS=(
             --experimental_profile_additional_tasks=remote_queue
             --experimental_profile_additional_tasks=remote_process_time
@@ -51,7 +60,7 @@ jobs:
           # enforced in bazel-rust-static-ci.yml (and Bazel Shadow CI); disable
           # them here so stamped OCI image builds do not configure redundant
           # aspect applications across every Rust binary.
-          bazel test "${PROFILE_FLAGS[@]}" --config=ci --config=release \
+          bazel test "${PROFILE_FLAGS[@]}" --config=ci "${RELEASE_FLAGS[@]}" \
             --profile=bazel-profiles/main-artifacts.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --build_tests_only=false --test_output=errors \
