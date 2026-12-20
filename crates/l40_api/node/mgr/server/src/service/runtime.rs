@@ -1082,24 +1082,30 @@ impl NodeManagerService {
                 // A pinned handle sees the exit even if the PID is reused. A
                 // process that is already gone has exited; any other failure
                 // to pin it leaves only the deadline.
-                let (spaced_host, already_gone) = match launch::ProcessHandle::open(pid) {
-                    Ok(handle) => (Some(handle), false),
-                    Err(error) => (None, error.is_not_found()),
+                let spaced_host = launch::ProcessHandle::open(pid);
+                let exited = move || match &spaced_host {
+                    Ok(handle) => handle.has_exited().ok(),
+                    Err(error) => error.is_not_found().then_some(true),
                 };
-                let exited = move || {
-                    spaced_host
-                        .as_ref()
-                        .map_or(already_gone, |handle| handle.has_exited().unwrap_or(false))
-                };
-                wait_for_unix_socket_accepting(
-                    socket_path,
-                    std::time::Duration::from_secs(1),
-                    exited,
-                )
-                .await
-                .inspect_err(|error| {
-                    emit_launch_failed(typed_sandbox_id, &req.program, error.message());
-                })?;
+                let elapsed =
+                    wait_for_unix_socket_accepting(socket_path, SPACED_HOST_SOCKET_TIMEOUT, exited)
+                        .await
+                        .inspect_err(|error| {
+                            emit_launch_failed(typed_sandbox_id, &req.program, error.message());
+                        })?;
+                let elapsed_ms = elapsed.as_millis() as u64;
+                let budget_ms = SPACED_HOST_SOCKET_TIMEOUT.as_millis() as u64;
+                if elapsed >= SPACED_HOST_SOCKET_TIMEOUT {
+                    tracing::warn!(
+                        sandbox_id = %req.sandbox_id, pid, socket_path, elapsed_ms, budget_ms,
+                        "spaced-host socket was slow to accept connections"
+                    );
+                } else {
+                    tracing::debug!(
+                        sandbox_id = %req.sandbox_id, pid, socket_path, elapsed_ms, budget_ms,
+                        "spaced-host socket accepted connections"
+                    );
+                }
             } else {
                 emit_launch_failed(
                     typed_sandbox_id,
