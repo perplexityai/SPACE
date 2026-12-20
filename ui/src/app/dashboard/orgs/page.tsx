@@ -1,9 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Space, Spin, Table, Tooltip } from 'antd';
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tooltip } from 'antd';
 import { IconPlus, IconRefresh, IconSearch, IconServer, IconShieldCheck, IconTrash } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
+import { ResponsiveRecords } from '@/components/responsive-records';
 import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -112,19 +113,19 @@ export default function OrgsPage() {
   }, [orgs, query]);
 
   const managingOrgAdmin = isManagingOrgAdmin(user, cluster);
-  const renderOrgActions = (record: Organization) => {
+  const renderOrgActions = (record: Organization, mobile = false) => {
     const isManagingOrg = record.id === cluster?.managing_org_id;
     const canSetManagingOrg = managingOrgAdmin && !isManagingOrg;
     const canDelete = managingOrgAdmin && !isManagingOrg;
     return (
-      <Space size={6}>
+      <Space size={6} wrap>
         <Popconfirm
           title="Make this organization the cluster manager?"
           onConfirm={() => handleSetManagingOrg(record.id)}
           disabled={!canSetManagingOrg}
         >
           <Button
-            size="small"
+            size={mobile ? 'middle' : 'small'}
             icon={<IconServer size={14} stroke={1.75} />}
             loading={updatingManagingOrgId === record.id}
             disabled={!canSetManagingOrg || updatingManagingOrgId !== null}
@@ -141,7 +142,7 @@ export default function OrgsPage() {
             type="text"
             danger
             icon={<IconTrash size={15} stroke={1.75} />}
-            size="small"
+            size={mobile ? 'middle' : 'small'}
             disabled={!canDelete}
             aria-label={`Delete ${record.name}`}
           />
@@ -222,14 +223,51 @@ export default function OrgsPage() {
           allowClear
           prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
           placeholder="Search organizations by name, slug, or ID"
+          aria-label="Search organizations by name, slug, or ID"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          style={{ width: 340, maxWidth: '100%' }}
+          style={{ width: '100%', maxWidth: 420 }}
         />
       </div>
 
       <SectionPanel noPadding>
-        <div className="space-desktop-only">
+        <ResponsiveRecords
+          narrow
+          loading={loading && filteredOrgs.length === 0}
+          cards={() => filteredOrgs.length === 0 ? (
+            <div className="space-table-empty">{query.trim() ? 'No organizations match' : 'No organizations'}</div>
+          ) : filteredOrgs.map((record) => {
+            const isManagingOrg = record.id === cluster?.managing_org_id;
+            const parentName = record.parent_id ? orgs.find((o) => o.id === record.parent_id)?.name || record.parent_id.slice(0, 8) : null;
+            return (
+              <div key={record.id} className="space-mobile-row" style={{ gap: 6, overflowWrap: 'anywhere' }}>
+                <div className="space-mobile-row-head">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <Link href={`/dashboard/orgs/${record.id}`} style={{ fontWeight: 600 }}>
+                      {record.name}
+                    </Link>
+                    <code className="space-mono" style={{ display: 'block', marginTop: 3, fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)' }}>
+                      {record.slug}
+                    </code>
+                  </div>
+                  {isManagingOrg ? (
+                    <StatusPill tone="warning" icon={<IconShieldCheck size={13} stroke={1.75} />}>
+                      Cluster manager
+                    </StatusPill>
+                  ) : null}
+                </div>
+                {parentName || (managingOrgAdmin && !isManagingOrg) ? (
+                  <div className="space-mobile-row-meta">
+                    {parentName ? <span>Parent: {parentName}</span> : null}
+                    {managingOrgAdmin && !isManagingOrg ? (
+                      <div style={{ marginLeft: 'auto' }}>{renderOrgActions(record, true)}</div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        >
           <Table
             className="compact-table"
             columns={columns}
@@ -241,50 +279,7 @@ export default function OrgsPage() {
             pagination={false}
             locale={{ emptyText: query.trim() ? 'No organizations match' : 'No organizations' }}
           />
-        </div>
-        <div className="space-mobile-only">
-          {loading && filteredOrgs.length === 0 ? (
-            <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
-          ) : filteredOrgs.length === 0 ? (
-            <div className="space-table-empty">{query.trim() ? 'No organizations match' : 'No organizations'}</div>
-          ) : (
-            <div className="space-mobile-list">
-              {filteredOrgs.map((record) => {
-                const isManagingOrg = record.id === cluster?.managing_org_id;
-                const parentName = record.parent_id ? orgs.find((o) => o.id === record.parent_id)?.name || record.parent_id.slice(0, 8) : null;
-                return (
-                  <div key={record.id} className="space-mobile-row">
-                    <div className="space-mobile-row-head">
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <Link href={`/dashboard/orgs/${record.id}`} style={{ fontWeight: 600 }}>
-                          {record.name}
-                        </Link>
-                        <div className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>
-                          {record.slug}
-                        </div>
-                      </div>
-                      {isManagingOrg ? (
-                        <StatusPill tone="warning" icon={<IconShieldCheck size={13} stroke={1.75} />}>
-                          Cluster manager
-                        </StatusPill>
-                      ) : null}
-                    </div>
-                    {parentName ? (
-                      <div className="space-mobile-row-meta">
-                        <span>Parent: {parentName}</span>
-                      </div>
-                    ) : null}
-                    {managingOrgAdmin && !isManagingOrg ? (
-                      <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 4 }}>
-                        {renderOrgActions(record)}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        </ResponsiveRecords>
       </SectionPanel>
 
       <Modal

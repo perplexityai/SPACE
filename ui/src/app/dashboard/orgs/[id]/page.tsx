@@ -10,7 +10,6 @@ import {
   Space,
   Switch,
   Table,
-  Tabs,
   Tooltip,
   Typography,
 } from 'antd';
@@ -21,7 +20,6 @@ import {
   IconChevronRight,
   IconChevronUp,
   IconDeviceFloppy,
-  IconInfoCircle,
   IconKey,
   IconLock,
   IconRefresh,
@@ -30,10 +28,12 @@ import {
 } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
+import { ApiKeyCard, apiKeyColumns } from '@/components/api-key-columns';
 import LoadFailureResult from '@/components/load-failure-result';
-import { MetricCard, PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { ResponsiveRecords } from '@/components/responsive-records';
+import { SectionTabs } from '@/components/section-tabs';
+import { MetricCard, PageHeader, SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
-import { LAST_USED_CAVEAT, keyActorText } from '@/lib/api-keys';
 import { useAuth } from '@/lib/auth';
 import { loadFailureFrom, type LoadFailure } from '@/lib/load-failure';
 import { brandingRefusal } from '@/lib/org-branding';
@@ -47,7 +47,7 @@ import {
   type PagePosition,
 } from '@/lib/sandbox-list';
 import { useCuriosityTheme } from '@/lib/theme';
-import { ApiKeyMetadata, ApiSurface, Organization, OrgMasterKey, Sandbox, User } from '@/lib/types';
+import { ApiKeyMetadata, Organization, OrgMasterKey, Sandbox, User } from '@/lib/types';
 import { roleLabels } from '@/lib/userRoles';
 
 const { Text } = Typography;
@@ -314,10 +314,15 @@ export default function OrgDetailPage() {
       dataIndex: 'display_name',
       render: (name: string, record) => <Link href={`/dashboard/users/${record.id}`}>{name}</Link>,
     },
-    { title: 'Email', dataIndex: 'email' },
+    {
+      title: 'Email',
+      dataIndex: 'email',
+      render: (email: string) => <span style={{ overflowWrap: 'anywhere' }}>{email}</span>,
+    },
     {
       title: 'Role',
       dataIndex: 'role',
+      width: 170,
       render: (role: User['role']) => (
         <StatusPill tone={role === 'organization_admin' ? 'info' : 'neutral'}>
           {roleLabels[role] ?? role}
@@ -327,86 +332,18 @@ export default function OrgDetailPage() {
     {
       title: 'Sandboxes',
       align: 'right',
+      width: 146,
       render: (_, record) => (
-        <Link href={`/dashboard/sandboxes?org=${id}&user=${record.id}`} style={{ fontSize: 12.5 }}>
+        <Link href={`/dashboard/sandboxes?org=${id}&user=${record.id}`} style={{ fontSize: 'var(--type-compact)' }}>
           View sandboxes
         </Link>
       ),
     },
   ];
 
-  const keyColumns: ColumnsType<ApiKeyMetadata> = [
-    {
-      title: 'Name',
-      dataIndex: 'name',
-      render: (name: string, key) => (
-        <Space size={6}>
-          <span>{name}</span>
-          {key.revoked_at ? (
-            <Tooltip title={`Revoked ${formatDate(key.revoked_at)}`}>
-              <StatusPill tone="negative">revoked</StatusPill>
-            </Tooltip>
-          ) : null}
-        </Space>
-      ),
-    },
-    {
-      title: 'Key ID',
-      dataIndex: 'id',
-      render: (keyId: string) => (
-        <Text className="space-mono" code copyable>
-          {keyId}
-        </Text>
-      ),
-    },
-    {
-      title: 'Allowed APIs',
-      dataIndex: 'allowed_surfaces',
-      render: (surfaces: ApiSurface[]) => (
-        <Space size={4} wrap>
-          {surfaces.map((surface) => (
-            <StatusPill key={surface} tone={surface === 'native' ? 'info' : 'neutral'}>
-              {surface === 'native' ? 'SPACE' : 'E2B-compatible'}
-            </StatusPill>
-          ))}
-        </Space>
-      ),
-    },
-    {
-      title: 'Acts as',
-      dataIndex: 'created_by_email',
-      render: (_: string | null, key) => {
-        const actor = keyActorText(key);
-        return actor.recorded ? actor.text : <Text type="secondary">{actor.text}</Text>;
-      },
-    },
-    {
-      title: 'Created',
-      dataIndex: 'created_at',
-      render: (value: string) => <span className="space-tabular">{formatDate(value)}</span>,
-    },
-    {
-      title: (
-        <Tooltip title={LAST_USED_CAVEAT}>
-          <Space size={4}>
-            <span>Last used</span>
-            <IconInfoCircle size={14} stroke={1.75} />
-          </Space>
-        </Tooltip>
-      ),
-      dataIndex: 'last_used_at',
-      render: (value: string | null | undefined) => {
-        if (value === undefined) return null;
-        return value ? <span className="space-tabular">{formatDate(value)}</span> : <Text type="secondary">Never</Text>;
-      },
-    },
-    {
-      title: 'Revoked',
-      dataIndex: 'revoked_at',
-      render: (value: string | null | undefined) =>
-        value ? <span className="space-tabular">{formatDate(value)}</span> : null,
-    },
-  ];
+  const keyColumns = apiKeyColumns(apiKeys ?? []);
+  const usersEmpty = usersError ? 'Not loaded' : users === null ? 'Loading...' : 'No users in this organization';
+  const keysEmpty = apiKeysError ? 'Not loaded' : 'No API keys';
 
   if (loadError) {
     return (
@@ -435,13 +372,12 @@ export default function OrgDetailPage() {
         backLabel="Organizations"
         title={org.name}
         subtitle={
-          <Space size={10} wrap>
+          <span style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px', overflowWrap: 'anywhere' }}>
             <code className="space-mono">{org.slug}</code>
-            <span style={{ color: 'var(--fg-tertiary)' }}>/</span>
-            <Text className="space-mono" copyable style={{ fontSize: 12, color: 'var(--fg-tertiary)' }}>
+            <Text className="space-mono" copyable style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)' }}>
               {org.id}
             </Text>
-          </Space>
+          </span>
         }
         meta={
           <Space size={8} wrap>
@@ -500,7 +436,8 @@ export default function OrgDetailPage() {
         />
       </div>
 
-      <Tabs
+      <SectionTabs
+        tabBarGutter={20}
         activeKey={activeTab}
         onChange={handleTabChange}
         items={[
@@ -535,32 +472,47 @@ export default function OrgDetailPage() {
                       />
                     </div>
                   ) : null}
-                  <Table
-                    className="compact-table"
-                    columns={userColumns}
-                    dataSource={users ?? []}
+                  <ResponsiveRecords
+                    narrow
                     loading={users === null && !usersError}
-                    rowKey="id"
-                    size="small"
-                    scroll={{ x: 640 }}
-                    pagination={false}
-                    locale={{
-                      emptyText: usersError
-                        ? 'Not loaded'
-                        : users === null
-                          ? 'Loading...'
-                          : 'No users in this organization',
-                    }}
-                    summary={users ? () => (
-                      <Table.Summary.Row>
-                        <Table.Summary.Cell index={0} colSpan={4}>
-                          <span className="space-tabular" style={{ fontWeight: 500 }}>
-                            Total ({users.length} {users.length === 1 ? 'user' : 'users'})
-                          </span>
-                        </Table.Summary.Cell>
-                      </Table.Summary.Row>
-                    ) : undefined}
-                  />
+                    cards={() => users?.length ? users.map((member) => (
+                      <div key={member.id} className="space-mobile-row" style={{ gap: 4, overflowWrap: 'anywhere' }}>
+                        <Link href={`/dashboard/users/${member.id}`} style={{ fontWeight: 600 }}>
+                          {member.display_name || member.email}
+                        </Link>
+                        {member.display_name ? (
+                          <span style={{ color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>{member.email}</span>
+                        ) : null}
+                        <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between' }}>
+                          <StatusPill tone={member.role === 'organization_admin' ? 'info' : 'neutral'}>
+                            {roleLabels[member.role] ?? member.role}
+                          </StatusPill>
+                          <Link href={`/dashboard/sandboxes?org=${id}&user=${member.id}`}>View sandboxes</Link>
+                        </div>
+                      </div>
+                    )) : <div className="space-table-empty">{usersEmpty}</div>}
+                  >
+                    <Table
+                      className="compact-table"
+                      columns={userColumns}
+                      dataSource={users ?? []}
+                      loading={users === null && !usersError}
+                      rowKey="id"
+                      size="small"
+                      scroll={{ x: 640 }}
+                      pagination={false}
+                      locale={{ emptyText: usersEmpty }}
+                      summary={users ? () => (
+                        <Table.Summary.Row>
+                          <Table.Summary.Cell index={0} colSpan={4}>
+                            <span className="space-tabular" style={{ fontWeight: 500 }}>
+                              Total ({users.length} {users.length === 1 ? 'user' : 'users'})
+                            </span>
+                          </Table.Summary.Cell>
+                        </Table.Summary.Row>
+                      ) : undefined}
+                    />
+                  </ResponsiveRecords>
                 </SectionPanel>
 
                 <SectionPanel
@@ -582,17 +534,25 @@ export default function OrgDetailPage() {
                       />
                     </div>
                   ) : null}
-                  <Table
-                    className="compact-table"
-                    size="small"
-                    rowKey="id"
-                    dataSource={apiKeys ?? []}
+                  <ResponsiveRecords
                     loading={apiKeys === null && !apiKeysError}
-                    pagination={false}
-                    scroll={{ x: 860 }}
-                    locale={{ emptyText: apiKeysError ? 'Not loaded' : 'No API keys' }}
-                    columns={keyColumns}
-                  />
+                    cards={() => apiKeys?.length ? apiKeys.map((key) => (
+                      <ApiKeyCard key={key.id} item={key} />
+                    )) : <div className="space-table-empty">{keysEmpty}</div>}
+                  >
+                    <Table
+                      className="compact-table"
+                      size="small"
+                      rowKey="id"
+                      dataSource={apiKeys ?? []}
+                      loading={apiKeys === null && !apiKeysError}
+                      pagination={false}
+                      tableLayout="fixed"
+                      scroll={{ x: 896 }}
+                      locale={{ emptyText: keysEmpty }}
+                      columns={keyColumns}
+                    />
+                  </ResponsiveRecords>
                 </SectionPanel>
               </div>
             ),
@@ -613,7 +573,7 @@ export default function OrgDetailPage() {
                       : `Cursor-paged (${ORG_SANDBOX_PAGE_SIZE} per page)`
                   }
                   extra={
-                    <Space size={12}>
+                    <Space size={12} wrap>
                       <Button
                         size="small"
                         icon={<IconRefresh size={14} stroke={1.75} />}
@@ -642,7 +602,7 @@ export default function OrgDetailPage() {
                     </div>
                   ) : null}
                   <Table
-                    className="compact-table"
+                    className="compact-table space-stacked-table"
                     size="small"
                     rowKey="id"
                     dataSource={sandboxes ?? []}
@@ -650,7 +610,7 @@ export default function OrgDetailPage() {
                     scroll={{ x: 640 }}
                     pagination={false}
                     locale={{ emptyText: sandboxesError ? 'Not loaded' : 'No sandboxes on this page' }}
-                    columns={[
+                    columns={stackColumns<Sandbox>([
                       {
                         title: 'Sandbox',
                         dataIndex: 'id',
@@ -671,7 +631,6 @@ export default function OrgDetailPage() {
                       {
                         title: 'Template',
                         dataIndex: 'template',
-                        width: 170,
                         render: (v: string | null) => (v ? <code className="space-mono">{v}</code> : '-'),
                       },
                       {
@@ -682,7 +641,7 @@ export default function OrgDetailPage() {
                           <span className="space-tabular">{v ? formatDate(v) : '-'}</span>
                         ),
                       },
-                    ]}
+                    ])}
                   />
                   <div
                     style={{
@@ -695,7 +654,7 @@ export default function OrgDetailPage() {
                       flexWrap: 'wrap',
                     }}
                   >
-                    <Text type="secondary" className="space-tabular" style={{ fontSize: 12.5 }}>
+                    <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-compact)' }}>
                       Page {pageNum}
                       {sandboxes ? ` · ${sandboxes.length} ${sandboxes.length === 1 ? 'sandbox' : 'sandboxes'} shown` : ''}
                     </Text>
@@ -749,7 +708,7 @@ export default function OrgDetailPage() {
                             type="color"
                             value={previewPrimary}
                             onChange={(e) => form.setFieldsValue({ theme_primary: e.target.value })}
-                            style={{ width: 24, height: 24, border: 'none', padding: 0, cursor: 'pointer' }}
+                            style={{ width: 28, height: 28, border: 'none', padding: 0, cursor: 'pointer' }}
                             aria-label="Primary color picker"
                           />
                         </Space.Addon>
@@ -765,7 +724,7 @@ export default function OrgDetailPage() {
                             type="color"
                             value={previewSecondary}
                             onChange={(e) => form.setFieldsValue({ theme_secondary: e.target.value })}
-                            style={{ width: 24, height: 24, border: 'none', padding: 0, cursor: 'pointer' }}
+                            style={{ width: 28, height: 28, border: 'none', padding: 0, cursor: 'pointer' }}
                             aria-label="Secondary color picker"
                           />
                         </Space.Addon>
@@ -798,7 +757,7 @@ export default function OrgDetailPage() {
                       backgroundColor: 'var(--bg-subtle)',
                     }}
                   >
-                    <div style={{ fontSize: 12, color: 'var(--fg-secondary)', marginBottom: 8 }}>Live preview</div>
+                    <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-secondary)', marginBottom: 8 }}>Live preview</div>
                     <Space size={12} align="center" wrap>
                       <span
                         style={{
@@ -829,7 +788,7 @@ export default function OrgDetailPage() {
                           style={{ maxHeight: 32, maxWidth: 160, objectFit: 'contain' }}
                         />
                       ) : (
-                        <Text type="secondary" style={{ fontSize: 12 }}>
+                        <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
                           No logo configured
                         </Text>
                       )}
@@ -862,7 +821,7 @@ export default function OrgDetailPage() {
                       </Text>
                     </div>
 
-                    <Text type="secondary" style={{ fontSize: 13, lineHeight: 1.5 }}>
+                    <Text type="secondary" style={{ fontSize: 'var(--type-compact)', lineHeight: 1.5 }}>
                       Applies to new non-fork sandboxes and credentials when cluster BYOK is enabled. Existing sandboxes keep their original encryption state.
                     </Text>
 
@@ -878,6 +837,7 @@ export default function OrgDetailPage() {
                           )
                         }
                         onClick={() => setByokDetailsOpen((v) => !v)}
+                        aria-expanded={byokDetailsOpen}
                         style={{ paddingLeft: 0 }}
                       >
                         {byokDetailsOpen ? 'Hide technical details' : 'Show technical details'}
@@ -890,7 +850,8 @@ export default function OrgDetailPage() {
                             borderRadius: 'var(--radius-md)',
                             border: '1px solid var(--border-soft)',
                             backgroundColor: 'var(--bg-subtle)',
-                            fontSize: 12.5,
+                            fontSize: 'var(--type-compact)',
+                            overflowWrap: 'anywhere',
                             lineHeight: 1.55,
                             color: 'var(--fg-secondary)',
                           }}
@@ -919,7 +880,7 @@ export default function OrgDetailPage() {
                           </Descriptions.Item>
                         </Descriptions>
                       ) : (
-                        <Text type="secondary" style={{ fontSize: 13 }}>
+                        <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>
                           No branching key has been provisioned yet. The Credentials Authority provisions one on first encrypted use.
                         </Text>
                       )}

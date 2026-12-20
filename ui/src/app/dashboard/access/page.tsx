@@ -1,4 +1,4 @@
-import { Tabs } from 'antd';
+import { SectionTabs } from '@/components/section-tabs';
 import { useSearchParams } from 'wouter';
 
 import { PageHeader } from '@/components/ui-primitives';
@@ -29,7 +29,7 @@ export default function AccessPage() {
         subtitle="Manage operator accounts, service API keys, and sandbox credential rules"
       />
 
-      <Tabs
+      <SectionTabs
         activeKey={activeTab}
         onChange={handleTabChange}
         destroyOnHidden
