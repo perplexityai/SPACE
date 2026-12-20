@@ -6,14 +6,13 @@
 //! LOCKED`), revokes expired grants (starting with `guest_config`
 //! `privilege_elevation`), recomputes `next_policy_escalation_expires_at` from
 //! any remaining future expiries across domains, and enqueues node
-//! reconciliation refs and triggers for active hosting nodes in the same transaction.
+//! reconciliation refs in the same transaction. Wake hosting nodes after commit.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use pplx_space_control_plane::reconcile_queue::{
-    ReconcileRef, enqueue_sandbox_reconcile_and_trigger_tx,
-};
+use pplx_space_cluster_trigger_queue::enqueue_triggers;
+use pplx_space_control_plane::reconcile_queue::{ReconcileRef, enqueue_sandbox_reconcile_tx};
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_store::{SandboxStoreError, policy_escalation};
 use pplx_space_state_reconciliation::ReconcileReason;
@@ -68,37 +67,54 @@ pub async fn run_with_pool(
 
 pub(crate) async fn sweep_once(db: &Db, max_records: i64) -> Result<(), SandboxStoreError> {
     let mut tx = db.begin().await?;
-    let mut revoked = policy_escalation::sweep_expired_escalations(
+    let revoked = policy_escalation::sweep_expired_escalations(
         &mut tx,
         OffsetDateTime::now_utc(),
         max_records,
     )
     .await?;
 
-    // Lock trigger rows in node order. A trigger only wakes the queue drain:
-    // even sandboxes on the same node each need their own desired-state ref.
-    revoked.sort_unstable_by_key(|item| item.active_node_id);
+    // A trigger only wakes the queue drain. Even sandboxes on the same
+    // node each need their own durable desired-state ref.
     let mut node_ids = BTreeSet::new();
     for item in &revoked {
-        if let Some(node_id) = item.active_node_id {
-            enqueue_sandbox_reconcile_and_trigger_tx(
-                &mut tx,
-                item.sandbox_id,
-                &[ReconcileRef::sandbox_desired_state(item.sandbox_id)],
-                ReconcileReason::SandboxDesiredStateUpdated,
-            )
-            .await?;
-            node_ids.insert(node_id);
+        if let Some(enqueued) = enqueue_sandbox_reconcile_tx(
+            &mut tx,
+            item.sandbox_id,
+            &[ReconcileRef::sandbox_desired_state(item.sandbox_id)],
+        )
+        .await?
+        {
+            node_ids.insert(enqueued.node_id);
         }
     }
     tx.commit().await?;
 
-    if !revoked.is_empty() {
-        tracing::info!(
-            revoked_count = revoked.len(),
-            notified_nodes = node_ids.len(),
-            "revoked expired policy escalations"
-        );
+    if revoked.is_empty() {
+        return Ok(());
     }
+    // A node publication can lock the trigger before updating sandboxes.
+    // Never wait for that trigger while holding the sweep's sandbox locks.
+    let revoked_count = revoked.len();
+    if let Err(error) = enqueue_triggers(
+        db,
+        node_ids.iter().copied(),
+        ReconcileReason::SandboxDesiredStateUpdated,
+    )
+    .await
+    {
+        tracing::warn!(
+            %error,
+            revoked_count,
+            node_count = node_ids.len(),
+            "failed to wake nodes after committing policy escalation revocations and refs"
+        );
+        return Ok(());
+    }
+    tracing::info!(
+        revoked_count,
+        notified_nodes = node_ids.len(),
+        "revoked expired policy escalations"
+    );
     Ok(())
 }

@@ -47,7 +47,7 @@ struct DuePolicyEscalationRow {
 ///
 /// Uses `FOR UPDATE SKIP LOCKED` so concurrent or overlapping ticks never
 /// double-process the same row. The caller must queue reconciliation refs
-/// and triggers for hosted sandboxes before committing the transaction.
+/// for hosted sandboxes before committing, then wake the nodes after commit.
 pub async fn sweep_expired_escalations(
     tx: &mut Tx<'_>,
     now: OffsetDateTime,
