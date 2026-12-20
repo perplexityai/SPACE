@@ -170,6 +170,8 @@ jobs:
           if [[ "${RELEASE_OPTIMIZED}" == "true" ]]; then
             RELEASE_FLAGS+=(--config=release-opt)
           fi
+          # Exclude Clippy and rustfmt outputs here because bazel-rust-static-ci.yml
+          # already checks both; this step only tests packaged binaries at runtime.
           bazel test --config=ci "${RELEASE_FLAGS[@]}" \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=external --noskip_incompatible_explicit_targets \
