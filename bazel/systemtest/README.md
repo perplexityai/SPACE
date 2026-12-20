@@ -333,6 +333,10 @@ binaries.
    `@crates//:libc`, and `crates/l50_app/node/ctl/svc`). Keeping this wiring in
    `bazel/rust.bzl` avoids `# keep` directives in Gazelle-managed
    `crates/*/BUILD.bazel` files.
+   Cargo's Kind build enables the feature on every workspace member that
+   defines it; Bazel enables it only on listed targets, so
+   `//bazel:kind_test_hooks_wiring_test` fails when a crate checks
+   `cfg(feature = "test-hooks")` without an entry.
 4. [`docker/BUILD.bazel`](../../docker/BUILD.bazel) and
    [`bazel/systemtest/BUILD.bazel`](./BUILD.bazel) select on
    `//bazel:kind_test_hooks_enabled` so OCI image labels
