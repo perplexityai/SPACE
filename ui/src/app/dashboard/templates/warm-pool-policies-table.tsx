@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { Link } from 'wouter';
 import { Button, Space, Table, Typography } from 'antd';
 import { IconPlus } from '@tabler/icons-react';
-import { SectionPanel, StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import type { WarmPoolPolicy } from '@/lib/types';
 import type { TemplateActions } from './template-actions';
@@ -38,7 +38,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
           >
             {value}
           </Link>
-          <Text type="secondary" style={{ fontSize: 12 }}>({record.runtime})</Text>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>({record.runtime})</Text>
         </Space>
       ),
     }]),
@@ -49,7 +49,7 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
         <Space orientation="vertical" size={0}>
           <span className="space-tabular">{record.vcpu}c / {record.memory_mib} MiB</span>
           {warmPoolPolicyCapabilities.disk_capacity ? (
-            <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
               {record.disk_mib ? `${record.disk_mib} MiB disk` : 'Template disk'}
             </Text>
           ) : null}
@@ -142,8 +142,8 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
       noPadding
     >
       <Table
-        className="compact-table"
-        columns={columns}
+        className="compact-table space-stacked-table"
+        columns={stackColumns(columns)}
         dataSource={shown}
         rowKey={(policy) => `${policy.template_name}:${policy.runtime}:${policy.vcpu}:${policy.memory_mib}`}
         loading={loadingReleases}

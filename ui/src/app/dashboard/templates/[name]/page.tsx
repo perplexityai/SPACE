@@ -1,8 +1,10 @@
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useParams, useSearchParams } from 'wouter';
-import { Button, Popconfirm, Result, Space, Spin, Tabs, Tooltip, Typography } from 'antd';
+import { Button, Result, Space, Spin, Tooltip, Typography } from 'antd';
+import { ConfirmAction } from '@/components/confirm-action';
 import { IconArrowLeft, IconRefresh, IconTrash } from '@tabler/icons-react';
-import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
+import { SectionTabs } from '@/components/section-tabs';
+import { PageHeader, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { linkableTemplates } from '@/lib/system-template-rebuild';
@@ -63,14 +65,18 @@ function TemplateDetailPage() {
   const { name } = useParams<{ name: string }>();
   const [pathname, setLocation] = useLocation();
   const [searchParams] = useSearchParams();
-  const data = useTemplatesData({ viewKey: `dashboard:templates:${name}`, templateName: name });
+  const [view, update] = useUrlView(searchParams, pathname, parseView, viewParams);
+  const { tab } = view;
+  const data = useTemplatesData({
+    viewKey: `dashboard:templates:${name}`,
+    templateName: name,
+    loadInventory: tab === 'releases' || tab === 'nodes',
+  });
   const actions = useTemplateActions(data, {
     onTemplateDeleted: () => {
       if (window.location.pathname === pathname) setLocation('/dashboard/templates');
     },
   });
-  const [view, update] = useUrlView(searchParams, pathname, parseView, viewParams);
-  const { tab } = view;
   const [orgName, setOrgName] = useState<string | null>(null);
   const template = data.templates.find((candidate) => candidate.name === name) ?? null;
 
@@ -98,7 +104,7 @@ function TemplateDetailPage() {
         display: 'inline-flex',
         alignItems: 'center',
         gap: 6,
-        fontSize: 13,
+        fontSize: 'var(--type-compact)',
         color: 'var(--fg-secondary)',
         textDecoration: 'none',
       }}
@@ -139,17 +145,15 @@ function TemplateDetailPage() {
       key: 'overview',
       label: 'Overview',
       children: (
-        <SectionPanel>
-          <TemplateOverview
-            template={template}
-            current={row?.current ?? null}
-            newest={row?.newest ?? null}
-            releaseCount={releaseCount}
-            orgLabel={orgLabel}
-            data={data}
-            actions={actions}
-          />
-        </SectionPanel>
+        <TemplateOverview
+          template={template}
+          current={row?.current ?? null}
+          newest={row?.newest ?? null}
+          releaseCount={releaseCount}
+          orgLabel={orgLabel}
+          data={data}
+          actions={actions}
+        />
       ),
     },
     {
@@ -209,7 +213,7 @@ function TemplateDetailPage() {
       children: (
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
           <Link href={templateSandboxesHref(template.name)}>
-            <Button type="primary">Open the sandboxes of {template.name}</Button>
+            <Button type="primary">Open sandboxes</Button>
           </Link>
           {data.canAdminTemplates ? <SpacedVersions data={data} templateName={template.name} /> : null}
         </Space>
@@ -235,7 +239,7 @@ function TemplateDetailPage() {
                   <StatusPill tone="positive">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                       <span>current</span>
-                      <code style={{ fontSize: 11.5 }}>{shortHash(row.current.content_hash)}</code>
+                      <code style={{ fontSize: 'var(--type-caption)' }}>{shortHash(row.current.content_hash)}</code>
                     </span>
                   </StatusPill>
                 </span>
@@ -263,7 +267,7 @@ function TemplateDetailPage() {
                 aria-label="Refresh template"
               />
             </Tooltip>
-            <Popconfirm
+            <ConfirmAction
               title={`Delete template ${template.name}?`}
               okText="Delete"
               okType="danger"
@@ -276,12 +280,12 @@ function TemplateDetailPage() {
               >
                 Delete
               </Button>
-            </Popconfirm>
+            </ConfirmAction>
           </>
         )}
       />
 
-      <Tabs activeKey={tab} onChange={(key) => update({ tab: key as TemplateSection }, 'push')} items={items} />
+      <SectionTabs activeKey={tab} onChange={(key) => update({ tab: key as TemplateSection }, 'push')} items={items} />
 
       {actions.modals}
     </div>

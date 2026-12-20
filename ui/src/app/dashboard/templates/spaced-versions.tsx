@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { Link } from 'wouter';
 import { Alert, Table, Typography } from 'antd';
-import { SectionPanel } from '@/components/ui-primitives';
+import { SectionPanel, stackColumns } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { spacedCoverage } from '@/lib/spaced-counts';
 import type { TemplatesData } from './use-templates-data';
@@ -56,8 +56,8 @@ export default function SpacedVersions({ data, templateName }: { data: Templates
       ) : null}
       <SectionPanel noPadding style={{ maxWidth: 720 }}>
         <Table
-          className="compact-table"
-          columns={spacedColumns}
+          className="compact-table space-stacked-table"
+          columns={stackColumns(spacedColumns)}
           dataSource={spacedRows}
           rowKey="key"
           size="small"

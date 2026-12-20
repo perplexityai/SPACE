@@ -1,8 +1,9 @@
 import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
-  Alert, App, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Tooltip, Typography,
+  Alert, App, Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Tooltip, Typography,
 } from 'antd';
+import { ConfirmAction } from '@/components/confirm-action';
 import { IconTag, IconTrash } from '@tabler/icons-react';
 import { adminApi } from '@/lib/api';
 import { idempotencyKey, waitForPublicOperation } from '@/lib/public-api';
@@ -26,6 +27,17 @@ import type {
 import { encodedPathSegment, nodeLabel, reportableFailure, type TemplateAvailabilityRow, type TemplatesData } from './use-templates-data';
 
 const { Text } = Typography;
+
+const nodePickerProps = {
+  showSearch: { optionFilterProp: 'label' },
+  styles: {
+    root: { height: 'auto', minHeight: 32 },
+    content: { whiteSpace: 'normal', overflowWrap: 'anywhere', lineHeight: 1.4, paddingBlock: 4 },
+  },
+  optionRender: ({ label }: { label?: ReactNode }) => (
+    <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{label}</span>
+  ),
+} as const;
 
 function formNumberIsBlank(value: number | null | undefined) {
   return value === null || value === undefined;
@@ -609,7 +621,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
         : '';
       await change({
         mutate: () => adminApi.delete(`/v1/nodes/${node.id}/templates/${encodedPathSegment(template.name)}${query}`),
-        succeeded: () => message.success('Template deleted from node'),
+        succeeded: () => message.success('Template evicted from node'),
         refresh: () => refreshInventory({ showLoading: false }),
       });
     } finally {
@@ -617,71 +629,63 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     }
   };
 
-  const renderReleaseTagControls = (release: TemplateRelease, allowActions = true): ReactNode => {
-    const actionsAllowed = allowActions && canManageTemplateReleases;
+  const renderReleaseTagControls = (release: TemplateRelease, inline = false): ReactNode => {
     const visibleTags = visibleTemplateTags(release.tags, release.content_hash);
-    return (
-      <div
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          gap: 4,
-          maxWidth: '100%',
-          minWidth: 0,
-        }}
-      >
-        {visibleTags.length > 0 ? visibleTags.map((tag) => {
-          const deletable = actionsAllowed && canDeleteVisibleTemplateTag(tag);
-          const deleteTagOperation = `delete-tag:${release.id}:${tag}`;
-          const deleteTagRunning = templateOperationRunning(deleteTagOperation);
-          return (
-            <span
-              key={tag}
-              className="space-status-pill"
-              data-tone={tag === DEFAULT_TEMPLATE_TAG ? 'positive' : 'info'}
-              style={{
-                maxWidth: '100%',
-                minWidth: 0,
-                gap: 4,
-              }}
-            >
-              <Tooltip title={tag}>
-                <span
-                  style={{
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    minWidth: 0,
-                    lineHeight: 1.35,
-                  }}
-                >
-                  {tag}
-                </span>
-              </Tooltip>
-              {deletable ? (
-                <Popconfirm
-                  title={`Delete tag ${tag}?`}
-                  okText="Delete"
-                  okType="danger"
-                  onConfirm={() => handleDeleteReleaseTag(release, tag)}
-                >
-                  <Button
-                    type="text"
-                    size="small"
-                    danger
-                    icon={<IconTrash size={13} stroke={1.75} />}
-                    loading={deleteTagRunning}
-                    disabled={deleteTagRunning}
-                    aria-label={`Delete tag ${tag}`}
-                    style={{ width: 16, height: 16, minWidth: 16, padding: 0, flexShrink: 0 }}
-                  />
-                </Popconfirm>
-              ) : null}
-            </span>
-          );
-        }) : <Text type="secondary">untagged</Text>}
-        {actionsAllowed ? (
+    const labels = visibleTags.join(', ') || 'No tags';
+    if (!canManageTemplateReleases) return <span style={{ overflowWrap: 'anywhere' }}>{labels}</span>;
+    const controls = (
+        <div>
+          {visibleTags.length > 0 ? visibleTags.map((tag) => {
+            const deletable = canDeleteVisibleTemplateTag(tag);
+            const deleteTagOperation = `delete-tag:${release.id}:${tag}`;
+            const deleteTagRunning = templateOperationRunning(deleteTagOperation);
+            return (
+              <span
+                key={tag}
+                className="space-status-pill"
+                data-tone={tag === DEFAULT_TEMPLATE_TAG ? 'positive' : 'info'}
+                style={{
+                  maxWidth: '100%',
+                  minWidth: 0,
+                  gap: 4,
+                }}
+              >
+                <Tooltip title={tag}>
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      minWidth: 0,
+                      lineHeight: 1.35,
+                    }}
+                  >
+                    {tag}
+                  </span>
+                </Tooltip>
+                {deletable ? (
+                  <ConfirmAction
+                    title="Delete release tag?"
+                    description={`Delete ${tag} from ${release.template_name}@${shortHash(release.content_hash)}.`}
+                    okText="Delete"
+                    okType="danger"
+                    onConfirm={() => handleDeleteReleaseTag(release, tag)}
+                  >
+                    <Button
+                      type="text"
+                      size="small"
+                      danger
+                      icon={<IconTrash size={13} stroke={1.75} />}
+                      loading={deleteTagRunning}
+                      disabled={deleteTagRunning}
+                      aria-label={`Delete tag ${tag}`}
+                      style={{ padding: 0, flexShrink: 0 }}
+                    />
+                  </ConfirmAction>
+                ) : null}
+              </span>
+            );
+          }) : <Text type="secondary">untagged</Text>}
           <Tooltip title="Assign or move tag">
             <Button
               type="text"
@@ -692,8 +696,13 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
               onClick={() => openRetagModal(release)}
             />
           </Tooltip>
-        ) : null}
-      </div>
+        </div>
+    );
+    return inline ? <div className="space-release-tags">{controls}</div> : (
+      <details className="space-release-tags">
+        <summary aria-label={`Manage tags: ${labels}`}>{labels}</summary>
+        {controls}
+      </details>
     );
   };
 
@@ -703,6 +712,8 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
     ? templateCapableNodes.filter((node) => !pullTemplate.nodes.some((source) => source.node.id === node.id))
     : [];
   const policyTemplateFixed = Boolean(warmPoolPolicyModal.policy || warmPoolPolicyModal.template);
+  const pool = clusterPoolModal.config;
+  const poolIdentity = pool && `${pool.template_name}@${shortHash(pool.content_hash)} · ${pool.namespace} · ${pool.id}`;
 
   const modals = (
     <>
@@ -714,15 +725,16 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
         onCancel={closeWarmPoolPolicyModal}
         footer={[
           warmPoolPolicyModal.policy?.enabled ? (
-            <Popconfirm
+            <ConfirmAction
               key="disable"
               title="Disable this policy and drain its autoscaled release pools?"
+              description={`${warmPoolPolicyModal.policy.template_name} · ${warmPoolPolicyModal.policy.runtime} · ${warmPoolPolicyModal.policy.vcpu} vCPU / ${warmPoolPolicyModal.policy.memory_mib} MiB`}
               okText="Disable"
               okType="danger"
               onConfirm={handleDisableWarmPoolPolicy}
             >
               <Button danger>Disable Policy</Button>
-            </Popconfirm>
+            </ConfirmAction>
           ) : null,
           <Button key="cancel" onClick={closeWarmPoolPolicyModal}>Cancel</Button>,
           <Button key="save" type="primary" onClick={() => warmPoolPolicyForm.submit()}>
@@ -888,30 +900,32 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
         onOk={() => clusterPoolForm.submit()}
         footer={[
           clusterPoolModal.config ? (
-            <Popconfirm
+            <ConfirmAction
               key="disable"
               title={clusterPoolModal.config.managed_by === 'autoscaler'
                 ? 'Detach this pool from its rolling policy and disable it?'
                 : 'Disable this cluster pool and remove unclaimed warm slots?'}
-              okText="Disable"
+              description={poolIdentity}
+              okText={clusterPoolModal.config.managed_by === 'autoscaler' ? 'Detach and Disable' : 'Disable'}
               okType="danger"
               onConfirm={handleDisableClusterPool}
             >
               <Button danger>
                 {clusterPoolModal.config.managed_by === 'autoscaler' ? 'Detach and Disable' : 'Disable Pool'}
               </Button>
-            </Popconfirm>
+            </ConfirmAction>
           ) : null,
           <Button key="cancel" onClick={closeClusterPoolModal}>Cancel</Button>,
           clusterPoolModal.config?.managed_by === 'autoscaler' ? (
-            <Popconfirm
+            <ConfirmAction
               key="save"
               title="Detach this pool from its rolling policy and save it as manually managed?"
+              description={poolIdentity}
               okText="Detach and Save"
               onConfirm={() => clusterPoolForm.submit()}
             >
               <Button type="primary">Detach and Save</Button>
-            </Popconfirm>
+            </ConfirmAction>
           ) : (
             <Button key="save" type="primary" onClick={() => clusterPoolForm.submit()}>
               Save
@@ -979,6 +993,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
         <Form form={pullForm} layout="vertical" onFinish={handlePullTemplate}>
           <Form.Item name="source_node_id" label="Source Node" rules={[{ required: true }]}>
             <Select
+              {...nodePickerProps}
               options={pullSourceNodes.map((availability) => ({
                 value: availability.node.id,
                 label: nodeLabel(availability.node),
@@ -987,6 +1002,7 @@ export function useTemplateActions(data: TemplatesData, { onTemplateDeleted }: O
           </Form.Item>
           <Form.Item name="target_node_id" label="Target Node" rules={[{ required: true }]}>
             <Select
+              {...nodePickerProps}
               placeholder="Select node"
               options={pullTargetNodes.map((node) => ({
                 value: node.id,

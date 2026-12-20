@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Space, Table, Tooltip, Typography, theme } from 'antd';
-import { SectionPanel } from '@/components/ui-primitives';
+import { SectionPanel, stackColumns } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { buildsRead, errorMessage, shortHash, type BuildsView } from '@/lib/template-format';
 import { isMissingRoute, pageRows } from '@/lib/admin-fallback';
@@ -77,7 +77,7 @@ export function TemplateBuildsPanel({ templateName, open, reloadKey }: { templat
       ) : null}
       <SectionPanel noPadding>
         <Table<TemplateBuildListEntry>
-          className="compact-table"
+          className="compact-table space-stacked-table"
           size="small"
           rowKey="job_id"
           loading={builds === null}
@@ -85,7 +85,7 @@ export function TemplateBuildsPanel({ templateName, open, reloadKey }: { templat
           scroll={{ x: 720 }}
           pagination={false}
           locale={{ emptyText: error ? 'Not loaded' : 'No builds recorded' }}
-          columns={[
+          columns={stackColumns<TemplateBuildListEntry>([
             {
               title: 'Created',
               dataIndex: 'created_at',
@@ -124,7 +124,7 @@ export function TemplateBuildsPanel({ templateName, open, reloadKey }: { templat
               width: 140,
               render: (jobId: string) => <Text code copyable={{ text: jobId }}>{jobId.slice(0, 8)}</Text>,
             },
-          ]}
+          ])}
         />
       </SectionPanel>
     </div>

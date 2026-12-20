@@ -1,7 +1,8 @@
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useLocation, useSearchParams } from 'wouter';
-import { Alert, Button, Tabs, Tooltip } from 'antd';
+import { Button, Tooltip } from 'antd';
 import { IconAdjustments, IconFlame, IconLayersSubtract, IconRefresh, IconTag } from '@tabler/icons-react';
+import { SectionTabs } from '@/components/section-tabs';
 import { MetricCard, PageHeader } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
@@ -70,7 +71,7 @@ function TemplatesPage() {
       : view.tab;
   const data = useTemplatesData({
     viewKey: TEMPLATES_VIEW_REFRESH_KEY,
-    loadInventory: activeTabKey === 'templates' || activeTabKey === 'nodes',
+    loadInventory: activeTabKey === 'templates' || activeTabKey === 'nodes' || activeTabKey === 'releases',
   });
   const actions = useTemplateActions(data);
   const [orgs, setOrgs] = useState<Organization[] | null>(null);
@@ -135,31 +136,7 @@ function TemplatesPage() {
     {
       key: 'nodes',
       label: 'Nodes',
-      children: (
-        <>
-          {data.inventoryError ? (
-            <Alert
-              type={data.inventoryLoaded ? 'warning' : 'error'}
-              showIcon
-              style={{ marginBottom: 12 }}
-              title={`Could not load node inventory: ${data.inventoryError}`}
-              description={data.inventoryLoaded ? 'Showing the last loaded node inventory.' : undefined}
-              action={(
-                <Button
-                  size="small"
-                  loading={data.loadingInventory}
-                  onClick={() => void data.refreshInventory({ showLoading: !data.inventoryLoaded }).catch(() => undefined)}
-                >
-                  Retry
-                </Button>
-              )}
-            />
-          ) : null}
-          {!data.inventoryError || data.inventoryLoaded ? (
-            <NodeAvailabilityTable data={data} actions={actions} search={view.nq} onSearch={(nq) => update({ nq })} />
-          ) : null}
-        </>
-      ),
+      children: <NodeAvailabilityTable data={data} actions={actions} search={view.nq} onSearch={(nq) => update({ nq })} />,
     },
     ...(data.canAdminTemplates ? [{
       key: 'spaced',
@@ -175,7 +152,7 @@ function TemplatesPage() {
   return (
     <div className="compact-table">
       <PageHeader
-        title="Templates & Warm Pools"
+        title="Templates & Pools"
         subtitle="Manage base templates, pinned releases, rolling warm-pool policies, and node cache availability"
         actions={(
           <Tooltip title="Refresh templates">
@@ -206,51 +183,37 @@ function TemplatesPage() {
           icon={<IconTag size={16} stroke={1.75} />}
           onClick={() => update({ tab: 'releases' }, 'push')}
         />
-        <MetricCard
+        {data.supportsClusterPools && <MetricCard
           label="Warm pool slots"
-          value={data.supportsClusterPools ? (data.releasesLoaded ? `${poolSummary.readySlots} / ${poolSummary.targetSlots}` : '-') : 'n/a'}
+          value={data.releasesLoaded ? `${poolSummary.readySlots} / ${poolSummary.targetSlots}` : '-'}
           tone={
-            !data.supportsClusterPools
-              ? 'neutral'
-              : poolSummary.degradedPools > 0
+            poolSummary.degradedPools > 0
                 ? 'warning'
                 : poolSummary.readySlots > 0
                   ? 'positive'
                   : 'neutral'
           }
-          meta={
-            data.supportsClusterPools
-              ? `${poolSummary.activePools} active pools · ${poolSummary.degradedPools} below target`
-              : 'Kubernetes clusters only'
-          }
+          meta={`${poolSummary.activePools} active pools · ${poolSummary.degradedPools} below target`}
           icon={<IconFlame size={16} stroke={1.75} />}
-          onClick={data.supportsClusterPools ? () => update({ tab: 'policies' }, 'push') : undefined}
-        />
-        <MetricCard
+          onClick={() => update({ tab: 'policies' }, 'push')}
+        />}
+        {data.supportsClusterPools && <MetricCard
           label="Warm pool policies"
-          value={
-            !data.supportsClusterPools
-              ? 'n/a'
-              : data.warmPoolPoliciesLoaded && !data.warmPoolPoliciesError
-                ? poolSummary.activePolicies
-                : '-'
-          }
-          tone={data.supportsClusterPools && data.warmPoolPoliciesError ? 'warning' : 'neutral'}
+          value={data.warmPoolPoliciesLoaded && !data.warmPoolPoliciesError ? poolSummary.activePolicies : '-'}
+          tone={data.warmPoolPoliciesError ? 'warning' : 'neutral'}
           meta={
-            !data.supportsClusterPools
-              ? 'Kubernetes clusters only'
-              : data.warmPoolPoliciesError
+            data.warmPoolPoliciesError
                 ? 'Could not load warm pool policies'
                 : data.warmPoolPoliciesLoaded
                   ? `${poolSummary.totalPolicies} total rolling policies`
                   : 'Loading policies...'
           }
           icon={<IconAdjustments size={16} stroke={1.75} />}
-          onClick={data.supportsClusterPools ? () => update({ tab: 'policies' }, 'push') : undefined}
-        />
+          onClick={() => update({ tab: 'policies' }, 'push')}
+        />}
       </div>
 
-      <Tabs
+      <SectionTabs
         activeKey={activeTabKey}
         onChange={(key) => update({ tab: key as Tab }, 'push')}
         items={items}

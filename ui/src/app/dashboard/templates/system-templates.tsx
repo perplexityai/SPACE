@@ -43,7 +43,6 @@ export default function SystemTemplates({ data, actions }: { data: TemplatesData
           size="small"
           rowKey="name"
           pagination={false}
-          scroll={{ x: 420 }}
           dataSource={rows}
           columns={[
             {

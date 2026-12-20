@@ -110,8 +110,7 @@ interface Options {
   // Only this template (the template page), read with `GET /templates/{name}`.
   templateName?: string;
   // Whether to load fleet-wide node template inventory immediately on mount.
-  // Defaults to false so `/v1/nodes/templates` is lazy-loaded only when the
-  // Nodes tab is opened (via `loadInventory: true` or `ensureInventory()`).
+  // Also begins loading when navigating to a view that shows coverage.
   loadInventory?: boolean;
 }
 
@@ -623,7 +622,6 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
     spacedCounts,
     spacedCountsError,
     showSpacedCounts,
-    ensureInventory,
     refreshGeneration,
     manualRefreshing,
     refreshCooldown,
