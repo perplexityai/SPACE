@@ -295,3 +295,12 @@ py_binary(
     visibility = ["//visibility:public"],
     deps = [":space_smoke"],
 )
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = glob([
+        "firewall_rules*.py",
+        "scenarios/local_firewall_rules_*.py",
+    ]),
+)
