@@ -3,6 +3,7 @@
 
 use super::*;
 use pplx_space_db_test_fixtures::SEED_USER_ID;
+use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
 use pplx_space_tenant_http::TenantId;
 use sqlx::{PgPool, types::Json};
 
@@ -343,7 +344,9 @@ async fn the_same_key_in_another_org_makes_its_own_volume() -> TestDbResult<()> 
 }
 
 /// Two store values, each on its own pool, that create under one key at the
-/// same time return one volume, and one row is stored.
+/// same time return one volume, and one row is stored. The test holds the
+/// advisory lock of the key until the database shows both creates waiting for
+/// it, so each create is in its transaction while the other one runs.
 #[tokio::test]
 async fn two_stores_racing_on_one_key_store_one_volume() -> TestDbResult<()> {
     let db = pg_test_db().await?;
@@ -351,10 +354,53 @@ async fn two_stores_racing_on_one_key_store_one_volume() -> TestDbResult<()> {
     let other = PostgresVolumeStore::new(Db::from(PgPool::connect(&db.database_url).await?));
     for round in 0..8 {
         let key = format!("race-{round}");
-        let (first, second) = tokio::join!(
-            one.create_volume(local_input(&key, 4096)),
-            other.create_volume(local_input(&key, 4096)),
+        let input = local_input(&key, 4096);
+        let lock = idempotency::advisory_lock_key(
+            "native",
+            &IdempotencyKeyRef {
+                org_id: input.org_id,
+                method: input.method,
+                path_template: input.path,
+                idempotency_key: &key,
+            },
         );
+        let mut holder = db.pool.begin().await?;
+        sqlx::query(sql!("SELECT pg_advisory_xact_lock($1)"))
+            .bind(lock)
+            .execute(&mut *holder)
+            .await?;
+        let release = async {
+            // A bigint advisory lock shows its high half in `classid` and its
+            // low half in `objid`. A create that never asks for the lock ends
+            // the wait at its bound, and the test fails there.
+            let both_wait = async {
+                while sqlx::query_scalar::<_, i64>(sql!(
+                    "SELECT count(DISTINCT pid) FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1
+                       AND ((classid::bigint << 32) | objid::bigint) = $1
+                       AND database =
+                           (SELECT oid FROM pg_database WHERE datname = current_database())"
+                ))
+                .bind(lock)
+                .fetch_one(&mut *holder)
+                .await?
+                    != 2
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Ok::<_, sqlx::Error>(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), both_wait)
+                .await
+                .expect("both creates wait for the advisory lock of the key")?;
+            holder.rollback().await
+        };
+        let (first, second, released) = tokio::join!(
+            one.create_volume(input.clone()),
+            other.create_volume(input.clone()),
+            release,
+        );
+        released?;
         assert_eq!(first.as_ref().map(|volume| volume.limit_mib), Ok(4096));
         assert_eq!(first, second, "{key}");
     }
