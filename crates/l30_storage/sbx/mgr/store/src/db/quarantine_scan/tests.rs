@@ -175,18 +175,15 @@ fn periodic_quarantine_scan_excludes_retained_rows_without_blocking_siblings() {
         SUSPEND_CAPTURE_UNRESOLVED as U, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as P,
     };
     let conn = crate::db::test_conn();
-    let marked = [format!("'{P}'"), format!("'{U}'"), "X'01'".to_owned()];
-    for expr in marked {
-        let id = episode(&conn).to_string();
-        let sql = format!("UPDATE sandboxes SET failure_reason = {expr} WHERE id = ?1");
-        conn.execute(&sql, [id]).unwrap();
+    for expr in [format!("'{P}'"), format!("'{U}'"), "X'01'".into()] {
+        let q = format!("UPDATE sandboxes SET failure_reason = {expr} WHERE id = ?1");
+        conn.execute(&q, [episode(&conn).to_string()]).unwrap();
     }
     let eligible = episode(&conn);
-    let batch = PeriodicQuarantineRecoveryScan::default()
+    let b = PeriodicQuarantineRecoveryScan::default()
         .next_batch(&conn)
         .unwrap();
-    let ids: Vec<_> = batch.candidates.iter().map(|c| c.sandbox_id).collect();
-    assert_eq!(ids, vec![eligible]);
-    let sweep = batch.completed_sweep.unwrap();
-    assert_eq!((sweep.pending_count, sweep.malformed_count), (1, 0));
+    let ids: Vec<_> = b.candidates.iter().map(|c| c.sandbox_id).collect();
+    let s = b.completed_sweep.unwrap();
+    assert!(ids == [eligible] && (s.pending_count, s.malformed_count) == (1, 0));
 }

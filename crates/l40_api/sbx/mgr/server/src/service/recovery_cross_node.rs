@@ -1486,17 +1486,15 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
-                match row.erase_safety() {
-                    crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy => {
-                        return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                            sandbox_id,
-                            context: "orphan residue removal",
-                        });
-                    }
-                    crate::db::SandboxEraseSafety::SuspendPublicationPending => {
-                        return Err(RestoreError::QuarantineRecoveryClaimSuperseded { sandbox_id });
-                    }
-                    crate::db::SandboxEraseSafety::Safe => {}
+                use crate::db::{QuarantineClaimEraseCheck as C, SandboxEraseSafety as Es};
+                if row.erase_safety() == Es::RetainedFilesystemOnlyCopy {
+                    return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                        sandbox_id,
+                        context: "orphan residue removal",
+                    });
+                }
+                if row.erase_safety() == Es::SuspendPublicationPending {
+                    return Err(RestoreError::QuarantineRecoveryClaimSuperseded { sandbox_id });
                 }
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
@@ -1508,34 +1506,25 @@ impl SandboxManagerService {
                             "connect node-manager for orphan cleanup {canonical_id}: {error}"
                         ))
                     })?;
-                    {
-                        let db = self.db_conn().map_err(|_| {
-                            crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned
-                        })?;
-                        match crate::db::read::sandbox_view(&db, &canonical_id)
+                    let check = {
+                        let db = self
+                            .db_conn()
+                            .map_err(|_| RestoreError::SandboxDatabaseMutexPoisoned)?;
+                        crate::db::read::sandbox_view(&db, &canonical_id)
                             .quarantine()
                             .claim_erase_safety(recovery.claim)
                             .map_err(|source| RestoreError::ReadQuarantineRecoveryClaim {
                                 source,
-                            })? {
-                            crate::db::QuarantineClaimEraseCheck::Safe => {}
-                            crate::db::QuarantineClaimEraseCheck::ClaimSuperseded => {
-                                return Err(RestoreError::QuarantineRecoveryClaimSuperseded {
-                                    sandbox_id,
-                                });
-                            }
-                            crate::db::QuarantineClaimEraseCheck::RetainedFilesystemOnlyCopy => {
-                                return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                                    sandbox_id,
-                                    context: "orphan residue removal",
-                                });
-                            }
-                            crate::db::QuarantineClaimEraseCheck::UnknownStatus(unknown) => {
-                                return Err(RestoreError::Other(format!(
-                                    "refusing orphan residue removal for {canonical_id}: unknown sandbox status '{unknown}'"
-                                )));
-                            }
-                        }
+                            })?
+                    };
+                    if check == C::ClaimSuperseded {
+                        return Err(RestoreError::QuarantineRecoveryClaimSuperseded { sandbox_id });
+                    }
+                    if check == C::RetainedFilesystemOnlyCopy {
+                        return Err(RestoreError::RetainedFilesystemOnlyCopy {
+                            sandbox_id,
+                            context: "orphan residue removal",
+                        });
                     }
                     super::cleanup_support::cleanup_sandbox_via_node(
                         &self.db,

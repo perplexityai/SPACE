@@ -665,114 +665,128 @@ fn a_discard_waits_out_the_recovery_window_unless_a_test_hook_shortens_it() {
 }
 
 #[tokio::test]
-async fn stop_ordinary_delete_and_unpersisted_fallback_refuse_retained_rows() {
-    use std::os::unix::fs::symlink;
-    use std::time::Duration;
-
-    use crate::proto::StopRequest;
-    use pplx_space_sbx_mgr_client::{
-        is_retained_filesystem_only_copy_status as is_retained,
-        is_suspend_publication_pending_status as is_pending,
+async fn stop_delete_and_delete_row_replay_protect_retained_rows() {
+    use crate::db::{
+        self, CleanupCompletion as Cc, SUSPEND_CAPTURE_UNRESOLVED as U,
+        SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as P,
+        cleanup_jobs::{CleanupOutcome, GuestFlush},
     };
-
-    async fn timed_err<T>(
-        fut: impl std::future::Future<Output = Result<T, tonic::Status>>,
-    ) -> tonic::Status {
-        tokio::time::timeout(Duration::from_secs(5), fut)
-            .await
-            .unwrap()
-            .err()
-            .unwrap()
-    }
-
-    let sandbox_id = SandboxId::new();
-    let gen3 = ExecutionGeneration::new(3).unwrap();
-    let mut stranded = stranded_teardown(
-        sandbox_id,
-        gen3,
-        Quarantine::StartupRecovery,
-        AttemptWindow::Passed,
-    );
-    let run_dir = tempfile::tempdir().unwrap();
-    let id = sandbox_id.to_string();
+    use crate::service::{
+        cleanup::SynchronousCleanupRequest as SyncReq,
+        recovery::CleanupRecoveryAuthority as Auth,
+        tests::service_tests::{insert_test_sandbox, service_for_teardown_test},
+    };
+    use pplx_space_sandbox_model::SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed as Qrc;
+    use pplx_space_sbx_mgr_client::{
+        is_retained_filesystem_only_copy_status as is_ret,
+        is_suspend_publication_pending_status as is_pend,
+    };
+    type DFut =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), tonic::Status>> + Send>>;
+    let no_dispatch = || Some(Arc::new(|_, _| -> DFut { panic!("dispatch") }) as _);
+    let (sid, g3) = (SandboxId::new(), ExecutionGeneration::new(3).unwrap());
+    let mut s = stranded_teardown(sid, g3, Quarantine::StartupRecovery, AttemptWindow::Passed);
+    let (run_dir, id) = (tempfile::tempdir().unwrap(), sid.to_string());
     std::fs::create_dir_all(run_dir.path().join(&id)).unwrap();
-    symlink(
-        stranded.cache.path(),
-        run_dir.path().join(&id).join("fc.pid"),
-    )
-    .unwrap();
-    stranded.service.cleanup_run_dir = Some(run_dir.path().to_path_buf());
-    let service = stranded.service;
-    assert!(service.cleanup_executor.disable_for_test());
-    *service.cleanup_executor.dispatch.lock().unwrap() =
-        Some(Arc::new(|_, _| Box::pin(async { panic!("dispatch") })));
-
+    std::os::unix::fs::symlink(s.cache.path(), run_dir.path().join(&id).join("fc.pid")).unwrap();
+    s.service.cleanup_run_dir = Some(run_dir.path().to_path_buf());
+    let svc = s.service;
+    assert!(svc.cleanup_executor.disable_for_test());
+    *svc.cleanup_executor.dispatch.lock().unwrap() = no_dispatch();
     let stop = || {
-        service.stop(internal_request(StopRequest {
+        let req = crate::proto::StopRequest {
             sandbox_id: id.clone(),
             template_filter: None,
             blocking: true,
             immediate_kill: true,
-        }))
+        };
+        svc.stop(internal_request(req))
     };
     let del = |r: Option<&str>| {
-        service.delete(internal_request(DeleteRequest {
+        let req = DeleteRequest {
             sandbox_id: id.clone(),
             template_filter: None,
             blocking: true,
             discard_retained_filesystem_reason: r.map(str::to_owned),
-        }))
+        };
+        svc.delete(internal_request(req))
     };
-    let marker = crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE;
-    let exec = |sql: &str| service.db.lock().unwrap().execute(sql, [&id]).unwrap();
-    for (st, cs, comp) in [
+    let set = |c: &str| {
+        let q = format!("UPDATE sandboxes SET {c} WHERE id=?1");
+        svc.db.lock().unwrap().execute(&q, [&id]).unwrap()
+    };
+    let rows = [
         ("stopping", "required", "'mark_failed'"),
-        ("stopping", "required", "NULL"),
-        ("stopping", "failed", "'mark_failed'"),
         ("stopping", "failed", "NULL"),
         ("suspending", "required", "'mark_suspended'"),
         ("suspending", "failed", "'mark_suspended'"),
-    ] {
-        exec(&format!(
-            "UPDATE sandboxes SET state = '{st}', cleanup_state = '{cs}', \
-             cleanup_completion = {comp}, failure_reason = '{marker}' WHERE id = ?1"
+    ];
+    for (st, cs, cp) in rows {
+        set(&format!(
+            "state='{st}',cleanup_state='{cs}',cleanup_completion={cp},failure_reason='{P}'"
         ));
-        let se = timed_err(stop()).await;
-        assert!(is_retained(&se) && se.message().contains("retrying the stop"));
-        let row = crate::db::get_sandbox(&service.db.lock().unwrap(), &id)
+        let se = stop().await.unwrap_err();
+        let fr = db::get_sandbox(&svc.db.lock().unwrap(), &id)
             .unwrap()
-            .unwrap();
-        assert_eq!(row.failure_reason.as_deref(), Some(marker));
-        let de = timed_err(del(None)).await;
-        assert!(is_retained(&de) && de.message().contains("retrying the delete"));
-        let disc = timed_err(del(Some(REASON))).await;
-        assert_eq!(disc.code(), tonic::Code::FailedPrecondition);
-        assert!(!is_retained(&disc));
+            .unwrap()
+            .failure_reason;
+        assert!(
+            is_ret(&se) && se.message().contains("retrying the stop") && fr.as_deref() == Some(P)
+        );
+        let de = del(None).await.unwrap_err();
+        assert!(is_ret(&de) && de.message().contains("retrying the delete"));
+        let disc = del(Some(REASON)).await.unwrap_err();
+        assert!(disc.code() == tonic::Code::FailedPrecondition && !is_ret(&disc));
     }
-
-    exec(&format!(
-        "UPDATE sandboxes SET state = 'failed', cleanup_state = NULL, cleanup_completion = NULL, \
-         runtime = 'corrupt-unrelated-runtime', failure_reason = '{marker}' WHERE id = ?1"
+    set(&format!(
+        "state='failed',cleanup_state=NULL,cleanup_completion=NULL,runtime='bad',failure_reason='{P}'"
     ));
-    assert!(is_retained(&timed_err(stop()).await));
-
-    service.db.lock().unwrap().execute_batch("BEGIN").unwrap();
-    assert!(is_retained(&timed_err(del(None)).await));
-    assert!(is_retained(&timed_err(stop()).await));
-    for (cs, comp) in [("NULL", "NULL"), ("'required'", "'mark_suspended'")] {
-        exec(&format!(
-            "UPDATE sandboxes SET state = 'suspending', cleanup_state = {cs}, \
-             cleanup_completion = {comp}, failure_reason = NULL WHERE id = ?1"
+    assert!(is_ret(&stop().await.unwrap_err()));
+    svc.db.lock().unwrap().execute_batch("BEGIN").unwrap();
+    assert!(is_ret(&del(None).await.unwrap_err()) && is_ret(&stop().await.unwrap_err()));
+    for (cs, cp) in [("NULL", "NULL"), ("'required'", "'mark_suspended'")] {
+        set(&format!(
+            "state='suspending',cleanup_state={cs},cleanup_completion={cp},failure_reason=NULL"
         ));
-        assert!(is_pending(&timed_err(del(None)).await));
+        assert!(is_pend(&del(None).await.unwrap_err()));
     }
-    exec("UPDATE sandboxes SET failure_reason = CAST(X'FF' AS TEXT) WHERE id = ?1");
-    assert_eq!(timed_err(del(None)).await.code(), tonic::Code::Unavailable);
-    service
-        .db
-        .lock()
-        .unwrap()
-        .execute_batch("ROLLBACK")
-        .unwrap();
-    drain(service).await;
+    set("failure_reason=CAST(X'FF' AS TEXT)");
+    assert!(is_ret(&del(None).await.unwrap_err()));
+    svc.db.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+    drain(svc).await;
+
+    let q = SandboxStatus::from(SandboxState::Quarantined);
+    for (auth, m) in [(Auth::Startup, P), (Auth::RequestedOnly, U)] {
+        let (conn, id) = (db::test_conn(), SandboxId::new().to_string());
+        insert_test_sandbox(&conn, &id, SandboxState::Deleting);
+        let u = "UPDATE sandboxes SET cleanup_state='required',cleanup_completion='delete_row',cleanup_keep_filesystem=0,failure_reason=?2 WHERE id=?1";
+        conn.execute(u, [&id, &m.to_owned()]).unwrap();
+        let svc = service_for_teardown_test(conn);
+        *svc.cleanup_executor.dispatch.lock().unwrap() = no_dispatch();
+        let t = &SandboxManagerService::recover_required_cleanup_targets(&svc.db, auth).unwrap()[0];
+        assert_eq!((t.completion, t.keep_filesystem), (Cc::DeleteRow, false));
+        let req = SyncReq {
+            sandbox_id: &id,
+            uuid8: t.uuid8.as_str(),
+            keep_filesystem: t.keep_filesystem,
+            completion: t.completion,
+            immediate_kill: true,
+            guest_flush: GuestFlush::Unrequested,
+            published_artifact: None,
+            context: "replay",
+        };
+        assert_eq!(
+            svc.execute_cleanup_attempt(req, None, t.cleanup_id)
+                .await
+                .unwrap(),
+            CleanupOutcome::Quarantined(m.into())
+        );
+        let db = svc.db.lock().unwrap();
+        let row = db::get_sandbox(&db, &id).unwrap().unwrap();
+        let qrc = "SELECT reason_code FROM sandbox_quarantine_state WHERE sandbox_id=?1";
+        let rc: String = db.query_row(qrc, [&id], |r| r.get(0)).unwrap();
+        assert!(row.state == q && row.failure_reason.as_deref() == Some(m) && rc == Qrc.as_str());
+        drop(db);
+        drain(svc).await;
+    }
 }

@@ -1444,11 +1444,10 @@ impl SandboxManagerService {
 fn retained_eviction_refusal(sandbox_id: &str) -> Status {
     tracing::warn!(
         sandbox_id,
-        "refusing eviction: the retained filesystem may be the sandbox's only copy; discard it \
-         explicitly to release it"
+        "refusing eviction: retained filesystem may be only copy"
     );
-    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(format!(
-        "sandbox {sandbox_id}'s retained filesystem may be its only copy; only a discard delete \
-         erases it"
-    ))
+    let msg = format!(
+        "sandbox {sandbox_id}'s retained filesystem may be its only copy; only a discard delete erases it"
+    );
+    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(msg)
 }

@@ -54,6 +54,25 @@ macro_rules! without_retention_marker_sql {
 const WITHOUT_RETENTION_MARKER_SQL: &str = without_retention_marker_sql!();
 const WITHOUT_S_RETENTION_MARKER_SQL: &str = without_retention_marker_sql!("s.failure_reason");
 
+pub(crate) fn row_retention_marker(val: rusqlite::types::ValueRef<'_>) -> Option<&'static str> {
+    use rusqlite::types::ValueRef as V;
+    match val {
+        V::Null => None,
+        V::Text(b) => match std::str::from_utf8(b) {
+            Ok(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE) => {
+                Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
+            }
+            Ok(SUSPEND_CAPTURE_UNRESOLVED) | Err(_) => Some(SUSPEND_CAPTURE_UNRESOLVED),
+            Ok(_) => None,
+        },
+        _ => Some(SUSPEND_CAPTURE_UNRESOLVED),
+    }
+}
+
+pub(crate) fn row_has_retention_marker(val: rusqlite::types::ValueRef<'_>) -> bool {
+    row_retention_marker(val).is_some()
+}
+
 /// SQL expression preserving retention markers in `sandboxes.failure_reason`.
 macro_rules! preserve_retention_failure_reason_sql {
     ($incoming:literal) => {

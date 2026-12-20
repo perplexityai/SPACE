@@ -324,61 +324,56 @@ pub(crate) fn status_and_retention(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<SandboxRetentionStatus>> {
-    use rusqlite::types::ValueRef;
-    let sql = "SELECT state, cleanup_state, cleanup_completion, failure_reason, \
-               space_api_route_execution_generation FROM sandboxes WHERE id = ?1";
-    let Some((state, cleanup_state, completion_raw, failure_reason, execution_generation)) = conn
-        .query_row(sql, params![id], |row| {
-            let exec_gen = match row.get_ref(4)? {
-                ValueRef::Null => Ok(None),
-                ValueRef::Integer(v) => ExecutionGeneration::new(v)
-                    .map(Some)
-                    .map_err(|e| e.to_string()),
-                other => Err(format!(
-                    "invalid execution_generation type: {:?}",
-                    other.data_type()
-                )),
-            };
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                exec_gen,
-            ))
-        })
-        .optional()?
-    else {
+    use rusqlite::types::ValueRef as V;
+    const Q4: &str = "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1";
+    const Q5: &str = "SELECT state, cleanup_state, cleanup_completion, failure_reason, space_api_route_execution_generation FROM sandboxes WHERE id = ?1";
+    let dec = |r: &rusqlite::Row<'_>, g| -> rusqlite::Result<_> {
+        let (st, cs, cp) = (
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        );
+        Ok((st, cs, cp, row_retention_marker(r.get_ref(3)?), g))
+    };
+    let q5 = conn.query_row(Q5, [id], |r| {
+        let g = match r.get_ref(4)? {
+            V::Null => Ok(None),
+            V::Integer(v) => ExecutionGeneration::new(v)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            o => Err(format!("invalid generation type: {:?}", o.data_type())),
+        };
+        dec(r, g)
+    });
+    let row = match q5.optional() {
+        Ok(row) => row,
+        Err(e) => conn
+            .query_row(Q4, [id], |r| dec(r, Err(e.to_string())))
+            .optional()?,
+    };
+    let Some((state, cleanup_state, comp, marker, execution_generation)) = row else {
         return Ok(None);
     };
-    let Some(status) = SandboxStatus::from_columns(&state, cleanup_state.as_deref()) else {
-        return Ok(Some(SandboxRetentionStatus {
-            status: Err(UnknownStatus {
+    let (status, erase_safety) = match SandboxStatus::from_columns(&state, cleanup_state.as_deref())
+    {
+        Some(s) => {
+            let c = comp
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| Error::invalid_query())?;
+            (Ok(s), Some(super::sandbox_erase_safety(s, c, marker)))
+        }
+        None => (
+            Err(UnknownStatus {
                 state,
                 cleanup_state,
             }),
-            erase_safety: None,
-            execution_generation,
-        }));
+            None,
+        ),
     };
-    let completion = completion_raw
-        .as_deref()
-        .map(str::parse::<CleanupCompletion>)
-        .transpose()
-        .map_err(|_| {
-            Error::from(rusqlite::Error::FromSqlConversionFailure(
-                2,
-                Type::Text,
-                "unknown cleanup_completion".into(),
-            ))
-        })?;
-    let erase_safety = Some(super::sandbox_erase_safety(
-        status,
-        completion,
-        failure_reason.as_deref(),
-    ));
     Ok(Some(SandboxRetentionStatus {
-        status: Ok(status),
+        status,
         erase_safety,
         execution_generation,
     }))
@@ -567,6 +562,37 @@ db_private_outside_tests! {
             None if previous.is_none() => Ok(None),
             None => Err(Error::invalid_query()),
         }
+    }
+}
+
+pub(crate) fn node_execution_fence_and_retention(
+    conn: &Connection,
+    sandbox_id: &str,
+) -> Result<(
+    Option<pplx_space_node_mgr_protocol::execution_fence::ExecutionFence>,
+    bool,
+)> {
+    use pplx_space_node_mgr_protocol::execution_fence::ExecutionFence;
+    const Q: &str = "SELECT node_execution_id, previous_node_execution_id, failure_reason FROM sandboxes WHERE id = ?1";
+    let (cur, prev, ret): (Option<String>, Option<String>, bool) =
+        conn.query_row(Q, [sandbox_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                row_has_retention_marker(r.get_ref(2)?),
+            ))
+        })?;
+    let p = |s: String| {
+        s.parse::<SandboxActivationAttemptId>()
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
+    };
+    match (cur, prev) {
+        (Some(c), prev) => Ok((
+            Some(ExecutionFence::new(p(c)?, prev.map(p).transpose()?)),
+            ret,
+        )),
+        (None, None) => Ok((None, ret)),
+        (None, Some(_)) => Err(Error::invalid_query()),
     }
 }
 
@@ -1825,6 +1851,7 @@ pub fn delete_sandbox_if_inventory_witness_matches(
         current.state.unowned(),
         Some(SandboxState::Stopping | SandboxState::Deleting | SandboxState::Quarantined)
     ) || current.erase_safety() == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy
+        || suspend_evidence_requires_retention(current.failure_reason.as_deref())
     {
         return Ok(InventoryStaleRowMutation::Deferred(
             InventoryOwnershipReason::LifecycleOwned,
@@ -1838,7 +1865,13 @@ pub fn delete_sandbox_if_inventory_witness_matches(
     let execution_generation = current.space_api_route_identity.execution_generation;
     delete_sandbox_child_rows(&tx, &observed.id)?;
     let deleted = tx
-        .execute("DELETE FROM sandboxes WHERE id = ?1", params![&observed.id])
+        .execute(
+            concat!(
+                "DELETE FROM sandboxes WHERE id = ?1 AND ",
+                without_retention_marker_sql!()
+            ),
+            params![&observed.id],
+        )
         .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
     if deleted != 1 {
         return Ok(InventoryStaleRowMutation::WitnessChanged);

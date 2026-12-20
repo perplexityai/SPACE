@@ -830,6 +830,12 @@ pub fn record_cleanup_episode_failure(
     Ok(changed == 1)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanupTargetCurrency {
+    Superseded,
+    Current(Option<&'static str>),
+}
+
 db_private_outside_tests! {
     fn cleanup_episode_current(
         conn: &Connection,
@@ -851,6 +857,63 @@ db_private_outside_tests! {
             params![sandbox_id, cleanup_id.to_string()],
             |row| row.get(0),
         )
+    }
+}
+
+pub(crate) fn cleanup_target_currency(
+    conn: &Connection,
+    id: &str,
+    completion: CleanupCompletion,
+    cleanup_id: Option<SandboxCleanupEpisodeId>,
+) -> Result<CleanupTargetCurrency> {
+    use CleanupTargetCurrency::{Current, Superseded};
+    if let Some(cid) = cleanup_id {
+        let sql = "SELECT s.failure_reason FROM sandbox_cleanup_episodes e \
+            JOIN sandboxes s ON s.id = e.sandbox_id \
+            WHERE e.sandbox_id = ?1 AND e.cleanup_id = ?2 AND e.phase = 'requested' \
+              AND s.cleanup_state IS NOT NULL AND s.cleanup_completion = e.completion \
+              AND s.cleanup_keep_filesystem = e.keep_filesystem";
+        let m = conn.query_row(sql, params![id, cid.to_string()], |r| {
+            Ok(row_retention_marker(r.get_ref(0)?))
+        });
+        return Ok(m.optional()?.map_or(Superseded, Current));
+    }
+    const Q: &str = "SELECT state, cleanup_completion, cleanup_state, failure_reason FROM sandboxes WHERE id = ?1";
+    let row = conn.query_row(Q, [id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            row_retention_marker(r.get_ref(3)?),
+        ))
+    });
+    let Some((st, raw, cs, m)) = row.optional()? else {
+        return Ok(Superseded);
+    };
+    let Some(status) = SandboxStatus::from_columns(&st, cs.as_deref()) else {
+        return Ok(Superseded);
+    };
+    let err = |e| rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(e));
+    let intent = raw.map(|v| v.parse().map_err(err)).transpose()?;
+    Ok(if completion.owns_intent(status, intent) {
+        Current(m)
+    } else {
+        Superseded
+    })
+}
+
+fn delete_unretained_sandbox_row(tx: &Connection, id: &str) -> Result<()> {
+    const Q: &str = concat!(
+        "DELETE FROM sandboxes WHERE id = ?1 AND ",
+        without_retention_marker_sql!()
+    );
+    let n = tx
+        .execute(Q, [id])
+        .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
+    if n == 1 {
+        Ok(())
+    } else {
+        Err(Error::no_rows())
     }
 }
 
@@ -1118,7 +1181,10 @@ fn apply_cleanup_state(
                     ELSE state_changed_at
                 END,
                 updated_at = ?2
-          WHERE id = ?3"
+          WHERE id = ?3
+            AND (?1 = 'quarantined' OR ",
+            without_retention_marker_sql!(),
+            ")"
         ),
         params![
             target_state.as_str(),
@@ -1203,6 +1269,12 @@ fn retire_quarantine_recovery(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompleteCleanupEpisodeOutcome {
+    Applied,
+    Quarantined(&'static str),
+}
+
 /// Apply an activation rollback and retire its fence in one transaction.
 ///
 /// Runtime cleanup happens before this call. The episode id prevents an old
@@ -1213,21 +1285,33 @@ pub fn complete_cleanup_episode_for_job(
     sandbox_id: &str,
     cleanup_id: SandboxCleanupEpisodeId,
     job_id: Option<&JobId>,
-) -> std::result::Result<Option<()>, CompleteCleanupEpisodeError> {
+) -> std::result::Result<Option<CompleteCleanupEpisodeOutcome>, CompleteCleanupEpisodeError> {
     let tx = immediate_transaction(conn)?;
-    let Some(episode) = cleanup_episode(&tx, sandbox_id)? else {
+    let Some(mut episode) = cleanup_episode(&tx, sandbox_id)? else {
         tx.commit()?;
         return Ok(None);
     };
-    if episode.id != cleanup_id
-        || episode.requested_at.is_none()
-        || !cleanup_episode_current(&tx, sandbox_id, cleanup_id)?
-    {
+    let CleanupTargetCurrency::Current(retained_marker) =
+        cleanup_target_currency(&tx, sandbox_id, episode.completion, Some(cleanup_id))?
+    else {
+        tx.commit()?;
+        return Ok(None);
+    };
+    if episode.id != cleanup_id || episode.requested_at.is_none() {
         tx.commit()?;
         return Ok(None);
     }
 
     let previous_read = current_status_or_text(&tx, sandbox_id)?;
+    let retained_quarantine =
+        retained_marker.filter(|_| episode.completion != CleanupCompletion::Quarantine);
+    if let Some(marker) = retained_quarantine {
+        episode.completion = CleanupCompletion::Quarantine;
+        episode.entered_from_state = None;
+        episode.quarantine_reason_code =
+            Some(SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed);
+        episode.failure_message = Some(marker.to_owned());
+    }
     validate_cleanup_completion_artifact(&tx, sandbox_id, &episode)?;
     let recovery = match match_quarantine_recovery(&tx, sandbox_id, cleanup_id, &episode)? {
         QuarantineRecoveryMatch::NotApplicable => None,
@@ -1244,8 +1328,7 @@ pub fn complete_cleanup_episode_for_job(
             .or(runtime_execution_generation(&tx, sandbox_id)?);
         record_cleanup_execution_delete_receipt(&tx, sandbox_id, execution_generation)?;
         delete_sandbox_child_rows(&tx, sandbox_id)?;
-        tx.execute("DELETE FROM sandboxes WHERE id = ?1", params![sandbox_id])
-            .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
+        delete_unretained_sandbox_row(&tx, sandbox_id)?;
     } else {
         if !complete_state_cleanup(&tx, sandbox_id, cleanup_id, &episode, recovery.as_ref())? {
             tx.commit()?;
@@ -1267,7 +1350,10 @@ pub fn complete_cleanup_episode_for_job(
         )?;
     }
 
-    cleanup_jobs::finish_in_transaction(&tx, job_id, &cleanup_jobs::CleanupOutcome::Applied)?;
+    let job_outcome = retained_quarantine.map_or(cleanup_jobs::CleanupOutcome::Applied, |m| {
+        cleanup_jobs::CleanupOutcome::Quarantined(m.to_owned())
+    });
+    cleanup_jobs::finish_in_transaction(&tx, job_id, &job_outcome)?;
     tx.commit()?;
     if episode.completion == CleanupCompletion::Quarantine {
         emit_sandbox_quarantined_event(
@@ -1293,7 +1379,10 @@ pub fn complete_cleanup_episode_for_job(
             None,
         );
     }
-    Ok(Some(()))
+    Ok(Some(retained_quarantine.map_or(
+        CompleteCleanupEpisodeOutcome::Applied,
+        CompleteCleanupEpisodeOutcome::Quarantined,
+    )))
 }
 
 /// Why ordinary cleanup may not erase a sandbox row and its filesystem.
@@ -1307,11 +1396,10 @@ pub enum SandboxEraseSafety {
 db_private_outside_tests! {
     /// Classify whether erasing this record would drop unpublished suspend state.
     ///
-    /// Fails closed on retention markers: any row carrying a retention marker
-    /// classifies as [`SandboxEraseSafety::RetainedFilesystemOnlyCopy`] regardless
-    /// of lifecycle state or cleanup ownership. Only an unmarked row can classify
-    /// as [`SandboxEraseSafety::SuspendPublicationPending`] or
-    /// [`SandboxEraseSafety::Safe`].
+    /// The live and retry-owned states still have a suspend completion that can
+    /// publish. A terminal missing-artifact failure cannot publish, but its
+    /// retained rootfs may be the only copy of the sandbox's latest work. The
+    /// failure reason is the durable witness for that distinct safety condition.
     fn sandbox_erase_safety(
         state: impl Into<SandboxStatus>,
         cleanup_completion: Option<CleanupCompletion>,
@@ -1521,7 +1609,8 @@ pub fn complete_row_intent_cleanup_for_job(
             CompleteRowIntentCleanupDisposition::Applied
         });
     }
-    if let Some(parsed_sandbox_id) = parsed_delete_sandbox_id {
+    let retained = suspend_evidence_requires_retention(row.failure_reason.as_deref());
+    if let Some(parsed_sandbox_id) = parsed_delete_sandbox_id.filter(|_| !retained) {
         if let Some(receipt) = pending_delete_receipt {
             // A caller-supplied expected receipt was matched by the hoisted
             // ownership check. Startup and operator recovery instead derive
@@ -1538,19 +1627,16 @@ pub fn complete_row_intent_cleanup_for_job(
             row.space_api_route_identity.execution_generation,
         )?;
         delete_sandbox_child_rows(&tx, sandbox_id)?;
-        tx.execute("DELETE FROM sandboxes WHERE id = ?1", params![sandbox_id])
-            .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
+        delete_unretained_sandbox_row(&tx, sandbox_id)?;
         cleanup_jobs::finish_in_transaction(&tx, job_id, &cleanup_jobs::CleanupOutcome::Applied)?;
         tx.commit()?;
         return Ok(CompleteRowIntentCleanupDisposition::Applied);
     }
 
-    let missing_suspend_artifact = (completion == CleanupCompletion::MarkSuspended
-        && (suspend_evidence_requires_retention(row.failure_reason.as_deref())
-            || (published_suspend_artifact.is_none()
-                && !sandbox_has_registered_full_suspend_artifact(&tx, &row)?)))
-        || (completion == CleanupCompletion::MarkStopped
-            && suspend_evidence_requires_retention(row.failure_reason.as_deref()));
+    let missing_suspend_artifact = (retained && completion != CleanupCompletion::Quarantine)
+        || (completion == CleanupCompletion::MarkSuspended
+            && published_suspend_artifact.is_none()
+            && !sandbox_has_registered_full_suspend_artifact(&tx, &row)?);
     let orphan_cleanup = completion == CleanupCompletion::Quarantine
         && row.template == ORPHANED_SANDBOX_TEMPLATE
         && row.user == ORPHANED_SANDBOX_OWNER;
@@ -1589,7 +1675,9 @@ pub fn complete_row_intent_cleanup_for_job(
         target_state,
         None,
         failure_reason,
-        published_suspend_artifact,
+        (!missing_suspend_artifact)
+            .then_some(published_suspend_artifact)
+            .flatten(),
     )? {
         return Err(Error::no_rows().into());
     }

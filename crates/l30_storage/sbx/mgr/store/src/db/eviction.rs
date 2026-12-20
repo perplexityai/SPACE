@@ -335,12 +335,10 @@ pub fn claim_quarantined_sandbox_for_eviction(
     expected_updated_at: &str,
 ) -> Result<QuarantinedEvictionClaim> {
     let tx = immediate_transaction(conn)?;
-    if get_sandbox(&tx, id)?.is_some_and(|row| {
-        matches!(
-            row.erase_safety(),
-            SandboxEraseSafety::RetainedFilesystemOnlyCopy
-        )
-    }) {
+    if read::sandbox_view(&tx, id)
+        .status_and_retention()?
+        .is_some_and(|r| r.erase_safety == Some(SandboxEraseSafety::RetainedFilesystemOnlyCopy))
+    {
         tx.commit()?;
         return Ok(QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy);
     }

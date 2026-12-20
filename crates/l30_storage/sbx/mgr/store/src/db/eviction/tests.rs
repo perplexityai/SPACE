@@ -195,84 +195,70 @@ fn a_suspended_eviction_claim_waits_for_the_sandboxes_other_artifacts() {
 
 #[test]
 fn eviction_claims_refuse_retention_markers_in_every_evictable_state() {
-    use crate::db::eviction_scan::{idle_suspended_candidates, legacy_reupload_candidates};
-    for expr in [
+    use {
+        crate::db::eviction_scan as sc, QuarantinedEvictionClaim::Claimed, SandboxState as S,
+        claim_deleted_suspended_sandbox_for_eviction as c_del,
+        claim_failed_restoring_sandbox_for_eviction as c_rst,
+        claim_quarantined_sandbox_for_eviction as c_q,
+        claim_retired_teardown_execution_for_release as c_rel,
+        claim_stale_upgrade_copy_for_eviction as c_upg,
+        claim_stopped_sandbox_for_eviction as c_stp, claim_suspended_sandbox_for_eviction as c_sus,
+        claim_teardown_suspend_failed_sandbox_for_eviction as c_td,
+    };
+    let c = "current_local_artifact_id=NULL,current_local_artifact_kind=NULL,current_local_artifact_origin=NULL";
+    let p = "current_local_artifact_kind='full',current_local_artifact_origin='suspend'";
+    let g1 = ExecutionGeneration::new(1).unwrap();
+    for e in [
         format!("'{SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE}'"),
         format!("'{SUSPEND_CAPTURE_UNRESOLVED}'"),
-        "X'01'".to_owned(),
+        "X'01'".into(),
     ] {
         let conn = test_conn();
         let (id, pin) = pinned_suspended(&conn);
-        let mark = |sql: &str| conn.execute(sql, [&id]).unwrap();
-        let status = || read::sandbox_view(&conn, &id).current_status().unwrap();
+        let run = |s: &str| conn.execute(&format!("UPDATE sandboxes SET {s} WHERE id=?1"), [&id]);
+        let st = || read::sandbox_view(&conn, &id).current_status().unwrap();
         let gens = activation_generations(&conn, &id).unwrap().unwrap();
-        mark(&format!(
-            "UPDATE sandboxes SET updated_at = '10', failure_reason = {expr} WHERE id = ?1"
-        ));
-        assert!(!claim_suspended_sandbox_for_eviction(&conn, &id, Some(&pin), None).unwrap());
+        run(&format!("updated_at='10', failure_reason={e}")).unwrap();
+        assert!(!c_sus(&conn, &id, Some(&pin), None).unwrap());
+        assert!(!c_del(&conn, &id, Some(&pin), None).unwrap());
+        assert!(!c_upg(&conn, &id, &pin, &gens).unwrap());
         assert!(
-            !claim_deleted_suspended_sandbox_for_eviction(&conn, &id, Some(&pin), None).unwrap()
-        );
-        assert!(!claim_stale_upgrade_copy_for_eviction(&conn, &id, &pin, &gens).unwrap());
-        assert!(
-            idle_suspended_candidates(&conn, 100, None, None, 10)
+            sc::idle_suspended_candidates(&conn, 100, None, None, 10)
                 .unwrap()
                 .is_empty()
         );
-        let clear_pin = "current_local_artifact_id = NULL, current_local_artifact_kind = NULL, current_local_artifact_origin = NULL";
-        mark(&format!("UPDATE sandboxes SET {clear_pin} WHERE id = ?1"));
+        run(c).unwrap();
         assert!(
-            legacy_reupload_candidates(&conn, 100, 10)
+            sc::legacy_reupload_candidates(&conn, 100, 10)
                 .unwrap()
                 .is_empty()
         );
-
-        for (st, exp) in [
-            ("stopped", SandboxState::Stopped),
-            ("restoring", SandboxState::Restoring),
-            ("quarantined", SandboxState::Quarantined),
+        for (nm, s) in [
+            ("stopped", S::Stopped),
+            ("restoring", S::Restoring),
+            ("quarantined", S::Quarantined),
         ] {
-            mark(&format!(
-                "UPDATE sandboxes SET state = '{st}', {clear_pin}, \
-                 updated_at = '10', failure_reason = {expr} WHERE id = ?1"
-            ));
-            let c = match exp {
-                SandboxState::Stopped => {
-                    claim_stopped_sandbox_for_eviction(&conn, &id, "10").unwrap()
-                }
-                SandboxState::Restoring => {
-                    claim_failed_restoring_sandbox_for_eviction(&conn, &id, "10").unwrap()
-                }
-                SandboxState::Quarantined => matches!(
-                    claim_quarantined_sandbox_for_eviction(&conn, &id, "10"),
-                    Ok(QuarantinedEvictionClaim::Claimed)
-                ),
+            run(&format!(
+                "state='{nm}', {c}, updated_at='10', failure_reason={e}"
+            ))
+            .unwrap();
+            let ok = match s {
+                S::Stopped => c_stp(&conn, &id, "10").unwrap(),
+                S::Restoring => c_rst(&conn, &id, "10").unwrap(),
+                S::Quarantined => c_q(&conn, &id, "10").unwrap() == Claimed,
                 _ => unreachable!(),
             };
-            assert!(
-                !c && status() == Some(Ok(SandboxStatus::from(exp))),
-                "{st} {expr}"
-            );
+            assert!(!ok && st() == Some(Ok(SandboxStatus::from(s))), "{nm} {e}");
         }
-
-        let art = LocalArtifactId::new();
-        let gen1 = ExecutionGeneration::new(1).unwrap();
-        let (k, o) = (ArtifactKind::Full, ArtifactOrigin::Suspend);
-        insert_local_artifact(&conn, &id, art, k, o, None, "/s").unwrap();
-        begin_teardown_suspend_operation(&conn, &id, gen1).unwrap();
-        mark(&format!(
-            "UPDATE sandboxes SET state = 'suspending', cleanup_state = NULL, \
-             current_local_artifact_id = '{art}', current_local_artifact_kind = 'full', \
-             current_local_artifact_origin = 'suspend', state_changed_at = '10', \
-             failure_reason = {expr} WHERE id = ?1"
-        ));
-        assert!(!claim_retired_teardown_execution_for_release(&conn, &id, gen1, art).unwrap());
-        assert!(
-            !claim_teardown_suspend_failed_sandbox_for_eviction(&conn, &id, art, "10").unwrap()
+        let pid: LocalArtifactId = pin.parse().unwrap();
+        begin_teardown_suspend_operation(&conn, &id, g1).unwrap();
+        let u = format!(
+            "state='suspending',cleanup_state=NULL,current_local_artifact_id='{pin}',{p},state_changed_at='10',failure_reason={e}"
         );
-        assert_eq!(
-            status(),
-            Some(Ok(SandboxStatus::Unowned(SandboxState::Suspending)))
-        );
+        run(&u).unwrap();
+        assert!(!c_rel(&conn, &id, g1, pid).unwrap() && !c_td(&conn, &id, pid, "10").unwrap());
+        assert_eq!(st(), Some(Ok(SandboxStatus::Unowned(S::Suspending))));
+        run("failure_reason=NULL").unwrap();
+        assert!(c_rel(&conn, &id, g1, pid).unwrap());
     }
 }

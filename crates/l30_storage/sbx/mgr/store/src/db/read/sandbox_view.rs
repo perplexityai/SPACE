@@ -154,6 +154,28 @@ impl SandboxView<'_> {
         crate::db::cleanup_intent_current(self.conn, self.id, completion)
     }
 
+    pub fn cleanup_target_currency(
+        &self,
+        completion: CleanupCompletion,
+        cleanup_id: Option<SandboxCleanupEpisodeId>,
+    ) -> Result<crate::db::CleanupTargetCurrency> {
+        crate::db::cleanup_target_currency(self.conn, self.id, completion, cleanup_id)
+    }
+
+    pub fn node_execution_fence_and_retention(&self) -> Result<(Option<ExecutionFence>, bool)> {
+        crate::db::node_execution_fence_and_retention(self.conn, self.id)
+    }
+
+    pub fn runtime_execution_generation_or(
+        &self,
+        cached: Option<std::result::Result<Option<ExecutionGeneration>, String>>,
+    ) -> std::result::Result<Option<ExecutionGeneration>, String> {
+        cached.unwrap_or_else(|| {
+            self.runtime_execution_generation()
+                .map_err(|e| e.to_string())
+        })
+    }
+
     /// The current and last-observed route provenance. A missing row is an
     /// error.
     pub fn activation_route_provenance(&self) -> Result<ActivationRouteProvenance> {

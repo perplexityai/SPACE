@@ -2696,53 +2696,36 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
 
 #[test]
 fn orphan_adoption_transaction_refuses_mid_flight_retention_marker() {
+    use crate::db::{self, PlanRejectionRunEffect::Leaves};
     use crate::db::{
-        self, PlanRejectionRunEffect::Leaves,
-        QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch,
+        QuarantineRecoveryNoProgressReason::RestoreEvidenceMismatch as Mismatch,
         SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as M,
     };
-    use crate::service::recovery::quarantine_recovery_no_progress_reason;
-    use crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy;
-    use pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing as Orphan;
-
+    use pplx_space_sandbox_model::SandboxQuarantineReasonCode::OrphanedSandboxRowMissing as O;
     let conn = db::test_conn();
-    let sid = db::test_fixtures::setup_quarantine_recovery_episode(&conn, Orphan);
+    let sid = db::test_fixtures::setup_quarantine_recovery_episode(&conn, O);
     let id = sid.to_string();
-    let cand = db::scan_quarantine_recovery_candidates(&conn)
-        .unwrap()
-        .candidates
-        .remove(0);
-    let claim = db::claim_quarantine_recovery_candidate(&conn, &cand, Leaves)
-        .unwrap()
-        .unwrap();
-    conn.execute(
-        "UPDATE sandboxes SET failure_reason = ?2 WHERE id = ?1",
-        (&id, M),
-    )
-    .unwrap();
+    let cands = db::scan_quarantine_recovery_candidates(&conn).unwrap();
+    let cl = db::claim_quarantine_recovery_candidate(&conn, &cands.candidates[0], Leaves).unwrap();
+    let claim = cl.unwrap();
+    let u = "UPDATE sandboxes SET failure_reason=?2 WHERE id=?1";
+    conn.execute(u, (&id, M)).unwrap();
     let (mut meta, _) = disk_artifact_meta();
     meta.sandbox_id = id.clone();
-    let plan = orphan_plan(Orphan);
+    let plan = orphan_plan(O);
     let uri = pplx_space_artifact_model::ExactStorageUri::parse(&plan.storage_uri).unwrap();
     let ctx = super::QuarantineRecoveryContext {
         plan: &plan,
         claim: &claim,
     };
-    let input = super::RestoringRowInput::new(&meta, &uri, None);
-    let err =
-        super::adopt_restoring_row_under_recovery_claim(&conn, sid, &id, input, Some(&ctx), false)
-            .unwrap_err();
-    assert!(matches!(err, RetainedFilesystemOnlyCopy { .. }));
-    assert_eq!(
-        quarantine_recovery_no_progress_reason(&err),
-        RestoreEvidenceMismatch
+    let inp = super::RestoringRowInput::new(&meta, &uri, None);
+    let f = super::adopt_restoring_row_under_recovery_claim;
+    let err = f(&conn, sid, &id, inp, Some(&ctx), false).unwrap_err();
+    let r = crate::service::recovery::quarantine_recovery_no_progress_reason(&err);
+    let ok = matches!(
+        err,
+        crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy { .. }
     );
-    assert_eq!(
-        db::get_sandbox(&conn, &id)
-            .unwrap()
-            .unwrap()
-            .failure_reason
-            .as_deref(),
-        Some(M)
-    );
+    let row = db::get_sandbox(&conn, &id).unwrap().unwrap();
+    assert!(ok && r == Mismatch && row.failure_reason.as_deref() == Some(M));
 }

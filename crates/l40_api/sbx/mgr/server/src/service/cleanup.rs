@@ -444,34 +444,26 @@ fn enforce_retention_status(
     operation: &'static str,
     refuse_suspend_pending: bool,
 ) -> Result<(), CleanupAdmissionError> {
-    let status = row.status.as_ref().copied().map_err(|unknown| {
-        Status::unavailable(format!(
-            "inspect sandbox status during {operation} admission failed: unknown sandbox status '{unknown}'"
-        ))
-    })?;
+    use {crate::db::SandboxEraseSafety as Es, CleanupAdmissionError as E};
+    let st =
+        row.status.as_ref().copied().map_err(|u| {
+            Status::unavailable(format!("{operation} admission: unknown status '{u}'"))
+        })?;
     match row.erase_safety {
-        Some(crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy) => {
-            Err(CleanupAdmissionError::RetainedFilesystemOnlyCopy {
+        Some(Es::RetainedFilesystemOnlyCopy) => Err(E::RetainedFilesystemOnlyCopy {
+            sandbox_id,
+            operation,
+        }),
+        Some(Es::SuspendPublicationPending) if refuse_suspend_pending => {
+            Err(E::SuspendPublicationPending {
                 sandbox_id,
-                operation,
+                state: st,
             })
         }
-        Some(crate::db::SandboxEraseSafety::SuspendPublicationPending)
-            if refuse_suspend_pending =>
-        {
-            Err(CleanupAdmissionError::SuspendPublicationPending {
-                sandbox_id,
-                state: status,
-            })
+        Some(Es::Safe | Es::SuspendPublicationPending) => Ok(()),
+        None => {
+            Err(Status::unavailable(format!("{operation} admission: missing erase safety")).into())
         }
-        Some(
-            crate::db::SandboxEraseSafety::Safe
-            | crate::db::SandboxEraseSafety::SuspendPublicationPending,
-        ) => Ok(()),
-        None => Err(Status::unavailable(format!(
-            "inspect sandbox status during {operation} admission failed: missing erase safety"
-        ))
-        .into()),
     }
 }
 
@@ -1370,14 +1362,12 @@ impl SandboxManagerService {
                 if (target_state == SandboxState::Deleting && completion.deletes_row())
                     || target_state == SandboxState::Stopping
                 {
-                    let retention = crate::db::read::sandbox_view(&db, &sandbox_id_string)
+                    let row = crate::db::read::sandbox_view(&db, &sandbox_id_string)
                         .status_and_retention()
-                        .map_err(|read_error| {
-                            Status::unavailable(format!(
-                                "inspect retained filesystem before unpersisted cleanup failed: {read_error}"
-                            ))
+                        .map_err(|e| {
+                            Status::unavailable(format!("inspect retained filesystem failed: {e}"))
                         })?;
-                    if let Some(row) = retention.as_ref() {
+                    if let Some(row) = row.as_ref() {
                         let is_stop = target_state == SandboxState::Stopping;
                         enforce_retention_status(
                             sandbox_id,
@@ -1517,51 +1507,39 @@ impl SandboxManagerService {
                 }
             }
         } else if target_state == SandboxState::Stopping {
-            let retention = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+            let ret = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .status_and_retention()
-                .map_err(|error| {
-                    Status::internal(format!(
-                        "inspect sandbox status during stop admission failed: {error}"
-                    ))
-                })?;
-            if let Some(row) = retention.as_ref() {
+                .map_err(|e| Status::internal(format!("inspect stop status failed: {e}")))?;
+            if let Some(row) = ret.as_ref() {
                 enforce_retention_status(sandbox_id, row, "stop", false)?;
             }
-            cached_current_status = Some(
-                retention
-                    .as_ref()
-                    .and_then(|row| row.status.as_ref().ok().copied()),
-            );
-            cached_execution_generation = Some(
-                retention
-                    .as_ref()
-                    .map_or(Ok(None), |row| row.execution_generation.clone()),
-            );
+            cached_current_status =
+                Some(ret.as_ref().and_then(|r| r.status.as_ref().ok().copied()));
+            cached_execution_generation = Some(ret.map_or(Ok(None), |r| r.execution_generation));
         }
-        let current_execution_generation = match cached_execution_generation.unwrap_or_else(|| {
-            crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .runtime_execution_generation()
-                .map_err(|error| error.to_string())
-        }) {
-            Ok(generation) => generation,
-            Err(error) if require_generation_inspection => {
-                return Err(Status::unavailable(format!(
-                    "inspect runtime generation during fenced cleanup admission failed: {error}"
-                ))
-                .into());
-            }
-            Err(error) => {
-                return Ok(CleanupAdmission::unpersisted(
-                    sandbox_id,
-                    None,
-                    Some(format!(
-                        "inspect runtime generation during cleanup admission failed: {error}"
-                    )),
-                    guest_flush_forbidden,
-                    fence,
-                ));
-            }
-        };
+        let current_execution_generation =
+            match crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+                .runtime_execution_generation_or(cached_execution_generation)
+            {
+                Ok(generation) => generation,
+                Err(error) if require_generation_inspection => {
+                    return Err(Status::unavailable(format!(
+                        "inspect runtime generation during fenced cleanup admission failed: {error}"
+                    ))
+                    .into());
+                }
+                Err(error) => {
+                    return Ok(CleanupAdmission::unpersisted(
+                        sandbox_id,
+                        None,
+                        Some(format!(
+                            "inspect runtime generation during cleanup admission failed: {error}"
+                        )),
+                        guest_flush_forbidden,
+                        fence,
+                    ));
+                }
+            };
         if let Some(observed_execution_generation) = mode.observed_execution_generation()
             && current_execution_generation != observed_execution_generation
         {
@@ -2152,16 +2130,29 @@ impl SandboxManagerService {
         completion.owns_row_intent(row)
     }
 
+    #[cfg(test)]
     pub(super) fn cleanup_attempt_still_current(
         db: &crate::db::SharedConnection,
         sandbox_id: &str,
         completion: CleanupCompletion,
     ) -> Result<bool, String> {
+        Ok(matches!(
+            Self::cleanup_target_currency(db, sandbox_id, completion, None)?,
+            crate::db::CleanupTargetCurrency::Current(_)
+        ))
+    }
+
+    fn cleanup_target_currency(
+        db: &crate::db::SharedConnection,
+        sandbox_id: &str,
+        completion: CleanupCompletion,
+        cleanup_id: Option<SandboxCleanupEpisodeId>,
+    ) -> Result<crate::db::CleanupTargetCurrency, String> {
         let db = db
             .lock()
             .map_err(|error| format!("database mutex poisoned: {error}"))?;
 
-        if completion.deletes_row() {
+        if cleanup_id.is_none() && completion.deletes_row() {
             let sandbox_id = sandbox_id
                 .parse::<SandboxId>()
                 .map_err(|error| error.to_string())?;
@@ -2170,31 +2161,12 @@ impl SandboxManagerService {
                 .pending_matches_observed_execution()
                 .map_err(|error| error.to_string())?
             {
-                return Ok(false);
+                return Ok(crate::db::CleanupTargetCurrency::Superseded);
             }
         }
         crate::db::read::sandbox_view(&db, sandbox_id)
-            .cleanup_intent_current(completion)
+            .cleanup_target_currency(completion, cleanup_id)
             .map_err(|error| error.to_string())
-    }
-
-    fn async_cleanup_attempt_still_current(
-        db: &crate::db::SharedConnection,
-        sandbox_id: &str,
-        completion: CleanupCompletion,
-        cleanup_id: Option<SandboxCleanupEpisodeId>,
-    ) -> Result<bool, String> {
-        if let Some(cleanup_id) = cleanup_id {
-            let db = db
-                .lock()
-                .map_err(|error| format!("database mutex poisoned: {error}"))?;
-
-            return crate::db::read::sandbox_view(&db, sandbox_id)
-                .cleanup_episode()
-                .current(cleanup_id)
-                .map_err(|error| error.to_string());
-        }
-        Self::cleanup_attempt_still_current(db, sandbox_id, completion)
     }
 
     fn validate_quarantine_recovery_artifact(
@@ -2273,7 +2245,10 @@ impl SandboxManagerService {
             )),
         };
         let route_stream_sandbox_id = sandbox_id.parse().ok();
-        let completion_result: Result<Option<()>, ApplyCleanupCompletionError> = self
+        let completion_result: Result<
+            Option<crate::db::CompleteCleanupEpisodeOutcome>,
+            ApplyCleanupCompletionError,
+        > = self
             .apply_route_identity_mutations("cleanup_completion", || {
                 let result = recovery_validation.and_then(|()| {
                     let db = self
@@ -2283,7 +2258,7 @@ impl SandboxManagerService {
                     let applied = crate::db::complete_cleanup_episode_for_job(
                         &db, sandbox_id, cleanup_id, job_id,
                     )?;
-                    if applied.is_some()
+                    if matches!(applied, Some(crate::db::CompleteCleanupEpisodeOutcome::Applied))
                         && let Err(error) = self.retire_absent_sandbox_policy(&db, sandbox_id)
                     {
                         tracing::warn!(sandbox_id, %error, "retaining policy evidence after episode cleanup");
@@ -2302,7 +2277,12 @@ impl SandboxManagerService {
             });
 
         let outcome = match completion_result {
-            Ok(Some(())) => CleanupFinalizationOutcome::Applied,
+            Ok(Some(crate::db::CompleteCleanupEpisodeOutcome::Applied)) => {
+                CleanupFinalizationOutcome::Applied
+            }
+            Ok(Some(crate::db::CompleteCleanupEpisodeOutcome::Quarantined(reason))) => {
+                CleanupFinalizationOutcome::UnsafeEvidenceQuarantined(reason.to_owned())
+            }
             Ok(None) => CleanupFinalizationOutcome::Superseded,
             Err(error) if error.is_unsafe_evidence() => {
                 let error_message = error.to_string();
@@ -2798,10 +2778,8 @@ impl SandboxManagerService {
         // transient inspect error falls through to that check.
         if admission.is_none()
             && matches!(
-                Self::async_cleanup_attempt_still_current(
-                    &self.db, sandbox_id, completion, cleanup_id,
-                ),
-                Ok(false)
+                Self::cleanup_target_currency(&self.db, sandbox_id, completion, cleanup_id),
+                Ok(crate::db::CleanupTargetCurrency::Superseded)
             )
         {
             return Ok(CleanupOutcome::Superseded);
@@ -2859,23 +2837,27 @@ impl SandboxManagerService {
             _ => None,
         };
         let result = async {
-            match Self::async_cleanup_attempt_still_current(
+            let retained = match Self::cleanup_target_currency(
                 &self.db, sandbox_id, completion, cleanup_id,
             ) {
-                Ok(true) => {}
-                Ok(false) => return Ok(CleanupOutcome::Superseded),
+                Ok(crate::db::CleanupTargetCurrency::Current(marker)) => marker.is_some(),
+                Ok(crate::db::CleanupTargetCurrency::Superseded) => {
+                    return Ok(CleanupOutcome::Superseded);
+                }
                 Err(error) => {
                     return Err(Status::internal(format!(
                         "inspect cleanup target failed: {error}"
                     )));
                 }
-            }
+            };
             self.cancel_route_streams_for_generation(
                 parsed_sandbox_id,
                 expected_execution_generation,
             )?;
 
-            if completion.deletes_row()
+            let refuse_destructive = retained && (!keep_filesystem || completion.deletes_row());
+            if !refuse_destructive
+                && completion.deletes_row()
                 && let Err(error) = self
                     .cancel_restore_transfers_and_remove_staging(sandbox_id)
                     .await
@@ -2890,28 +2872,33 @@ impl SandboxManagerService {
                 return Err(error);
             }
 
-            if completion == CleanupCompletion::DeletePoolClone {
+            if !refuse_destructive && completion == CleanupCompletion::DeletePoolClone {
                 admit_prepared_clone_disposal_attempt(&self.db, sandbox_id, job_id)?;
             }
             // Restore compensation retains its entry artifact; it must not
             // submit that older capture under the interrupted execution.
-            if completion == CleanupCompletion::MarkSuspended && cleanup_id.is_none()
+            if !refuse_destructive
+                && completion == CleanupCompletion::MarkSuspended
+                && cleanup_id.is_none()
                 && let Some(outcome) = self.ensure_suspend_backup_before_cleanup(
                     sandbox_id, published_artifact.as_ref(), job_id, jiff::Timestamp::now,
                 ).await?
             {
                 return Ok(outcome);
             }
-            let dispatch_target = prepare_dispatch().await?;
-
-            let dispatch = Self::dispatch_cleanup_if_generation_current(
-                &self.db,
-                sandbox_id,
-                expected_execution_generation,
-                fence,
-                || node_dispatch(dispatch_target),
-            )
-            .await;
+            let dispatch = if refuse_destructive {
+                Ok(CleanupDispatchDisposition::Dispatched)
+            } else {
+                let dispatch_target = prepare_dispatch().await?;
+                Self::dispatch_cleanup_if_generation_current(
+                    &self.db,
+                    sandbox_id,
+                    expected_execution_generation,
+                    fence,
+                    || node_dispatch(dispatch_target),
+                )
+                .await
+            };
             match dispatch {
                 Ok(CleanupDispatchDisposition::Dispatched) => {}
                 Ok(CleanupDispatchDisposition::Superseded) => {

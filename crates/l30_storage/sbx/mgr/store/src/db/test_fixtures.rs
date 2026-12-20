@@ -23,7 +23,7 @@ pub fn complete_cleanup_episode(
     sandbox_id: &str,
     cleanup_id: SandboxCleanupEpisodeId,
 ) -> std::result::Result<Option<()>, CompleteCleanupEpisodeError> {
-    complete_cleanup_episode_for_job(conn, sandbox_id, cleanup_id, None)
+    complete_cleanup_episode_for_job(conn, sandbox_id, cleanup_id, None).map(|o| o.map(|_| ()))
 }
 
 /// [`quarantine_cleanup_episode_for_job`] outside a cleanup job.
