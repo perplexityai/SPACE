@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Table, Tooltip, Typography } from 'antd';
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Spin, Table, Tooltip, Typography } from 'antd';
 import { IconPlus, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
@@ -182,6 +182,52 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
     );
   }, [users, query]);
 
+  const renderUserRole = (record: AdminUser) => {
+    const options = assignableRoleOptions(currentUser, cluster);
+    if (!canManageUserRole(currentUser, record, cluster, visibleOrgIds) || options.length === 0) {
+      return (
+        <StatusPill tone={record.role === 'organization_admin' ? 'info' : 'neutral'}>
+          {roleLabels[record.role] || record.role}
+        </StatusPill>
+      );
+    }
+
+    return (
+      <Select<UserRole>
+        size="small"
+        value={record.role}
+        options={options}
+        loading={updatingRoleId === record.id}
+        disabled={updatingRoleId !== null}
+        style={{ width: 180, maxWidth: '100%' }}
+        onChange={(nextRole) => handleRoleChange(record, nextRole)}
+      />
+    );
+  };
+
+  const renderUserDelete = (record: AdminUser) => {
+    const canDelete = canDeleteUser(currentUser, record, cluster, visibleOrgIds);
+    return (
+      <Popconfirm
+        title="Delete this user?"
+        description={USER_DELETE_CONSEQUENCES}
+        okText="Delete"
+        okButtonProps={{ danger: true }}
+        onConfirm={() => handleDelete(record.id)}
+        disabled={!canDelete}
+      >
+        <Button
+          type="text"
+          danger
+          icon={<IconTrash size={15} stroke={1.75} />}
+          size="small"
+          disabled={!canDelete}
+          aria-label={`Delete ${record.email}`}
+        />
+      </Popconfirm>
+    );
+  };
+
   const columns: ColumnsType<AdminUser> = [
     {
       title: 'Email',
@@ -203,28 +249,7 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       title: 'Role',
       dataIndex: 'role',
       width: 195,
-      render: (role: UserRole, record: AdminUser) => {
-        const options = assignableRoleOptions(currentUser, cluster);
-        if (!canManageUserRole(currentUser, record, cluster, visibleOrgIds) || options.length === 0) {
-          return (
-            <StatusPill tone={role === 'organization_admin' ? 'info' : 'neutral'}>
-              {roleLabels[role]}
-            </StatusPill>
-          );
-        }
-
-        return (
-          <Select<UserRole>
-            size="small"
-            value={role}
-            options={options}
-            loading={updatingRoleId === record.id}
-            disabled={updatingRoleId !== null}
-            style={{ width: 180 }}
-            onChange={(nextRole) => handleRoleChange(record, nextRole)}
-          />
-        );
-      },
+      render: (_: UserRole, record: AdminUser) => renderUserRole(record),
     },
     {
       title: 'Password login',
@@ -240,28 +265,7 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       title: 'Actions',
       width: 90,
       align: 'right',
-      render: (_, record) => {
-        const canDelete = canDeleteUser(currentUser, record, cluster, visibleOrgIds);
-        return (
-          <Popconfirm
-            title="Delete this user?"
-            description={USER_DELETE_CONSEQUENCES}
-            okText="Delete"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => handleDelete(record.id)}
-            disabled={!canDelete}
-          >
-            <Button
-              type="text"
-              danger
-              icon={<IconTrash size={15} stroke={1.75} />}
-              size="small"
-              disabled={!canDelete}
-              aria-label={`Delete ${record.email}`}
-            />
-          </Popconfirm>
-        );
-      },
+      render: (_, record) => renderUserDelete(record),
     },
   ];
 
@@ -339,16 +343,50 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       </div>
 
       <SectionPanel noPadding>
-        <Table
-          className="compact-table"
-          columns={columns}
-          dataSource={filteredUsers}
-          rowKey="id"
-          loading={loading}
-          size="small"
-          pagination={false}
-          locale={{ emptyText: query.trim() ? 'No users match' : 'No users in this organization' }}
-        />
+        <div className="space-desktop-only">
+          <Table
+            className="compact-table"
+            columns={columns}
+            dataSource={filteredUsers}
+            rowKey="id"
+            loading={loading}
+            size="small"
+            scroll={{ x: 680 }}
+            pagination={false}
+            locale={{ emptyText: query.trim() ? 'No users match' : 'No users in this organization' }}
+          />
+        </div>
+        <div className="space-mobile-only">
+          {loading && filteredUsers.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+          ) : filteredUsers.length === 0 ? (
+            <div className="space-table-empty">{query.trim() ? 'No users match' : 'No users in this organization'}</div>
+          ) : (
+            <div className="space-mobile-list">
+              {filteredUsers.map((record) => (
+                <div key={record.id} className="space-mobile-row">
+                  <div className="space-mobile-row-head">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <Link href={`/dashboard/users/${record.id}`} style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                        {record.email}
+                      </Link>
+                      {record.display_name ? (
+                        <div style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>{record.display_name}</div>
+                      ) : null}
+                    </div>
+                    {renderUserDelete(record)}
+                  </div>
+                  <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    {renderUserRole(record)}
+                    <StatusPill tone={record.password_login_configured ? 'positive' : 'neutral'}>
+                      {record.password_login_configured ? 'Password login' : 'No password'}
+                    </StatusPill>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </SectionPanel>
 
       <Modal

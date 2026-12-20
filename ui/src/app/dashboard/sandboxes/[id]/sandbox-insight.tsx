@@ -394,8 +394,13 @@ export function TimelineCard({ view, nowMs }: { view: DebugView; nowMs: number }
         </span>
       )}
       extra={capped ? <Text type="secondary" style={{ fontSize: 12 }}>Newest {TIMELINE_CAP} events; older ones are not shown.</Text> : null}
+      noPadding
     >
-      <SectionError what="the timeline" error={timelineState.error} />
+      {timelineState.error ? (
+        <div style={{ padding: '12px 16px 0' }}>
+          <SectionError what="the timeline" error={timelineState.error} />
+        </div>
+      ) : null}
       <Table
         columns={columns}
         dataSource={rows}
@@ -403,7 +408,7 @@ export function TimelineCard({ view, nowMs }: { view: DebugView; nowMs: number }
         size="small"
         className="compact-table"
         pagination={tablePagination('events', 10)}
-        scroll={{ x: 'max-content' }}
+        scroll={{ x: 640 }}
         loading={timelineState.pending}
         locale={{ emptyText: timelineState.error ? 'Could not load the timeline' : 'No events recorded' }}
       />
@@ -492,8 +497,13 @@ export function OperationsCard({
           Finished operations are removed 7 days after they were requested; unfinished ones are kept.
         </Text>
       )}
+      noPadding
     >
-      {error ? <Alert type="warning" showIcon title={`Could not load operations: ${error}`} style={{ marginBottom: 12 }} /> : null}
+      {error ? (
+        <div style={{ padding: '12px 16px 0' }}>
+          <Alert type="warning" showIcon title={`Could not load operations: ${error}`} />
+        </div>
+      ) : null}
       <Table
         columns={columns}
         dataSource={operations}
@@ -501,7 +511,7 @@ export function OperationsCard({
         size="small"
         className="compact-table"
         pagination={tablePagination('operations', 10)}
-        scroll={{ x: 960 }}
+        scroll={{ x: 900 }}
         loading={!loaded && !error}
         locale={{ emptyText: error ? 'Could not load operations' : 'No operations recorded' }}
       />

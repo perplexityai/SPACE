@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tooltip } from 'antd';
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Space, Spin, Table, Tooltip } from 'antd';
 import { IconPlus, IconRefresh, IconSearch, IconServer, IconShieldCheck, IconTrash } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
@@ -112,6 +112,44 @@ export default function OrgsPage() {
   }, [orgs, query]);
 
   const managingOrgAdmin = isManagingOrgAdmin(user, cluster);
+  const renderOrgActions = (record: Organization) => {
+    const isManagingOrg = record.id === cluster?.managing_org_id;
+    const canSetManagingOrg = managingOrgAdmin && !isManagingOrg;
+    const canDelete = managingOrgAdmin && !isManagingOrg;
+    return (
+      <Space size={6}>
+        <Popconfirm
+          title="Make this organization the cluster manager?"
+          onConfirm={() => handleSetManagingOrg(record.id)}
+          disabled={!canSetManagingOrg}
+        >
+          <Button
+            size="small"
+            icon={<IconServer size={14} stroke={1.75} />}
+            loading={updatingManagingOrgId === record.id}
+            disabled={!canSetManagingOrg || updatingManagingOrgId !== null}
+          >
+            Make manager
+          </Button>
+        </Popconfirm>
+        <Popconfirm
+          title="Delete this organization?"
+          onConfirm={() => handleDelete(record.id)}
+          disabled={!canDelete}
+        >
+          <Button
+            type="text"
+            danger
+            icon={<IconTrash size={15} stroke={1.75} />}
+            size="small"
+            disabled={!canDelete}
+            aria-label={`Delete ${record.name}`}
+          />
+        </Popconfirm>
+      </Space>
+    );
+  };
+
   const columns: ColumnsType<Organization> = [
     {
       title: 'Name',
@@ -144,43 +182,7 @@ export default function OrgsPage() {
       title: 'Actions',
       width: 220,
       align: 'right',
-      render: (_, record) => {
-        const isManagingOrg = record.id === cluster?.managing_org_id;
-        const canSetManagingOrg = managingOrgAdmin && !isManagingOrg;
-        const canDelete = managingOrgAdmin && !isManagingOrg;
-        return (
-          <Space size={6}>
-            <Popconfirm
-              title="Make this organization the cluster manager?"
-              onConfirm={() => handleSetManagingOrg(record.id)}
-              disabled={!canSetManagingOrg}
-            >
-              <Button
-                size="small"
-                icon={<IconServer size={14} stroke={1.75} />}
-                loading={updatingManagingOrgId === record.id}
-                disabled={!canSetManagingOrg || updatingManagingOrgId !== null}
-              >
-                Make manager
-              </Button>
-            </Popconfirm>
-            <Popconfirm
-              title="Delete this organization?"
-              onConfirm={() => handleDelete(record.id)}
-              disabled={!canDelete}
-            >
-              <Button
-                type="text"
-                danger
-                icon={<IconTrash size={15} stroke={1.75} />}
-                size="small"
-                disabled={!canDelete}
-                aria-label={`Delete ${record.name}`}
-              />
-            </Popconfirm>
-          </Space>
-        );
-      },
+      render: (_, record) => renderOrgActions(record),
     },
   ];
 
@@ -227,16 +229,62 @@ export default function OrgsPage() {
       </div>
 
       <SectionPanel noPadding>
-        <Table
-          className="compact-table"
-          columns={columns}
-          dataSource={filteredOrgs}
-          rowKey="id"
-          loading={loading}
-          size="small"
-          pagination={false}
-          locale={{ emptyText: query.trim() ? 'No organizations match' : 'No organizations' }}
-        />
+        <div className="space-desktop-only">
+          <Table
+            className="compact-table"
+            columns={columns}
+            dataSource={filteredOrgs}
+            rowKey="id"
+            loading={loading}
+            size="small"
+            scroll={{ x: 640 }}
+            pagination={false}
+            locale={{ emptyText: query.trim() ? 'No organizations match' : 'No organizations' }}
+          />
+        </div>
+        <div className="space-mobile-only">
+          {loading && filteredOrgs.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+          ) : filteredOrgs.length === 0 ? (
+            <div className="space-table-empty">{query.trim() ? 'No organizations match' : 'No organizations'}</div>
+          ) : (
+            <div className="space-mobile-list">
+              {filteredOrgs.map((record) => {
+                const isManagingOrg = record.id === cluster?.managing_org_id;
+                const parentName = record.parent_id ? orgs.find((o) => o.id === record.parent_id)?.name || record.parent_id.slice(0, 8) : null;
+                return (
+                  <div key={record.id} className="space-mobile-row">
+                    <div className="space-mobile-row-head">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <Link href={`/dashboard/orgs/${record.id}`} style={{ fontWeight: 600 }}>
+                          {record.name}
+                        </Link>
+                        <div className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>
+                          {record.slug}
+                        </div>
+                      </div>
+                      {isManagingOrg ? (
+                        <StatusPill tone="warning" icon={<IconShieldCheck size={13} stroke={1.75} />}>
+                          Cluster manager
+                        </StatusPill>
+                      ) : null}
+                    </div>
+                    {parentName ? (
+                      <div className="space-mobile-row-meta">
+                        <span>Parent: {parentName}</span>
+                      </div>
+                    ) : null}
+                    {managingOrgAdmin && !isManagingOrg ? (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 4 }}>
+                        {renderOrgActions(record)}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </SectionPanel>
 
       <Modal

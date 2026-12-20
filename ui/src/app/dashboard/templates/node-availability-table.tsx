@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'wouter';
 import { Button, Drawer, Input, Popconfirm, Select, Space, Table, Tooltip, Typography } from 'antd';
 import { IconDownload, IconSearch, IconServer, IconTrash } from '@tabler/icons-react';
-import { StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { shortHash } from '@/lib/template-format';
 import { releaseRowMatches } from '@/lib/template-list';
@@ -369,7 +369,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
 
   return (
     <Space orientation="vertical" size={10} style={{ width: '100%' }}>
-      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+      <div className="space-filter-bar" style={{ marginBottom: 0 }}>
         <Input
           allowClear
           value={search}
@@ -385,17 +385,20 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
           </Text>
         ) : null}
       </div>
-      <Table
-        columns={columns}
-        dataSource={shown}
-        rowKey="key"
-        loading={loadingInventory}
-        size="small"
-        tableLayout="fixed"
-        pagination={tablePagination('template builds')}
-        scroll={{ x: 980 }}
-        locale={{ emptyText: templateName ? 'No reachable node reports a copy of this template' : undefined }}
-      />
+      <SectionPanel noPadding>
+        <Table
+          className="compact-table"
+          columns={columns}
+          dataSource={shown}
+          rowKey="key"
+          loading={loadingInventory}
+          size="small"
+          tableLayout="fixed"
+          pagination={tablePagination('template builds')}
+          scroll={{ x: 960 }}
+          locale={{ emptyText: templateName ? 'No reachable node reports a copy of this template' : undefined }}
+        />
+      </SectionPanel>
 
       <Drawer
         title={

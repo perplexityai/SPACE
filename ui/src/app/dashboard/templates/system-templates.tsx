@@ -1,5 +1,6 @@
 import { Link } from 'wouter';
 import { Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { SectionPanel } from '@/components/ui-primitives';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { linkableTemplates } from '@/lib/system-template-rebuild';
 import { firstReadError } from '@/lib/template-reads';
@@ -36,38 +37,41 @@ export default function SystemTemplates({ data, actions }: { data: TemplatesData
       {readError ? (
         <ReadErrorAlert what="the system templates" error={readError} data={data} style={{ maxWidth: 720 }} />
       ) : null}
-      <Table
-        size="small"
-        rowKey="name"
-        pagination={false}
-        dataSource={rows}
-        style={{ maxWidth: 720 }}
-        columns={[
-          {
-            title: 'Template',
-            dataIndex: 'name',
-            render: (name: string, row) => (row.template
-              ? <Link href={templateHref(name)} style={{ fontWeight: 600 }}>{name}</Link>
-              : <Text strong>{name}</Text>),
-          },
-          {
-            title: LATEST_TAG,
-            render: (_, row) => {
-              if (readError) return <Text type="warning">not read</Text>;
-              if (!data.templatesLoaded || !data.releasesLoaded) return <Text type="secondary">…</Text>;
-              if (!row.template) return <Tag style={{ marginInlineEnd: 0 }}>not built yet</Tag>;
-              if (!row.latest) return <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>;
-              return <Tooltip title={row.latest.content_hash}><code>{shortHash(row.latest.content_hash)}</code></Tooltip>;
+      <SectionPanel noPadding style={{ maxWidth: 720 }}>
+        <Table
+          className="compact-table"
+          size="small"
+          rowKey="name"
+          pagination={false}
+          scroll={{ x: 420 }}
+          dataSource={rows}
+          columns={[
+            {
+              title: 'Template',
+              dataIndex: 'name',
+              render: (name: string, row) => (row.template
+                ? <Link href={templateHref(name)} style={{ fontWeight: 600 }}>{name}</Link>
+                : <Text strong>{name}</Text>),
             },
-          },
-          {
-            title: 'Builds',
-            render: (_, row) => (row.template
-              ? <Link href={templateHref(row.name, 'builds')}>Builds</Link>
-              : <Text type="secondary">—</Text>),
-          },
-        ]}
-      />
+            {
+              title: LATEST_TAG,
+              render: (_, row) => {
+                if (readError) return <Text type="warning">not read</Text>;
+                if (!data.templatesLoaded || !data.releasesLoaded) return <Text type="secondary">…</Text>;
+                if (!row.template) return <Tag style={{ marginInlineEnd: 0 }}>not built yet</Tag>;
+                if (!row.latest) return <Tag color="warning" style={{ marginInlineEnd: 0 }}>no {LATEST_TAG}</Tag>;
+                return <Tooltip title={row.latest.content_hash}><code>{shortHash(row.latest.content_hash)}</code></Tooltip>;
+              },
+            },
+            {
+              title: 'Builds',
+              render: (_, row) => (row.template
+                ? <Link href={templateHref(row.name, 'builds')}>Builds</Link>
+                : <Text type="secondary">—</Text>),
+            },
+          ]}
+        />
+      </SectionPanel>
       <SeedBuilder key={`${cluster?.id}:${user?.id}`} data={data} actions={actions} />
       {hasCodeRuntime ? <SystemTemplateRebuild
         releases={data.templateReleases}

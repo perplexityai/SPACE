@@ -1028,10 +1028,85 @@ samp,
   font-weight: var(--fw-medium);
   color: var(--fg-secondary);
   border-bottom: 1px solid var(--border-base);
+  white-space: nowrap;
+}
+
+.ant-table-wrapper .ant-table-thead > tr > th::before {
+  display: none !important;
 }
 
 .ant-table-wrapper .ant-table-tbody > tr > td {
   border-bottom: 1px solid var(--border-soft);
+}
+
+.ant-table-wrapper .ant-table-tbody > tr:last-child > td {
+  border-bottom: none;
+}
+
+.ant-table-wrapper .ant-table-small .ant-table-thead > tr > th,
+.ant-table-wrapper .ant-table-small .ant-table-tbody > tr:not(.ant-table-placeholder) > td,
+.ant-table-wrapper .ant-table-small .ant-table-summary > tr > td,
+.compact-table .ant-table-thead > tr > th,
+.compact-table .ant-table-tbody > tr:not(.ant-table-placeholder) > td,
+.compact-table .ant-table-summary > tr > td {
+  padding-top: 8px !important;
+  padding-bottom: 8px !important;
+  padding-left: 12px !important;
+  padding-right: 12px !important;
+  font-size: 13px;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-placeholder > td {
+  padding: 0 !important;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-placeholder .ant-table-expanded-row-fixed {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.ant-table-wrapper .ant-table-small .ant-table-thead > tr > th {
+  font-size: 12px;
+}
+
+.space-panel .ant-table-wrapper .ant-table-pagination.ant-pagination {
+  margin: 0 !important;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.space-table-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--fg-tertiary);
+}
+
+/* Custom lightweight overview tables match AntD table header tint and hairlines */
+.space-compact-table {
+  font-variant-numeric: tabular-nums;
+}
+
+.space-compact-table thead th {
+  background-color: var(--bg-subtle);
+  font-size: 12px;
+  font-weight: var(--fw-medium);
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.space-compact-table tbody tr {
+  transition: background-color 120ms var(--respond);
+}
+
+.space-compact-table tbody tr:last-child {
+  border-bottom: none !important;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .space-compact-table tbody tr:hover {
+    background-color: var(--bg-subtle);
+  }
 }
 
 /* Descriptions: keep values bounded inside cells so long pills/hashes never collide across columns or clip cards */
@@ -1055,14 +1130,6 @@ samp,
   max-width: 100%;
   overflow-wrap: anywhere;
   word-break: break-word;
-}
-
-.compact-table .ant-table-cell {
-  padding-top: 8px !important;
-  padding-bottom: 8px !important;
-  padding-left: 10px !important;
-  padding-right: 10px !important;
-  font-size: 13px;
 }
 
 /* Modals & Drawers: 16px max radius, no border+huge shadow ghost card combo */

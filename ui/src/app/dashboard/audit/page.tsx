@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Checkbox, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { Alert, Button, Checkbox, Input, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
 import { IconRefresh, IconSearch } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
@@ -350,19 +350,67 @@ export default function AuditPage() {
       ) : null}
 
       <SectionPanel noPadding>
-        <Table
-          className="compact-table"
-          columns={columns}
-          dataSource={rows}
-          rowKey="id"
-          size="small"
-          loading={loading}
-          scroll={{ x: 1020 }}
-          pagination={tablePagination('events')}
-          locale={{
-            emptyText: error && events.length === 0 ? 'Not loaded' : hasFilter ? 'No events match' : 'No audit events',
-          }}
-        />
+        {(() => {
+          const emptyMsg = error && events.length === 0 ? 'Not loaded' : hasFilter ? 'No events match' : 'No audit events';
+          return (
+            <>
+              <div className="space-desktop-only">
+                <Table
+                  className="compact-table"
+                  columns={columns}
+                  dataSource={rows}
+                  rowKey="id"
+                  size="small"
+                  loading={loading}
+                  scroll={{ x: 960 }}
+                  pagination={tablePagination('events')}
+                  locale={{ emptyText: emptyMsg }}
+                />
+              </div>
+              <div className="space-mobile-only">
+                {loading && rows.length === 0 ? (
+                  <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+                ) : rows.length === 0 ? (
+                  <div className="space-table-empty">{emptyMsg}</div>
+                ) : (
+                  <div className="space-mobile-list">
+                    {rows.map((e) => (
+                      <div key={e.id} className="space-mobile-row">
+                        <div className="space-mobile-row-head">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                            <StatusPill tone={methodTone(e.method)}>
+                              <span className="space-mono">{e.method}</span>
+                            </StatusPill>
+                            <StatusPill tone={e.success ? 'positive' : 'negative'}>
+                              <span className="space-tabular">{e.status_code}</span>
+                            </StatusPill>
+                          </div>
+                          <span className="space-tabular" style={{ fontSize: 12, color: 'var(--fg-tertiary)' }}>
+                            {e.duration_ms} ms
+                          </span>
+                        </div>
+                        <code className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                          {e.path}
+                        </code>
+                        {renderAuditTarget(e)}
+                        <div className="space-mobile-row-meta">
+                          {e.actor_user_id ? (
+                            <Link href={`/dashboard/users/${e.actor_user_id}`} style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                              {e.actor_email || e.actor_user_id}
+                            </Link>
+                          ) : (
+                            <span>{e.actor_email || '-'}</span>
+                          )}
+                          <span className="space-tabular">{new Date(e.created_at).toLocaleString()}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
       </SectionPanel>
     </div>
   );

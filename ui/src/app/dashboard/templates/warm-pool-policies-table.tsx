@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { Link } from 'wouter';
 import { Button, Space, Table, Typography } from 'antd';
 import { IconPlus } from '@tabler/icons-react';
-import { StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import type { WarmPoolPolicy } from '@/lib/types';
 import type { TemplateActions } from './template-actions';
@@ -126,35 +126,23 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
   ];
 
   return (
-    <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-      <div
-        className="space-filter-bar"
-        style={{
-          backgroundColor: 'var(--bg-subtle)',
-          border: 'none',
-          marginBottom: 0,
-          justifyContent: 'space-between',
-        }}
-      >
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--fg-primary)' }}>
-            Rolling Warm Pool Policies
-          </div>
-          <Text type="secondary" style={{ fontSize: 12.5 }}>
-            Deployment-like policies create release-specific pools; baseline is minimum ready slots multiplied by retained releases.
-          </Text>
-        </div>
-        {canAdminTemplates ? (
-          <Button
-            type="primary"
-            icon={<IconPlus size={15} stroke={1.75} />}
-            onClick={() => openWarmPoolPolicyModal(null, templateName ?? null)}
-          >
-            New Policy
-          </Button>
-        ) : null}
-      </div>
+    <SectionPanel
+      title="Rolling Warm Pool Policies"
+      subtitle="Deployment-like policies create release-specific pools; baseline is minimum ready slots multiplied by retained releases."
+      extra={canAdminTemplates ? (
+        <Button
+          type="primary"
+          size="small"
+          icon={<IconPlus size={15} stroke={1.75} />}
+          onClick={() => openWarmPoolPolicyModal(null, templateName ?? null)}
+        >
+          New Policy
+        </Button>
+      ) : null}
+      noPadding
+    >
       <Table
+        className="compact-table"
         columns={columns}
         dataSource={shown}
         rowKey={(policy) => `${policy.template_name}:${policy.runtime}:${policy.vcpu}:${policy.memory_mib}`}
@@ -162,9 +150,9 @@ export default function WarmPoolPoliciesTable({ data, actions, templateName }: P
         size="small"
         tableLayout="fixed"
         pagination={false}
-        scroll={{ x: 1020 }}
+        scroll={{ x: 1000 }}
         locale={templateName ? { emptyText: 'No rolling policy for this template' } : undefined}
       />
-    </Space>
+    </SectionPanel>
   );
 }

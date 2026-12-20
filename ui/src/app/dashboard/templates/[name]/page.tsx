@@ -139,15 +139,17 @@ function TemplateDetailPage() {
       key: 'overview',
       label: 'Overview',
       children: (
-        <TemplateOverview
-          template={template}
-          current={row?.current ?? null}
-          newest={row?.newest ?? null}
-          releaseCount={releaseCount}
-          orgLabel={orgLabel}
-          data={data}
-          actions={actions}
-        />
+        <SectionPanel>
+          <TemplateOverview
+            template={template}
+            current={row?.current ?? null}
+            newest={row?.newest ?? null}
+            releaseCount={releaseCount}
+            orgLabel={orgLabel}
+            data={data}
+            actions={actions}
+          />
+        </SectionPanel>
       ),
     },
     {
@@ -278,9 +280,7 @@ function TemplateDetailPage() {
         )}
       />
 
-      <SectionPanel>
-        <Tabs activeKey={tab} onChange={(key) => update({ tab: key as TemplateSection }, 'push')} items={items} />
-      </SectionPanel>
+      <Tabs activeKey={tab} onChange={(key) => update({ tab: key as TemplateSection }, 'push')} items={items} />
 
       {actions.modals}
     </div>

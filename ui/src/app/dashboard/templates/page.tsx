@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useLocation, useSearchParams } from 'wouter';
 import { Alert, Button, Tabs, Tooltip } from 'antd';
 import { IconAdjustments, IconFlame, IconLayersSubtract, IconRefresh, IconTag } from '@tabler/icons-react';
-import { MetricCard, PageHeader, SectionPanel } from '@/components/ui-primitives';
+import { MetricCard, PageHeader } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { listStateParams, parseListState, type TemplateListState } from '@/lib/template-list';
@@ -250,13 +250,11 @@ function TemplatesPage() {
         />
       </div>
 
-      <SectionPanel>
-        <Tabs
-          activeKey={activeTabKey}
-          onChange={(key) => update({ tab: key as Tab }, 'push')}
-          items={items}
-        />
-      </SectionPanel>
+      <Tabs
+        activeKey={activeTabKey}
+        onChange={(key) => update({ tab: key as Tab }, 'push')}
+        items={items}
+      />
 
       {actions.modals}
     </div>

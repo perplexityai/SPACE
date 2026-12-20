@@ -691,8 +691,14 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     </div>
   );
 
+  const renderConsoleEmpty = (componentName?: string) => (
+    <div className="space-table-empty">
+      {componentName === 'Select' ? 'No options' : 'No data'}
+    </div>
+  );
+
   return (
-    <ConfigProvider theme={config} button={{ className: buttonClassName }}>
+    <ConfigProvider theme={config} button={{ className: buttonClassName }} renderEmpty={renderConsoleEmpty}>
       <App>
         <div className="space-shell">
           <aside className="space-sidebar" data-collapsed={sidebarCollapsed ? 'true' : undefined}>

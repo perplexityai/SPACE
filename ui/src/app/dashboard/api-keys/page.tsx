@@ -11,6 +11,7 @@ import {
   Popconfirm,
   Select,
   Space,
+  Spin,
   Switch,
   Table,
   Tooltip,
@@ -401,17 +402,80 @@ function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
       </div>
 
       <SectionPanel noPadding>
-        <Table
-          className="compact-table"
-          rowKey="id"
-          columns={columns}
-          dataSource={keys}
-          loading={loading}
-          size="small"
-          scroll={{ x: 900 }}
-          pagination={false}
-          locale={{ emptyText: 'No API keys for this organization' }}
-        />
+        <div className="space-desktop-only">
+          <Table
+            className="compact-table"
+            rowKey="id"
+            columns={columns}
+            dataSource={keys}
+            loading={loading}
+            size="small"
+            scroll={{ x: 860 }}
+            pagination={false}
+            locale={{ emptyText: 'No API keys for this organization' }}
+          />
+        </div>
+        <div className="space-mobile-only">
+          {loading && keys.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+          ) : keys.length === 0 ? (
+            <div className="space-table-empty">No API keys for this organization</div>
+          ) : (
+            <div className="space-mobile-list">
+              {keys.map((key) => {
+                const actor = keyActorText(key);
+                return (
+                <div key={key.id} className="space-mobile-row">
+                  <div className="space-mobile-row-head">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>{key.name}</div>
+                      <code className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>{key.id}</code>
+                    </div>
+                    {key.revoked_at ? (
+                      <StatusPill tone="negative">revoked</StatusPill>
+                    ) : (
+                      <Popconfirm
+                        title="Revoke this API key?"
+                        description="Clients using it will immediately lose access."
+                        okText="Revoke"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => revokeKey(key)}
+                      >
+                        <Button
+                          danger
+                          type="text"
+                          size="small"
+                          icon={<IconTrash size={15} stroke={1.75} />}
+                          aria-label={`Revoke ${key.name}`}
+                        />
+                      </Popconfirm>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12.5, color: actor.recorded ? 'var(--fg-primary)' : 'var(--fg-secondary)' }}>
+                    Acts as: {actor.text}
+                  </div>
+                  <div className="space-mobile-row-meta">
+                    {(key.allowed_surfaces ?? []).map((surface) => (
+                      <StatusPill key={surface} tone={surface === 'native' ? 'info' : 'neutral'}>
+                        {surface === 'native' ? 'SPACE' : 'E2B-compatible'}
+                      </StatusPill>
+                    ))}
+                    <span className="space-tabular">Created {formatDate(key.created_at)}</span>
+                    {key.last_used_at !== undefined ? (
+                      <Tooltip title={LAST_USED_CAVEAT}>
+                        <span className="space-tabular" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          Last used: {key.last_used_at ? formatDate(key.last_used_at) : 'Never'}
+                          <IconInfoCircle size={13} stroke={1.75} aria-hidden="true" />
+                        </span>
+                      </Tooltip>
+                    ) : null}
+                  </div>
+                </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </SectionPanel>
 
       <Modal

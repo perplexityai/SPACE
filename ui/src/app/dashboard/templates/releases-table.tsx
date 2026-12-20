@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { Link } from 'wouter';
 import { Alert, Button, Input, Popconfirm, Space, Table, Tooltip, Typography } from 'antd';
 import { IconSearch, IconTrash } from '@tabler/icons-react';
-import { StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { shortHash } from '@/lib/template-format';
 import { releaseRowMatches, visibleTemplateTags } from '@/lib/template-list';
@@ -231,7 +231,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
           action={<Button size="small" onClick={onClearHighlight}>Show all releases</Button>}
         />
       ) : null}
-      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+      <div className="space-filter-bar" style={{ marginBottom: 0 }}>
         <Input
           disabled={focused}
           allowClear
@@ -243,17 +243,20 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
           style={{ maxWidth: 420, width: '100%' }}
         />
       </div>
-      <Table
-        columns={columns}
-        dataSource={shown}
-        rowKey="id"
-        loading={loadingReleases}
-        size="small"
-        tableLayout="fixed"
-        pagination={tablePagination('template releases')}
-        scroll={{ x: templateName ? 1020 : 1120 }}
-        rowClassName={(record) => (record.id === highlight ? 'template-release-highlight' : '')}
-      />
+      <SectionPanel noPadding>
+        <Table
+          className="compact-table"
+          columns={columns}
+          dataSource={shown}
+          rowKey="id"
+          loading={loadingReleases}
+          size="small"
+          tableLayout="fixed"
+          pagination={tablePagination('template releases')}
+          scroll={{ x: templateName ? 980 : 1040 }}
+          rowClassName={(record) => (record.id === highlight ? 'template-release-highlight' : '')}
+        />
+      </SectionPanel>
     </Space>
   );
 }

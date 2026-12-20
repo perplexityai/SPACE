@@ -815,6 +815,7 @@ function SnapshotsPanel({ sandboxId, ownOrg }: { sandboxId: string; ownOrg: bool
         loading={loading}
         size="small"
         className="compact-table"
+        scroll={{ x: 720 }}
         pagination={tablePagination('snapshots', 10)}
         locale={{ emptyText: catalogEmptyText(listFailed, null) }}
         footer={more ? () => <Text type="secondary" style={{ fontSize: 12 }}>The newest {snapshots.length} snapshots; older ones are not listed.</Text> : undefined}
@@ -1830,7 +1831,7 @@ function SandboxesPage() {
     {
       title: 'ID / Name',
       dataIndex: 'id',
-      width: 155,
+      width: 144,
       render: (id: string, record) => (
         <div className={styles.stackedCell}>
           <div className={styles.cellPrimaryRow}>
@@ -1868,7 +1869,7 @@ function SandboxesPage() {
     {
       title: 'State',
       dataIndex: 'status',
-      width: 108,
+      width: 102,
       render: (status: string, record) => (
         <div className={styles.cellPrimaryRow}>
           {statusPill(status, record.failure_reason)}
@@ -1880,7 +1881,7 @@ function SandboxesPage() {
     {
       title: 'Template',
       dataIndex: 'template',
-      width: 178,
+      width: 154,
       render: (v: string, record) => {
         if (!v) return <span style={{ color: 'var(--fg-tertiary)' }}>-</span>;
         const contentHash = record.content_hash || record.image_hash;
@@ -1906,13 +1907,13 @@ function SandboxesPage() {
     },
     {
       title: 'Node',
-      width: 136,
+      width: 124,
       render: (_, record) => sandboxNodeDisplay(record),
     },
     {
       title: 'Org / User',
       dataIndex: 'org_id',
-      width: 172,
+      width: 146,
       render: (orgId: string | null, record) => {
         const orgName = orgId ? (orgNames.get(orgId) ?? orgId) : null;
         const userId = record.user_id;
@@ -1966,7 +1967,7 @@ function SandboxesPage() {
     {
       title: 'Disk',
       dataIndex: 'disk_usage_bytes',
-      width: 92,
+      width: 88,
       onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (v: number | null) => (
         <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
@@ -1977,7 +1978,7 @@ function SandboxesPage() {
     {
       title: 'Age',
       dataIndex: 'age',
-      width: 72,
+      width: 66,
       render: (v: string) => (
         <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>
           {v || '-'}
@@ -1986,13 +1987,13 @@ function SandboxesPage() {
     },
     {
       title: 'Activity',
-      width: 90,
+      width: 82,
       render: (_, record) => activityTimeCell(record, nowMs),
     },
     {
       title: 'Actions',
       fixed: 'right',
-      width: 140,
+      width: 134,
       render: (_, record) => (
         <div className={styles.actionGroup} onClick={(e) => e.stopPropagation()}>
           <SandboxActions
@@ -2366,10 +2367,10 @@ function SandboxesPage() {
                   size="small"
                   className="compact-table"
                   pagination={paged ? false : sampledPagination}
-                  scroll={{ x: 1080 }}
+                  scroll={{ x: 1040 }}
                   expandable={{
                     showExpandColumn: true,
-                    columnWidth: 38,
+                    columnWidth: 34,
                     expandRowByClick: false,
                     expandIcon: ({ expanded, onExpand, record, expandable }) => {
                       if (!expandable) {
@@ -2495,7 +2496,7 @@ function SandboxesPage() {
                                     border: 'none',
                                     background: 'transparent',
                                     padding: 0,
-                                    color: 'var(--accent)',
+                                    color: 'var(--accent-strong)',
                                     fontSize: 12,
                                     cursor: 'pointer',
                                   }}

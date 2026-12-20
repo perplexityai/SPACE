@@ -755,10 +755,12 @@ export default function NetworkPolicyDesigner({
                   <Button size="small" icon={<IconPlus size={14} stroke={1.75} />} onClick={addRule}>Add rule</Button>
                 </Space>
                 <Table
+                  className="compact-table"
                   columns={columns}
                   dataSource={rules}
                   rowKey="id"
                   size="small"
+                  scroll={{ x: 540 }}
                   pagination={false}
                   rowSelection={{
                     type: 'radio',
