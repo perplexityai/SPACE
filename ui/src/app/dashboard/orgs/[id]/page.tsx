@@ -176,22 +176,39 @@ export default function OrgDetailPage() {
       });
   };
 
+  const usersRequest = useRef(0);
+  const apiKeysRequest = useRef(0);
+
   const loadUsers = () => {
+    const requestId = ++usersRequest.current;
     setUsers(null);
     setUsersError(null);
     adminApi
       .get<User[]>(`/v1/orgs/${id}/users`)
-      .then(setUsers)
-      .catch((err: unknown) => setUsersError(errorText(err, 'Failed to load users')));
+      .then((list) => {
+        if (requestId === usersRequest.current) setUsers(list);
+      })
+      .catch((err: unknown) => {
+        if (requestId === usersRequest.current) {
+          setUsersError(errorText(err, 'Failed to load users'));
+        }
+      });
   };
 
   const loadApiKeys = () => {
+    const requestId = ++apiKeysRequest.current;
     setApiKeys(null);
     setApiKeysError(null);
     adminApi
       .get<ApiKeyMetadata[]>(`/v1/orgs/${id}/api-keys`)
-      .then(setApiKeys)
-      .catch((err: unknown) => setApiKeysError(errorText(err, 'Failed to load API keys')));
+      .then((list) => {
+        if (requestId === apiKeysRequest.current) setApiKeys(list);
+      })
+      .catch((err: unknown) => {
+        if (requestId === apiKeysRequest.current) {
+          setApiKeysError(errorText(err, 'Failed to load API keys'));
+        }
+      });
   };
 
   useEffect(() => {

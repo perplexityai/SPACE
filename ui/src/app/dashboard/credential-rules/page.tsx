@@ -918,8 +918,19 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
                           </div>
                           <div className="space-mobile-row-meta">
                             <StatusPill tone="neutral"><span className="space-tabular">#{row.order}</span></StatusPill>
+                            {row.rule.supported_http_methods.map((method) => (
+                              <StatusPill key={method} tone="info">
+                                <span className="space-mono">{method}</span>
+                              </StatusPill>
+                            ))}
                             <span>{row.rule.destination.path_prefix ?? 'all safe paths'}</span>
-                            <span>{row.rule.credential_header_bindings.length} header{row.rule.credential_header_bindings.length === 1 ? '' : 's'}</span>
+                          </div>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            {row.rule.credential_header_bindings.map(referenceLabel)}
+                          </div>
+                          <div className="space-mobile-row-meta">
+                            <span>{decisionDescription(row.hostDecision)}</span>
+                            <span>TLS interception {row.policy.tls_interception === 'on' ? 'on' : 'off'}</span>
                           </div>
                         </div>
                       ))}
@@ -947,7 +958,19 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
                         <div className="space-mobile-row-meta">
                           <StatusPill tone="neutral"><span className="space-tabular">#{row.order}</span></StatusPill>
                           <StatusPill tone={row.policySource === 'sandbox override' ? 'info' : 'neutral'}>{row.policySource}</StatusPill>
-                          <span>{row.rule.credential_header_bindings.length} header{row.rule.credential_header_bindings.length === 1 ? '' : 's'}</span>
+                          {row.rule.supported_http_methods.map((method) => (
+                            <StatusPill key={method} tone="info">
+                              <span className="space-mono">{method}</span>
+                            </StatusPill>
+                          ))}
+                          <span>{row.rule.destination.path_prefix ?? 'all safe paths'}</span>
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          {row.rule.credential_header_bindings.map(referenceLabel)}
+                        </div>
+                        <div className="space-mobile-row-meta">
+                          <span>{decisionDescription(row.hostDecision)}</span>
+                          <span>TLS interception {row.policy.tls_interception === 'on' ? 'on' : 'off'}</span>
                         </div>
                       </div>
                     ))}

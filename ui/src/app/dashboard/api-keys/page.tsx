@@ -422,7 +422,9 @@ function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
             <div className="space-table-empty">No API keys for this organization</div>
           ) : (
             <div className="space-mobile-list">
-              {keys.map((key) => (
+              {keys.map((key) => {
+                const actor = keyActorText(key);
+                return (
                 <div key={key.id} className="space-mobile-row">
                   <div className="space-mobile-row-head">
                     <div style={{ minWidth: 0, flex: 1 }}>
@@ -449,17 +451,21 @@ function ApiKeysPageContent({ embedded }: { embedded: boolean }) {
                       </Popconfirm>
                     )}
                   </div>
+                  <div style={{ fontSize: 12.5, color: actor.recorded ? 'var(--fg-primary)' : 'var(--fg-secondary)' }}>
+                    Acts as: {actor.text}
+                  </div>
                   <div className="space-mobile-row-meta">
                     {(key.allowed_surfaces ?? []).map((surface) => (
                       <StatusPill key={surface} tone={surface === 'native' ? 'info' : 'neutral'}>
-                        {surface}
+                        {surface === 'native' ? 'SPACE' : 'E2B-compatible'}
                       </StatusPill>
                     ))}
                     <span className="space-tabular">Created {formatDate(key.created_at)}</span>
                     {key.last_used_at ? <span className="space-tabular">Used {formatDate(key.last_used_at)}</span> : null}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
