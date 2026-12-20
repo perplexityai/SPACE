@@ -30,6 +30,7 @@ load(
     "PRIVILEGED_RUST_TESTS",
     "REDIS_BACKED_RUST_TESTS",
 )
+load("//bazel:sh_test.bzl", "space_sh_test")
 load(
     "//bazel:windows_guest.bzl",
     "windows_guest_clippy",
@@ -582,6 +583,27 @@ cargo_vet_test(
     tool = ":cargo_vet_bin",
 )
 
+# These two ignored tests check live Firecracker release checksums and kernel
+# listings. Keep their existing Rust binary remote-buildable; only the live
+# check needs a host network and must never reuse a cached pass.
+space_sh_test(
+    name = "runtime_release_pins_test",
+    src = "//bazel/system_tools:system_tools.sh",
+    args = [
+        "$(rlocationpath //crates/l40_api/node/runtime/manager/server:unit_test)",
+        "--ignored",
+        "installs::",
+    ],
+    data = ["//crates/l40_api/node/runtime/manager/server:unit_test"],
+    tags = [
+        "external",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
+
 test_suite(
     name = "dependency_vetting_tests",
     tags = [
@@ -592,6 +614,7 @@ test_suite(
     tests = [
         ":cargo_deny_test",
         ":cargo_vet_test",
+        ":runtime_release_pins_test",
     ],
     visibility = ["//visibility:public"],
 )

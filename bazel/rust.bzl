@@ -1093,6 +1093,35 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     if name == "unit_test":
         _space_rust_doc_tests(kwargs, doc_test_flags, variant_doc_test_visibility)
     kwargs = _with_test_hooks_binary(name, kwargs)
+    if "archcheck-cli" in (kwargs.get("tags") or []):
+        if not _DEV_TEST_RULES_ENABLED:
+            return
+
+        # Command::current_dir changes where relative executables resolve.
+        # Look up the CLI by name on the declared tools' absolute runfile paths.
+        raw_name = "_" + name + "_raw"
+        raw_env = dict(kwargs["rustc_env"], CARGO_BIN_EXE_archcheck = "archcheck")
+        _space_rust_test(
+            name = raw_name,
+            **_with_lint_config(dict(
+                kwargs,
+                rustc_env = raw_env,
+                tags = _raw_test_binary_tags(kwargs["tags"]),
+                visibility = ["//visibility:private"],
+            ))
+        )
+        tools = [":archcheck", "//bazel/system_tools:rust", "@git//:git"]
+        _sh_test(
+            name = name,
+            srcs = ["//bazel/system_tools:system_tools.sh"],
+            args = ["$(rlocationpath :" + raw_name + ")"],
+            data = [":" + raw_name] + tools,
+            env = {"SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS": " ".join(["$(rlocationpaths %s)" % tool for tool in tools])},
+            tags = kwargs["tags"],
+            visibility = kwargs.get("visibility"),
+            deps = ["@rules_shell//shell/runfiles"],
+        )
+        return
     kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags

@@ -31,6 +31,7 @@ archive_override(
 
 bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
 bazel_dep(name = "gazelle_ts", version = "0.6.5", dev_dependency = True)
+bazel_dep(name = "git", version = "2.55.0.bcr.1", dev_dependency = True)
 bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
 bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
@@ -800,9 +801,20 @@ apt.install(
 )
 use_repo(apt, "seed_resolute_apt")
 
+# The BCR curl module provides libcurl, not the command-line SigV4 client.
+http_archive(
+    name = "curl_cli_linux_x86_64",
+    build_file_content = """exports_files(["curl"], visibility = ["//visibility:public"])""",
+    dev_dependency = True,
+    sha256 = "baedef270fcafd7aa5cbf45a53848ac50d8ad26478a205bc1eb5c0c79155b7a6",
+    urls = ["https://github.com/stunnel/static-curl/releases/download/8.24.0/curl-linux-x86_64-musl-8.24.0.tar.xz"],
+)
+
 http_archive(
     name = "aws_cli_linux_x86_64",
     build_file_content = """
+exports_files(["aws/dist/aws"], visibility = ["//visibility:public"])
+
 filegroup(
     name = "dist",
     srcs = glob(
