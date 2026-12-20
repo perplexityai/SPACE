@@ -57,6 +57,8 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
 struct FakeSink {
     requests: Arc<Mutex<Vec<u32>>>,
     reports: Arc<Mutex<Vec<TickReport>>>,
+    /// The reading of tokio's clock at each pass.
+    pass_instants: Arc<Mutex<Vec<tokio::time::Instant>>>,
 }
 
 impl FakeSink {
@@ -67,11 +69,25 @@ impl FakeSink {
     fn requests(&self) -> Vec<u32> {
         self.requests.lock().unwrap().clone()
     }
+
+    /// The time from `start` to each pass, on tokio's clock.
+    fn pass_times_since(&self, start: tokio::time::Instant) -> Vec<Duration> {
+        self.pass_instants
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|pass| pass.duration_since(start))
+            .collect()
+    }
 }
 
 impl VolumeExpirySink for FakeSink {
     async fn prune_expired(&self, max_records: u32) -> Result<TickReport, DbError> {
         self.requests.lock().unwrap().push(max_records);
+        self.pass_instants
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
         Ok(self.reports.lock().unwrap().pop().unwrap_or_default())
     }
 }
@@ -124,17 +140,24 @@ fn config_defaults_to_the_built_in_tick_and_row_maximum() {
 }
 
 /// The loop on a paused clock, with the built-in tick of 300 s. 750 s is two
-/// and a half ticks, so no pass is due at the moment the passes are counted.
+/// and a half ticks, so no pass is due at the moment the passes are read.
+/// The fake records the clock at each pass, so the test asserts when the
+/// passes were made, not only how many there were.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn run_skips_the_first_tick_then_passes_once_per_tick_and_stops_on_cancel() {
     let sink = FakeSink::default();
     let config = ReconcilerConfig::default();
     let token = CancellationToken::new();
+    let start = tokio::time::Instant::now();
     let handle = tokio::spawn(run(config, sink.clone(), token.clone()));
 
     tokio::time::sleep(Duration::from_secs(750)).await;
 
     // One pass at 300 s and one at 600 s, and none at the start.
+    assert_eq!(
+        sink.pass_times_since(start),
+        vec![Duration::from_secs(300), Duration::from_secs(600)]
+    );
     assert_eq!(sink.requests(), vec![1_000, 1_000]);
 
     token.cancel();
