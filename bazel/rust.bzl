@@ -239,6 +239,11 @@ _OBSERVABILITY_METRICS_VARIANTS = (
 _ISOLATED_FEATURE_VARIANTS = {
     ("crates/l10_foundation/feature/flags", "lib"): (
         (
+            "default_features",
+            ["default", "openfeature"],
+            ("//crates/l10_foundation/env/vars:lib", "@crates//:open-feature-flagd-"),
+        ),
+        (
             "no_default_features",
             [],
             (
@@ -592,13 +597,17 @@ def _space_rust_doc_tests(unit_test_kwargs):
         timeout = _DEFAULT_TEST_TIMEOUT,
         crate = ":lib",
         crate_features = lib.get("crate_features"),
+        # Match the workspace doctest run for the ignored spaced_client_config example.
+        rustdoc_flags = ["--test-args=--include-ignored"] if native.package_name() == "crates/l40_api/spaced/client" else [],
         proc_macro_deps = unit_test_kwargs.get("proc_macro_deps") or [],
         deps = _doc_test_deps(unit_test_kwargs.get("deps") or []),
     )
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), "lib"), ()):
         variant = _with_isolated_feature_variant(unit_test_kwargs, features, excluded_dep_prefixes)
+        sdk_free = native.package_name() == "crates/l10_foundation/feature/flags" and suffix == "no_default_features"
         _rust_doc_test(
             name = "lib_" + suffix + "_doc_test",
+            visibility = ["//bazel:__pkg__"] if sdk_free else ["//visibility:private"],
             timeout = _DEFAULT_TEST_TIMEOUT,
             crate = ":lib_" + suffix,
             crate_features = list(features),
