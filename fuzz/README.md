@@ -30,12 +30,14 @@ are ignored. `Cargo.lock` and the small, curated seed set are committed.
 
 ## CI and maintenance
 
-The DHCP fuzz CI workflow runs only on pull requests that change
-`crates/l20_domain/net/common/src/slot_dhcp.rs`. It checks formatting and runs
-`slot_dhcp` for 30 seconds with AddressSanitizer and bounded memory and
-per-input time. Crash artifacts are uploaded on failure. Unrelated PRs,
-merge-queue events and pushes do not run it; there is no scheduled run.
-Manual local runs remain available using the commands above. This is a
+Formatting (`//fuzz:fuzz_rustfmt_test`) and Clippy run in
+`.github/workflows/bazel-rust-static-ci.yml`. Seed replay
+(`//fuzz:slot_dhcp_seeds_test`) runs in `.github/workflows/bazel-ci.yml`.
+The 30-second AddressSanitizer fuzz run and `fuzz/Cargo.lock` verification
+(`//fuzz:slot_dhcp_fuzz_test`) run in `.github/workflows/bazel-host-tests-ci.yml`
+behind `bazel-diff-gate` when `fuzz/**`, root `Cargo.toml`, `net/common` (or
+its foundation crate/proto inputs) change, with failing inputs uploaded on
+failure. Manual local runs remain available using the commands above. This is a
 short regression budget, not exhaustive fuzz qualification.
 
 Add targets as `[[bin]]` entries in `Cargo.toml`, with a thin wrapper under
