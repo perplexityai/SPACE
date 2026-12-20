@@ -17,6 +17,14 @@ def main() -> None:
     cargo = tomllib.loads(Path(manifest).read_text(encoding="utf-8"))
     if cargo["features"]["default"] != ["openfeature"]:
         raise SystemExit("update the default feature-flags variant to match Cargo")
+    # Only direct, vendor-neutral dependencies may be enabled by default.
+    # A feature alias could transitively bring in a provider as well.
+    if set(cargo["features"]["openfeature"]) != {
+        "dep:open-feature",
+        "dep:tokio",
+        "dep:thiserror",
+    }:
+        raise SystemExit("review the openfeature dependency set for provider drift")
     for name in ("open-feature", "open-feature-flagd"):
         if not cargo["dependencies"][name].get("optional"):
             raise SystemExit(f"{name} must remain optional")

@@ -597,7 +597,7 @@ def _space_rust_doc_tests(unit_test_kwargs):
         timeout = _DEFAULT_TEST_TIMEOUT,
         crate = ":lib",
         crate_features = lib.get("crate_features"),
-        # Match the workspace doctest run for the ignored spaced_client_config example.
+        # Match Cargo: merged ignored examples report ok without compiling their body; only runnable ones get coverage.
         rustdoc_flags = ["--test-args=--include-ignored"] if native.package_name() == "crates/l40_api/spaced/client" else [],
         proc_macro_deps = unit_test_kwargs.get("proc_macro_deps") or [],
         deps = _doc_test_deps(unit_test_kwargs.get("deps") or []),
