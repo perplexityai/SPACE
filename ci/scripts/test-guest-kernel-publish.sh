@@ -209,13 +209,21 @@ smoke_x86_calls="${tmp_dir}/smoke-x86-calls"
 DOCKER_CALLS="$smoke_x86_calls" PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
   "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION" >/dev/null
 grep -Fq 'qemu-system-x86_64 -machine pc,accel=tcg' "$smoke_x86_calls"
+grep -Fq -- '-serial stdio' "$smoke_x86_calls"
 grep -Fq 'console=ttyS0' "$smoke_x86_calls"
 
 smoke_arm_calls="${tmp_dir}/smoke-arm-calls"
 DOCKER_CALLS="$smoke_arm_calls" ARCH=aarch64 PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
   "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION" >/dev/null
 grep -Fq 'qemu-system-aarch64 -machine virt,accel=tcg' "$smoke_arm_calls"
-grep -Fq 'console=ttyAMA0' "$smoke_arm_calls"
+# The aarch64 kernel has the 8250 driver only, so the console must be a 16550
+# on ttyS0; virt's built-in PL011 (-serial, ttyAMA0) would stay silent.
+grep -Fq -- '-chardev stdio,id=console -device pci-serial,chardev=console' "$smoke_arm_calls"
+grep -Fq 'console=ttyS0' "$smoke_arm_calls"
+if grep -Eq -- '-serial |ttyAMA0' "$smoke_arm_calls"; then
+  echo "aarch64 smoke boot used the PL011 console the kernel cannot drive" >&2
+  exit 1
+fi
 
 if ARCH=riscv64 PATH="${tmp_dir}:${PATH}" "${KERNEL_DIR}/smoke-boot.sh" \
   "${artifact_dir}/vmlinux.bin" "$KERNEL_VERSION" 2>"${tmp_dir}/smoke-bad-arch"; then

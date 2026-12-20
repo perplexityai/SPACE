@@ -9,16 +9,20 @@ readonly SCRIPT_DIR
 SMOKE_IMAGE="space-guest-kernel-smoke:$(sha256sum "${SCRIPT_DIR}/Dockerfile" | cut -c1-16)"
 readonly SMOKE_IMAGE
 
+# Both architectures boot with console=ttyS0, the 8250 UART that Firecracker
+# exposes and the only serial console driver in the Firecracker base configs.
+# QEMU's aarch64 virt machine has a PL011 (ttyAMA0) as its built-in UART, which
+# the aarch64 kernel has no driver for, so the smoke VM gets a PCI 16550.
 case "$ARCH" in
   x86_64)
     qemu_bin="qemu-system-x86_64"
     qemu_machine="pc,accel=tcg"
-    kernel_console="ttyS0"
+    qemu_serial=(-serial stdio)
     ;;
   aarch64)
     qemu_bin="qemu-system-aarch64"
     qemu_machine="virt,accel=tcg"
-    kernel_console="ttyAMA0"
+    qemu_serial=(-chardev "stdio,id=console" -device "pci-serial,chardev=console")
     ;;
   *)
     echo "ERROR: unsupported ARCH '${ARCH}' (expected x86_64 or aarch64)" >&2
@@ -58,9 +62,9 @@ container_id="$(docker create \
       -nodefaults \
       -no-reboot \
       -display none \
-      -serial stdio \
+      "${qemu_serial[@]}" \
       -kernel /tmp/vmlinux.bin \
-      -append "console=${kernel_console} root=/dev/vda reboot=t panic=1")"
+      -append 'console=ttyS0 root=/dev/vda reboot=t panic=1')"
 docker cp "$KERNEL_IMAGE" "${container_id}:/tmp/vmlinux.bin"
 
 status=0

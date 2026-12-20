@@ -22,6 +22,12 @@ Docker with BuildKit is required. The default artifacts are written to
 `config`, and `vmlinux.bin.sha256`. Source and resolved kernel versions must match
 the requested version; the base config digest is verified before compilation.
 
+`smoke-boot.sh` boots a built kernel under QEMU and takes the same `ARCH`. Both
+architectures boot with `console=ttyS0` on a 16550 UART, the only serial console
+driver in the Firecracker base configs; the aarch64 kernel has no PL011 driver,
+so the aarch64 smoke VM adds a PCI 16550 instead of using the `virt` machine's
+built-in UART.
+
 The build and QEMU smoke images share a digest-pinned Ubuntu base and a dated
 [Ubuntu package snapshot](https://snapshot.ubuntu.com/). Update the base digest
 and `UBUNTU_SNAPSHOT` in `Dockerfile` together to pick up dependency fixes, using
