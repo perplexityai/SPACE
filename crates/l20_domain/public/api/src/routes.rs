@@ -216,6 +216,7 @@ native_operations! {
     WRITE_FILE_BATCH = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:write_batch", Post, "writeFileBatch", Incubating);
     STREAM_SANDBOX_LIFECYCLE_EVENTS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/lifecycle-events", Get, "streamSandboxLifecycleEvents", IncubatingHidden);
     STREAM_SANDBOX_METRICS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/metrics-stream", Get, "streamSandboxMetrics", IncubatingHidden);
+    GET_SANDBOX_GUEST_CONFIG = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config", Get, "getSandboxGuestConfig", Incubating);
     GET_SANDBOX_NETWORK_POLICY = NativeOperation::new("/v1/sandboxes/{sandbox_id}/network-policy", Get, "getSandboxNetworkPolicy", Incubating);
     CREATE_PORT_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/port-sessions", Post, "createPortSession", Incubating);
     LIST_PORTS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ports", Get, "listPorts", Incubating);

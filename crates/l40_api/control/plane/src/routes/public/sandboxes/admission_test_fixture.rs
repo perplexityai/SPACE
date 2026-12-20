@@ -220,6 +220,7 @@ impl AdmissionPoolFixture {
             metadata: Default::default(),
             resources: None,
             network_policy: None,
+            guest_config: None,
             auto_lifecycle: None,
             idle_timeout: None,
             idle_action: None,

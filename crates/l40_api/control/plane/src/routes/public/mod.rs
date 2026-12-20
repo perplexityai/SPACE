@@ -19,6 +19,7 @@ pub(crate) mod hidden_operations;
 pub(crate) use files::access::{
     FileAccessAuthorization, FileAccessCall, FileAccessDecision, FileAccessGrant, FileAccessStep,
 };
+pub(crate) mod guest_config;
 pub(crate) mod network_policy;
 mod operations;
 mod owner_scope;
@@ -139,6 +140,10 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(
             native::STREAM_SANDBOX_METRICS,
             sandboxes::stream_sandbox_metrics,
+        ),
+        mount(
+            native::GET_SANDBOX_GUEST_CONFIG,
+            guest_config::get_sandbox_guest_config,
         ),
         mount(
             native::GET_SANDBOX_NETWORK_POLICY,

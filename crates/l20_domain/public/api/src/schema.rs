@@ -234,6 +234,13 @@ pub(crate) fn optional_network_policy(generator: &mut SchemaGenerator) -> Schema
     )
 }
 
+pub(crate) fn optional_guest_config(generator: &mut SchemaGenerator) -> Schema {
+    let _ = generator;
+    optional_incubating_object(
+        "Sandbox guest configuration override, applied on top of the template default.",
+    )
+}
+
 pub(crate) fn optional_auto_lifecycle_policy(generator: &mut SchemaGenerator) -> Schema {
     let _ = generator;
     optional_incubating_object(

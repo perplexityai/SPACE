@@ -360,6 +360,7 @@ fn template_response(row: TemplateRow) -> TemplateResponse {
                 source_template: Some(name),
                 conditions: Vec::new(),
             }),
+        guest_config: Some(row.guest_config),
     }
 }
 
