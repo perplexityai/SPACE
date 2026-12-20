@@ -48,6 +48,8 @@ config_setting(
 string_flag(
     name = "rust_context",
     build_setting_default = "workspace",
+    # Proc macros and build tools are shared across image contexts.
+    scope = "target",
     values = [
         "workspace",
         "guest",
