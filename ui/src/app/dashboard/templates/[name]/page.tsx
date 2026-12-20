@@ -70,7 +70,7 @@ function TemplateDetailPage() {
   const data = useTemplatesData({
     viewKey: `dashboard:templates:${name}`,
     templateName: name,
-    loadInventory: tab === 'releases' || tab === 'nodes',
+    inventoryMode: tab === 'releases' ? 'coverage' : tab === 'nodes' ? 'required' : 'off',
   });
   const actions = useTemplateActions(data, {
     onTemplateDeleted: () => {

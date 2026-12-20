@@ -33,13 +33,28 @@ export function useComparison(data: TemplatesData) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const { inventory, availabilityRows, inventoryError, inventoryLoaded, loadingInventory, refreshInventory } = data;
 
-  const warning = inventoryError ? (
+  const fleetReachable = useMemo(() => {
+    let workers = 0;
+    let total = 0;
+    for (const entry of inventory) {
+      if (!entry.reachable || entry.error) continue;
+      total += 1;
+      if (entry.node.role === 'worker') workers += 1;
+    }
+    return { workers, total, excluded: inventory.length - total };
+  }, [inventory]);
+
+  const { excluded } = fleetReachable;
+  const warning = (inventoryError || excluded > 0) ? (
     <Alert
       type={inventoryLoaded ? 'warning' : 'error'}
       showIcon
       style={{ marginBottom: 12 }}
-      title={`Could not load node inventory: ${inventoryError}`}
-      description={inventoryLoaded ? 'Showing the last loaded node inventory.' : undefined}
+      title={inventoryError ? `Could not load node inventory: ${inventoryError}` : 'Partial node inventory'}
+      description={[
+        inventoryError && inventoryLoaded && 'Showing the last loaded node inventory.',
+        excluded > 0 && `${excluded} ${excluded === 1 ? 'node' : 'nodes'} excluded because inventory was unavailable. Coverage and missing counts apply only to observed nodes.`,
+      ].filter(Boolean).join(' ') || undefined}
       action={(
         <Button
           size="small"
@@ -51,17 +66,6 @@ export function useComparison(data: TemplatesData) {
       )}
     />
   ) : null;
-
-  const fleetReachable = useMemo(() => {
-    let workers = 0;
-    let total = 0;
-    for (const entry of inventory) {
-      if (!entry.reachable || entry.error) continue;
-      total += 1;
-      if (entry.node.role === 'worker') workers += 1;
-    }
-    return { workers, total };
-  }, [inventory]);
 
   const coverage = useMemo(() => {
     const byKey = new Map(availabilityRows.map(({ key, nodes }) => {
@@ -96,8 +100,8 @@ export function useComparison(data: TemplatesData) {
       `${snapshots} with observed base snapshot`,
     ].filter(Boolean).join('\n');
     const pill = (
-      <StatusPill tone={coverageTone(numerator, denominator)}>
-        {numerator} / {denominator} {useWorkers ? 'workers' : 'nodes'} ({coveragePercent(numerator, denominator)})
+      <StatusPill tone={excluded && numerator === denominator ? 'info' : coverageTone(numerator, denominator)}>
+        {numerator} / {denominator} {excluded > 0 && 'observed '}{useWorkers ? 'workers' : 'nodes'} ({coveragePercent(numerator, denominator)})
       </StatusPill>
     );
     return (
@@ -111,10 +115,10 @@ export function useComparison(data: TemplatesData) {
     );
   }
 
-  function renderDetails(key: string, tags: () => ReactNode, inspect?: ReactNode) {
+  function renderDetails(key: string, inventoryKey: string, tags: () => ReactNode, inspect?: ReactNode) {
     if (!summary) return tags();
     const open = expanded === key;
-    const { snapshots } = coverage(key);
+    const { snapshots } = coverage(inventoryKey);
     return (
       <>
         <div className={styles.disclosure}>

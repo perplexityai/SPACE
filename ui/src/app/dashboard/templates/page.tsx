@@ -71,7 +71,8 @@ function TemplatesPage() {
       : view.tab;
   const data = useTemplatesData({
     viewKey: TEMPLATES_VIEW_REFRESH_KEY,
-    loadInventory: activeTabKey === 'templates' || activeTabKey === 'nodes' || activeTabKey === 'releases',
+    inventoryMode: activeTabKey === 'releases' ? 'coverage'
+      : activeTabKey === 'templates' || activeTabKey === 'nodes' ? 'required' : 'off',
   });
   const actions = useTemplateActions(data);
   const [orgs, setOrgs] = useState<Organization[] | null>(null);

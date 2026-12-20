@@ -147,6 +147,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
       onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_tags: string[], record) => renderDetails(
         record.key,
+        record.key,
         () => record.release ? renderReleaseTagControls(record.release, summary) : <Text type="secondary">unpublished</Text>,
         inspectButton(record),
       ),

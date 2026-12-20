@@ -95,7 +95,7 @@ export default function ReleasesTable({ data, actions, templateName, search, onS
         visibleTemplateTags(record.tags, record.content_hash).includes(String(value)),
       onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_tags: string[], record) =>
-        renderDetails(record.id, () => renderReleaseTagControls(record, summary)),
+        renderDetails(record.id, releaseKey(record), () => renderReleaseTagControls(record, summary)),
     },
     ...(templateName || summary ? [{
       title: 'Runtime',
