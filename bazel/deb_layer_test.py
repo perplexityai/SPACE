@@ -158,7 +158,11 @@ class DebLayerTest(unittest.TestCase):
             "Maintainer: m\n",
             [_member("./etc/conf.cfg", data=b"cfg")],
             extra=[
-                _member("./conffiles", data=b"/etc/conf.cfg\n"),
+                # Both line forms; the removal has no payload.
+                _member(
+                    "./conffiles",
+                    data=b"/etc/conf.cfg\n\nremove-on-upgrade /etc/old.conf  \n",
+                ),
                 _member("./postinst", mode=0o755, data=b"#!/bin/sh\n"),
             ],
         )
@@ -181,8 +185,17 @@ class DebLayerTest(unittest.TestCase):
             status.split("\n\n")[0],
             "Package: libconf\nStatus: install ok installed\nMaintainer: m\n"
             "Architecture: amd64\nMulti-Arch: same\nVersion: 1\nDepends: libc6\n"
-            f"Conffiles:\n /etc/conf.cfg {md5}\nDescription: conf\n more\nX-Extra: y",
+            f"Conffiles:\n /etc/conf.cfg {md5}\n"
+            " /etc/old.conf newconffile remove-on-upgrade\n"
+            "Description: conf\n more\nX-Extra: y",
         )
+        self.assertEqual(
+            deb_layer.parse_conffiles("/a\nremove-on-upgrade /b\n"),
+            [("/a", False), ("/b", True)],
+        )
+        for bad in ("etc/a\n", "obsolete /a\n", "/a"):
+            with self.assertRaises(SystemExit):
+                deb_layer.parse_conffiles(bad)
         self.assertTrue(status.split("\n\n")[1].startswith("Package: libfoo\n"))
 
     def _config_rules(self, files: dict[str, bytes]) -> list[tuple[bool, str]]:

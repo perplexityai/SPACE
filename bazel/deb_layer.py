@@ -287,11 +287,39 @@ def filtered_out(
     return skip
 
 
-def status_record(control: dict[str, str], conffiles: list[tuple[str, str]]) -> str:
-    """Render the dpkg status record of an installed package."""
+def parse_conffiles(text: str) -> list[tuple[str, bool]]:
+    """Return (path, remove-on-upgrade) per line, like dpkg's deb_parse_conffiles."""
+    if text and not text.endswith("\n"):
+        raise SystemExit("deb_layer: conffiles is missing its final newline")
+    result = []
+    for line in text.split("\n"):
+        line = line.rstrip(" \t\n\v\f\r")
+        if not line:
+            continue
+        remove = False
+        if not line.startswith("/"):
+            flag, _, line = line.partition(" ")
+            if flag != "remove-on-upgrade" or not line.startswith("/"):
+                raise SystemExit(f"deb_layer: bad conffiles line {flag} {line}")
+            remove = True
+        result.append((line, remove))
+    return result
+
+
+def status_record(
+    control: dict[str, str], conffiles: list[tuple[str, str, bool]]
+) -> str:
+    """Render the dpkg status record of an installed package.
+
+    A configured conffile carries its payload's md5. A remove-on-upgrade one
+    keeps dpkg's "newconffile" placeholder, because configure skips it.
+    """
     fields = dict(control, Status="install ok installed")
     if conffiles:
-        fields["Conffiles"] = "".join(f"\n {p} {md5}" for p, md5 in conffiles)
+        fields["Conffiles"] = "".join(
+            f"\n {p} {md5}" + (" remove-on-upgrade" if remove else "")
+            for p, md5, remove in conffiles
+        )
     known = [k for k in _STATUS_FIELDS if k in fields]
     names = known + [k for k in control if k not in _STATUS_FIELDS]
     return "".join(
@@ -351,7 +379,10 @@ def build_layer(
         for control, control_members, (_, data_tar) in zip(controls, members, debs):
             listed_paths, md5 = [], {}
             control_files = {m.name: d for m, d in control_members}
-            conffile_paths = control_files.get("./conffiles", b"").decode().split()
+            conffile_lines = parse_conffiles(
+                control_files.get("./conffiles", b"").decode()
+            )
+            conffile_paths = {p for p, remove in conffile_lines if not remove}
             with tarfile.open(data_tar) as src:
                 for member in src:
                     path = normalize_path(member.name)
@@ -422,7 +453,13 @@ def build_layer(
             for member, data in control_members:
                 suffix = member.name.removeprefix("./")
                 _add_bytes(dst, f"{info_dir}.{suffix}", data, member.mode, member.mtime)
-            conffiles = [(p, md5[p]) for p in conffile_paths]
+            missing = sorted(conffile_paths - md5.keys())
+            if missing:
+                raise SystemExit(f"deb_layer: conffiles not in the payload: {missing}")
+            conffiles = [
+                (p, "newconffile" if remove else md5[p], remove)
+                for p, remove in conffile_lines
+            ]
             records.append((control["Package"], status_record(control, conffiles)))
     if status_out is not None:
         status = "".join(r + "\n" for _, r in sorted(records)).encode()
