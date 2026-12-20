@@ -1,6 +1,5 @@
-# A change to any of these runs every check: the workflows, the CI scripts
-# and these scopes, and the CI image's other inputs (ci/scripts/ci-image.sh),
-# in which every check runs.
+# Run all checks for changes to workflows, CI scripts, scopes, the shared
+# Rust toolchain or the btrfs-progs builder.
 .github/**
 ci/**
 rust-toolchain.toml

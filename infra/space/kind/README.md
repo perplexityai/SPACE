@@ -305,7 +305,7 @@ export SPACE_SMOKE_KIND_CLUSTER_UID="$(kubectl --context "kind-${KIND_CLUSTER:-s
   get namespace kube-system -o jsonpath='{.metadata.uid}')"
 ```
 
-Each shard prepares its Kind cluster and seed builder while Bazel builds.
+Each shard prepares its Kind cluster while Bazel builds the seed and services.
 The fixture verifies image provenance before running the tests. See the
 Bazel systemtest guide (`bazel/systemtest/README.md`) for build
 modes, result caching and local execution.
@@ -855,67 +855,18 @@ unchecked. The other three can follow it on the same bench, one at a time.
 
 ### CI layer cache
 
-The Bazel Kind fixtures load service images from Bazel, not a run-local
-Docker artifact handoff. The seed builder still reads BuildKit layers from
-`ghcr.io/perplexityai/space-kind-build-cache`. PR jobs have read-only access;
-only the main runtime cache job has package write permission.
+Bazel Kind loads the service image tarballs and prebuilt seed rootfs from
+`//docker:kind_service_images_manifest`. It does not use a Docker registry
+layer cache for those builds. Main CI no longer exports or prunes the old
+BuildKit cache. Existing registry contents are left in place.
 
-Main cache exports are best-effort. The main workflow also keeps the ten newest
-untagged versions of this dedicated cache package and preserves all tagged
-heads; cleanup failures are visible warnings and must be investigated to keep
-storage bounded. No release package or existing Actions cache is deleted.
-If the cache lacks the layers, builds run cold. Cache failure must never hide
-a Rust build or smoke failure. Local builds do not use a registry unless explicitly
-configured with `SPACE_KIND_BUILD_CACHE_REPOSITORY`.
-
-The same package holds runtime image dependency layers, so an unchanged package list, lockfile or download is not
-fetched again from Debian, Ubuntu, npm, PyPI, GitHub releases or kernel.org.
-Each runtime Dockerfile ends those layers at a named stage before its first
-SPACE binary, script or seed (`runtime-deps`, plus `smoke-build` for the API's
-smoke environment and `deps` for the UI's `npm ci`), and each stage has its own
-`kind-<image>-<stage>-e<epoch>` tag; `infra/space/kind/scripts/runtime-image-cache.sh`
-lists them and runs every runtime image build. The seed builder's tag, `kind-seed-builder-e<epoch>`, also holds the
-recipe's dated Ubuntu cloud image with its signed checksums, which
-`rootfs-builder.sh` verifies again before use. Only the Kind seed build reuses
-cached checksums (`SPACE_SEED_REUSE_SIGNED_CHECKSUMS=1`); the production build
-manager still downloads the dated `SHA256SUMS` on every run, so its persistent
-cache cannot change which image a seed is built from. The copies of a commit's
-binaries are never exported.
-
-Only `kind_runtime_image_cache` in `main-ci.yml` writes these tags, after
-every Kubernetes smoke shard of that commit has passed; `space-ci` does not require
-it, and a failed export leaves the previous layers. It skips the stages of a
-Dockerfile whose mirrored base it could not reach, since layers built from
-the base's source would match no reader. Runs of successive main commits are
-not ordered, so an older run that finishes last can put back its layers for
-the stages that changed in between, until the next push exports again.
-The shards read the tags with `SPACE_KIND_BUILD_CACHE_REPOSITORY` and build
-any missing layer cold. A build that cannot read a layer the cache or a
-mirrored base names (a missing or corrupt blob), or whose error names the
-cache repository or a mirrored image, is built once more without the cache
-and with its bases from their FROM sources.
-
-A layer stays in use while its inputs are unchanged, even one captured while
-an archive served a broken package. To retire every runtime and seed builder
-layer, bump `SPACE_KIND_LAYER_CACHE_EPOCH` in
-`infra/space/kind/lib/build-cache.sh` and merge: readers move to the new, empty
-tags at once and build cold until main's next export has rebuilt each layer
-from upstream. Pull requests based on an older main keep reading the old tags
-until they rebase.
-
-The seed's in-chroot `apt-get update` and package installation still reach the
-Ubuntu archive on every seed build, and `|| dpkg --configure -a` lets a seed
-build complete without its packages when that installation fails.
-
-A layer's key depends on where its base image came from: a base taken from the
-GHCR mirror and the same base pulled from its source give different keys. Main
-exports with the mirror, so a local bring-up reads main's layers only with
-`SPACE_CI_IMAGE_MIRROR=ghcr`, read access to the mirror and cache packages
-(`docker login ghcr.io` while they are private), and
-`SPACE_KIND_BUILD_CACHE_REPOSITORY=ghcr.io/perplexityai/space-kind-build-cache`.
-A registry on the loopback interface (`localhost:<port>/<name>`) is accepted
-for trying the cache locally. Without these, or when the cache or the mirror
-cannot be reached, builds fetch from upstream as before.
+Local Tilt builds can still opt into a registry cache with
+`SPACE_KIND_BUILD_CACHE_REPOSITORY`. Use a registry you manage; for example,
+a loopback registry accepts `localhost:<port>/<name>`. A cache miss builds
+the layers from upstream. Cache keys depend on whether the base came from
+the mirror or its source. See [the cache helper](lib/build-cache.sh) for
+the repository format and [runtime image builds](scripts/runtime-image-cache.sh)
+for the stage names.
 
 ### Scripted steps
 
@@ -2593,10 +2544,10 @@ node recreation rather than overwriting binaries that a sandbox may be using.
 The production init container still stages the guest kernel into the cache.
 Recreate existing Kind clusters to pick up this node-image change.
 
-**Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) follows
-`ci/scripts/ci-image.sh`. The tag is the SHA-256 of the image's inputs (the
-Dockerfile and every file it copies), and the build context holds exactly those
-files. `ensure` uses a local image with that tag, else pulls it from
+**Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) computes
+the tag from the first 16 hex digits of a SHA-256 over the input checksums
+and publication format. The build context holds only the Dockerfile and the
+files it copies. `ensure` uses a local image with that tag, else pulls it from
 `ghcr.io/perplexityai/space-kind-node`, else builds it (about ten seconds on a
 warm Docker cache). The bring-up runs it before `kind create`, and the
 renderer writes the tag into the cluster config. Main CI publishes each new tag

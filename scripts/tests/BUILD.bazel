@@ -940,12 +940,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_sccache_snapshot_test",
-    srcs = ["test_sccache_snapshot.py"],
-    data = ["//ci/scripts:sccache-snapshot.py"],
-)
-
-space_py_test(
     name = "test_space_cluster_smoke_test",
     srcs = ["test_space_cluster_smoke.py"],
     data = [
