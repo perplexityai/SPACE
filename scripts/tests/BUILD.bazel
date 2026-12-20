@@ -1035,3 +1035,15 @@ space_py_test(
         "//scripts:trace_parity.py",
     ],
 )
+
+space_py_test(
+    name = "test_volumes_table_test",
+    timeout = "moderate",
+    srcs = ["test_volumes_table.py"],
+    data = ["//:db_inputs"],
+    tags = ["service-postgres"],
+    deps = [
+        ":firewall_rules_postgres",
+        "@pip//psycopg",
+    ],
+)
