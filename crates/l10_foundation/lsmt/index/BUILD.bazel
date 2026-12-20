@@ -1,0 +1,43 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "pplx_space_lsmt_index",
+    srcs = [
+        "src/format.rs",
+        "src/index.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "pplx_space_lsmt_index",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+        "@crates//:zerocopy-0.8.57",
+    ],
+)
+
+space_rust_test(
+    name = "pplx_space_lsmt_index_test",
+    srcs = [
+        "src/format.rs",
+        "src/format/tests.rs",
+        "src/format/tests/carried_format.rs",
+        "src/format/tests/port_format.rs",
+        "src/index.rs",
+        "src/index/tests.rs",
+        "src/index/tests/carried_segment.rs",
+        "src/index/tests/port_segment.rs",
+        "src/lib.rs",
+    ],
+    crate_name = "pplx_space_lsmt_index",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:thiserror-2.0.20",
+        "@crates//:uuid-1.26.1",
+        "@crates//:zerocopy-0.8.57",
+    ],
+)

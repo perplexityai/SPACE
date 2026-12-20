@@ -7090,6 +7090,15 @@ name = "pplx-space-lru-reaper"
 version = "0.8.2"
 
 [[package]]
+name = "pplx-space-lsmt-index"
+version = "0.8.2"
+dependencies = [
+ "thiserror 2.0.20",
+ "uuid",
+ "zerocopy",
+]
+
+[[package]]
 name = "pplx-space-metrics-emit"
 version = "0.8.2"
 dependencies = [
