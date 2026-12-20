@@ -1,0 +1,100 @@
+.routes {
+  container-type: inline-size;
+  isolation: isolate;
+}
+
+.cards {
+  display: none;
+}
+
+.cards :global(.ant-btn),
+.cards :global(.ant-input) {
+  min-height: var(--touch-size);
+}
+
+.cards :global(.ant-btn-icon-only) {
+  min-width: var(--touch-size);
+}
+
+@container (width < 820px) {
+  .table {
+    display: none;
+  }
+
+  .cards {
+    display: block;
+  }
+}
+
+.actions,
+.footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.stepper :global(.ant-btn):first-child {
+  border-radius: var(--radius-md) 0 0 var(--radius-md) !important;
+}
+
+.stepper :global(.ant-btn):last-child {
+  border-radius: 0 var(--radius-md) var(--radius-md) 0 !important;
+}
+
+.stepper :global(.ant-input) {
+  border-radius: 0 !important;
+  min-width: 0;
+}
+
+.footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 14px 18px;
+  justify-content: space-between;
+}
+
+@media (max-width: 640px) {
+  .editor :global(.space-page-actions),
+  .defaults {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .defaults :global(.ant-btn-text) {
+    order: 1;
+  }
+
+  .editor :global(.space-route-name) {
+    align-items: baseline;
+    font-size: var(--type-compact);
+  }
+
+  .footer {
+    position: static;
+    padding: 10px 12px;
+  }
+
+  .footer[data-dirty="true"] {
+    position: sticky;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+
+  .footer > :is(:global(.ant-flex), :global(.ant-space)) {
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px !important;
+  }
+
+  .footer :global(.ant-typography) {
+    font-size: var(--type-caption) !important;
+  }
+}
+
+@media (max-height: 420px) {
+  .footer[data-dirty] {
+    position: static;
+  }
+}
