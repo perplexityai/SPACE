@@ -255,11 +255,27 @@ pub(crate) async fn resolve_session_route(
                         // internal refresh carries no attach token for a
                         // revoked session to fail on. The session is read
                         // again because the route wait above may have
-                        // outlasted its expiry or a revocation.
-                        let session_active =
+                        // outlasted its expiry, a revocation, a token
+                        // rotation or a process binding that makes this
+                        // attach a reattach.
+                        let fresh =
                             fetch_route_row(db, &session_id, protocol_session_id.as_deref())
                                 .await
-                                .is_ok_and(|row| validate_ingress_session(&row).is_ok());
+                                .ok()
+                                .filter(|row| {
+                                    validate_attach_authorization(
+                                        row,
+                                        refresh_authority,
+                                        token_sha256.as_deref(),
+                                        required_scope.as_deref(),
+                                    )
+                                    .is_ok()
+                                        && validate_ingress_session(row).is_ok()
+                                });
+                        let session_active = fresh.is_some();
+                        let activity = fresh.as_ref().map_or(activity, |row| {
+                            waiting_activity(&row.kind, row.backend_process_id.as_deref())
+                        });
                         // A budget used up by the margin would only spend a
                         // pacing step on a request that cannot be sent.
                         let budget = deadline
