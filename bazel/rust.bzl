@@ -1068,7 +1068,7 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), **kwargs):
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
@@ -1084,6 +1084,8 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         to a visibility list for its otherwise private doctest.
       privileged_filters: Libtest substrings reserved for a separate privileged
         wrapper and restored by the local privileged runner.
+      path_tools: Executable labels whose runfile directories are prepended
+        to PATH for a standalone test, including after changing directory.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
         `service-postgres` / `service-redis` / `service-redis-cluster` /
         `private-cgroup-ns` targets,
@@ -1093,38 +1095,34 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     if name == "unit_test":
         _space_rust_doc_tests(kwargs, doc_test_flags, variant_doc_test_visibility)
     kwargs = _with_test_hooks_binary(name, kwargs)
-    if "archcheck-cli" in (kwargs.get("tags") or []):
+    kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
+    tags = list(kwargs.get("tags") or [])
+    if path_tools:
         if not _DEV_TEST_RULES_ENABLED:
             return
-
-        # Command::current_dir changes where relative executables resolve.
-        # Look up the CLI by name on the declared tools' absolute runfile paths.
+        if any([tag.startswith("service-") or tag.startswith("privileged-") for tag in tags]):
+            fail("path_tools is only supported on standalone Rust tests")
         raw_name = "_" + name + "_raw"
-        raw_env = dict(kwargs["rustc_env"], CARGO_BIN_EXE_archcheck = "archcheck")
         _space_rust_test(
             name = raw_name,
-            **_with_lint_config(dict(
-                kwargs,
-                rustc_env = raw_env,
-                tags = _raw_test_binary_tags(kwargs["tags"]),
-                visibility = ["//visibility:private"],
-            ))
+            **dict(kwargs, tags = _raw_test_binary_tags(tags), visibility = ["//visibility:private"])
         )
-        tools = [":archcheck", "//bazel/system_tools:rust", "@git//:git"]
+        env = dict(_prefix_manifest_dir(kwargs.get("env") or {}))
+        env["SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS"] = " ".join(["$(rlocationpaths %s)" % tool for tool in path_tools])
         _sh_test(
             name = name,
             srcs = ["//bazel/system_tools:system_tools.sh"],
-            args = ["$(rlocationpath :" + raw_name + ")"],
-            data = [":" + raw_name] + tools,
-            env = {"SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS": " ".join(["$(rlocationpaths %s)" % tool for tool in tools])},
-            tags = kwargs["tags"],
-            timeout = _with_test_timeout(name, kwargs).get("timeout"),
+            args = ["$(rlocationpath :" + raw_name + ")"] + list(kwargs.get("args") or []),
+            data = [":" + raw_name] + list(path_tools),
+            env = env,
+            flaky = kwargs.get("flaky"),
+            size = kwargs.get("size"),
+            tags = tags,
+            timeout = kwargs.get("timeout"),
             visibility = kwargs.get("visibility"),
             deps = ["@rules_shell//shell/runfiles"],
         )
         return
-    kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
-    tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags
     needs_redis_cluster = "service-redis-cluster" in tags

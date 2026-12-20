@@ -148,12 +148,17 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
+    # Fixtures invoke Cargo metadata, Git, and the CLI from temporary directories.
+    path_tools = [
+        ":archcheck",
+        "//bazel/system_tools:rust",
+        "@git//:git",
+    ],
     rustc_env = {
-        "CARGO_BIN_EXE_archcheck": "$(rootpath :archcheck)",
+        # Command::current_dir changes where relative executables resolve.
+        "CARGO_BIN_EXE_archcheck": "archcheck",
         "CARGO_MANIFEST_DIR": "crates/tools/archcheck",
     },
-    # Fixtures invoke Cargo metadata, Git, and the CLI from temporary directories.
-    tags = ["archcheck-cli"],
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
