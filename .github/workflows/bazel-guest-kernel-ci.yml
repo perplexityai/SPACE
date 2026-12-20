@@ -6,6 +6,10 @@ on:
       BB_RW_KEY:
         required: false
   workflow_dispatch:
+  schedule:
+    # Nightly uncached build + QEMU smoke boot to catch upstream snapshot or
+    # kernel source drift even when templates/firecracker/kernel/ is untouched.
+    - cron: "0 7 * * *"
 
 concurrency:
   group: bazel-guest-kernel-ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
@@ -22,7 +26,10 @@ env:
 jobs:
   diff-gate:
     name: Bazel diff gate
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -36,23 +43,26 @@ jobs:
         uses: ./.github/actions/bazel-diff-gate
         with:
           mode: gate
+          base-sha: ${{ github.event_name == 'push' && github.event.before || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || '') }}
           groups: |
-            should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+            should_run=//bazel/guest_kernel:guest_kernel_smoke_test,//bazel/guest_kernel:input_parity_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
 
   guest-kernel:
     name: Guest Kernel Smoke (Bazel)
     needs: [diff-gate]
     if: >-
       always() && !cancelled() &&
+      (github.event_name != 'schedule' || github.repository == 'perplexityai/SPACE') &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
       contents: read
       packages: read
-    # Main CI's guest_kernel job publishes the GHCR pass marker and BuildKit
-    # cache; this read-only Bazel lane verifies input-hash parity, unit tests,
-    # and the QEMU smoke check across PRs, the merge queue, and main.
+    # Runs the uncached functional guest-kernel Docker build + QEMU TCG smoke
+    # test whenever bazel-diff reports impacted kernel inputs (on PRs, merge
+    # queue, and main pushes) as well as on the nightly schedule and manual
+    # dispatch, without any GHCR pass marker.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
@@ -75,7 +85,7 @@ jobs:
             echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
           fi
 
-      - name: Run guest-kernel unit and shadow smoke tests
+      - name: Run guest-kernel unit and functional smoke tests
         env:
           SPACE_REPO_ROOT: ${{ github.workspace }}
           SPACE_CI_IMAGE_MIRROR: ghcr
@@ -91,7 +101,9 @@ jobs:
           bazel test "${PROFILE_FLAGS[@]}" \
             --profile=bazel-profiles/guest-kernel.profile.gz \
             --test_output=streamed \
+            --flaky_test_attempts=1 \
             --test_timeout=60,300,900,9000 \
+            //bazel/guest_kernel:input_parity_test \
             //scripts/tests:test_firecracker_kernel_build \
             //ci/scripts:test_guest_kernel_ci \
             //bazel/guest_kernel:guest_kernel_smoke_test

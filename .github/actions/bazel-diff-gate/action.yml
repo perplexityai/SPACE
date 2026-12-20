@@ -10,6 +10,10 @@ inputs:
     description: Newline-separated list of 'group_name=pattern1,pattern2,...' target groups to intersect with impacted targets (required in gate mode). //:bazel_ci_config is added to every group.
     required: false
     default: ""
+  base-sha:
+    description: Optional explicit base commit SHA for non-pull_request events (such as github.event.before on push or github.event.merge_group.base_sha). Omitting it on non-pull_request events fails open.
+    required: false
+    default: ""
 
 outputs:
   should_run:
@@ -68,6 +72,7 @@ runs:
         GATE_GROUPS: ${{ inputs.groups }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EXPLICIT_BASE_SHA: ${{ inputs.base-sha }}
       run: bash "${GITHUB_ACTION_PATH}/precheck.sh"
 
     # The exact key is looked up on its own: a prefix restore-key searched in
