@@ -56,8 +56,8 @@ Configured in [`.bazelrc`](../../.bazelrc):
 - `--config=kind`: composes `--nostamp` (see
   [Result caching](#result-caching)), `--config=kind-release`,
   `--remote_download_outputs=toplevel`, and `--strategy=TestRunner=local`.
-- `--config=kind-direct`: alias for `--config=kind` used by the Direct
-  substrate lane.
+- `--config=kind-direct`: alias for `--config=kind` for local Direct
+  runs without test hooks. Direct CI uses `--config=kind-test-hooks`.
 - `--config=kind-test-hooks`: composes `--config=kind` with
   `--//bazel/core:release_features=false` and `--//bazel/core:kind_test_hooks=true`
   to compile workspace `test-hooks` features
@@ -161,8 +161,14 @@ binaries list `_KIND_HOST_DATA` as `data`:
   toolchain resolution.
 
 This makes `deps(//bazel/systemtest:<test>)` the single answer to "what does a
-Kind run depend on". The `bazel-diff` gate uses it to decide whether a pull
-request needs the lane, so the Kind workflows keep no path list of their own.
+Kind run depend on". The `bazel-diff` gate uses those dependencies for
+Kubernetes smoke and Direct. Firewall scenarios share the smoke images, so
+their PR gate instead matches `//*:kind_firewall_inputs`: source-only
+filegroups in the packages that own the firewall crates, modules, migrations,
+scenarios and lane wiring. A shared Rust dependency alone does not select
+firewall. Common CI configuration, global seeds and fail-open behavior still
+apply. Add a filegroup with that name in any new firewall package; globs do
+not cross Bazel package boundaries. Nightly runs exercise all scenarios.
 
 The list is measured. To re-measure it, age the access time of every checkout
 file before the job starts, run the lane, and list the files whose access time
@@ -460,7 +466,7 @@ Two independent shadow workflows run the Bazel Kind lanes on
 - **[`.github/workflows/bazel-kind-direct-ci.yml`](../../.github/workflows/bazel-kind-direct-ci.yml)
   (`Bazel Kind Direct CI (shadow)`).** Runs on pull requests, pushes to `main`,
   and `workflow_dispatch` as a 5-shard matrix (`SPACE_SMOKE_SHARD=1/5..5/5`)
-  executing `bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test`.
+  executing `bazel test --config=kind-test-hooks //bazel/systemtest:kind_direct_smoke_test`.
   - **Fork-safe remote cache keys:** All PRs (including external forks) receive
     ungated read-only BuildBuddy cache access via `BB_RO_KEY: ${{
     vars.BB_RO_KEY }}`. Write access (`BB_RW_KEY: ${{ secrets.BB_RW_KEY }}`,
@@ -472,10 +478,13 @@ Two independent shadow workflows run the Bazel Kind lanes on
   - `kind-smoke`: 14-shard Kubernetes + Firecracker smoke matrix
     (`//bazel/systemtest:kind_smoke_shard_{1..14}_test`,
     `telemetry_mode="otel"`, `storage_credentials="exchange"`) on `main` pushes
-    and `workflow_dispatch`.
+    and affected pull requests with routine and main tiers, including placement.
+    Manual dispatch also runs this matrix by default. Set `release_smoke=true`
+    for the routine tier without test hooks and with ThinLTO instead of the
+    fast Kind profile. Images remain unstamped. Firewall tests always use hooks.
   - `kind-firewall-rules-smoke`: per-scenario firewall-rules matrix
     (`//bazel/systemtest:kind_firewall_rules_<scenario>_test`,
-    `telemetry_mode="off"`) on nightly schedule and `workflow_dispatch`
+    `telemetry_mode="off"`) on affected pull requests, nightly and `workflow_dispatch`
     (`run_kind_firewall_rules` defaults to `false`, so enable
     `run_kind_firewall_rules=true` when manually dispatching the firewall
     matrix).

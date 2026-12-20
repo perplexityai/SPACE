@@ -160,7 +160,7 @@ jobs:
           SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: direct
-          SPACE_KIND_RUST_BUILD: release
+          SPACE_KIND_RUST_BUILD: test-hooks
           SPACE_KIND_STORAGE_CREDENTIALS: static
           SPACE_KIND_TELEMETRY_MODE: off
           SPACE_CI_IMAGE_MIRROR: ghcr
@@ -175,7 +175,7 @@ jobs:
           SPACE_KIND_PRECREATED_CLUSTER=1 \
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
-              --config=kind-direct \
+              --config=kind-test-hooks \
               --remote_download_outputs=toplevel \
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \
