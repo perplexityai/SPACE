@@ -1,0 +1,17 @@
+load("@rules_python//python:py_test.bzl", _py_test = "py_test")
+
+_py_test(
+    name = "shim_elf_test",
+    size = "small",
+    srcs = ["verify_shim_elf.py"],
+    args = [
+        "$(rlocationpath //shim:containerd-shim-space-v2)",
+        "$(rlocationpath //shim:containerd-shim-space-v2_sha256)",
+    ],
+    data = [
+        "//shim:containerd-shim-space-v2",
+        "//shim:containerd-shim-space-v2_sha256",
+    ],
+    main = "verify_shim_elf.py",
+    deps = ["@rules_python//python/runfiles"],
+)
