@@ -78,9 +78,6 @@ _SH_TEST_DATA = {
     "test-ensure-uv.sh": [
         "ensure-uv.sh",
     ],
-    "test-fetch-release-asset.sh": [
-        "fetch-release-asset.sh",
-    ],
     "test-guest-kernel-ci.sh": [
         "lib/test-deps.sh",
         "mirror-images.sh",
@@ -100,9 +97,6 @@ _SH_TEST_DATA = {
     "test-mirror-images.sh": [
         "lib/test-deps.sh",
         "mirror-images.sh",
-    ],
-    "test-order-archcheck-findings.sh": [
-        "order-archcheck-findings.sh",
     ],
     "test-resolve-migration-base.sh": [
         "resolve-migration-base.sh",
@@ -149,7 +143,6 @@ _JQ_SH_TESTS = {
     "test-guest-kernel-ci.sh": True,
     "test-guest-kernel-publish.sh": True,
     "test-mirror-images.sh": True,
-    "test-order-archcheck-findings.sh": True,
 }
 
 _ZSTD_SH_TESTS = {
