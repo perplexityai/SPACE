@@ -57,14 +57,9 @@ differences:
     reason: "Legacy chowns /space to the service user; Bazel leaves it root-owned."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
     kind: "missing"
-    path: "/{etc/ca-certificates.conf,etc/ssl/certs/*,usr/local/share/ca-certificates,var/lib/dpkg/triggers/update-ca-certificates{,-fresh}}"
+    path: "/etc/{ca-certificates.conf,ssl/certs/*}"
     status: open
-    reason: "ca-certificates' postinst runs update-ca-certificates, which writes these; Bazel unpacks the package but runs no maintainer scripts."
-  - image: ["api"]
-    kind: "missing"
-    path: "/{etc/inputrc,etc/python3{,/debian_config},usr/local/lib/python3.11{,/dist-packages},var/lib/python{,/python3.11_installed}}"
-    status: open
-    reason: "The readline-common, python3-minimal and python3.11 maintainer scripts create these; Bazel runs no maintainer scripts."
+    reason: "ca-certificates' postinst runs update-ca-certificates, which writes these; deb_script_outputs does not reproduce it yet."
   - image: ["api"]
     kind: "missing"
     path: "/usr/{lib/python3.11,share/python3}/{,**/}__pycache__{,/*}"

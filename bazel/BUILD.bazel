@@ -157,6 +157,37 @@ space_py_test(
     deps = [":oci_image_reader"],
 )
 
+# Writes what the added packages' maintainer scripts would have
+# (//docker:*_script_outputs).
+py_binary(
+    name = "deb_script_outputs",
+    srcs = ["deb_script_outputs.py"],
+    main = "deb_script_outputs.py",
+    visibility = [
+        "//bazel/worker:__pkg__",
+        "//docker:__pkg__",
+    ],
+    deps = [
+        ":oci_image_reader",
+        "@pip//pyyaml",
+    ],
+)
+
+space_py_test(
+    name = "deb_script_outputs_test",
+    size = "small",
+    srcs = [
+        "deb_script_outputs.py",
+        "deb_script_outputs_test.py",
+        "oci_test_images.py",
+    ],
+    imports = ["."],
+    deps = [
+        ":oci_image_reader",
+        "@pip//pyyaml",
+    ],
+)
+
 _WINDOWS_GUEST_TARGETS = [
     "//crates/l10_foundation/windows/vsock:lib",
     "//crates/l10_foundation/windows/vsock:unit_test",

@@ -1,0 +1,127 @@
+"""Unit tests for deb_script_outputs.
+
+Only what the service images' actions cannot show: which packages the config
+must cover, the heredoc rules, trigger interest lines, and that outputs never
+replace a path.
+"""
+
+from __future__ import annotations
+
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import deb_script_outputs
+from oci_test_images import _layer, _member, make_config, write_oci_layout
+
+DIR = tarfile.DIRTYPE
+POSTINST = b"""write() {
+\tcat > /etc/foo.conf <<-EOF
+\t[foo]
+\tEOF
+}
+cat >/etc/raw <<'END'
+$HOME `x`
+END
+cat > /etc/expanded <<EOF
+$HOME
+EOF
+"""
+CONFIG = """packages:
+  foo:
+    outputs:
+      - extract-postinst-heredoc: {path: /etc/foo.conf}
+      - extract-postinst-heredoc: {path: /etc/raw, mode: "0600"}
+      - make-dir: {path: /etc/foo.d, mode: "0700"}
+      - write-file: {path: /etc/foo.d/empty, content: ""}
+      - symlink: {path: /etc/foo.d/link, target: ../foo.conf}
+      - trigger-interests: {}
+  libbar:
+    outputs: [{trigger-interests: {}}]
+  unused:
+    no_image_effect: not in this image
+"""
+
+
+class DebScriptOutputsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.debs = self.root / "debs.tar"
+        info = "var/lib/dpkg/info/"
+        self.debs.write_bytes(
+            _layer(
+                [
+                    _member(info + "foo.list", data=b"/.\n"),
+                    _member(info + "foo.postinst", mode=0o755, data=POSTINST),
+                    _member(info + "foo.triggers", data=b"interest-noawait shared\n"),
+                    _member(info + "libbar:amd64.list", data=b"/.\n"),
+                    _member(info + "libbar:amd64.triggers", data=b"interest new\n"),
+                    _member(info + "plain.list", data=b"/.\n"),
+                    _member("etc/existing", data=b"x"),
+                ]
+            )
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _build(self, config=CONFIG):
+        base = self.root / "base"
+        layer = [
+            _member("etc", kind=DIR, mode=0o755),
+            _member("var/lib/dpkg/status", data=b""),
+            _member("var/lib/dpkg/triggers", kind=DIR, mode=0o755),
+            _member("var/lib/dpkg/triggers/shared", data=b"other\n"),
+        ]
+        write_oci_layout(base, make_config(), [_layer(layer)])
+        (self.root / "c.yaml").write_text(config)
+        out = self.root / "out.tar"
+        args = ["--base-oci-dir", str(base), "--layer", str(self.debs)]
+        deb_script_outputs.main(
+            args + ["--config", str(self.root / "c.yaml"), "--out", str(out)]
+        )
+        with tarfile.open(out) as tf:
+            return {m.name: tf.extractfile(m).read() if m.isfile() else m for m in tf}
+
+    def _fails(self, message: str, config=CONFIG):
+        with self.assertRaises(SystemExit) as err:
+            self._build(config)
+        self.assertIn(message, str(err.exception))
+
+    def test_outputs(self):
+        out = self._build()
+        self.assertEqual(out["etc/foo.conf"], b"[foo]\n")
+        self.assertEqual(out["etc/raw"], b"$HOME `x`\n")
+        self.assertEqual(out["etc/foo.d"].mode, 0o700)
+        self.assertEqual(out["etc/foo.d/empty"], b"")
+        self.assertEqual(out["etc/foo.d/link"].linkname, "../foo.conf")
+        # Appended to the base's file; Multi-Arch: same names keep the arch.
+        self.assertEqual(out["var/lib/dpkg/triggers/shared"], b"other\nfoo/noawait\n")
+        self.assertEqual(out["var/lib/dpkg/triggers/new"], b"libbar:amd64\n")
+
+    def test_every_script_and_interest_is_covered(self):
+        self._fails("foo: maintainer scripts not covered", CONFIG.replace("foo:", "x:"))
+        self._fails(
+            "libbar: interest triggers need", CONFIG.replace("[{trigger-in", "[{x")
+        )
+        self._fails(
+            "plain: has no maintainer scripts", CONFIG + "  plain: {left_open: x}\n"
+        )
+
+    def test_heredoc_without_expansion(self):
+        self._fails(
+            "needs shell expansion", CONFIG.replace("/etc/raw", "/etc/expanded")
+        )
+        self._fails("found 0", CONFIG.replace("/etc/raw", "/etc/missing"))
+
+    def test_never_replaces(self):
+        self._fails(
+            "already exists", CONFIG.replace("/etc/foo.d/empty", "/etc/existing")
+        )
+        self._fails("parent is not a directory", CONFIG.replace("/etc/foo.d,", "/x/y,"))
+
+
+if __name__ == "__main__":
+    unittest.main()

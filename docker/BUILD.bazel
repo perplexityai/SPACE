@@ -242,6 +242,33 @@ _IMAGE_DEBS = {
     for prefix in sorted(_IMAGE_DEBS)
 ]
 
+# What the packages' preinst and postinst would have written
+# (deb_script_outputs.yaml says which mechanism each package needs).
+[
+    run_binary(
+        name = prefix + "_script_outputs",
+        srcs = [
+            base,
+            "deb_script_outputs.yaml",
+            prefix + "_debs_layer.tar",
+        ],
+        outs = [prefix + "_script_outputs.tar"],
+        args = [
+            "--base-oci-dir",
+            "$(execpath {})".format(base),
+            "--layer",
+            "$(execpath {}_debs_layer.tar)".format(prefix),
+            "--config",
+            "$(execpath deb_script_outputs.yaml)",
+            "--out",
+            "$(execpath {}_script_outputs.tar)".format(prefix),
+        ],
+        target_compatible_with = _LINUX_AMD64_ONLY,
+        tool = "//bazel:deb_script_outputs",
+    )
+    for prefix, (base, _, _) in sorted(_IMAGE_DEBS.items())
+]
+
 # `rm -rf /var/lib/apt/lists/*` after the install.
 pkg_tar(
     name = "apt_lists_removed_layer",
@@ -338,6 +365,7 @@ oci_image(
     tars = [
         ":api_debs_layer.tar",
         ":api_dpkg_status_layer",
+        ":api_script_outputs.tar",
         ":api_bins_layer",
         ":api_scripts_layer",
         ":api_smoke_runner_layer",
@@ -370,6 +398,7 @@ oci_image(
     tars = [
         ":data_plane_debs_layer.tar",
         ":data_plane_dpkg_status_layer",
+        ":data_plane_script_outputs.tar",
         ":ca_certificates_layer",
         ":data_plane_bins_layer",
         ":etc_build_git_sha_layer",
@@ -398,6 +427,7 @@ oci_image(
     tars = [
         ":cluster_controller_debs_layer.tar",
         ":cluster_controller_dpkg_status_layer",
+        ":cluster_controller_script_outputs.tar",
         ":ca_certificates_layer",
         ":cluster_controller_bins_layer",
         ":etc_build_git_sha_layer",
@@ -429,6 +459,7 @@ oci_image(
     tars = [
         ":openshell_driver_debs_layer.tar",
         ":openshell_driver_dpkg_status_layer",
+        ":openshell_driver_script_outputs.tar",
         ":ca_certificates_layer",
         ":openshell_driver_bins_layer",
         ":etc_build_git_sha_layer",
@@ -684,6 +715,7 @@ oci_image(
         ":apt_lists_removed_layer",
         ":rollout_mng_debs_layer.tar",
         ":rollout_mng_dpkg_status_layer",
+        ":rollout_mng_script_outputs.tar",
         ":rollout_mng_py_layer",
         ":rollout_mng_kubectl_layer",
     ],

@@ -1,0 +1,44 @@
+# What the maintainer scripts of the service images' Debian packages
+# (_IMAGE_DEBS in BUILD.bazel) leave in the image, for //bazel:deb_script_outputs.
+# Every added package with a preinst, postinst or interest trigger needs an
+# entry: outputs that reproduce the scripts' files, and a reason for anything
+# they do that is not reproduced.
+packages:
+  ca-certificates:
+    outputs:
+      # mkdir -m $(stat -L -c %a /usr/local), group of /usr/local.
+      - make-dir: {path: /usr/local/share/ca-certificates, mode: "0755"}
+      - trigger-interests: {}
+    left_open: >-
+      update-ca-certificates writes /etc/ca-certificates.conf and the
+      /etc/ssl/certs links and bundle.
+  readline-common:
+    outputs:
+      - copy-file: {from: /usr/share/readline/inputrc, to: /etc/inputrc}
+  python3:
+    outputs:
+      - make-dir: {path: /etc/python3, mode: "0755"}
+      - extract-postinst-heredoc: {path: /etc/python3/debian_config}
+    no_image_effect: >-
+      preinst `update-alternatives --auto /usr/bin/python3` has no alternative
+      to update; the rtupdate hooks under /usr/share/python3/runtime.d do not
+      exist on a fresh install.
+  python3-minimal:
+    left_open: py3compile byte-compiles /usr/share/python3 into __pycache__.
+  python3.11:
+    left_open: py_compile byte-compiles libpython3.11-stdlib into __pycache__.
+  python3.11-minimal:
+    outputs:
+      # The preinst; the postinst removes them only when bc=yes, which it never is.
+      - make-dir: {path: /var/lib/python, mode: "0755"}
+      - write-file: {path: /var/lib/python/python3.11_installed, content: ""}
+      # No /etc/staff-group-for-usr-local: mode 755, group root.
+      - make-dir: {path: /usr/local/lib/python3.11, mode: "0755"}
+      - make-dir: {path: /usr/local/lib/python3.11/dist-packages, mode: "0755"}
+    left_open: py_compile byte-compiles libpython3.11-minimal into __pycache__.
+  libpython3.11-minimal:
+    no_image_effect: Prints a sitecustomize.py notice and writes nothing.
+  libgssapi-krb5-2:
+    no_image_effect: Copies /usr/etc/gss/mech only on upgrades from before 1.12.1.
+  openssl:
+    no_image_effect: The payload already has /usr/lib/ssl, so it links nothing.
