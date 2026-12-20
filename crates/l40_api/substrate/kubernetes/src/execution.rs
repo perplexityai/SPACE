@@ -478,6 +478,17 @@ impl KubernetesSubstrate {
                     "started recovery claim was superseded by suspend finalization; re-driving restore"
                 ),
             }
+            // An implicit wake's redrive restores a now-suspended sandbox, which
+            // can drop its saved memory before the node's own wake gate is
+            // asked, so the stored wake policy is judged first, as the access
+            // path does for a suspended row.
+            if let Some(activity) = wake_activity
+                && !activity.allows_implicit_wake(&sandbox.auto_lifecycle)
+            {
+                return Err(SubstrateError::FailedPrecondition {
+                    message: "automatic wake is disabled for the suspended sandbox".to_owned(),
+                });
+            }
             self.wake_execution_inner(
                 sandbox,
                 remaining_ready_window(join_deadline),

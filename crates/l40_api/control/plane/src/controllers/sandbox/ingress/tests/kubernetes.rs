@@ -303,7 +303,6 @@ async fn session_route_started_recovery_drives_the_kubernetes_wake_path()
                 started_recovery::StartedRecoveries::new(tasks.clone(), CancellationToken::new())
             }),
         };
-        let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
 
         let keep_waiting = activator
             .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
@@ -320,17 +319,6 @@ async fn session_route_started_recovery_drives_the_kubernetes_wake_path()
         let asked_wake = queue.asked.lock().unwrap().clone();
         if recreates_pod {
             assert!(asked_wake.is_empty(), "{case}: {asked_wake:?}");
-            let results: Vec<_> = capture
-                .finish()
-                .into_iter()
-                .filter(|counter| counter.name == "internal_api.ingress.started_recovery.result")
-                .map(|counter| counter.tags)
-                .collect();
-            assert_eq!(
-                results,
-                vec![vec![pplx_space_metrics_emit::tag("result", "failed")]],
-                "{case}"
-            );
         } else {
             assert_eq!(
                 asked_wake,

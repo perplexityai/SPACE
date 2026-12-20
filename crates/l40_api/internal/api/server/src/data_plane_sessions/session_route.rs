@@ -260,7 +260,9 @@ pub(crate) async fn resolve_session_route(
                                     owner,
                                     sandbox_id,
                                     activity,
-                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                    deadline
+                                        .saturating_duration_since(tokio::time::Instant::now())
+                                        .saturating_sub(STARTED_RECOVERY_REQUEST_MARGIN),
                                 )
                                 .await;
                         } else {
@@ -300,6 +302,11 @@ pub(crate) async fn resolve_session_route(
 /// unrestorable predicate is the guard; this only outlasts the seconds a
 /// suspend takes to enqueue its upload.
 pub(super) const ROUTE_UNRESTORABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// How much sooner than the resolve's own deadline a started-recovery
+/// request must give up, so that the route's retryable refusal, not the
+/// RPC's deadline, answers when the lifecycle owner stalls.
+const STARTED_RECOVERY_REQUEST_MARGIN: Duration = Duration::from_millis(50);
 
 /// What is about to give a session's sandbox, which has no node, a node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
