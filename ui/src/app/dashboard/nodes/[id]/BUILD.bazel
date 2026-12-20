@@ -10,6 +10,7 @@ space_ts_library(
         "//:node_modules/antd",
         "//:node_modules/react",
         "//:node_modules/wouter",
+        "//ui/src/app/dashboard/nodes",
         "//ui/src/components",
         "//ui/src/lib",
     ],
