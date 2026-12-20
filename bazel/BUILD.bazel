@@ -294,7 +294,10 @@ test_suite(
 sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
-    visibility = ["//crates:__subpackages__"],
+    visibility = [
+        "//crates:__subpackages__",
+        "//templates/firecracker/seed:__pkg__",
+    ],
 )
 
 _PARITY_CARGO_TOMLS = sorted({
