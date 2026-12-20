@@ -73,6 +73,8 @@ felt; `FeatureFlagProvider` promises reads served from local state.
 
 ### File resolver
 
+Standard release and Kind images omit flagd. Build an image with the `flagd` feature first.
+
 The smallest working setup, and the one to start with in Kind or local
 development. No daemon, no network:
 
