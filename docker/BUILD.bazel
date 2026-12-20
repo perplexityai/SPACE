@@ -490,8 +490,8 @@ py_binary(
 pkg_tar(
     name = "worker_guest_bins_layer",
     srcs = [
-        "//crates/l50_app/spaced/guest:spaced",
-        "//crates/l50_app/spaced/guest:spaced-svc",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
     ],
     mode = "0755",
     package_dir = "/opt/space/data/spaced",
@@ -514,8 +514,8 @@ guest_update_catalog_dir(
     }),
     install_agent_bundle_tool = ":install_agent_bundle_tool",
     required_since = "//ci:guest-update-required-since",
-    spaced = "//crates/l50_app/spaced/guest:spaced",
-    spaced_svc = "//crates/l50_app/spaced/guest:spaced-svc",
+    spaced = "//bazel/guest:spaced",
+    spaced_svc = "//bazel/guest:spaced-svc",
     version = "0.8.2",
 )
 
@@ -751,6 +751,8 @@ space_oci_image_test(
 pkg_tar(
     name = "kind_rust_artifacts_layer",
     srcs = [
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//crates/l50_app/api/svc:space-api-svc",
         "//crates/l50_app/build/mgr/cli:space-buildmgr",
         "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
@@ -769,8 +771,6 @@ pkg_tar(
         "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
         "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
         "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
-        "//crates/l50_app/spaced/guest:spaced",
-        "//crates/l50_app/spaced/guest:spaced-svc",
         "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
         "//crates/l50_app/template/mgr/cli:space-tmplmgr",
         "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
@@ -1154,11 +1154,11 @@ filegroup(
         ":kind_sts_bridge_tarball",
         ":kind_ui_tarball",
         ":kind_worker_tarball",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//bazel/seed:debugfs",
         "//bazel/seed:e2fsck",
         "//bazel/seed:rootfs",
-        "//crates/l50_app/spaced/guest:spaced",
-        "//crates/l50_app/spaced/guest:spaced-svc",
         "//shim:containerd-shim-space-v2",
     ],
     tags = ["manual"],
@@ -1182,8 +1182,8 @@ cat > $@ <<EOF
 {{
   "rust_build": "{rust_build}",
   "guest_bins": {{
-    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest:spaced)",
-    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest:spaced-svc)"
+    "spaced": "$(rlocationpath //bazel/guest:spaced)",
+    "spaced_svc": "$(rlocationpath //bazel/guest:spaced-svc)"
   }},
   "shim": "$(rlocationpath //shim:containerd-shim-space-v2)",
   "seed_rootfs": {{
@@ -1222,8 +1222,8 @@ genrule(
         "//bazel/seed:debugfs",
         "//bazel/seed:e2fsck",
         "//bazel/seed:rootfs.ext4.sha256",
-        "//crates/l50_app/spaced/guest:spaced",
-        "//crates/l50_app/spaced/guest:spaced-svc",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//shim:containerd-shim-space-v2",
     ],
     outs = ["kind_service_images.manifest.json"],
