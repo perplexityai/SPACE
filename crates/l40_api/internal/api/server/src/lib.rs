@@ -298,6 +298,11 @@ fn published_node_status_db(status: PublishedNodeStatus) -> Result<PublishedNode
 #[derive(Clone)]
 pub struct ClusterApiService {
     ingress_activation: Option<std::sync::Arc<dyn ingress_activation::IngressActivation>>,
+    /// Set when session routes ask the lifecycle owner for started recovery
+    /// (`SPACE_SESSION_ROUTE_STARTED_RECOVERY_ENABLED`); it paces their
+    /// requests.
+    session_route_started_recovery:
+        Option<std::sync::Arc<data_plane_sessions::started_recovery::StartedRecoveryRequests>>,
     reserved_template_names: template_publication::ReservedTemplateNames,
     trusted_template_storage: trusted_storage::TrustedTemplateStorageBuckets,
     db: Db,
@@ -628,6 +633,7 @@ impl ClusterApiService {
             template_releases_store::TemplateReleasesStore::new(db.clone());
         Self {
             ingress_activation: None,
+            session_route_started_recovery: None,
             reserved_template_names: template_publication::ReservedTemplateNames::default(),
             trusted_template_storage: trusted_storage::TrustedTemplateStorageBuckets::default(),
             visibility_db: db.clone(),

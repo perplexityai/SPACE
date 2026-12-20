@@ -2858,6 +2858,143 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_implicit_started_recovery_superseded_by_suspend_keeps_the_wake_policy()
+    -> Result<(), BoxError> {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+
+        // Arrange.
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        let artifact_id = Uuid::now_v7();
+        let snapshot_id = SnapshotId::new();
+        let pod_name = "space-sbx-implicit-started-suspend-race-g1";
+        let pod_uid = format!("{pod_name}-uid");
+        let storage_uri =
+            "s3://space-test/suspend-snapshots/implicit-started-race?region=us-east-1";
+        insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
+        set_suspend_artifact_marker(&pool, sandbox_id, artifact_id).await?;
+        insert_suspend_snapshot(
+            &pool,
+            sandbox_id,
+            snapshot_id,
+            storage_uri,
+            artifact_id,
+            pplx_space_snapshot_model::SnapshotState::Creating,
+            None,
+        )
+        .await?;
+        insert_materialized_execution(
+            &pool,
+            sandbox_id,
+            1,
+            pod_name,
+            Some(&pod_uid),
+            Some("127.0.0.2"),
+        )
+        .await?;
+        let sandbox = Arc::new(
+            fetch_sandbox(&pool, sandbox_id)
+                .await?
+                .expect("inserted sandbox must be visible"),
+        );
+        let initial_pod = Pod {
+            metadata: kube::api::ObjectMeta {
+                name: Some(pod_name.to_string()),
+                namespace: Some("space".to_string()),
+                uid: Some(pod_uid),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Running".to_string()),
+                pod_ip: Some("127.0.0.2".to_string()),
+                pod_ips: Some(vec![PodIP {
+                    ip: "127.0.0.2".to_string(),
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pod_creates = Arc::new(Mutex::new(Vec::new()));
+        let sim_worker = start_sim_worker().await?;
+        let substrate = substrate_with_store_client_proxy_port_and_pod(
+            pool.clone(),
+            existing_then_created_running_pod_kubernetes_client(Arc::clone(&pod_creates), pod_name),
+            sim_worker.port(),
+            Some(initial_pod),
+        );
+        let access_substrate = substrate.clone();
+        let access_sandbox = Arc::clone(&sandbox);
+        let access = tokio::spawn(async move {
+            access_substrate
+                .wake_execution_with_metric_identity_and_activity(
+                    &access_sandbox,
+                    Duration::from_secs(5),
+                    SandboxApiMetricIdentity::native("session_route"),
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+                    Some(ExecutionActivityKind::Command),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let state = execution_row_at(&pool, sandbox_id, 1).await?.state;
+                if state == "recovering" {
+                    return Ok::<_, BoxError>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+
+        // Act.
+        let mut finalization = pool.begin().await?;
+        pplx_space_snapshot_store::upload::finalize_attempt(
+            &mut *finalization,
+            snapshot_id,
+            pplx_space_snapshot_model::SnapshotState::Ready,
+            None,
+            None,
+        )
+        .await?
+        .ok_or("the suspend snapshot must still be creating")?;
+        pplx_space_sandbox_store::row_locks::lock_id(&mut *finalization, sandbox_id)
+            .await?
+            .ok_or("sandbox row must exist")?;
+        pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
+            &mut *finalization,
+            sandbox_id,
+            LocalArtifactId::from_uuid(artifact_id),
+            ArtifactKind::Full,
+        )
+        .await?;
+        finalization.commit().await?;
+        let redrive = tokio::time::timeout(Duration::from_secs(5), access).await?;
+
+        // Assert. The redrive restores the snapshot as the implicit wake it
+        // was, so the node's implicit-wake gate answers it (the simulator's
+        // gate refuses a source it has no resident policy for), where the
+        // same race through an explicit access redrive is woken (see
+        // `started_access_redrives_when_suspend_finalization_retires_execution`).
+        let error = redrive?.expect_err("the node's implicit-wake gate refuses the redrive");
+        assert!(
+            error.to_string().contains("sandbox not resident"),
+            "the refusal comes from the node's implicit-wake gate: {error:?}"
+        );
+        let sandbox = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .ok_or("sandbox row must exist")?;
+        assert_eq!(
+            sandbox.active_node_id, None,
+            "the refused wake places nothing"
+        );
+
+        Ok(())
+    }
+
     /// The old Pod is live during materialization, then stops before the
     /// selected-route GET. Subsequent creates belong to the restored execution.
     fn suspend_handoff_kubernetes_client(

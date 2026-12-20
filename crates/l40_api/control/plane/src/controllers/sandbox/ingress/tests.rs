@@ -81,6 +81,9 @@ struct Backend {
     release: Notify,
     outcome: AccessOutcome,
     wakes_asked: Mutex<Vec<ExecutionActivityKind>>,
+    eligibility: Mutex<started_recovery::Eligibility>,
+    recoveries_asked: Mutex<Vec<(SandboxId, ExecutionActivityKind)>>,
+    recovery_release: Notify,
 }
 #[tonic::async_trait]
 impl AccessBackend for Backend {
@@ -91,6 +94,21 @@ impl AccessBackend for Backend {
     ) -> Result<bool, Status> {
         self.wakes_asked.lock().unwrap().push(activity);
         Ok(false)
+    }
+    async fn started_recovery_eligibility(
+        &self,
+        _: SandboxId,
+    ) -> Result<started_recovery::Eligibility, Status> {
+        Ok(*self.eligibility.lock().unwrap())
+    }
+    async fn recover_started(
+        &self,
+        id: SandboxId,
+        activity: ExecutionActivityKind,
+    ) -> Result<crate::metrics::internal_api::StartedRecoveryResult, Status> {
+        self.recoveries_asked.lock().unwrap().push((id, activity));
+        self.recovery_release.notified().await;
+        Ok(crate::metrics::internal_api::StartedRecoveryResult::Recovered)
     }
     async fn observe(&self, _: SandboxId) -> Result<Observation, Status> {
         Ok(*self.state.lock().unwrap())
@@ -152,6 +170,9 @@ fn fixture(state: Observation, outcome: AccessOutcome) -> (Arc<Backend>, Activat
         release: Notify::new(),
         outcome,
         wakes_asked: Mutex::new(Vec::new()),
+        eligibility: Mutex::new(started_recovery::Eligibility::NotStranded),
+        recoveries_asked: Mutex::new(Vec::new()),
+        recovery_release: Notify::new(),
     });
     let activator = Activator {
         backend: backend.clone(),
@@ -160,6 +181,7 @@ fn fixture(state: Observation, outcome: AccessOutcome) -> (Arc<Backend>, Activat
             slots: Arc::new(Semaphore::new(1)),
             shutdown: CancellationToken::new(),
         },
+        started_recovery: None,
     };
     (backend, activator)
 }
@@ -670,4 +692,158 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
         assert_eq!(admitted(id), expected, "{wake_enabled}");
     }
     Ok(())
+}
+
+/// With the switch off, a session route's request for a `started` sandbox
+/// with no node is the implicit wake it was. On, one recovery runs per
+/// sandbox in this process, as the activity the route names: a second
+/// request while it runs joins it rather than starting another, and the
+/// next one after it ends starts afresh. A declined request, or one with no
+/// slot left, takes the implicit-wake path as before.
+#[tokio::test(flavor = "current_thread")]
+async fn session_route_started_recovery_runs_once_per_sandbox() {
+    use crate::metrics::internal_api::StartedRecoveryDeclineReason;
+    let started = Observation {
+        lifecycle: SandboxLifecycle::Started,
+        access_wake: true,
+        restore_owned: false,
+    };
+    let id = SandboxId::new();
+
+    let (backend, activator) = fixture(started, AccessOutcome::Ready);
+    *backend.eligibility.lock().unwrap() = started_recovery::Eligibility::Eligible;
+    activator
+        .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(backend.recoveries_asked.lock().unwrap().is_empty());
+    assert_eq!(
+        *backend.wakes_asked.lock().unwrap(),
+        vec![ExecutionActivityKind::Command],
+        "off, the request is the implicit wake it was"
+    );
+
+    let (backend, mut activator) = fixture(started, AccessOutcome::Ready);
+    let tasks = TaskTracker::new();
+    activator.started_recovery = Some(started_recovery::StartedRecoveries::with_slots(
+        tasks.clone(),
+        CancellationToken::new(),
+        1,
+    ));
+    *backend.eligibility.lock().unwrap() = started_recovery::Eligibility::Eligible;
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    for _ in 0..3 {
+        assert!(
+            activator
+                .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *backend.recoveries_asked.lock().unwrap(),
+        vec![(id, ExecutionActivityKind::Command)],
+        "requests while a recovery runs join it"
+    );
+    // The one slot is taken: another sandbox's request is declined and
+    // takes the implicit-wake path.
+    activator
+        .queue_implicit_wake(
+            SandboxId::new(),
+            ImplicitWakeActivity::Access,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        *backend.wakes_asked.lock().unwrap(),
+        vec![ExecutionActivityKind::Access]
+    );
+    let recoveries = activator.started_recovery.as_ref().unwrap();
+    assert!(recoveries.running(id));
+    backend.recovery_release.notify_one();
+    tasks.close();
+    tasks.wait().await;
+    assert!(
+        !recoveries.running(id),
+        "an ended recovery frees its sandbox"
+    );
+    tasks.reopen();
+    activator
+        .queue_implicit_wake(id, ImplicitWakeActivity::Access, Duration::from_secs(1))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(backend.recoveries_asked.lock().unwrap().len(), 2);
+
+    *backend.eligibility.lock().unwrap() =
+        started_recovery::Eligibility::Declined(StartedRecoveryDeclineReason::Settling);
+    let other = SandboxId::new();
+    activator
+        .queue_implicit_wake(other, ImplicitWakeActivity::Access, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(backend.wakes_asked.lock().unwrap().len(), 2);
+    let decisions: Vec<Vec<String>> = capture
+        .finish()
+        .into_iter()
+        .filter(|counter| counter.name == "internal_api.ingress.started_recovery.decision")
+        .map(|counter| counter.tags)
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            ("accepted", "none"),
+            ("joined", "none"),
+            ("joined", "none"),
+            ("declined", "capacity"),
+            ("accepted", "none"),
+            ("declined", "settling"),
+        ]
+        .map(|(decision, reason)| vec![
+            pplx_space_metrics_emit::tag("decision", decision),
+            pplx_space_metrics_emit::tag("reason", reason),
+        ])
+    );
+    backend.recovery_release.notify_one();
+}
+
+/// A row whose placement time was never recorded has stood still long
+/// enough; one that moved under [`started_recovery::SETTLE_AFTER`] ago is
+/// left to the writer that moved it. Pending activation always declines,
+/// and anything but a `started` row with no node is not this path's.
+#[test]
+fn started_recovery_judges_settled_unplaced_started_rows() {
+    use crate::metrics::internal_api::StartedRecoveryDeclineReason;
+    use started_recovery::{Eligibility, SETTLE_AFTER, judge};
+    let now = time::OffsetDateTime::now_utc();
+    let settled = Some(now - SETTLE_AFTER - time::Duration::seconds(1));
+    let fresh = Some(now - time::Duration::seconds(5));
+    for (lifecycle, placed, changed, pending, expected) in [
+        ("started", false, None, false, Eligibility::Eligible),
+        ("started", false, settled, false, Eligibility::Eligible),
+        (
+            "started",
+            false,
+            fresh,
+            false,
+            Eligibility::Declined(StartedRecoveryDeclineReason::Settling),
+        ),
+        (
+            "started",
+            false,
+            None,
+            true,
+            Eligibility::Declined(StartedRecoveryDeclineReason::ActivationPending),
+        ),
+        ("started", true, settled, false, Eligibility::NotStranded),
+        ("suspended", false, settled, false, Eligibility::NotStranded),
+    ] {
+        assert_eq!(
+            judge(lifecycle, placed, changed, pending, now),
+            expected,
+            "{lifecycle} placed={placed} changed={changed:?} pending={pending}"
+        );
+    }
 }

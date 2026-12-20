@@ -9,6 +9,7 @@ use pplx_space_sandbox_grpc::SessionRouteNotReadyReason;
 pub(crate) async fn resolve_session_route(
     budget: Duration,
     activation: Option<&dyn crate::ingress_activation::IngressActivation>,
+    started_recovery: Option<&super::started_recovery::StartedRecoveryRequests>,
     db: &Db,
     route_ed25519_authority: Option<&SpaceApiRouteEd25519Authority>,
     refresh_authority: Option<DataPlaneSessionRefreshAuthority>,
@@ -51,6 +52,12 @@ pub(crate) async fn resolve_session_route(
             row.sandbox_active_node_id.is_none() || resolve_backend_endpoint(&row).is_none();
         let org_id = row.org_id;
         let activity = waiting_activity(&row.kind, row.backend_process_id.as_deref());
+        // Only an active, unexpired session may cause a recovery, whatever
+        // authorized this resolve: an internal refresh carries no attach
+        // token for a revoked session to fail on.
+        let started_without_node = row.sandbox_lifecycle == SandboxLifecycle::Started
+            && row.sandbox_active_node_id.is_none();
+        let session_active = validate_ingress_session(&row).is_ok();
         let not_ready = |reason: SessionRouteNotReadyReason| {
             move |error: Status| {
                 pplx_space_sandbox_grpc::mark_session_route_not_ready(error, sandbox_id, reason)
@@ -198,7 +205,12 @@ pub(crate) async fn resolve_session_route(
         }
         .await;
         let error: Status = match result {
-            Ok(response) => return Ok(response),
+            Ok(response) => {
+                if let Some(requests) = started_recovery {
+                    requests.restored(sandbox_id);
+                }
+                return Ok(response);
+            }
             Err(error) => error,
         };
         // A restoring row's refusal is retryable `Unavailable`, not
@@ -236,6 +248,27 @@ pub(crate) async fn resolve_session_route(
                         ),
                         sandbox_id,
                     ));
+                }
+                RouteWait::Coming if started_without_node => {
+                    // The lifecycle owner judges whether the row is stranded
+                    // and the wake policy; the route keeps polling either
+                    // way.
+                    if let (Some(requests), Some(owner)) = (started_recovery, activation) {
+                        if session_active {
+                            requests
+                                .request(
+                                    owner,
+                                    sandbox_id,
+                                    activity,
+                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                )
+                                .await;
+                        } else {
+                            crate::metrics::internal_api::session_route_started_recovery_request(
+                                crate::metrics::internal_api::SessionRouteStartedRecoveryRequest::SessionInactive,
+                            );
+                        }
+                    }
                 }
                 RouteWait::AtRest(_) | RouteWait::Coming => {}
             }
