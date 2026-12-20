@@ -745,7 +745,7 @@ def _raw_test_binary_tags(tags):
         raw_tags.append("manual")
     return raw_tags
 
-def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None):
+def _nonroot_test(name, binary, kwargs, companion, services = None, data = None, env = None):
     """Reuse a privileged test binary on RBE without granting the test root."""
     if not _DEV_TEST_RULES_ENABLED:
         return
@@ -758,28 +758,16 @@ def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None
         "--target=" + name,
     ]
 
-    # Guest process spawning uses kernel interfaces unavailable in OCI.
-    # Keep the same RBE isolation for these binaries, but run as a normal user.
-    props = {}
-    if (native.package_name(), name) in (
-        ("crates/l40_api/spaced/guest/execution", "unit_test"),
-        ("crates/l40_api/spaced/guest/server", "integration_it"),
-        ("crates/l50_app/spaced/host/cli", "integration_output"),
-    ):
-        props.update(_FIRECRACKER_EXEC_PROPERTIES)
-
-    if native.package_name() == "crates/l40_api/node/mgr/server":
-        # The runner prepares the same empty /space as ci/Dockerfile.ci,
-        # then drops privileges before touching the Rust binary.
+    props = dict(_FIRECRACKER_EXEC_PROPERTIES) if companion.firecracker else {}
+    if companion.install_root:
+        if companion.firecracker:
+            fail("The installation fixture requires a disposable OCI sandbox")
         args.append("--node-fixture")
-
-        # ext4_rootfs_grows_without_a_block_device operates on a regular file.
-        for tool in ("mkfs.ext4", "dumpe2fs", "e2fsck", "resize2fs"):
-            inputs.append("//bazel/worker:" + tool)
-            args.append("--tool=$(rlocationpath //bazel/worker:%s)" % tool)
     else:
-        # Guest tests resolve the user's writable home via getpwuid, not HOME.
         props["test.dockerUser"] = "buildbuddy"
+    for tool in companion.path_tools:
+        inputs.append(tool)
+        args.append("--tool=$(rlocationpath %s)" % tool)
     attrs = {
         "name": "nonroot_" + name,
         "args": args + list(kwargs.get("args") or []),
@@ -810,7 +798,7 @@ def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None
             **attrs
         )
 
-def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
+def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, companion, **kwargs):
     if not _DEV_TEST_RULES_ENABLED:
         return
     tags = list(kwargs.get("tags") or [])
@@ -872,6 +860,7 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
             name,
             ":" + raw_name,
             kwargs,
+            companion,
             services = services,
             data = service_data[1:],
             env = nonroot_env,
@@ -1043,11 +1032,16 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, **kwargs):
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
       name: Name of the test target.
+      nonroot_firecracker: Run the unprivileged companion in a Firecracker
+        microVM instead of the default OCI container.
+      nonroot_install_root: Prepare an empty root-owned /space in disposable
+        OCI isolation, then drop privileges before running the companion.
+      nonroot_path_tools: Tool labels to add to the companion's PATH in order.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
         `service-postgres` / `service-redis` / `service-redis-cluster` /
         `private-cgroup-ns` targets,
@@ -1064,6 +1058,11 @@ def space_rust_test(name, **kwargs):
     needs_redis_cluster = "service-redis-cluster" in tags
     is_priv_rbe = "privileged-rbe" in tags
     is_priv_btrfs = "privileged-btrfs" in tags
+    companion = struct(
+        firecracker = nonroot_firecracker,
+        install_root = nonroot_install_root,
+        path_tools = nonroot_path_tools,
+    )
     if "archcheck-workspace" in tags:
         raw_name = "_" + name + "_raw"
         _space_rust_test(
@@ -1079,14 +1078,14 @@ def space_rust_test(name, **kwargs):
         )
         return
     if needs_pg or needs_redis or needs_redis_cluster:
-        _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs)
+        _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, companion, **kwargs)
         return
     if is_priv_rbe and "private-cgroup-ns" in tags:
         _private_cgroup_ns_rust_test(name, **kwargs)
-        _nonroot_test(name, ":_" + name + "_raw", kwargs)
+        _nonroot_test(name, ":_" + name + "_raw", kwargs, companion)
         return
     if is_priv_btrfs or is_priv_rbe:
-        _nonroot_test(name, ":" + name, kwargs)
+        _nonroot_test(name, ":" + name, kwargs, companion)
     extra_env_inherit = _extra_env_inherit(tags)
     if is_priv_rbe:
         rbe_kwargs = dict(kwargs)
