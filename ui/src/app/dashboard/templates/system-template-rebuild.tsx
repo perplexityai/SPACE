@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link } from 'wouter';
-import { Alert, App, Button, Checkbox, Modal, Popconfirm, Space, Table, Typography } from 'antd';
+import { Alert, App, Button, Checkbox, Modal, Space, Table, Typography } from 'antd';
+import { ConfirmAction } from '@/components/confirm-action';
 import { ApiError, adminApi } from '@/lib/api';
+import { stackColumns } from '@/components/ui-primitives';
 import { useAuth } from '@/lib/auth';
 import { idempotencyKey, postPublicOperation } from '@/lib/public-api';
 import { LATEST_TAG, currentTagHolder, errorMessage, shortHash } from '@/lib/template-format';
@@ -562,7 +564,7 @@ export default function SystemTemplateRebuild({ refreshReleases, releases, relea
 
   const header = (
     <>
-      <Space align="center" style={{ width: '100%', justifyContent: 'space-between', marginTop: 24 }}>
+      <Space align="center" wrap style={{ width: '100%', justifyContent: 'space-between', marginTop: 24 }}>
         {title}
         <Button onClick={() => void start()} loading={busy.has('start')} disabled={Boolean(run) || !ids} title={run ? 'Dismiss the current rebuild first' : undefined}>
           Rebuild system templates
@@ -604,20 +606,21 @@ export default function SystemTemplateRebuild({ refreshReleases, releases, relea
     const actions: ReactNode[] = [];
     if (canBuild(run, template) && closed) {
       actions.push(
-        <Popconfirm
+        <ConfirmAction
           key="new-build"
           title={`Start a new ${template} build?`}
+          okText="Start a new build"
           description="It sends a new request. If the earlier build is still running, both publish a release."
           onConfirm={() => void startNewBuild(template)}
         >
           <Button type="primary" size="small" loading={busy.has(`new-build:${template}`) || busy.has(`build:${template}`)}>
             Start a new build
           </Button>
-        </Popconfirm>,
+        </ConfirmAction>,
       );
     } else if (canBuild(run, template)) {
       actions.push(
-        <Button key="build" type="primary" size="small" loading={busy.has(`build:${template}`)} onClick={() => void build(template)}>
+          <Button key="build" type="primary" size="small" style={{ height: 'auto', whiteSpace: 'normal' }} loading={busy.has(`build:${template}`)} onClick={() => void build(template)}>
           {template === 'seed' ? 'Build seed' : `Build code-runtime on seed@${shortHash(run.seed?.content_hash, '')}`}
           {unknown ? ' again' : ''}
         </Button>,
@@ -751,17 +754,17 @@ export default function SystemTemplateRebuild({ refreshReleases, releases, relea
               this does not rebuild them. This browser keeps the run until {formatTime(runExpiresAt(run))}, or until you dismiss it.
             </Text>
             <Table
-              className="compact-table"
+              className="compact-table space-stacked-table"
               size="small"
               pagination={false}
               showHeader={false}
               scroll={{ x: 640 }}
               dataSource={TEMPLATES.map(buildRow)}
-              columns={[
-                { dataIndex: 'template', width: 130 },
-                { dataIndex: 'state' },
-                { dataIndex: 'actions', width: 360, align: 'right' },
-              ]}
+              columns={stackColumns<ReturnType<typeof buildRow>>([
+                { title: 'Template', dataIndex: 'template', width: 130 },
+                { title: 'State', dataIndex: 'state' },
+                { title: 'Actions', dataIndex: 'actions', width: 360, align: 'right' },
+              ])}
             />
             {failures.map((text) => <Text key={text} type="danger">{text}</Text>)}
             {notices.map((text) => <Text key={text} type="warning">{text}</Text>)}
@@ -799,17 +802,17 @@ export default function SystemTemplateRebuild({ refreshReleases, releases, relea
                   each request.
                 </Paragraph>
                 <Table
-                  className="compact-table"
+                  className="compact-table space-stacked-table"
                   size="small"
                   pagination={false}
                   scroll={{ x: 420 }}
                   rowKey="template"
                   dataSource={promote.plan}
-                  columns={[
+                  columns={stackColumns<PromotionPlanRow>([
                     { title: 'Template', dataIndex: 'template' },
                     { title: 'latest now', dataIndex: 'from', render: (v: string | null) => digest(v) },
                     { title: 'moves to', dataIndex: 'to', render: (v: string) => digest(v) },
-                  ]}
+                  ])}
                 />
               </>
             )}

@@ -48,6 +48,7 @@ space_vite_build(
         "//ui/src:globals_css",
         "//ui/src/app/dashboard/nodes:node_css",
         "//ui/src/app/dashboard/sandboxes:inventory_css",
+        "//ui/src/app/dashboard/templates:comparison_css",
     ] + glob(
         ["public/**"],
         # Public OSS builds may have no extra files under ui/public/ when fonts

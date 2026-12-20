@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'wouter';
-import { Button, Drawer, Input, Popconfirm, Select, Space, Table, Tooltip, Typography } from 'antd';
-import { IconDownload, IconSearch, IconServer, IconTrash } from '@tabler/icons-react';
-import { SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { Button, Drawer, Input, Select, Space, Table, Tooltip, Typography } from 'antd';
+import { ConfirmAction } from '@/components/confirm-action';
+import { IconDownload, IconSearch, IconTrash } from '@tabler/icons-react';
+import { SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { shortHash } from '@/lib/template-format';
 import { releaseRowMatches } from '@/lib/template-list';
@@ -12,7 +13,7 @@ import {
 } from './template-cells';
 import type { TemplateActions } from './template-actions';
 import type { TemplateAvailabilityRow, TemplateNodeAvailability, TemplatesData } from './use-templates-data';
-import { templateHref } from './links';
+import { BuildIdentity, useComparison } from './comparison';
 
 const { Text } = Typography;
 
@@ -26,15 +27,6 @@ interface Props {
   onSearch: (search: string) => void;
 }
 
-function coverageTone(holding: number, denominator: number): SemanticTone {
-  if (holding <= 0) return 'neutral';
-  if (denominator <= 0) return 'info';
-  const ratio = holding / denominator;
-  if (ratio >= 0.999) return 'positive';
-  if (ratio >= 0.5) return 'info';
-  return 'warning';
-}
-
 function formatSnapshotSummary(availability: TemplateNodeAvailability): string {
   if (availability.snapshots.length === 0) return 'None';
   const shapes = Array.from(
@@ -44,27 +36,14 @@ function formatSnapshotSummary(availability: TemplateNodeAvailability): string {
 }
 
 export default function NodeAvailabilityTable({ data, actions, templateName, search, onSearch }: Props) {
-  const { availabilityRows, inventory, loadingInventory, templateCapableNodes, ensureInventory } = data;
+  const { availabilityRows, inventoryError, inventoryLoaded, loadingInventory, templateCapableNodes } = data;
   const { renderReleaseTagControls, templateOperationRunning, handleDeleteTemplateFromNode, openPullModal } = actions;
 
   const [inspectedKey, setInspectedKey] = useState<string | null>(null);
   const [drawerSearch, setDrawerSearch] = useState('');
   const [drawerFilter, setDrawerFilter] = useState<DrawerNodeFilter>('holding');
 
-  useEffect(() => {
-    ensureInventory();
-  }, []);
-
-  const fleetReachable = useMemo(() => {
-    let workers = 0;
-    let total = 0;
-    for (const entry of inventory) {
-      if (!entry.reachable || entry.error) continue;
-      total += 1;
-      if (entry.node.role === 'worker') workers += 1;
-    }
-    return { workers, total };
-  }, [inventory]);
+  const { fleetReachable, warning, tableClass, toggle, identityWidth, ratio, renderCoverage, summary, renderDetails, rowClass } = useComparison(data);
 
   const scoped = useMemo(
     () => (templateName ? availabilityRows.filter((row) => row.name === templateName) : availabilityRows),
@@ -127,23 +106,37 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
   const inventoryTemplateFilters = useMemo(() => tableFilterOptions(scoped.map((row) => row.name)), [scoped]);
   const inventoryTagFilters = useMemo(() => tableFilterOptions(scoped.flatMap((row) => row.tags)), [scoped]);
 
-  const columns: ColumnsType<TemplateAvailabilityRow> = [
-    ...(templateName ? [] : [{
-      title: 'Template',
+  if (inventoryError && !inventoryLoaded) return warning;
+  const inspectButton = (record: TemplateAvailabilityRow) => record.nodes.length > 0 && (
+    <Button type="link" size="small" onClick={() => openInspector(record)}>
+      Inspect nodes
+    </Button>
+  );
+  const rows = shown.map((row) => ({ ...row, coverageRatio: ratio(row.key) }));
+  const columns: ColumnsType<typeof rows[number]> = [
+    {
+      title: templateName ? 'Hash' : 'Template',
       dataIndex: 'name',
-      width: 142,
-      filters: inventoryTemplateFilters,
+      fixed: 'left',
+      width: templateName ? 134 : identityWidth,
+      filters: templateName ? undefined : inventoryTemplateFilters,
       filterSearch: true,
-      onFilter: (value: unknown, record: TemplateAvailabilityRow) => record.name === String(value),
-      render: (value: string) => (
-        <Link
-          href={templateHref(value, 'nodes')}
-          style={{ fontWeight: 600, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
-        >
-          {value}
-        </Link>
+      onFilter: (value, record) => record.name === String(value),
+      sorter: (a, b) => templateName
+        ? (a.content_hash ?? '').localeCompare(b.content_hash ?? '')
+        : a.name.localeCompare(b.name),
+      render: (name, record) => (
+        <BuildIdentity name={templateName ? undefined : name} hash={record.content_hash} section="nodes" />
       ),
-    }]),
+    },
+    {
+      title: 'Coverage',
+      key: 'coverage',
+      width: 194,
+      defaultSortOrder: 'ascend',
+      sorter: (a, b) => a.coverageRatio - b.coverageRatio,
+      render: (_, record) => renderCoverage(record.key),
+    },
     {
       title: 'Tags',
       dataIndex: 'tags',
@@ -152,116 +145,46 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
       filterSearch: true,
       onFilter: (value, record) => record.tags.includes(String(value)),
       onCell: () => ({ style: { overflow: 'hidden' } }),
-      render: (_tags: string[], record) =>
-        record.release ? renderReleaseTagControls(record.release) : <Text type="secondary">unpublished</Text>,
-    },
-    {
-      title: 'Hash',
-      dataIndex: 'content_hash',
-      width: 102,
-      render: (value: string | null) => (
-        value ? (
-          <Tooltip title={value}>
-            <code style={{ whiteSpace: 'nowrap' }}>{shortHash(value)}</code>
-          </Tooltip>
-        ) : <code style={{ whiteSpace: 'nowrap' }}>{shortHash(value)}</code>
+      render: (_tags: string[], record) => renderDetails(
+        record.key,
+        record.key,
+        () => record.release ? renderReleaseTagControls(record.release, summary) : <Text type="secondary">unpublished</Text>,
+        inspectButton(record),
       ),
     },
     {
       title: 'Runtime',
+      className: 'comparison-detail',
       dataIndex: 'runtime',
-      width: 64,
-      render: (value: string | null) => <span style={{ whiteSpace: 'nowrap' }}>{value || '-'}</span>,
+      width: 98,
+      render: (value: string | null) => <>{summary && 'Runtime: '}{value || '-'}</>,
     },
     {
       title: 'Built',
+      className: 'comparison-detail',
       dataIndex: 'build_date',
-      width: 102,
-      render: (value: string | null) => (value ? <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>{formatShortDateTime(value)}</span> : '-'),
+      width: 132,
+      render: (value: string | null) => <span className="space-tabular">{summary && 'Built: '}{value ? formatShortDateTime(value) : '-'}</span>,
     },
     {
       title: 'Disk',
+      className: 'comparison-detail',
       dataIndex: 'disk_size_mb',
-      width: 66,
-      render: (_, record) => renderDiskCell(record),
+      width: 88,
+      render: (_, record) => <>{summary && 'Disk: '}{renderDiskCell(record)}</>,
     },
     {
-      title: 'Coverage',
-      key: 'coverage',
-      width: 198,
-      render: (_, record) => {
-        const holdingCount = record.nodes.length;
-        if (holdingCount === 0) return <Text type="secondary">No nodes</Text>;
-
-        const holdingWorkers = record.nodes.filter((availability) => availability.node.role === 'worker').length;
-        const withBaseSnap = record.nodes.filter((availability) => availability.snapshots.length > 0).length;
-
-        const useWorkersRatio = fleetReachable.workers > 0 && holdingWorkers > 0;
-        const numerator = useWorkersRatio ? holdingWorkers : holdingCount;
-        const denominator = useWorkersRatio ? fleetReachable.workers : fleetReachable.total;
-        const pct = denominator > 0 ? Math.min(100, Math.round((numerator / denominator) * 100)) : null;
-
-        const ratioText = denominator > 0
-          ? `${numerator} / ${denominator} ${useWorkersRatio ? 'workers' : 'nodes'} (${pct}%)`
-          : `${holdingCount} ${holdingCount === 1 ? 'node' : 'nodes'}`;
-
-        const tooltipLines = [
-          `${holdingCount} reachable ${holdingCount === 1 ? 'node' : 'nodes'} holding this build`,
-          fleetReachable.workers > 0 ? `${holdingWorkers} of ${fleetReachable.workers} reachable workers` : null,
-          `${withBaseSnap} with observed base snapshot`,
-        ].filter(Boolean).join('\n');
-
-        return (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'nowrap', minWidth: 0 }}>
-            <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tooltipLines}</span>}>
-              <button
-                type="button"
-                onClick={() => openInspector(record)}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  padding: 0,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  flexShrink: 0,
-                }}
-              >
-                <StatusPill tone={coverageTone(numerator, denominator)}>
-                  <span className="space-tabular" style={{ whiteSpace: 'nowrap' }}>{ratioText}</span>
-                </StatusPill>
-              </button>
-            </Tooltip>
-            {withBaseSnap > 0 ? (
-              <Text type="secondary" className="space-tabular" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
-                {withBaseSnap} snap
-              </Text>
-            ) : null}
-          </div>
-        );
-      },
-    },
-    {
-      title: <span style={{ whiteSpace: 'nowrap' }}>Actions</span>,
+      title: 'Actions',
+      className: 'comparison-actions',
       key: 'actions',
-      width: 174,
+      width: 130,
       onHeaderCell: () => ({ style: { whiteSpace: 'nowrap' } }),
       render: (_, record) => {
         const existingNodeIds = new Set(record.nodes.map((availability) => availability.node.id));
         const hasTarget = templateCapableNodes.some((node) => !existingNodeIds.has(node.id));
         return (
-          <Space size={4} style={{ whiteSpace: 'nowrap' }}>
-            {record.nodes.length > 0 ? (
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: '0 4px', whiteSpace: 'nowrap' }}
-                onClick={() => openInspector(record)}
-              >
-                Inspect nodes
-              </Button>
-            ) : null}
+          <Space size={4} wrap>
+            {!summary && inspectButton(record)}
             <Tooltip title={hasTarget ? 'Pull to node' : 'No eligible target node'}>
               <Button
                 type="text"
@@ -292,10 +215,10 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
         return (
           <Space orientation="vertical" size={0}>
             <Link href={`/dashboard/nodes/${node.id}`} style={{ fontWeight: 500 }}>
-              <code className="space-mono" style={{ fontSize: 12.5 }}>{label}</code>
+              <code className="space-mono" style={{ fontSize: 'var(--type-compact)' }}>{label}</code>
             </Link>
             {node.address ? (
-              <Text type="secondary" className="space-mono" style={{ fontSize: 11.5 }}>
+              <Text type="secondary" className="space-mono" style={{ fontSize: 'var(--type-caption)' }}>
                 {node.address}
               </Text>
             ) : null}
@@ -325,7 +248,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
           <Text
             type={availability.snapshots.length > 0 ? undefined : 'secondary'}
             className="space-tabular"
-            style={{ fontSize: 12.5 }}
+            style={{ fontSize: 'var(--type-compact)' }}
           >
             {formatSnapshotSummary(availability)}
           </Text>
@@ -333,7 +256,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
       ),
     },
     {
-      title: <span style={{ whiteSpace: 'nowrap' }}>Action</span>,
+      title: 'Action',
       key: 'action',
       width: 110,
       align: 'right',
@@ -341,14 +264,14 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
         if (!inspectedRow) return null;
         const node = availability.node;
         if (node.managed_by !== 'space') {
-          return <Text type="secondary" style={{ fontSize: 12 }}>{node.managed_by}</Text>;
+          return <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>{node.managed_by}</Text>;
         }
         return (
-          <Popconfirm
-            title={`Delete ${inspectedRow.name}@${shortHash(inspectedRow.content_hash)} from ${node.name || node.node_api_endpoint || node.id}?`}
-            okText="Delete"
+          <ConfirmAction
+            title="Evict template from node?"
+            description={`Evict ${inspectedRow.name}@${shortHash(inspectedRow.content_hash)} from ${node.name || node.node_api_endpoint || node.id}. Other nodes keep their copies.`}
+            okText="Evict"
             okType="danger"
-            placement="topRight"
             onConfirm={() => handleDeleteTemplateFromNode(inspectedRow, node)}
           >
             <Button
@@ -357,11 +280,11 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
               danger
               icon={<IconTrash size={14} stroke={1.75} />}
               loading={templateOperationRunning(`delete:${inspectedRow.key}:${node.id}`)}
-              aria-label="Delete from node"
+              aria-label={`Evict from ${node.name || node.node_api_endpoint || node.id}`}
             >
               Evict
             </Button>
-          </Popconfirm>
+          </ConfirmAction>
         );
       },
     },
@@ -369,6 +292,7 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
 
   return (
     <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+      {warning}
       <div className="space-filter-bar" style={{ marginBottom: 0 }}>
         <Input
           allowClear
@@ -380,56 +304,44 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
           style={{ maxWidth: 420, width: '100%' }}
         />
         {fleetReachable.total > 0 ? (
-          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 12.5 }}>
+          <Text type="secondary" className="space-tabular" style={{ marginLeft: 'auto', fontSize: 'var(--type-compact)' }}>
             {fleetReachable.workers} reachable workers · {fleetReachable.total} reachable nodes
           </Text>
         ) : null}
+        {toggle}
       </div>
       <SectionPanel noPadding>
         <Table
-          className="compact-table"
+          className={tableClass}
+          rowClassName={(record) => rowClass(record.key)}
           columns={columns}
-          dataSource={shown}
+          dataSource={rows}
           rowKey="key"
           loading={loadingInventory}
           size="small"
           tableLayout="fixed"
           pagination={tablePagination('template builds')}
-          scroll={{ x: 960 }}
-          locale={{ emptyText: templateName ? 'No reachable node reports a copy of this template' : undefined }}
+          scroll={{ x: (templateName ? 134 : identityWidth) + 826 }}
+          locale={{
+            emptyText: search.trim()
+              ? 'No node copies match this search'
+              : templateName ? 'No reachable node reports a copy of this template' : undefined,
+          }}
         />
       </SectionPanel>
 
       <Drawer
-        title={
-          inspectedRow ? (
-            <Space size={8} align="center">
-              <IconServer size={16} stroke={1.75} />
-              <span>
-                {inspectedRow.name}
-                <code className="space-mono" style={{ marginLeft: 4, fontSize: 12.5 }}>
-                  @{shortHash(inspectedRow.content_hash)}
-                </code>
-              </span>
-            </Space>
-          ) : 'Inspect nodes'
-        }
+        title={inspectedRow ? (
+          <span style={{ overflowWrap: 'anywhere' }}>
+            {inspectedRow.name}
+            <code className="space-mono" style={{ display: 'block', fontSize: 'var(--type-compact)', color: 'var(--fg-secondary)' }}>
+              {shortHash(inspectedRow.content_hash)}
+            </code>
+          </span>
+        ) : 'Inspect nodes'}
         open={inspectedRow !== null}
         onClose={closeInspector}
         size={720}
-        extra={
-          inspectedRow ? (
-            <Button
-              size="small"
-              icon={<IconDownload size={14} stroke={1.75} />}
-              disabled={!inspectedHasPullTarget}
-              loading={templateOperationRunning(`pull:${inspectedRow.key}`)}
-              onClick={() => openPullModal(inspectedRow)}
-            >
-              Pull to node
-            </Button>
-          ) : null
-        }
       >
         {inspectedRow ? (
           <Space orientation="vertical" size={12} style={{ width: '100%' }}>
@@ -441,10 +353,19 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
                 <span className="space-tabular">{inspectedWithSnapCount} with base snapshot</span>
               </StatusPill>
               {fleetReachable.workers > 0 ? (
-                <Text type="secondary" className="space-tabular" style={{ fontSize: 12.5 }}>
+                <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-compact)' }}>
                   {inspectedRow.nodes.filter((a) => a.node.role === 'worker').length} / {fleetReachable.workers} reachable workers
                 </Text>
               ) : null}
+              <Button
+                size="small"
+                icon={<IconDownload size={14} stroke={1.75} />}
+                disabled={!inspectedHasPullTarget}
+                loading={templateOperationRunning(`pull:${inspectedRow.key}`)}
+                onClick={() => openPullModal(inspectedRow)}
+              >
+                Pull to node
+              </Button>
             </div>
 
             <div className="space-filter-bar" style={{ marginBottom: 0 }}>
@@ -470,7 +391,9 @@ export default function NodeAvailabilityTable({ data, actions, templateName, sea
             </div>
 
             <Table
-              columns={drawerColumns}
+              className="space-stacked-table"
+              columns={stackColumns(drawerColumns)}
+              scroll={{ x: 640 }}
               dataSource={inspectedNodes}
               rowKey={(availability) => availability.node.id}
               size="small"

@@ -234,10 +234,10 @@ export function LatestBuildCell({ latest, now }: { latest: LatestBuild | undefin
       );
     case 'build':
       return (
-        <Space size={4} wrap={false}>
+        <Space size={4} wrap>
           <BuildStateTag state={latest.build.state} statusError={latest.build.status_error} />
           <Tooltip title={new Date(latest.build.created_at).toLocaleString()}>
-            <Text type="secondary" className="space-tabular" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+            <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)', whiteSpace: 'nowrap' }}>
               {formatAge(latest.build.created_at, now)} ago
             </Text>
           </Tooltip>

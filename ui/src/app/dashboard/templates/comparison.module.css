@@ -1,0 +1,113 @@
+.identity, .coverage {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.identity a { font-weight: var(--fw-semibold); }
+.identity code, .coverage { font-size: var(--type-caption); }
+
+.comparison :global(.space-release-tags) summary {
+  cursor: pointer;
+  font-size: var(--type-compact);
+  color: var(--fg-secondary);
+  padding-block: var(--space-1);
+  overflow-wrap: anywhere;
+}
+
+.comparison :global(.space-release-tags) > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.disclosure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.disclosure button {
+  font-size: var(--type-compact);
+  padding-inline: var(--space-1);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .comparison :is(button, .identity a, :global(.ant-table-filter-trigger)) {
+    min-height: var(--touch-size);
+    min-width: var(--touch-size) !important;
+    height: auto !important;
+  }
+  .identity a { display: flex; align-items: center; }
+}
+
+/* Keep the same table mounted so sorting, filters and pagination survive
+   switching views. Only the summary reflows; comparison pins the identity. */
+.summary :global(.ant-table-content) > table {
+  display: block;
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+.summary colgroup,
+.summary :global(.ant-table-measure-row),
+.summary thead :global(.comparison-detail),
+.summary tbody .collapsed > td:nth-child(n + 4),
+.summary thead :global(.comparison-actions) {
+  display: none !important;
+}
+
+.summary :is(thead, tbody, tr, td) { display: block; }
+.summary thead tr {
+  display: flex;
+  flex-wrap: wrap;
+  background: var(--bg-subtle);
+}
+
+.summary thead tr > th:global(.ant-table-cell) {
+  display: flex;
+  align-items: center;
+  flex: auto;
+  min-height: var(--touch-size);
+  padding: 0 9px !important;
+  /* Sort buttons stretch to their positioned header, never over the rows. */
+  position: relative !important;
+  inset-inline-start: auto !important;
+}
+
+.summary thead :global(.ant-table-filter-trigger) { justify-content: center; }
+.summary thead th::after, .summary thead th::before,
+.summary tbody td::after { display: none; }
+
+.summary tbody tr:global(.ant-table-row) {
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.summary tbody tr:global(.ant-table-row) > td:global(.ant-table-cell) {
+  padding: 0 !important;
+  position: static !important;
+  border: 0;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+
+.summary .identity, .summary .coverage {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 10px;
+}
+
+.summary .identity a { flex: 1 1 130px; }
+.summary .identity code { color: var(--fg-secondary); }
+.summary .coverage { min-height: 28px; }
+.summary tbody tr:not(.collapsed) > td:nth-child(n + 4) {
+  color: var(--fg-secondary);
+  font-size: var(--type-compact);
+  line-height: 1.7;
+}

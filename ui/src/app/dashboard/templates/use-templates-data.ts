@@ -109,17 +109,14 @@ interface Options {
   viewKey: string;
   // Only this template (the template page), read with `GET /templates/{name}`.
   templateName?: string;
-  // Whether to load fleet-wide node template inventory immediately on mount.
-  // Defaults to false so `/v1/nodes/templates` is lazy-loaded only when the
-  // Nodes tab is opened (via `loadInventory: true` or `ensureInventory()`).
-  loadInventory?: boolean;
+  inventoryMode: 'required' | 'coverage' | 'off';
 }
 
 // What the Templates views read, and their refreshes. The list reads every
 // template; the template page reads its own, and `template` is null once
 // the API answers that it does not exist. Node inventory (`/v1/nodes/templates`)
 // is lazy-loaded only when needed so large fleets do not fan out on mount.
-export function useTemplatesData({ viewKey, templateName, loadInventory = false }: Options) {
+export function useTemplatesData({ viewKey, templateName, inventoryMode }: Options) {
   const { message } = App.useApp();
   const { user, cluster, substrate } = useAuth();
   const [templateReleases, setTemplateReleases] = useState<TemplateRelease[]>([]);
@@ -158,8 +155,8 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
   }));
   const [periodicAttempts] = useState(() => attemptGate(VIEW_REFRESH_STALE_MS));
   const [loadingTemplates, setLoadingTemplates] = useState(true);
-  const [loadingInventory, setLoadingInventory] = useState(loadInventory);
-  const inventoryWanted = useRef(loadInventory);
+  const [loadingInventory, setLoadingInventory] = useState(inventoryMode !== 'off');
+  const inventoryWanted = useRef(inventoryMode);
   const [spacedCounts, setSpacedCounts] = useState<SpacedCounts | null>(null);
   const [spacedCountsError, setSpacedCountsError] = useState<string | null>(null);
   // The spaced counts are read once a view shows them, then on Refresh.
@@ -406,19 +403,19 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
     ).catch(() => ({}));
   };
 
-  const ensureInventory = () => {
-    if (inventoryWanted.current && !inventoryError) return;
-    inventoryWanted.current = true;
-    void refreshInventory({ showLoading: !inventoryLoaded, mode: 'poll' }).catch(() => undefined);
-  };
-
   useEffect(() => {
-    if (loadInventory) ensureInventory();
-  }, [loadInventory]);
+    // The periodic refresh survives tab changes. Read the active tab's needs.
+    const previous = inventoryWanted.current;
+    inventoryWanted.current = inventoryMode;
+    if (inventoryMode !== 'off' && (previous === 'off' || inventoryError)) {
+      // A retained snapshot may predate the time spent on a different tab.
+      void refreshInventory({ mode: 'poll' }).catch(() => undefined);
+    }
+  }, [inventoryMode]);
 
   // Open builds panels and the list's latest-build cells read again on each
   // refresh, answered or failed: a failed refresh must not leave their
-  // unread rows unread. Only a refresh whose reads all answered makes the
+  // unread rows unread. Only a refresh whose required reads all answered makes the
   // view fresh.
   const refresh = async ({
     showLoading = true,
@@ -426,11 +423,17 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
     spaced = false,
     mode = 'next',
   }: RefreshOptions & { spaced?: boolean } = {}) => {
+    // Hold the shared refresh lock through the inventory read. Coverage is
+    // optional on Releases: it has its own error and retry, unlike Nodes.
+    const inventoryMode = inventoryWanted.current;
+    const inventoryRead = inventoryMode === 'off'
+      ? Promise.resolve()
+      : refreshInventory({ showLoading, mode });
     await refreshAll([
       refreshTemplateReleases({ showLoading, mode }),
       spaced ? refreshSpacedCounts(mode) : Promise.resolve(),
       refreshTemplates({ showLoading, includeBaseSnapshotPolicies, mode }),
-      inventoryWanted.current ? refreshInventory({ showLoading, mode }) : Promise.resolve(),
+      inventoryMode === 'coverage' ? inventoryRead.catch(() => undefined) : inventoryRead,
       refreshClusterPools(mode),
       refreshWarmPoolPolicies(mode),
       refreshWarmPoolPolicyCapabilities(mode),
@@ -465,8 +468,8 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
   };
 
   useEffect(() => {
-    loadingRef.current = loadingReleases || loadingTemplates || (inventoryWanted.current && loadingInventory);
-  }, [loadingReleases, loadingTemplates, loadingInventory]);
+    loadingRef.current = loadingReleases || loadingTemplates || (inventoryMode === 'required' && loadingInventory);
+  }, [loadingReleases, loadingTemplates, loadingInventory, inventoryMode]);
 
   useEffect(() => {
     // What the previous template's reads left is not this template's.
@@ -476,8 +479,7 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
     setInventoryError(null);
     setWarmPoolPoliciesLoaded(false);
     setWarmPoolPoliciesError(null);
-    if (loadInventory) inventoryWanted.current = true;
-    setLoadingInventory(inventoryWanted.current);
+    setLoadingInventory(inventoryMode !== 'off');
     void refresh({ includeBaseSnapshotPolicies: withBaseSnapshotPolicy }).catch((err: unknown) => {
       if (reportableFailure(err)) message.error(errorMessage(err));
     });
@@ -486,7 +488,6 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
       clearInterval(interval);
       // A read started for the previous template or substrate never writes.
       for (const slot of Object.values(reads)) slot.reset();
-      inventoryWanted.current = false;
     };
   }, [substrate, templateName]);
 
@@ -623,7 +624,6 @@ export function useTemplatesData({ viewKey, templateName, loadInventory = false 
     spacedCounts,
     spacedCountsError,
     showSpacedCounts,
-    ensureInventory,
     refreshGeneration,
     manualRefreshing,
     refreshCooldown,

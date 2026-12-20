@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { Button, Space, Table, Tooltip, Typography } from 'antd';
-import { SectionPanel, StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
 import { LATEST_TAG, shortHash } from '@/lib/template-format';
 import { visibleTemplateTags } from '@/lib/template-list';
 import type { Template, TemplateRelease, TemplateReleaseWarmPool } from '@/lib/types';
@@ -51,18 +51,18 @@ export default function TemplatePool({ template, current, data, actions }: Props
         noPadding
       >
         <Table<PoolRow>
-          className="compact-table"
+          className="compact-table space-stacked-table"
           size="small"
           rowKey="key"
           dataSource={rows}
           scroll={{ x: 760 }}
           pagination={false}
           locale={{ emptyText: 'No warm pool on any of this template\'s releases' }}
-          columns={[
+          columns={stackColumns<PoolRow>([
             {
               title: 'Release',
               render: (_, row) => (
-                <Space size={4}>
+                <Space size={4} wrap>
                   <Tooltip title={row.release.content_hash}><code>{shortHash(row.release.content_hash)}</code></Tooltip>
                   {visibleTemplateTags(row.release.tags, row.release.content_hash).map((tag) => (
                     <StatusPill key={tag} tone={tag === LATEST_TAG ? 'positive' : 'info'}>{tag}</StatusPill>
@@ -95,7 +95,7 @@ export default function TemplatePool({ template, current, data, actions }: Props
                 </Button>
               ) : <Text type="secondary">—</Text>),
             },
-          ]}
+          ])}
         />
       </SectionPanel>
       <div>
