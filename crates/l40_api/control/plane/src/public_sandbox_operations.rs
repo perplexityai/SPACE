@@ -1017,6 +1017,7 @@ pub(crate) fn controller_create_request(
         wait_until_ready: true,
         command_ready_wait: Some(NATIVE_CREATE_COMMAND_READY_WAIT),
         network_policy: request.network_policy,
+        guest_config: request.guest_config,
         // Placement pin carried from the operator (admin) create surface; the
         // public API never sets it.
         node_pool,

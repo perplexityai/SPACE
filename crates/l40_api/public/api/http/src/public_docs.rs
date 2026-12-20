@@ -500,6 +500,18 @@ fn insert_sandbox_extra_paths(paths: &mut Map<String, Value>) {
         }),
     );
     paths.insert(
+        "/sandboxes/{sandbox_id}/guest-config".to_string(),
+        json!({
+            "get": {
+                "summary": "Get the effective sandbox guest configuration and apply status",
+                "responses": {
+                    "200": { "description": "Effective guest configuration and apply status" },
+                    "404": { "description": "Sandbox not found" }
+                }
+            }
+        }),
+    );
+    paths.insert(
         "/sandboxes/{sandbox_id}/network-policy".to_string(),
         json!({
             "get": {

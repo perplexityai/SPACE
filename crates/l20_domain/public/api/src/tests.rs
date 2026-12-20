@@ -816,3 +816,42 @@ fn set_timeout_uses_whole_second_duration_parsing_and_uint32_limit() {
         serde_json::from_value::<SetSandboxTimeoutRequest>(value).unwrap_err();
     }
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn create_sandbox_request_guest_config_omits_when_none_and_round_trips() {
+    let without_guest_config: CreateSandboxRequest = serde_json::from_value(serde_json::json!({
+        "template": "code-runtime"
+    }))
+    .unwrap();
+    assert!(without_guest_config.guest_config.is_none());
+    let serialized = serde_json::to_value(&without_guest_config).unwrap();
+    assert!(
+        serialized.get("guest_config").is_none(),
+        "omitted guest_config must not appear in serialized CreateSandboxRequest so rolling-deploy fingerprints remain stable"
+    );
+
+    let with_guest_config: CreateSandboxRequest = serde_json::from_value(serde_json::json!({
+        "template": "code-runtime",
+        "guest_config": {
+            "access": {
+                "privilege_elevation": "disabled"
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        with_guest_config
+            .guest_config
+            .as_ref()
+            .and_then(|cfg| cfg.privilege_elevation()),
+        Some(pplx_space_guest_config::PrivilegeElevation::Disabled)
+    );
+    let encoded_with = serde_json::to_value(&with_guest_config).unwrap();
+    assert!(
+        encoded_with.get("guest_config").is_some(),
+        "populated guest_config must survive serialization"
+    );
+    let round_tripped: CreateSandboxRequest = serde_json::from_value(encoded_with).unwrap();
+    assert_eq!(round_tripped.guest_config, with_guest_config.guest_config);
+}

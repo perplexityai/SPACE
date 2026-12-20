@@ -853,6 +853,7 @@ fn pooled_create_request(
         wait_until_ready: false,
         command_ready_wait: None,
         network_policy,
+        guest_config: None,
         node_pool: None,
     }
 }

@@ -204,6 +204,7 @@ pub(super) fn translate_create_request(
             wait_until_ready: true,
             command_ready_wait: None,
             network_policy,
+            guest_config: None,
             // Placement is an internal/operator-only knob; ECW/E2B never pins.
             node_pool: None,
         },

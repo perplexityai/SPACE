@@ -1282,6 +1282,15 @@ pub struct CreateSandboxRequest {
         schemars(schema_with = "schema::optional_network_policy")
     )]
     pub network_policy: Option<NetworkPolicyV1>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_guest_config")
+    )]
+    pub guest_config: Option<pplx_space_guest_config::GuestConfigV1>,
     #[cfg_attr(feature = "serde", serde(default))]
     #[cfg_attr(
         feature = "schema",
@@ -1377,6 +1386,37 @@ pub struct UpdateSandboxRequest {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
+}
+
+/// Effective guest configuration and apply status returned by
+/// `GET /v1/sandboxes/{sandbox_id}/guest-config`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxGuestConfigResponse {
+    pub effective: pplx_space_guest_config::EffectiveGuestConfig,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub sandbox_override: Option<pplx_space_guest_config::GuestConfigV1>,
+    pub template_default: pplx_space_guest_config::GuestConfigV1,
+    pub generation: u64,
+    pub applied_generation: u64,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub apply_state: Option<pplx_space_guest_config::ApplyState>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub apply_error: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub service_generation: Option<String>,
 }
 
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]

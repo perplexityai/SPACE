@@ -1680,6 +1680,7 @@ fn create_request(
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: config.network_policy.clone(),
+        guest_config: None,
         node_pool: None,
     })
 }

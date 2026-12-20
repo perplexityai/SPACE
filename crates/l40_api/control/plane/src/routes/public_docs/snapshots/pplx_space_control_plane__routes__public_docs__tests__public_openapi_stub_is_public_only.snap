@@ -1,6 +1,5 @@
 ---
-source: crates/l40_api/api/src/routes/public_docs/tests.rs
-assertion_line: 46
+source: crates/l40_api/control/plane/src/routes/public_docs/tests.rs
 expression: paths_by_method
 ---
 {
@@ -63,6 +62,9 @@ expression: paths_by_method
   ],
   "/sandboxes/{sandbox_id}/files:write_batch": [
     "post"
+  ],
+  "/sandboxes/{sandbox_id}/guest-config": [
+    "get"
   ],
   "/sandboxes/{sandbox_id}/lifecycle-events": [
     "get"

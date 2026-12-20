@@ -1459,6 +1459,25 @@ impl SandboxController {
                 ControllerError::bad_request,
             )?;
         }
+        if let Some(guest_config) = req.guest_config.as_ref()
+            && let Some(requested) = guest_config.privilege_elevation()
+        {
+            let supported: &[pplx_space_guest_config::GuestSettingKey] = match runtime {
+                pplx_space_execution_spec::RuntimeKind::Firecracker
+                | pplx_space_execution_spec::RuntimeKind::CloudHypervisor => {
+                    &[pplx_space_guest_config::GuestSettingKey::PrivilegeElevation]
+                }
+                pplx_space_execution_spec::RuntimeKind::Gvisor => &[],
+            };
+            let env = pplx_space_guest_config::GuestConfigEnvironment {
+                isolation: pplx_space_execution_spec::IsolationClass::HardwareVm,
+                guest_os: Some(pplx_space_execution_spec::GuestOperatingSystem::Linux),
+                supported_settings: supported,
+            };
+            pplx_space_guest_config::admit_privilege_elevation(requested, env).map_err(|err| {
+                ControllerError::bad_request(format!("guest_config rejected: {err}"))
+            })?;
+        }
         let tls_interception =
             effective_tls_interception(network_policy_override.as_ref(), &template_network_policy);
         let tls_interception_on = !tls_interception.is_off();
@@ -1675,16 +1694,50 @@ impl SandboxController {
             activating_client_id: client_id.as_ref(),
         };
         let inserted_at = match (federated_owner, federated_service_grant) {
-            (None, None) => pplx_space_sandbox_store::create::insert_unplaced_at(
-                db,
-                &insert,
-                federated.tenant,
-                volume_encryption,
-                restore_operation_id.map(|operation_id| operation_id.as_uuid()),
-                i64::from(restore_lease_seconds),
-            )
-            .await
-            .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?,
+            (None, None) => {
+                if let Some(guest_config) = req.guest_config.as_ref() {
+                    let mut tx = db.begin().await.map_err(|err| {
+                        db_contention_error("failed to start sandbox create transaction", &err)
+                    })?;
+                    let inserted_at = pplx_space_sandbox_store::create::insert_unplaced_at(
+                        &mut tx,
+                        &insert,
+                        federated.tenant,
+                        volume_encryption,
+                        restore_operation_id.map(|operation_id| operation_id.as_uuid()),
+                        i64::from(restore_lease_seconds),
+                    )
+                    .await
+                    .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
+                    pplx_space_sandbox_store::guest_config::set_override(
+                        &mut tx,
+                        sandbox_id,
+                        Some(guest_config),
+                    )
+                    .await
+                    .map_err(|err| {
+                        db_contention_error(
+                            "failed to persist guest_config override on sandbox create",
+                            &sandbox_store_db_error(err),
+                        )
+                    })?;
+                    tx.commit().await.map_err(|err| {
+                        db_contention_error("failed to commit sandbox create transaction", &err)
+                    })?;
+                    inserted_at
+                } else {
+                    pplx_space_sandbox_store::create::insert_unplaced_at(
+                        db,
+                        &insert,
+                        federated.tenant,
+                        volume_encryption,
+                        restore_operation_id.map(|operation_id| operation_id.as_uuid()),
+                        i64::from(restore_lease_seconds),
+                    )
+                    .await
+                    .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?
+                }
+            }
             (Some(owner), Some(grant)) => {
                 let mut tx = db.begin().await.map_err(|err| {
                     db_contention_error(
@@ -1702,6 +1755,20 @@ impl SandboxController {
                 )
                 .await
                 .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
+                if let Some(guest_config) = req.guest_config.as_ref() {
+                    pplx_space_sandbox_store::guest_config::set_override(
+                        &mut tx,
+                        sandbox_id,
+                        Some(guest_config),
+                    )
+                    .await
+                    .map_err(|err| {
+                        db_contention_error(
+                            "failed to persist guest_config override on federated sandbox create",
+                            &sandbox_store_db_error(err),
+                        )
+                    })?;
+                }
                 crate::federated_identity::upsert_sandbox_federated_service_grant_tx(
                     &mut tx,
                     sandbox_uuid,
@@ -3370,6 +3437,37 @@ async fn insert_pooled_sandbox(
             &sandbox_store_db_error(err),
         )
     })?;
+
+    if let Some(guest_config) = input.req.guest_config.as_ref() {
+        let pooled_id = claim.sandbox_id;
+        pplx_space_sandbox_store::guest_config::set_override(
+            &mut *tx,
+            pooled_id,
+            Some(guest_config),
+        )
+        .await
+        .map_err(|err| {
+            db_contention_error(
+                "failed to persist guest_config override on pooled sandbox",
+                &sandbox_store_db_error(err),
+            )
+        })?;
+        crate::reconcile_queue::enqueue_sandbox_reconcile_and_trigger_tx(
+            &mut *tx,
+            pooled_id,
+            &[crate::reconcile_queue::ReconcileRef::sandbox_desired_state(
+                pooled_id,
+            )],
+            crate::reconcile_queue::ReconcileReason::SandboxDesiredStateUpdated,
+        )
+        .await
+        .map_err(|err| {
+            db_contention_error(
+                "failed to enqueue guest_config reconcile on pooled sandbox",
+                &err,
+            )
+        })?;
+    }
 
     Ok(claim.sandbox_id)
 }

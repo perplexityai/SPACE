@@ -231,6 +231,7 @@ fn one_shot_create_request() -> TestResult<crate::models::CreateSandboxRequest> 
         wait_until_ready: true,
         command_ready_wait: None,
         network_policy: None,
+        guest_config: None,
         node_pool: None,
     })
 }
