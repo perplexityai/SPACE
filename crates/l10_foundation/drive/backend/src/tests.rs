@@ -271,6 +271,7 @@ struct FakeDevice {
     read_only: bool,
     present: bool,
     opens: u64,
+    clones: u64,
     prepares: u64,
     flushes: u64,
 }
@@ -284,9 +285,16 @@ impl FakeDevice {
             read_only,
             present: true,
             opens: 0,
+            clones: 0,
             prepares: 0,
             flushes: 0,
         }))
+    }
+
+    /// A new descriptor on the node. Every clone the fake makes is counted.
+    fn clone_node(&mut self) -> std::io::Result<OwnedFd> {
+        self.clones += 1;
+        self.node.try_clone()
     }
 }
 
@@ -313,7 +321,7 @@ impl FakeDrive {
         device.opens += 1;
         drive.opened = device.opens;
         if fault == Fault::PinnedBeforePrepare {
-            drive.pin = Some(device.node.try_clone().unwrap());
+            drive.pin = Some(device.clone_node().unwrap());
         }
         drop(device);
         Box::new(drive)
@@ -328,12 +336,12 @@ impl DriveBackend for FakeDrive {
         if !device.present && (self.pin.is_none() || self.fault == Fault::PrepareNeedsThePath) {
             self.pin = None;
             if self.fault == Fault::FailedPreparePins {
-                self.pin = Some(device.node.try_clone().map_err(DriveError::Io)?);
+                self.pin = Some(device.clone_node().map_err(DriveError::Io)?);
             }
             return Err(DriveError::Missing);
         }
         if self.pin.is_none() || self.fault == Fault::PrepareFollowsSwap {
-            self.pin = Some(device.node.try_clone().map_err(DriveError::Io)?);
+            self.pin = Some(device.clone_node().map_err(DriveError::Io)?);
         } else if self.fault == Fault::PrepareRepins {
             self.pin = Some(UnixStream::pair().map_err(DriveError::Io)?.0.into());
         }
@@ -491,6 +499,23 @@ fn contract_holds_for_a_read_only_fake_and_flush_does_not_reach_it() {
     assert_eq!(lock(&device).flushes, 0);
     let mut drive = FakeDrive::open(&device, Fault::None);
     assert!(drive.prepare().unwrap().read_only());
+}
+
+/// With an endpoint pinned, a prepare of the fake without a fault takes no
+/// new descriptor on the node, so it has no call that can fail.
+#[test]
+fn fake_prepare_on_a_pinned_endpoint_does_not_clone_the_node() {
+    let device = FakeDevice::new(8, false);
+    let mut drive = FakeDrive::open(&device, Fault::None);
+    drive.prepare().unwrap();
+    let pinned = lock(&device).clones;
+    drive.prepare().unwrap();
+    let again = lock(&device).clones - pinned;
+    assert_eq!(
+        (pinned, again),
+        (1, 0),
+        "clones of the node in the prepare that pins and in the next one"
+    );
 }
 
 #[test]
