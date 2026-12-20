@@ -464,6 +464,43 @@ class Permissive(unittest.TestCase):
         with self.assertRaisesRegex(InvariantViolation, "own write was refused — the ssd placement labels"):
             fence.expect_owned_writes_succeed()
 
+    def test_a_racing_slots_readvertisement_is_retried_and_succeeds(self) -> None:
+        control = _Control()
+        original = control.admin_remove_capacity
+        attempts = 0
+
+        def race_once(node, resource):
+            nonlocal attempts
+            attempts += 1
+            original(node, resource)
+            if attempts == 1:
+                control.nodes[node]["status"]["capacity"][resource] = "7"
+
+        control.admin_remove_capacity = race_once  # type: ignore[method-assign]
+        fixture, fence, _, control = _through_credential(control)
+        fence.expect_owned_writes_succeed()
+        self.assertEqual(len(fixture.records["owned_writes"]), 7)
+        self.assertEqual(control.calls.count(f"strip:{OWN}:{SLOTS_RESOURCE}"), 2)
+        last_strip = len(control.calls) - 1 - control.calls[::-1].index(f"strip:{OWN}:{SLOTS_RESOURCE}")
+        apply_status = control.calls.index("sa-apply:space-node-ctl-network-slots:status")
+        self.assertLess(last_strip, apply_status)
+        self.assertEqual(control.nodes[OWN]["status"]["capacity"][SLOTS_RESOURCE], "7")
+
+    def test_persistent_slots_readvertisement_fails_after_bounded_retries(self) -> None:
+        control = _Control()
+        original = control.admin_remove_capacity
+
+        def always_readvertise(node, resource):
+            original(node, resource)
+            control.nodes[node]["status"]["capacity"][resource] = "7"
+
+        control.admin_remove_capacity = always_readvertise  # type: ignore[method-assign]
+        _, fence, _, control = _through_credential(control)
+        with self.assertRaisesRegex(InvariantViolation, "re-advertised network-slots before the apply could"):
+            fence.expect_owned_writes_succeed()
+        self.assertEqual(control.calls.count(f"strip:{OWN}:{SLOTS_RESOURCE}"), 3)
+        self.assertNotIn("sa-apply:space-node-ctl-network-slots:status", control.calls)
+
 
 class Convergence(unittest.TestCase):
     def test_both_canaries_are_stripped_first_and_both_waited_for_together(self) -> None:
