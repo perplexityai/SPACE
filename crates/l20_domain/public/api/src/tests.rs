@@ -134,6 +134,12 @@ fn public_id_namespaces_round_trip_and_reject_wrong_prefixes() {
 
     let op = OperationId::new().to_string();
     op.parse::<PublicSandboxId>().unwrap_err();
+    op.parse::<PublicVolumeId>().unwrap_err();
+
+    let volume = PublicVolumeId::new();
+    let canonical = format!("vol_{}", volume.as_uuid().hyphenated());
+    assert_eq!(volume.to_string(), canonical);
+    assert_eq!(canonical.parse::<PublicVolumeId>().unwrap(), volume);
 
     for (session, kind) in [
         (

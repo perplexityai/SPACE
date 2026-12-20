@@ -32,6 +32,7 @@ mod schema;
 pub const PUBLIC_SANDBOX_ID_PREFIX: &str = "sbx_";
 pub const PUBLIC_OPERATION_ID_PREFIX: &str = "op_";
 pub const PUBLIC_SNAPSHOT_ID_PREFIX: &str = "snap_";
+pub const PUBLIC_VOLUME_ID_PREFIX: &str = "vol_";
 pub const TERMINAL_SESSION_ID_PREFIX: &str = "term_";
 pub const PROCESS_SESSION_ID_PREFIX: &str = "proc_";
 pub const FILE_WATCH_SESSION_ID_PREFIX: &str = "watch_";
@@ -438,6 +439,7 @@ macro_rules! open_wire_enum {
 prefixed_uuid_type!(PublicSandboxId, PUBLIC_SANDBOX_ID_PREFIX);
 prefixed_uuid_type!(OperationId, PUBLIC_OPERATION_ID_PREFIX);
 prefixed_uuid_type!(PublicSnapshotId, PUBLIC_SNAPSHOT_ID_PREFIX);
+prefixed_uuid_type!(PublicVolumeId, PUBLIC_VOLUME_ID_PREFIX);
 prefixed_uuid_type!(TerminalSessionId, TERMINAL_SESSION_ID_PREFIX);
 prefixed_uuid_type!(ProcessSessionId, PROCESS_SESSION_ID_PREFIX);
 prefixed_uuid_type!(FileWatchSessionId, FILE_WATCH_SESSION_ID_PREFIX);

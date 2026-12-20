@@ -3,10 +3,10 @@ use axum::{
     extract::DefaultBodyLimit,
     handler::Handler,
     middleware,
-    routing::{MethodFilter, MethodRouter, any_service, on},
+    routing::{MethodFilter, MethodRouter, on},
 };
 use pplx_space_public_api::routes::{self as native, NativeHttpMethod, NativeOperation};
-use tower::Layer as _;
+use std::collections::BTreeMap;
 
 use super::AppState;
 use crate::middleware::auth::{owner_not_required, require_native_auth};
@@ -30,6 +30,7 @@ pub(crate) mod sessions;
 pub(crate) mod snapshots;
 mod templates;
 mod timeout;
+pub(crate) mod volumes;
 
 fn method_filter(method: NativeHttpMethod) -> MethodFilter {
     match method {
@@ -89,6 +90,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::LIST_TEMPLATES, templates::list_templates),
         mount(native::GET_TEMPLATE, templates::get_template),
         mount(native::CREATE_SANDBOX, sandboxes::create_sandbox),
+        mount(native::CREATE_VOLUME, volumes::create_volume),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
@@ -266,7 +268,11 @@ async fn native_data_plane(
 }
 
 pub fn v1_router(state: AppState) -> Router<AppState> {
-    native_router(state, mounted_operations())
+    let mut operations = mounted_operations();
+    if state.volume_store.is_none() {
+        operations.retain(|(operation, _)| *operation != native::CREATE_VOLUME);
+    }
+    native_router(state, operations)
 }
 
 /// The `files:*` operations with [`files::access::decide`] in place of their
@@ -314,6 +320,7 @@ fn native_router(
             .collect::<Vec<_>>(),
     );
     let mut router = Router::new();
+    let mut gated_paths = BTreeMap::<_, Vec<_>>::new();
     for ((operation, method_router, _), gate) in mounts.into_iter().zip(gates) {
         let method_router = if fails_over_from_silent_pods(operation) {
             method_router.layer(middleware::from_fn(native_data_plane))
@@ -328,24 +335,17 @@ fn native_router(
             owner_scope::authorize,
         ));
         let path = operation.relative_runtime_path();
-        router = match gate {
-            // Around the whole method router, not layered into it: axum adds
-            // a method router's `Allow` header to its 405 fallback after any
-            // layer inside it has answered, and an unmounted route has none.
-            // `any_service` sends every method through the gate and adds no
-            // `Allow` of its own.
-            Some(hidden) => router.route(
-                path,
-                any_service(
-                    middleware::from_fn_with_state(
-                        (state.clone(), hidden),
-                        hidden_operations::hide_unless_enabled,
-                    )
-                    .layer(method_router.with_state(state.clone())),
-                ),
-            ),
-            None => router.route(path, method_router),
-        };
+        if let Some(hidden) = gate {
+            gated_paths
+                .entry(path)
+                .or_default()
+                .push((hidden, method_router.with_state(state.clone())));
+        } else {
+            router = router.route(path, method_router);
+        }
+    }
+    for (path, methods) in gated_paths {
+        router = router.route(path, hidden_operations::gated_methods(methods));
     }
     router
         .fallback(error::public_route_not_found)
