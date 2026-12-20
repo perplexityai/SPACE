@@ -17,8 +17,13 @@ class WorkerLayersTest(unittest.TestCase):
     def test_debian_versions(self) -> None:
         self.assertTrue(deb_version.satisfies("1:1.0", ">>", "9.0"))
         self.assertTrue(deb_version.satisfies("1.0~rc1", "<<", "1.0"))
+        self.assertFalse(deb_version.satisfies("1.0~", ">=", "1.0"))
         self.assertTrue(deb_version.satisfies("1.0-10", ">=", "1.0-2"))
+        self.assertFalse(deb_version.satisfies("1.0", "<<", "0:1.00-0"))
+        self.assertTrue(deb_version.satisfies("1.0", "<=", "0:1.00-0"))
         self.assertTrue(deb_version.satisfies("1.0", "=", "0:1.00-0"))
+        self.assertTrue(deb_version.satisfies("1.0", ">=", "0:1.00-0"))
+        self.assertFalse(deb_version.satisfies("1.0", ">>", "0:1.00-0"))
         self.assertTrue(deb_version.satisfies("1.0a", "<=", "1.0+ubuntu1"))
         self.assertFalse(
             deb_version.satisfies("2.39-0ubuntu8.9", ">=", "2.39-0ubuntu8.10")
