@@ -126,15 +126,10 @@ differences:
     status: open
     reason: "Legacy copies the nftables directory including its Bazel package file."
   - image: ["ui"]
-    kind: "env"
-    path: "NEXT_PUBLIC_{API,DATA_PLANE}_URL"
-    status: open
-    reason: "Legacy bakes in-cluster service URLs; Bazel bakes localhost. Must become a build parameter for Kind versus release."
-  - image: ["ui"]
     kind: ["content", "missing", "extra"]
     path: "/space/ui/dist/**"
     status: open
-    reason: "Bundled assets embed the API URLs, so their hashes and names follow the URL fix."
+    reason: "The UI npm lock pins antd 6.3.5 and React 19.2.4; the workspace pnpm lock pins 6.7.3 and 19.3.1. The runtime origins are set after Vite builds."
   - image: ["ui"]
     kind: "label"
     path: "org.opencontainers.image.revision"

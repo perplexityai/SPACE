@@ -11,9 +11,9 @@ metadataTest:
     - key: "HOSTNAME"
       value: "0.0.0.0"
     - key: "NEXT_PUBLIC_API_URL"
-      value: "http://localhost:8080"
+      value: "http://space-api:8080"
     - key: "NEXT_PUBLIC_DATA_PLANE_URL"
-      value: "http://localhost:8090"
+      value: "http://space-data-plane:8090"
   labels:
     - key: "org.opencontainers.image.title"
       value: "space-ui"
