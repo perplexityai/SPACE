@@ -34,9 +34,14 @@ gateway=""
 control=""
 build_git_sha_file=""
 python_bin="python3"
+suites=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --suite=*)
+      suites+=("${1#--suite=}")
+      shift
+      ;;
     --check-wiring)
       mode="check"
       shift
@@ -67,6 +72,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+((${#suites[@]})) || { echo "No traffic suite selected" >&2; exit 1; }
+
 gateway="$(resolve_runfile "${gateway}")"
 control="$(resolve_runfile "${control}")"
 [[ -n "$gateway" && -x "$gateway" ]] || { echo "Missing gateway binary: $gateway" >&2; exit 1; }
@@ -94,11 +101,8 @@ if [[ -n "$build_git_sha_file" && -r "$build_git_sha_file" ]]; then
   fi
 fi
 
-# When invoked via `bazel test` from a runfiles tree (outside a Git checkout),
-# scripts/netgtw/traffic/run.sh invokes `sudo` (which resets PATH via
-# secure_path), writes artifacts under `$REPO_ROOT/target/gateway-traffic`, and
-# scripts/netgtw/traffic/run.py runs `git rev-parse HEAD` and
-# `git status --porcelain` while assembling its run manifest.
+# The traffic harness uses Git to assemble its run manifest. Tests need a
+# writable checkout in their own scratch directory, not the shared runfiles.
 #
 # When already inside a real Git checkout (e.g. `bazel run`), use it directly.
 # Otherwise, stage a writable work tree with a real minimal `.git` repository
@@ -136,16 +140,18 @@ EOF
 
 prepare_work_root() {
   local src_root="$1"
-  if git -C "$src_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ -z "${TEST_TMPDIR:-}" ]] && git -C "$src_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     cd "$src_root"
     return 0
   fi
 
   local base_dir
   if [[ -n "${TEST_TMPDIR:-}" ]]; then
-    base_dir="${TEST_TMPDIR}/gateway-traffic-work"
-    rm -rf "$base_dir"
-    mkdir -p "$base_dir"
+    runner_tmp="$(mktemp -d "${TEST_TMPDIR}/gateway-traffic.XXXXXXXX")"
+    trap cleanup_tmp EXIT
+    base_dir="$runner_tmp"
+    export HOME="$runner_tmp"
+    export UV_CACHE_DIR="$runner_tmp/uv-cache"
   else
     runner_tmp="$(mktemp -d)"
     trap cleanup_tmp EXIT
@@ -161,10 +167,10 @@ prepare_work_root() {
   local work_root="${base_dir}/repo"
   mkdir -p "$work_root"
   if [[ -d "${src_root}/scripts" ]]; then
-    cp -rL "${src_root}/scripts" "${work_root}/scripts"
+    cp -RL "${src_root}/scripts" "${work_root}/scripts"
   fi
   if [[ -d "${src_root}/docker" ]]; then
-    cp -rL "${src_root}/docker" "${work_root}/docker"
+    cp -RL "${src_root}/docker" "${work_root}/docker"
   fi
   cat > "${work_root}/.gitignore" <<'EOF'
 /target/
@@ -186,32 +192,53 @@ prepare_work_root "$repo_root"
 if [[ "$mode" == "check" ]]; then
   [[ -n "$(git rev-parse HEAD)" ]] || { echo "git rev-parse HEAD returned empty output" >&2; exit 1; }
   [[ -z "$(git status --porcelain)" ]] || { echo "git status --porcelain was not clean" >&2; exit 1; }
-  "$python_bin" scripts/netgtw/traffic/run.py --list >/dev/null
-  echo "Verified gateway traffic binaries, git work tree, and scenario manifest."
+  # Catch a missing suite even if the remaining targets all pass.
+  "$python_bin" - "${suites[@]}" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path("scripts/netgtw/traffic")
+discovered = sorted({str(path.parent.relative_to(root)) for path in root.rglob("*.toml")})
+if sorted(sys.argv[1:]) != discovered:
+    sys.exit(f"Declared traffic suites {sys.argv[1:]} do not match {discovered}")
+PY
+  for suite in "${suites[@]}"; do
+    "$python_bin" scripts/netgtw/traffic/run.py --list --cases "scripts/netgtw/traffic/$suite"
+  done
+  echo "Verified gateway traffic binaries, git work tree, and scenario manifests."
   exit 0
 fi
 
 for arg in "$@"; do
   case "$arg" in
-    --list|--help|-h)
+    --list)
+      for suite in "${suites[@]}"; do
+        "$python_bin" scripts/netgtw/traffic/run.py --cases "scripts/netgtw/traffic/$suite" "$@"
+      done
+      exit 0
+      ;;
+    --help|-h)
       exec "$python_bin" scripts/netgtw/traffic/run.py "$@"
       ;;
   esac
 done
 
 # Fail schema errors and empty selections before creating namespaces.
-"$python_bin" scripts/netgtw/traffic/run.py --list "$@"
+for suite in "${suites[@]}"; do
+  "$python_bin" scripts/netgtw/traffic/run.py --list --cases "scripts/netgtw/traffic/$suite" "$@"
+done
 
 export PATH="${PATH}:/usr/sbin:/sbin"
 
-for tool in python3 uv openssl ip nft sysctl unshare mount timeout; do
+for tool in python3 openssl ip nft sysctl unshare mount timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
 
-uv_bin="$(command -v uv)"
+# sudo's secure_path does not include the runner's pinned uv installation.
+uv_bin="${GATEWAY_TRAFFIC_UV:-$(command -v uv)}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
 if [[ -n "${TEST_TMPDIR:-}" ]]; then
-  environment="${TEST_TMPDIR}/gateway-traffic-venv"
+  environment="${runner_tmp}/venv"
 else
   venv_tmp="$(mktemp -d)"
   trap cleanup_tmp EXIT
@@ -231,6 +258,10 @@ owner="$(id -u):$(id -g)"
 
 root=()
 if [[ $(id -u) != 0 ]]; then
+  if [[ -n "${TEST_TMPDIR:-}" ]]; then
+    echo "Run gateway tests with --run_under=//bazel:run_privileged_test" >&2
+    exit 1
+  fi
   root=(sudo)
 fi
 
@@ -252,6 +283,16 @@ cleanup_outer() {
   fi
   if [[ -n "$tls_identity_dir" ]]; then
     rm -rf -- "$tls_identity_dir"
+  fi
+  if ((status != 0)) && [[ -n "${TEST_UNDECLARED_OUTPUTS_DIR:-}" ]]; then
+    # Retain the harness logs, never runtime credentials or private keys.
+    for run in target/gateway-traffic/run.*; do
+      [[ -d "$run" ]] || continue
+      dest="${TEST_UNDECLARED_OUTPUTS_DIR}/${run##*/}"
+      mkdir -p "$dest"
+      find "$run" -maxdepth 1 -type f -exec cp -- {} "$dest/" +
+      chown -R --reference="$TEST_UNDECLARED_OUTPUTS_DIR" "$dest"
+    done
   fi
   cleanup_tmp
   exit "$status"
@@ -299,13 +340,10 @@ run_isolated_suite() {
   relay_dir=""
 }
 
-run_isolated_suite "$@"
-
-# Run the TLS-authority suite through the same Cargo-free prebuilt-binary path
-# while keeping the pinned test-peer identity single-sourced in
-# `scripts/netgtw/traffic/tls-authority/run.py`.
-tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
-"$python_bin" - "$tls_identity_dir" <<'PY'
+# Keep the pinned peer identity single-sourced in tls-authority/run.py.
+prepare_public_origin() {
+  tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
+  "$python_bin" - "$tls_identity_dir" <<'PY'
 import hashlib, importlib.util, subprocess, sys, urllib.request
 from pathlib import Path
 
@@ -331,9 +369,15 @@ subprocess.run(
     check=True,
 )
 PY
+}
 
-run_isolated_suite \
-  --cases scripts/netgtw/traffic/tls-authority/on \
-  --filter '*' \
-  --origin-certificate "${tls_identity_dir}/cert.pem" \
-  --origin-key "${tls_identity_dir}/key.pem"
+for suite in "${suites[@]}"; do
+  if [[ "$suite" == tls-authority/on ]]; then
+    prepare_public_origin
+    run_isolated_suite --cases "scripts/netgtw/traffic/$suite" --filter '*' \
+      --origin-certificate "${tls_identity_dir}/cert.pem" \
+      --origin-key "${tls_identity_dir}/key.pem"
+  else
+    run_isolated_suite --cases "scripts/netgtw/traffic/$suite" "$@"
+  fi
+done

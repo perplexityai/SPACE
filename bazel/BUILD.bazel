@@ -188,83 +188,20 @@ filegroup(
     ],
 )
 
-sh_binary(
+alias(
     name = "gateway_traffic",
-    srcs = ["gateway_traffic_runner.sh"],
-    args = [
-        "--gateway",
-        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
-        "--control",
-        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
-        "--build-git-sha",
-        "$(rlocationpath //docker:build_git_sha)",
-    ],
-    data = [
-        "//:nftables_inputs",
-        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
-        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
-        "//docker:build_git_sha",
-        "//scripts:netgtw_traffic_srcs",
-    ],
+    actual = "//bazel/gateway:traffic",
     visibility = ["//visibility:public"],
-    deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_test(
+test_suite(
     name = "gateway_traffic_wiring_test",
-    size = "small",
-    srcs = ["gateway_traffic_runner.sh"],
-    args = [
-        "--check-wiring",
-        "--gateway",
-        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
-        "--control",
-        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
-        "--build-git-sha",
-        "$(rlocationpath //docker:build_git_sha)",
-        "--python",
-        "$(PYTHON3)",
-    ],
-    data = [
-        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
-        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
-        "//docker:build_git_sha",
-        "//scripts:netgtw_traffic_srcs",
-        "@rules_python//python:current_py_toolchain",
-    ],
-    toolchains = ["@rules_python//python:current_py_toolchain"],
-    deps = ["@rules_shell//shell/runfiles"],
+    tests = ["//bazel/gateway:wiring_test"],
 )
 
-sh_test(
+test_suite(
     name = "gateway_traffic_test",
-    size = "enormous",
-    srcs = ["gateway_traffic_runner.sh"],
-    args = [
-        "--gateway",
-        "$(rlocationpath //crates/l50_app/net/gateway/svc:space-netgtw-svc)",
-        "--control",
-        "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
-        "--build-git-sha",
-        "$(rlocationpath //docker:build_git_sha)",
-    ],
-    data = [
-        "//:nftables_inputs",
-        "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
-        "//crates/tools/net/gateway/bench:netgtw-traffic-control",
-        "//docker:build_git_sha",
-        "//scripts:netgtw_traffic_srcs",
-    ],
-    env_inherit = [
-        "SPACE_RUNNER_FINGERPRINT",
-    ],
-    tags = [
-        "gateway-traffic",
-        "local",
-        "no-remote-exec",
-        "requires-network",
-    ],
-    deps = ["@rules_shell//shell/runfiles"],
+    tests = ["//bazel/gateway:functional_tests"],
 )
 
 # ---------------------------------------------------------------------------
@@ -309,6 +246,7 @@ sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
     visibility = [
+        "//bazel/gateway:__pkg__",
         "//crates:__subpackages__",
         "//templates/firecracker/seed/tests:__pkg__",
     ],
