@@ -260,21 +260,17 @@ pub(crate) async fn resolve_session_route(
                             fetch_route_row(db, &session_id, protocol_session_id.as_deref())
                                 .await
                                 .is_ok_and(|row| validate_ingress_session(&row).is_ok());
-                        if session_active {
-                            requests
-                                .request(
-                                    owner,
-                                    sandbox_id,
-                                    activity,
-                                    deadline
-                                        .saturating_duration_since(tokio::time::Instant::now())
-                                        .saturating_sub(STARTED_RECOVERY_REQUEST_MARGIN),
-                                )
-                                .await;
-                        } else {
+                        // A budget used up by the margin would only spend a
+                        // pacing step on a request that cannot be sent.
+                        let budget = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .saturating_sub(STARTED_RECOVERY_REQUEST_MARGIN);
+                        if !session_active {
                             crate::metrics::internal_api::session_route_started_recovery_request(
                                 crate::metrics::internal_api::SessionRouteStartedRecoveryRequest::SessionInactive,
                             );
+                        } else if !budget.is_zero() {
+                            requests.request(owner, sandbox_id, activity, budget).await;
                         }
                     }
                 }
