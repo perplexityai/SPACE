@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Build an OCI tar layer that unpacks Debian packages onto a base image.
+
+The layer holds what `dpkg --unpack` writes for packages that are not yet
+installed in the base: each package's data.tar payload, filtered by the
+base's /etc/dpkg/dpkg.cfg.d path-exclude and path-include rules, with paths
+under the base's directory symlinks (such as /lib -> usr/lib) written through
+them, and without the metadata of directories that already exist. It runs no
+maintainer scripts and writes no dpkg database.
+
+The package list must be exact: the tool fails if a package is already
+installed in the base, or if a Depends or Pre-Depends of a listed package is
+met neither by the base nor by the list.
+
+Usage:
+    deb_layer.py --base-oci-dir DIR --out layer.tar \
+        --deb CONTROL_TAR DATA_TAR [--deb CONTROL_TAR DATA_TAR ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import re
+import tarfile
+from pathlib import Path
+
+try:
+    from verify_oci_image import (
+        _resolve_parent_path,
+        load_oci_image,
+        normalize_path,
+        read_entry_bytes,
+        replay_layers,
+    )
+except ImportError:  # pragma: no cover - standalone pytest from the repo root
+    from bazel.verify_oci_image import (
+        _resolve_parent_path,
+        load_oci_image,
+        normalize_path,
+        read_entry_bytes,
+        replay_layers,
+    )
+
+_DPKG_CFG_DIR = "/etc/dpkg/dpkg.cfg.d/"
+_DPKG_STATUS = "/var/lib/dpkg/status"
+
+
+def parse_paragraphs(text: str) -> list[dict[str, str]]:
+    """Parse deb822 paragraphs, joining continuation lines."""
+    result = []
+    for block in re.split(r"\n\s*\n", text.strip("\n")):
+        fields: dict[str, str] = {}
+        key = None
+        for line in block.splitlines():
+            if line[:1] in (" ", "\t") and key:
+                fields[key] += "\n" + line
+            elif ":" in line:
+                key, value = line.split(":", 1)
+                fields[key] = value.strip()
+        if fields:
+            result.append(fields)
+    return result
+
+
+def _order(c: str) -> int:
+    if c == "~":
+        return -1
+    if c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _compare_part(a: str, b: str) -> int:
+    while a or b:
+        a_text = re.match(r"[^0-9]*", a).group()
+        b_text = re.match(r"[^0-9]*", b).group()
+        for i in range(max(len(a_text), len(b_text))):
+            ac = _order(a_text[i]) if i < len(a_text) else 0
+            bc = _order(b_text[i]) if i < len(b_text) else 0
+            if ac != bc:
+                return ac - bc
+        a, b = a[len(a_text) :], b[len(b_text) :]
+        a_num = re.match(r"[0-9]*", a).group()
+        b_num = re.match(r"[0-9]*", b).group()
+        if int(a_num or 0) != int(b_num or 0):
+            return int(a_num or 0) - int(b_num or 0)
+        a, b = a[len(a_num) :], b[len(b_num) :]
+    return 0
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Compare two Debian versions like `dpkg --compare-versions`."""
+
+    def split(v: str) -> tuple[int, str, str]:
+        epoch, _, rest = v.rpartition(":") if ":" in v else ("0", "", v)
+        upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch), upstream, revision
+
+    (ae, au, ar), (be, bu, br) = split(a), split(b)
+    return (ae - be) or _compare_part(au, bu) or _compare_part(ar, br)
+
+
+_OPS = {
+    "<<": lambda c: c < 0,
+    "<=": lambda c: c <= 0,
+    "=": lambda c: c == 0,
+    ">=": lambda c: c >= 0,
+    ">>": lambda c: c > 0,
+}
+
+
+def unmet_dependencies(
+    installed: dict[str, str], packages: list[dict[str, str]]
+) -> list[str]:
+    """Return the Depends/Pre-Depends of `packages` that nothing provides."""
+    versions = dict(installed)
+    provides: dict[str, list[str | None]] = {}
+    for fields in packages:
+        versions[fields["Package"]] = fields["Version"]
+    for fields in packages:
+        for item in filter(None, fields.get("Provides", "").split(",")):
+            m = re.fullmatch(r"\s*([^\s(]+)\s*(?:\(\s*=\s*([^)\s]+)\s*\))?\s*", item)
+            provides.setdefault(m.group(1), []).append(m.group(2))
+    unmet = []
+    for fields in packages:
+        relations = ", ".join(
+            filter(None, (fields.get("Pre-Depends"), fields.get("Depends")))
+        )
+        for group in filter(None, (g.strip() for g in relations.split(","))):
+            for alternative in group.split("|"):
+                m = re.fullmatch(
+                    r"\s*([^\s:(]+)(?::\S+)?\s*(?:\(\s*(<<|<=|=|>=|>>)\s*([^)\s]+)\s*\))?\s*",
+                    alternative,
+                )
+                name, op, version = m.groups()
+                if name in versions and (
+                    op is None or _OPS[op](compare_versions(versions[name], version))
+                ):
+                    break
+                if any(
+                    op is None
+                    or (v is not None and _OPS[op](compare_versions(v, version)))
+                    for v in provides.get(name, [])
+                ):
+                    break
+            else:
+                unmet.append(f"{fields['Package']}: {group}")
+    return unmet
+
+
+def dpkg_filters(entries) -> list[tuple[bool, str]]:
+    """Return (include, pattern) rules from the base's dpkg.cfg.d, in dpkg order."""
+    rules = []
+    for path in sorted(p for p in entries if p.startswith(_DPKG_CFG_DIR)):
+        if entries[path].kind != "file":
+            continue
+        for line in read_entry_bytes(entries[path]).decode().splitlines():
+            words = line.split()
+            if len(words) == 2 and words[0] in ("path-exclude", "path-include"):
+                rules.append((words[0] == "path-include", words[1]))
+    return rules
+
+
+def filtered_out(
+    path: str, member: tarfile.TarInfo, rules: list[tuple[bool, str]]
+) -> bool:
+    """Apply dpkg's filter_should_skip: last match wins, with parent re-inclusion."""
+    skip = False
+    for include, pattern in rules:
+        if fnmatch.fnmatchcase(path, pattern):
+            skip = not include
+    if skip and (member.isdir() or member.issym()):
+        # dpkg keeps directories and symlinks that lead to included paths.
+        for include, pattern in rules:
+            prefix = re.split(r"[*?\[\\]", pattern, maxsplit=1)[0].rstrip("/")
+            if include and path.startswith(prefix):
+                return False
+    return skip
+
+
+def build_layer(
+    base_oci_dir: Path,
+    debs: list[tuple[Path, Path]],
+    out: Path,
+) -> None:
+    _, layers = load_oci_image(base_oci_dir, "linux/amd64")
+    entries = replay_layers(layers)
+    status = parse_paragraphs(read_entry_bytes(entries[_DPKG_STATUS]).decode())
+    installed = {
+        f["Package"]: f["Version"]
+        for f in status
+        if f.get("Status", "").endswith(" installed")
+    }
+    controls = []
+    for control_tar, _ in debs:
+        with tarfile.open(control_tar) as tf:
+            control = tf.extractfile("./control").read().decode()
+        controls.append(parse_paragraphs(control)[0])
+    listed = {c["Package"]: c["Version"] for c in controls}
+    errors = [
+        f"{name}: already installed in the base" for name in listed if name in installed
+    ]
+    errors += unmet_dependencies(installed, controls)
+    if errors:
+        raise SystemExit(
+            "deb_layer: package list does not match the base:\n  " + "\n  ".join(errors)
+        )
+
+    rules = dpkg_filters(entries)
+    seen: set[str] = set()
+    with tarfile.open(out, "w", format=tarfile.GNU_FORMAT) as dst:
+        for _, data_tar in debs:
+            with tarfile.open(data_tar) as src:
+                for member in src:
+                    path = normalize_path(member.name)
+                    if path == "/" or filtered_out(path, member, rules):
+                        continue
+                    path = _resolve_parent_path(entries, path)
+                    existing = entries.get(path)
+                    if member.isdir() and (
+                        path in seen
+                        or (
+                            existing is not None and existing.kind in ("dir", "symlink")
+                        )
+                    ):
+                        continue
+                    if path in seen or existing is not None:
+                        raise SystemExit(f"deb_layer: {path} is already provided")
+                    seen.add(path)
+                    info = tarfile.TarInfo(path.lstrip("/"))
+                    info.type, info.mode, info.mtime = (
+                        member.type,
+                        member.mode,
+                        member.mtime,
+                    )
+                    info.uid, info.gid = member.uid, member.gid
+                    info.uname, info.gname = member.uname, member.gname
+                    if member.islnk():
+                        info.linkname = _resolve_parent_path(
+                            entries, normalize_path(member.linkname)
+                        ).lstrip("/")
+                    elif member.issym():
+                        info.linkname = member.linkname
+                    if member.isfile():
+                        info.size = member.size
+                        dst.addfile(info, src.extractfile(member))
+                    else:
+                        dst.addfile(info)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-oci-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--deb",
+        nargs=2,
+        action="append",
+        type=Path,
+        required=True,
+        metavar=("CONTROL", "DATA"),
+    )
+    args = parser.parse_args(argv)
+    build_layer(args.base_oci_dir, args.deb, args.out)
+
+
+if __name__ == "__main__":
+    main()

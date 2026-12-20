@@ -9,7 +9,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_import.bzl", "java_import")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
@@ -93,6 +93,15 @@ py_binary(
     visibility = ["//visibility:public"],
 )
 
+py_library(
+    name = "oci_image_reader",
+    srcs = ["verify_oci_image.py"],
+    # The CLI already precompiles this source in the same package.
+    precompile = "disabled",
+    visibility = ["//bazel/worker:__pkg__"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
 py_binary(
     name = "verify_oci_image",
     srcs = ["verify_oci_image.py"],
@@ -115,6 +124,27 @@ space_py_test(
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
     ],
+)
+
+# Unpacks the .deb packages an image adds to its base (//docker:*_debs_layer).
+py_binary(
+    name = "deb_layer",
+    srcs = ["deb_layer.py"],
+    main = "deb_layer.py",
+    visibility = ["//docker:__pkg__"],
+    deps = [":oci_image_reader"],
+)
+
+space_py_test(
+    name = "deb_layer_test",
+    size = "small",
+    srcs = [
+        "deb_layer.py",
+        "deb_layer_test.py",
+        "oci_test_images.py",
+    ],
+    imports = ["."],
+    deps = [":oci_image_reader"],
 )
 
 _WINDOWS_GUEST_TARGETS = [

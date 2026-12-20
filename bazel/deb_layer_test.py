@@ -1,0 +1,159 @@
+"""Unit tests for deb_layer."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import deb_layer
+from oci_test_images import _layer, _member, make_config, write_oci_layout
+
+STATUS = b"""Package: libc6
+Status: install ok installed
+Version: 2.36-9+deb12u10
+
+Package: gone
+Status: deinstall ok config-files
+Version: 1.0
+"""
+FILTERS = b"""path-exclude /usr/share/doc/*
+path-include /usr/share/doc/*/copyright
+path-exclude /usr/share/man/*
+"""
+
+
+def _base(root: Path) -> Path:
+    oci = root / "base"
+    layer = _layer(
+        [
+            _member("usr", kind=tarfile.DIRTYPE, mode=0o755),
+            _member("usr/lib", kind=tarfile.DIRTYPE, mode=0o755),
+            _member("usr/share", kind=tarfile.DIRTYPE, mode=0o755),
+            _member("usr/share/man", kind=tarfile.DIRTYPE, mode=0o775),
+            _member("lib", kind=tarfile.SYMTYPE, mode=0o777, link="usr/lib"),
+            _member("etc/dpkg/dpkg.cfg.d/docker", data=FILTERS),
+            _member("var/lib/dpkg/status", data=STATUS),
+        ]
+    )
+    write_oci_layout(oci, make_config(), [layer])
+    return oci
+
+
+def _deb(root: Path, name: str, control: str, members) -> tuple[Path, Path]:
+    control_tar = root / f"{name}.control.tar"
+    control_tar.write_bytes(_layer([_member("./control", data=control.encode())]))
+    data_tar = root / f"{name}.data.tar"
+    data_tar.write_bytes(_layer(members))
+    return control_tar, data_tar
+
+
+def _members(tar: Path) -> list[tuple[str, str, int]]:
+    with tarfile.open(tar) as tf:
+        return [(m.name, m.linkname, m.mode) for m in tf.getmembers()]
+
+
+class DebLayerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.base = _base(self.root)
+        self.out = self.root / "out.tar"
+        self.libfoo = _deb(
+            self.root,
+            "libfoo",
+            "Package: libfoo\nVersion: 1:2.0-1\nDepends: libc6 (>= 2.34)\nProvides: foo-abi (= 2)\n",
+            [
+                _member("./", kind=tarfile.DIRTYPE, mode=0o755),
+                _member("./lib/", kind=tarfile.DIRTYPE, mode=0o755),
+                _member("./lib/x86_64-linux-gnu/", kind=tarfile.DIRTYPE, mode=0o755),
+                _member("./lib/x86_64-linux-gnu/libfoo.so.2", data=b"elf"),
+                _member(
+                    "./lib/x86_64-linux-gnu/libfoo.so",
+                    kind=tarfile.LNKTYPE,
+                    link="./lib/x86_64-linux-gnu/libfoo.so.2",
+                ),
+                _member("./usr/share/doc/", kind=tarfile.DIRTYPE, mode=0o755),
+                _member("./usr/share/doc/libfoo/", kind=tarfile.DIRTYPE, mode=0o755),
+                _member("./usr/share/doc/libfoo/copyright", data=b"(c)"),
+                _member("./usr/share/doc/libfoo/changelog.gz", data=b"log"),
+                _member(
+                    "./usr/share/doc/libfoo/NEWS.gz",
+                    kind=tarfile.SYMTYPE,
+                    link="changelog.gz",
+                ),
+                _member("./usr/share/man/man1/", kind=tarfile.DIRTYPE, mode=0o755),
+                _member("./usr/share/man/man1/foo.1.gz", data=b"man"),
+            ],
+        )
+        self.foo = _deb(
+            self.root,
+            "foo",
+            "Package: foo\nVersion: 2.0-1\nDepends: libfoo (= 1:2.0-1), foo-abi (>= 2) | libbar\n",
+            [_member("./usr/bin/foo", mode=0o755, data=b"bin")],
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_unpacks_like_dpkg(self) -> None:
+        deb_layer.build_layer(self.base, [self.libfoo, self.foo], self.out)
+        self.assertEqual(
+            _members(self.out),
+            [
+                # /lib and /usr/share/man stay the base's; files go through /lib -> usr/lib.
+                ("usr/lib/x86_64-linux-gnu", "", 0o755),
+                ("usr/lib/x86_64-linux-gnu/libfoo.so.2", "", 0o644),
+                (
+                    "usr/lib/x86_64-linux-gnu/libfoo.so",
+                    "usr/lib/x86_64-linux-gnu/libfoo.so.2",
+                    0o644,
+                ),
+                # Excluded docs keep their directories, symlinks and copyright.
+                ("usr/share/doc", "", 0o755),
+                ("usr/share/doc/libfoo", "", 0o755),
+                ("usr/share/doc/libfoo/copyright", "", 0o644),
+                ("usr/share/doc/libfoo/NEWS.gz", "changelog.gz", 0o644),
+                ("usr/bin/foo", "", 0o755),
+            ],
+        )
+
+    def test_rejects_packages_the_base_has(self) -> None:
+        libc = _deb(
+            self.root, "libc6", "Package: libc6\nVersion: 2.36-9+deb12u11\n", []
+        )
+        with self.assertRaisesRegex(SystemExit, "libc6: already installed in the base"):
+            deb_layer.build_layer(self.base, [libc, self.libfoo], self.out)
+
+    def test_rejects_missing_dependencies(self) -> None:
+        with self.assertRaisesRegex(SystemExit, r"foo: libfoo \(= 1:2.0-1\)"):
+            deb_layer.build_layer(self.base, [self.foo], self.out)
+        old = _deb(
+            self.root, "old", "Package: old\nVersion: 1\nDepends: libc6 (>= 2.37)\n", []
+        )
+        with self.assertRaisesRegex(SystemExit, r"old: libc6 \(>= 2.37\)"):
+            deb_layer.build_layer(self.base, [old], self.out)
+        gone = _deb(self.root, "x", "Package: x\nVersion: 1\nPre-Depends: gone\n", [])
+        with self.assertRaisesRegex(SystemExit, "x: gone"):
+            deb_layer.build_layer(self.base, [gone], self.out)
+
+    def test_compare_versions(self) -> None:
+        ordered = ["1.0~rc1", "1.0", "1.0-1", "1.0-1+deb12u1", "1.0a", "1.0.1", "1:0.9"]
+        for i, a in enumerate(ordered):
+            for j, b in enumerate(ordered):
+                got = deb_layer.compare_versions(a, b)
+                self.assertEqual((got > 0) - (got < 0), (i > j) - (i < j), (a, b))
+
+    def test_cli(self) -> None:
+        argv = ["--base-oci-dir", str(self.base), "--out", str(self.out)]
+        for control, data in (self.libfoo, self.foo):
+            argv += ["--deb", str(control), str(data)]
+        subprocess.run([sys.executable, deb_layer.__file__, *argv], check=True)
+        self.assertEqual(len(_members(self.out)), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()
