@@ -795,6 +795,20 @@ apt.install(
 )
 use_repo(apt, "seed_resolute_apt")
 
+# The seed publisher consumes a subset of the extracted distribution. The
+# worker needs the same archive's original Unix modes and complete file set.
+AWS_CLI_SHA256 = "15daae6cc803984064e3d4be9cfd07c4ae8ea703633c0a0b67acc6e321f706a3"
+
+AWS_CLI_URL = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.27.41.zip"
+
+http_file(
+    name = "worker_aws_cli_zip",
+    dev_dependency = True,
+    downloaded_file_path = "aws.zip",
+    sha256 = AWS_CLI_SHA256,
+    urls = [AWS_CLI_URL],
+)
+
 http_archive(
     name = "aws_cli_linux_x86_64",
     build_file_content = """
@@ -812,8 +826,8 @@ filegroup(
 )
 """,
     dev_dependency = True,
-    sha256 = "15daae6cc803984064e3d4be9cfd07c4ae8ea703633c0a0b67acc6e321f706a3",
-    urls = ["https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.27.41.zip"],
+    sha256 = AWS_CLI_SHA256,
+    urls = [AWS_CLI_URL],
 )
 
 http_archive(

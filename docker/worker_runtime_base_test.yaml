@@ -29,6 +29,20 @@ fileExistenceTests:
     path: "/usr/local/aws-cli/v2/2.27.41/dist/aws"
     shouldExist: true
     permissions: "-rwxr-xr-x"
+  - name: "aws completer link"
+    path: "/usr/local/aws-cli/v2/2.27.41/bin/aws_completer"
+    shouldExist: true
+  - name: "aws completer binary"
+    path: "/usr/local/aws-cli/v2/2.27.41/dist/aws_completer"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "aws cli data"
+    path: "/usr/local/aws-cli/v2/2.27.41/dist/awscli/data/metadata.json"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+  - name: "aws cli topics"
+    path: "/usr/local/aws-cli/v2/2.27.41/dist/awscli/topics/config-vars.rst"
+    shouldExist: true
   - name: "iproute2 ip"
     path: "/usr/bin/ip"
     shouldExist: true

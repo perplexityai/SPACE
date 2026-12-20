@@ -124,6 +124,26 @@ pkg_tar(
 # 4. AWS CLI v2.27.41 (matches docker/Dockerfile.worker:113-114)
 # ---------------------------------------------------------------------------
 
+py_binary(
+    name = "aws_cli_layer_tool",
+    srcs = ["aws_cli_layer.py"],
+    main = "aws_cli_layer.py",
+)
+
+run_binary(
+    name = "worker_aws_cli_layer",
+    srcs = ["@worker_aws_cli_zip//file"],
+    outs = ["worker_aws_cli_layer.tar"],
+    args = [
+        "$(execpath @worker_aws_cli_zip//file)",
+        "$(execpath worker_aws_cli_layer.tar)",
+        "2.27.41",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":aws_cli_layer_tool",
+)
+
+# The Kind seed publisher still uses the smaller distribution.
 # Use pkg_files with strip_prefix.from_root so external-repo files under
 # @aws_cli_linux_x86_64//:dist strip "aws/dist" relative to the external
 # repository root (plain pkg_tar.strip_prefix does not strip across external
@@ -207,7 +227,7 @@ oci_image(
         ":node_identities_layer",
         ":e2fsprogs_layer",
         ":btrfs_progs_layer",
-        ":aws_cli_layer",
+        ":worker_aws_cli_layer",
     ],
     visibility = ["//visibility:public"],
 )
