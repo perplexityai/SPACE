@@ -13,18 +13,14 @@ import {
   Typography,
 } from 'antd';
 import {
-  IconBox,
   IconInfoCircle,
-  IconKey,
-  IconLayersSubtract,
   IconRefresh,
   IconSearch,
   IconShieldCheck,
-  IconShieldX,
 } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
-import { MetricCard, PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
+import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { tablePagination } from '@/lib/table-pagination';
 import {
@@ -336,6 +332,11 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     () => new Map(organizations.map((organization) => [organization.id, organization.name])),
     [organizations],
   );
+  const ruleOwner = (row: TemplateCredentialRuleRow | SandboxCredentialRuleRow) => {
+    const id = 'template' in row ? row.template.org_id : row.sandbox.org_id;
+    if (!id) return 'template' in row ? 'Global template' : 'No organization';
+    return organizationNames.get(id) ?? id;
+  };
 
   const templateRows = useMemo(() => flattenTemplateRules(templates), [templates]);
   const sandboxRows = useMemo(() => flattenSandboxRules(sandboxes), [sandboxes]);
@@ -411,7 +412,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
               <span className="space-tabular">#{order}</span>
             </StatusPill>
           </Tooltip>
-          <Text type="secondary" className="space-mono" ellipsis={{ tooltip: row.rule.rule_id }} style={{ maxWidth: 80, fontSize: 12 }}>
+          <Text type="secondary" className="space-mono" ellipsis={{ tooltip: row.rule.rule_id }} style={{ maxWidth: 80, fontSize: 'var(--type-caption)' }}>
             {row.rule.rule_id}
           </Text>
         </Space>
@@ -420,13 +421,13 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Credential match',
       key: 'destination',
-      width: 220,
+      width: 210,
       render: (_, row) => (
         <Space orientation="vertical" size={4}>
           <Text strong code className="space-mono">
             {row.rule.destination.exact_host}:{row.rule.destination.port ?? 443}
           </Text>
-          <Text type="secondary" style={{ fontSize: 12.5 }}>
+          <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>
             {row.rule.destination.path_prefix ?? 'all safe paths'}
           </Text>
           <Space size={4} wrap>
@@ -442,7 +443,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Injected headers',
       key: 'credentials',
-      width: 230,
+      width: 188,
       render: (_, row) => (
         <Space orientation="vertical" size={4}>
           {row.rule.credential_header_bindings.map(referenceLabel)}
@@ -458,8 +459,8 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
           <StatusPill tone={row.hostDecision.action === 'allow' ? 'positive' : 'negative'}>
             {row.hostDecision.action.toUpperCase()}
           </StatusPill>
-          <Text style={{ fontSize: 12.5 }}>{decisionDescription(row.hostDecision)}</Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>
+          <Text style={{ fontSize: 'var(--type-compact)' }}>{decisionDescription(row.hostDecision)}</Text>
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
             TLS interception {row.policy.tls_interception === 'on' ? 'on' : 'off'}
           </Text>
         </Space>
@@ -478,8 +479,8 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
           <Link href={`/dashboard/templates/${encodeURIComponent(row.template.name)}`} style={{ fontWeight: 500 }}>
             {row.template.name}
           </Link>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            {row.template.org_id ? organizationNames.get(row.template.org_id) ?? row.template.org_id : 'global template'}
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
+            {ruleOwner(row)}
           </Text>
         </Space>
       ),
@@ -492,7 +493,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
       render: (_, row) => (
         <Space orientation="vertical" size={2}>
           <StatusPill tone="neutral">{row.template.desired_state}</StatusPill>
-          <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+          <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
             desired {row.template.network_policy_generation ?? '-'} / observed{' '}
             {row.template.network_policy_status?.observed_generation ?? '-'}
           </Text>
@@ -515,13 +516,13 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
           <Text
             type="secondary"
             className="space-mono"
-            style={{ fontSize: 12 }}
+            style={{ fontSize: 'var(--type-caption)' }}
             copyable={{ text: publicSandboxIdFromAny(row.sandbox.id) }}
           >
             {sandboxLabelOrId(row.sandbox.id)}
           </Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            {row.sandbox.org_id ? organizationNames.get(row.sandbox.org_id) ?? row.sandbox.org_id : 'no organization'}
+          <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
+            {ruleOwner(row)}
           </Text>
         </Space>
       ),
@@ -536,7 +537,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
           <StatusPill tone={row.policySource === 'sandbox override' ? 'info' : 'neutral'}>
             {row.policySource}
           </StatusPill>
-          <Text type="secondary" className="space-tabular" style={{ fontSize: 12 }}>
+          <Text type="secondary" className="space-tabular" style={{ fontSize: 'var(--type-caption)' }}>
             desired {row.sandbox.network_policy_generation ?? '-'} / observed{' '}
             {row.sandbox.network_policy_status?.observed_generation ?? '-'}
           </Text>
@@ -545,6 +546,20 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     },
   ];
 
+  const refresh = (
+    <Tooltip title="Refresh credential rules">
+      <Button
+        shape="circle"
+        icon={<IconRefresh size={16} stroke={1.75} />}
+        onClick={loadInitial}
+        loading={loadingInitial}
+        aria-label="Refresh credential rules"
+      />
+    </Tooltip>
+  );
+
+  const mobileRows = scope === 'templates' ? filteredTemplateRows : filteredSandboxRows;
+  const scopeLoaded = scope === 'templates' ? templatesLoaded : sandboxesLoaded;
   const evaluationOrderToggle = (
     <Button
       size="small"
@@ -557,85 +572,31 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     </Button>
   );
 
-  const metadataBadge = (
-    <StatusPill tone="info" icon={<IconKey size={13} stroke={1.75} />}>
-      Reference metadata only
-    </StatusPill>
-  );
-
   const lookedUpRuleCount = lookedUpSandbox
     ? (effectivePolicy(lookedUpSandbox)?.network_credential_rules?.length ?? 0)
     : 0;
 
   return (
-    <div>
+    <div className="space-credential-rules">
       {!embedded ? (
         <PageHeader
           title="Credential Rules"
-          subtitle="Read-only credential injection rules across templates (complete) and active sandboxes (paged scan)"
+          subtitle="Read-only credential references across templates and scanned active sandboxes."
           actions={
             <>
-              {metadataBadge}
               {evaluationOrderToggle}
-              <Tooltip title="Refresh credential rules">
-                <Button
-                  shape="circle"
-                  icon={<IconRefresh size={16} stroke={1.75} />}
-                  onClick={loadInitial}
-                  loading={loadingInitial}
-                  aria-label="Refresh credential rules"
-                />
-              </Tooltip>
+              {refresh}
             </>
           }
         />
       ) : null}
 
-      <div
-        className="space-metric-strip"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 160px), 1fr))' }}
-      >
-        <MetricCard
-          label="Template rules"
-          value={templatesError && !templatesLoaded ? 'Error' : templateRows.length}
-          tone={templatesError ? 'negative' : 'neutral'}
-          meta={
-            templatesError
-              ? templatesLoaded
-                ? 'Refresh failed · showing previous snapshot'
-                : 'Failed to load templates'
-              : `Complete across ${templatesWithRulesCount} of ${templates.length} templates`
-          }
-          icon={<IconLayersSubtract size={15} stroke={1.75} />}
-          onClick={() => setScope('templates')}
-        />
-        <MetricCard
-          label="Scanned sandbox rules"
-          value={sandboxesError && !sandboxesLoaded ? 'Error' : sandboxRows.length}
-          tone={sandboxesError ? 'negative' : 'neutral'}
-          meta={
-            sandboxesError
-              ? sandboxesLoaded
-                ? 'Refresh failed · showing previous snapshot'
-                : 'Failed to load active sandboxes'
-              : `Scanned ${sandboxes.length} active sandboxes (${sandboxesWithRulesCount} with rules)`
-          }
-          icon={<IconBox size={15} stroke={1.75} />}
-          onClick={() => setScope('sandboxes')}
-        />
-        <MetricCard
-          label="Host matches denied"
-          value={blockedCount}
-          tone={blockedCount > 0 ? 'negative' : 'neutral'}
-          meta={
-            decisionFilter === 'deny'
-              ? `Filtered to denied (${scope})`
-              : `Denied hosts in ${scope} view`
-          }
-          icon={<IconShieldX size={15} stroke={1.75} />}
-          onClick={() => setDecisionFilter((prev) => (prev === 'deny' ? 'all' : 'deny'))}
-        />
-      </div>
+      {embedded && (
+        <div className="space-rule-context">
+          <span>Read-only credential references across templates and scanned active sandboxes.</span>
+          {evaluationOrderToggle}
+        </div>
+      )}
 
       {showEvaluationOrder ? (
         <Alert
@@ -659,60 +620,75 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
         />
       ) : null}
 
-      <div className="space-triage-tabs" role="tablist" aria-label="Credential rule scope">
+      <div className="space-triage-tabs" role="group" aria-label="Credential rule scope">
         <button
           type="button"
-          role="tab"
-          aria-selected={scope === 'templates'}
+          aria-pressed={scope === 'templates'}
           className="space-triage-pill"
           data-active={scope === 'templates' ? 'true' : 'false'}
           onClick={() => setScope('templates')}
         >
-          <span>Templates (complete)</span>
-          <span className="space-triage-count">{templatesError && !templatesLoaded ? '—' : templateRows.length}</span>
+          <span>Templates</span>
+          <span className="space-triage-count">{templatesLoaded ? templateRows.length : '—'}</span>
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={scope === 'sandboxes'}
+          aria-pressed={scope === 'sandboxes'}
           className="space-triage-pill"
           data-active={scope === 'sandboxes' ? 'true' : 'false'}
           onClick={() => setScope('sandboxes')}
         >
           <span>Active sandboxes</span>
-          <span className="space-triage-count">{sandboxesError && !sandboxesLoaded ? '—' : sandboxRows.length}</span>
+          <span className="space-triage-count">{sandboxesLoaded ? sandboxRows.length : '—'}</span>
         </button>
       </div>
 
-      <div className="space-filter-bar" style={{ justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: '1 1 auto' }}>
-          <Input
-            allowClear
-            prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
-            placeholder={
-              scope === 'templates'
-                ? 'Filter template, org, host, rule, header, or reference'
-                : 'Filter scanned sandboxes, host, rule, header, or reference'
-            }
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            style={{ width: 350, maxWidth: '100%' }}
-          />
-          <Select
-            value={decisionFilter}
-            onChange={setDecisionFilter}
-            style={{ width: 150 }}
-            aria-label="Decision filter"
-            options={[
-              { value: 'all', label: 'All decisions' },
-              { value: 'allow', label: 'Allowed hosts' },
-              { value: 'deny', label: 'Denied hosts' },
-            ]}
-          />
-          <Space.Compact style={{ width: 290, maxWidth: '100%' }}>
+      <div className="space-rule-coverage">
+        {scope === 'templates'
+          ? templatesLoaded && `Rules on ${templatesWithRulesCount} of ${templates.length} templates`
+          : sandboxesLoaded && `Rules on ${sandboxesWithRulesCount} of ${sandboxes.length} scanned sandboxes`}
+        {scopeLoaded && (
+          <button
+            type="button"
+            className="space-count-link"
+            aria-pressed={decisionFilter === 'deny'}
+            onClick={() => setDecisionFilter((prev) => (prev === 'deny' ? 'all' : 'deny'))}
+          >
+            {blockedCount} denied
+          </button>
+        )}
+      </div>
+      <div className="space-filter-bar space-rule-filters">
+        <Input
+          allowClear
+          aria-label="Search credential rules"
+          prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
+          placeholder={
+            scope === 'templates'
+              ? 'Search templates, hosts or rules'
+              : 'Search sandboxes, hosts or rules'
+          }
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          style={{ width: 350, maxWidth: '100%' }}
+        />
+        <Select
+          value={decisionFilter}
+          onChange={setDecisionFilter}
+          style={{ width: 150 }}
+          aria-label="Decision filter"
+          options={[
+            { value: 'all', label: 'All decisions' },
+            { value: 'allow', label: 'Allowed hosts' },
+            { value: 'deny', label: 'Denied hosts' },
+          ]}
+        />
+        <details className="space-rule-lookup">
+          <summary>Inspect a sandbox by ID</summary>
+          <Space.Compact block>
             <Input
               allowClear
-              placeholder="Direct sandbox ID (sbx_...)"
+              placeholder="Sandbox ID (sbx_…)"
               value={sandboxLookupInput}
               onChange={(event) => {
                 setSandboxLookupInput(event.target.value);
@@ -733,13 +709,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
               Inspect
             </Button>
           </Space.Compact>
-        </div>
-        {embedded ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            {metadataBadge}
-            {evaluationOrderToggle}
-          </div>
-        ) : null}
+        </details>
       </div>
 
       {scope === 'templates' && templatesError ? (
@@ -825,7 +795,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
             padding: '8px 12px',
             borderRadius: 'var(--radius-md)',
             backgroundColor: 'var(--bg-subtle)',
-            fontSize: 12.5,
+            fontSize: 'var(--type-compact)',
           }}
         >
           <Text type="secondary" className="space-tabular">
@@ -839,7 +809,6 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
             ) : (
               'Loading active sandboxes...'
             )}
-            {' '}Use direct sandbox ID lookup above to inspect any specific sandbox.
           </Text>
           {nextCursor ? (
             <Button
@@ -867,7 +836,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
               ? 'No scanned sandbox rules match these filters'
               : `No credential rules found in the ${sandboxes.length} scanned active sandboxes`;
           return (
-            <>
+            <div className="space-admin-collection">
               <div className="space-desktop-only">
                 {scope === 'templates' ? (
                   <Table
@@ -876,7 +845,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
                     dataSource={filteredTemplateRows}
                     loading={loadingInitial}
                     pagination={tablePagination('rules')}
-                    scroll={{ x: 1040 }}
+                    scroll={{ x: 988 }}
                     size="small"
                     locale={{ emptyText: loadingInitial ? null : templateEmpty }}
                   />
@@ -887,7 +856,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
                     dataSource={filteredSandboxRows}
                     loading={loadingInitial}
                     pagination={tablePagination('rules')}
-                    scroll={{ x: 1040 }}
+                    scroll={{ x: 988 }}
                     size="small"
                     locale={{ emptyText: loadingInitial ? null : sandboxEmpty }}
                   />
@@ -896,88 +865,47 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
               <div className="space-mobile-only">
                 {loadingInitial ? (
                   <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
-                ) : scope === 'templates' ? (
-                  filteredTemplateRows.length === 0 ? (
-                    <div className="space-table-empty">{templateEmpty}</div>
-                  ) : (
-                    <div className="space-mobile-list">
-                      {filteredTemplateRows.map((row) => (
-                        <div key={row.key} className="space-mobile-row">
-                          <div className="space-mobile-row-head">
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <Link href={`/dashboard/templates/${encodeURIComponent(row.template.name)}`} style={{ fontWeight: 600 }}>
-                                {row.template.name}
-                              </Link>
-                              <div className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2, overflowWrap: 'anywhere' }}>
-                                {row.rule.destination.exact_host}:{row.rule.destination.port ?? 443}
-                              </div>
-                            </div>
-                            <StatusPill tone={row.hostDecision.action === 'allow' ? 'positive' : 'negative'}>
-                              {row.hostDecision.action.toUpperCase()}
-                            </StatusPill>
-                          </div>
-                          <div className="space-mobile-row-meta">
-                            <StatusPill tone="neutral"><span className="space-tabular">#{row.order}</span></StatusPill>
-                            {row.rule.supported_http_methods.map((method) => (
-                              <StatusPill key={method} tone="info">
-                                <span className="space-mono">{method}</span>
-                              </StatusPill>
-                            ))}
-                            <span>{row.rule.destination.path_prefix ?? 'all safe paths'}</span>
-                          </div>
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                            {row.rule.credential_header_bindings.map(referenceLabel)}
-                          </div>
-                          <div className="space-mobile-row-meta">
-                            <span>{decisionDescription(row.hostDecision)}</span>
-                            <span>TLS interception {row.policy.tls_interception === 'on' ? 'on' : 'off'}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )
-                ) : filteredSandboxRows.length === 0 ? (
-                  <div className="space-table-empty">{sandboxEmpty}</div>
+                ) : mobileRows.length === 0 ? (
+                  <div className="space-table-empty">{scope === 'templates' ? templateEmpty : sandboxEmpty}</div>
                 ) : (
                   <div className="space-mobile-list">
-                    {filteredSandboxRows.map((row) => (
+                    {mobileRows.map(row => (
                       <div key={row.key} className="space-mobile-row">
                         <div className="space-mobile-row-head">
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(row.sandbox.id)}`} style={{ fontWeight: 600 }}>
-                              {row.sandbox.name || sandboxLabelOrId(row.sandbox.id)}
-                            </Link>
-                            <div className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2, overflowWrap: 'anywhere' }}>
-                              {row.rule.destination.exact_host}:{row.rule.destination.port ?? 443}
-                            </div>
-                          </div>
+                          <span style={{ flex: 1, fontWeight: 600 }}>
+                            {'template' in row ? (
+                              <Link href={`/dashboard/templates/${encodeURIComponent(row.template.name)}`}>{row.template.name}</Link>
+                            ) : (
+                              <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(row.sandbox.id)}`}>
+                                {row.sandbox.name || sandboxLabelOrId(row.sandbox.id)}
+                              </Link>
+                            )}
+                          </span>
                           <StatusPill tone={row.hostDecision.action === 'allow' ? 'positive' : 'negative'}>
                             {row.hostDecision.action.toUpperCase()}
                           </StatusPill>
                         </div>
+                        <Text type="secondary" style={{ overflowWrap: 'anywhere' }}>{ruleOwner(row)}</Text>
+                        <div className="space-mono space-rule-destination">
+                          {row.rule.destination.exact_host}:{row.rule.destination.port ?? 443}
+                        </div>
                         <div className="space-mobile-row-meta">
-                          <StatusPill tone="neutral"><span className="space-tabular">#{row.order}</span></StatusPill>
-                          <StatusPill tone={row.policySource === 'sandbox override' ? 'info' : 'neutral'}>{row.policySource}</StatusPill>
-                          {row.rule.supported_http_methods.map((method) => (
-                            <StatusPill key={method} tone="info">
-                              <span className="space-mono">{method}</span>
-                            </StatusPill>
-                          ))}
+                          <span className="space-tabular">#{row.order}</span>
+                          {'policySource' in row && <StatusPill>{row.policySource}</StatusPill>}
+                          <span className="space-mono">{row.rule.supported_http_methods.join(', ')}</span>
                           <span>{row.rule.destination.path_prefix ?? 'all safe paths'}</span>
                         </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          {row.rule.credential_header_bindings.map(referenceLabel)}
-                        </div>
+                        {row.rule.credential_header_bindings.map(referenceLabel)}
                         <div className="space-mobile-row-meta">
                           <span>{decisionDescription(row.hostDecision)}</span>
-                          <span>TLS interception {row.policy.tls_interception === 'on' ? 'on' : 'off'}</span>
+                          <span>· TLS interception {row.policy.tls_interception === 'on' ? 'on' : 'off'}</span>
                         </div>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
-            </>
+            </div>
           );
         })()}
       </SectionPanel>

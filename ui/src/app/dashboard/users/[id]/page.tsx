@@ -18,7 +18,7 @@ import {
 import { IconEdit, IconKey, IconRefresh, IconTrash } from '@tabler/icons-react';
 
 import LoadFailureResult from '@/components/load-failure-result';
-import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { EmailText, PageHeader, SectionPanel, StatusPill, stackColumns, type SemanticTone } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { loadFailureFrom, type LoadFailure } from '@/lib/load-failure';
@@ -229,7 +229,7 @@ export default function UserDetailPage() {
         backHref="/dashboard/users"
         backLabel="Users"
         title={user.display_name}
-        subtitle={user.email}
+        subtitle={<EmailText value={user.email} />}
         meta={
           <Space size={8} wrap>
             <StatusPill tone={user.role === 'organization_admin' ? 'info' : 'neutral'}>
@@ -258,7 +258,7 @@ export default function UserDetailPage() {
                 </Button>
               ) : null}
               {canDelete && sandboxesError ? (
-                <Text type="secondary" style={{ fontSize: 12 }}>
+                <Text type="secondary" style={{ fontSize: 'var(--type-caption)' }}>
                   Sandbox list unavailable
                 </Text>
               ) : null}
@@ -304,24 +304,28 @@ export default function UserDetailPage() {
 
       <div
         style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
+          display: 'flex',
+          flexWrap: 'wrap',
           gap: 16,
           alignItems: 'start',
         }}
       >
-        <SectionPanel title="Account details" subtitle="Identity, organization membership, and role">
-          <Descriptions size="small" column={1}>
-            <Descriptions.Item label="Email">{user.email}</Descriptions.Item>
+        <SectionPanel
+          title="Account details"
+          subtitle="Identity, organization membership, and role"
+          style={{ flex: '1 1 360px', minWidth: 0 }}
+        >
+          <Descriptions className="space-account-details" size="small" column={1}>
+            <Descriptions.Item label="Email"><EmailText value={user.email} /></Descriptions.Item>
             <Descriptions.Item label="Role">
               {canUpdateRole ? (
                 <Select<UserRole>
-                  size="small"
+                  aria-label="Account role"
                   value={user.role}
                   options={roleOptions}
                   loading={updatingRole}
                   disabled={updatingRole}
-                  style={{ width: 185 }}
+                  style={{ width: '100%', maxWidth: 300 }}
                   onChange={handleRoleChange}
                 />
               ) : (
@@ -331,7 +335,7 @@ export default function UserDetailPage() {
               )}
             </Descriptions.Item>
             <Descriptions.Item label="Organization">
-              <Link href={`/dashboard/orgs/${user.org_id}`}>{org?.name ?? user.org_id}</Link>
+              <Link href={`/dashboard/orgs/${user.org_id}`} style={{ overflowWrap: 'anywhere' }}>{org?.name ?? user.org_id}</Link>
             </Descriptions.Item>
             <Descriptions.Item label="Password login">
               <StatusPill tone={user.password_login_configured ? 'positive' : 'neutral'}>
@@ -339,14 +343,14 @@ export default function UserDetailPage() {
               </StatusPill>
             </Descriptions.Item>
             <Descriptions.Item label="User ID">
-              <Text className="space-mono" code copyable style={{ fontSize: 12 }}>
+              <Text className="space-mono" code copyable style={{ fontSize: 'var(--type-caption)' }}>
                 {user.id}
               </Text>
             </Descriptions.Item>
           </Descriptions>
         </SectionPanel>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', flex: '2 1 580px', gap: 16, minWidth: 0 }}>
           <SectionPanel
             title={`Owned sandboxes (${sandboxes ? sandboxes.length : sandboxesError ? 'error' : '...'})`}
             extra={<Link href={`/dashboard/sandboxes?org=${user.org_id}`}>Organization sandboxes</Link>}
@@ -371,7 +375,7 @@ export default function UserDetailPage() {
               </div>
             ) : null}
             <Table
-              className="compact-table"
+              className="compact-table space-stacked-table"
               size="small"
               rowKey="id"
               dataSource={sandboxes ?? []}
@@ -383,7 +387,7 @@ export default function UserDetailPage() {
                   ? 'Not loaded'
                   : `No sandboxes owned by this user among the organization's newest ${ORG_SANDBOX_LIMIT}`,
               }}
-              columns={[
+              columns={stackColumns<Sandbox>([
                 {
                   title: 'Sandbox',
                   dataIndex: 'id',
@@ -404,7 +408,6 @@ export default function UserDetailPage() {
                 {
                   title: 'Template',
                   dataIndex: 'template',
-                  width: 140,
                   render: (v: string | null) => (v ? <code className="space-mono">{v}</code> : '-'),
                 },
                 {
@@ -415,7 +418,7 @@ export default function UserDetailPage() {
                     <span className="space-tabular">{v ? new Date(v).toLocaleString() : '-'}</span>
                   ),
                 },
-              ]}
+              ])}
             />
           </SectionPanel>
 
@@ -442,7 +445,7 @@ export default function UserDetailPage() {
               </div>
             ) : null}
             <Table
-              className="compact-table"
+              className="compact-table space-stacked-table"
               size="small"
               rowKey="id"
               dataSource={keys ?? []}
@@ -450,7 +453,7 @@ export default function UserDetailPage() {
               pagination={false}
               scroll={{ x: 500 }}
               locale={{ emptyText: keysError ? 'Not loaded' : 'None' }}
-              columns={[
+              columns={stackColumns<ApiKeyMetadata>([
                 { title: 'Name', dataIndex: 'name' },
                 {
                   title: 'Key ID',
@@ -467,7 +470,7 @@ export default function UserDetailPage() {
                   width: 185,
                   render: (v: string) => <span className="space-tabular">{new Date(v).toLocaleString()}</span>,
                 },
-              ]}
+              ])}
             />
           </SectionPanel>
         </div>
@@ -489,7 +492,7 @@ export default function UserDetailPage() {
       ) : null}
 
       <Modal
-        title={`Set password for ${user.email}`}
+        title="Set password"
         open={passwordOpen}
         okText="Set password"
         confirmLoading={saving}
@@ -497,6 +500,7 @@ export default function UserDetailPage() {
         onCancel={() => setPasswordOpen(false)}
         destroyOnHidden
       >
+        <Typography.Paragraph><EmailText value={user.email} /></Typography.Paragraph>
         <Typography.Paragraph type="secondary">{passwordChange.notice}</Typography.Paragraph>
         <Form
           form={passwordForm}

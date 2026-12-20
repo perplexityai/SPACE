@@ -1,10 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Spin, Table, Tooltip, Typography } from 'antd';
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Table, Tooltip, Typography } from 'antd';
 import { IconPlus, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
-import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
+import { ResponsiveRecords } from '@/components/responsive-records';
+import { EmailText, PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import { AdminUser, Organization, UserRole } from '@/lib/types';
@@ -182,7 +183,7 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
     );
   }, [users, query]);
 
-  const renderUserRole = (record: AdminUser) => {
+  const renderUserRole = (record: AdminUser, mobile = false) => {
     const options = assignableRoleOptions(currentUser, cluster);
     if (!canManageUserRole(currentUser, record, cluster, visibleOrgIds) || options.length === 0) {
       return (
@@ -194,12 +195,13 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
 
     return (
       <Select<UserRole>
-        size="small"
+        aria-label={`Role for ${record.email}`}
+        size={mobile ? 'middle' : 'small'}
         value={record.role}
         options={options}
         loading={updatingRoleId === record.id}
         disabled={updatingRoleId !== null}
-        style={{ width: 180, maxWidth: '100%' }}
+        style={{ width: 180, maxWidth: '100%', flex: mobile ? '1 1 180px' : undefined }}
         onChange={(nextRole) => handleRoleChange(record, nextRole)}
       />
     );
@@ -311,12 +313,12 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       ) : null}
 
       <div className="space-filter-bar" style={{ justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: '1 1 auto' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: '1 1 570px', minWidth: 0 }}>
           <Select
             value={selectedOrgId || undefined}
             onChange={setSelectedOrgId}
             placeholder="Select organization"
-            style={{ width: 340, maxWidth: '100%' }}
+            style={{ flex: '1 1 300px', minWidth: 0 }}
             aria-label="Organization"
           >
             {orgs.map((o) => (
@@ -329,9 +331,10 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
             allowClear
             prefix={<IconSearch size={15} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
             placeholder="Search by email or name"
+            aria-label="Search by email or name"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            style={{ width: 260, maxWidth: '100%' }}
+            style={{ flex: '1 1 260px', minWidth: 0 }}
           />
         </div>
         {embedded ? (
@@ -343,7 +346,40 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       </div>
 
       <SectionPanel noPadding>
-        <div className="space-desktop-only">
+        <ResponsiveRecords
+          narrow
+          loading={loading && filteredUsers.length === 0}
+          cards={() =>
+            filteredUsers.length === 0 ? (
+              <div className="space-table-empty">{query.trim() ? 'No users match' : 'No users in this organization'}</div>
+            ) : (
+              filteredUsers.map((record) => (
+                <div key={record.id} className="space-mobile-row">
+                  <div className="space-mobile-row-head">
+                    <Link
+                      href={`/dashboard/users/${record.id}`}
+                      style={{ minWidth: 0, flex: 1, minHeight: 44, overflowWrap: 'anywhere' }}
+                    >
+                      <span style={{ fontWeight: 600 }}>{record.display_name || record.email}</span>
+                      {record.display_name && record.display_name !== record.email ? (
+                        <span style={{ display: 'block', fontSize: 'var(--type-compact)', color: 'var(--fg-secondary)', marginTop: 2 }}>
+                          <EmailText value={record.email} />
+                        </span>
+                      ) : null}
+                    </Link>
+                    {renderUserDelete(record)}
+                  </div>
+                  <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    {renderUserRole(record, true)}
+                    <StatusPill tone={record.password_login_configured ? 'positive' : 'neutral'}>
+                      {record.password_login_configured ? 'Password login' : 'No password'}
+                    </StatusPill>
+                  </div>
+                </div>
+              ))
+            )
+          }
+        >
           <Table
             className="compact-table"
             columns={columns}
@@ -355,42 +391,11 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
             pagination={false}
             locale={{ emptyText: query.trim() ? 'No users match' : 'No users in this organization' }}
           />
-        </div>
-        <div className="space-mobile-only">
-          {loading && filteredUsers.length === 0 ? (
-            <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
-          ) : filteredUsers.length === 0 ? (
-            <div className="space-table-empty">{query.trim() ? 'No users match' : 'No users in this organization'}</div>
-          ) : (
-            <div className="space-mobile-list">
-              {filteredUsers.map((record) => (
-                <div key={record.id} className="space-mobile-row">
-                  <div className="space-mobile-row-head">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <Link href={`/dashboard/users/${record.id}`} style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
-                        {record.email}
-                      </Link>
-                      {record.display_name ? (
-                        <div style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>{record.display_name}</div>
-                      ) : null}
-                    </div>
-                    {renderUserDelete(record)}
-                  </div>
-                  <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                    {renderUserRole(record)}
-                    <StatusPill tone={record.password_login_configured ? 'positive' : 'neutral'}>
-                      {record.password_login_configured ? 'Password login' : 'No password'}
-                    </StatusPill>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        </ResponsiveRecords>
       </SectionPanel>
 
       <Modal
-        title={`Create user in ${selectedOrgName}`}
+        title="Create user"
         open={createOpen}
         onCancel={() => {
           if (!creating) setCreateOpen(false);
@@ -403,6 +408,9 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
         mask={{ closable: !creating }}
         destroyOnHidden
       >
+        <Typography.Paragraph type="secondary" style={{ overflowWrap: 'anywhere' }}>
+          Organization: {selectedOrgName}
+        </Typography.Paragraph>
         <Form
           id={createFormId}
           form={form}
@@ -432,7 +440,7 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
           </Form.Item>
         </Form>
         {createPasswordHint ? (
-          <Typography.Paragraph type="secondary" style={{ marginTop: 4, marginBottom: 0, fontSize: 12.5 }}>
+          <Typography.Paragraph type="secondary" style={{ marginTop: 4, marginBottom: 0, fontSize: 'var(--type-compact)' }}>
             {createPasswordHint}
           </Typography.Paragraph>
         ) : null}

@@ -12,6 +12,7 @@ space_ts_library(
         "load-failure-result.tsx",
         "network-policy-designer.tsx",
         "network-policy-generation-tag.tsx",
+        "responsive-records.tsx",
         "section-tabs.tsx",
         "snapshot-rollback.tsx",
         "typed-confirm-modal.tsx",
