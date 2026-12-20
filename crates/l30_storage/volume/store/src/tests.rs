@@ -1,13 +1,13 @@
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
-use pplx_space_postgres_pool::DbErrorKind;
+use pplx_space_postgres_pool::{DbError, DbErrorKind};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{NewVolume, insert_volume};
+use crate::{InsertVolumeError, NewVolume, insert_volume};
 
 type StoredVolume = (
     Uuid,
@@ -27,6 +27,13 @@ fn volume(limit_mib: i64) -> NewVolume<'static> {
         tenant_id: None,
         created_by: None,
         limit_mib,
+    }
+}
+
+fn database_error(error: InsertVolumeError) -> DbError {
+    match error {
+        InsertVolumeError::Database(error) => error,
+        InsertVolumeError::LimitOutOfRange { .. } => panic!("{error}"),
     }
 }
 
@@ -82,27 +89,46 @@ async fn insert_volume_stores_every_field() -> TestResult {
     Ok(())
 }
 
-/// The API refuses a size above `MAX_VOLUME_MIB` and the table's CHECK
-/// refuses one outside `1..=524288`. The two bounds must stay equal: a larger
-/// API bound would turn an accepted request into a failed insert.
+/// The table has no CHECK on `limit_mib`, so the verb keeps the range
+/// `1..=MAX_VOLUME_MIB`. It names a limit outside it, stores the two bounds,
+/// and refuses before any statement: on a closed pool an insert in range
+/// fails in the database and one out of range is still `LimitOutOfRange`.
 #[tokio::test]
-async fn max_volume_mib_is_the_bound_the_table_checks() -> TestResult {
+async fn insert_volume_refuses_a_limit_outside_1_to_max_volume_mib() -> TestResult {
     let db = pg_test_db().await?;
     let max = i64::try_from(MAX_VOLUME_MIB)?;
     assert_eq!(max, 524_288);
-    for (limit_mib, accepted) in [(0, false), (1, true), (max, true), (max + 1, false)] {
-        match insert_volume(&db.pool, &volume(limit_mib)).await {
-            Ok(_) => assert!(accepted, "{limit_mib} MiB was stored"),
-            Err(error) => {
-                assert!(!accepted, "{limit_mib} MiB: {error}");
-                assert_eq!(error.constraint(), Some("volumes_limit_mib_check"));
-            }
-        }
+    for limit_mib in [0, -1, max + 1, i64::MAX] {
+        let refused = insert_volume(&db.pool, &volume(limit_mib)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(InsertVolumeError::LimitOutOfRange { limit_mib: named }) if named == limit_mib
+            ),
+            "{limit_mib} MiB: {refused:?}"
+        );
     }
+    insert_volume(&db.pool, &volume(1)).await?;
+    insert_volume(&db.pool, &volume(max)).await?;
     let sizes: Vec<i64> = sqlx::query_scalar(sql!("SELECT limit_mib FROM volumes ORDER BY 1"))
         .fetch_all(&db.pool)
         .await?;
     assert_eq!(sizes, [1, max]);
+
+    db.pool.close().await;
+    let in_range = insert_volume(&db.pool, &volume(1)).await;
+    assert!(
+        matches!(in_range, Err(InsertVolumeError::Database(_))),
+        "{in_range:?}"
+    );
+    let out_of_range = insert_volume(&db.pool, &volume(0)).await;
+    assert!(
+        matches!(
+            out_of_range,
+            Err(InsertVolumeError::LimitOutOfRange { limit_mib: 0 })
+        ),
+        "{out_of_range:?}"
+    );
     Ok(())
 }
 
@@ -165,6 +191,7 @@ async fn insert_volume_refuses_a_duplicate_id() -> TestResult {
     )
     .await
     .expect_err("a duplicate id was stored");
+    let error = database_error(error);
     assert_eq!(error.kind(), DbErrorKind::UniqueViolation, "{error}");
     assert_eq!(error.constraint(), Some("volumes_pkey"));
     assert_eq!(
@@ -202,6 +229,7 @@ async fn insert_volume_refuses_an_unknown_org_or_user() -> TestResult {
         let error = insert_volume(&db.pool, &new)
             .await
             .expect_err("a volume with an unknown owner was stored");
+        let error = database_error(error);
         assert_eq!(error.kind(), DbErrorKind::ForeignKeyViolation, "{error}");
         assert_eq!(error.constraint(), Some(constraint));
     }

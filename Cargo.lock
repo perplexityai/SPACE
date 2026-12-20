@@ -11148,6 +11148,7 @@ dependencies = [
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "sqlx",
+ "thiserror 2.0.20",
  "time",
  "tokio",
  "uuid",
