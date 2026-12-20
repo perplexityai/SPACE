@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import struct
 import sys
 import tarfile
 from pathlib import Path
@@ -63,6 +64,132 @@ CONFIG_FIELDS = (
 _HASH_CHUNK = 1024 * 1024
 DPKG_STATUS = "/var/lib/dpkg/status"
 DPKG_STATUS_DIR = "/var/lib/dpkg/status.d/"
+
+# Only actual Rust payloads. Scripts, tools and digest-addressed copies in
+# these same images must not inherit the binary size comparison rule.
+RUST_PLACEMENTS = {
+    "api": {
+        "/space/bin/space-" + name
+        for name in ("api-svc", "db-migrator", "template-publish")
+    },
+    "builder": {
+        "/bundle/space/bin/space-" + name
+        for name in ("buildmgr", "db-migrator", "tmplmgr")
+    },
+    "cluster-controller": {"/space/bin/space-cluster-controller"},
+    "data-plane": {"/space/bin/space-data-plane-svc"},
+    "openshell-driver": {"/space/bin/space-openshell-driver-svc"},
+    "worker": {
+        "/opt/space/bin/space-" + name
+        for name in [
+            "buildmgr",
+            "buildmgr-svc",
+            "credmgr-svc",
+            "db-migrator",
+            "internal-api-svc",
+            "netgtw-svc",
+            "node-api-svc",
+            "nodectl",
+            "nodectl-svc",
+            "nodemgr-svc",
+            "rtmgr",
+            "rtmgr-svc",
+            "runtime-supervisor-svc",
+            "sbxmgr",
+            "sbxmgr-svc",
+            "spaced-host-svc",
+            "tmplmgr",
+            "tmplmgr-svc",
+            "volmgr",
+            "volmgr-svc",
+        ]
+    }
+    | {"/opt/space/data/spaced/spaced", "/opt/space/data/spaced/spaced-svc"},
+}
+_RUST_PATHS = set().union(*RUST_PLACEMENTS.values())
+
+
+def elf_facts(data: bytes) -> dict[str, Any]:
+    """Read Linux ELF64 little-endian executable metadata, never run the file."""
+
+    def span(offset: int, size: int) -> bytes:
+        if offset < 0 or size < 0 or offset + size > len(data):
+            raise ValueError("ELF range outside file")
+        return data[offset : offset + size]
+
+    def string(table: bytes, start: int) -> str:
+        end = table.find(b"\0", start)
+        if end < 0:
+            raise ValueError("unterminated ELF string")
+        return table[start:end].decode("utf-8")
+
+    if span(0, 7) != b"\x7fELF\x02\x01\x01":
+        raise ValueError("expected a little-endian ELF64 file")
+    kind, machine, version, phoff, shoff = struct.unpack("<HHI8xQQ", span(16, 32))
+    ehsize, phsize, phnum, shsize, shnum, names = struct.unpack("<6H", span(52, 12))
+    if kind not in (2, 3) or version != 1 or ehsize != 64 or phsize != 56 or not phnum:
+        raise ValueError("invalid executable ELF header")
+    if shsize != 64 or not 0 < names < shnum:
+        raise ValueError("missing ELF section names")
+
+    interpreter = None
+    dynamic = None
+    loads = []
+    for segment, _, offset, address, _, size, _, _ in struct.iter_unpack(
+        "<IIQQQQQQ", span(phoff, phsize * phnum)
+    ):
+        if offset + size > len(data):
+            raise ValueError("truncated ELF segment")
+        if segment == 1:  # PT_LOAD
+            loads.append((address, offset, size))
+        elif segment == 3:  # PT_INTERP
+            interpreter = string(span(offset, size), 0)
+        elif segment == 2:  # PT_DYNAMIC
+            dynamic = span(offset, size)
+    if not loads:
+        raise ValueError("no loadable ELF segment")
+
+    needed = []
+    if dynamic is not None:
+        if len(dynamic) % 16:
+            raise ValueError("invalid ELF dynamic table")
+        offsets = []
+        table = length = None
+        for tag, value in struct.iter_unpack("<qQ", dynamic):
+            if tag == 0:
+                break
+            if tag == 1:  # DT_NEEDED
+                offsets.append(value)
+            elif tag == 5:  # DT_STRTAB is a virtual address.
+                table = value
+            elif tag == 10:  # DT_STRSZ
+                length = value
+        else:
+            raise ValueError("unterminated ELF dynamic table")
+        if offsets:
+            if table is None or not length:
+                raise ValueError("missing ELF dynamic strings")
+            for address, offset, size in loads:
+                if address <= table and table + length <= address + size:
+                    strings = span(offset + table - address, length)
+                    needed = sorted(string(strings, pos) for pos in offsets)
+                    break
+            else:
+                raise ValueError("unmapped ELF dynamic strings")
+
+    sections = list(struct.iter_unpack("<IIQQQQIIQQ", span(shoff, shsize * shnum)))
+    strings = span(*sections[names][4:6])
+    labels = [string(strings, section[0]) for section in sections]
+    return {
+        "class": 64,
+        "machine": machine,
+        "interpreter": interpreter,
+        "needed": needed,
+        "debug": sorted(
+            name for name in labels if name.startswith((".debug_", ".zdebug_"))
+        ),
+        "symtab": any(section[1] == 2 for section in sections),
+    }
 
 
 def _is_dpkg_status(path: str) -> bool:
@@ -182,6 +309,7 @@ def _hash_layer_files(
     commit: str | None,
     digests: dict[str, str],
     dpkg: dict[str, bytes],
+    binaries: dict[str, dict[str, Any]],
 ) -> None:
     """Hash the members of one layer that won the replay, in a single pass,
     keeping the bytes of dpkg status files."""
@@ -197,11 +325,23 @@ def _hash_layer_files(
                 raise ValueError(f"cannot read {member.name} from {layer_path}")
             digest = hashlib.sha256()
             keep = [entry.path for entry in entries if _is_dpkg_status(entry.path)]
-            if keep:
+            payloads = [entry.path for entry in entries if entry.path in _RUST_PATHS]
+            if keep or payloads:
                 data = extracted.read()
+                if payloads:
+                    try:
+                        facts = elf_facts(data)
+                    except ValueError as exc:
+                        raise ValueError(f"{payloads[0]}: {exc}") from exc
+                    for path in payloads:
+                        binaries[path] = facts
                 for path in keep:
                     dpkg[path] = data
-                if commit_bytes and member.size <= COMMIT_NORMALISE_MAX_BYTES:
+                if (
+                    not payloads
+                    and commit_bytes
+                    and member.size <= COMMIT_NORMALISE_MAX_BYTES
+                ):
                     data = data.replace(commit_bytes, COMMIT_PLACEHOLDER.encode())
                 digest.update(data)
             elif commit_bytes and member.size <= COMMIT_NORMALISE_MAX_BYTES:
@@ -226,10 +366,13 @@ def files_inventory(
                 entry.offset_data, []
             ).append(entry)
     digests: dict[str, str] = {}
+    binaries: dict[str, dict[str, Any]] = {}
     dpkg = {} if dpkg is None else dpkg
     for layer_path in layers:
         if layer_path in by_layer:
-            _hash_layer_files(layer_path, by_layer[layer_path], commit, digests, dpkg)
+            _hash_layer_files(
+                layer_path, by_layer[layer_path], commit, digests, dpkg, binaries
+            )
 
     files: dict[str, dict[str, Any]] = {}
     for path in sorted(entries):
@@ -242,6 +385,8 @@ def files_inventory(
         if entry.kind == "file":
             record["size"] = entry.size
             record["sha256"] = digests[path]
+            if path in binaries:
+                record["elf"] = binaries[path]
         elif entry.kind == "symlink":
             record["link"] = _normalise(entry.linkname, commit)
         files[_normalise(path, commit)] = record

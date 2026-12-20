@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import sys
 import tempfile
 import textwrap
@@ -28,6 +29,41 @@ from oci_test_images import (
     write_docker_archive,
     write_oci_layout,
 )
+
+
+def executable() -> bytes:
+    """Small ELF64 with virtual addresses offset from the file positions."""
+    data = bytearray(1000)
+    data[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into(
+        "<HHIQQQIHHHHHH", data, 16, 3, 62, 1, 0, 64, 512, 0, 64, 56, 3, 64, 3, 1
+    )
+    for index, (kind, start, size) in enumerate(
+        [(1, 0, 1000), (3, 240, 7), (2, 256, 80)]
+    ):
+        struct.pack_into(
+            "<IIQQQQQQ",
+            data,
+            64 + 56 * index,
+            kind,
+            4,
+            start,
+            4096 + start,
+            0,
+            size,
+            size,
+            1,
+        )
+    data[240:247] = b"/ld.so\0"
+    for index, (tag, value) in enumerate(
+        [(1, 5), (1, 0), (5, 4096 + 352), (10, 10), (0, 0)]
+    ):
+        struct.pack_into("<qQ", data, 256 + 16 * index, tag, value)
+    data[352:362] = b"a.so\0z.so\0"
+    labels = b"\0.shstrtab\0.debug_info\0"
+    data[400 : 400 + len(labels)] = labels
+    struct.pack_into("<IIQQQQIIQQ", data, 576, 1, 3, 0, 0, 400, len(labels), 0, 0, 1, 0)
+    return bytes(data)
 
 
 class InventoryTests(unittest.TestCase):
@@ -65,6 +101,88 @@ class InventoryTests(unittest.TestCase):
             tool["sha256"], "sha256:" + hashlib.sha256(b"tool v1").hexdigest()
         )
         self.assertEqual(files["/usr/bin/tool-hard"]["sha256"], tool["sha256"])
+
+    def test_elf_inventory_across_formats(self) -> None:
+        path = "/space/bin/space-api-svc"
+        data = executable()
+        layer = _layer([_member(path[1:], data=data)])
+        for archive in (True, False):
+            files = self.inventory(str(archive), layers=[layer], archive=archive)[
+                "files"
+            ]
+            self.assertEqual(
+                files[path]["elf"],
+                {
+                    "class": 64,
+                    "machine": 62,
+                    "interpreter": "/ld.so",
+                    "needed": ["a.so", "z.so"],
+                    "debug": [],
+                    "symtab": False,
+                },
+            )
+        debug = bytearray(data)
+        struct.pack_into("<II", debug, 640, 11, 2)
+        facts = oci_inventory.elf_facts(debug)
+        self.assertEqual(facts["debug"], [".debug_info"])
+        self.assertTrue(facts["symtab"])
+
+    def test_invalid_elf_is_not_treated_as_stripped(self) -> None:
+        data = executable()
+        for bad in (
+            b"not ELF",
+            data[:230],
+            data[:640],
+            data[:296] + b"\xff" * 8 + data[304:],
+        ):
+            with self.assertRaises(ValueError):
+                oci_inventory.elf_facts(bad)
+
+    def test_rust_size_rule_is_opt_in_and_per_placement(self) -> None:
+        record = {
+            "type": "file",
+            "size": 1000,
+            "sha256": "old",
+            "elf": oci_inventory.elf_facts(executable()),
+        }
+        rule = parity.load_normalizations(
+            {
+                "normalizations": [
+                    {"rule": "rust-elf-size", "percent": 10, "reason": "fixture"}
+                ]
+            },
+            "test",
+        )
+
+        def kinds(new, image="api", path="/space/bin/space-api-svc", rules=rule):
+            old_image = {"config": {}, "files": {path: record}}
+            new_image = {"config": {}, "files": {path: new}}
+            return [d.kind for d in parity.compare(image, old_image, new_image, rules)]
+
+        changed = dict(record, sha256="new")
+        self.assertEqual(kinds(changed, rules={}), ["content"])
+        self.assertEqual(
+            kinds(dict(changed, size=1051), rules={"rust-elf-size": 5}), ["elf-size"]
+        )
+        self.assertEqual(kinds(changed, image="worker"), ["content"])
+        self.assertEqual(kinds(changed, path="/space/bin/other"), ["content"])
+        for size in (900, 1100):
+            self.assertEqual(kinds(dict(changed, size=size)), [])
+        for size in (899, 1101):
+            self.assertEqual(kinds(dict(changed, size=size)), ["elf-size"])
+        self.assertEqual(kinds(dict(changed, mode="0644")), ["mode"])
+        self.assertEqual(kinds(dict(changed, elf=None)), ["elf-metadata", "content"])
+        relinked = dict(changed, elf=dict(record["elf"], needed=[]))
+        self.assertEqual(kinds(relinked), ["elf-needed"])
+        self.assertEqual(kinds(dict(relinked, size=1200)), ["elf-needed", "elf-size"])
+        for key, value in (
+            ("machine", 183),
+            ("interpreter", None),
+            ("debug", [".debug_info"]),
+            ("symtab", True),
+        ):
+            facts = {**record["elf"], key: value}
+            self.assertEqual(kinds(dict(changed, elf=facts)), ["elf-" + key, "content"])
 
     def test_packages_come_from_the_winning_dpkg_status(self) -> None:
         def status(version: str) -> bytes:
@@ -307,6 +425,41 @@ class ParityTests(unittest.TestCase):
         mixed = stale_package.replace("kind: package", "kind: [package, content]")
         code, report = self.run_parity(mixed)
         self.assertEqual(code, 0, report)
+
+    def test_old_elf_inventory_skips_only_the_elf_check(self) -> None:
+        self.bazel_layout = self.tmp / "current"
+        path = "/space/bin/space-api-svc"
+        write_oci_layout(
+            self.bazel_layout,
+            make_config(),
+            [_layer([_member(path[1:], data=executable())])],
+        )
+        legacy = oci_inventory.inventory(self.bazel_layout)
+        rule = """\
+            differences:
+              - image: api
+                kind: elf-needed
+                path: /space/bin/space-api-svc
+                status: open
+                reason: Different toolchains.
+            """
+        inv = self.legacy_dir / "api.json"
+        inv.write_text(json.dumps(legacy))
+        self.assertEqual(self.run_parity(rule)[0], 1)  # Stale, same libraries.
+        del legacy["files"][path]["elf"]
+        inv.write_text(json.dumps(legacy))
+        code, report = self.run_parity(rule)
+        self.assertEqual(code, 0, report)
+        self.assertIn("ELF comparison skipped", report)
+        legacy["files"][path]["sha256"] = "changed"
+        inv.write_text(json.dumps(legacy))
+        self.assertEqual(self.run_parity(rule)[0], 1)
+
+    def test_size_rule_requires_an_explicit_percent(self) -> None:
+        for percent in (None, True, -1, 100, "10"):
+            item = {"rule": "rust-elf-size", "reason": "fixture", "percent": percent}
+            with self.assertRaises(ValueError):
+                parity.load_normalizations({"normalizations": [item]}, "test")
 
     def test_stale_entries_fail(self) -> None:
         code, report = self.run_parity("""\

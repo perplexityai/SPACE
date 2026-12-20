@@ -26,6 +26,7 @@ import posixpath
 import re
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oci_inventory
 from verify_oci_image import resolve_runfile
 
+ELF_FIELDS = ("class", "machine", "interpreter", "needed", "debug", "symtab")
 KINDS = (
     "config",
     "env",
@@ -48,6 +50,9 @@ KINDS = (
     "owner",
     "link",
     "content",
+    "elf-metadata",
+    "elf-size",
+    *("elf-" + field for field in ELF_FIELDS),
 )
 STATUSES = ("open", "intentional")
 FILE_ATTRIBUTES = (
@@ -195,33 +200,83 @@ def load_differences(raw: Any, features: set[str], where: str) -> list[Entry]:
 # Comparison rules the differences file may switch on. Each one hides a class
 # of differences, so it is listed in the file like an accepted difference.
 NORMALIZATIONS = {
+    "rust-elf-size": "compare stripped Rust payloads with a per-placement size tolerance",
     "symlink-mode": "ignore a symlink's own mode",
     "symlink-target": "compare symlink targets after resolving them",
 }
 
 
-def load_normalizations(raw: Any, where: str) -> frozenset[str]:
+def load_normalizations(raw: Any, where: str) -> dict[str, int | None]:
     items = (raw or {}).get("normalizations") or []
-    names: set[str] = set()
+    rules = {}
     for index, item in enumerate(items):
         at = f"{where}: normalizations[{index}]"
-        if not isinstance(item, dict) or set(item) != {"rule", "reason"}:
+        if not isinstance(item, dict) or not {"rule", "reason"} <= set(item):
             raise ValueError(f"{at}: expected `rule` and `reason`")
         if item["rule"] not in NORMALIZATIONS:
             raise ValueError(f"{at}: unknown rule {item['rule']!r}")
         reason = item["reason"]
         if not isinstance(reason, str) or not reason.strip() or "\n" in reason.strip():
             raise ValueError(f"{at}: needs a one-line `reason`")
-        names.add(item["rule"])
-    return frozenset(names)
+        name = item["rule"]
+        keys = {"rule", "reason"}
+        if name == "rust-elf-size":
+            keys.add("percent")
+            pct = item.get("percent")
+            if type(pct) is not int or not 0 <= pct < 100:
+                raise ValueError(f"{at}: percent must be an integer from 0 to 99")
+        if set(item) != keys or name in rules:
+            raise ValueError(f"{at}: unexpected keys or duplicate rule")
+        rules[name] = item.get("percent")
+    return rules
+
+
+def _compare_payload(
+    image: str,
+    path: str,
+    old: dict[str, Any],
+    new: dict[str, Any],
+    percent: int | None,
+) -> list[Difference]:
+    diffs = []
+    if path in oci_inventory.RUST_PLACEMENTS.get(image, ()) and "elf" in old:
+        left, right = old.get("elf") or {}, new.get("elf") or {}
+        if not all(key in left and key in right for key in ELF_FIELDS):
+            # A partial record is malformed, not a pre-ELF inventory.
+            diffs.append(Difference(image, "elf-metadata", path, left, right))
+        else:
+            for key in ELF_FIELDS:
+                if left[key] != right[key] or (
+                    key in ("debug", "symtab") and right[key]
+                ):
+                    diffs.append(
+                        Difference(image, "elf-" + key, path, left[key], right[key])
+                    )
+            if percent is not None and all(d.kind == "elf-needed" for d in diffs):
+                before, after = old["size"], new["size"]
+                if before <= 0 or abs(after - before) * 100 > before * percent:
+                    diffs.append(Difference(image, "elf-size", path, before, after))
+                return diffs
+    if old.get("sha256") != new.get("sha256"):
+        diffs.append(
+            Difference(
+                image,
+                "content",
+                path,
+                {"size": old.get("size"), "sha256": old.get("sha256")},
+                {"size": new.get("size"), "sha256": new.get("sha256")},
+            )
+        )
+    return diffs
 
 
 def compare(
     image: str,
     legacy: dict[str, Any],
     bazel: dict[str, Any],
-    normalizations: frozenset[str] = frozenset(),
+    normalizations: Mapping[str, int | None] | None = None,
 ) -> list[Difference]:
+    normalizations = normalizations or {}
     diffs: list[Difference] = []
     legacy_config, bazel_config = legacy["config"], bazel["config"]
     for key in sorted((set(legacy_config) | set(bazel_config)) - {"Env", "Labels"}):
@@ -278,16 +333,10 @@ def compare(
                         image, kind, path, old.get(attribute), new.get(attribute)
                     )
                 )
-        if old["type"] == new["type"] == "file" and (
-            old.get("sha256") != new.get("sha256")
-        ):
-            diffs.append(
-                Difference(
-                    image,
-                    "content",
-                    path,
-                    {"size": old.get("size"), "sha256": old.get("sha256")},
-                    {"size": new.get("size"), "sha256": new.get("sha256")},
+        if old["type"] == new["type"] == "file":
+            diffs.extend(
+                _compare_payload(
+                    image, path, old, new, normalizations.get("rust-elf-size")
                 )
             )
     return diffs
@@ -344,12 +393,26 @@ def render_report(
     skipped: list[str],
     legacy_commit: str,
     bazel_commit: str,
-    normalizations: frozenset[str] = frozenset(),
+    normalizations: Mapping[str, int | None] | None = None,
     gated: bool = True,
     source_commit: str = "",
+    skipped_elf: tuple[str, ...] = (),
 ) -> str:
-    rules = ", ".join(f"`{name}`" for name in sorted(normalizations)) or "none"
+    rules = (
+        ", ".join(
+            f"`{name}`" + (f" (±{value}%)" if value is not None else "")
+            for name, value in sorted((normalizations or {}).items())
+        )
+        or "none"
+    )
     lines = ["## Main CI image parity", ""]
+    if skipped_elf:
+        lines += [
+            "ELF comparison skipped (older legacy inventory): "
+            + ", ".join(skipped_elf)
+            + ".",
+            "",
+        ]
     if not gated:
         lines += [
             (
@@ -516,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
 
     results: dict[str, list[Difference]] = {}
     with_packages: set[str] = set()
+    compared_elf: set[tuple[str, str]] = set()
+    skipped_elf: Counter[str] = Counter()
     skipped: list[str] = []
     for feature, location in sorted(images.items()):
         legacy_path = args.legacy_dir / f"{feature}.json"
@@ -532,6 +597,13 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(bazel, indent=1, sort_keys=True) + "\n"
             )
         results[feature] = compare(feature, legacy, bazel, normalizations)
+        for path in oci_inventory.RUST_PLACEMENTS.get(feature, ()):
+            if path not in legacy["files"] or path not in bazel["files"]:
+                continue
+            if "elf" in legacy["files"][path]:
+                compared_elf.add((feature, path))
+            else:
+                skipped_elf[feature] += 1
         if "packages" in legacy and "packages" in bazel:
             with_packages.add(feature)
 
@@ -548,6 +620,12 @@ def main(argv: list[str] | None = None) -> int:
     # `*` entries only once some image was. Package entries need both
     # inventories to have recorded packages (older ones did not).
     def judgeable(entry: Entry) -> bool:
+        if all(kind.startswith("elf-") for kind in entry.kinds):
+            return any(
+                ("*" in entry.images or image in entry.images)
+                and entry.pattern.fullmatch(path)
+                for image, path in compared_elf
+            )
         compared = with_packages if "package" in entry.kinds else set(results)
         return bool(compared) and (
             "*" in entry.images or bool(set(entry.images) & compared)
@@ -577,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
         normalizations,
         gated,
         source_commit,
+        tuple(f"{image} ({count})" for image, count in sorted(skipped_elf.items())),
     )
     print(report)
     if args.report:

@@ -22,7 +22,11 @@
 #   (3 worker differences);
 # - symlink-target: compare symlink targets after resolving them, since `x`,
 #   `./x` and an absolute path to the same file name one target (100 worker
-#   differences); targets with `..` still compare as written.
+#   differences); targets with `..` still compare as written;
+# - rust-elf-size: requires an integer percent (0–99). Only for listed
+#   stripped Rust placements with matching class, machine and interpreter,
+#   replace content hash equality with that two-sided per-file size limit.
+#   DT_NEEDED, scripts, modes and derived digests are judged separately.
 normalizations: []
 differences:
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
@@ -225,3 +229,23 @@ differences:
     path: "/etc/sudoers"
     status: open
     reason: "Legacy /etc/sudoers is 0440; Bazel ships 0644."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
+    kind: elf-needed
+    path: "/space/bin/space-*"
+    status: open
+    reason: "The Bazel toolchain drops libgcc_s and adds libdl, libpthread and librt. Runtime compatibility remains unverified."
+  - image: builder
+    kind: elf-needed
+    path: "/bundle/space/bin/space-*"
+    status: open
+    reason: "The linker dependency change must be verified on the host consuming the scratch bundle."
+  - image: worker
+    kind: elf-needed
+    path: "/opt/space/bin/space-*"
+    status: open
+    reason: "Verify the changed shared library requirements on the worker runtime."
+  - image: worker
+    kind: elf-needed
+    path: "/opt/space/data/spaced/{spaced,spaced-svc}"
+    status: open
+    reason: "Verify the linker dependency change inside the guest, including libutil for spaced-svc."
