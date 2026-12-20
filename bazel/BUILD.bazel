@@ -698,8 +698,11 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
+# The publisher requests this test explicitly. If --config=release stops
+# setting release_features, Bazel must reject that invocation as incompatible.
+# Wildcard test invocations in the default test configuration skip it.
 _RELEASE_ONLY = select({
-    "//bazel/core:release": [
+    "//bazel/core:release_features_enabled": [
         "@platforms//os:linux",
         "@platforms//cpu:x86_64",
     ],

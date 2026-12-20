@@ -1,5 +1,7 @@
 """Extract configured Rust dependency and feature facts, without compiling the roots."""
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+
 _GraphInfo = provider("Configured Rust crate and transitive graph rows.", fields = ["crate", "rows"])
 
 # filegroup -> oci_image -> pkg_tar -> rust_binary, then normal, proc macro
@@ -24,12 +26,13 @@ def _collect(target, ctx, edges):
     crate = ""
     if hasattr(attrs, "crate_features"):
         crate = getattr(attrs, "crate_name", "") or target.label.name.replace("-", "_")
+        workspace = target.label.repo_name == Label("//:Cargo.toml").repo_name
         rows.append(json.encode({
             "crate": crate,
             "deps": deps,
             "features": attrs.crate_features,
             "label": str(target.label),
-            "workspace": target.label.repo_name == Label("//:Cargo.toml").repo_name,
+            "workspace": workspace,
         }))
     return [_GraphInfo(crate = crate, rows = depset(rows, transitive = children))]
 
@@ -46,6 +49,9 @@ _normal = aspect(implementation = _normal_impl, attr_aspects = ["deps"])
 _image = aspect(implementation = _image_impl, attr_aspects = _IMAGE_EDGES)
 
 def _graph_impl(ctx):
+    # Check the actual build setting separately from the resulting closure.
+    if hasattr(ctx.attr, "_release_features") and not ctx.attr._release_features[BuildSettingInfo].value:
+        fail("release image graph requires --//bazel/core:release_features=true")
     out = ctx.actions.declare_file(ctx.label.name + ".json")
     ctx.actions.write(out, json.encode({
         "allowed": getattr(ctx.attr, "allowed", {}),
@@ -70,5 +76,6 @@ rust_image_graph = rule(
     attrs = {
         "required": attr.string_list(),
         "roots": attr.label_list(aspects = [_image], mandatory = True),
+        "_release_features": attr.label(default = "//bazel/core:release_features"),
     },
 )

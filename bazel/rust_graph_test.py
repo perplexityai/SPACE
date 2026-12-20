@@ -55,8 +55,11 @@ def check(graph, policy=None):
 
     by_name = {row["crate"]: row for row in rows}
     for dep in graph["allowed"]:
-        row = by_name[dep]
-        expect(dict(row, deps=[dep]), [f"{row['label']} directly depends on {dep}"])
+        row = next(row for row in rows if dep in row["deps"])
+        expect(
+            dict(row, crate="unexpected_caller", label="fixture", deps=[dep]),
+            [f"fixture directly depends on {dep}"],
+        )
     for crate, features in graph["forbidden"].items():
         row = by_name[crate]
         for feature in features:
