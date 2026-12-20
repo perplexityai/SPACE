@@ -305,6 +305,13 @@ _PARITY_CARGO_TOMLS = sorted({
 })
 
 py_binary(
+    name = "nonroot_runner",
+    srcs = ["nonroot_runner.py"],
+    visibility = ["//crates:__subpackages__"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_binary(
     name = "rust_error_policy_test_runner",
     srcs = ["rust_error_policy_test.py"],
     main = "rust_error_policy_test.py",

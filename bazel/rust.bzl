@@ -745,6 +745,42 @@ def _raw_test_binary_tags(tags):
         raw_tags.append("manual")
     return raw_tags
 
+def _nonroot_test(name, binary, kwargs, services = None, wrapper = None, data = None, env = None):
+    """Reuse a privileged test binary on ordinary OCI executors without its host requirements."""
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    inputs = [binary, ":Cargo.toml", "//:.config/nextest.toml", "//bazel:nonroot_runner"]
+    args = [
+        "$(rlocationpath //bazel:nonroot_runner)",
+        "--binary=$(rlocationpath %s)" % binary,
+        "--manifest=$(rlocationpath :Cargo.toml)",
+        "--nextest=$(rlocationpath //:.config/nextest.toml)",
+        "--target=" + name,
+    ]
+    if native.package_name() == "crates/l40_api/node/mgr/server":
+        # ext4_rootfs_grows_without_a_block_device operates on a regular file.
+        for tool in ("mkfs.ext4", "dumpe2fs", "e2fsck", "resize2fs"):
+            inputs.append("//bazel/worker:" + tool)
+            args.append("--tool=$(rlocationpath //bazel/worker:%s)" % tool)
+    attrs = {
+        "name": "nonroot_" + name,
+        "args": args + list(kwargs.get("args") or []),
+        "data": inputs + list(data or []),
+        "env": _prefix_manifest_dir(env or kwargs.get("env") or {}),
+        "exec_properties": {"test.dockerUser": "nobody"},
+        "tags": ["unprivileged-rust"],
+        "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
+        "visibility": kwargs.get("visibility"),
+    }
+    if services:
+        _service_test(test = wrapper, services = services, **attrs)
+    else:
+        _sh_test(
+            srcs = ["//bazel/itest:service_test_wrapper.sh"],
+            deps = ["@rules_shell//shell/runfiles"],
+            **attrs
+        )
+
 def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs):
     if not _DEV_TEST_RULES_ENABLED:
         return
@@ -800,6 +836,18 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
     user_args = list(kwargs.get("args") or [])
     user_data = kwargs.get("data")
     service_data = [":" + raw_name] + extra_service_data + (list(user_data) if type(user_data) == "list" else [])
+    if is_priv_rbe or is_priv_btrfs:
+        nonroot_env = dict(itest_env)
+        nonroot_env.pop("SPACE_CI_REQUIRE_TEST_PRIVILEGE", None)
+        _nonroot_test(
+            name,
+            ":" + raw_name,
+            kwargs,
+            services = services,
+            wrapper = ":" + wrapper_name,
+            data = service_data[1:],
+            env = nonroot_env,
+        )
 
     service_kwargs = {
         "size": kwargs.get("size") or "medium",
@@ -1007,7 +1055,10 @@ def space_rust_test(name, **kwargs):
         return
     if is_priv_rbe and "private-cgroup-ns" in tags:
         _private_cgroup_ns_rust_test(name, **kwargs)
+        _nonroot_test(name, ":_" + name + "_raw", kwargs)
         return
+    if is_priv_btrfs or is_priv_rbe:
+        _nonroot_test(name, ":" + name, kwargs)
     extra_env_inherit = _extra_env_inherit(tags)
     if is_priv_rbe:
         rbe_kwargs = dict(kwargs)
