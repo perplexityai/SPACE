@@ -135,79 +135,24 @@ jobs:
             "filter(\"^//\", kind(\"^source file$\", deps(labels(srcs, ${prod_rust}) union labels(compile_data, ${prod_rust}) union labels(data, ${prod_build_scripts}))))" \
             | sed -E 's|^//([^:]*):|\1/|; s|^/||' >"${kind_inputs}"
           python3 -I ci/scripts/check-kind-exclusions.py --file-list "${kind_inputs}" ci/kind-*-paths.txt
+      - name: Locate pinned Lefthook
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel build --config=ci --remote_download_outputs=toplevel //bazel:lefthook_bin
+          lefthook="$(bazel info execution_root)/$(bazel cquery --config=ci --output=files //bazel:lefthook_bin)"
+          test -x "$lefthook"
+          printf 'LEFTHOOK_BIN=%s\n' "$lefthook" >> "$GITHUB_ENV"
       - name: Run base-aware archcheck against comparison base
         if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          SPACE_ARCHCHECK_EVENT: ${{ github.event_name }}
           PULL_REQUEST_HEAD: ${{ github.event.pull_request.head.sha }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
-          set -euo pipefail
-          base_dir="$(mktemp -d)"
-          trap 'rm -rf "${base_dir}"' EXIT
-
-          base_args=()
-          missing=()
-          base_copy() {
-            local flag="$1"
-            local path="$2"
-            local out="${base_dir}/archcheck-base-${path}"
-            if ! git cat-file -e "${base}:${path}" 2>/dev/null; then
-              echo "archcheck: ${base} has no ${path}; comparing with an empty one"
-              : >"${out}"
-              base_args+=("--${flag}" "${out}")
-            elif git show "${base}:${path}" >"${out}"; then
-              echo "archcheck: comparing with ${path} from ${base}"
-              base_args+=("--${flag}" "${out}")
-            else
-              missing+=("${path}")
-            fi
-          }
-
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            base_cmd=(bash ci/scripts/resolve-migration-base.sh "" "${PULL_REQUEST_HEAD}")
-          else
-            base_cmd=(bash ci/scripts/resolve-migration-base.sh "${MERGE_GROUP_BASE}" "")
-          fi
-
-          if base="$("${base_cmd[@]}")"; then
-            base_copy base-baseline architecture-baseline.toml
-            if ((${#missing[@]} == 0)); then
-              if git diff -z --name-status --find-renames -l20000 --diff-filter=R "${base}" HEAD \
-                >"${base_dir}/archcheck-renames" 2>"${base_dir}/archcheck-renames.stderr"; then
-                cat "${base_dir}/archcheck-renames.stderr" >&2
-                base_args+=(--renames "${base_dir}/archcheck-renames")
-                if grep -q "rename detection was skipped" "${base_dir}/archcheck-renames.stderr"; then
-                  echo "::warning title=archcheck::git skipped rename detection since ${base} for too many files; no_new_entries counts an entry moved with its file as new."
-                fi
-              else
-                cat "${base_dir}/archcheck-renames.stderr" >&2
-                echo "::warning title=archcheck::Could not list the renames since ${base}; no_new_entries counts an entry moved with its file as new."
-              fi
-            fi
-            base_copy base-architecture ARCHITECTURE.toml
-          else
-            missing=(architecture-baseline.toml ARCHITECTURE.toml)
-          fi
-
-          for file in ${missing[@]+"${missing[@]}"}; do
-            case "${file}" in
-              architecture-baseline.toml) skipped="no_new_entries and no_raised_caps are skipped, and crate_names.no_new allows only the crates listed when it was added" ;;
-              ARCHITECTURE.toml) skipped="crate_names.policy_changed, layers.policy_changed and the layers.placement check for new or changed unmoved entries are skipped, and a pattern_ratchet instance the base baseline has no table for counts as new" ;;
-            esac
-            echo "::warning title=archcheck::Could not read the base ${file}; ${skipped}."
-          done
-
-          mkdir -p bazel-profiles
-          PROFILE_FLAGS=(
-            --experimental_profile_additional_tasks=remote_queue
-            --experimental_profile_additional_tasks=remote_process_time
-            --experimental_profile_additional_tasks=remote_download
-            --experimental_profile_additional_tasks=remote_cache_check
-          )
-          bazel run "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/archcheck-base.profile.gz --config=ci --remote_download_outputs=toplevel \
-            //bazel:archcheck_runner -- --root "${GITHUB_WORKSPACE}" ${base_args[@]+"${base_args[@]}"}
+          "$LEFTHOOK_BIN" run pre-push --no-auto-install --no-tty --all-files --command archcheck-base
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
