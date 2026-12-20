@@ -51,6 +51,7 @@ exports_files(
         "ARCHITECTURE.toml",
         "Cargo.lock",
         "Cargo.toml",
+        "MODULE.bazel",
         "Tiltfile",
         "architecture-baseline.toml",
         "clippy.toml",

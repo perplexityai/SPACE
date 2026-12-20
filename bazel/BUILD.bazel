@@ -303,6 +303,22 @@ py_binary(
 )
 
 py_test(
+    name = "rust_toolchain_floor_test",
+    size = "small",
+    srcs = ["verify_rust_toolchain_floor.py"],
+    args = [
+        "$(rlocationpath //:MODULE.bazel)",
+        "$(rlocationpath //:Cargo.toml)",
+    ],
+    data = [
+        "//:Cargo.toml",
+        "//:MODULE.bazel",
+    ],
+    main = "verify_rust_toolchain_floor.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
     name = "suite_parity_test",
     size = "small",
     srcs = ["verify_suite_parity.py"],

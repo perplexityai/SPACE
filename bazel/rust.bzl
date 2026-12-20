@@ -517,7 +517,7 @@ _SERIAL_CASE_TESTS = {
 # did not cause, keyed by (package, target). `flaky = True` reruns a failed
 # shard, and Bazel reports a rerun that passes as FLAKY rather than PASSED, so
 # the failure stays visible. `test:ci` already gives every test one rerun, as
-# the legacy Rust tests job does with `--retries 1`; this table is the record
+# the retired Cargo Rust tests job did with `--retries 1`; this table is the record
 # of which targets are known to need it, and it gives them their reruns in a
 # local `bazel test` too.
 #

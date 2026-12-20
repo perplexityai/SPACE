@@ -49,8 +49,8 @@ test:ci --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway
 # stay close to what the tests need.
 test:ci --test_verbose_timeout_warnings
 
-# Rerun a failed test once, as the legacy Rust tests job does with nextest's
-# `--retries 1`. A test that passes on the rerun is reported FLAKY, not PASSED.
+# Rerun a failed test once, as the retired Cargo Rust tests job did with
+# nextest's `--retries 1`. A test that passes on the rerun is reported FLAKY, not PASSED.
 # The Kind lanes do not use `ci` and get no rerun. Targets known to need the
 # rerun are listed in `bazel/rust.bzl` (`_FLAKY_TESTS`).
 test:ci --flaky_test_attempts=2
