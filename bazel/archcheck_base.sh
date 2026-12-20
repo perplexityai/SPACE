@@ -28,17 +28,24 @@ case "${SPACE_ARCHCHECK_EVENT:-}" in
   *) echo "Unsupported archcheck event: ${SPACE_ARCHCHECK_EVENT}" >&2; exit 1 ;;
 esac
 
-if base="$("${base_cmd[@]}")"; then
-  # CI compares the checked-out commit. Locally archcheck also reads staged
-  # and unstaged changes, so detect renames against the working tree.
+list_renames() (
   diff_revisions=("${base}")
   if [[ -n "${SPACE_ARCHCHECK_EVENT:-}" ]]; then
     diff_revisions+=(HEAD)
+  else
+    # Archcheck sees the working tree, including destinations of plain mv.
+    # Expose those paths to Git without staging anything in the user's index.
+    cp "$(git rev-parse --git-path index)" "${base_dir}/index" || return 1
+    export GIT_INDEX_FILE="${base_dir}/index"
+    git add --intent-to-add -- . || return 1
   fi
+  git diff -z --name-status --find-renames -l20000 --diff-filter=R "${diff_revisions[@]}"
+)
+
+if base="$("${base_cmd[@]}")"; then
   base_copy base-baseline architecture-baseline.toml
   if ((${#missing[@]} == 0)); then
-    if git diff -z --name-status --find-renames -l20000 --diff-filter=R "${diff_revisions[@]}" \
-      >"${base_dir}/archcheck-renames" 2>"${base_dir}/archcheck-renames.stderr"; then
+    if list_renames >"${base_dir}/archcheck-renames" 2>"${base_dir}/archcheck-renames.stderr"; then
       cat "${base_dir}/archcheck-renames.stderr" >&2
       base_args+=(--renames "${base_dir}/archcheck-renames")
       if grep -q "rename detection was skipped" "${base_dir}/archcheck-renames.stderr"; then
