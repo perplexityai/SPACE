@@ -693,6 +693,8 @@ test_suite(
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
+        ":main_ci_image_differences_test",
+        ":main_ci_image_parity_unit_test",
         "//bazel/seed:seed_rootfs_image_test",
         "//docker:worker_runtime_base_test",
         "//shim:shim_elf_test",
@@ -719,6 +721,96 @@ py_test(
         "//:.github/workflows/artifact-ci.yml",
     ],
     main = "verify_main_ci_artifacts.py",
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# Main CI image parity with the legacy Dockerfile images
+# ---------------------------------------------------------------------------
+
+# `bazel run --config=release --config=release-opt
+# //bazel:main_ci_image_parity -- --legacy-dir <inventories>` compares the
+# legacy images (inventoried from the built or published images by
+# `artifact-ci.yml`) with these Bazel images, path by path, against
+# `main_ci_image_differences.yaml`.
+py_binary(
+    name = "main_ci_image_parity",
+    srcs = [
+        "main_ci_image_parity.py",
+        "oci_inventory.py",
+        "verify_oci_image.py",
+    ],
+    args = [
+        "--differences",
+        "$(rlocationpath :main_ci_image_differences.yaml)",
+    ] + [
+        arg
+        for feature, image in sorted(MAIN_CI_BUNDLE_IMAGES.items())
+        for arg in (
+            "--image",
+            "{}=$(rlocationpath //docker:{})".format(feature, image),
+        )
+    ],
+    data = [":main_ci_image_differences.yaml"] + [
+        "//docker:" + image
+        for image in sorted(MAIN_CI_BUNDLE_IMAGES.values())
+    ],
+    main = "main_ci_image_parity.py",
+    # These sources are shared with other //bazel targets; precompiling
+    # them here would generate the same .pyc from two actions.
+    precompile = "disabled",
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+space_py_test(
+    name = "main_ci_image_parity_unit_test",
+    size = "small",
+    srcs = [
+        "main_ci_image_parity.py",
+        "main_ci_image_parity_test.py",
+        "oci_inventory.py",
+        "oci_test_images.py",
+        "verify_oci_image.py",
+    ],
+    imports = ["."],
+    deps = [
+        "@pip//pyyaml",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# The differences file stays well formed and names only known images.
+py_test(
+    name = "main_ci_image_differences_test",
+    size = "small",
+    srcs = [
+        "main_ci_image_parity.py",
+        "oci_inventory.py",
+        "verify_oci_image.py",
+    ],
+    args = [
+        "--validate-only",
+        "--differences",
+        "$(rlocationpath :main_ci_image_differences.yaml)",
+    ] + [
+        arg
+        for feature in sorted(MAIN_CI_BUNDLE_IMAGES.keys())
+        for arg in (
+            "--image",
+            feature + "=unused",
+        )
+    ],
+    data = [":main_ci_image_differences.yaml"],
+    main = "main_ci_image_parity.py",
+    # These sources are shared with other //bazel targets; precompiling
+    # them here would generate the same .pyc from two actions.
+    precompile = "disabled",
     deps = [
         "@pip//pyyaml",
         "@rules_python//python/runfiles",

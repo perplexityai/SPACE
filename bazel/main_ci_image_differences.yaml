@@ -1,0 +1,227 @@
+# Every way a Bazel Main CI bundle image differs from the legacy Dockerfile
+# image of the same feature, as `//bazel:main_ci_image_parity` reports them.
+#
+# Each entry names an image (a feature, or "*"), one or more difference kinds
+# (config, env, label, package, missing, extra, type, mode, owner, link,
+# content), a path glob (`**` crosses `/`; `{a,b}` matches either; config,
+# env, label and package entries match the field, variable, label or Debian
+# package name), a status and a one-line reason:
+#
+# - open: a gap still to fix in the Bazel image;
+# - intentional: an accepted difference.
+#
+# An unlisted difference fails the check, and so does an entry that matches
+# nothing, so fixing a gap means deleting its entry. Publishing cuts over to
+# Bazel only once no entry is open.
+#
+# `normalizations` switches on comparison rules, each of which hides a class
+# of differences and so needs the same acceptance as an intentional entry.
+# None is on. Proposed, pending acceptance:
+#
+# - symlink-mode: ignore a symlink's own mode, which Linux never checks
+#   (3 worker differences);
+# - symlink-target: compare symlink targets after resolving them, since `x`,
+#   `./x` and an absolute path to the same file name one target (100 worker
+#   differences); targets with `..` still compare as written.
+normalizations: []
+differences:
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
+    kind: "config"
+    path: "User"
+    status: open
+    reason: "Legacy runs as the named service user; Bazel uses a bare uid:gid with no passwd entry."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
+    kind: ["content", "missing", "mode"]
+    path: "/etc/{passwd,group,shadow,gshadow}{,-}"
+    status: open
+    reason: "Legacy adds the service user and group with groupadd/useradd; Bazel adds no account entries."
+  - image: "worker"
+    kind: "content"
+    path: "/etc/{passwd,group,shadow,gshadow}{,-}"
+    status: open
+    reason: "Legacy creates the node identities with groupadd/useradd; Bazel writes passwd and group lines that differ and no shadow entries."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
+    kind: "missing"
+    path: "/space/.{bashrc,profile,bash_logout}"
+    status: open
+    reason: "Legacy useradd --create-home copies /etc/skel into /space."
+  - image: ["rollout-mng"]
+    kind: "missing"
+    path: "/space"
+    status: open
+    reason: "Legacy creates the /space home directory 0700 owned by the service user."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
+    kind: "owner"
+    path: "/space{,/bin,/bin/*,/smoke,/smoke/**}"
+    status: open
+    reason: "Legacy chowns /space to the service user; Bazel leaves it root-owned."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
+    kind: "missing"
+    path: "/{etc,usr,var}/**"
+    status: open
+    reason: "Legacy apt-get installs ca-certificates (and python3 for api) with their files and dpkg records; Bazel only adds a standalone CA bundle."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
+    kind: "package"
+    path: "*"
+    status: open
+    reason: "Legacy apt-get installs ca-certificates (and python3 for api) with their dependencies; Bazel installs no packages."
+  - image: "rollout-mng"
+    kind: "package"
+    path: "*"
+    status: open
+    reason: "Legacy apt-get installs bash, ca-certificates and curl with their dependencies; Bazel installs no packages."
+  - image: "worker"
+    kind: "package"
+    path: "*"
+    status: open
+    reason: "Legacy installs the Ubuntu package set with apt at build time; Bazel's pinned package set differs in members and versions."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
+    kind: "content"
+    path: "/etc/ssl/certs/ca-certificates.crt"
+    status: open
+    reason: "Legacy generates the bundle with update-ca-certificates from the Debian package; Bazel ships a different upstream bundle."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
+    kind: "content"
+    path: "/etc/ld.so.cache"
+    status: open
+    reason: "Legacy ldconfig runs after installing packages, so the cache lists their libraries."
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
+    kind: "content"
+    path: "/var/{lib/apt/extended_states,lib/dpkg/status,lib/dpkg/status-old,cache/debconf/*,cache/ldconfig/aux-cache,log/apt/*,log/dpkg.log,log/alternatives.log}"
+    status: open
+    reason: "Package manager state differs because Bazel does not install the same packages through apt/dpkg."
+  - image: ["api"]
+    kind: "env"
+    path: "PATH"
+    status: open
+    reason: "Bazel prepends /space/smoke/bin:/space/bin; legacy keeps the Debian default PATH."
+  - image: ["api"]
+    kind: ["missing", "extra", "mode", "owner"]
+    path: "/space/smoke/**"
+    status: open
+    reason: "Legacy ships a pip venv at /space/smoke/venv plus suites; Bazel ships a py_binary runfiles tree, so the deploy smoke entry points differ."
+  - image: ["*"]
+    kind: "content"
+    path: "/{space/bin,bundle/space/bin,opt/space/bin,opt/space/data/spaced}/*"
+    status: open
+    reason: "Rust binaries differ in bytes and size (up to 1.6x); the release graph still enables test-support features and the profile must match legacy first."
+  - image: ["worker"]
+    kind: ["missing", "extra"]
+    path: "/opt/space/guest-update/sha256:*{,/*}"
+    status: open
+    reason: "The guest-update directory is named by the spaced artifact digest, which follows the Rust binary bytes."
+  - image: ["worker"]
+    kind: "content"
+    path: "/{etc/space/guest-update/policy.json,opt/space/etc/space-runtime-supervisor-compatibility}"
+    status: open
+    reason: "These files embed binary digests and follow the Rust binary bytes."
+  - image: ["builder", "worker"]
+    kind: "mode"
+    path: "/{bundle/space,opt/space}/templates/firecracker/recipes/**"
+    status: open
+    reason: "Legacy recipe files are 0644; Bazel makes them 0555."
+  - image: ["builder", "worker"]
+    kind: "missing"
+    path: "/{bundle/space,opt/space}/templates/firecracker/recipes/BUILD.bazel"
+    status: open
+    reason: "Legacy copies the recipes directory including its Bazel package file."
+  - image: ["worker"]
+    kind: "missing"
+    path: "/etc/space/nftables/BUILD.bazel"
+    status: open
+    reason: "Legacy copies the nftables directory including its Bazel package file."
+  - image: ["worker"]
+    kind: "mode"
+    path: "/{etc/space/**,opt/space/data/spaced/artifact.json}"
+    status: open
+    reason: "Legacy config and data files are 0644 (install.lock 0600); Bazel makes them 0555."
+  - image: ["ui"]
+    kind: "env"
+    path: "NEXT_PUBLIC_{API,DATA_PLANE}_URL"
+    status: open
+    reason: "Legacy bakes in-cluster service URLs; Bazel bakes localhost. Must become a build parameter for Kind versus release."
+  - image: ["ui"]
+    kind: ["content", "missing", "extra"]
+    path: "/space/ui/dist/**"
+    status: open
+    reason: "Bundled assets embed the API URLs, so their hashes and names follow the URL fix."
+  - image: ["ui"]
+    kind: "label"
+    path: "org.opencontainers.image.revision"
+    status: open
+    reason: "Bazel labels the UI image with the commit; the legacy UI image has no revision label."
+  - image: ["builder"]
+    kind: "config"
+    path: "WorkingDir"
+    status: open
+    reason: "Legacy sets WorkingDir /; Bazel leaves it unset."
+  - image: ["builder"]
+    kind: "env"
+    path: "PATH"
+    status: open
+    reason: "Legacy sets the default PATH; Bazel sets none."
+  - image: ["rollout-mng"]
+    kind: "config"
+    path: "Entrypoint"
+    status: open
+    reason: "Legacy runs python3 /opt/space/bin/space-rollout-mng.py; Bazel runs a py_binary launcher."
+  - image: ["rollout-mng"]
+    kind: ["extra", "mode"]
+    path: "/opt/space/bin/**"
+    status: open
+    reason: "Bazel ships a py_binary runfiles tree; legacy ships one 0755 script."
+  - image: ["rollout-mng"]
+    kind: "missing"
+    path: "/usr/local/{bin,lib}/**"
+    status: open
+    reason: "Legacy pip-installs uv, boto3 and requests into the system interpreter; Bazel does not."
+  - image: ["rollout-mng"]
+    kind: "missing"
+    path: "/{etc/gss,etc/gss/**,usr/bin/*curl,usr/lib/**,usr/share/**,var/lib/dpkg/**}"
+    status: open
+    reason: "Legacy apt-get installs curl and ca-certificates with their libraries and dpkg records."
+  - image: ["rollout-mng"]
+    kind: "extra"
+    path: "/var/lib/apt/lists{,/**}"
+    status: open
+    reason: "Legacy removes /var/lib/apt/lists/*; Bazel keeps the base image's list directories."
+  - image: ["rollout-mng"]
+    kind: "missing"
+    path: "/tmp/uv-*.lock"
+    status: open
+    reason: "Legacy leaves an empty uv lock file from the build."
+  - image: ["rollout-mng"]
+    kind: "missing"
+    path: "/etc/{gshadow,shadow}-"
+    status: open
+    reason: "Legacy account tools leave backup files."
+  - image: ["worker"]
+    kind: "config"
+    path: "Shell"
+    status: open
+    reason: "Legacy sets the build shell to bash -o pipefail -c; Bazel leaves it unset."
+  - image: ["worker"]
+    kind: ["content", "missing", "extra", "link"]
+    path: "/{usr,etc,var,run,bin.usr-is-merged,lib.usr-is-merged,sbin.usr-is-merged}/**"
+    status: open
+    reason: "Legacy installs the Ubuntu package set with apt at build time; Bazel's pinned package set differs in versions, members and dpkg state."
+  - image: ["worker"]
+    kind: ["missing", "extra", "link"]
+    path: "/{bin,lib,sbin}.usr-is-merged"
+    status: open
+    reason: "Legacy has the usrmerge marker directories; Bazel does not."
+  - image: ["worker"]
+    kind: "mode"
+    path: "/usr/local/{aws-cli/**,bin/aws}"
+    status: open
+    reason: "Bazel makes AWS CLI files 0755 or 0555 where legacy keeps installer modes."
+  - image: ["worker"]
+    kind: ["mode", "owner"]
+    path: "/usr/bin/ssh-agent"
+    status: open
+    reason: "Legacy ssh-agent is setgid 2755 group 101; Bazel drops setgid and the group."
+  - image: ["worker"]
+    kind: "mode"
+    path: "/etc/sudoers"
+    status: open
+    reason: "Legacy /etc/sudoers is 0440; Bazel ships 0644."

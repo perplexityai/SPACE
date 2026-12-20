@@ -7,6 +7,15 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+    inputs:
+      legacy_commit:
+        description: >-
+          Compare against the legacy image inventories of this full commit sha
+          (fails if none were recorded); empty picks this commit, else the
+          branch, else main.
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -27,6 +36,11 @@ jobs:
     # stamped Main CI artifact parity (`--config=release`); make it required
     # once Bazel replaces `artifact-ci.yml` builds.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    # actions: read downloads the legacy image inventories for the parity
+    # comparison below.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,7 +80,83 @@ jobs:
             --build_tests_only=false --test_output=errors \
             //bazel:main_ci_artifacts \
             //bazel:main_ci_artifact_tests \
-            //bazel:main_ci_artifact_parity_test
+            //bazel:main_ci_artifact_parity_test \
+            //bazel:main_ci_image_parity
+      # Both parity steps run //bazel:main_ci_image_parity, built by the step
+      # above with the same flags, so they only read the remote cache.
+      - name: Find the legacy image inventories
+        id: legacy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BB_READ_ONLY: "1"
+          RELEASE_OPTIMIZED: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+          # A pull request's github.sha is its merge commit, which no legacy
+          # run builds; its head is what a dispatch on the branch built.
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          LEGACY_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.legacy_commit || '' }}
+        run: |
+          set -euo pipefail
+          RELEASE_FLAGS=(--config=release)
+          if [[ "${RELEASE_OPTIMIZED}" == "true" ]]; then
+            RELEASE_FLAGS+=(--config=release-opt)
+          fi
+          mapfile -t features < <(bazel run --config=ci "${RELEASE_FLAGS[@]}" \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            //bazel:main_ci_image_parity -- --list-features)
+          bash bazel/fetch_legacy_image_inventories.sh \
+            "${RUNNER_TEMP}/legacy-inventory" "${HEAD_SHA}" "${BRANCH}" \
+            "${LEGACY_COMMIT}" "${features[@]}" >>"${GITHUB_OUTPUT}"
+      # Compares the file set, modes, owners, packages and config of every
+      # Bazel image with the legacy image built from the Dockerfiles, against
+      # bazel/main_ci_image_differences.yaml. Legacy inventories come from
+      # artifact-ci.yml for this commit when it has run, else from the newest
+      # run on this branch, else from the newest main run that recorded them;
+      # a dispatch may name the legacy commit instead. Only inventories of
+      # this commit, or of a named one, can fail the step; others report.
+      - name: Compare the Bazel images with the legacy images
+        if: steps.legacy.outputs.found == 'true'
+        shell: bash
+        env:
+          BB_READ_ONLY: "1"
+          RELEASE_OPTIMIZED: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          LEGACY_COMMIT: ${{ steps.legacy.outputs.commit }}
+          LEGACY_COMMIT_NAMED: ${{ github.event_name == 'workflow_dispatch' && inputs.legacy_commit != '' }}
+        run: |
+          set -euo pipefail
+          RELEASE_FLAGS=(--config=release)
+          if [[ "${RELEASE_OPTIMIZED}" == "true" ]]; then
+            RELEASE_FLAGS+=(--config=release-opt)
+          fi
+          NAMED=()
+          if [[ "${LEGACY_COMMIT_NAMED}" == "true" ]]; then
+            NAMED=(--legacy-commit-named)
+          fi
+          report="${RUNNER_TEMP}/image-parity"
+          mkdir -p "${report}"
+          status=0
+          bazel run --config=ci "${RELEASE_FLAGS[@]}" \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            //bazel:main_ci_image_parity -- \
+            --legacy-dir "${RUNNER_TEMP}/legacy-inventory" \
+            --legacy-commit "${LEGACY_COMMIT}" "${NAMED[@]}" \
+            --bazel-commit "$(git rev-parse HEAD)" \
+            --source-commit "${HEAD_SHA}" \
+            --report "${report}/report.md" \
+            --diffs-out "${report}/differences.json" \
+            --bazel-inventory-dir "${report}/bazel-inventory" || status=$?
+          cat "${report}/report.md" >>"${GITHUB_STEP_SUMMARY}" || true
+          exit "${status}"
+      - name: Upload the image parity report
+        if: always() && steps.legacy.outputs.found == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-parity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-parity
+          retention-days: 14
+          if-no-files-found: ignore
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

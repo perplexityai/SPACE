@@ -21,8 +21,6 @@ import sys
 import tarfile
 from typing import Any
 
-import yaml
-
 try:
     from python.runfiles import Runfiles
 except ImportError:  # pragma: no cover - allows standalone invocation outside Bazel
@@ -702,6 +700,8 @@ def verify_oci_image(
 
     Returns a list of error strings (empty on success).
     """
+    import yaml  # Lazy: oci_inventory.py reuses this module without PyYAML.
+
     specs: list[dict[str, Any]] = []
     for cfg_path in config_paths:
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
