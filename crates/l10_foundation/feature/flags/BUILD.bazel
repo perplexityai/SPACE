@@ -82,6 +82,8 @@ space_rust_test(
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/feature/flags",
     },
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    # The SDK-free example guard needs to inspect the doctest's actual output.
+    variant_doc_test_visibility = {"no_default_features": ["//bazel:__pkg__"]},
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/env/vars:lib",
