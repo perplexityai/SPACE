@@ -11,7 +11,6 @@ load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_import.bzl", "java_import")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
 load("//bazel:feature_flags.bzl", "feature_flags_graph_test")
 load("//bazel:go_proto.bzl", "executable_file")
@@ -246,7 +245,6 @@ sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
     visibility = [
-        "//bazel/gateway:__pkg__",
         "//crates:__subpackages__",
         "//templates/firecracker/seed/tests:__pkg__",
     ],

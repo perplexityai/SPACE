@@ -62,6 +62,10 @@ sh_test(
         srcs = _RUNNER,
         args = _ARGS + ["--suite=" + directory],
         data = _DATA + ["//:nftables_inputs"],
+        env_inherit = [
+            "GATEWAY_TRAFFIC_UV",
+            "SPACE_RUNNER_FINGERPRINT",
+        ],
         tags = [
             "external",
             "functional_test",

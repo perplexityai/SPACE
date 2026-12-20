@@ -37,7 +37,7 @@ jobs:
         with:
           mode: gate
           groups: |
-            should_run=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test,//bazel:run_privileged_test,//ci/scripts:ensure-uv.sh
+            should_run=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test,//ci/scripts:ensure-uv.sh
 
   gateway-traffic:
     name: Gateway traffic (Bazel)
@@ -81,8 +81,7 @@ jobs:
             --experimental_profile_additional_tasks=remote_download
             --experimental_profile_additional_tasks=remote_cache_check
           )
-          # Keep Bazel unprivileged. Only the tests need host nftables and
-          # disposable mount, network and PID namespaces.
+          # The harness elevates only unshare and the isolated nftables stage.
           # Weakened Safeguards Are Justified: Rust Clippy and rustfmt are
           # enforced in bazel-rust-static-ci.yml, not this functional lane.
           bazel test \
@@ -91,9 +90,6 @@ jobs:
             --config=ci \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=functional_test \
-            --test_env=GATEWAY_TRAFFIC_UV \
-            --test_env=SPACE_RUNNER_FINGERPRINT \
-            --run_under=//bazel:run_privileged_test \
             --test_output=all \
             //bazel:gateway_traffic_test
       - name: Upload Gateway traffic logs

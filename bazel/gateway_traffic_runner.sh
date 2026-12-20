@@ -189,6 +189,25 @@ EOF
 repo_root="${BUILD_WORKSPACE_DIRECTORY:-$(pwd)}"
 prepare_work_root "$repo_root"
 
+# Apply caller filters only to the standard suite. TLS always runs its full
+# matrix, including when the standard selection has no TLS counterpart.
+select_cases() {
+  local suite="$1"
+  shift
+  if [[ "$suite" == tls-authority/on ]]; then
+    set -- --filter '*'
+  fi
+  case_args=(--cases "scripts/netgtw/traffic/$suite" "$@")
+}
+
+list_cases() {
+  local suite
+  for suite in "${suites[@]}"; do
+    select_cases "$suite" "$@"
+    "$python_bin" scripts/netgtw/traffic/run.py --list "${case_args[@]}"
+  done
+}
+
 if [[ "$mode" == "check" ]]; then
   [[ -n "$(git rev-parse HEAD)" ]] || { echo "git rev-parse HEAD returned empty output" >&2; exit 1; }
   [[ -z "$(git status --porcelain)" ]] || { echo "git status --porcelain was not clean" >&2; exit 1; }
@@ -202,9 +221,9 @@ discovered = sorted({str(path.parent.relative_to(root)) for path in root.rglob("
 if sorted(sys.argv[1:]) != discovered:
     sys.exit(f"Declared traffic suites {sys.argv[1:]} do not match {discovered}")
 PY
-  for suite in "${suites[@]}"; do
-    "$python_bin" scripts/netgtw/traffic/run.py --list --cases "scripts/netgtw/traffic/$suite"
-  done
+  list_cases
+  # This standard-only filter must not empty the TLS selection.
+  list_cases --filter '05-*' >/dev/null
   echo "Verified gateway traffic binaries, git work tree, and scenario manifests."
   exit 0
 fi
@@ -212,9 +231,7 @@ fi
 for arg in "$@"; do
   case "$arg" in
     --list)
-      for suite in "${suites[@]}"; do
-        "$python_bin" scripts/netgtw/traffic/run.py --cases "scripts/netgtw/traffic/$suite" "$@"
-      done
+      list_cases "$@"
       exit 0
       ;;
     --help|-h)
@@ -224,9 +241,7 @@ for arg in "$@"; do
 done
 
 # Fail schema errors and empty selections before creating namespaces.
-for suite in "${suites[@]}"; do
-  "$python_bin" scripts/netgtw/traffic/run.py --list --cases "scripts/netgtw/traffic/$suite" "$@"
-done
+list_cases "$@"
 
 export PATH="${PATH}:/usr/sbin:/sbin"
 
@@ -234,7 +249,7 @@ for tool in python3 openssl ip nft sysctl unshare mount timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
 
-# sudo's secure_path does not include the runner's pinned uv installation.
+# Bazel's test PATH does not include the runner's pinned uv installation.
 uv_bin="${GATEWAY_TRAFFIC_UV:-$(command -v uv)}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
 if [[ -n "${TEST_TMPDIR:-}" ]]; then
@@ -258,10 +273,6 @@ owner="$(id -u):$(id -g)"
 
 root=()
 if [[ $(id -u) != 0 ]]; then
-  if [[ -n "${TEST_TMPDIR:-}" ]]; then
-    echo "Run gateway tests with --run_under=//bazel:run_privileged_test" >&2
-    exit 1
-  fi
   root=(sudo)
 fi
 
@@ -289,9 +300,11 @@ cleanup_outer() {
     for run in target/gateway-traffic/run.*; do
       [[ -d "$run" ]] || continue
       dest="${TEST_UNDECLARED_OUTPUTS_DIR}/${run##*/}"
-      mkdir -p "$dest"
-      find "$run" -maxdepth 1 -type f -exec cp -- {} "$dest/" +
-      chown -R --reference="$TEST_UNDECLARED_OUTPUTS_DIR" "$dest"
+      # Copy as the test user so Bazel can read the logs. A failed copy
+      # must not prevent scratch cleanup or mask the original failure.
+      if ! mkdir -p "$dest" || ! find "$run" -maxdepth 1 -type f -exec cp -t "$dest" -- {} +; then
+        echo "Could not collect all traffic logs from $run" >&2
+      fi
     done
   fi
   cleanup_tmp
@@ -327,8 +340,12 @@ run_isolated_suite() {
     sleep 0.02
   done
 
+  # Keep the relay, fixture and venv setup unprivileged. The isolated
+  # harness restores output ownership; do not write root-owned bytecode
+  # into the caller's working tree or virtual environment.
   "${root[@]}" timeout --kill-after=5s 0 unshare --mount --net --pid --fork --kill-child=TERM --mount-proc \
-    bash scripts/netgtw/traffic/run.sh __isolated "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
+    env PYTHONDONTWRITEBYTECODE=1 bash scripts/netgtw/traffic/run.sh __isolated \
+    "$output" "$gateway_abs" "$control_abs" "$owner" "${relay_dir}/relay.sock" "${environment}/bin/python" "$@" &
   namespace_pid=$!
   wait "$namespace_pid"
   namespace_pid=""
@@ -372,12 +389,13 @@ PY
 }
 
 for suite in "${suites[@]}"; do
+  select_cases "$suite" "$@"
   if [[ "$suite" == tls-authority/on ]]; then
     prepare_public_origin
-    run_isolated_suite --cases "scripts/netgtw/traffic/$suite" --filter '*' \
+    run_isolated_suite "${case_args[@]}" \
       --origin-certificate "${tls_identity_dir}/cert.pem" \
       --origin-key "${tls_identity_dir}/key.pem"
   else
-    run_isolated_suite --cases "scripts/netgtw/traffic/$suite" "$@"
+    run_isolated_suite "${case_args[@]}"
   fi
 done
