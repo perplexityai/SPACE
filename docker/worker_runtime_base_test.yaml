@@ -59,3 +59,36 @@ fileExistenceTests:
   - name: "etc group"
     path: "/etc/group"
     shouldExist: true
+  - name: "etc shadow"
+    path: "/etc/shadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+  - name: "etc gshadow"
+    path: "/etc/gshadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+
+# The node identities as Dockerfile.worker's groupadd/useradd leave them, and
+# the _ssh group openssh-client's postinst adds.
+fileContentTests:
+  - name: "space-volmgr user"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-volmgr:x:964:964::/home/space-volmgr:/usr/sbin/nologin$"
+  - name: "space-volmgr shadow entry, locked, with no last-change day"
+    path: "/etc/shadow"
+    expectedContents:
+      - "(?m)^space-volmgr:!:::::::$"
+  - name: "_ssh group after the SPACE groups"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-volcredclients:x:965:\\n_ssh:x:101:$"
+  - name: "SPACE and _ssh gshadow entries"
+    path: "/etc/gshadow"
+    expectedContents:
+      - "(?m)^space-nodeclients:!::$"
+      - "(?m)^_ssh:!::$"

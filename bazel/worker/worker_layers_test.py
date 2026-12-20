@@ -103,25 +103,31 @@ volmgr:space-volmgr:992:$SPACE_BUILDCLIENTS_GROUP
             [("space-volmgr", 992, "space-buildclients")],
         )
 
-    def test_space_accounts_append_like_the_previous_layer(self) -> None:
+    def test_space_accounts_append_like_groupadd_and_useradd(self) -> None:
         groups, users = node_identities_layer.space_accounts(
             [("users", 100), ("space-buildclients", 990)],
             [("space-volmgr", 992, "space-buildclients")],
         )
         merged = oci_account_layer.merge_accounts(
-            {"passwd": "root:x:0:0:root:/root:/bin/bash\n", "group": "root:x:0:\nusers:x:100:\n"},
-            groups,
+            {
+                "passwd": "root:x:0:0:root:/root:/bin/bash\n",
+                "group": "root:x:0:\nusers:x:100:\n",
+                "shadow": "root:*:20000:0:99999:7:::\n",
+                "gshadow": "root:*::\nusers:*::\n",
+            },
+            groups + [oci_account_layer.Group("_ssh", 101)],
             users,
-            shadow=False,
+            shadow=True,
         )
         self.assertEqual(
             merged,
             {
-                "passwd": "root:x:0:0:root:/root:/bin/bash\nspace-volmgr:x:992:990::/nonexistent:/usr/sbin/nologin\n",
-                "group": "root:x:0:\nusers:x:100:\nspace-buildclients:x:990:\n",
+                "passwd": "root:x:0:0:root:/root:/bin/bash\nspace-volmgr:x:992:990::/home/space-volmgr:/usr/sbin/nologin\n",
+                "group": "root:x:0:\nusers:x:100:\nspace-buildclients:x:990:\n_ssh:x:101:\n",
+                "shadow": "root:*:20000:0:99999:7:::\nspace-volmgr:!:::::::\n",
+                "gshadow": "root:*::\nusers:*::\nspace-buildclients:!::\n_ssh:!::\n",
             },
         )
-
 
 if __name__ == "__main__":
     unittest.main()

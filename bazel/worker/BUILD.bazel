@@ -12,7 +12,8 @@ _LINUX_AMD64_ONLY = [
 ]
 
 # ---------------------------------------------------------------------------
-# 1. SPACE node identities (/etc/passwd, /etc/group) layered on Ubuntu 24.04
+# 1. SPACE node identities (/etc/passwd, /etc/group, /etc/shadow,
+#    /etc/gshadow) layered on Ubuntu 24.04
 # ---------------------------------------------------------------------------
 
 py_binary(
@@ -36,6 +37,11 @@ run_binary(
         "$(execpath //infra/space/identity:node-identities.sh)",
         "--out",
         "$(execpath node_identities_layer.tar)",
+        # openssh-client's postinst runs `addgroup --system _ssh` (ssh-agent
+        # is setgid to it); the first free system gid after the base's
+        # `users` (100) is 101, as in the legacy image.
+        "--group",
+        "_ssh:101",
     ],
     target_compatible_with = _LINUX_AMD64_ONLY,
     tool = ":node_identities_layer_tool",

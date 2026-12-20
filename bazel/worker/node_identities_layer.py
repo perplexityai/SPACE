@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Build a deterministic OCI tar layer adding SPACE worker identities to /etc/passwd and /etc/group."""
+"""Build a deterministic OCI tar layer adding SPACE worker identities to the account files.
+
+Dockerfile.worker runs `groupadd -g GID GROUP` for each group, then `useradd
+--system --no-create-home --uid UID --gid GROUP --shell /usr/sbin/nologin
+USER` for each user, so users get useradd's default home /home/USER, and
+the layer writes /etc/passwd, /etc/group, /etc/shadow and /etc/gshadow as
+those tools leave them. `--group` appends groups that packages' maintainer
+scripts add later.
+"""
 
 from __future__ import annotations
 
@@ -59,9 +67,7 @@ def space_accounts(
     return (
         [oci_account_layer.Group(name, gid) for name, gid in groups],
         [
-            oci_account_layer.User(
-                user, uid, group, "/nonexistent", "/usr/sbin/nologin"
-            )
+            oci_account_layer.User(user, uid, group, f"/home/{user}", "/usr/sbin/nologin")
             for user, uid, group in users
         ],
     )
@@ -72,13 +78,20 @@ def main() -> None:
     parser.add_argument("--base-oci-dir", required=True, type=Path)
     parser.add_argument("--identities-sh", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--group",
+        action="append",
+        default=[],
+        help="NAME:GID of a group to append after the SPACE groups",
+    )
     args = parser.parse_args()
 
     groups, users = space_accounts(
         *parse_node_identities(args.identities_sh.read_text(encoding="utf-8"))
     )
+    groups += [oci_account_layer.Group(name, int(gid)) for name, gid in (spec.split(":") for spec in args.group)]
     oci_account_layer.build_layer(
-        args.base_oci_dir, args.out, groups, users, [], shadow=False
+        args.base_oci_dir, args.out, groups, users, [], shadow=True
     )
 
 

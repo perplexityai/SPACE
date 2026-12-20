@@ -25,21 +25,16 @@
 #   differences); targets with `..` still compare as written.
 normalizations: []
 differences:
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
     kind: "content"
     path: "/etc/shadow"
     status: open
     reason: "Legacy useradd records the build day as the password's last change; Bazel leaves that field empty so the image does not depend on the build date."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
+  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
     kind: ["content", "missing", "mode"]
     path: "/etc/{passwd,group,shadow,gshadow}-"
     status: open
     reason: "Legacy groupadd/useradd leave backups of the base account files; Bazel keeps the base image's own backups and adds none."
-  - image: "worker"
-    kind: "content"
-    path: "/etc/{passwd,group,shadow,gshadow}{,-}"
-    status: open
-    reason: "Legacy creates the node identities with groupadd/useradd; Bazel writes passwd and group lines that differ and no shadow entries."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
     kind: "missing"
     path: "/{etc,usr,var}/**"
