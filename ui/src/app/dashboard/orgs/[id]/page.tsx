@@ -93,7 +93,8 @@ export default function OrgDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { org: authOrg, cluster, refreshOrg } = useAuth();
   const [org, setOrg] = useState<Organization | null>(null);
-  const [users, setUsers] = useState<User[]>([]);
+  const [users, setUsers] = useState<User[] | null>(null);
+  const [usersError, setUsersError] = useState<string | null>(null);
   const [sandboxes, setSandboxes] = useState<Sandbox[] | null>(null);
   const [sandboxesLoading, setSandboxesLoading] = useState(false);
   const [sandboxesError, setSandboxesError] = useState<string | null>(null);
@@ -175,6 +176,15 @@ export default function OrgDetailPage() {
       });
   };
 
+  const loadUsers = () => {
+    setUsers(null);
+    setUsersError(null);
+    adminApi
+      .get<User[]>(`/v1/orgs/${id}/users`)
+      .then(setUsers)
+      .catch((err: unknown) => setUsersError(errorText(err, 'Failed to load users')));
+  };
+
   const loadApiKeys = () => {
     setApiKeys(null);
     setApiKeysError(null);
@@ -208,7 +218,7 @@ export default function OrgDetailPage() {
         });
       })
       .catch((err: unknown) => setLoadError(loadFailureFrom(err, 'Failed to load organization')));
-    adminApi.get<User[]>(`/v1/orgs/${id}/users`).then(setUsers).catch(() => {});
+    loadUsers();
     adminApi.get<OrgMasterKey | null>(`/v1/orgs/${id}/master-key`).then(setMasterKey).catch(() => {});
   }, [id, attempt]);
 
@@ -447,7 +457,8 @@ export default function OrgDetailPage() {
       >
         <MetricCard
           label="Users"
-          value={users.length}
+          value={users ? users.length : usersError ? 'Error' : '...'}
+          tone={usersError ? 'negative' : 'neutral'}
           meta="Organization members"
           icon={<IconUsers size={15} stroke={1.75} />}
           onClick={() => handleTabChange('members')}
@@ -480,21 +491,48 @@ export default function OrgDetailPage() {
             children: (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 <SectionPanel
-                  title="Users"
-                  subtitle={`${users.length} organization ${users.length === 1 ? 'member' : 'members'}`}
+                  title={`Users (${users ? users.length : usersError ? 'not loaded' : '...'})`}
+                  subtitle={
+                    users
+                      ? `${users.length} organization ${users.length === 1 ? 'member' : 'members'}`
+                      : usersError
+                        ? 'Could not load organization members'
+                        : 'Loading organization members...'
+                  }
                   extra={<Link href={`/dashboard/sandboxes?org=${org.id}`}>Browse org sandboxes</Link>}
                   noPadding
                 >
+                  {usersError ? (
+                    <div style={{ padding: '12px 16px 0' }}>
+                      <Alert
+                        type="error"
+                        showIcon
+                        title={`Could not load users: ${usersError}`}
+                        action={
+                          <Button size="small" onClick={loadUsers}>
+                            Retry
+                          </Button>
+                        }
+                      />
+                    </div>
+                  ) : null}
                   <Table
                     className="compact-table"
                     columns={userColumns}
-                    dataSource={users}
+                    dataSource={users ?? []}
+                    loading={users === null && !usersError}
                     rowKey="id"
                     size="small"
                     scroll={{ x: 640 }}
                     pagination={false}
-                    locale={{ emptyText: 'No users in this organization' }}
-                    summary={() => (
+                    locale={{
+                      emptyText: usersError
+                        ? 'Not loaded'
+                        : users === null
+                          ? 'Loading...'
+                          : 'No users in this organization',
+                    }}
+                    summary={users ? () => (
                       <Table.Summary.Row>
                         <Table.Summary.Cell index={0} colSpan={4}>
                           <span className="space-tabular" style={{ fontWeight: 500 }}>
@@ -502,7 +540,7 @@ export default function OrgDetailPage() {
                           </span>
                         </Table.Summary.Cell>
                       </Table.Summary.Row>
-                    )}
+                    ) : undefined}
                   />
                 </SectionPanel>
 

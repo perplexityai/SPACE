@@ -374,7 +374,7 @@ export default function AuditPage() {
                   <div className="space-table-empty">{emptyMsg}</div>
                 ) : (
                   <div className="space-mobile-list">
-                    {rows.slice(0, 50).map((e) => (
+                    {rows.map((e) => (
                       <div key={e.id} className="space-mobile-row">
                         <div className="space-mobile-row-head">
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
@@ -392,6 +392,7 @@ export default function AuditPage() {
                         <code className="space-mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
                           {e.path}
                         </code>
+                        {renderAuditTarget(e)}
                         <div className="space-mobile-row-meta">
                           <span>{e.actor_email || e.actor_user_id || '-'}</span>
                           <span className="space-tabular">{new Date(e.created_at).toLocaleString()}</span>

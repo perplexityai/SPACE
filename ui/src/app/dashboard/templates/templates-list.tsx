@@ -521,7 +521,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               filtersSet: Boolean(filtersSet),
               pendingBuilds: filtered.pendingBuilds,
               unreadBuilds: filtered.unreadBuilds,
-            })}
+            }) ?? 'No templates'}
           </div>
         ) : (
           <>

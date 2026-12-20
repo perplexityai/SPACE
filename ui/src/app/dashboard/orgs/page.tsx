@@ -112,6 +112,44 @@ export default function OrgsPage() {
   }, [orgs, query]);
 
   const managingOrgAdmin = isManagingOrgAdmin(user, cluster);
+  const renderOrgActions = (record: Organization) => {
+    const isManagingOrg = record.id === cluster?.managing_org_id;
+    const canSetManagingOrg = managingOrgAdmin && !isManagingOrg;
+    const canDelete = managingOrgAdmin && !isManagingOrg;
+    return (
+      <Space size={6}>
+        <Popconfirm
+          title="Make this organization the cluster manager?"
+          onConfirm={() => handleSetManagingOrg(record.id)}
+          disabled={!canSetManagingOrg}
+        >
+          <Button
+            size="small"
+            icon={<IconServer size={14} stroke={1.75} />}
+            loading={updatingManagingOrgId === record.id}
+            disabled={!canSetManagingOrg || updatingManagingOrgId !== null}
+          >
+            Make manager
+          </Button>
+        </Popconfirm>
+        <Popconfirm
+          title="Delete this organization?"
+          onConfirm={() => handleDelete(record.id)}
+          disabled={!canDelete}
+        >
+          <Button
+            type="text"
+            danger
+            icon={<IconTrash size={15} stroke={1.75} />}
+            size="small"
+            disabled={!canDelete}
+            aria-label={`Delete ${record.name}`}
+          />
+        </Popconfirm>
+      </Space>
+    );
+  };
+
   const columns: ColumnsType<Organization> = [
     {
       title: 'Name',
@@ -144,43 +182,7 @@ export default function OrgsPage() {
       title: 'Actions',
       width: 220,
       align: 'right',
-      render: (_, record) => {
-        const isManagingOrg = record.id === cluster?.managing_org_id;
-        const canSetManagingOrg = managingOrgAdmin && !isManagingOrg;
-        const canDelete = managingOrgAdmin && !isManagingOrg;
-        return (
-          <Space size={6}>
-            <Popconfirm
-              title="Make this organization the cluster manager?"
-              onConfirm={() => handleSetManagingOrg(record.id)}
-              disabled={!canSetManagingOrg}
-            >
-              <Button
-                size="small"
-                icon={<IconServer size={14} stroke={1.75} />}
-                loading={updatingManagingOrgId === record.id}
-                disabled={!canSetManagingOrg || updatingManagingOrgId !== null}
-              >
-                Make manager
-              </Button>
-            </Popconfirm>
-            <Popconfirm
-              title="Delete this organization?"
-              onConfirm={() => handleDelete(record.id)}
-              disabled={!canDelete}
-            >
-              <Button
-                type="text"
-                danger
-                icon={<IconTrash size={15} stroke={1.75} />}
-                size="small"
-                disabled={!canDelete}
-                aria-label={`Delete ${record.name}`}
-              />
-            </Popconfirm>
-          </Space>
-        );
-      },
+      render: (_, record) => renderOrgActions(record),
     },
   ];
 
@@ -270,6 +272,11 @@ export default function OrgsPage() {
                     {parentName ? (
                       <div className="space-mobile-row-meta">
                         <span>Parent: {parentName}</span>
+                      </div>
+                    ) : null}
+                    {managingOrgAdmin && !isManagingOrg ? (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 4 }}>
+                        {renderOrgActions(record)}
                       </div>
                     ) : null}
                   </div>
