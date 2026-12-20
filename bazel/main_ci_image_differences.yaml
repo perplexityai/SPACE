@@ -70,11 +70,6 @@ differences:
     path: "*"
     status: open
     reason: "Legacy apt-get installs bash, ca-certificates and curl with their dependencies; Bazel installs no packages."
-  - image: "worker"
-    kind: "package"
-    path: "*"
-    status: open
-    reason: "Legacy installs Ubuntu packages with apt at build time; the worker pins a snapshot with different package versions."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng", "worker"]
     kind: "content"
     path: "/etc/ssl/certs/ca-certificates.crt"
@@ -179,7 +174,7 @@ differences:
     kind: ["content", "missing", "extra", "link"]
     path: "/{usr/{bin,lib,libexec,local/sbin,local/share,sbin,share},etc,var,run}/**"
     status: open
-    reason: "Legacy apt runs package installation scripts; the worker layers pinned deb payloads with different versions and dpkg state."
+    reason: "Legacy apt runs installation scripts and records dpkg state; the worker extracts deb payloads with different file filters and does not run those scripts."
   - image: ["worker"]
     kind: "content"
     path: "/usr/local/aws-cli/v2/2.27.41/dist/awscli/data/metadata.json"

@@ -694,7 +694,7 @@ apt.sources_list(
         "noble-security",
     ],
     types = ["deb"],
-    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20261201T000000Z"],
 )
 apt.install(
     dependency_set = "worker_noble_apt",
@@ -712,7 +712,7 @@ apt.install(
         "procps",
         # rules_distroless checks virtual providers first. Require the
         # snapshot's concrete sudo version, not sudo-ldap's unversioned Provide.
-        "sudo (= 1.9.15p5-3ubuntu5.24.04.2)",
+        "sudo (= 1.9.15p5-3ubuntu5.24.04.4)",
         "util-linux",
     ],
     suites = [

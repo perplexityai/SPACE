@@ -1,6 +1,9 @@
-# Keep rules_distroless's data targets unchanged. Its dpkg_status rule asks
-# only the requested packages for controls, so include the same dependencies
-# here that the worker installs from each package's data filegroup.
+load("@@//bazel/worker:base_packages.bzl", "worker_deps")
+
+# Filter data and controls together so the installed database always matches
+# the payloads. Direct requests are never filtered.
+_DEPS = worker_deps({deps})
+
 alias(
     name = "data",
     actual = {data_targets},
@@ -9,12 +12,12 @@ alias(
 
 filegroup(
     name = "control",
-    srcs = [{control_targets}] + [dep.removesuffix(":data") + ":control" for dep in {deps}],
+    srcs = [{control_targets}] + [dep.removesuffix(":data") + ":control" for dep in _DEPS],
     visibility = ["//visibility:public"],
 )
 
 filegroup(
     name = "{target_name}",
-    srcs = {deps} + [":data"],
+    srcs = _DEPS + [":data"],
     visibility = ["//visibility:public"],
 )

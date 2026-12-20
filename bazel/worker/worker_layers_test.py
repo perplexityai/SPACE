@@ -8,11 +8,22 @@ import tarfile
 import tempfile
 import unittest
 
+import deb_version
 import node_identities_layer
 import usrmerge_layer
 
 
 class WorkerLayersTest(unittest.TestCase):
+    def test_debian_versions(self) -> None:
+        self.assertTrue(deb_version.satisfies("1:1.0", ">>", "9.0"))
+        self.assertTrue(deb_version.satisfies("1.0~rc1", "<<", "1.0"))
+        self.assertTrue(deb_version.satisfies("1.0-10", ">=", "1.0-2"))
+        self.assertTrue(deb_version.satisfies("1.0", "=", "0:1.00-0"))
+        self.assertTrue(deb_version.satisfies("1.0a", "<=", "1.0+ubuntu1"))
+        self.assertFalse(
+            deb_version.satisfies("2.39-0ubuntu8.9", ">=", "2.39-0ubuntu8.10")
+        )
+
     def test_rewrite_path_usrmerge(self) -> None:
         self.assertEqual(usrmerge_layer.rewrite_path("./bin/ip"), "./usr/bin/ip")
         self.assertEqual(usrmerge_layer.rewrite_path("./sbin/tc"), "./usr/sbin/tc")
