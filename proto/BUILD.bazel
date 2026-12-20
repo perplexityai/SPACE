@@ -16,6 +16,13 @@ exports_files(
     visibility = ["//:__pkg__"],
 )
 
+exports_files(
+    [
+        "net/policy/v1/policy.proto",
+    ],
+    visibility = ["//fuzz:__pkg__"],
+)
+
 filegroup(
     name = "srcs",
     srcs = glob(

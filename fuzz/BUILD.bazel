@@ -59,3 +59,38 @@ sh_test(
     tags = ["rust-format"],
     deps = ["@rules_shell//shell/runfiles"],
 )
+
+# Non-hermetic functional fuzz test: installs the pinned nightly toolchain from
+# `fuzz/rust-toolchain.toml` via the runner's `rustup`, builds `cargo-fuzz` at
+# `fuzz/cargo-fuzz.version`, runs `cargo fetch --locked`, executes a 30-second
+# ASan/SanitizerCoverage libFuzzer run (`cargo fuzz run slot_dhcp`), and checks
+# that `fuzz/Cargo.lock` is unchanged. Requires outbound network, host
+# `rustup`/`clang`/`protoc`, and must never be cached.
+sh_test(
+    name = "slot_dhcp_fuzz_test",
+    timeout = "long",
+    srcs = ["slot_dhcp_fuzz_test.sh"],
+    data = [
+        "//:Cargo.toml",
+        "//:fuzz_crate_sources",
+        "//proto:net/policy/v1/policy.proto",
+    ] + glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "README.md",
+            "artifacts/**",
+            "corpus/**",
+            "slot_dhcp_fuzz_test.sh",
+            "target/**",
+        ],
+    ),
+    tags = [
+        "external",
+        "functional_test",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)
