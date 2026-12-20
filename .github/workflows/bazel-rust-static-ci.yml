@@ -147,6 +147,10 @@ jobs:
         run: >-
           python3 -I ci/scripts/package-cache.py report cargo "${RUNNER_TEMP}/cargo-home/registry"
           --decide "${CARGO_KEY}" --matched-key "${CARGO_MATCHED_KEY}"
+      # The registry only saves the next run's downloads: Clippy has already
+      # passed when this runs. A trim that fails (a damaged archive, a full
+      # disk) skips the upload rather than failing main's required check;
+      # the next main run saves a copy instead.
       - name: Trim the Cargo registry for upload
         id: trim-cargo-registry
         if: >-
@@ -156,7 +160,6 @@ jobs:
         run: python3 -I ci/scripts/package-cache.py trim cargo "${RUNNER_TEMP}/cargo-home/registry" Cargo.lock
       - name: Save the Cargo registry
         if: steps.trim-cargo-registry.outcome == 'success'
-        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

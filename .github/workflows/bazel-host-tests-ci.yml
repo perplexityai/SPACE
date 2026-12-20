@@ -26,6 +26,7 @@ jobs:
     outputs:
       run_btrfs: ${{ fromJSON(steps.gate.outputs.groups_json).run_btrfs }}
       run_ext4: ${{ fromJSON(steps.gate.outputs.groups_json).run_ext4 }}
+      run_publish: ${{ fromJSON(steps.gate.outputs.groups_json).run_publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,6 +39,7 @@ jobs:
           groups: |
             run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
             run_ext4=//templates/firecracker/seed:test_ext4_population,//bazel:run_privileged_test
+            run_publish=//ci/scripts:test_guest_kernel_publish
 
   privileged-btrfs-rust:
     name: Bazel privileged btrfs Rust tests
@@ -45,7 +47,7 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_btrfs != 'false' ||
-       needs.diff-gate.outputs.run_ext4 != 'false')
+       needs.diff-gate.outputs.run_ext4 != 'false' || needs.diff-gate.outputs.run_publish != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Non-btrfs privileged tests run on BuildBuddy Firecracker RBE in
@@ -127,6 +129,21 @@ jobs:
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=privileged-ext4 --run_under=//bazel:run_privileged_test \
             --test_output=errors //templates/firecracker/seed:test_ext4_population
+      # The guest kernel publisher's test checks the AWS CLI and curl it signs
+      # uploads with, so it runs here on the host, with the runner's own
+      # tools, rather than on RBE (it is tagged external, local and
+      # no-remote).
+      - name: Test the guest kernel publisher
+        if: needs.diff-gate.result != 'success' || needs.diff-gate.outputs.run_publish != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bazel-profiles
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci --profile=bazel-profiles/guest-kernel-publish.profile.gz \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters=external --test_output=all \
+            //ci/scripts:test_guest_kernel_publish
       - name: Upload Bazel profiles
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

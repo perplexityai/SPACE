@@ -167,8 +167,10 @@ _MODERATE_SH_TESTS = {
     "test-setup-nextest-postgres.sh": True,
 }
 
-# Checks the AWS CLI and curl that the legacy CI image ships (`aws configure
-# export-credentials`, `curl --aws-sigv4`), so it only means something there.
+# Checks the AWS CLI and curl of the machine it runs on (`aws configure
+# export-credentials`, `curl --aws-sigv4`), so it runs locally rather than on
+# RBE: bazel-host-tests-ci.yml runs it on the GitHub host runner, with the
+# runner's own tools.
 _EXTERNAL_SH_TESTS = {
     "test-guest-kernel-publish.sh": True,
 }
