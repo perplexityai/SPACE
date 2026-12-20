@@ -457,16 +457,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_check_kind_exclusions_test",
-    srcs = ["test_check_kind_exclusions.py"],
-    data = [
-        "//ci:kind-pull-paths.txt",
-        "//ci/scripts:check-kind-exclusions.py",
-        "//ci/scripts:run-rust-checks.sh",
-    ],
-)
-
-space_py_test(
     name = "test_check_postgres_partial_indexes_test",
     srcs = ["test_check_postgres_partial_indexes.py"],
     data = ["//scripts:check_postgres_partial_indexes.py"] + glob(["fixtures/postgres-partial-index/**"]),

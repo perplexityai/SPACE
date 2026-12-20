@@ -1,14 +1,16 @@
-name: Bazel Kind Direct CI (shadow)
+name: Bazel Kind Direct CI
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_call:
+    secrets:
+      BB_RW_KEY:
+        required: false
+  schedule:
+    - cron: '23 4 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  group: bazel-kind-direct-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -19,40 +21,18 @@ env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
-  diff-gate:
-    name: Bazel diff gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-          persist-credentials: false
-      - id: gate
-        uses: ./.github/actions/bazel-diff-gate
-        with:
-          mode: gate
-          groups: |
-            should_run=//bazel/systemtest:kind_direct_smoke_test
-
-  kind-direct-shadow:
-    name: Kind Direct Smoke (Bazel systemtest shadow ${{ matrix.shard }}/5)
-    needs: [diff-gate]
-    if: >-
-      !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
+  kind-direct:
+    name: Kind Direct Smoke (Bazel systemtest ${{ matrix.shard }}/5)
+    if: github.repository == 'perplexityai/SPACE'
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5]
-    # Shadow lane: not a required check during migration while the Bazel-native
-    # `rules_oci` + `rules_systemtest` Kind fixture proves parity with `kind-ci.yml`.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
+      BB_READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
     steps:
@@ -160,6 +140,9 @@ jobs:
           SPACE_SMOKE_SHARD: "${{ matrix.shard }}/5"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: direct
+          # Match the retired Direct producer: without hooks the typed smoke
+          # skips scenarios that require them. The matrix has a separate
+          # on-demand no-hook release smoke on Kubernetes.
           SPACE_KIND_RUST_BUILD: test-hooks
           SPACE_KIND_STORAGE_CREDENTIALS: static
           SPACE_KIND_TELEMETRY_MODE: off

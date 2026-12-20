@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
-# Carry the Kind Rust producer's incremental build state from main to pull
-# requests.
+# Pack and restore local incremental Kind Rust build state.
 #
 # The incremental mode of build-rust-artifacts.sh keeps three directories
 # between builds: the Cargo target directory, the content-synced mirror of the
 # build inputs it compiles from (sync-rust-sources.py), and the Cargo home. The
 # mirror is what makes the target directory reusable: it keeps the mtimes of
 # files whose content did not change, so Cargo rebuilds only the crates whose
-# inputs changed since the state was saved. A fresh CI runner has none of the
-# three. Main CI's kind_rust_state job builds them cold and saves them; a pull
-# request's Kind producer restores the newest and builds incrementally
-# (.github/workflows/kind-ci.yml). The merge queue runs no Kind smoke.
+# inputs changed since the state was saved. Bazel CI does not use Cargo state.
 #
 # key
 #   Writes hard=, lock= and key= for the Actions cache. `hard` names the family

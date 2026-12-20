@@ -1,4 +1,4 @@
-# Known failures of the Kind Direct lane (.github/workflows/kind-direct-ci.yml),
+# Known failures of the Kind Direct lane (.github/workflows/bazel-kind-direct-ci.yml),
 # read only when SPACE_SMOKE_KNOWN_FAILURES names this file. One
 # `<scenario id> | <phase> | <reason>` per line: the phase the scenario fails
 # in, then a plain reason; blank lines and comments are ignored. A listed

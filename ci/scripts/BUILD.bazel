@@ -4,7 +4,6 @@ load("//bazel:sh_test.bzl", "assert_sh_test_parity", "space_sh_test")
 
 exports_files(
     [
-        "check-kind-exclusions.py",
         "check-sqlite-migrations-rollback-per-commit.sh",
         "check-test-durations.py",
         "ensure-uv.sh",
@@ -90,12 +89,6 @@ _SH_TEST_DATA = {
     "test-guest-kernel-publish.sh": [
         "run-guest-kernel-publish.sh",
         "//:firecracker_kernel",
-    ],
-    "test-kind-pull-needed.sh": [
-        "kind-pull-needed.sh",
-        "//ci:kind-console-paths.txt",
-        "//ci:kind-placement-paths.txt",
-        "//ci:kind-pull-paths.txt",
     ],
     "test-mirror-images.sh": [
         "lib/test-deps.sh",

@@ -457,11 +457,11 @@ symlink path alone can pass even if the target is missing.
 
 ### CI workflows
 
-Two independent shadow workflows run the Bazel Kind lanes on
+Two reusable workflows run the Bazel Kind lanes on
 `ubuntu-24.04-16core` runners with KVM enabled:
 
 - **[`.github/workflows/bazel-kind-direct-ci.yml`](../../.github/workflows/bazel-kind-direct-ci.yml)
-  (`Bazel Kind Direct CI (shadow)`).** Runs on pull requests, pushes to `main`,
+  (`Bazel Kind Direct CI`).** Runs on affected pull requests, nightly, pushes to `main`,
   and `workflow_dispatch` as a 5-shard matrix (`SPACE_SMOKE_SHARD=1/5..5/5`)
   executing `bazel test --config=kind-test-hooks //bazel/systemtest:kind_direct_smoke_test`.
   - **Fork-safe remote cache keys:** All PRs (including external forks) receive
@@ -470,7 +470,7 @@ Two independent shadow workflows run the Bazel Kind lanes on
     gated by `environment: ci`) is enabled strictly on `push` events to
     `refs/heads/main` in `perplexityai/SPACE`.
 - **[`.github/workflows/bazel-kind-matrix-ci.yml`](../../.github/workflows/bazel-kind-matrix-ci.yml)
-  (`Bazel Kind Matrix CI (shadow)`).** Uses read-only BuildBuddy access
+  (`Bazel Kind Matrix CI`).** Uses read-only BuildBuddy access
   (`BB_RO_KEY`, `BB_READ_ONLY: "1"`) to pull cached RBE artifacts and runs:
   - `kind-smoke`: 14-shard Kubernetes + Firecracker smoke matrix
     (`//bazel/systemtest:kind_smoke_shard_{1..14}_test`,
@@ -493,12 +493,10 @@ build phase by setting `SPACE_KIND_PRECREATED_CLUSTER=1` and
 while verifying and loading OCI tarballs, cutting wall-clock time without
 running Bazel twice.
 
-`bazel-kind-direct-ci.yml` (along with the PR-triggered guest-kernel and
-host-test `no-remote-exec` lanes) also runs a lightweight `diff-gate`
-pre-flight job backed by `Tinder/bazel-diff` (`--partialGraph` +
-`--seed-filepaths`) so PRs that do not impact their transitive Bazel targets
-skip heavy 16-core runner provisioning, and `bazel-kind-matrix-ci.yml` gates its
-pull request runs the same way. The gate decides from the target diff alone; see
+Pull CI evaluates the three target groups in a single Bazel diff gate.
+Unlabelled drafts defer affected groups; `kind-smoke` forces the smoke and
+allows other affected groups to run. Selected pull request and main jobs
+are blocking. Neither workflow runs in the merge queue. See
 [Target-impact gating for `no-remote-exec` workflows (`bazel-diff`)](../PERF_NOTES.md#target-impact-gating-for-no-remote-exec-workflows-bazel-diff)
 in `bazel/PERF_NOTES.md`.
 

@@ -366,8 +366,7 @@ also takes `--skip-sandboxes`, and `npm run clean` takes `--delete-orgs`.
 `--max-seconds` (40) plays faster so its GIF lasts that long, and
 `gifs/cuts.json` says by how much. Run `npm run typecheck` and `npm test` (unit
 tests that need no stack) after changing the scripts; the SPACE Guide job of
-Pull CI runs both. The tool lives under `scripts/`, outside the paths that
-select the Kind smoke (`ci/kind-pull-paths.txt`) and outside `ui/`'s build.
+Pull CI runs both. The tool lives under `scripts/`, outside the UI build.
 
 ## The fast loop: `next dev`
 
