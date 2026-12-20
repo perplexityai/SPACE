@@ -745,7 +745,7 @@ def _raw_test_binary_tags(tags):
         raw_tags.append("manual")
     return raw_tags
 
-def _nonroot_test(name, binary, kwargs, services = None, wrapper = None, data = None, env = None):
+def _nonroot_test(name, binary, kwargs, services = None, data = None, env = None):
     """Reuse a privileged test binary on ordinary OCI executors without its host requirements."""
     if not _DEV_TEST_RULES_ENABLED:
         return
@@ -767,13 +767,25 @@ def _nonroot_test(name, binary, kwargs, services = None, wrapper = None, data = 
         "args": args + list(kwargs.get("args") or []),
         "data": inputs + list(data or []),
         "env": _prefix_manifest_dir(env or kwargs.get("env") or {}),
-        "exec_properties": {"test.dockerUser": "nobody"},
+        # Guest tests resolve the user's writable home via getpwuid, not HOME.
+        "exec_properties": {"test.dockerUser": "buildbuddy"},
         "tags": ["unprivileged-rust"],
         "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
         "visibility": kwargs.get("visibility"),
     }
     if services:
-        _service_test(test = wrapper, services = services, **attrs)
+        # rules_itest propagates the test's runfiles, but only directly named
+        # files from data. Keep the Python launcher and its runtime together.
+        wrapper = "_nonroot_" + name + "_wrapper"
+        _sh_test(
+            name = wrapper,
+            srcs = ["//bazel/itest:service_test_wrapper.sh"],
+            data = inputs,
+            tags = ["manual"],
+            visibility = ["//visibility:private"],
+            deps = ["@rules_shell//shell/runfiles"],
+        )
+        _service_test(test = ":" + wrapper, services = services, **attrs)
     else:
         _sh_test(
             srcs = ["//bazel/itest:service_test_wrapper.sh"],
@@ -844,7 +856,6 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, **kwargs
             ":" + raw_name,
             kwargs,
             services = services,
-            wrapper = ":" + wrapper_name,
             data = service_data[1:],
             env = nonroot_env,
         )
