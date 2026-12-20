@@ -13,11 +13,12 @@ pub mod config;
 pub mod registry;
 
 pub use config::{
-    ApplyState, ApplyStateParseError, EffectiveAccessConfig, EffectiveGuestConfig,
-    EffectiveSetting, GuestAccessConfigPatch, GuestAccessConfigV1, GuestConfigPatch,
-    GuestConfigSource, GuestConfigSourceParseError, GuestConfigV1, ObservedAccessConfig,
-    ObservedGuestConfig, ObservedSetting, PrivilegeElevation, PrivilegeElevationParseError,
-    SettingPatch, resolve_guest_config,
+    ApplyState, ApplyStateParseError, DEFAULT_ESCALATION_TIMEOUT_SECS, EffectiveAccessConfig,
+    EffectiveGuestConfig, EffectiveSetting, EscalationTimeout, GuestAccessConfigPatch,
+    GuestAccessConfigV1, GuestConfigPatch, GuestConfigSource, GuestConfigSourceParseError,
+    GuestConfigV1, MAX_ESCALATION_TIMEOUT_SECS, ObservedAccessConfig, ObservedGuestConfig,
+    ObservedSetting, PrivilegeElevation, PrivilegeElevationParseError, SettingPatch,
+    resolve_guest_config, resolve_guest_config_at,
 };
 pub use registry::{
     AdmissionOutcome, GuestConfigAdmissionError, GuestConfigEnvironment, GuestConfigSupport,

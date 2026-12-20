@@ -23,6 +23,7 @@ space_rust_library(
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:thiserror-2.0.20",
+        "@crates//:time-0.3.55",
     ],
 )
 
@@ -51,5 +52,6 @@ space_rust_test(
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:thiserror-2.0.20",
+        "@crates//:time-0.3.55",
     ],
 )

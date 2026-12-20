@@ -77,8 +77,9 @@ pub(crate) async fn apply_guest_config_to_spaced(
 ) -> GuestConfigApplyOutcome {
     // Match the control-plane platform default (`Enabled` until the image
     // default flip) if an older control plane sends an empty `GuestConfigV1`.
+    // Expired time-bound grants immediately evaluate to `Disabled`.
     let privilege_elevation = config
-        .privilege_elevation()
+        .effective_privilege_elevation_now()
         .unwrap_or(PrivilegeElevation::Enabled);
 
     let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
@@ -216,5 +217,86 @@ pub(crate) async fn apply_persisted_guest_config_if_present(
             outcome.error.as_deref(),
             outcome.service_generation.as_deref(),
         );
+    }
+}
+
+/// Scan locally running sandboxes in SQLite and revoke any expired time-bound
+/// guest-config escalations directly in `spaced`. Keeps local/desktop mode
+/// self-contained and cloud worker nodes fail-safe during control-plane
+/// partitions.
+pub(crate) async fn enforce_expired_guest_configs_once(db: &db::SharedConnection) {
+    let candidates = {
+        let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) else {
+            return;
+        };
+        match db::guest_config::list_running_guest_configs(&conn) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::debug!(%error, "failed to list running guest configs for expiry check");
+                return;
+            }
+        }
+    };
+
+    for (sandbox_id, state) in candidates {
+        let Some(config_json) = state.config_json.as_deref() else {
+            continue;
+        };
+        let Ok(mut config) = serde_json::from_str::<GuestConfigV1>(config_json) else {
+            continue;
+        };
+        if !config.revoke_expired_escalations_now() {
+            continue;
+        }
+
+        let _apply_guard = lock_sandbox_guest_config(&sandbox_id).await;
+        // Re-check SQLite under the per-sandbox lock so we never clobber a
+        // newer generation pushed concurrently by the control plane.
+        let fresh = {
+            let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) else {
+                continue;
+            };
+            match db::guest_config::get_guest_config(&conn, &sandbox_id) {
+                Ok(Some(fresh)) if fresh.generation == state.generation => fresh,
+                _ => continue,
+            }
+        };
+        let Some(fresh_json) = fresh.config_json.as_deref() else {
+            continue;
+        };
+        let Ok(mut fresh_config) = serde_json::from_str::<GuestConfigV1>(fresh_json) else {
+            continue;
+        };
+        if !fresh_config.revoke_expired_escalations_now() {
+            continue;
+        }
+
+        let outcome =
+            apply_guest_config_to_spaced(&sandbox_id, &fresh_config, fresh.generation).await;
+        if outcome.apply_state == ApplyState::Applied {
+            if let Ok(updated_json) = serde_json::to_string(&fresh_config)
+                && let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db)
+            {
+                let _ = db::guest_config::update_guest_config_json_for_generation(
+                    &conn,
+                    &sandbox_id,
+                    fresh.generation,
+                    &updated_json,
+                );
+            }
+            tracing::info!(
+                sandbox_id,
+                generation = fresh.generation,
+                "revoked expired guest_config escalation locally in spaced"
+            );
+        } else {
+            tracing::warn!(
+                sandbox_id,
+                generation = fresh.generation,
+                state = outcome.apply_state.as_str(),
+                error = outcome.error.as_deref().unwrap_or("unknown"),
+                "failed to revoke expired guest_config escalation locally; will retry"
+            );
+        }
     }
 }

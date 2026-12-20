@@ -181,7 +181,7 @@ impl SandboxController {
             .ok_or_else(|| ControllerError::not_found("sandbox not found"))?;
 
         let mut next_override = existing.sandbox_override.clone().unwrap_or_default();
-        next_override.apply_patch(patch);
+        next_override.apply_patch_at(patch, time::OffsetDateTime::now_utc());
 
         let capabilities = existing
             .guest_capabilities

@@ -15,6 +15,7 @@ pplx-space-execution-spec = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
+time = { workspace = true, features = ["serde-human-readable"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }

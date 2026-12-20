@@ -280,6 +280,7 @@ pub mod pinned_local_only;
 pub mod placement_gate;
 pub mod pod_less_giveup;
 pub mod pod_tracking;
+pub mod policy_escalation;
 pub mod port_exposures;
 pub mod published_quarantine_candidates;
 pub mod quarantine;
