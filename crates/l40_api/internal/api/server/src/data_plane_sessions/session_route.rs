@@ -52,12 +52,8 @@ pub(crate) async fn resolve_session_route(
             row.sandbox_active_node_id.is_none() || resolve_backend_endpoint(&row).is_none();
         let org_id = row.org_id;
         let activity = waiting_activity(&row.kind, row.backend_process_id.as_deref());
-        // Only an active, unexpired session may cause a recovery, whatever
-        // authorized this resolve: an internal refresh carries no attach
-        // token for a revoked session to fail on.
         let started_without_node = row.sandbox_lifecycle == SandboxLifecycle::Started
             && row.sandbox_active_node_id.is_none();
-        let session_active = validate_ingress_session(&row).is_ok();
         let not_ready = |reason: SessionRouteNotReadyReason| {
             move |error: Status| {
                 pplx_space_sandbox_grpc::mark_session_route_not_ready(error, sandbox_id, reason)
@@ -254,6 +250,16 @@ pub(crate) async fn resolve_session_route(
                     // and the wake policy; the route keeps polling either
                     // way.
                     if let (Some(requests), Some(owner)) = (started_recovery, activation) {
+                        // Only an active, unexpired session may cause a
+                        // recovery, whatever authorized this resolve: an
+                        // internal refresh carries no attach token for a
+                        // revoked session to fail on. The session is read
+                        // again because the route wait above may have
+                        // outlasted its expiry or a revocation.
+                        let session_active =
+                            fetch_route_row(db, &session_id, protocol_session_id.as_deref())
+                                .await
+                                .is_ok_and(|row| validate_ingress_session(&row).is_ok());
                         if session_active {
                             requests
                                 .request(

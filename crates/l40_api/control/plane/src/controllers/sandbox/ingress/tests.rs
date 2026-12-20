@@ -775,6 +775,12 @@ async fn session_route_started_recovery_runs_once_per_sandbox() {
         .unwrap();
     tokio::task::yield_now().await;
     assert_eq!(backend.recoveries_asked.lock().unwrap().len(), 2);
+    // Free the slot so only the settling decline can route the next request
+    // to the implicit wake.
+    backend.recovery_release.notify_one();
+    tasks.close();
+    tasks.wait().await;
+    tasks.reopen();
 
     *backend.eligibility.lock().unwrap() =
         started_recovery::Eligibility::Declined(StartedRecoveryDeclineReason::Settling);
@@ -783,8 +789,14 @@ async fn session_route_started_recovery_runs_once_per_sandbox() {
         .queue_implicit_wake(other, ImplicitWakeActivity::Access, Duration::from_secs(1))
         .await
         .unwrap();
+    tokio::task::yield_now().await;
     assert_eq!(backend.wakes_asked.lock().unwrap().len(), 2);
-    backend.recovery_release.notify_one();
+    assert_eq!(
+        backend.recoveries_asked.lock().unwrap().len(),
+        2,
+        "a settling row starts no recovery"
+    );
+    assert!(!recoveries.running(other));
 }
 
 /// A row whose placement time was never recorded has stood still long
