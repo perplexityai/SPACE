@@ -282,7 +282,7 @@ function formatOperationTarget(op: AdminOperationRecord): { label: string; href:
   }
   if (targetId && targetType === 'node') {
     return {
-      label: targetId.length > 14 ? `${targetId.slice(0, 12)}...` : targetId,
+      label: targetId,
       href: `/dashboard/nodes/${encodeURIComponent(targetId)}`,
     };
   }
@@ -292,13 +292,30 @@ function formatOperationTarget(op: AdminOperationRecord): { label: string; href:
   if (targetId && (targetType === 'org' || targetType === 'organization')) {
     return { label: targetId, href: `/dashboard/orgs/${encodeURIComponent(targetId)}` };
   }
-  if (targetId) {
-    return {
-      label: targetId.length > 20 ? `${targetId.slice(0, 18)}...` : targetId,
-      href: null,
-    };
-  }
-  return { label: op.id.slice(0, 16), href: null };
+  return { label: targetId || op.id, href: null };
+}
+
+function QueueLabel({ label, href, id, node = false }: { label: string; href: string | null; id?: string; node?: boolean }) {
+  const full = id && id !== label ? `${label} (${id})` : label;
+  const identifier = id && id !== label ? id.replace(/^sbx_/, '').slice(0, 8) : null;
+  const short = node ? label.replace(/\.ec2\.internal$/, '') : label;
+  const text = short.length > 8 ? (
+    <><span>{short.slice(0, -8)}</span><span>{short.slice(-8)}</span></>
+  ) : short;
+  return (
+    <div className="space-queue-label space-mono">
+      {href && (
+        <Tooltip title={full} trigger={['hover', 'focus']}>
+          <Link href={href} aria-label={full}>{text}</Link>
+        </Tooltip>
+      )}
+      <Tooltip title={full} trigger={href ? 'click' : ['click', 'focus']}>
+        <button type="button" aria-label={`${identifier ? identifier + ': ' : ''}Show full identifier: ${full}`}>
+          {href ? (identifier || '…') : text}
+        </button>
+      </Tooltip>
+    </div>
+  );
 }
 
 function extractOperationDetail(op: AdminOperationRecord): string {
@@ -908,10 +925,13 @@ export default function DashboardOverviewPage() {
     const remainingSlots = Math.max(0, maxRows - failedSlice.length);
     const displayedOps = [...failedSlice, ...inFlight.slice(0, remainingSlots)];
 
+    const faultLabel = failedOnlyCount && expiredOnlyCount
+      ? 'failed or expired'
+      : expiredOnlyCount ? 'expired' : 'failed';
     const kpiValue = !hasSuccess
       ? '-'
       : hasFailures
-        ? `${formatOpCount(failedCount, failedOverflow)}${faultsIncomplete && !failedOverflow ? '+' : ''} failed`
+        ? `${formatOpCount(failedCount, failedOverflow)}${faultsIncomplete && !failedOverflow ? '+' : ''} ${faultLabel}`
         : faultsIncomplete || !runningAvailable
           ? 'Partial'
           : `${formatOpCount(runningCount, runningOverflow)} running`;
@@ -1016,7 +1036,7 @@ export default function DashboardOverviewPage() {
   const nodeNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const node of nodes.data) {
-      map.set(node.id, node.name?.trim() || node.k8s_node_name?.trim() || node.id.slice(0, 12));
+      map.set(node.id, node.name?.trim() || node.k8s_node_name?.trim() || node.id);
     }
     return map;
   }, [nodes.data]);
@@ -1073,6 +1093,17 @@ export default function DashboardOverviewPage() {
         ? 'warning'
         : 'positive';
 
+  function watchlistSubtitle() {
+    if (!nodesHasSuccess) return nodes.error ? 'Fleet data unavailable.' : 'Loading fleet nodes...';
+    if (nodesStale) return 'Showing the previous node inventory.';
+    if (!fleetMetrics.totalNodes) return 'No fleet nodes to monitor.';
+    const count = fleetMetrics.degradedCount;
+    if (count) return `${count} node${count === 1 ? '' : 's'} degraded, draining, stale, or cordoned.`;
+    return fleetMetrics.occupancyStatus === 'unavailable'
+      ? 'All nodes healthy; showing sample worker nodes.'
+      : 'All nodes healthy; showing highest-occupancy workers.';
+  }
+
   const anyFeedError = Boolean(
     attention.error ||
       nodes.error ||
@@ -1084,19 +1115,19 @@ export default function DashboardOverviewPage() {
   );
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+    <div className="space-overview">
       <PageHeader
-        title="Control Tower"
+        title="Overview"
         subtitle="Live cluster health, failing sandboxes, node watchlist, and control-plane operations."
         actions={
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {updatedAt !== null ? (
-              <span style={{ fontSize: 12, color: anyFeedError ? 'var(--warning-fg)' : 'var(--fg-tertiary)' }}>
+              <span style={{ fontSize: 'var(--type-caption)', color: anyFeedError ? 'var(--warning-fg)' : 'var(--fg-tertiary)' }}>
                 Updated {formatRelativeTime(new Date(updatedAt).toISOString(), nowMs)}
                 {anyFeedError ? ' · some feeds stale' : ''}
               </span>
             ) : !refreshing && anyFeedError ? (
-              <span style={{ fontSize: 12, color: 'var(--negative-fg)' }}>Refresh failed</span>
+              <span style={{ fontSize: 'var(--type-caption)', color: 'var(--negative-fg)' }}>Refresh failed</span>
             ) : null}
             <Button
               icon={<IconRefresh size={14} stroke={1.75} />}
@@ -1188,7 +1219,7 @@ export default function DashboardOverviewPage() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 4,
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
                 color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
@@ -1201,18 +1232,18 @@ export default function DashboardOverviewPage() {
           noPadding
         >
           {attention.error && !attentionMetrics.hasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>{attention.error}</div>
+            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 'var(--type-compact)' }}>{attention.error}</div>
           ) : !attentionMetrics.hasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading failed sandboxes...</div>
+            <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 'var(--type-compact)' }}>Loading failed sandboxes...</div>
           ) : (
             <>
               {attentionMetrics.isStale && (
-                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 'var(--type-caption)', borderBottom: '1px solid var(--border-soft)' }}>
                   Showing stale data — refresh failed: {attention.error}
                 </div>
               )}
               {attentionMetrics.topSandboxes.length === 0 ? (
-                <div style={{ padding: 20, color: 'var(--fg-secondary)', fontSize: 13 }}>
+                <div style={{ padding: 20, color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>
                   {attentionMetrics.isSampled
                     ? 'No failed or quarantined sandboxes in the newest 25 sampled sandboxes; older failures may exist.'
                     : 'No failed or quarantined sandboxes across the cluster.'}
@@ -1222,9 +1253,9 @@ export default function DashboardOverviewPage() {
                   (sbx) => attention.data.mode === 'paged' && !isFailedOrQuarantinedSandbox(sbx),
                 );
                 return (
-                <div style={{ overflowX: 'auto' }}>
+                <div className="space-overview-queue">
                   <table
-                    className="space-compact-table"
+                    className="space-compact-table space-attention-queue"
                     style={{
                       width: '100%',
                       minWidth: hasStoredMismatch ? 510 : 440,
@@ -1233,10 +1264,10 @@ export default function DashboardOverviewPage() {
                     }}
                   >
                     <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                         <th style={{ padding: '10px 14px', fontWeight: 500 }}>Sandbox &amp; reason</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500, width: hasStoredMismatch ? 188 : 112 }}>State</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 110 }}>Node</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 148 }}>Node</th>
                         <th style={{ padding: '10px 14px', fontWeight: 500, width: 64, textAlign: 'right' }}>Age</th>
                       </tr>
                     </thead>
@@ -1248,51 +1279,15 @@ export default function DashboardOverviewPage() {
                           attention.data.mode === 'paged' && !isFailedOrQuarantinedSandbox(sbx);
                         const activeNodeId = sbx.active_node_id ?? sbx.active_node?.id ?? null;
                         const nodeLabel = activeNodeId
-                          ? (sbx.active_node?.name?.trim() || nodeNameById.get(activeNodeId) || activeNodeId.slice(0, 12))
+                          ? (sbx.active_node?.name?.trim() || nodeNameById.get(activeNodeId) || activeNodeId)
                           : null;
-                        const shortNode = nodeLabel ? nodeLabel.replace(/\.ec2\.internal$/, '') : null;
                         return (
-                          <tr key={sbx.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
+                          <tr key={sbx.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-compact)' }}>
                             <td data-label="Sandbox" style={{ padding: '9px 14px', overflow: 'hidden' }}>
-                              <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}>
-                                <Tooltip title={sbx.name ? `${sbx.name} (${publicId})` : publicId}>
-                                  <Link
-                                    href={`/dashboard/sandboxes/${encodeURIComponent(publicId)}`}
-                                    className="space-mono"
-                                    style={{
-                                      color: 'var(--fg-primary)',
-                                      textDecoration: 'none',
-                                      fontWeight: 500,
-                                      minWidth: 0,
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                    }}
-                                  >
-                                    {sbx.name || publicId}
-                                  </Link>
-                                </Tooltip>
-                                {sbx.name && (
-                                  <span className="space-mono" style={{ fontSize: 11, color: 'var(--fg-tertiary)', flexShrink: 0, whiteSpace: 'nowrap' }}>
-                                    {publicId.slice(-8)}
-                                  </span>
-                                )}
-                              </div>
+                              <QueueLabel label={sbx.name || publicId} id={publicId}
+                                href={`/dashboard/sandboxes/${encodeURIComponent(publicId)}`} />
                               {sbx.failure_reason && (
-                                <Tooltip title={sbx.failure_reason}>
-                                  <div
-                                    style={{
-                                      fontSize: 11.5,
-                                      color: 'var(--negative-fg)',
-                                      overflow: 'hidden',
-                                      textOverflow: 'ellipsis',
-                                      whiteSpace: 'nowrap',
-                                      marginTop: 2,
-                                    }}
-                                  >
-                                    {sbx.failure_reason}
-                                  </div>
-                                </Tooltip>
+                                <div className="space-queue-reason">{sbx.failure_reason}</div>
                               )}
                             </td>
                             <td data-label="State" style={{ padding: '9px 10px', overflow: 'hidden', whiteSpace: 'nowrap' }}>
@@ -1302,7 +1297,7 @@ export default function DashboardOverviewPage() {
                                     <StatusPill tone="warning">stored failed/quarantined</StatusPill>
                                     <span
                                       style={{
-                                        fontSize: 11,
+                                        fontSize: 'var(--type-caption)',
                                         color: 'var(--fg-tertiary)',
                                         maxWidth: '100%',
                                         overflow: 'hidden',
@@ -1320,20 +1315,13 @@ export default function DashboardOverviewPage() {
                             </td>
                             <td data-label="Node" style={{ padding: '9px 10px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                               {activeNodeId ? (
-                                <Tooltip title={nodeLabel ?? activeNodeId}>
-                                  <Link
-                                    href={`/dashboard/nodes/${encodeURIComponent(activeNodeId)}`}
-                                    className="space-mono"
-                                    style={{ color: 'var(--fg-secondary)', textDecoration: 'none', fontSize: 12 }}
-                                  >
-                                    {shortNode}
-                                  </Link>
-                                </Tooltip>
+                                <QueueLabel node label={nodeLabel ?? activeNodeId}
+                                  href={`/dashboard/nodes/${encodeURIComponent(activeNodeId)}`} />
                               ) : (
                                 <span style={{ color: 'var(--fg-tertiary)' }}>unassigned</span>
                               )}
                             </td>
-                            <td data-label="Age" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                            <td data-label="Age" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 'var(--type-caption)' }}>
                               {formatRelativeTime(sbx.updated_at || sbx.created_at, nowMs)}
                             </td>
                           </tr>
@@ -1350,15 +1338,7 @@ export default function DashboardOverviewPage() {
 
         <SectionPanel
           title="Node Watchlist"
-          subtitle={
-            !nodesHasSuccess
-              ? 'Loading fleet nodes...'
-              : fleetMetrics.degradedCount > 0
-                ? `${fleetMetrics.degradedCount} node${fleetMetrics.degradedCount === 1 ? '' : 's'} degraded, draining, stale, or cordoned.`
-                : fleetMetrics.occupancyStatus === 'unavailable'
-                  ? 'All nodes healthy; showing sample worker nodes.'
-                  : 'All nodes healthy; showing highest-occupancy workers.'
-          }
+          subtitle={watchlistSubtitle()}
           extra={
             <Link
               href="/dashboard/nodes"
@@ -1366,7 +1346,7 @@ export default function DashboardOverviewPage() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 4,
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
                 color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
@@ -1379,45 +1359,40 @@ export default function DashboardOverviewPage() {
           noPadding
         >
           {nodes.error && !nodesHasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>{nodes.error}</div>
+            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 'var(--type-compact)' }}>{nodes.error}</div>
           ) : !nodesHasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading fleet nodes...</div>
+            <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 'var(--type-compact)' }}>Loading fleet nodes...</div>
           ) : (
             <>
               {nodesStale && (
-                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 'var(--type-caption)', borderBottom: '1px solid var(--border-soft)' }}>
                   Showing stale data — refresh failed: {nodes.error}
                 </div>
               )}
               {fleetMetrics.displayedNodes.length === 0 ? (
-                <div style={{ padding: 20, color: 'var(--fg-secondary)', fontSize: 13 }}>No nodes registered in this cluster.</div>
+                <div style={{ padding: 20, color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>No nodes registered in this cluster.</div>
               ) : (
-                <div style={{ overflowX: 'auto' }}>
-                  <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <div className="space-overview-queue">
+                  <table className="space-compact-table space-fleet-queue" style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
                     <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                         <th style={{ padding: '10px 14px', fontWeight: 500 }}>Node</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500 }}>Health</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500, textAlign: 'right' }}>Active</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500, textAlign: 'right' }}>Snapshots</th>
-                        <th style={{ padding: '10px 14px', fontWeight: 500, textAlign: 'right' }}>Seen</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 122 }}>Health</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 60, textAlign: 'right' }}>Active</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 84, textAlign: 'right' }}>Snapshots</th>
+                        <th style={{ padding: '10px 14px', fontWeight: 500, width: 72, textAlign: 'right' }}>Seen</th>
                       </tr>
                     </thead>
                     <tbody>
                       {fleetMetrics.displayedNodes.map(({ node, health }) => {
-                        const displayName = node.name?.trim() || node.k8s_node_name?.trim() || node.id.slice(0, 12);
+                        const displayName = nodeNameById.get(node.id) ?? node.id;
                         const quarantinedSlots = node.network_slots?.quarantined ?? 0;
                         return (
-                          <tr key={node.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
+                          <tr key={node.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-compact)' }}>
                             <td data-label="Node" style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
-                              <Link
-                                href={`/dashboard/nodes/${encodeURIComponent(node.id)}`}
-                                className="space-mono"
-                                style={{ color: 'var(--fg-primary)', textDecoration: 'none', fontWeight: 500 }}
-                              >
-                                {displayName}
-                              </Link>
-                              <div style={{ fontSize: 11, color: 'var(--fg-tertiary)' }}>
+                              <QueueLabel node label={displayName} id={node.id}
+                                href={`/dashboard/nodes/${encodeURIComponent(node.id)}`} />
+                              <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>
                                 {node.role || 'worker'}
                                 {node.node_group_id ? ` · ${node.node_group_id}` : ''}
                               </div>
@@ -1425,7 +1400,7 @@ export default function DashboardOverviewPage() {
                             <td data-label="Health" style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
                               <StatusPill tone={health.tone}>{health.label}</StatusPill>
                               {quarantinedSlots > 0 && health.category !== 'quarantined' && (
-                                <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--negative-fg)' }}>
+                                <span style={{ marginLeft: 6, fontSize: 'var(--type-caption)', color: 'var(--negative-fg)' }}>
                                   {quarantinedSlots} quarantined
                                 </span>
                               )}
@@ -1464,7 +1439,7 @@ export default function DashboardOverviewPage() {
                                 return snaps;
                               })()}
                             </td>
-                            <td data-label="Seen" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                            <td data-label="Seen" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 'var(--type-caption)' }}>
                               {(node.role ?? '').toLowerCase() === 'cluster'
                                 ? '-'
                                 : formatRelativeTime(node.status?.observed_at || node.last_heartbeat, nowMs)}
@@ -1493,7 +1468,7 @@ export default function DashboardOverviewPage() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 4,
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
                 color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
@@ -1506,15 +1481,15 @@ export default function DashboardOverviewPage() {
           noPadding
         >
           {operationMetrics.allFailedWithoutSuccess ? (
-            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>
+            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 'var(--type-compact)' }}>
               {operationMetrics.firstError ?? 'Failed to load operations'}
             </div>
           ) : !operationMetrics.hasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading operations...</div>
+            <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 'var(--type-compact)' }}>Loading operations...</div>
           ) : (
             <>
               {operationMetrics.staleStates.length > 0 || operationMetrics.unavailableStates.length > 0 ? (
-                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 'var(--type-caption)', borderBottom: '1px solid var(--border-soft)' }}>
                   {[
                     operationMetrics.staleStates.length > 0
                       ? `Showing retained stale data for: ${operationMetrics.staleStates.join(', ')}`
@@ -1527,12 +1502,12 @@ export default function DashboardOverviewPage() {
                     .join(' · ')}. Click Refresh to retry.
                 </div>
               ) : operationMetrics.pendingStates.length > 0 ? (
-                <div style={{ padding: '10px 14px', color: 'var(--fg-tertiary)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--fg-tertiary)', fontSize: 'var(--type-caption)', borderBottom: '1px solid var(--border-soft)' }}>
                   Loading remaining operation states ({operationMetrics.pendingStates.join(', ')})...
                 </div>
               ) : null}
               {operationMetrics.displayedOps.length === 0 ? (
-                <div style={{ padding: 20, color: 'var(--fg-secondary)', fontSize: 13 }}>
+                <div style={{ padding: 20, color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>
                   {operationMetrics.unavailableStates.length > 0
                     ? `No operations in loaded states; ${operationMetrics.unavailableStates.join(', ')} could not be loaded.`
                     : operationMetrics.pendingStates.length > 0
@@ -1540,15 +1515,15 @@ export default function DashboardOverviewPage() {
                       : 'No failed, expired, running, or queued operations.'}
                 </div>
               ) : (
-                <div style={{ overflowX: 'auto' }}>
-                  <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <div className="space-overview-queue">
+                  <table className="space-compact-table space-operations-queue" style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
                     <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
-                        <th style={{ padding: '10px 14px', fontWeight: 500 }}>Kind</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500 }}>State</th>
-                        <th style={{ padding: '10px 10px', fontWeight: 500 }}>Target</th>
+                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                        <th style={{ padding: '10px 14px', fontWeight: 500, width: "24%" }}>Kind</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 105 }}>State</th>
+                        <th style={{ padding: '10px 10px', fontWeight: 500, width: 148 }}>Target</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500 }}>Detail</th>
-                        <th style={{ padding: '10px 14px', fontWeight: 500, textAlign: 'right' }}>Created</th>
+                        <th style={{ padding: '10px 14px', fontWeight: 500, width: 76, textAlign: 'right' }}>Created</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1557,13 +1532,13 @@ export default function DashboardOverviewPage() {
                         const target = formatOperationTarget(op);
                         const detail = extractOperationDetail(op);
                         return (
-                          <tr key={op.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
+                          <tr key={op.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-compact)' }}>
                             <td data-label="Kind" style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
                               <Link
                                 href={`/dashboard/operations?op=${encodeURIComponent(op.id)}`}
                                 style={{ color: 'var(--fg-primary)', textDecoration: 'none', fontWeight: 500 }}
                               >
-                                {op.kind}
+                                <Tooltip title={op.kind}><span>{op.kind}</span></Tooltip>
                               </Link>
                             </td>
                             <td data-label="State" style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
@@ -1572,19 +1547,7 @@ export default function DashboardOverviewPage() {
                               </StatusPill>
                             </td>
                             <td data-label="Target" style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
-                              {target.href ? (
-                                <Link
-                                  href={target.href}
-                                  className="space-mono"
-                                  style={{ color: 'var(--fg-secondary)', textDecoration: 'none', fontSize: 12 }}
-                                >
-                                  {target.label}
-                                </Link>
-                              ) : (
-                                <span className="space-mono" style={{ color: 'var(--fg-tertiary)', fontSize: 12 }}>
-                                  {target.label}
-                                </span>
-                              )}
+                              <QueueLabel label={target.label} href={target.href} />
                             </td>
                             <td data-label="Detail" style={{ padding: '9px 10px', maxWidth: 260 }}>
                               <Tooltip title={detail !== '-' ? detail : undefined}>
@@ -1595,14 +1558,14 @@ export default function DashboardOverviewPage() {
                                     textOverflow: 'ellipsis',
                                     whiteSpace: 'nowrap',
                                     color: op.state === 'failed' || op.state === 'expired' ? 'var(--negative-fg)' : 'var(--fg-secondary)',
-                                    fontSize: 12,
+                                    fontSize: 'var(--type-caption)',
                                   }}
                                 >
                                   {detail}
                                 </span>
                               </Tooltip>
                             </td>
-                            <td data-label="Created" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                            <td data-label="Created" style={{ padding: '9px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 'var(--type-caption)' }}>
                               {formatRelativeTime(op.created_at, nowMs)}
                             </td>
                           </tr>
@@ -1638,7 +1601,7 @@ export default function DashboardOverviewPage() {
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 4,
-                fontSize: 12.5,
+                fontSize: 'var(--type-compact)',
                 color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
@@ -1650,23 +1613,23 @@ export default function DashboardOverviewPage() {
           }
         >
           {warmPoolPolicies.error && (
-            <div style={{ color: 'var(--negative-fg)', fontSize: 12.5, marginBottom: 10 }}>
+            <div style={{ color: 'var(--negative-fg)', fontSize: 'var(--type-compact)', marginBottom: 10 }}>
               {warmPoolPolicies.error}
             </div>
           )}
           {warmPools.error && warmPools.lastSuccessAt === null ? (
-            <div style={{ color: 'var(--negative-fg)', fontSize: 13 }}>{warmPools.error}</div>
+            <div style={{ color: 'var(--negative-fg)', fontSize: 'var(--type-compact)' }}>{warmPools.error}</div>
           ) : warmPools.lastSuccessAt === null ? (
-            <div style={{ color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading warm pools...</div>
+            <div style={{ color: 'var(--fg-tertiary)', fontSize: 'var(--type-compact)' }}>Loading warm pools...</div>
           ) : (
             <>
               {warmPools.error && (
-                <div style={{ color: 'var(--warning-fg)', fontSize: 12, marginBottom: 10 }}>
+                <div style={{ color: 'var(--warning-fg)', fontSize: 'var(--type-caption)', marginBottom: 10 }}>
                   Showing stale warm pools — refresh failed: {warmPools.error}
                 </div>
               )}
               {warmPoolMetrics.enabledPoolsCount === 0 ? (
-                <div style={{ color: 'var(--fg-secondary)', fontSize: 13 }}>
+                <div style={{ color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>
                   No enabled warm pools configured (
                   {!warmPoolPolicies.loaded
                     ? 'policies loading'
@@ -1686,7 +1649,7 @@ export default function DashboardOverviewPage() {
                         ? `${warmPoolMetrics.totalDeficit} slot deficit`
                         : 'All targets met'}
                     </StatusPill>
-                    <span style={{ fontSize: 12, color: 'var(--fg-tertiary)' }}>
+                    <span style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>
                       {warmPoolMetrics.warmingSlots} warming
                     </span>
                   </div>
@@ -1704,7 +1667,7 @@ export default function DashboardOverviewPage() {
                             padding: '8px 10px',
                             borderRadius: 'var(--radius-sm)',
                             background: 'var(--bg-subtle)',
-                            fontSize: 12.5,
+                            fontSize: 'var(--type-compact)',
                           }}
                         >
                           <div style={{ minWidth: 0 }}>
@@ -1719,7 +1682,7 @@ export default function DashboardOverviewPage() {
                             >
                               {pool.template_name}
                             </div>
-                            <div style={{ fontSize: 11.5, color: 'var(--fg-tertiary)' }}>
+                            <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>
                               {pool.vcpu} vCPU · {pool.memory_mib} MiB · {pool.warming_slots} warming
                             </div>
                           </div>
@@ -1727,13 +1690,13 @@ export default function DashboardOverviewPage() {
                             <div style={{ fontWeight: 600, color: 'var(--warning-fg)' }}>
                               {pool.ready_slots} / {pool.target_ready_slots}
                             </div>
-                            <div style={{ fontSize: 11, color: 'var(--fg-tertiary)' }}>-{deficit} ready</div>
+                            <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>-{deficit} ready</div>
                           </div>
                         </div>
                       ))}
                     </div>
                   ) : (
-                    <div style={{ fontSize: 12.5, color: 'var(--fg-secondary)' }}>
+                    <div style={{ fontSize: 'var(--type-compact)', color: 'var(--fg-secondary)' }}>
                       All {warmPoolMetrics.enabledPoolsCount} active warm pools are at target ready capacity.
                     </div>
                   )}
@@ -1755,7 +1718,7 @@ export default function DashboardOverviewPage() {
               display: 'inline-flex',
               alignItems: 'center',
               gap: 4,
-              fontSize: 12.5,
+              fontSize: 'var(--type-compact)',
               color: 'var(--accent-strong)',
               textDecoration: 'none',
               fontWeight: 500,
@@ -1769,33 +1732,33 @@ export default function DashboardOverviewPage() {
         noPadding
       >
         {auditEvents.error && auditEvents.lastSuccessAt === null ? (
-          <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>{auditEvents.error}</div>
+          <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 'var(--type-compact)' }}>{auditEvents.error}</div>
         ) : auditEvents.lastSuccessAt === null ? (
-          <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading audit events...</div>
+          <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 'var(--type-compact)' }}>Loading audit events...</div>
         ) : (
           <>
             {auditEvents.error && (
-              <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
+              <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 'var(--type-caption)', borderBottom: '1px solid var(--border-soft)' }}>
                 Showing stale audit events — refresh failed: {auditEvents.error}
               </div>
             )}
             {auditEvents.data.length === 0 ? (
-              <div style={{ padding: 16, color: 'var(--fg-secondary)', fontSize: 13 }}>No recent control-plane audit events.</div>
+              <div style={{ padding: 16, color: 'var(--fg-secondary)', fontSize: 'var(--type-compact)' }}>No recent control-plane audit events.</div>
             ) : (
               <div style={{ overflowX: 'auto' }}>
-                <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <table className="space-compact-table" style={{ width: '100%', tableLayout: 'fixed', minWidth: 700, borderCollapse: 'collapse' }}>
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
-                      <th style={{ padding: '9px 14px', fontWeight: 500 }}>Method</th>
+                    <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                      <th style={{ padding: '9px 14px', fontWeight: 500, width: 105 }}>Method</th>
                       <th style={{ padding: '9px 10px', fontWeight: 500 }}>Endpoint</th>
-                      <th style={{ padding: '9px 10px', fontWeight: 500 }}>Actor</th>
-                      <th style={{ padding: '9px 10px', fontWeight: 500 }}>Status</th>
-                      <th style={{ padding: '9px 14px', fontWeight: 500, textAlign: 'right' }}>When</th>
+                      <th style={{ padding: '9px 10px', fontWeight: 500, width: "28%" }}>Actor</th>
+                      <th style={{ padding: '9px 10px', fontWeight: 500, width: 84 }}>Status</th>
+                      <th style={{ padding: '9px 14px', fontWeight: 500, width: 84, textAlign: 'right' }}>When</th>
                     </tr>
                   </thead>
                   <tbody>
                     {auditEvents.data.map((ev) => (
-                      <tr key={ev.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
+                      <tr key={ev.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 'var(--type-compact)' }}>
                         <td data-label="Method" style={{ padding: '8px 14px', whiteSpace: 'nowrap' }}>
                           <StatusPill tone={auditMethodTone(ev.method)}>{ev.method}</StatusPill>
                         </td>
@@ -1809,20 +1772,20 @@ export default function DashboardOverviewPage() {
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',
                                 color: 'var(--fg-primary)',
-                                fontSize: 12,
+                                fontSize: 'var(--type-caption)',
                               }}
                             >
                               {ev.path}
                             </span>
                           </Tooltip>
                         </td>
-                        <td data-label="Actor" style={{ padding: '8px 10px', whiteSpace: 'nowrap', color: 'var(--fg-secondary)', fontSize: 12 }}>
-                          {ev.actor_email || ev.actor_user_id || '-'}
+                        <td data-label="Actor" style={{ padding: '8px 10px', whiteSpace: 'nowrap', color: 'var(--fg-secondary)', fontSize: 'var(--type-caption)' }}>
+                          <Tooltip title={ev.actor_email || ev.actor_user_id}><span>{ev.actor_email || ev.actor_user_id || '-'}</span></Tooltip>
                         </td>
                         <td data-label="Status" style={{ padding: '8px 10px', whiteSpace: 'nowrap' }}>
                           <StatusPill tone={ev.success ? 'positive' : 'negative'}>{ev.status_code}</StatusPill>
                         </td>
-                        <td data-label="When" style={{ padding: '8px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 12 }}>
+                        <td data-label="When" style={{ padding: '8px 14px', textAlign: 'right', whiteSpace: 'nowrap', color: 'var(--fg-tertiary)', fontSize: 'var(--type-caption)' }}>
                           {formatRelativeTime(ev.created_at, nowMs)}
                         </td>
                       </tr>

@@ -47,6 +47,7 @@ space_vite_build(
         "//ui/src",
         "//ui/src:globals_css",
         "//ui/src/app/dashboard/nodes:node_css",
+        "//ui/src/app/dashboard/rate-limits:rates_css",
         "//ui/src/app/dashboard/sandboxes:inventory_css",
         "//ui/src/app/dashboard/templates:comparison_css",
     ] + glob(

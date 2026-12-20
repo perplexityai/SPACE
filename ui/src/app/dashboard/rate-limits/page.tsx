@@ -1,30 +1,51 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Alert, App, Button, Flex, Input, Modal, Space, Table, Tooltip, Typography, theme,
 } from 'antd';
 import {
-  IconArrowBackUp, IconArrowRight, IconCode, IconMinus, IconPlus, IconRefresh, IconSearch,
+  IconArrowBackUp, IconCode, IconMinus, IconPlus, IconRefresh, IconSearch,
 } from '@tabler/icons-react';
 
-import { PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
+import { PageHeader, SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import {
   type Limits, type StoredLimits, MIN_RPS, limitChanges, limitsDocument, limitsUpdate,
   loadLimits, publicRoutes, repairError, requestGenerations, validRate,
 } from '@/lib/rate-limits';
+import styles from './rates.module.css';
 
 const { Text } = Typography;
 const endpoint = '/v1/rate-limits';
+
+function revealRoute(control: HTMLElement) {
+  const row = control.closest<HTMLElement>('tr, .space-mobile-row');
+  if (!row?.closest(`.${styles.routes}`)) return;
+  // The visual viewport can be shorter than the layout viewport while typing.
+  const padding = getComputedStyle(document.documentElement);
+  const viewport = window.visualViewport;
+  const top = Math.max(viewport?.offsetTop ?? 0, parseFloat(padding.scrollPaddingTop) || 0);
+  const bottom = Math.min(
+    (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight),
+    window.innerHeight - (parseFloat(padding.scrollPaddingBottom) || 0),
+  );
+  const rect = (row.offsetHeight <= bottom - top ? row : control).getBoundingClientRect();
+  if (rect.top < top) window.scrollBy(0, rect.top - top);
+  else if (rect.bottom > bottom) window.scrollBy(0, rect.bottom - bottom);
+}
 
 function RouteName({ route }: { route: string }) {
   if (route === 'default') return <Text strong>Default per route</Text>;
   const at = route.indexOf(' ');
   if (at < 1) return <code>{route}</code>;
   return (
-    <Flex align="center" gap={12}>
+    <Flex align="center" gap={12} className="space-route-name">
       <Text code style={{ minWidth: 60 }}>{route.slice(0, at)}</Text>
-      <code style={{ overflowWrap: 'anywhere' }}>{route.slice(at + 1)}</code>
+      <code style={{ overflowWrap: 'anywhere' }}>
+        {route.slice(at + 1).split(/(?=\/)/).map((segment, index) => (
+          <span key={index}><wbr />{segment}</span>
+        ))}
+      </code>
     </Flex>
   );
 }
@@ -36,7 +57,7 @@ function RateField({ route, value, onEdit, disabled }: {
   const step = (delta: number) => onEdit(String(Math.max(MIN_RPS, Number(value) + delta)));
   return (
     <Flex vertical gap={4}>
-      <Space.Compact style={{ width: 158 }}>
+      <Space.Compact className={styles.stepper} style={{ width: 158 }}>
         <Button aria-label={`Decrease ${route}`} icon={<IconMinus size={14} stroke={1.75} />}
           disabled={disabled || !valid || Number(value) <= MIN_RPS} onClick={() => step(-1)} />
         <Input aria-label={`RPS for ${route}`} inputMode="decimal" value={value}
@@ -74,6 +95,7 @@ export default function RateLimitsPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const generations = useRef(requestGenerations());
+  const footer = useRef<HTMLDivElement>(null);
 
   function accept(body: StoredLimits) {
     const next = loadLimits(body);
@@ -98,7 +120,9 @@ export default function RateLimitsPage() {
     adminApi.get<StoredLimits>(endpoint)
       .then(body => { if (current()) accept(body); })
       .catch((err: unknown) => {
-        if (current()) setError(err instanceof Error ? err.message : 'Failed to load rate limits');
+        if (!current()) return;
+        const reason = err instanceof Error ? err.message : 'Failed to load rate limits';
+        setError(loaded ? `${reason}. Showing previously loaded limits and any unsaved edits.` : reason);
       })
       .finally(() => { if (current()) setLoading(false); });
   }
@@ -112,11 +136,37 @@ export default function RateLimitsPage() {
   const busy = loading || saving;
   const stored = loaded?.stored;
   const repairing = loaded?.saved === null;
-  const problem = repairing ? repairError(replacement) : null;
+  const editing = !!stored && !repairing;
   const saved = loaded?.saved ?? new Map<string, string>();
   const changes = repairing ? [] : limitChanges(saved, draft);
-  const changed = new Set(changes);
   const dirty = repairing ? replacement !== stored?.limits : changes.length > 0;
+
+  // The footer wraps with the draft status, actions and viewport. Reserve its
+  // current height on the document scroller, not on the table's horizontal pane.
+  useLayoutEffect(() => {
+    const bar = footer.current;
+    if (!bar) return;
+    const root = document.documentElement;
+    const previous = root.style.scrollPaddingBottom;
+    const measure = () => {
+      const height = getComputedStyle(bar).position === 'sticky' ? bar.offsetHeight : 0;
+      root.style.scrollPaddingBottom = `${height + 8}px`;
+      if (document.activeElement instanceof HTMLElement) revealRoute(document.activeElement);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    window.addEventListener('resize', measure);
+    window.visualViewport?.addEventListener('resize', measure);
+    measure();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('resize', measure);
+      root.style.scrollPaddingBottom = previous;
+    };
+  }, [editing, dirty]);
+  const problem = repairing ? repairError(replacement) : null;
+  const changed = new Set(changes);
   const valid = repairing ? !problem && dirty : Array.from(draft.values()).every(validRate);
   const fallback = String(stored?.default_rps ?? 1000);
   const defaultRate = draft.get('default') ?? fallback;
@@ -201,6 +251,11 @@ export default function RateLimitsPage() {
   const undo = (key: string) => (
     <Button type="text" size="small" icon={<IconArrowBackUp size={14} stroke={1.75} aria-hidden />} disabled={busy} onClick={() => edit(key, saved.get(key))}>Undo</Button>
   );
+  const removeOverride = (key: string) => (
+    <Button size="small" type="text" disabled={busy} onClick={() => edit(key)}>
+      Remove override
+    </Button>
+  );
   const viewTabs: Array<'All routes' | 'Overrides' | 'Using default' | 'Pending'> = [
     'All routes',
     'Overrides',
@@ -208,10 +263,10 @@ export default function RateLimitsPage() {
     'Pending',
   ];
   return (
-    <div>
+    <div className={styles.editor}>
       <PageHeader
         title="Rate Limits"
-        subtitle="Requests per second (RPS) per public route, shared across the cluster"
+        subtitle="Each public route has a requests-per-second limit shared across the cluster."
         actions={
           <>
             {stored && !repairing && (
@@ -248,7 +303,8 @@ export default function RateLimitsPage() {
       />
 
       <Flex vertical gap={16}>
-        {error && <Alert type="error" showIcon title={error} />}
+        {error && <Alert type="error" showIcon title={error}
+          action={!stored && <Button size="small" loading={loading} onClick={load}>Retry</Button>} />}
 
         {repairing && (
           <SectionPanel title="Repair rate limits">
@@ -263,7 +319,7 @@ export default function RateLimitsPage() {
                   disabled={busy} value={replacement} onChange={event => setReplacement(event.target.value)} />
                 <Text id="repair-status" type={problem ? 'danger' : 'secondary'}>{problem ?? 'Saving rotates the API pods.'}</Text>
               </Flex>
-              <Flex justify="end" gap={12}>
+              <Flex justify="end" gap={12} wrap>
                 {dirty && <Button disabled={busy} onClick={() => setReplacement(stored?.limits ?? '')}>Discard changes</Button>}
                 <Button type="primary" disabled={!valid || busy} onClick={() => setDialog('review')}>Review repair</Button>
               </Flex>
@@ -276,10 +332,10 @@ export default function RateLimitsPage() {
             <SectionPanel>
               <Flex justify="space-between" align="center" gap={12} wrap>
                 <Flex vertical gap={2}>
-                  <Text strong style={{ fontSize: 15 }}>Default per route</Text>
-                  <Text type="secondary" style={{ fontSize: 13 }}>Applies to every route without an override.</Text>
+                  <Text strong style={{ fontSize: 'var(--type-section)' }}>Default per route</Text>
+                  <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>Applies to every route without an override.</Text>
                 </Flex>
-                <Flex align="center" gap={10} wrap>
+                <Flex className={styles.defaults} align="center" gap={10} wrap>
                   {changes.includes('default') && undo('default')}
                   {draft.has('default') && (
                     <Button type="text" size="small" disabled={busy} onClick={() => edit('default')}>
@@ -287,7 +343,7 @@ export default function RateLimitsPage() {
                     </Button>
                   )}
                   <RateField route="default" value={defaultRate} disabled={busy} onEdit={v => edit('default', v)} />
-                  <Text type="secondary" style={{ fontSize: 13 }}>RPS</Text>
+                  <Text type="secondary" style={{ fontSize: 'var(--type-compact)' }}>RPS</Text>
                 </Flex>
               </Flex>
             </SectionPanel>
@@ -298,13 +354,12 @@ export default function RateLimitsPage() {
             )}
 
             <div>
-              <div className="space-triage-tabs" role="tablist" aria-label="Filter rate limit routes">
+              <div className="space-triage-tabs" role="group" aria-label="Filter rate limit routes">
                 {viewTabs.map((tab) => (
                   <button
                     key={tab}
                     type="button"
-                    role="tab"
-                    aria-selected={filter === tab}
+                    aria-pressed={filter === tab}
                     className="space-triage-pill"
                     data-active={filter === tab ? 'true' : 'false'}
                     onClick={() => showRoutes(tab, query)}
@@ -332,8 +387,8 @@ export default function RateLimitsPage() {
                 )}
               </div>
 
-              <SectionPanel noPadding>
-                <div className="space-desktop-only">
+              <section className={`space-panel ${styles.routes}`} aria-label="Route limits" onFocus={event => revealRoute(event.target)}>
+                <div className={styles.table}>
                   <Table<string>
                     className="compact-table"
                     rowKey={key => key}
@@ -349,7 +404,7 @@ export default function RateLimitsPage() {
                       hideOnSinglePage: true,
                       showTotal: total => `${total} routes`,
                     }}
-                    locale={{ emptyText: search ? 'No matching routes' : 'No routes in this view' }}
+                    locale={{ emptyText: loading || catalog === null ? null : search ? 'No matching routes' : 'No routes in this view' }}
                     columns={[
                       routeColumn,
                       savedColumn,
@@ -370,7 +425,7 @@ export default function RateLimitsPage() {
                         render: key => changed.has(key)
                           ? undo(key)
                           : draft.has(key)
-                            ? <Button size="small" disabled={busy} onClick={() => edit(key)}>Remove override</Button>
+                            ? removeOverride(key)
                             : (
                               <Button
                                 size="small"
@@ -386,33 +441,27 @@ export default function RateLimitsPage() {
                   />
                 </div>
 
-                <div className="space-mobile-only">
+                <div className={styles.cards}>
                   {rows.length === 0 ? (
                     <div className="space-table-empty">
-                      {search ? 'No matching routes' : 'No routes in this view'}
+                      {loading || catalog === null ? 'Loading routes…' : search ? 'No matching routes' : 'No routes in this view'}
                     </div>
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      {rows.map((key, idx) => (
-                        <div
-                          key={key}
-                          style={{
-                            padding: '12px 14px',
-                            borderTop: idx === 0 ? 'none' : '1px solid var(--border-soft)',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 8,
-                          }}
-                        >
+                    <div className="space-mobile-list">
+                      {rows.map(key => (
+                        <div key={key} className="space-mobile-row">
                           <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
                             <div style={{ minWidth: 0, flex: 1 }}>
                               <RouteName route={key} />
                             </div>
                             {changed.has(key) && <Change route={key} saved={saved} draft={draft} />}
                           </div>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--fg-secondary)' }}>
+                          <div className="space-mobile-row-meta" style={{ justifyContent: 'space-between' }}>
                             <span>Saved: {rate(saved, key)}</span>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            {changed.has(key) && !draft.has(key) && (
+                              <span role="status">After save: {rate(draft, key)} RPS</span>
+                            )}
+                            <div className={styles.actions}>
                               {draft.has(key) ? (
                                 <RateField route={key} value={draft.get(key)!} disabled={busy} onEdit={v => edit(key, v)} />
                               ) : (
@@ -428,7 +477,7 @@ export default function RateLimitsPage() {
                               {changed.has(key)
                                 ? undo(key)
                                 : draft.has(key)
-                                  ? <Button size="small" disabled={busy} onClick={() => edit(key)}>Remove</Button>
+                                  ? removeOverride(key)
                                   : null}
                             </div>
                           </div>
@@ -437,42 +486,29 @@ export default function RateLimitsPage() {
                     </div>
                   )}
                 </div>
-              </SectionPanel>
+              </section>
             </div>
 
-            <Text type="secondary" style={{ fontSize: 12.5 }}>
+            <Text type="secondary" style={{ fontSize: 'var(--type-compact)', overflowWrap: 'anywhere' }}>
               {stored.updated_by
                 ? `Last saved by ${stored.updated_by}${stored.updated_at ? ' · ' + new Date(stored.updated_at).toLocaleString() : ''}`
                 : 'No limits saved yet'}
             </Text>
 
-            <div
-              className="space-panel"
-              style={{
-                position: 'sticky',
-                bottom: 0,
-                zIndex: 2,
-                padding: '14px 18px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
+            <div ref={footer} className={`space-panel space-rate-footer ${styles.footer}`} data-dirty={dirty}>
               <Flex align="center" gap={12} wrap>
                 <StatusPill tone={dirty ? 'warning' : 'neutral'}>
                   {dirty ? `${changes.length} unsaved change${changes.length === 1 ? '' : 's'}` : 'No unsaved changes'}
                 </StatusPill>
-                <Text type={valid ? 'secondary' : 'danger'} style={{ fontSize: 13 }}>
+                <Text type={valid ? 'secondary' : 'danger'} style={{ fontSize: 'var(--type-compact)' }}>
                   {valid ? 'Saving rotates the API pods.' : 'Fix invalid rates before saving.'}
                 </Text>
               </Flex>
               <Space wrap>
-                {dirty && <Button type="text" disabled={busy} onClick={discard}>Discard changes</Button>}
+                {dirty && <Button type="text" disabled={busy} onClick={discard}>Discard</Button>}
                 {(dirty || stored.version) && (
                   <Button type={dirty ? 'primary' : 'default'} disabled={!valid || busy} onClick={() => setDialog('review')}>
-                    {dirty ? 'Review changes' : 'Retry rotation'}
+                    {dirty ? 'Review changes' : 'Rotate API pods again'}
                   </Button>
                 )}
               </Space>
@@ -492,11 +528,20 @@ export default function RateLimitsPage() {
             This replaces all saved limits. Routes without an override will use the default.
             <pre style={{ maxHeight: '40vh', overflow: 'auto' }}>{replacement}</pre>
           </Typography.Paragraph>}
-          {!repairing && dirty && <Table<string> className="compact-table" size="small" dataSource={changes} rowKey={key => key}
-            pagination={false} scroll={{ x: 720, y: 360 }}
-            columns={[routeColumn, changeColumn, savedColumn,
-              { key: 'arrow', width: 42, render: () => <IconArrowRight size={14} stroke={1.75} /> },
-              { title: 'After save', key: 'after', width: 144, render: key => rate(draft, key) }]} />}
+          {!repairing && dirty && (
+            <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+              <Table<string>
+                className="compact-table space-stacked-table"
+                size="small"
+                dataSource={changes}
+                rowKey={key => key}
+                pagination={false}
+                scroll={{ x: 560 }}
+                columns={stackColumns<string>([routeColumn, changeColumn, savedColumn,
+                  { title: 'After save', key: 'after', width: 116, render: key => rate(draft, key) }])}
+              />
+            </div>
+          )}
           {changes.includes('default') && <Text>Every route without an override will use {defaultRate} RPS.</Text>}
           <Alert showIcon type="warning" title="Saving rotates the API pods."
             description="Each pod picks up the saved limits when it starts." />
