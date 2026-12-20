@@ -93,6 +93,15 @@ py_binary(
     visibility = ["//visibility:public"],
 )
 
+py_library(
+    name = "oci_image_reader",
+    srcs = ["verify_oci_image.py"],
+    # The CLI already precompiles this source in the same package.
+    precompile = "disabled",
+    visibility = ["//bazel/worker:__pkg__"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
 py_binary(
     name = "verify_oci_image",
     srcs = ["verify_oci_image.py"],
@@ -739,6 +748,7 @@ py_library(
         "//bazel/worker:__pkg__",
         "//docker:__pkg__",
     ],
+    deps = [":oci_image_reader"],
 )
 
 py_binary(
@@ -748,6 +758,7 @@ py_binary(
     # The library above compiles the same source.
     precompile = "disabled",
     visibility = ["//docker:__pkg__"],
+    deps = [":oci_image_reader"],
 )
 
 space_py_test(

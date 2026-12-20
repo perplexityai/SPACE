@@ -122,6 +122,9 @@ _SERVICE_ACCOUNTS = {
     "rollout_mng": ("space-rollout-mng", 955, "@oci_python_3_14_slim", "0700"),
 }
 
+# `uid.gid` of each service account, for the layers it owns.
+_SERVICE_OWNER = {prefix: "{0}.{0}".format(spec[1]) for prefix, spec in _SERVICE_ACCOUNTS.items()}
+
 [
     run_binary(
         name = prefix + "_account_layer",
@@ -158,7 +161,7 @@ pkg_tar(
         "//crates/l50_app/template/publish:space-template-publish",
     ],
     mode = "0755",
-    owner = "952.952",
+    owner = _SERVICE_OWNER["api"],
     package_dir = "/space/bin",
 )
 
@@ -170,7 +173,7 @@ pkg_tar(
         "//scripts:space-db-provision.sh",
     ],
     mode = "0755",
-    owner = "952.952",
+    owner = _SERVICE_OWNER["api"],
     package_dir = "/space/bin",
 )
 
@@ -182,7 +185,7 @@ pkg_tar(
         "//scripts/tests:test-sandbox-egress-isolation.py",
         "//space_smoke",
     ],
-    owner = "952.952",
+    owner = _SERVICE_OWNER["api"],
     package_dir = "/space/smoke/suites",
     strip_prefix = "/",
 )
@@ -217,7 +220,7 @@ pkg_tar(
     name = "api_smoke_runner_layer",
     srcs = [":space_cluster_smoke"],
     include_runfiles = True,
-    owner = "952.952",
+    owner = _SERVICE_OWNER["api"],
     package_dir = "/space/smoke/bin",
 )
 
@@ -252,7 +255,7 @@ pkg_tar(
     name = "data_plane_bins_layer",
     srcs = ["//crates/l50_app/data/plane/svc:space-data-plane-svc"],
     mode = "0755",
-    owner = "954.954",
+    owner = _SERVICE_OWNER["data_plane"],
     package_dir = "/space/bin",
 )
 
@@ -281,7 +284,7 @@ pkg_tar(
     name = "cluster_controller_bins_layer",
     srcs = ["//crates/l50_app/cluster/controller/svc:space-cluster-controller"],
     mode = "0755",
-    owner = "953.953",
+    owner = _SERVICE_OWNER["cluster_controller"],
     package_dir = "/space/bin",
 )
 
@@ -309,7 +312,7 @@ pkg_tar(
     name = "openshell_driver_bins_layer",
     srcs = ["//crates/l50_app/openshell/driver/svc:space-openshell-driver-svc"],
     mode = "0755",
-    owner = "1000.1000",
+    owner = _SERVICE_OWNER["openshell_driver"],
     package_dir = "/space/bin",
 )
 

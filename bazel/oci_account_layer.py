@@ -15,10 +15,16 @@ from __future__ import annotations
 
 import argparse
 import io
-import json
 import tarfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+try:
+    from verify_oci_image import load_oci_image, read_entry_bytes, replay_layers
+except (
+    ImportError
+):  # pragma: no cover - allows standalone pytest invocation from repo root
+    from bazel.verify_oci_image import load_oci_image, read_entry_bytes, replay_layers
 
 # The `shadow` group owns /etc/shadow and /etc/gshadow on Debian and Ubuntu.
 _SHADOW_GID = 42
@@ -63,65 +69,6 @@ class LayerEntry:
     uid: int = 0
     gid: int = 0
     data: bytes | None = None
-
-
-def _blob(oci_dir: Path, digest: str) -> Path:
-    return oci_dir / "blobs" / "sha256" / digest.split(":", 1)[1]
-
-
-def _image_manifest(oci_dir: Path) -> dict:
-    index = json.loads((oci_dir / "index.json").read_text(encoding="utf-8"))
-    manifest = json.loads(
-        _blob(oci_dir, index["manifests"][0]["digest"]).read_text(encoding="utf-8")
-    )
-    if "manifests" not in manifest:
-        return manifest
-    # An image index: take the linux/amd64 image, as the Main CI images are.
-    chosen = None
-    for m in manifest["manifests"]:
-        plat = m.get("platform") or {}
-        if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
-            chosen = m
-            break
-    if chosen is None:
-        chosen = manifest["manifests"][0]
-    return json.loads(_blob(oci_dir, chosen["digest"]).read_text(encoding="utf-8"))
-
-
-def read_base_files(oci_dir: Path, wanted) -> dict[str, bytes]:
-    """Return the base image's regular files whose path (no leading `/`) `wanted` accepts.
-
-    Later layers replace earlier ones, and whiteouts delete, as when the layers are unpacked.
-    """
-    files: dict[str, bytes] = {}
-    for layer in _image_manifest(oci_dir).get("layers", []):
-        with tarfile.open(_blob(oci_dir, layer["digest"]), "r:*") as tf:
-            for member in tf.getmembers():
-                norm = member.name.lstrip("./")
-                parent, _, base = norm.rpartition("/")
-                if base.startswith(".wh."):
-                    if base == ".wh..wh..opq":
-                        prefix = parent + "/"
-                        files = {
-                            p: d for p, d in files.items() if not p.startswith(prefix)
-                        }
-                    else:
-                        gone = (parent + "/" if parent else "") + base[len(".wh.") :]
-                        files = {
-                            p: d
-                            for p, d in files.items()
-                            if p != gone and not p.startswith(gone + "/")
-                        }
-                    continue
-                if not wanted(norm):
-                    continue
-                if member.isfile():
-                    f = tf.extractfile(member)
-                    if f is not None:
-                        files[norm] = f.read()
-                else:
-                    files.pop(norm, None)
-    return files
 
 
 def _names_and_ids(text: str) -> dict[str, int]:
@@ -272,10 +219,16 @@ def build_layer(
     """Read the base image's account files and skel, append the accounts and write the layer."""
     names = ["passwd", "group"] + (["shadow", "gshadow"] if shadow else [])
     wanted_files = {f"etc/{name}" for name in names}
-    base = read_base_files(
-        base_oci_dir,
-        lambda p: p in wanted_files or (bool(homes) and p.startswith(_SKEL + "/")),
-    )
+    _config, layers = load_oci_image(base_oci_dir, "linux/amd64")
+    base = {
+        path.lstrip("/"): read_entry_bytes(entry)
+        for path, entry in replay_layers(layers).items()
+        if entry.kind == "file"
+        and (
+            path.lstrip("/") in wanted_files
+            or (bool(homes) and path.startswith("/" + _SKEL + "/"))
+        )
+    }
     missing = sorted(wanted_files - base.keys())
     if missing:
         raise RuntimeError(

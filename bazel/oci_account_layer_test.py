@@ -35,6 +35,7 @@ def _base(root: Path, *extra_layers: bytes) -> Path:
             _member("./etc/group", data=GROUP),
             _member("./etc/shadow", mode=0o640, gid=42, data=SHADOW),
             _member("./etc/gshadow", mode=0o640, gid=42, data=GSHADOW),
+            # A base whiteout; the shared OCI reader must drop .obsolete from the skel.
             _member("etc/skel/.wh..obsolete", data=b""),
         ]
     )
