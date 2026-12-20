@@ -65,6 +65,9 @@ def main() -> None:
     parser.add_argument("--target", required=True)
     parser.add_argument("--node-fixture", action="store_true")
     parser.add_argument("--tool", action="append", default=[])
+    # The inventory always needs terse output, regardless of the format
+    # requested for the actual test run.
+    parser.add_argument("--format")
     args, forwarded = parser.parse_known_args()
     if args.node_fixture:
         prepare_node_fixture()
@@ -112,7 +115,15 @@ def main() -> None:
         flush=True,
     )
     if selected:
-        os.execv(exe, [exe, *forwarded, "--exact", *selected])
+        if args.format is not None:
+            forwarded.append(f"--format={args.format}")
+        if "--exact" not in forwarded:
+            forwarded.append("--exact")
+        # A caller can pass multiple positional filters. Do not let an
+        # explicitly named privileged case re-enter the exact selection.
+        for test in (set(tests) - set(selected)).intersection(forwarded):
+            forwarded.append(f"--skip={test}")
+        os.execv(exe, [exe, *forwarded, *selected])
 
 
 if __name__ == "__main__":
