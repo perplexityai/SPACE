@@ -82,6 +82,13 @@ jobs:
             //bazel:main_ci_artifact_tests \
             //bazel:main_ci_artifact_parity_test \
             //bazel:main_ci_image_parity
+          # Exercise the actual binaries locally. Do not reuse a passing
+          # result from a different host runtime, even for identical images.
+          bazel test --config=ci "${RELEASE_FLAGS[@]}" \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters=external --noskip_incompatible_explicit_targets \
+            --nocache_test_results --test_output=all \
+            //bazel:image_exec_test
       # Both parity steps run //bazel:main_ci_image_parity, built by the step
       # above with the same flags, so they only read the remote cache.
       - name: Find the legacy image inventories
