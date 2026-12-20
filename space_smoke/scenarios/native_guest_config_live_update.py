@@ -200,3 +200,51 @@ def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
             expected_probe=initial_probe,
             expected_effective=initial_effective,
         )
+
+    with test.phase("time-bound privilege_elevation automatically revokes on expiry"):
+        _patch_and_verify(
+            test,
+            sandbox,
+            privilege_elevation="disabled",
+            expected_probe=DENIED,
+            expected_effective="disabled",
+        )
+        sandbox.patch_guest_config(
+            {
+                "access": {
+                    "privilege_elevation": {
+                        "mode": "set",
+                        "value": "enabled",
+                        "timeout": 8,
+                    }
+                }
+            }
+        )
+        timed_doc = sandbox.get_guest_config()
+        effective = timed_doc.get("effective")
+        access = effective.get("access") if isinstance(effective, dict) else None
+        setting = access.get("privilege_elevation") if isinstance(access, dict) else None
+        expires_at = setting.get("expires_at") if isinstance(setting, dict) else None
+        test.verify(
+            isinstance(expires_at, str) and bool(expires_at),
+            "time-bound privilege_elevation grant did not expose expires_at on GET guest-config",
+            guest_config=timed_doc,
+        )
+        test.wait_until_command_matches(
+            _SUDO_PROBE_COMMAND,
+            stdout=ALLOWED,
+            timeout=int(_CONVERGENCE_TIMEOUT_SECONDS),
+            failure_message="sudo probe did not converge to allowed during time-bound grant",
+        )
+        test.wait_until_command_matches(
+            _SUDO_PROBE_COMMAND,
+            stdout=DENIED,
+            timeout=30,
+            failure_message="time-bound privilege_elevation did not automatically revoke to denied after expiry",
+        )
+        _wait_for_guest_config_converged(
+            test,
+            sandbox,
+            privilege_elevation="disabled",
+            expected_effective="disabled",
+        )

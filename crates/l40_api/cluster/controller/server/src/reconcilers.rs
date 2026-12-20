@@ -122,6 +122,7 @@ use crate::observed_projection_gc;
 use crate::orphaned_nodes;
 use crate::orphaned_restore_pod_gc;
 use crate::orphaned_sandboxes;
+use crate::policy_escalation_sweeper;
 use crate::public_operation_backlog;
 use crate::public_operation_dispatcher;
 use crate::public_operation_retention;
@@ -484,6 +485,11 @@ pub async fn run_reconcilers(
         )),
         tokio::spawn(tombstone_retention::run_with_pool(
             tombstone_retention::ReconcilerConfig::from_env(),
+            pool.clone(),
+            shutdown_token.child_token(),
+        )),
+        tokio::spawn(policy_escalation_sweeper::run_with_pool(
+            policy_escalation_sweeper::ReconcilerConfig::from_env(),
             pool.clone(),
             shutdown_token.child_token(),
         )),
