@@ -751,9 +751,11 @@ export default function SystemTemplateRebuild({ refreshReleases, releases, relea
               this does not rebuild them. This browser keeps the run until {formatTime(runExpiresAt(run))}, or until you dismiss it.
             </Text>
             <Table
+              className="compact-table"
               size="small"
               pagination={false}
               showHeader={false}
+              scroll={{ x: 640 }}
               dataSource={TEMPLATES.map(buildRow)}
               columns={[
                 { dataIndex: 'template', width: 130 },
@@ -797,8 +799,10 @@ export default function SystemTemplateRebuild({ refreshReleases, releases, relea
                   each request.
                 </Paragraph>
                 <Table
+                  className="compact-table"
                   size="small"
                   pagination={false}
+                  scroll={{ x: 420 }}
                   rowKey="template"
                   dataSource={promote.plan}
                   columns={[

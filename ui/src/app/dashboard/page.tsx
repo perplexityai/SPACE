@@ -1091,12 +1091,12 @@ export default function DashboardOverviewPage() {
         actions={
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {updatedAt !== null ? (
-              <span style={{ fontSize: 12, color: anyFeedError ? 'var(--status-warning)' : 'var(--fg-tertiary)' }}>
+              <span style={{ fontSize: 12, color: anyFeedError ? 'var(--warning-fg)' : 'var(--fg-tertiary)' }}>
                 Updated {formatRelativeTime(new Date(updatedAt).toISOString(), nowMs)}
                 {anyFeedError ? ' · some feeds stale' : ''}
               </span>
             ) : !refreshing && anyFeedError ? (
-              <span style={{ fontSize: 12, color: 'var(--status-error)' }}>Refresh failed</span>
+              <span style={{ fontSize: 12, color: 'var(--negative-fg)' }}>Refresh failed</span>
             ) : null}
             <Button
               icon={<IconRefresh size={14} stroke={1.75} />}
@@ -1189,7 +1189,7 @@ export default function DashboardOverviewPage() {
                 alignItems: 'center',
                 gap: 4,
                 fontSize: 12.5,
-                color: 'var(--accent)',
+                color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
               }}
@@ -1201,13 +1201,13 @@ export default function DashboardOverviewPage() {
           noPadding
         >
           {attention.error && !attentionMetrics.hasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--status-error)', fontSize: 13 }}>{attention.error}</div>
+            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>{attention.error}</div>
           ) : !attentionMetrics.hasSuccess ? (
             <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading failed sandboxes...</div>
           ) : (
             <>
               {attentionMetrics.isStale && (
-                <div style={{ padding: '10px 14px', color: 'var(--status-warning)', fontSize: 12, borderBottom: '1px solid var(--border-subtle)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
                   Showing stale data — refresh failed: {attention.error}
                 </div>
               )}
@@ -1233,7 +1233,7 @@ export default function DashboardOverviewPage() {
                     }}
                   >
                     <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                         <th style={{ padding: '10px 14px', fontWeight: 500 }}>Sandbox &amp; reason</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500, width: hasStoredMismatch ? 188 : 112 }}>State</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500, width: 110 }}>Node</th>
@@ -1252,7 +1252,7 @@ export default function DashboardOverviewPage() {
                           : null;
                         const shortNode = nodeLabel ? nodeLabel.replace(/\.ec2\.internal$/, '') : null;
                         return (
-                          <tr key={sbx.id} style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 12.5 }}>
+                          <tr key={sbx.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
                             <td style={{ padding: '9px 14px', overflow: 'hidden' }}>
                               <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}>
                                 <Tooltip title={sbx.name ? `${sbx.name} (${publicId})` : publicId}>
@@ -1283,7 +1283,7 @@ export default function DashboardOverviewPage() {
                                   <div
                                     style={{
                                       fontSize: 11.5,
-                                      color: 'var(--status-error)',
+                                      color: 'var(--negative-fg)',
                                       overflow: 'hidden',
                                       textOverflow: 'ellipsis',
                                       whiteSpace: 'nowrap',
@@ -1367,7 +1367,7 @@ export default function DashboardOverviewPage() {
                 alignItems: 'center',
                 gap: 4,
                 fontSize: 12.5,
-                color: 'var(--accent)',
+                color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
               }}
@@ -1379,13 +1379,13 @@ export default function DashboardOverviewPage() {
           noPadding
         >
           {nodes.error && !nodesHasSuccess ? (
-            <div style={{ padding: 16, color: 'var(--status-error)', fontSize: 13 }}>{nodes.error}</div>
+            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>{nodes.error}</div>
           ) : !nodesHasSuccess ? (
             <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading fleet nodes...</div>
           ) : (
             <>
               {nodesStale && (
-                <div style={{ padding: '10px 14px', color: 'var(--status-warning)', fontSize: 12, borderBottom: '1px solid var(--border-subtle)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
                   Showing stale data — refresh failed: {nodes.error}
                 </div>
               )}
@@ -1395,7 +1395,7 @@ export default function DashboardOverviewPage() {
                 <div style={{ overflowX: 'auto' }}>
                   <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
                     <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                         <th style={{ padding: '10px 14px', fontWeight: 500 }}>Node</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500 }}>Health</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500, textAlign: 'right' }}>Active</th>
@@ -1408,7 +1408,7 @@ export default function DashboardOverviewPage() {
                         const displayName = node.name?.trim() || node.k8s_node_name?.trim() || node.id.slice(0, 12);
                         const quarantinedSlots = node.network_slots?.quarantined ?? 0;
                         return (
-                          <tr key={node.id} style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 12.5 }}>
+                          <tr key={node.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
                             <td style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
                               <Link
                                 href={`/dashboard/nodes/${encodeURIComponent(node.id)}`}
@@ -1425,7 +1425,7 @@ export default function DashboardOverviewPage() {
                             <td style={{ padding: '9px 10px', whiteSpace: 'nowrap' }}>
                               <StatusPill tone={health.tone}>{health.label}</StatusPill>
                               {quarantinedSlots > 0 && health.category !== 'quarantined' && (
-                                <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--status-error)' }}>
+                                <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--negative-fg)' }}>
                                   {quarantinedSlots} quarantined
                                 </span>
                               )}
@@ -1441,7 +1441,7 @@ export default function DashboardOverviewPage() {
                                 if (stale) {
                                   return (
                                     <Tooltip title="Last occupancy read failed; showing previous count">
-                                      <span style={{ color: 'var(--status-warning)' }}>{active} (stale)</span>
+                                      <span style={{ color: 'var(--warning-fg)' }}>{active} (stale)</span>
                                     </Tooltip>
                                   );
                                 }
@@ -1457,7 +1457,7 @@ export default function DashboardOverviewPage() {
                                 if (stale) {
                                   return (
                                     <Tooltip title="Last occupancy read failed; showing previous count">
-                                      <span style={{ color: 'var(--status-warning)' }}>{snaps} (stale)</span>
+                                      <span style={{ color: 'var(--warning-fg)' }}>{snaps} (stale)</span>
                                     </Tooltip>
                                   );
                                 }
@@ -1494,7 +1494,7 @@ export default function DashboardOverviewPage() {
                 alignItems: 'center',
                 gap: 4,
                 fontSize: 12.5,
-                color: 'var(--accent)',
+                color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
               }}
@@ -1506,7 +1506,7 @@ export default function DashboardOverviewPage() {
           noPadding
         >
           {operationMetrics.allFailedWithoutSuccess ? (
-            <div style={{ padding: 16, color: 'var(--status-error)', fontSize: 13 }}>
+            <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>
               {operationMetrics.firstError ?? 'Failed to load operations'}
             </div>
           ) : !operationMetrics.hasSuccess ? (
@@ -1514,7 +1514,7 @@ export default function DashboardOverviewPage() {
           ) : (
             <>
               {operationMetrics.staleStates.length > 0 || operationMetrics.unavailableStates.length > 0 ? (
-                <div style={{ padding: '10px 14px', color: 'var(--status-warning)', fontSize: 12, borderBottom: '1px solid var(--border-subtle)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
                   {[
                     operationMetrics.staleStates.length > 0
                       ? `Showing retained stale data for: ${operationMetrics.staleStates.join(', ')}`
@@ -1527,7 +1527,7 @@ export default function DashboardOverviewPage() {
                     .join(' · ')}. Click Refresh to retry.
                 </div>
               ) : operationMetrics.pendingStates.length > 0 ? (
-                <div style={{ padding: '10px 14px', color: 'var(--fg-tertiary)', fontSize: 12, borderBottom: '1px solid var(--border-subtle)' }}>
+                <div style={{ padding: '10px 14px', color: 'var(--fg-tertiary)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
                   Loading remaining operation states ({operationMetrics.pendingStates.join(', ')})...
                 </div>
               ) : null}
@@ -1543,7 +1543,7 @@ export default function DashboardOverviewPage() {
                 <div style={{ overflowX: 'auto' }}>
                   <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
                     <thead>
-                      <tr style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                      <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                         <th style={{ padding: '10px 14px', fontWeight: 500 }}>Kind</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500 }}>State</th>
                         <th style={{ padding: '10px 10px', fontWeight: 500 }}>Target</th>
@@ -1557,7 +1557,7 @@ export default function DashboardOverviewPage() {
                         const target = formatOperationTarget(op);
                         const detail = extractOperationDetail(op);
                         return (
-                          <tr key={op.id} style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 12.5 }}>
+                          <tr key={op.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
                             <td style={{ padding: '9px 14px', whiteSpace: 'nowrap' }}>
                               <Link
                                 href={`/dashboard/operations?op=${encodeURIComponent(op.id)}`}
@@ -1594,7 +1594,7 @@ export default function DashboardOverviewPage() {
                                     overflow: 'hidden',
                                     textOverflow: 'ellipsis',
                                     whiteSpace: 'nowrap',
-                                    color: op.state === 'failed' || op.state === 'expired' ? 'var(--status-error)' : 'var(--fg-secondary)',
+                                    color: op.state === 'failed' || op.state === 'expired' ? 'var(--negative-fg)' : 'var(--fg-secondary)',
                                     fontSize: 12,
                                   }}
                                 >
@@ -1639,7 +1639,7 @@ export default function DashboardOverviewPage() {
                 alignItems: 'center',
                 gap: 4,
                 fontSize: 12.5,
-                color: 'var(--accent)',
+                color: 'var(--accent-strong)',
                 textDecoration: 'none',
                 fontWeight: 500,
               }}
@@ -1650,18 +1650,18 @@ export default function DashboardOverviewPage() {
           }
         >
           {warmPoolPolicies.error && (
-            <div style={{ color: 'var(--status-error)', fontSize: 12.5, marginBottom: 10 }}>
+            <div style={{ color: 'var(--negative-fg)', fontSize: 12.5, marginBottom: 10 }}>
               {warmPoolPolicies.error}
             </div>
           )}
           {warmPools.error && warmPools.lastSuccessAt === null ? (
-            <div style={{ color: 'var(--status-error)', fontSize: 13 }}>{warmPools.error}</div>
+            <div style={{ color: 'var(--negative-fg)', fontSize: 13 }}>{warmPools.error}</div>
           ) : warmPools.lastSuccessAt === null ? (
             <div style={{ color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading warm pools...</div>
           ) : (
             <>
               {warmPools.error && (
-                <div style={{ color: 'var(--status-warning)', fontSize: 12, marginBottom: 10 }}>
+                <div style={{ color: 'var(--warning-fg)', fontSize: 12, marginBottom: 10 }}>
                   Showing stale warm pools — refresh failed: {warmPools.error}
                 </div>
               )}
@@ -1703,7 +1703,7 @@ export default function DashboardOverviewPage() {
                             gap: 8,
                             padding: '8px 10px',
                             borderRadius: 'var(--radius-sm)',
-                            background: 'var(--bg-muted)',
+                            background: 'var(--bg-subtle)',
                             fontSize: 12.5,
                           }}
                         >
@@ -1724,7 +1724,7 @@ export default function DashboardOverviewPage() {
                             </div>
                           </div>
                           <div style={{ textAlign: 'right', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-                            <div style={{ fontWeight: 600, color: 'var(--status-warning)' }}>
+                            <div style={{ fontWeight: 600, color: 'var(--warning-fg)' }}>
                               {pool.ready_slots} / {pool.target_ready_slots}
                             </div>
                             <div style={{ fontSize: 11, color: 'var(--fg-tertiary)' }}>-{deficit} ready</div>
@@ -1756,7 +1756,7 @@ export default function DashboardOverviewPage() {
               alignItems: 'center',
               gap: 4,
               fontSize: 12.5,
-              color: 'var(--accent)',
+              color: 'var(--accent-strong)',
               textDecoration: 'none',
               fontWeight: 500,
             }}
@@ -1769,13 +1769,13 @@ export default function DashboardOverviewPage() {
         noPadding
       >
         {auditEvents.error && auditEvents.lastSuccessAt === null ? (
-          <div style={{ padding: 16, color: 'var(--status-error)', fontSize: 13 }}>{auditEvents.error}</div>
+          <div style={{ padding: 16, color: 'var(--negative-fg)', fontSize: 13 }}>{auditEvents.error}</div>
         ) : auditEvents.lastSuccessAt === null ? (
           <div style={{ padding: 16, color: 'var(--fg-tertiary)', fontSize: 13 }}>Loading audit events...</div>
         ) : (
           <>
             {auditEvents.error && (
-              <div style={{ padding: '10px 14px', color: 'var(--status-warning)', fontSize: 12, borderBottom: '1px solid var(--border-subtle)' }}>
+              <div style={{ padding: '10px 14px', color: 'var(--warning-fg)', fontSize: 12, borderBottom: '1px solid var(--border-soft)' }}>
                 Showing stale audit events — refresh failed: {auditEvents.error}
               </div>
             )}
@@ -1785,7 +1785,7 @@ export default function DashboardOverviewPage() {
               <div style={{ overflowX: 'auto' }}>
                 <table className="space-compact-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
                   <thead>
-                    <tr style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
+                    <tr style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 11.5, color: 'var(--fg-tertiary)', textAlign: 'left' }}>
                       <th style={{ padding: '9px 14px', fontWeight: 500 }}>Method</th>
                       <th style={{ padding: '9px 10px', fontWeight: 500 }}>Endpoint</th>
                       <th style={{ padding: '9px 10px', fontWeight: 500 }}>Actor</th>
@@ -1795,7 +1795,7 @@ export default function DashboardOverviewPage() {
                   </thead>
                   <tbody>
                     {auditEvents.data.map((ev) => (
-                      <tr key={ev.id} style={{ borderBottom: '1px solid var(--border-subtle)', fontSize: 12.5 }}>
+                      <tr key={ev.id} style={{ borderBottom: '1px solid var(--border-soft)', fontSize: 12.5 }}>
                         <td style={{ padding: '8px 14px', whiteSpace: 'nowrap' }}>
                           <StatusPill tone={auditMethodTone(ev.method)}>{ev.method}</StatusPill>
                         </td>

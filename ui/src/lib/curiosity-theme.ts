@@ -217,7 +217,9 @@ export function createCuriosityTheme({
           rowHoverBg: composite(palette.surface, palette.fill, palette.fillOpacity),
           headerColor: token.colorTextSecondary,
           borderColor: divider,
-          headerSplitColor: divider,
+          headerSplitColor: 'transparent',
+          cellPaddingBlockSM: 8,
+          cellPaddingInlineSM: 12,
         },
         Menu: {
           itemBg: 'transparent',

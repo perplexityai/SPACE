@@ -1319,7 +1319,7 @@ export default function NodesPage() {
     {
       title: 'Role',
       dataIndex: 'role',
-      width: 92,
+      width: 84,
       ...sortable('role'),
       render: (role: NodeRole, record) => (
         <Space orientation="vertical" size={2}>
@@ -1331,7 +1331,7 @@ export default function NodesPage() {
     {
       title: 'State',
       dataIndex: 'state',
-      width: 136,
+      width: 122,
       ...sortable('state'),
       render: (value: string | null, record) => {
         const lines = runtimeInstallationLines(record.runtime_installations);
@@ -1375,7 +1375,7 @@ export default function NodesPage() {
     }] : []),
     {
       title: 'Sandboxes',
-      width: 138,
+      width: 130,
       render: (_, record) => {
         if (record.role === 'cluster') return <Text type="secondary">-</Text>;
         const row = occupancy.get(record.id);
@@ -1448,14 +1448,14 @@ export default function NodesPage() {
     },
     {
       title: 'Liveness',
-      width: 186,
+      width: 210,
       ...sortable('liveness'),
       onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_, record) => renderNodeLiveness(record, nodeAgeReferenceMs),
     },
     {
       title: 'Drain',
-      width: 148,
+      width: 134,
       ...sortable('drain'),
       render: (_, record) => {
         const previewBadge = renderPreviewBadge(record);
@@ -1540,12 +1540,12 @@ export default function NodesPage() {
     },
     ...(!isDrainCandidatesMode ? [{
       title: 'Reconciler',
-      width: 115,
+      width: 104,
       render: (_: unknown, record: NodeRow) => renderReconciler(record, nodeAgeReferenceMs),
     }] : []),
     {
       title: <span style={{ whiteSpace: 'nowrap' }}>Actions</span>,
-      width: 130,
+      width: 120,
       onHeaderCell: () => ({ style: { whiteSpace: 'nowrap' } }),
       render: (_, record) => {
         const offered = nodeActions(record, substrate);
@@ -1982,13 +1982,14 @@ export default function NodesPage() {
       <SectionPanel noPadding>
         <div className="space-desktop-only">
           <Table
+            className="compact-table"
             columns={nodeColumns}
             dataSource={sortedNodes}
             rowKey="id"
             loading={isDrainCandidatesMode ? loadingDrainCandidates : loadingNodes}
             size="small"
             tableLayout="fixed"
-            scroll={{ x: 1120 }}
+            scroll={{ x: 1060 }}
             pagination={{ ...tablePagination('nodes', NODES_PAGE_SIZE), current: tableCurrent, pageSize: tablePage.pageSize }}
             locale={
               isDrainCandidatesMode && drainCandidatesError && drainCandidates === null

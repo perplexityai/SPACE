@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Link } from 'wouter';
 import { Alert, Table, Typography } from 'antd';
+import { SectionPanel } from '@/components/ui-primitives';
 import type { ColumnsType } from 'antd/es/table';
 import { spacedCoverage } from '@/lib/spaced-counts';
 import type { TemplatesData } from './use-templates-data';
@@ -53,16 +54,19 @@ export default function SpacedVersions({ data, templateName }: { data: Templates
           title={`Could not refresh the sandbox counts: ${spacedCountsError}${spacedCounts ? '. The counts below are from the previous read.' : ''}`}
         />
       ) : null}
-      <Table
-        columns={spacedColumns}
-        dataSource={spacedRows}
-        rowKey="key"
-        size="small"
-        pagination={false}
-        loading={!spacedCounts && !spacedCountsError}
-        locale={{ emptyText: spacedCounts ? (spacedCounts.source === 'server' ? 'No running sandboxes' : 'No running sandboxes among the listed ones') : 'Not loaded' }}
-        style={{ maxWidth: 720 }}
-      />
+      <SectionPanel noPadding style={{ maxWidth: 720 }}>
+        <Table
+          className="compact-table"
+          columns={spacedColumns}
+          dataSource={spacedRows}
+          rowKey="key"
+          size="small"
+          scroll={{ x: 420 }}
+          pagination={false}
+          loading={!spacedCounts && !spacedCountsError}
+          locale={{ emptyText: spacedCounts ? (spacedCounts.source === 'server' ? 'No running sandboxes' : 'No running sandboxes among the listed ones') : 'Not loaded' }}
+        />
+      </SectionPanel>
     </>
   );
 }

@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'wouter';
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Table, Tooltip, Typography } from 'antd';
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Spin, Table, Tooltip, Typography } from 'antd';
 import { IconPlus, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
@@ -339,16 +339,49 @@ export default function UsersPage({ embedded = false }: { embedded?: boolean }) 
       </div>
 
       <SectionPanel noPadding>
-        <Table
-          className="compact-table"
-          columns={columns}
-          dataSource={filteredUsers}
-          rowKey="id"
-          loading={loading}
-          size="small"
-          pagination={false}
-          locale={{ emptyText: query.trim() ? 'No users match' : 'No users in this organization' }}
-        />
+        <div className="space-desktop-only">
+          <Table
+            className="compact-table"
+            columns={columns}
+            dataSource={filteredUsers}
+            rowKey="id"
+            loading={loading}
+            size="small"
+            scroll={{ x: 680 }}
+            pagination={false}
+            locale={{ emptyText: query.trim() ? 'No users match' : 'No users in this organization' }}
+          />
+        </div>
+        <div className="space-mobile-only">
+          {loading && filteredUsers.length === 0 ? (
+            <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+          ) : filteredUsers.length === 0 ? (
+            <div className="space-table-empty">{query.trim() ? 'No users match' : 'No users in this organization'}</div>
+          ) : (
+            <div className="space-mobile-list">
+              {filteredUsers.map((record) => (
+                <div key={record.id} className="space-mobile-row">
+                  <div className="space-mobile-row-head">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <Link href={`/dashboard/users/${record.id}`} style={{ fontWeight: 600, overflowWrap: 'anywhere' }}>
+                        {record.email}
+                      </Link>
+                      {record.display_name ? (
+                        <div style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>{record.display_name}</div>
+                      ) : null}
+                    </div>
+                    <StatusPill tone="info">{roleLabels[record.role] || record.role}</StatusPill>
+                  </div>
+                  <div className="space-mobile-row-meta">
+                    <StatusPill tone={record.password_login_configured ? 'positive' : 'neutral'}>
+                      {record.password_login_configured ? 'Password login' : 'No password'}
+                    </StatusPill>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </SectionPanel>
 
       <Modal

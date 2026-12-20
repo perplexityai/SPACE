@@ -4,10 +4,10 @@ import {
   Alert,
   App,
   Button,
-  Empty,
   Input,
   Select,
   Space,
+  Spin,
   Table,
   Tooltip,
   Typography,
@@ -26,6 +26,7 @@ import type { ColumnsType } from 'antd/es/table';
 
 import { MetricCard, PageHeader, SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { adminApi } from '@/lib/api';
+import { tablePagination } from '@/lib/table-pagination';
 import {
   credentialHostDecision,
   formatPolicyDestination,
@@ -402,7 +403,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Order',
       dataIndex: 'order',
-      width: 120,
+      width: 94,
       render: (order: number, row) => (
         <Space orientation="vertical" size={2}>
           <Tooltip title="For overlapping rules, the first matching rule wins for each header name">
@@ -410,7 +411,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
               <span className="space-tabular">#{order}</span>
             </StatusPill>
           </Tooltip>
-          <Text type="secondary" className="space-mono" ellipsis={{ tooltip: row.rule.rule_id }} style={{ maxWidth: 100, fontSize: 12 }}>
+          <Text type="secondary" className="space-mono" ellipsis={{ tooltip: row.rule.rule_id }} style={{ maxWidth: 80, fontSize: 12 }}>
             {row.rule.rule_id}
           </Text>
         </Space>
@@ -419,7 +420,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Credential match',
       key: 'destination',
-      width: 260,
+      width: 220,
       render: (_, row) => (
         <Space orientation="vertical" size={4}>
           <Text strong code className="space-mono">
@@ -441,7 +442,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Injected headers',
       key: 'credentials',
-      width: 290,
+      width: 230,
       render: (_, row) => (
         <Space orientation="vertical" size={4}>
           {row.rule.credential_header_bindings.map(referenceLabel)}
@@ -451,7 +452,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Network policy',
       key: 'decision',
-      width: 205,
+      width: 175,
       render: (_, row) => (
         <Space orientation="vertical" size={2}>
           <StatusPill tone={row.hostDecision.action === 'allow' ? 'positive' : 'negative'}>
@@ -471,7 +472,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
       title: 'Template',
       key: 'template',
       fixed: 'left',
-      width: 215,
+      width: 175,
       render: (_, row) => (
         <Space orientation="vertical" size={2}>
           <Link href={`/dashboard/templates/${encodeURIComponent(row.template.name)}`} style={{ fontWeight: 500 }}>
@@ -487,7 +488,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Policy state',
       key: 'state',
-      width: 175,
+      width: 146,
       render: (_, row) => (
         <Space orientation="vertical" size={2}>
           <StatusPill tone="neutral">{row.template.desired_state}</StatusPill>
@@ -505,7 +506,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
       title: 'Sandbox',
       key: 'sandbox',
       fixed: 'left',
-      width: 215,
+      width: 175,
       render: (_, row) => (
         <Space orientation="vertical" size={0}>
           <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(row.sandbox.id)}`}>
@@ -529,7 +530,7 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
     {
       title: 'Policy state',
       key: 'state',
-      width: 185,
+      width: 146,
       render: (_, row) => (
         <Space orientation="vertical" size={2}>
           <StatusPill tone={row.policySource === 'sandbox override' ? 'info' : 'neutral'}>
@@ -854,53 +855,108 @@ export default function CredentialRulesPage({ embedded = false }: { embedded?: b
       ) : null}
 
       <SectionPanel noPadding>
-        {scope === 'templates' ? (
-          <Table
-            className="compact-table"
-            columns={templateColumns}
-            dataSource={filteredTemplateRows}
-            loading={loadingInitial}
-            pagination={{ pageSize: 25, showSizeChanger: true }}
-            scroll={{ x: 1265 }}
-            size="small"
-            locale={{
-              emptyText: loadingInitial ? null : (
-                <Empty
-                  description={
-                    templatesError && !templatesLoaded
-                      ? 'Template credential rules could not be loaded'
-                      : templateRows.length
-                        ? 'No template rules match these filters'
-                        : 'No template credential rules configured'
-                  }
-                />
-              ),
-            }}
-          />
-        ) : (
-          <Table
-            className="compact-table"
-            columns={sandboxColumns}
-            dataSource={filteredSandboxRows}
-            loading={loadingInitial}
-            pagination={{ pageSize: 25, showSizeChanger: true }}
-            scroll={{ x: 1275 }}
-            size="small"
-            locale={{
-              emptyText: loadingInitial ? null : (
-                <Empty
-                  description={
-                    sandboxesError && !sandboxesLoaded && sandboxes.length === 0
-                      ? 'Active sandboxes could not be loaded'
-                      : sandboxRows.length
-                        ? 'No scanned sandbox rules match these filters'
-                        : `No credential rules found in the ${sandboxes.length} scanned active sandboxes`
-                  }
-                />
-              ),
-            }}
-          />
-        )}
+        {(() => {
+          const templateEmpty = templatesError && !templatesLoaded
+            ? 'Template credential rules could not be loaded'
+            : templateRows.length
+              ? 'No template rules match these filters'
+              : 'No template credential rules configured';
+          const sandboxEmpty = sandboxesError && !sandboxesLoaded && sandboxes.length === 0
+            ? 'Active sandboxes could not be loaded'
+            : sandboxRows.length
+              ? 'No scanned sandbox rules match these filters'
+              : `No credential rules found in the ${sandboxes.length} scanned active sandboxes`;
+          return (
+            <>
+              <div className="space-desktop-only">
+                {scope === 'templates' ? (
+                  <Table
+                    className="compact-table"
+                    columns={templateColumns}
+                    dataSource={filteredTemplateRows}
+                    loading={loadingInitial}
+                    pagination={tablePagination('rules')}
+                    scroll={{ x: 1040 }}
+                    size="small"
+                    locale={{ emptyText: loadingInitial ? null : templateEmpty }}
+                  />
+                ) : (
+                  <Table
+                    className="compact-table"
+                    columns={sandboxColumns}
+                    dataSource={filteredSandboxRows}
+                    loading={loadingInitial}
+                    pagination={tablePagination('rules')}
+                    scroll={{ x: 1040 }}
+                    size="small"
+                    locale={{ emptyText: loadingInitial ? null : sandboxEmpty }}
+                  />
+                )}
+              </div>
+              <div className="space-mobile-only">
+                {loadingInitial ? (
+                  <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
+                ) : scope === 'templates' ? (
+                  filteredTemplateRows.length === 0 ? (
+                    <div className="space-table-empty">{templateEmpty}</div>
+                  ) : (
+                    <div className="space-mobile-list">
+                      {filteredTemplateRows.map((row) => (
+                        <div key={row.key} className="space-mobile-row">
+                          <div className="space-mobile-row-head">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <Link href={`/dashboard/templates/${encodeURIComponent(row.template.name)}`} style={{ fontWeight: 600 }}>
+                                {row.template.name}
+                              </Link>
+                              <div className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2, overflowWrap: 'anywhere' }}>
+                                {row.rule.destination.exact_host}:{row.rule.destination.port ?? 443}
+                              </div>
+                            </div>
+                            <StatusPill tone={row.hostDecision.action === 'allow' ? 'positive' : 'negative'}>
+                              {row.hostDecision.action.toUpperCase()}
+                            </StatusPill>
+                          </div>
+                          <div className="space-mobile-row-meta">
+                            <StatusPill tone="neutral"><span className="space-tabular">#{row.order}</span></StatusPill>
+                            <span>{row.rule.destination.path_prefix ?? 'all safe paths'}</span>
+                            <span>{row.rule.credential_header_bindings.length} header{row.rule.credential_header_bindings.length === 1 ? '' : 's'}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                ) : filteredSandboxRows.length === 0 ? (
+                  <div className="space-table-empty">{sandboxEmpty}</div>
+                ) : (
+                  <div className="space-mobile-list">
+                    {filteredSandboxRows.map((row) => (
+                      <div key={row.key} className="space-mobile-row">
+                        <div className="space-mobile-row-head">
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <Link href={`/dashboard/sandboxes/${publicSandboxIdFromAny(row.sandbox.id)}`} style={{ fontWeight: 600 }}>
+                              {row.sandbox.name || sandboxLabelOrId(row.sandbox.id)}
+                            </Link>
+                            <div className="space-mono" style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2, overflowWrap: 'anywhere' }}>
+                              {row.rule.destination.exact_host}:{row.rule.destination.port ?? 443}
+                            </div>
+                          </div>
+                          <StatusPill tone={row.hostDecision.action === 'allow' ? 'positive' : 'negative'}>
+                            {row.hostDecision.action.toUpperCase()}
+                          </StatusPill>
+                        </div>
+                        <div className="space-mobile-row-meta">
+                          <StatusPill tone="neutral"><span className="space-tabular">#{row.order}</span></StatusPill>
+                          <StatusPill tone={row.policySource === 'sandbox override' ? 'info' : 'neutral'}>{row.policySource}</StatusPill>
+                          <span>{row.rule.credential_header_bindings.length} header{row.rule.credential_header_bindings.length === 1 ? '' : 's'}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
       </SectionPanel>
     </div>
   );

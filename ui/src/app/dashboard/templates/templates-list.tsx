@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
 import { Link } from 'wouter';
-import { Alert, Button, Empty, Input, Pagination, Popconfirm, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
+import { Alert, Button, Input, Pagination, Popconfirm, Select, Space, Spin, Table, Tooltip, Typography } from 'antd';
 import { IconCircleCheck, IconClock, IconRefresh, IconSearch, IconTrash } from '@tabler/icons-react';
-import { StatusPill } from '@/components/ui-primitives';
+import { SectionPanel, StatusPill } from '@/components/ui-primitives';
 import { compactNetworkPolicyLabel } from '@/components/network-policy-designer';
 import NetworkPolicyGenerationTag from '@/components/network-policy-generation-tag';
 import type { ColumnsType, SorterResult } from 'antd/es/table/interface';
@@ -128,7 +128,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Name',
       ...sortable('name'),
-      width: 184,
+      width: 196,
       fixed: 'left',
       render: (_, row) => (
         <Space orientation="vertical" size={0} style={{ width: '100%' }}>
@@ -149,7 +149,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Organization',
       ...sortable('org'),
-      width: 118,
+      width: 112,
       render: (_, row) => (row.orgId === null ? <Text type="secondary">System</Text> : (
         <Tooltip title={row.orgId}>
           <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{orgLabel(row.orgId)}</span>
@@ -159,7 +159,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Current release',
       ...sortable('release'),
-      width: 196,
+      width: 190,
       onCell: () => ({ style: { overflow: 'hidden' } }),
       render: (_, row) => {
         if (row.published === null) {
@@ -243,13 +243,13 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
     {
       title: 'Latest build',
       ...sortable('build'),
-      width: 122,
+      width: 118,
       render: (_, row) => <LatestBuildCell latest={builds.get(row.name)} now={Date.now()} />,
     },
     {
       title: 'Pool',
       ...sortable('pool'),
-      width: 94,
+      width: 88,
       render: (_, row) => {
         const { pool } = row;
         if (!pool.active) {
@@ -363,8 +363,8 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
   ];
 
   return (
-    <Space orientation="vertical" size={10} style={{ width: '100%' }}>
-      <div className="space-filter-bar" style={{ backgroundColor: 'var(--bg-subtle)', border: 'none', marginBottom: 0 }}>
+    <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+      <div className="space-filter-bar" style={{ marginBottom: 0 }}>
         <Input
           allowClear
           value={state.q}
@@ -473,15 +473,17 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           Reading the latest build of {buildsPending} more template{buildsPending === 1 ? '' : 's'}...
         </Text>
       ) : null}
-      <div className="space-desktop-only">
-        <Table<FilteredRow>
-          columns={columns}
-          dataSource={shown}
-          rowKey="name"
-          loading={loadingTemplates}
-          size="small"
-          tableLayout="fixed"
-          scroll={{ x: 1030 }}
+      <SectionPanel noPadding>
+        <div className="space-desktop-only">
+          <Table<FilteredRow>
+            className="compact-table"
+            columns={columns}
+            dataSource={shown}
+            rowKey="name"
+            loading={loadingTemplates}
+            size="small"
+            tableLayout="fixed"
+            scroll={{ x: 1000 }}
           pagination={{
             current: page,
             pageSize: state.size,
@@ -513,15 +515,14 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
         {loadingTemplates && shown.length === 0 ? (
           <div style={{ padding: 28, textAlign: 'center' }}><Spin /></div>
         ) : shown.length === 0 ? (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={listEmptyText({
+          <div className="space-table-empty">
+            {listEmptyText({
               readFailed: Boolean(templatesReadError),
               filtersSet: Boolean(filtersSet),
               pendingBuilds: filtered.pendingBuilds,
               unreadBuilds: filtered.unreadBuilds,
             })}
-          />
+          </div>
         ) : (
           <>
             <div className="space-mobile-list">
@@ -530,7 +531,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
                   ? (row.tagged.find((entry) => entry.release.id === row.current!.id)?.tags ?? [])
                   : [];
                 return (
-                  <div key={row.name} className="space-mobile-row" style={{ paddingLeft: 2, paddingRight: 2 }}>
+                  <div key={row.name} className="space-mobile-row">
                     <div className="space-mobile-row-head">
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <Link
@@ -604,7 +605,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
               })}
             </div>
             {shown.length > state.size ? (
-              <div style={{ display: 'flex', justifyContent: 'center', marginTop: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'center', padding: '12px 0' }}>
                 <Pagination
                   simple
                   size="small"
@@ -618,6 +619,7 @@ export default function TemplatesList({ data, actions, state, onChange, orgs, on
           </>
         )}
       </div>
+      </SectionPanel>
     </Space>
   );
 }

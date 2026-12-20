@@ -752,9 +752,11 @@ export default function NodeDetailPage() {
                     </Space>
                   ) : null}
                   <Table
+                    className="compact-table"
                     size="small"
                     rowKey="name"
                     pagination={false}
+                    scroll={{ x: 640 }}
                     dataSource={health.node_ctl?.reconciliations ?? []}
                     locale={{ emptyText: health.node_ctl ? 'No reconcilers reported' : 'node-ctl not reachable' }}
                     columns={[
@@ -958,7 +960,7 @@ export default function NodeDetailPage() {
                           </Button>
                         ) : null}
                       </Space>
-                      <Table size="small" rowKey="sandbox_id" pagination={false} dataSource={group.rows} columns={holdColumns} />
+                      <Table className="compact-table" size="small" rowKey="sandbox_id" pagination={false} scroll={{ x: 640 }} dataSource={group.rows} columns={holdColumns} />
                     </div>
                   ))}
                   <Collapse
@@ -990,11 +992,13 @@ export default function NodeDetailPage() {
                   />
                 ) : null}
                 <Table
+                  className="compact-table"
                   size="small"
                   rowKey="id"
                   loading={events === null && !eventsError}
                   dataSource={history}
                   pagination={false}
+                  scroll={{ x: 680 }}
                   locale={{ emptyText: events === null ? 'Not loaded' : 'No actions on this node among the audit events read' }}
                   columns={[
                     {
@@ -1130,11 +1134,13 @@ export default function NodeDetailPage() {
 
           <SectionPanel noPadding>
             <Table
+              className="compact-table"
               size="small"
               rowKey="id"
               loading={page === null && !pageError}
               dataSource={page?.sandboxes ?? []}
               pagination={false}
+              scroll={{ x: 760 }}
               locale={{
                 emptyText: pageError
                   ? 'Not loaded'

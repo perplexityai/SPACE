@@ -491,7 +491,9 @@ export default function OrgDetailPage() {
                     dataSource={users}
                     rowKey="id"
                     size="small"
+                    scroll={{ x: 640 }}
                     pagination={false}
+                    locale={{ emptyText: 'No users in this organization' }}
                     summary={() => (
                       <Table.Summary.Row>
                         <Table.Summary.Cell index={0} colSpan={4}>
@@ -588,6 +590,7 @@ export default function OrgDetailPage() {
                     rowKey="id"
                     dataSource={sandboxes ?? []}
                     loading={sandboxesLoading}
+                    scroll={{ x: 640 }}
                     pagination={false}
                     locale={{ emptyText: sandboxesError ? 'Not loaded' : 'No sandboxes on this page' }}
                     columns={[
