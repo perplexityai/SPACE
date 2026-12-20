@@ -359,6 +359,8 @@ space_rust_test(
     crate_name = "it",
     crate_root = "tests/it.rs",
     edition = "2024",
+    # Guest process spawning needs kernel interfaces unavailable in OCI.
+    nonroot_firecracker = True,
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
     },

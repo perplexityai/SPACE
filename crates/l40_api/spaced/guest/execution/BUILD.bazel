@@ -187,6 +187,8 @@ space_rust_test(
     crate_name = "pplx_space_spaced_guest_execution",
     crate_root = "src/lib.rs",
     edition = "2024",
+    # Guest process spawning needs kernel interfaces unavailable in OCI.
+    nonroot_firecracker = True,
     tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [

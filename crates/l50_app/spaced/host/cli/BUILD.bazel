@@ -68,6 +68,8 @@ space_rust_test(
     crate_root = "tests/output.rs",
     data = [":spaced-host"],
     edition = "2024",
+    # Guest process spawning needs kernel interfaces unavailable in OCI.
+    nonroot_firecracker = True,
     rustc_env = {
         "CARGO_BIN_EXE_spaced-host": "$(rootpath :spaced-host)",
     },

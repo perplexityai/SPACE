@@ -576,6 +576,15 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/node/mgr/server",
     },
+    # Snapshot lookup requires the empty installation root. The ordinary
+    # ext4 growth case operates on a regular file without a loop device.
+    nonroot_install_root = True,
+    nonroot_path_tools = [
+        "//bazel/worker:mkfs.ext4",
+        "//bazel/worker:dumpe2fs",
+        "//bazel/worker:e2fsck",
+        "//bazel/worker:resize2fs",
+    ],
     rustc_env = {
         "INSTA_WORKSPACE_ROOT": ".",
     },
