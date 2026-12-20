@@ -137,6 +137,7 @@ filegroup(
     srcs = [
         ".agents/plugins/pplx-space/skills/space-public-review/SKILL.md",
         ".config/nextest.toml",
+        ".github/actions/bazel-diff-gate/action.yml",
         ".github/pull_request_template.md",
         ".gitleaks.toml",
         "ARCHITECTURE.toml",
