@@ -11,6 +11,11 @@ import unittest
 import node_identities_layer
 import usrmerge_layer
 
+try:
+    import oci_account_layer
+except ImportError:  # pragma: no cover - allows standalone pytest invocation from repo root
+    from bazel import oci_account_layer
+
 
 class WorkerLayersTest(unittest.TestCase):
     def test_rewrite_path_usrmerge(self) -> None:
@@ -96,6 +101,25 @@ volmgr:space-volmgr:992:$SPACE_BUILDCLIENTS_GROUP
         self.assertEqual(
             users,
             [("space-volmgr", 992, "space-buildclients")],
+        )
+
+    def test_space_accounts_append_like_the_previous_layer(self) -> None:
+        groups, users = node_identities_layer.space_accounts(
+            [("users", 100), ("space-buildclients", 990)],
+            [("space-volmgr", 992, "space-buildclients")],
+        )
+        merged = oci_account_layer.merge_accounts(
+            {"passwd": "root:x:0:0:root:/root:/bin/bash\n", "group": "root:x:0:\nusers:x:100:\n"},
+            groups,
+            users,
+            shadow=False,
+        )
+        self.assertEqual(
+            merged,
+            {
+                "passwd": "root:x:0:0:root:/root:/bin/bash\nspace-volmgr:x:992:990::/nonexistent:/usr/sbin/nologin\n",
+                "group": "root:x:0:\nusers:x:100:\nspace-buildclients:x:990:\n",
+            },
         )
 
 

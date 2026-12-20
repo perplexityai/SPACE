@@ -2,7 +2,7 @@ schemaVersion: "2.0.0"
 
 metadataTest:
   workdir: "/space"
-  user: "955:955"
+  user: "space-rollout-mng"
   entrypoint: ["/opt/space/bin/space_rollout_mng"]
   labels:
     - key: "org.opencontainers.image.title"
@@ -22,6 +22,43 @@ fileExistenceTests:
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
 
+  # The account and its home, as groupadd/useradd --create-home make them.
+  - name: "/space home"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwx------"
+    uid: 955
+    gid: 955
+  - name: "/space/.bashrc from /etc/skel"
+    path: "/space/.bashrc"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 955
+    gid: 955
+  - name: "/space/.profile from /etc/skel"
+    path: "/space/.profile"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 955
+    gid: 955
+  - name: "/space/.bash_logout from /etc/skel"
+    path: "/space/.bash_logout"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 955
+    gid: 955
+  - name: "/etc/shadow"
+    path: "/etc/shadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+  - name: "/etc/gshadow"
+    path: "/etc/gshadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
 fileContentTests:
   - name: "space_rollout_mng uses shell bootstrap without system python3"
     path: "/opt/space/bin/space_rollout_mng"
@@ -29,3 +66,19 @@ fileContentTests:
       - "^#!/usr/bin/env bash"
     excludedContents:
       - "#!/usr/bin/env python"
+  - name: "space-rollout-mng user"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-rollout-mng:x:955:955::/space:/bin/sh$"
+  - name: "space-rollout-mng group"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-rollout-mng:x:955:$"
+  - name: "space-rollout-mng shadow entry, locked, with no last-change day"
+    path: "/etc/shadow"
+    expectedContents:
+      - "(?m)^space-rollout-mng:!:::::::$"
+  - name: "space-rollout-mng gshadow entry"
+    path: "/etc/gshadow"
+    expectedContents:
+      - "(?m)^space-rollout-mng:!::$"

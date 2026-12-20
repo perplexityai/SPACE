@@ -26,35 +26,20 @@
 normalizations: []
 differences:
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
-    kind: "config"
-    path: "User"
+    kind: "content"
+    path: "/etc/shadow"
     status: open
-    reason: "Legacy runs as the named service user; Bazel uses a bare uid:gid with no passwd entry."
+    reason: "Legacy useradd records the build day as the password's last change; Bazel leaves that field empty so the image does not depend on the build date."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
     kind: ["content", "missing", "mode"]
-    path: "/etc/{passwd,group,shadow,gshadow}{,-}"
+    path: "/etc/{passwd,group,shadow,gshadow}-"
     status: open
-    reason: "Legacy adds the service user and group with groupadd/useradd; Bazel adds no account entries."
+    reason: "Legacy groupadd/useradd leave backups of the base account files; Bazel keeps the base image's own backups and adds none."
   - image: "worker"
     kind: "content"
     path: "/etc/{passwd,group,shadow,gshadow}{,-}"
     status: open
     reason: "Legacy creates the node identities with groupadd/useradd; Bazel writes passwd and group lines that differ and no shadow entries."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver", "rollout-mng"]
-    kind: "missing"
-    path: "/space/.{bashrc,profile,bash_logout}"
-    status: open
-    reason: "Legacy useradd --create-home copies /etc/skel into /space."
-  - image: ["rollout-mng"]
-    kind: "missing"
-    path: "/space"
-    status: open
-    reason: "Legacy creates the /space home directory 0700 owned by the service user."
-  - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
-    kind: "owner"
-    path: "/space{,/bin,/bin/*,/smoke,/smoke/**}"
-    status: open
-    reason: "Legacy chowns /space to the service user; Bazel leaves it root-owned."
   - image: ["api", "cluster-controller", "data-plane", "openshell-driver"]
     kind: "missing"
     path: "/{etc,usr,var}/**"
@@ -190,11 +175,6 @@ differences:
     path: "/tmp/uv-*.lock"
     status: open
     reason: "Legacy leaves an empty uv lock file from the build."
-  - image: ["rollout-mng"]
-    kind: "missing"
-    path: "/etc/{gshadow,shadow}-"
-    status: open
-    reason: "Legacy account tools leave backup files."
   - image: ["worker"]
     kind: "config"
     path: "Shell"

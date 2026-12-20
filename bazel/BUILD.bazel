@@ -9,7 +9,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_itest//:itest.bzl", "service_test")
 load("@rules_java//java:java_binary.bzl", "java_binary")
 load("@rules_java//java:java_import.bzl", "java_import")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
@@ -725,6 +725,40 @@ py_test(
         "@pip//pyyaml",
         "@rules_python//python/runfiles",
     ],
+)
+
+# ---------------------------------------------------------------------------
+# Image accounts: base account files plus groupadd/useradd-style entries
+# ---------------------------------------------------------------------------
+
+py_library(
+    name = "oci_account_layer_lib",
+    srcs = ["oci_account_layer.py"],
+    imports = ["."],
+    visibility = [
+        "//bazel/worker:__pkg__",
+        "//docker:__pkg__",
+    ],
+)
+
+py_binary(
+    name = "oci_account_layer",
+    srcs = ["oci_account_layer.py"],
+    main = "oci_account_layer.py",
+    # The library above compiles the same source.
+    precompile = "disabled",
+    visibility = ["//docker:__pkg__"],
+)
+
+space_py_test(
+    name = "oci_account_layer_test",
+    size = "small",
+    srcs = [
+        "oci_account_layer_test.py",
+        "oci_test_images.py",
+    ],
+    imports = ["."],
+    deps = [":oci_account_layer_lib"],
 )
 
 # ---------------------------------------------------------------------------

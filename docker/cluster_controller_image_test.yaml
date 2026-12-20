@@ -2,7 +2,7 @@ schemaVersion: "2.0.0"
 
 metadataTest:
   workdir: "/space"
-  user: "953:953"
+  user: "space-cluster-controller"
   labels:
     - key: "org.opencontainers.image.title"
       value: "space-cluster-controller"
@@ -23,3 +23,64 @@ fileExistenceTests:
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
+  # The account and its home, as groupadd/useradd --create-home make them.
+  - name: "/space home"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 953
+    gid: 953
+  - name: "/space/.bashrc from /etc/skel"
+    path: "/space/.bashrc"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 953
+    gid: 953
+  - name: "/space/.profile from /etc/skel"
+    path: "/space/.profile"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 953
+    gid: 953
+  - name: "/space/.bash_logout from /etc/skel"
+    path: "/space/.bash_logout"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 953
+    gid: 953
+  - name: "space-cluster-controller owned by space-cluster-controller"
+    path: "/space/bin/space-cluster-controller"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+    uid: 953
+    gid: 953
+  - name: "/etc/shadow"
+    path: "/etc/shadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+  - name: "/etc/gshadow"
+    path: "/etc/gshadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+
+fileContentTests:
+  - name: "space-cluster-controller user"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-cluster-controller:x:953:953::/space:/bin/sh$"
+  - name: "space-cluster-controller group"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-cluster-controller:x:953:$"
+  - name: "space-cluster-controller shadow entry, locked, with no last-change day"
+    path: "/etc/shadow"
+    expectedContents:
+      - "(?m)^space-cluster-controller:!:::::::$"
+  - name: "space-cluster-controller gshadow entry"
+    path: "/etc/gshadow"
+    expectedContents:
+      - "(?m)^space-cluster-controller:!::$"

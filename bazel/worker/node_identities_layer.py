@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import io
-import json
 import re
-import tarfile
 from pathlib import Path
+
+try:
+    import oci_account_layer
+except ImportError:  # pragma: no cover - allows standalone pytest invocation from repo root
+    from bazel import oci_account_layer
 
 _ASSIGN_RE = re.compile(r"^([A-Z0-9_]+)=([^\s#\"']+)$")
 _BLOCK_RE = re.compile(r'^([A-Z0-9_]+)="\n(.*?)\n"$', re.MULTILINE | re.DOTALL)
@@ -49,96 +51,20 @@ def parse_node_identities(text: str) -> tuple[list[tuple[str, int]], list[tuple[
     return groups, users
 
 
-def _read_oci_base_etc(oci_dir: Path) -> tuple[str, str]:
-    """Extract /etc/passwd and /etc/group from an OCI image layout directory."""
-    index = json.loads((oci_dir / "index.json").read_text(encoding="utf-8"))
-    manifest_desc = index["manifests"][0]
-    manifest_digest = manifest_desc["digest"].split(":", 1)[1]
-    manifest = json.loads((oci_dir / "blobs" / "sha256" / manifest_digest).read_text(encoding="utf-8"))
-
-    # Handle OCI image index pointing to a platform manifest list.
-    if "manifests" in manifest:
-        chosen = None
-        for m in manifest["manifests"]:
-            plat = m.get("platform") or {}
-            if plat.get("os") == "linux" and plat.get("architecture") == "amd64":
-                chosen = m
-                break
-        if chosen is None:
-            chosen = manifest["manifests"][0]
-        manifest_digest = chosen["digest"].split(":", 1)[1]
-        manifest = json.loads((oci_dir / "blobs" / "sha256" / manifest_digest).read_text(encoding="utf-8"))
-
-    passwd_text: str | None = None
-    group_text: str | None = None
-    for layer in manifest.get("layers", []):
-        layer_digest = layer["digest"].split(":", 1)[1]
-        layer_path = oci_dir / "blobs" / "sha256" / layer_digest
-        with tarfile.open(layer_path, "r:*") as tf:
-            for member in tf.getmembers():
-                norm = member.name.lstrip("./")
-                if norm == "etc/passwd":
-                    f = tf.extractfile(member)
-                    if f is not None:
-                        passwd_text = f.read().decode("utf-8")
-                elif norm == "etc/group":
-                    f = tf.extractfile(member)
-                    if f is not None:
-                        group_text = f.read().decode("utf-8")
-
-    if passwd_text is None or group_text is None:
-        raise RuntimeError(f"Could not find /etc/passwd and /etc/group in OCI layout {oci_dir}")
-    return passwd_text, group_text
-
-
-def merge_identities(
-    base_passwd: str,
-    base_group: str,
+def space_accounts(
     groups: list[tuple[str, int]],
     users: list[tuple[str, int, str]],
-) -> tuple[str, str]:
-    """Append SPACE groups and users to base /etc/group and /etc/passwd."""
-    existing_groups = {line.split(":", 1)[0]: int(line.split(":")[2]) for line in base_group.splitlines() if line.strip()}
-    existing_users = {line.split(":", 1)[0]: int(line.split(":")[2]) for line in base_passwd.splitlines() if line.strip()}
-
-    group_lines = [line for line in base_group.splitlines() if line.strip()]
-    gid_by_name = dict(existing_groups)
-    for name, gid in groups:
-        if name in existing_groups:
-            if existing_groups[name] != gid:
-                raise ValueError(f"Group {name} already exists with GID {existing_groups[name]} != {gid}")
-            continue
-        group_lines.append(f"{name}:x:{gid}:")
-        gid_by_name[name] = gid
-
-    passwd_lines = [line for line in base_passwd.splitlines() if line.strip()]
-    for user, uid, group_name in users:
-        if group_name not in gid_by_name:
-            raise ValueError(f"Primary group {group_name} for user {user} not found")
-        primary_gid = gid_by_name[group_name]
-        if user in existing_users:
-            if existing_users[user] != uid:
-                raise ValueError(f"User {user} already exists with UID {existing_users[user]} != {uid}")
-            continue
-        passwd_lines.append(f"{user}:x:{uid}:{primary_gid}::/nonexistent:/usr/sbin/nologin")
-
-    return "\n".join(passwd_lines) + "\n", "\n".join(group_lines) + "\n"
-
-
-def write_layer_tar(out_tar: Path, passwd_text: str, group_text: str) -> None:
-    out_tar.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(out_tar, "w") as tf:
-        for rel_path, content in [("etc/passwd", passwd_text), ("etc/group", group_text)]:
-            data = content.encode("utf-8")
-            info = tarfile.TarInfo(name=rel_path)
-            info.size = len(data)
-            info.mode = 0o644
-            info.uid = 0
-            info.gid = 0
-            info.uname = "root"
-            info.gname = "root"
-            info.mtime = 0
-            tf.addfile(info, io.BytesIO(data))
+) -> tuple[list[oci_account_layer.Group], list[oci_account_layer.User]]:
+    """The SPACE groups and users as `oci_account_layer` accounts."""
+    return (
+        [oci_account_layer.Group(name, gid) for name, gid in groups],
+        [
+            oci_account_layer.User(
+                user, uid, group, "/nonexistent", "/usr/sbin/nologin"
+            )
+            for user, uid, group in users
+        ],
+    )
 
 
 def main() -> None:
@@ -148,10 +74,12 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
 
-    groups, users = parse_node_identities(args.identities_sh.read_text(encoding="utf-8"))
-    base_passwd, base_group = _read_oci_base_etc(args.base_oci_dir)
-    merged_passwd, merged_group = merge_identities(base_passwd, base_group, groups, users)
-    write_layer_tar(args.out, merged_passwd, merged_group)
+    groups, users = space_accounts(
+        *parse_node_identities(args.identities_sh.read_text(encoding="utf-8"))
+    )
+    oci_account_layer.build_layer(
+        args.base_oci_dir, args.out, groups, users, [], shadow=False
+    )
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ schemaVersion: "2.0.0"
 
 metadataTest:
   workdir: "/space"
-  user: "954:954"
+  user: "space-data-plane"
   exposedPorts: ["8090"]
   labels:
     - key: "org.opencontainers.image.title"
@@ -24,3 +24,64 @@ fileExistenceTests:
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
+  # The account and its home, as groupadd/useradd --create-home make them.
+  - name: "/space home"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 954
+    gid: 954
+  - name: "/space/.bashrc from /etc/skel"
+    path: "/space/.bashrc"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 954
+    gid: 954
+  - name: "/space/.profile from /etc/skel"
+    path: "/space/.profile"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 954
+    gid: 954
+  - name: "/space/.bash_logout from /etc/skel"
+    path: "/space/.bash_logout"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 954
+    gid: 954
+  - name: "space-data-plane-svc owned by space-data-plane"
+    path: "/space/bin/space-data-plane-svc"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+    uid: 954
+    gid: 954
+  - name: "/etc/shadow"
+    path: "/etc/shadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+  - name: "/etc/gshadow"
+    path: "/etc/gshadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+
+fileContentTests:
+  - name: "space-data-plane user"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-data-plane:x:954:954::/space:/bin/sh$"
+  - name: "space-data-plane group"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-data-plane:x:954:$"
+  - name: "space-data-plane shadow entry, locked, with no last-change day"
+    path: "/etc/shadow"
+    expectedContents:
+      - "(?m)^space-data-plane:!:::::::$"
+  - name: "space-data-plane gshadow entry"
+    path: "/etc/gshadow"
+    expectedContents:
+      - "(?m)^space-data-plane:!::$"

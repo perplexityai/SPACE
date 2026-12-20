@@ -2,7 +2,7 @@ schemaVersion: "2.0.0"
 
 metadataTest:
   workdir: "/space"
-  user: "1000:1000"
+  user: "space-openshell-driver"
   entrypoint: ["/space/bin/space-openshell-driver-svc"]
   labels:
     - key: "org.opencontainers.image.title"
@@ -24,3 +24,64 @@ fileExistenceTests:
   - name: "build-git-sha"
     path: "/etc/space/build-git-sha"
     shouldExist: true
+  # The account and its home, as groupadd/useradd --create-home make them.
+  - name: "/space home"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 1000
+    gid: 1000
+  - name: "/space/.bashrc from /etc/skel"
+    path: "/space/.bashrc"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 1000
+    gid: 1000
+  - name: "/space/.profile from /etc/skel"
+    path: "/space/.profile"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 1000
+    gid: 1000
+  - name: "/space/.bash_logout from /etc/skel"
+    path: "/space/.bash_logout"
+    shouldExist: true
+    permissions: "-rw-r--r--"
+    uid: 1000
+    gid: 1000
+  - name: "space-openshell-driver-svc owned by space-openshell-driver"
+    path: "/space/bin/space-openshell-driver-svc"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+    uid: 1000
+    gid: 1000
+  - name: "/etc/shadow"
+    path: "/etc/shadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+  - name: "/etc/gshadow"
+    path: "/etc/gshadow"
+    shouldExist: true
+    permissions: "-rw-r-----"
+    uid: 0
+    gid: 42
+
+fileContentTests:
+  - name: "space-openshell-driver user"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-openshell-driver:x:1000:1000::/space:/bin/sh$"
+  - name: "space-openshell-driver group"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-openshell-driver:x:1000:$"
+  - name: "space-openshell-driver shadow entry, locked, with no last-change day"
+    path: "/etc/shadow"
+    expectedContents:
+      - "(?m)^space-openshell-driver:!:::::::$"
+  - name: "space-openshell-driver gshadow entry"
+    path: "/etc/gshadow"
+    expectedContents:
+      - "(?m)^space-openshell-driver:!::$"

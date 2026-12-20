@@ -19,6 +19,7 @@ py_binary(
     name = "node_identities_layer_tool",
     srcs = ["node_identities_layer.py"],
     main = "node_identities_layer.py",
+    deps = ["//bazel:oci_account_layer_lib"],
 )
 
 run_binary(
@@ -221,5 +222,8 @@ space_py_test(
         "worker_layers_test.py",
     ],
     imports = ["."],
-    deps = [":usrmerge_lib"],
+    deps = [
+        ":usrmerge_lib",
+        "//bazel:oci_account_layer_lib",
+    ],
 )
