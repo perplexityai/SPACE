@@ -88,11 +88,10 @@ jobs:
           source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
 
-      - name: Start background Kind cluster and seed builder preparation
+      - name: Start background Kind cluster preparation
         env:
           SPACE_KIND_CLUSTER: space-local
           SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
           SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
         run: |
           set -euo pipefail
@@ -100,8 +99,7 @@ jobs:
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
-          # Overlap Kind node image ensure + cluster creation and seed-builder
-          # warmup with setup-buildbuddy and the single `bazel test` build phase.
+          # Prepare the cluster while Bazel builds the service images and seed.
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
@@ -116,16 +114,6 @@ jobs:
             t2=$SECONDS
             echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
           ' _ "${precreate_done}"
-
-          bash ci/scripts/background-step.sh start seed-builder bash -c '
-            set -euo pipefail
-            exec >bazel-kind-diagnostics/seed-builder.log 2>&1
-            t0=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] seed-builder: build-seed.sh --builder-only ==="
-            bash infra/space/kind/scripts/build-seed.sh --builder-only
-            t1=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] seed-builder: finished ($((t1 - t0))s) ==="
-          '
 
       - uses: ./.github/actions/setup-buildbuddy
         with:
@@ -147,7 +135,6 @@ jobs:
           SPACE_KIND_STORAGE_CREDENTIALS: static
           SPACE_KIND_TELEMETRY_MODE: off
           SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
           SPACE_SDK_GENERATOR_MIRROR: ghcr.io/perplexityai/space-ci-mirror
         run: |
           set -euo pipefail
@@ -163,13 +150,6 @@ jobs:
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \
               //bazel/systemtest:kind_direct_smoke_test || test_rc=$?
-
-          seed_rc=0
-          bash ci/scripts/background-step.sh wait seed-builder || seed_rc=$?
-          if (( seed_rc != 0 )); then
-            echo "::warning::Background seed-builder warmup exited ${seed_rc}; main seed build ran its own path"
-            tail -n 80 bazel-kind-diagnostics/seed-builder.log || true
-          fi
 
           prep_rc=0
           bash ci/scripts/background-step.sh wait kind-precreate || prep_rc=$?
@@ -193,7 +173,7 @@ jobs:
             fi
           done
           if [[ "${{ job.status }}" == "failure" ]]; then
-            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/seed-builder.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
+            for f in bazel-kind-diagnostics/precreate-cluster.log bazel-kind-diagnostics/plugin-provision-*.log bazel-kind-diagnostics/tilt-*.log; do
               if [[ -f "$f" ]]; then
                 echo "=== tail -n 120 $f ==="
                 tail -n 120 "$f" || true

@@ -31,6 +31,7 @@
 #   a tool be given `pinned`'s reference; otherwise give it the name itself.
 #
 # Usage: ci/scripts/mirror-images.sh publish
+#        ci/scripts/mirror-images.sh entries  # print the publication plan offline
 #        ci/scripts/mirror-images.sh pull <name>...
 #        ci/scripts/mirror-images.sh build-contexts <dockerfile>...
 #        ci/scripts/mirror-images.sh listed <name>
@@ -345,6 +346,10 @@ publish() {
 }
 
 case "${1:-}" in
+    entries)
+        [ $# -eq 1 ] || { echo "usage: $0 entries" >&2; exit 2; }
+        entries
+        ;;
     publish)
         [ $# -eq 1 ] || { echo "usage: $0 publish" >&2; exit 2; }
         publish
@@ -386,7 +391,7 @@ case "${1:-}" in
         } END { exit !found }'
         ;;
     *)
-        echo "usage: $0 publish|pull <name>...|build-contexts <dockerfile>...|listed <name>|pinned <name>|verified <name>" >&2
+        echo "usage: $0 entries|publish|pull <name>...|build-contexts <dockerfile>...|listed <name>|pinned <name>|verified <name>" >&2
         exit 2
         ;;
 esac

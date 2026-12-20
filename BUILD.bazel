@@ -464,7 +464,10 @@ filegroup(
 filegroup(
     name = "kind_node_files",
     srcs = glob(["infra/space/kind/node/**"]),
-    visibility = ["//scripts/tests:__pkg__"],
+    visibility = [
+        "//ci/scripts:__pkg__",
+        "//scripts/tests:__pkg__",
+    ],
 )
 
 filegroup(

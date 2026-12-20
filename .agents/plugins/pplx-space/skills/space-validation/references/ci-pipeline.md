@@ -9,14 +9,10 @@ Bazel lanes they call (`bazel-ci.yml`, `bazel-host-tests-ci.yml`,
 change cannot affect. CI does not run Cargo, nextest or the old shell runners
 to test the tree; `bazel/AGENTS.md` describes how to add or change a lane.
 
-GitHub Actions jobs get the same kind of image through `ci/scripts/ci-image.sh`.
-Its tag hashes `ci/Dockerfile.ci`, `rust-toolchain.toml`, and
-`docker/build-btrfs-progs.sh`. Only main pushes publish it to
-`ghcr.io/perplexityai/space-ci`.
-Other jobs pull that tag and build locally when it is new or unavailable, so a
-change to any input is still tested before it merges. Keep tools that every
-run needs, such as cargo-vet and cargo-deny, in the Dockerfile rather than
-installing them in a job.
+Main CI runs `//ci/scripts:infra_images` to refresh the mirror and publish
+the Kind node image. These are host Docker operations, not cacheable build
+actions. Bazel Kind uses service tarballs and a seed rootfs built by Bazel,
+not a BuildKit registry layer cache.
 
 Every third-party image GitHub CI pulls or builds from is listed in
 `ci/mirrored-images.txt`, pinned by digest: the test containers, the SDK
