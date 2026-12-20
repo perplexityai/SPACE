@@ -384,6 +384,7 @@ filegroup(
     visibility = [
         "//bazel:__pkg__",
         "//crates/l10_foundation/observability:__pkg__",
+        "//crates/tools/archcheck:__pkg__",
         "//scripts/tests:__pkg__",
     ],
 )

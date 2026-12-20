@@ -20,6 +20,7 @@ load(
     "MAIN_CI_NON_BAZEL_FEATURES",
 )
 load("//bazel:pytest.bzl", "space_py_test")
+load("//bazel:rust.bzl", "archcheck_workspace_test")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -36,6 +37,7 @@ load(
 )
 
 exports_files([
+    "archcheck_test.sh",
     "gateway_traffic_runner.sh",
     "pytest_main.py",
     "requirements_test.txt",
@@ -622,29 +624,11 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
-sh_test(
+archcheck_workspace_test(
     name = "repo_structure_test",
     size = "small",
-    srcs = ["archcheck_test.sh"],
-    data = [
-        "//:ARCHITECTURE.toml",
-        "//:Cargo.lock",
-        "//:Cargo.toml",
-        "//:architecture-baseline.toml",
-        "//:db_inputs",
-        "//:workspace_crate_sources",
-        "//crates/tools/archcheck",
-        "@rules_rust//rust/toolchain:current_cargo_files",
-        "@rules_rust//rust/toolchain:current_rustc_files",
-    ],
-    env = {
-        "ARCHCHECK_RLOCATION": "$(rlocationpath //crates/tools/archcheck)",
-        "CARGO_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_cargo_files)",
-        "CARGO_TOML_RLOCATION": "$(rlocationpath //:Cargo.toml)",
-        "RUSTC_RLOCATION": "$(rlocationpath @rules_rust//rust/toolchain:current_rustc_files)",
-    },
+    binary = "//crates/tools/archcheck",
     tags = ["repo-structure"],
-    deps = ["@rules_shell//shell/runfiles"],
 )
 
 # ---------------------------------------------------------------------------
