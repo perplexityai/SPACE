@@ -235,6 +235,20 @@ if miss SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 bash "$image_script" ensure --boots
   fail "a miss with prebuilt service images succeeded"
 fi
 refused "a miss with prebuilt service images"
+# An operator-supplied image is the one the config names: a local one passes
+# without the publication, and a missing one is refused, never built.
+supplied=example.test/space-kind-node:supplied
+: >"$work/calls"
+printf '%s\n' "$supplied" >"$work/local"
+[[ "$(with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
+  SPACE_KIND_NODE_IMAGE="$supplied" bash "$image_script" ensure 2>/dev/null)" == "$supplied" ]] \
+  || fail "a local supplied node image was refused"
+if grep -q "^pull \|^bazel " "$work/calls"; then fail "a local supplied node image pulled or built"; fi
+if miss SPACE_KIND_NODE_IMAGE="$supplied" bash "$image_script" ensure --bootstrap; then
+  fail "a missing supplied node image succeeded"
+fi
+refused "a missing supplied node image"
+grep -q "SPACE_KIND_NODE_IMAGE names it" "$work/err" || fail "a missing supplied node image did not name the override"
 if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
   for builder in bazel docker; do
     if miss SPACE_KIND_IMAGE_BUILDER="$builder" bash "$image_script" ensure --bootstrap; then

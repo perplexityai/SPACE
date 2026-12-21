@@ -19,7 +19,8 @@
 #            tag, else pull it from GHCR. Main CI publishes each new tag. Bazel
 #            is the only builder, and its images carry other tags, so a
 #            registry miss (a tag main has not published yet, or no access)
-#            fails here with the remedy. When
+#            fails here with the remedy. SPACE_KIND_NODE_IMAGE, when set,
+#            is the reference made available instead, and is never built. When
 #            SPACE_CI_IMAGE_MIRROR is set, also take cluster-base from the
 #            mirror, or else from its source, so `kind create` does not pull it
 #            from Docker Hub; if both fail, `kind create` pulls it as before.
@@ -212,7 +213,9 @@ PY
 ensure() {
   local ref error status=0
   ensure_cluster_base
-  ref="$(image_ref)"
+  # SPACE_KIND_NODE_IMAGE replaces the publication in the rendered config, so
+  # it is the reference to make present. Nothing here builds it.
+  ref="${SPACE_KIND_NODE_IMAGE:-$(image_ref)}"
   if docker image inspect "${ref}" >/dev/null 2>&1; then
     log "using the local ${ref}"
   else
@@ -242,6 +245,10 @@ ensure() {
         fi
       fi
       log "ERROR: ${ref} is not available and nothing here can build it."
+      if [[ -n "${SPACE_KIND_NODE_IMAGE:-}" ]]; then
+        log "  SPACE_KIND_NODE_IMAGE names it: load or pull that image, or unset it to use the published one."
+        return 1
+      fi
       log "  Pull it: log in to ${REPOSITORY%%/*} (or set GHCR_TOKEN) with an account that can read the package."
       log "  Or build it: on Linux x86_64 with Bazelisk installed as bazel, infra/space/kind/scripts/up.sh"
       log "  builds and loads the node images with Bazel (//bazel/kind_node:image)."
