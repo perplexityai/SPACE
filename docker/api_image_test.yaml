@@ -1,6 +1,8 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: ["bash"]
   workdir: "/space"
   user: "952:952"
   exposedPorts: ["8080"]
@@ -22,24 +24,31 @@ fileExistenceTests:
   - name: "space-api-svc"
     path: "/space/bin/space-api-svc"
     shouldExist: true
+    isExecutableBy: other
   - name: "space-db-migrator"
     path: "/space/bin/space-db-migrator"
     shouldExist: true
+    isExecutableBy: other
   - name: "space-template-publish"
     path: "/space/bin/space-template-publish"
     shouldExist: true
+    isExecutableBy: other
   - name: "space-db-migrate.sh"
     path: "/space/bin/space-db-migrate.sh"
     shouldExist: true
+    isExecutableBy: other
   - name: "space-db-bootstrap-roles.sh"
     path: "/space/bin/space-db-bootstrap-roles.sh"
     shouldExist: true
+    isExecutableBy: other
   - name: "space-db-provision.sh"
     path: "/space/bin/space-db-provision.sh"
     shouldExist: true
+    isExecutableBy: other
   - name: "space_cluster_smoke"
     path: "/space/smoke/bin/space_cluster_smoke"
     shouldExist: true
+    isExecutableBy: other
   - name: "smoke pyproject.toml"
     path: "/space/smoke/suites/pyproject.toml"
     shouldExist: true

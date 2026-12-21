@@ -1,6 +1,8 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: ["bash"]
   workdir: "/space"
   user: "954:954"
   exposedPorts: ["8090"]
@@ -18,6 +20,7 @@ fileExistenceTests:
   - name: "space-data-plane-svc"
     path: "/space/bin/space-data-plane-svc"
     shouldExist: true
+    isExecutableBy: other
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true

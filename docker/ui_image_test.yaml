@@ -1,6 +1,7 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: ["docker-entrypoint.sh"]
   workdir: "/space/ui"
   user: "node"
   exposedPorts: ["3000"]
@@ -25,6 +26,10 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "Node entrypoint"
+    path: "/usr/local/bin/docker-entrypoint.sh"
+    shouldExist: true
+    isExecutableBy: other
   - name: "server.js"
     path: "/space/ui/server.js"
     shouldExist: true
@@ -37,6 +42,7 @@ fileExistenceTests:
   - name: "node"
     path: "/usr/local/bin/node"
     shouldExist: true
+    isExecutableBy: other
 
 fileContentTests:
   - name: "package.json marks server.js as an ES module"

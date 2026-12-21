@@ -1,6 +1,8 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: []
   labels:
     - key: "org.opencontainers.image.title"
       value: "space-buildmgr-bundle"
@@ -12,15 +14,24 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "Seed recipe"
+    path: "/bundle/space/templates/firecracker/recipes/seed.toml"
+    shouldExist: true
+  - name: "Code runtime recipe"
+    path: "/bundle/space/templates/firecracker/recipes/code-runtime.toml"
+    shouldExist: true
   - name: "space-buildmgr"
     path: "/bundle/space/bin/space-buildmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-tmplmgr"
     path: "/bundle/space/bin/space-tmplmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-db-migrator"
     path: "/bundle/space/bin/space-db-migrator"
     shouldExist: true
+    isExecutableBy: any
   - name: "build-git-sha"
     path: "/bundle/space/etc/build-git-sha"
     shouldExist: true
