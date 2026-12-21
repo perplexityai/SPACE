@@ -47,14 +47,15 @@ Rust CI checks run under Bazel:
   the seed ext4 population test (`privileged-ext4`), as root without it.
 
 `.config/nextest.toml` stays the source of truth for which tests need root or
-services: `//bazel:suite_parity_test` fails when `bazel/rust_suites.bzl`
-drifts from its `privileged` group or service-backed overrides, and
-`//bazel:nonroot_runner` runs the unprivileged complement of a privileged
-binary as a non-root user. Add a test to the `privileged` group when it needs
-root, kernel capabilities, devices or its own containers, or when its root
-path differs from its unprivileged one. Have such tests call
-`pplx_space_test_env::root_or_skip`: ordinary Rust test targets and
-`nonroot_<name>` companions run with
+services: `//bazel:suite_parity_test` compares `bazel/rust_suites.bzl`
+against its `privileged` group and Redis package overrides exactly, while
+enforcing only a minimum count for `POSTGRES_BACKED_RUST_TESTS` (check
+Postgres-backed membership separately); `//bazel:nonroot_runner` runs the
+unprivileged complement of a privileged binary as a non-root user. Add a test
+to the `privileged` group when it needs root, kernel capabilities, devices or
+its own containers, or when its root path differs from its unprivileged one.
+Have such tests call `pplx_space_test_env::root_or_skip`: ordinary Rust test
+targets and `nonroot_<name>` companions run with
 `SPACE_CI_REQUIRE_TEST_PRIVILEGE=unprivileged`, so one missing from the group
 fails there.
 
