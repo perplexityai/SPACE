@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import fnmatch
 import getpass
 import hashlib
 import os
@@ -32,12 +33,13 @@ EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 SHELLS = {"bash": ["bash", "--noprofile", "--norc", "-eo", "pipefail"], None: ["bash", "-e"]}
 
 
-# Set by `bazel run` for this binary; CI steps never see them.
-BAZEL_RUN_ENV = ("RUNFILES_", "PYTHON", "BUILD_WORKSPACE_DIRECTORY", "BUILD_WORKING_DIRECTORY", "JAVA_RUNFILES")
+def matches(name: str, patterns) -> bool:
+    return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
 
-def clean_env(drop=()) -> dict:
-    return {k: v for k, v in os.environ.items() if not k.startswith(BAZEL_RUN_ENV) and k not in drop}
+def clean_env(allow) -> dict:
+    """Only the caller's variables that steps.toml [runner.allow_env] names, as on a fresh CI runner."""
+    return {k: v for k, v in os.environ.items() if matches(k, allow)}
 
 
 class Unsupported(Exception):
@@ -76,10 +78,16 @@ def classify(repo: Path, plan: dict):
     """Returns (local steps in plan order, ci_only (id, reason) list, problems)."""
     by_step = {s["id"]: s for s in plan.get("step", [])}
     by_job = {j["id"]: j["ci_only"] for j in plan.get("job", [])}
+    ids = [e["id"] for e in plan.get("step", []) + plan.get("job", [])]
+    problems = [f"{i}: steps.toml lists it more than once" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    seen = set()
     uses = plan.get("uses", {})
-    local, ci_only, problems, used = {}, [], [], set()
+    local, ci_only, used = {}, [], set()
     order = {}
     for sid, job, step, wenv, jenv in steps_of(repo):
+        if sid in seen:
+            problems.append(f"{sid}: two steps in this job have the same name; give one a distinct `name:`")
+        seen.add(sid)
         if sid in by_step:
             used.add(sid)
             entry = by_step[sid]
@@ -155,6 +163,17 @@ def git(*args, cwd=None, env=None) -> str:
     return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, text=True, capture_output=True).stdout.strip()
 
 
+def untested(repo: Path) -> list:
+    """Lines naming files the run does not test: it tests the committed head, as CI does."""
+    out = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=repo, check=True, text=True, capture_output=True).stdout
+    status = [line for line in out.split("\0") if line]
+    groups = {"tracked files with uncommitted changes": [l[3:] for l in status if not l.startswith("??")],
+              "untracked files not ignored by git": [l[3:] for l in status if l.startswith("??")]}
+    return [f"preflight: {len(files)} {kind}, not tested (only the committed head is): "
+            + ", ".join(files[:10]) + (" ..." if len(files) > 10 else "")
+            for kind, files in groups.items() if files]
+
+
 def check_disk(paths, need_gb: int):
     """Exits before any work when a filesystem the run writes to has less than need_gb free."""
     for path in paths:
@@ -168,16 +187,16 @@ def check_disk(paths, need_gb: int):
                      "run from a machine whose home disk has room, then rerun.")
 
 
-def check_tools(tree: Path, drop):
+def check_tools(tree: Path, allow):
+    for tool in ("bazel", "git", "jq", "python3"):
+        if not shutil.which(tool):
+            sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
     want = (tree / ".bazelversion").read_text().strip()
-    env = clean_env(drop)
+    env = clean_env(allow)
     got = subprocess.run(["bazel", "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
     if got != [want]:
         sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `{shutil.which('bazel')} --version` in {tree} "
                  f"prints {got}. Put bazelisk first on PATH as `bazel`.")
-    for tool in ("git", "jq", "python3"):
-        if not shutil.which(tool):
-            sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
 
 
 def tag_re(names) -> str:
@@ -185,7 +204,7 @@ def tag_re(names) -> str:
     return "[\\[ ](" + "|".join(map(re.escape, names)) + ")[,\\]]"
 
 
-def exclude_tests(tree: Path, tags: dict, drop) -> list:
+def exclude_tests(tree: Path, tags: dict, allow) -> list:
     """Adds `tags` to the CI test filter in the worktree; returns (tag, count, reason).
 
     Fails closed when a tag matches no test, or when a test asks for a CI
@@ -201,7 +220,7 @@ def exclude_tests(tree: Path, tags: dict, drop) -> list:
                      f' except attr(tags, "{tag_re(tags)}", $t)')
     counts = {}
     for tag, query in queries.items():
-        out = subprocess.run(["bazel", "query", "--output=label", let + query], cwd=tree, env=clean_env(drop), text=True, capture_output=True)
+        out = subprocess.run(["bazel", "query", "--output=label", let + query], cwd=tree, env=clean_env(allow), text=True, capture_output=True)
         if out.returncode != 0:
             sys.exit(f"preflight: `bazel query '{let + query}'` failed; failing closed.\n{out.stderr[-2000:]}")
         counts[tag] = out.stdout.split()
@@ -250,7 +269,7 @@ def reached_last_step(local, ran, failed) -> bool:
 
 def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     values = ctx["values"]
-    env = clean_env(ctx["drop_env"])
+    env = clean_env(ctx["allow"])
     for key, value in {**wenv, **jenv, **step.get("env", {})}.items():
         if key not in ctx["drop_env"]:
             env[key] = expand(value, values, sid)
@@ -288,8 +307,8 @@ def main() -> int:
         branch = args.base.removeprefix("origin/")
         git("fetch", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=repo)
     base, head = git("rev-parse", f"{args.base}^{{commit}}", cwd=repo), git("rev-parse", f"{args.head}^{{commit}}", cwd=repo)
-    if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
-        print("preflight: the working tree has uncommitted changes; they are not tested.")
+    for line in untested(repo):
+        print(line)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
           f"preflight: to clean: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
@@ -306,7 +325,10 @@ def main() -> int:
     merge = make_merge(repo, base, head)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
-    check_tools(tree, set(runner["drop_env"]))
+    allow = runner["allow_env"]
+    if dropped := sorted(k for k in os.environ if not matches(k, allow) and matches(k, runner["notable_env"])):
+        print(f"preflight: not passed to CI steps, as on a CI runner (they change what checks do): {', '.join(dropped)}")
+    check_tools(tree, allow)
     # A merge that predates this tool has no steps.toml; use the running copy's.
     plan = load_plan(tree if (tree / "ci/preflight/steps.toml").exists() else OWN)
     local, ci_only, problems = classify(tree, plan)
@@ -314,7 +336,7 @@ def main() -> int:
     if problems:
         print("preflight: ci/preflight/steps.toml does not match the workflows:\n  " + "\n  ".join(problems))
         return 1
-    excluded = exclude_tests(tree, plan["exclude_test_tags"], set(plan["runner"]["drop_env"]))
+    excluded = exclude_tests(tree, plan["exclude_test_tags"], allow)
     temp = cache / "runner-temp"
     for child in temp.glob("*") if temp.exists() else []:
         if child.name not in plan["runner"]["keep"]:
@@ -323,7 +345,7 @@ def main() -> int:
     values = {k: v.format(base=base, head=head, merge=merge, temp=temp, tree=tree, draft="false")
               for k, v in plan["expressions"].items()}
     runner_env = {k: v.format(base=base, head=head, merge=merge, temp=temp, tree=tree) for k, v in plan["runner"]["env"].items()}
-    ctx = {"values": values, "drop_env": set(plan["runner"]["drop_env"]), "temp": temp, "tree": tree, "runner_env": runner_env}
+    ctx = {"values": values, "drop_env": set(plan["runner"]["drop_env"]), "allow": allow, "temp": temp, "tree": tree, "runner_env": runner_env}
     ci_bin = temp / "space-ci-bin"
     ci_bin.mkdir(exist_ok=True)
     (ci_bin / "bazel").symlink_to(tree / "tools/ci/bazel.sh")

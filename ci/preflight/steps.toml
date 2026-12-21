@@ -23,11 +23,14 @@
 [runner]
 # What actions/checkout and setup-buildbuddy give a CI step, set locally.
 env = { RUNNER_TEMP = "{temp}", GITHUB_WORKSPACE = "{tree}", GITHUB_EVENT_NAME = "pull_request", GITHUB_SHA = "{merge}", BAZEL_REPOSITORY_CACHE = "{temp}/bazel-repository-cache" }
-# BuildBuddy keys stay in CI: they are removed from the workflow env and
-# from the caller's environment, so the run does not use the CI wrapper's
-# (tools/ci/bazel.sh) remote execution. A remote setup in the caller's own
-# ~/.bazelrc still applies.
+# Workflow env entries never set locally: BuildBuddy keys stay in CI, so the
+# run does not use the CI wrapper's (tools/ci/bazel.sh) remote execution. A
+# remote setup in the caller's own ~/.bazelrc still applies.
 drop_env = ["BB_RO_KEY", "BB_RW_KEY"]
+# Dropped caller variables matching these are named at the start of every
+# run, because they change what checks do.
+notable_env = ["LEFTHOOK*", "SKIP", "SPACE_*", "CARGO*", "RUST*", "BAZEL*", "USE_BAZEL_VERSION", "BB_*", "GIT_*", "TESTCONTAINERS_*", "CI", "GITHUB_*", "RUNNER_*", "BUILDKITE*", "UV_*"]
+
 # Runner-temp entries kept between runs; everything else is deleted first.
 keep = ["bazel-repository-cache", "cargo-home"]
 # Free GiB the run needs before it starts, or it stops. Cold: a first run
@@ -36,6 +39,30 @@ keep = ["bazel-repository-cache", "cargo-home"]
 # reuses those and needs room only for what changed.
 cold_free_gb = 70
 warm_free_gb = 10
+
+# The only caller variables any step, query or version check sees; a CI
+# runner starts from a clean environment, so everything else is dropped
+# (a hook opt-out such as LEFTHOOK=0 cannot turn a check off). Steps still
+# get the env their workflow sets.
+[runner.allow_env]
+PATH = "where bazelisk, git, jq and bash are found"
+HOME = "Bazel output root and tool caches under ~/.cache"
+USER = "Bazel output base name"
+LOGNAME = "user name fallback"
+LANG = "locale"
+"LC_*" = "locale"
+TERM = "terminal output"
+TMPDIR = "temporary files"
+XDG_CACHE_HOME = "bazelisk download cache"
+BAZELISK_HOME = "bazelisk download cache"
+http_proxy = "network proxy"
+https_proxy = "network proxy"
+no_proxy = "network proxy"
+HTTP_PROXY = "network proxy"
+HTTPS_PROXY = "network proxy"
+NO_PROXY = "network proxy"
+SSL_CERT_FILE = "TLS roots behind a proxy"
+SSL_CERT_DIR = "TLS roots behind a proxy"
 
 # Test tags that every local step adds to the `test:ci --test_tag_filters` of
 # the merge's .bazelrc, through a .bazelrc.user in the worktree. Those tests

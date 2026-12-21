@@ -3,6 +3,7 @@
 import collections
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -108,8 +109,7 @@ def test_ci_keys_never_reach_local_processes(monkeypatch):
     monkeypatch.setenv("BB_RO_KEY", "x")
     monkeypatch.setenv("BB_RW_KEY", "x")
     monkeypatch.setenv("RUNFILES_DIR", "x")
-    drop = set(preflight.load_plan(REPO)["runner"]["drop_env"])
-    env = preflight.clean_env(drop)
+    env = preflight.clean_env(preflight.load_plan(REPO)["runner"]["allow_env"])
     assert not {"BB_RO_KEY", "BB_RW_KEY", "RUNFILES_DIR"} & set(env)
 
 
@@ -131,7 +131,8 @@ def test_version_check_runs_without_ci_keys(tmp_path, monkeypatch):
         return collections.namedtuple("done", "stdout")("bazel 9.4.0\n")
 
     monkeypatch.setattr(preflight.subprocess, "run", fake_run)
-    preflight.check_tools(tmp_path, {"BB_RO_KEY", "BB_RW_KEY"})
+    monkeypatch.setattr(preflight.shutil, "which", lambda tool: "/usr/bin/" + tool)
+    preflight.check_tools(tmp_path, preflight.load_plan(REPO)["runner"]["allow_env"])
     assert seen and "BB_RO_KEY" not in seen
 
 
@@ -144,3 +145,47 @@ def test_only_a_completed_run_counts_as_warm(tmp_path):
     assert preflight.is_warm(cache, output_base)
     output_base.rmdir()  # `bazel clean --expunge`
     assert not preflight.is_warm(cache, output_base)
+
+
+def test_caller_opt_outs_do_not_change_the_step_environment(monkeypatch):
+    allow = preflight.load_plan(REPO)["runner"]["allow_env"]
+    without = preflight.clean_env(allow)
+    monkeypatch.setenv("LEFTHOOK", "0")
+    monkeypatch.setenv("LEFTHOOK_EXCLUDE", "rustfmt")
+    monkeypatch.setenv("SPACE_TEST_DEPS_OPTIONAL", "1")
+    assert preflight.clean_env(allow) == without
+
+
+def test_duplicate_entries_and_step_names_fail(fixture_repo):
+    write_plan(fixture_repo, '[[step]]\nid = "pull-ci.yml/lint/Check"\nlocal = true\n' * 2)
+    write_pull_ci(fixture_repo, '[{name: Check, run: "true"}, {name: Check, run: "false"}]')
+    found = problems(fixture_repo)
+    assert any("more than once" in p for p in found)
+    assert any("same name" in p for p in found)
+
+
+def test_missing_bazel_fails_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setattr(preflight.shutil, "which", lambda tool: None if tool == "bazel" else "/usr/bin/" + tool)
+    with pytest.raises(SystemExit) as stop:
+        preflight.check_tools(tmp_path, set())
+    assert "`bazel`, which is not on PATH" in str(stop.value)
+
+
+def test_uncommitted_and_untracked_files_are_named(tmp_path):
+    def run(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    run("init", "-q")
+    (tmp_path / "kept.txt").write_text("a")
+    (tmp_path / ".gitignore").write_text("ignored.txt\n")
+    run("add", ".")
+    run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+    assert preflight.untested(tmp_path) == []
+    (tmp_path / "kept.txt").write_text("b")
+    (tmp_path / "new.rs").write_text("")
+    (tmp_path / "ignored.txt").write_text("")
+    lines = preflight.untested(tmp_path)
+    assert lines == [
+        "preflight: 1 tracked files with uncommitted changes, not tested (only the committed head is): kept.txt",
+        "preflight: 1 untracked files not ignored by git, not tested (only the committed head is): new.rs",
+    ]
