@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import getpass
 import hashlib
 import os
 import re
@@ -292,8 +293,13 @@ def main() -> int:
     except BlockingIOError:
         sys.exit(f"preflight: another run is using {cache}; wait for it to finish.")
     runner = load_plan(OWN)["runner"]
-    # `warm` is written only once a run reached the last local step, so its Bazel outputs exist.
-    check_disk([cache, Path.home() / ".cache/bazel"], runner["warm_free_gb" if (cache / "warm").exists() else "cold_free_gb"])
+    # `warm` is written once a run reached the last local step. An output base without it is
+    # from an older or interrupted run: use the warm gate, but say the run may need more.
+    user_root = Path.home() / ".cache/bazel" / f"_bazel_{getpass.getuser()}"
+    output_base = user_root / hashlib.md5(str(cache / "tree").encode()).hexdigest()
+    if not (cache / "warm").exists() and output_base.exists():
+        print(f"preflight: {output_base} has no completed run; if the last run stopped early this one may need up to {runner['cold_free_gb']} GiB.")
+    check_disk([cache, user_root], runner["warm_free_gb" if (cache / "warm").exists() or output_base.exists() else "cold_free_gb"])
     merge = make_merge(repo, base, head)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
