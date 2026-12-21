@@ -682,8 +682,8 @@ oci_image(
     env = {
         "HOSTNAME": "0.0.0.0",
         "NEXT_PUBLIC_ADMIN_API_URL": "",
-        "NEXT_PUBLIC_API_URL": "http://localhost:8080",
-        "NEXT_PUBLIC_DATA_PLANE_URL": "http://localhost:8090",
+        "NEXT_PUBLIC_API_URL": "http://space-api:8080",
+        "NEXT_PUBLIC_DATA_PLANE_URL": "http://space-data-plane:8090",
         "PORT": "3000",
     },
     exposed_ports = ["3000/tcp"],
