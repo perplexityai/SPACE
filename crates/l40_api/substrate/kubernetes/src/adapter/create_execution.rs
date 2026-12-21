@@ -618,6 +618,7 @@ impl KubernetesSubstrate {
                         let cleanup_budget = self.budgets.kueue_cleanup;
                         let cleanup_deadline = *kueue_cleanup_deadline
                             .get_or_insert_with(|| Instant::now() + cleanup_budget);
+                        let mut delete_dispatched = false;
                         let resolution = match tokio::time::timeout_at(
                             cleanup_deadline,
                             self.cleanup_kueue_admission_timed_out_create_with_hook(
@@ -631,6 +632,7 @@ impl KubernetesSubstrate {
                                 &kueue_timeout,
                                 cleanup_deadline,
                                 || {
+                                    delete_dispatched = true;
                                     cancel_guard
                                         .mark_cause(CancelCause::KueueCleanupPreserveTracking);
                                 },
@@ -640,7 +642,9 @@ impl KubernetesSubstrate {
                         {
                             Ok(resolution) => resolution,
                             Err(_elapsed) => {
-                                unconfirmed_kueue_delete = true;
+                                if delete_dispatched {
+                                    unconfirmed_kueue_delete = true;
+                                }
                                 kueue_cleanup_exhausted = true;
                                 tracing::warn!(
                                     sandbox_id = %sandbox_id,
