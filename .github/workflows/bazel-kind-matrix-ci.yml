@@ -250,7 +250,6 @@ jobs:
           SPACE_KIND_SKIP_TEARDOWN: "1"
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_SUBSTRATE: kubernetes
-          SPACE_KIND_RUST_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.release_smoke && 'release' || 'test-hooks' }}
           SPACE_KIND_STORAGE_CREDENTIALS: exchange
           SPACE_KIND_OBSERVABILITY_LAYOUT: ci
           SPACE_KIND_TELEMETRY_MODE: otel
@@ -262,23 +261,15 @@ jobs:
           mkdir -p bazel-profiles bazel-kind-diagnostics
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
 
-          kind_flags=(--config=kind-test-hooks)
-          if [[ "$SPACE_KIND_RUST_BUILD" == release ]]; then
-            # The normal Kind profile trades optimization and LTO for speed.
-            # Match Cargo release here, still unstamped and with host tests.
-            # bazel-rust-static-ci.yml already enforces the lint aspects.
-            kind_flags=(
-              --nostamp --strategy=TestRunner=local --compilation_mode=opt
-              --@rules_rust//rust/settings:lto=thin
-              --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
-              "--output_groups=-clippy_checks,-rustfmt_checks"
-            )
+          kind_config=kind-test-hooks
+          if [[ "${{ github.event_name == 'workflow_dispatch' && inputs.release_smoke }}" == true ]]; then
+            kind_config=kind-release-thinlto
           fi
           test_rc=0
           SPACE_KIND_PRECREATED_CLUSTER=1 \
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
-              "${kind_flags[@]}" \
+              --config="$kind_config" \
               --remote_download_outputs=toplevel \
               --test_timeout=60,300,900,7200 \
               --test_output=streamed \
