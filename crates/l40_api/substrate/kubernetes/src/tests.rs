@@ -3066,9 +3066,10 @@ mod kubernetes_tests {
             let wake_sandbox = Arc::clone(&stale_sandbox);
             let wake = tokio::spawn(async move {
                 wake_substrate
-                    .wake_execution_with_metric_identity_and_activity(
+                    .redrive_started_recovery_after_suspend(
                         &wake_sandbox,
-                        Duration::from_secs(5),
+                        None,
+                        Instant::now() + Duration::from_secs(5),
                         SandboxApiMetricIdentity::native("session_route"),
                         pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
                         Some(ExecutionActivityKind::Command),

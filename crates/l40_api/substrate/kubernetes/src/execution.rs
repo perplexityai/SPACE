@@ -146,27 +146,41 @@ struct RestoreClaimHandling {
 
 /// Implicit wake always targets Started and retains its policy source through
 /// detached activation and recovery; explicit evacuation can target Paused or
-/// Stopped.
+/// Stopped. `ImplicitRedrive` additionally enforces the sandbox's wake policy
+/// against the row current when the restore claim is won.
 #[derive(Clone, Copy)]
 pub(super) enum WakeTarget {
     Explicit(SandboxLifecycle),
     Implicit(ExecutionActivityKind),
+    ImplicitRedrive(ExecutionActivityKind),
 }
 impl WakeTarget {
     fn state(self) -> SandboxLifecycle {
         match self {
             Self::Explicit(state) => state,
-            Self::Implicit(_) => SandboxLifecycle::Started,
+            Self::Implicit(_) | Self::ImplicitRedrive(_) => SandboxLifecycle::Started,
         }
     }
     fn activity(self) -> Option<ExecutionActivityKind> {
         match self {
             Self::Explicit(_) => None,
-            Self::Implicit(activity) => Some(activity),
+            Self::Implicit(activity) | Self::ImplicitRedrive(activity) => Some(activity),
+        }
+    }
+    fn redrive_policy_activity(self) -> Option<ExecutionActivityKind> {
+        match self {
+            Self::ImplicitRedrive(activity) => Some(activity),
+            Self::Explicit(_) | Self::Implicit(_) => None,
         }
     }
     fn started(activity: Option<ExecutionActivityKind>) -> Self {
         activity.map_or(Self::Explicit(SandboxLifecycle::Started), Self::Implicit)
+    }
+    fn redrive(activity: Option<ExecutionActivityKind>) -> Self {
+        activity.map_or(
+            Self::Explicit(SandboxLifecycle::Started),
+            Self::ImplicitRedrive,
+        )
     }
 }
 
@@ -451,7 +465,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    fn redrive_started_recovery_after_suspend<'a>(
+    pub(crate) fn redrive_started_recovery_after_suspend<'a>(
         &'a self,
         sandbox: &'a Sandbox,
         retired_generation: Option<i64>,
@@ -493,7 +507,7 @@ impl KubernetesSubstrate {
                 sandbox,
                 remaining_ready_window(join_deadline),
                 metric_identity,
-                &RestoreIntent::user(charge, WakeTarget::started(wake_activity)),
+                &RestoreIntent::user(charge, WakeTarget::redrive(wake_activity)),
                 RestoreClaimHandling::claim_and_cleanup_on_failure(),
             )
             .await
@@ -1779,13 +1793,32 @@ impl KubernetesSubstrate {
         };
         let mut intent = intent.clone();
         let mut live = intent.charge.take_live();
-        // Judge an implicit wake's activity against the sandbox policy current
-        // when the restore claim was won (fresh suspended claim, restoring
-        // retry, or takeover), releasing the claim before charging, dropping
-        // saved memory, or creating a pod if the policy now disallows it.
-        let prepared_lifecycle = match parse_sandbox_lifecycle(&prepared.sandbox.lifecycle) {
-            Ok(lifecycle) => lifecycle,
-            Err(err) => {
+        // Judge an implicit redrive's activity against the sandbox policy
+        // current when the restore claim was won (fresh suspended claim,
+        // restoring retry, or takeover), releasing the claim before charging,
+        // dropping saved memory, or creating a pod if the policy now disallows
+        // it.
+        if let Some(activity) = intent.target.redrive_policy_activity() {
+            let prepared_lifecycle = match parse_sandbox_lifecycle(&prepared.sandbox.lifecycle) {
+                Ok(lifecycle) => lifecycle,
+                Err(err) => {
+                    if let Some(mut live) = live {
+                        live.no_pod_yet();
+                    }
+                    if restore_claim_handling.preclaimed.is_none()
+                        && let Some(won_claim) = prepared.restore_claim
+                    {
+                        self.release_rejected_restore_claim(sandbox_id, won_claim)
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
+            if matches!(
+                prepared_lifecycle,
+                SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
+            ) && !activity.allows_implicit_wake(&prepared.sandbox.auto_lifecycle)
+            {
                 if let Some(mut live) = live {
                     live.no_pod_yet();
                 }
@@ -1795,28 +1828,10 @@ impl KubernetesSubstrate {
                     self.release_rejected_restore_claim(sandbox_id, won_claim)
                         .await;
                 }
-                return Err(err);
+                return Err(SubstrateError::FailedPrecondition {
+                    message: "automatic wake is disabled for the suspended sandbox".to_owned(),
+                });
             }
-        };
-        if let Some(activity) = intent.target.activity()
-            && matches!(
-                prepared_lifecycle,
-                SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
-            )
-            && !activity.allows_implicit_wake(&prepared.sandbox.auto_lifecycle)
-        {
-            if let Some(mut live) = live {
-                live.no_pod_yet();
-            }
-            if restore_claim_handling.preclaimed.is_none()
-                && let Some(won_claim) = prepared.restore_claim
-            {
-                self.release_rejected_restore_claim(sandbox_id, won_claim)
-                    .await;
-            }
-            return Err(SubstrateError::FailedPrecondition {
-                message: "automatic wake is disabled for the suspended sandbox".to_owned(),
-            });
         }
         // The claim-winner decides its live cap, then pays the deferred
         // activation charge; a refusal or rejection releases the claim it just
