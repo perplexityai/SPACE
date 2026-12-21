@@ -604,6 +604,12 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 }
 
 const rustBuildKindTag = "space-rust-build-kind:local"
+const kindNodeTag = "space-kind-node:bazel"
+const kindBaseTag = "space-kind-base:v1.34.0"
+
+func isNodeImage(tag string) bool {
+	return tag == kindNodeTag || tag == kindBaseTag
+}
 
 // extractDockerTarballDiffIDs reads manifest.json and its referenced config
 // JSON inside a Docker/OCI tarball and returns rootfs.diff_ids. Comparing
@@ -733,7 +739,7 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 			return "", fmt.Errorf("verifying Bazel image tarball for %s: %w", img.Tag, err)
 		}
 	}
-	if img.Tag != rustBuildKindTag {
+	if img.Tag != rustBuildKindTag && !isNodeImage(img.Tag) {
 		// Runtime service and helper image tarballs are streamed directly into
 		// Kind node containerd via `ctr images import` in kind-load-image.py,
 		// skipping host `docker load` and `docker save` completely.
@@ -743,21 +749,28 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 	if err != nil {
 		return "", fmt.Errorf("extracting expected diff_ids for %s: %w", img.Tag, err)
 	}
-	cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+	// CI loads the nodes before background cluster creation. Compare the
+	// loaded layers with this invocation's runfiles in either case.
+	if !isNodeImage(img.Tag) || os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") != "1" {
+		cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
+		}
 	}
-	id, layers, err := inspectDockerImage(ctx, rustBuildKindTag)
+	id, layers, err := inspectDockerImage(ctx, img.Tag)
 	if err != nil {
 		return "", err
 	}
 	if !reflect.DeepEqual(layers, expectedDiffIDs) {
 		return "", fmt.Errorf(
 			"%s RootFS.Layers mismatch after docker load: got %v, expected Bazel tarball %v",
-			rustBuildKindTag,
+			img.Tag,
 			layers,
 			expectedDiffIDs,
 		)
+	}
+	if isNodeImage(img.Tag) {
+		return "", nil
 	}
 	return id, nil
 }
@@ -808,7 +821,15 @@ func loadOCIImagesParallel(
 
 func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error) {
 	if manifest == nil || len(manifest.Images) == 0 {
-		return &loadedImagesResult{}, nil
+		return nil, errors.New("missing Kind images manifest")
+	}
+	// Never let a missing input silently select a stale local Docker tag.
+	nodes := map[string]bool{kindNodeTag: true, kindBaseTag: true}
+	for _, img := range manifest.Images {
+		delete(nodes, img.Tag)
+	}
+	if len(nodes) != 0 {
+		return nil, errors.New("Kind images manifest must include both node images")
 	}
 	rf, err := runfiles.New()
 	if err != nil {
@@ -826,7 +847,7 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImages
 			return nil, fmt.Errorf("resolving absolute path for %s: %w", tarPath, err)
 		}
 		tarPaths[i] = absPath
-		if img.Tag != rustBuildKindTag {
+		if img.Tag != rustBuildKindTag && !isNodeImage(img.Tag) {
 			name, _, _ := strings.Cut(img.Tag, ":")
 			if name != "" {
 				serviceTarballs[name] = absPath
@@ -998,6 +1019,9 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 		timeout = "1800"
 	}
 	env := map[string]string{
+		"SPACE_KIND_NODE_IMAGE":              kindNodeTag,
+		"SPACE_KIND_PREBUILT_NODES":          "1",
+		"SPACE_KIND_BASE_NODE_IMAGE":         kindBaseTag,
 		"SPACE_KIND_CLUSTER":                 cfg.ClusterName,
 		"SPACE_KIND_SUBSTRATE":               cfg.Substrate,
 		"SPACE_KIND_RUST_BUILD":              cfg.RustBuild,
@@ -1044,7 +1068,6 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 		prepareStep = append(prepareStep, "--observability")
 	}
 	steps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
 		prepareStep,
 		{"bash", "infra/space/kind/scripts/up.sh"},
 	}
