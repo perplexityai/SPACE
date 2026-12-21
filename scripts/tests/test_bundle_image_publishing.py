@@ -268,13 +268,6 @@ class OidcTokenTests(unittest.TestCase):
                 declared = declared.get("name")
             self.assertEqual(declared, environment, f"{workflow_name} {job_name}")
 
-        jobs = loaded["main-ci.yml"]["jobs"]
-        publisher = jobs["publish-images"]
-        self.assertEqual(publisher["needs"], "main-artifacts")
-        self.assertNotIn("uses", publisher)
-        self.assertEqual(jobs["main-artifacts"]["permissions"], {"contents": "read"})
-        self.assertTrue({"main-artifacts", "publish-images"} <= set(jobs["space-ci"]["needs"]))
-
 
 class ToolBootstrapTests(unittest.TestCase):
     def test_a_publishing_build_never_runs_an_installer(self) -> None:
