@@ -527,6 +527,13 @@ async fn monotonic_generations_fencing_isolation_and_pruning() -> TestResult {
     let (del_sbx, del_c) = fx.claimed(&na, Lc::Started).await?;
     fx.cancel(&del_c.fence()).await?;
     exec_sql!(p, "DELETE FROM sandboxes WHERE id=$1"; del_sbx);
+    let (del_f, del_pod) = (del_c.fence(), &del_c.source_pod_uid);
+    is!(fx.cancel(&del_f).await? => CancelOut::AlreadyCancelled(_));
+    is!(fx.release(&del_f, del_pod).await? => CancelOut::AlreadyCancelled(_));
+    is!(fx.yield_unowned(&del_f, del_pod).await? => CancelOut::AlreadyCancelled(_));
+    is!(fx.relinquish(&del_f, del_pod).await? => CancelOut::AlreadyCancelled(_));
+    is!(fx.cancel_superseded(&del_f).await? => CancelOut::AlreadyCancelled(_));
+    is!(fx.release(&Fence { owner_id: "other", ..del_f }, del_pod).await => Err(E::WrongOwner(..)));
     assert_eq!(
         prune_settled(p, Ts::now_utc() + TimeDuration::minutes(1), 100).await?,
         4
@@ -573,7 +580,7 @@ async fn race_enrollment_and_idle_auto_suspend_ownership() -> TestResult {
     // Concurrent idle BeginArtifactBackup (holding FK share lock on `sandboxes`) blocks `enroll`.
     let (sbx1, ex1) = fx.sbx(&na, Lc::Started).await?;
     let (pod1, db) = (pod_uid(sbx1, 1), fx.db.clone());
-    let (mut tx1, pid1) = fx.lock_tx(Some(sbx1)).await?;
+    let (mut tx1, pid1) = fx.lock_tx(None).await?;
     Snap::ready(sbx1, na.id, Ts::now_utc())
         .with(|s| (s.state, s.storage) = ("creating", None))
         .insert(&mut tx1)

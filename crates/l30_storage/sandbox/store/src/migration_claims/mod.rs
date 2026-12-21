@@ -1049,8 +1049,9 @@ pub async fn release_uncommitted_source_suspend_and_cancel(
     fence: &ClaimFence<'_>,
     expected_source_pod_uid: &PodUid,
 ) -> ClaimResult<CancelClaimOutcome> {
-    let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
+    let (sbx, c) = lock_fenced(tx, fence).await?;
     ret_if_cancelled!(c);
+    let sbx = sbx.ok_or(E::SandboxNotFound(c.sandbox_id))?;
     verify_suspending(tx, &sbx, &c, expected_source_pod_uid, false).await?;
     no_snap(
         tx,
@@ -1083,8 +1084,9 @@ pub async fn yield_to_unowned_source_suspend_and_cancel(
              EXISTS (SELECT 1 FROM snapshots sn WHERE {SNAP_SUSPEND_WHERE} AND sn.migration_claim_nonce = $4)"
         ))
     });
-    let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
+    let (sbx, c) = lock_fenced(tx, fence).await?;
     ret_if_cancelled!(c);
+    let sbx = sbx.ok_or(E::SandboxNotFound(c.sandbox_id))?;
     verify_suspending(tx, &sbx, &c, expected_source_pod_uid, true).await?;
     let q = bind!(sqlx::query_as(sqlx::AssertSqlSafe(Q.as_str())); c.sandbox_id, c.source_execution_generation.get(), c.source_node_id, c.claim_nonce);
     let (has_unowned, has_owned): (bool, bool) = db(q.fetch_one(tx.into_sqlx()).await)?;
@@ -1110,8 +1112,9 @@ pub async fn relinquish_committed_source_suspend_and_cancel(
                 AND EXISTS (SELECT 1 FROM snapshot_storage_locations l WHERE l.snapshot_id = sn.id AND l.orphaned_at IS NULL))"
         ))
     });
-    let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
+    let (sbx, c) = lock_fenced(tx, fence).await?;
     ret_if_cancelled!(c);
+    let sbx = sbx.ok_or(E::SandboxNotFound(c.sandbox_id))?;
     let ex = verify_suspending(tx, &sbx, &c, expected_source_pod_uid, true).await?;
     let committed_art = sbx
         .current_local_artifact_id
@@ -1127,8 +1130,9 @@ pub async fn cancel_superseded_source_suspend(
     tx: &mut Tx<'_>,
     fence: &ClaimFence<'_>,
 ) -> ClaimResult<CancelClaimOutcome> {
-    let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
+    let (sbx, c) = lock_fenced(tx, fence).await?;
     ret_if_cancelled!(c);
+    let sbx = sbx.ok_or(E::SandboxNotFound(c.sandbox_id))?;
     ensure!(c.status == ClaimStatus::Suspending => bad_status(&c, "suspending"));
     ensure!(sbx.lifecycle == "suspending" => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
     match verify_src(tx, &sbx, &c, &c.source_pod_uid, true).await {
