@@ -136,6 +136,9 @@ class PushPlanTest(unittest.TestCase):
         )
 
     def test_repositories_tags_and_platform_match_the_legacy_publisher(self) -> None:
+        # Without features the legacy publisher builds its whole bundle set;
+        # a plan missing one of those images would otherwise pass unchecked.
+        self.assertEqual(sorted(self.plan), sorted(self.legacy.parse_args([]).features))
         for feature, planned in sorted(self.plan.items()):
             with self.subTest(feature=feature):
                 tags, platforms, pushed, registry = self.legacy_push(feature)
