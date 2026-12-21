@@ -119,6 +119,23 @@ and Bazel CI workflows in SPACE.
   `repo_structure_test`, and Rust/Go static checks. `Bazel lint` enforces
   zero drift in CI (`lefthook validate` and
   `lefthook run pre-commit --all-files --command buildifier --command shell-syntax`).
+- **Infrastructure checks**: Terraform, Packer, Helm and ShellCheck static
+  checks for `infra/space/aws` and `infra/space/packer` are `iac_test`
+  targets (`//bazel/iac:iac_test.bzl`). They run `//bazel/iac:static_check.sh`
+  on declared sources staged by runfiles key, with tools pinned by checksum in
+  `MODULE.bazel` (`//bazel/iac:terraform`, `:packer`, `:shellcheck`) or the
+  `rules_helm` toolchain (`//bazel/system_tools:helm`). Do not fall back to a
+  tool on the host `PATH`; bump the pin instead.
+  The networked checks (`terraform init`/`validate` and `terraform test`, with
+  `-lockfile=readonly`, and `packer init`/`validate` with the amazon plugin
+  pinned in `MODULE.bazel`) are tagged `functional_test` and `external`, so
+  `test:ci` skips them. `oss-registry.yml` and `reference-deployment.yml` run
+  them with `--test_tag_filters=`.
+- **Windows guest tests (exception)**: Bazel cross-compiles the Windows guest
+  test binaries, but the `windows-guest` job in `bazel-ci.yml` runs them with
+  PowerShell on a Windows runner, because there is no Windows execution
+  platform. That run is a documented exception to running tests through
+  `bazel test`.
 - **Module upgrades**: When upgrading Bazel, rulesets, or BCR modules, drop
   patches fixed upstream and verify any remaining patches still apply cleanly.
 
