@@ -314,6 +314,7 @@ members = [
     "crates/l40_api/volmgr/server",
     "crates/tools/archcheck",
     "crates/tools/metrics/workload",
+    "crates/l10_foundation/ublk/uapi",
 ]
 
 [workspace.package]
