@@ -66,6 +66,7 @@ config_setting(
 config_setting(
     name = "workspace_test_features",
     flag_values = {
+        ":kind_test_hooks": "false",
         ":release_features": "false",
         ":rust_context": "workspace",
     },

@@ -657,7 +657,7 @@ def space_rust_library(name, context_crate_features = None, context_excluded_dep
                 fail("context exclusions require non-configurable " + key)
             choices = {"//conditions:default": lib_kwargs[key]}
             for config, prefixes in context_excluded_dep_prefixes.items():
-                choices[config] = _with_isolated_feature_variant(linted, [], prefixes)[key]
+                choices[config] = _with_isolated_feature_variant(lib_kwargs, [], prefixes)[key]
             lib_kwargs[key] = select(choices)
     _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs, context_crate_features))
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):

@@ -716,10 +716,13 @@ py_test(
 
 exports_files(
     ["rust_graph_test.py"],
-    visibility = ["//bazel/guest:__pkg__"],
+    visibility = [
+        "//bazel:__subpackages__",
+        "//crates:__subpackages__",
+    ],
 )
 
-# The publisher requests this test explicitly. If --config=release stops
+# The artifact lane requests this test explicitly. If --config=release stops
 # setting release_features, Bazel must reject that invocation as incompatible.
 # Wildcard test invocations in the default test configuration skip it.
 _RELEASE_ONLY = select({
