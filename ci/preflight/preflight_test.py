@@ -3,7 +3,6 @@
 import collections
 import os
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -66,6 +65,16 @@ def test_new_step_without_entry_fails(fixture_repo):
 def test_entry_for_removed_step_fails(fixture_repo):
     write_plan(fixture_repo, '[[step]]\nid = "pull-ci.yml/lint/Gone"\nlocal = true\n')
     assert any("pull-ci.yml/lint/Gone: steps.toml names" in p for p in problems(fixture_repo))
+
+
+@pytest.mark.parametrize("entry", ["local = false", 'local = true\nci_only = "why"', 'ci_only = ""', ""])
+def test_entry_needs_exactly_local_true_or_a_reason(fixture_repo, entry):
+    write_plan(fixture_repo, f'[[step]]\nid = "pull-ci.yml/lint/Check"\n{entry}\n')
+    write_pull_ci(fixture_repo, '[{name: Check, run: "true"}]')
+    plan = preflight.load_plan(fixture_repo)
+    local, ci_only, found = preflight.classify(fixture_repo, plan)
+    assert (local, ci_only) == ([], [])
+    assert found == ['pull-ci.yml/lint/Check: steps.toml must give exactly one of `local = true` or `ci_only = "reason"`']
 
 
 def test_unknown_expression_in_local_step_fails(fixture_repo):
@@ -171,21 +180,51 @@ def test_missing_bazel_fails_cleanly(tmp_path, monkeypatch):
     assert "`bazel`, which is not on PATH" in str(stop.value)
 
 
-def test_uncommitted_and_untracked_files_are_named(tmp_path):
-    def run(*args):
-        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+def test_uncommitted_and_untracked_files_are_named(monkeypatch):
+    # Hermetic: no host git. The flags make git list every untracked file (not
+    # directory summaries, whatever status.showUntrackedFiles says) and report a
+    # rename as a delete plus an add, so each NUL-separated entry is one path.
+    calls = []
 
-    run("init", "-q")
-    (tmp_path / "kept.txt").write_text("a")
-    (tmp_path / ".gitignore").write_text("ignored.txt\n")
-    run("add", ".")
-    run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
-    assert preflight.untested(tmp_path) == []
-    (tmp_path / "kept.txt").write_text("b")
-    (tmp_path / "new.rs").write_text("")
-    (tmp_path / "ignored.txt").write_text("")
-    lines = preflight.untested(tmp_path)
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        out = " M kept.txt\0D  old.rs\0A  moved.rs\0?? dir/sub/nested.rs\0?? new.rs\0"
+        return collections.namedtuple("done", "stdout")(out)
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+    lines = preflight.untested(Path("/repo"))
+    assert calls == [["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"]]
     assert lines == [
-        "preflight: 1 tracked files with uncommitted changes, not tested (only the committed head is): kept.txt",
-        "preflight: 1 untracked files not ignored by git, not tested (only the committed head is): new.rs",
+        "preflight: 3 tracked files with uncommitted changes, not tested (only the committed head is): "
+        "kept.txt, old.rs, moved.rs",
+        "preflight: 2 untracked files not ignored by git, not tested (only the committed head is): dir/sub/nested.rs, new.rs",
     ]
+
+
+def test_clean_tree_names_nothing(monkeypatch):
+    monkeypatch.setattr(preflight.subprocess, "run", lambda cmd, **kwargs: collections.namedtuple("done", "stdout")(""))
+    assert preflight.untested(Path("/repo")) == []
+
+
+def test_missing_git_is_one_line(monkeypatch):
+    monkeypatch.setattr(preflight.shutil, "which", lambda tool: None if tool == "git" else "/usr/bin/" + tool)
+    monkeypatch.setattr(preflight.sys, "argv", ["preflight"])
+    with pytest.raises(SystemExit) as stop:
+        preflight.main()
+    assert str(stop.value) == "preflight: CI steps call `git`, which is not on PATH."
+
+
+def test_exclusion_queries_go_through_ci_wrapper(tmp_path, monkeypatch):
+    (tmp_path / ".bazelrc").write_text("test:ci --test_tag_filters=-external\n")
+    calls = []
+
+    def fake_run(cmd, cwd, env, **kwargs):
+        calls.append((cmd[0], env))
+        out = "" if "except attr(tags" in cmd[-1] and "exec_properties" in cmd[-1] else "//a:a_test\n"
+        return collections.namedtuple("done", "returncode stdout stderr")(0, out, "")
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+    env = {"PATH": "/usr/bin", "BAZEL_REPOSITORY_CACHE": "/c", "GITHUB_WORKSPACE": str(tmp_path)}
+    assert preflight.exclude_tests(tmp_path, {"t": "why"}, env, "/bin-ci/bazel") == [("t", 1, "why")]
+    assert calls and all(call == ("/bin-ci/bazel", env) for call in calls)
+    assert (tmp_path / ".bazelrc.user").read_text() == "test:ci --test_tag_filters=-external,-t\n"

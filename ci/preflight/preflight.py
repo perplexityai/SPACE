@@ -91,10 +91,12 @@ def classify(repo: Path, plan: dict):
         if sid in by_step:
             used.add(sid)
             entry = by_step[sid]
-            if "local" in entry and "uses" not in step:
+            if (entry.get("local") is True) == bool(entry.get("ci_only")):
+                problems.append(f"{sid}: steps.toml must give exactly one of `local = true` or `ci_only = \"reason\"`")
+            elif entry.get("local") is True and "uses" not in step:
                 local[sid] = (job, step, wenv, jenv)
                 order.setdefault(job, []).append(sid)
-            elif "ci_only" in entry:
+            elif entry.get("ci_only"):
                 ci_only.append((sid, entry["ci_only"]))
             else:
                 problems.append(f"{sid}: a `uses:` step cannot run locally; mark it ci_only")
@@ -109,7 +111,7 @@ def classify(repo: Path, plan: dict):
     for key in list(by_step) + list(by_job):
         if key not in used:
             problems.append(f"{key}: steps.toml names a step or job that no required workflow has")
-    planned = [s["id"] for s in plan.get("step", []) if "local" in s and s["id"] in local]
+    planned = [s["id"] for s in plan.get("step", []) if s.get("local") is True and s["id"] in local]
     for job, ids in order.items():
         if [i for i in planned if i in ids] != ids:
             problems.append(f"{job}: steps.toml lists its local steps out of workflow order")
@@ -165,7 +167,7 @@ def git(*args, cwd=None, env=None) -> str:
 
 def untested(repo: Path) -> list:
     """Lines naming files the run does not test: it tests the committed head, as CI does."""
-    out = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=repo, check=True, text=True, capture_output=True).stdout
+    out = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], cwd=repo, check=True, text=True, capture_output=True).stdout
     status = [line for line in out.split("\0") if line]
     groups = {"tracked files with uncommitted changes": [l[3:] for l in status if not l.startswith("??")],
               "untracked files not ignored by git": [l[3:] for l in status if l.startswith("??")]}
@@ -187,10 +189,14 @@ def check_disk(paths, need_gb: int):
                      "run from a machine whose home disk has room, then rerun.")
 
 
-def check_tools(tree: Path, allow):
-    for tool in ("bazel", "git", "jq", "python3"):
+def need_tools(*tools):
+    for tool in tools:
         if not shutil.which(tool):
             sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
+
+
+def check_tools(tree: Path, allow):
+    need_tools("bazel", "git", "jq", "python3")
     want = (tree / ".bazelversion").read_text().strip()
     env = clean_env(allow)
     got = subprocess.run(["bazel", "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
@@ -204,12 +210,13 @@ def tag_re(names) -> str:
     return "[\\[ ](" + "|".join(map(re.escape, names)) + ")[,\\]]"
 
 
-def exclude_tests(tree: Path, tags: dict, allow) -> list:
+def exclude_tests(tree: Path, tags: dict, env: dict, bazel: str) -> list:
     """Adds `tags` to the CI test filter in the worktree; returns (tag, count, reason).
 
     Fails closed when a tag matches no test, or when a test asks for a CI
     executor (test exec_properties, a `*-rbe` tag, the node fixture) and
-    carries none of the tags."""
+    carries none of the tags. `bazel` is CI's wrapper, so queries use the same
+    repository cache and Go proxy fallback as the steps."""
     found = re.findall(r"^test:ci --test_tag_filters=(\S+)$", (tree / ".bazelrc").read_text(), re.M)
     if len(found) != 1:
         sys.exit("preflight: .bazelrc has no single `test:ci --test_tag_filters=` line to extend; failing closed.")
@@ -220,7 +227,7 @@ def exclude_tests(tree: Path, tags: dict, allow) -> list:
                      f' except attr(tags, "{tag_re(tags)}", $t)')
     counts = {}
     for tag, query in queries.items():
-        out = subprocess.run(["bazel", "query", "--output=label", let + query], cwd=tree, env=clean_env(allow), text=True, capture_output=True)
+        out = subprocess.run([bazel, "query", "--output=label", let + query], cwd=tree, env=env, text=True, capture_output=True)
         if out.returncode != 0:
             sys.exit(f"preflight: `bazel query '{let + query}'` failed; failing closed.\n{out.stderr[-2000:]}")
         counts[tag] = out.stdout.split()
@@ -302,6 +309,7 @@ def main() -> int:
     parser.add_argument("--base", default="origin/main", help="branch or commit the PR targets (default origin/main); an origin/<branch> is fetched first, a commit SHA is used as is")
     parser.add_argument("--head", default="HEAD", help="commit to test (default HEAD); uncommitted changes are not tested, as in CI")
     args = parser.parse_args()
+    need_tools("bazel", "git", "jq", "python3")
     repo = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY") or git("rev-parse", "--show-toplevel"))
     if args.base.startswith("origin/"):
         branch = args.base.removeprefix("origin/")
@@ -325,18 +333,17 @@ def main() -> int:
     merge = make_merge(repo, base, head)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
-    allow = runner["allow_env"]
-    if dropped := sorted(k for k in os.environ if not matches(k, allow) and matches(k, runner["notable_env"])):
-        print(f"preflight: not passed to CI steps, as on a CI runner (they change what checks do): {', '.join(dropped)}")
-    check_tools(tree, allow)
     # A merge that predates this tool has no steps.toml; use the running copy's.
     plan = load_plan(tree if (tree / "ci/preflight/steps.toml").exists() else OWN)
+    allow = plan["runner"]["allow_env"]
+    if dropped := sorted(k for k in os.environ if not matches(k, allow) and matches(k, plan["runner"]["notable_env"])):
+        print(f"preflight: not passed to CI steps, as on a CI runner (they change what checks do): {', '.join(dropped)}")
+    check_tools(tree, allow)
     local, ci_only, problems = classify(tree, plan)
     problems += check_expressions(local, plan)
     if problems:
         print("preflight: ci/preflight/steps.toml does not match the workflows:\n  " + "\n  ".join(problems))
         return 1
-    excluded = exclude_tests(tree, plan["exclude_test_tags"], allow)
     temp = cache / "runner-temp"
     for child in temp.glob("*") if temp.exists() else []:
         if child.name not in plan["runner"]["keep"]:
@@ -350,6 +357,7 @@ def main() -> int:
     ci_bin.mkdir(exist_ok=True)
     (ci_bin / "bazel").symlink_to(tree / "tools/ci/bazel.sh")
     runner_env["BAZEL_REAL"] = shutil.which("bazel")
+    excluded = exclude_tests(tree, plan["exclude_test_tags"], {**clean_env(allow), **runner_env}, str(ci_bin / "bazel"))
     failed, ran, envs = None, [], {}
     try:
         for sid, job, step, wenv, jenv in local:
