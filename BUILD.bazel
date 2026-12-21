@@ -115,10 +115,10 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
-# The workflows //ci/preflight:preflight_test reads.
+# The workflows and Bazel options //ci/preflight:preflight_test reads.
 filegroup(
-    name = "required_ci_workflows",
-    srcs = glob([".github/workflows/*.yml"]),
+    name = "preflight_inputs",
+    srcs = [".bazelrc"] + glob([".github/workflows/*.yml"]),
     visibility = ["//ci/preflight:__pkg__"],
 )
 

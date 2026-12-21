@@ -21,6 +21,6 @@ space_py_test(
     name = "preflight_test",
     size = "small",
     srcs = ["preflight_test.py"],
-    data = ["//:required_ci_workflows"],
+    data = ["//:preflight_inputs"],
     deps = [":preflight_lib"],
 )

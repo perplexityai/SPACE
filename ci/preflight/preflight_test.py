@@ -1,6 +1,8 @@
 """Fails when a required pull-request CI step has no local counterpart and no written CI-only reason."""
 
+import collections
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,16 @@ def test_every_required_ci_step_is_local_or_ci_only_with_a_reason():
     assert not problems, "\n".join(problems)
     assert local, "no step is local"
     assert all(reason.strip() for _, reason in ci_only)
+
+
+def test_excluded_test_tags_are_ones_ci_runs():
+    # Whether each tag still matches a test needs `bazel query`, so every run checks that first.
+    bazelrc = (REPO / ".bazelrc").read_text()
+    (ci_filter,) = re.findall(r"^test:ci --test_tag_filters=(\S+)$", bazelrc, re.M)
+    tags = preflight.load_plan(REPO)["exclude_test_tags"]
+    assert tags and all(reason.strip() for reason in tags.values())
+    for tag in tags:
+        assert f"-{tag}" not in ci_filter.split(","), f"CI already leaves out {tag}; drop it from steps.toml"
 
 
 @pytest.fixture
@@ -71,3 +83,16 @@ def test_known_step_passes(fixture_repo):
     write_plan(fixture_repo, '[[step]]\nid = "pull-ci.yml/lint/Check"\nlocal = true\n')
     write_pull_ci(fixture_repo, '[{name: Check, run: "echo ${{ github.sha }}"}]')
     assert problems(fixture_repo) == []
+
+
+def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=2**30))
+    with pytest.raises(SystemExit) as stop:
+        preflight.check_disk([tmp_path / "missing/dir"], 40)
+    assert "1.0 GiB free; a full run needs about 40 GiB" in str(stop.value)
+    monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=50 * 2**30))
+    preflight.check_disk([tmp_path], 40)
+
+
+def shutil_usage(free):
+    return collections.namedtuple("usage", "total used free")(0, 0, free)

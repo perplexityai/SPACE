@@ -28,6 +28,18 @@ env = { RUNNER_TEMP = "{temp}", GITHUB_WORKSPACE = "{tree}", GITHUB_EVENT_NAME =
 drop_env = ["BB_RO_KEY", "BB_RW_KEY"]
 # Runner-temp entries kept between runs; everything else is deleted first.
 keep = ["bazel-repository-cache", "cargo-home"]
+# Free space a cold run needs, measured on a DevBox; the run stops first otherwise.
+min_free_gb = 40
+
+# Test tags that every local step adds to the `test:ci --test_tag_filters` of
+# the merge's .bazelrc, through a .bazelrc.user in the worktree. Those tests
+# still build and get Clippy; only running them is left to CI, and every run
+# prints how many there are. A run fails when a tag matches no test, or when a
+# test asks for a CI executor (test exec_properties, a `*-rbe` tag, the node
+# fixture) and has none of these tags.
+[exclude_test_tags]
+"privileged-rbe" = "CI runs these as root in BuildBuddy Firecracker microVMs; without root they fail by design"
+"unprivileged-rust" = "CI runs these as its own non-root user in a disposable BuildBuddy container or Firecracker microVM, one with a root-owned node fixture; they assume that user's groups and a writable home"
 
 # `uses:` steps that only move CI state; they never run locally.
 [uses]

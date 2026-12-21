@@ -18,13 +18,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
 from pathlib import Path
 
 import yaml
 
+OWN = Path(__file__).resolve().parents[2]  # the checkout this copy runs from
 ROOTS = (".github/workflows/pull-ci.yml", ".github/workflows/merge-queue-ci.yml")
 EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 SHELLS = {"bash": ["bash", "--noprofile", "--norc", "-eo", "pipefail"], None: ["bash", "-e"]}
@@ -149,14 +149,56 @@ def git(*args, cwd=None, env=None) -> str:
     return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, text=True, capture_output=True).stdout.strip()
 
 
+def check_disk(paths, need_gb: int):
+    """Exits before any work when a filesystem the run writes to has less than need_gb free."""
+    for path in paths:
+        while not path.exists():
+            path = path.parent
+        free = shutil.disk_usage(path).free / 2**30
+        if free < need_gb:
+            sys.exit(f"preflight: {path} has {free:.1f} GiB free; a full run needs about {need_gb} GiB "
+                     "(worktree, runner temp and its Bazel output base). Free space and rerun.")
+
+
 def check_tools(tree: Path):
     want = (tree / ".bazelversion").read_text().strip()
-    got = subprocess.run(["bazel", "--version"], cwd=tree, text=True, capture_output=True).stdout.split()[-1:]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(BAZEL_RUN_ENV)}
+    got = subprocess.run(["bazel", "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
     if got != [want]:
-        sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `bazel --version` here prints {got}. Use bazelisk.")
+        sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `{shutil.which('bazel')} --version` in {tree} "
+                 f"prints {got}. Put bazelisk first on PATH as `bazel`.")
     for tool in ("git", "jq", "python3"):
         if not shutil.which(tool):
             sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
+
+
+def exclude_tests(tree: Path, tags: dict) -> list:
+    """Adds `tags` to the CI test filter in the worktree; returns (tag, count, reason).
+
+    Fails closed when a tag matches no test, or when a test asks for a CI
+    executor (test exec_properties, a `*-rbe` tag, the node fixture) and
+    carries none of the tags."""
+    found = re.findall(r"^test:ci --test_tag_filters=(\S+)$", (tree / ".bazelrc").read_text(), re.M)
+    if len(found) != 1:
+        sys.exit("preflight: .bazelrc has no single `test:ci --test_tag_filters=` line to extend; failing closed.")
+    (tree / ".bazelrc.user").write_text(f"test:ci --test_tag_filters={found[0]},{','.join('-' + t for t in tags)}\n")
+    let = 'let t = kind(".*_test rule", //...) except attr(tags, "\\bmanual\\b", //...) in '
+    any_tag = "|".join(map(re.escape, tags))
+    queries = {tag: f'attr(tags, "\\b{re.escape(tag)}\\b", $t)' for tag in tags}
+    queries[None] = (f'(attr(exec_properties, "test[.]", $t) + attr(tags, "-rbe\\b", $t) + attr(args, "--node-fixture", $t))'
+                     f' except attr(tags, "\\b({any_tag})\\b", $t)')
+    counts = {}
+    for tag, query in queries.items():
+        out = subprocess.run(["bazel", "query", "--output=label", let + query], cwd=tree, text=True, capture_output=True)
+        if out.returncode != 0:
+            sys.exit(f"preflight: `bazel query '{let + query}'` failed; failing closed.\n{out.stderr[-2000:]}")
+        counts[tag] = out.stdout.split()
+    if unlisted := counts.pop(None):
+        sys.exit("preflight: these tests need a CI executor but no [exclude_test_tags] entry covers them; "
+                 "add their tag to ci/preflight/steps.toml with a reason:\n  " + "\n  ".join(unlisted))
+    if empty := [tag for tag, labels in counts.items() if not labels]:
+        sys.exit(f"preflight: [exclude_test_tags] {empty} match no test; remove them from ci/preflight/steps.toml.")
+    return [(tag, len(counts[tag]), tags[tag]) for tag in tags]
 
 
 def make_merge(repo: Path, base: str, head: str) -> str:
@@ -226,19 +268,23 @@ def main() -> int:
     base, head = git("rev-parse", f"{args.base}^{{commit}}", cwd=repo), git("rev-parse", f"{args.head}^{{commit}}", cwd=repo)
     if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
         print("preflight: the working tree has uncommitted changes; they are not tested.")
-    merge = make_merge(repo, base, head)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
+    check_disk([cache, Path.home() / ".cache/bazel"], load_plan(OWN)["runner"]["min_free_gb"])
+    print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
+          f"preflight: to clean: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
+    merge = make_merge(repo, base, head)
     cache.mkdir(parents=True, exist_ok=True)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
     check_tools(tree)
     # A merge that predates this tool has no steps.toml; use the running copy's.
-    plan = load_plan(tree if (tree / "ci/preflight/steps.toml").exists() else Path(__file__).resolve().parents[2])
+    plan = load_plan(tree if (tree / "ci/preflight/steps.toml").exists() else OWN)
     local, ci_only, problems = classify(tree, plan)
     problems += check_expressions(local, plan)
     if problems:
         print("preflight: ci/preflight/steps.toml does not match the workflows:\n  " + "\n  ".join(problems))
         return 1
+    excluded = exclude_tests(tree, plan["exclude_test_tags"])
     temp = cache / "runner-temp"
     for child in temp.glob("*") if temp.exists() else []:
         if child.name not in plan["runner"]["keep"]:
@@ -268,6 +314,8 @@ def main() -> int:
     print("preflight: not run here, CI only:")
     for sid, reason in ci_only:
         print(f"  - {sid}: {reason}")
+    for tag, count, reason in excluded:
+        print(f"  - {count} tests tagged {tag}: built and linted here, run in CI only: {reason}")
     for prefix, reason in plan["uses"].items():
         print(f"  - every `uses: {prefix}...` step: {reason}")
     if failed:
