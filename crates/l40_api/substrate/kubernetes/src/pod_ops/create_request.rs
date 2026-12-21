@@ -100,19 +100,19 @@ impl KubernetesSubstrate {
             .await
     }
 
-    /// [`Self::restore_allowed_host_cpus`] for a pod build whose execution
+    /// [`Self::restore_host_cpu_decision`] for a pod build whose execution
     /// claim is already outstanding, which a failure retires as
     /// [`Self::resolve_node_group_placement_for_claim`] does.
-    pub(super) async fn resolve_restore_allowed_host_cpus_for_claim(
+    pub(super) async fn resolve_restore_host_cpu_decision_for_claim(
         &self,
         sandbox: &Sandbox,
         claim: &SandboxExecutionClaim,
         context: &PodCreateContext<'_>,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<&PodEnvironment>,
-    ) -> Result<Vec<HostCpu>, SubstrateError> {
+    ) -> Result<HostCpuPlacementDecision, SubstrateError> {
         let resolved = self
-            .restore_allowed_host_cpus(sandbox, context, node_group_placement, environment)
+            .restore_host_cpu_decision(sandbox, context, node_group_placement, environment)
             .await;
         self.retire_unmaterialized_claim_on_error(
             sandbox,

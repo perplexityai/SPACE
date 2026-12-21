@@ -31,6 +31,7 @@ use pplx_space_sandbox_pod::PodRuntimeUpgradeTargetState;
 pub(super) fn restore_placement_sample(
     context: &PodCreateContext<'_>,
     hard_pin: bool,
+    host_cpu: crate::metrics::sandbox::restore::HostCpuPlacement,
 ) -> Option<crate::metrics::sandbox::restore::PlacementSample> {
     use crate::metrics::sandbox::restore::{PlacementSample, RestorePlacement, SourcePin};
     match context {
@@ -40,6 +41,7 @@ pub(super) fn restore_placement_sample(
             placement: RestorePlacement::CrossNode,
             local_snapshot_present: false,
             pin: SourcePin::None,
+            host_cpu,
         }),
         PodCreateContext::Restore(RestoreContext::UserRestore {
             direct_node_name,
@@ -63,6 +65,7 @@ pub(super) fn restore_placement_sample(
                 placement,
                 local_snapshot_present: suspend_restore_source_node.is_some(),
                 pin,
+                host_cpu,
             })
         }
     }
@@ -1245,7 +1248,10 @@ impl KubernetesSubstrate {
                         }
                     };
                     match redriven {
-                        RedriveOutcome::Redriven(cross_node_pod) => {
+                        RedriveOutcome::Redriven {
+                            pod: cross_node_pod,
+                            host_cpu,
+                        } => {
                             keep_live(live);
                             if cross_node_pod
                                 .has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
@@ -1284,6 +1290,7 @@ impl KubernetesSubstrate {
                                     placement: crate::metrics::sandbox::restore::RestorePlacement::CrossNode,
                                     local_snapshot_present,
                                     pin: crate::metrics::sandbox::restore::SourcePin::None,
+                                    host_cpu,
                                 },
                             );
                             return Ok(());
@@ -1953,13 +1960,6 @@ impl KubernetesSubstrate {
             )
             .await?
             .upgrading_runtime(runtime_upgrade.as_ref());
-        // Snapshot the placement decision before the context is consumed by
-        // `sandbox_pod_request`; emitted once below on a confirmed fresh create,
-        // after any in-request cross-node re-drive so it reflects the landing site.
-        let placement_sample = restore_placement_sample(
-            &pod_create_context,
-            self.k8s.sandbox_pod_config.restore_source_node_hard_pin,
-        );
         // Resolved before the prior-generation sweep and before any pod is
         // POSTed, so an unplaceable sandbox fails without leaving a pod behind —
         // and, for a local-only restore, before its source-node pin is
@@ -1975,8 +1975,8 @@ impl KubernetesSubstrate {
         let environment = self
             .resolve_pod_environment_for_claim(&sandbox, &claim, &pod_create_context)
             .await?;
-        let allowed_host_cpus = self
-            .resolve_restore_allowed_host_cpus_for_claim(
+        let host_cpu_decision = self
+            .resolve_restore_host_cpu_decision_for_claim(
                 &sandbox,
                 &claim,
                 &pod_create_context,
@@ -1984,6 +1984,19 @@ impl KubernetesSubstrate {
                 environment.as_ref(),
             )
             .await?;
+        // Snapshot the placement decision before the context is consumed by
+        // `sandbox_pod_request`; emitted once below on a confirmed fresh create,
+        // after any in-request cross-node re-drive so it reflects the landing site.
+        let restore_kind = match &pod_create_context {
+            PodCreateContext::Restore(RestoreContext::UserRestore { .. }) => Some("user"),
+            PodCreateContext::Restore(RestoreContext::Evacuation { .. }) => Some("evacuation"),
+            PodCreateContext::OnDemand => None,
+        };
+        let placement_sample = restore_placement_sample(
+            &pod_create_context,
+            self.k8s.sandbox_pod_config.restore_source_node_hard_pin,
+            host_cpu_decision.outcome,
+        );
 
         let auto_lifecycle = match self
             .store
@@ -2097,7 +2110,7 @@ impl KubernetesSubstrate {
                     node_group_placement: node_group_placement.placement(),
                     environment,
                     client_id: pod_client.as_ref(),
-                    allowed_host_cpus: &allowed_host_cpus,
+                    allowed_host_cpus: &host_cpu_decision.allowed_host_cpus,
                 },
                 pod_create_context,
             ),
@@ -2411,6 +2424,14 @@ impl KubernetesSubstrate {
         use crate::metrics::sandbox::restore::{RestorePlacement, SourcePin};
         let mut placement_pod = pod;
         let mut placement_sample = placement_sample;
+        if created && let Some(restore_kind) = restore_kind {
+            self.log_restore_pod_host_cpu_decision(
+                sandbox.id,
+                &placement_pod,
+                restore_kind,
+                &host_cpu_decision,
+            );
+        }
 
         // In-request source-pinned restore fallback.
         //
@@ -2471,15 +2492,20 @@ impl KubernetesSubstrate {
                     )
                     .await?
                     {
-                        RedriveOutcome::Redriven(cross_node_pod) => {
+                        RedriveOutcome::Redriven {
+                            pod: cross_node_pod,
+                            host_cpu,
+                        } => {
                             // Preserve `local_snapshot_present` (the source
                             // still held local bytes) so the metric
                             // distinguishes "cross-node because the source
                             // rejected it" from "cross-node because no source
-                            // was known".
+                            // was known", while tagging the sample with the
+                            // successor's own host-CPU placement decision.
                             if let Some(sample) = placement_sample.as_mut() {
                                 sample.placement = RestorePlacement::CrossNode;
                                 sample.pin = SourcePin::None;
+                                sample.host_cpu = host_cpu;
                             }
                             placement_pod = cross_node_pod;
                         }

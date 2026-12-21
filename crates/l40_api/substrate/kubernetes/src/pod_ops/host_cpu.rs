@@ -1,37 +1,65 @@
 //! Host-CPU-aware restore placement: the capture CPU a restore pod must
-//! require and the compatible CPU identities it accepts.
+//! require, the compatible CPU identities it accepts, and the bounded
+//! instrumentation decision recorded for each restore pod.
 
 use super::*;
+use crate::metrics::sandbox::restore::HostCpuPlacement;
+
+/// Resolved host-CPU placement decision for one restore pod create.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HostCpuPlacementDecision {
+    pub(crate) outcome: HostCpuPlacement,
+    pub(crate) capture_host_cpu: Option<HostCpu>,
+    pub(crate) allowed_host_cpus: Vec<HostCpu>,
+}
+
+impl HostCpuPlacementDecision {
+    fn without_constraint(outcome: HostCpuPlacement, capture_host_cpu: Option<HostCpu>) -> Self {
+        Self {
+            outcome,
+            capture_host_cpu,
+            allowed_host_cpus: Vec::new(),
+        }
+    }
+}
 
 impl KubernetesSubstrate {
-    /// The capture host CPU a restore pod must require so it lands only where
-    /// the snapshot's vCPU state can be loaded, or `None` to render no CPU
-    /// constraint. Always `None` while
+    /// Evaluate the host-CPU placement constraint and its bounded telemetry
+    /// outcome for one restore pod build.
+    ///
+    /// Returns an empty `allowed_host_cpus` (rendering no CPU constraint) when
     /// [`SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV`](pplx_space_sandbox_pod::SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED_ENV)
-    /// is off, for disk-only or local-only restores, when the capture CPU is
-    /// unknown (falling back to the uploader node's live label via
+    /// is off, for disk-only or local-only restores, when no reachable node
+    /// publishes a canonical CPU label, when the capture CPU is unknown
+    /// (falling back to the uploader node's live label via
     /// [`Self::capture_host_cpu`]), or when no reachable schedulable node
     /// satisfies the pod's placement bounds with a compatible CPU
     /// ([`Self::restore_schedulable_node_exists`]).
     ///
-    /// Rendered as `(HOST_CPU_LABEL In allowed_host_cpus) OR (HOST_CPU_LABEL
-    /// DoesNotExist)`, leaving unlabeled nodes eligible while rejecting both
-    /// already-published incompatible CPUs and newly joining unseen CPUs. The
-    /// existence check intentionally ignores capacity so restores wait for a
-    /// compatible host rather than crash-looping on an incompatible one.
-    pub(crate) async fn restore_host_cpu_requirement(
+    /// When `allowed_host_cpus` is non-empty, the pod builder renders
+    /// `(HOST_CPU_LABEL In allowed_host_cpus) OR (HOST_CPU_LABEL DoesNotExist)`,
+    /// leaving unlabeled nodes eligible while rejecting both already-published
+    /// incompatible CPUs and newly joining unseen CPUs. The bounded `outcome`
+    /// separates whether any currently cached node is excluded by that affinity:
+    /// `Rendered` (a reachable node is excluded), `RenderedUnreachable` (only
+    /// unreachable cached nodes are excluded), or `NoneExcluded` (zero currently
+    /// cached nodes are excluded).
+    pub(crate) async fn restore_host_cpu_decision(
         &self,
         sandbox: &Sandbox,
         context: &PodCreateContext<'_>,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<&PodEnvironment>,
-    ) -> Result<Option<HostCpu>, SubstrateError> {
+    ) -> Result<HostCpuPlacementDecision, SubstrateError> {
         if !self
             .k8s
             .sandbox_pod_config
             .restore_host_cpu_placement_enabled
         {
-            return Ok(None);
+            return Ok(HostCpuPlacementDecision::without_constraint(
+                HostCpuPlacement::Off,
+                None,
+            ));
         }
         let storage_uri = match context {
             PodCreateContext::Restore(RestoreContext::UserRestore {
@@ -44,17 +72,28 @@ impl KubernetesSubstrate {
                 stopped_materialization: None,
                 ..
             }) => *storage_uri,
-            _ => return Ok(None),
+            _ => {
+                return Ok(HostCpuPlacementDecision::without_constraint(
+                    HostCpuPlacement::NotApplicable,
+                    None,
+                ));
+            }
         };
         if sandbox.lifecycle.parse::<SandboxLifecycle>() == Ok(SandboxLifecycle::Stopped) {
-            return Ok(None);
+            return Ok(HostCpuPlacementDecision::without_constraint(
+                HostCpuPlacement::NotApplicable,
+                None,
+            ));
         }
         // Checked before the snapshot read: a cluster whose nodes publish no
         // CPU at all can't have a qualifying node, whatever the snapshot says.
         let bounds =
             RestorePlacementBounds::for_context(context, node_group_placement, environment);
         if !self.restore_schedulable_node_exists(bounds, |node| node_host_cpu(node).is_some()) {
-            return Ok(None);
+            return Ok(HostCpuPlacementDecision::without_constraint(
+                HostCpuPlacement::WithheldNoLabeled,
+                None,
+            ));
         }
         let Some(host_cpu) = self
             .store
@@ -62,7 +101,10 @@ impl KubernetesSubstrate {
             .await?
             .and_then(|capture| self.capture_host_cpu(&capture))
         else {
-            return Ok(None);
+            return Ok(HostCpuPlacementDecision::without_constraint(
+                HostCpuPlacement::UnknownCapture,
+                None,
+            ));
         };
         if !self.restore_schedulable_node_exists(bounds, |node| self.node_can_load(node, &host_cpu))
         {
@@ -77,25 +119,92 @@ impl KubernetesSubstrate {
                 "no schedulable node's CPU can load the snapshot's capture host CPU; restoring \
                  without a CPU constraint"
             );
-            return Ok(None);
+            return Ok(HostCpuPlacementDecision::without_constraint(
+                HostCpuPlacement::WithheldNoCompatible,
+                Some(host_cpu),
+            ));
         }
-        Ok(Some(host_cpu))
+        let allowed_host_cpus = self.allowed_host_cpus(Some(&host_cpu));
+        let selector = self.k8s.sandbox_pod_config.base_node_selector();
+        let outcome = if self.restore_schedulable_node_exists(bounds, |node| {
+            !node_matches_allowed_host_cpus(node, &allowed_host_cpus)
+        }) {
+            HostCpuPlacement::Rendered
+        } else if self
+            .k8s
+            .caches
+            .nodes
+            .find(|node| {
+                selector.matches(node) && !node_matches_allowed_host_cpus(node, &allowed_host_cpus)
+            })
+            .is_some()
+        {
+            HostCpuPlacement::RenderedUnreachable
+        } else {
+            HostCpuPlacement::NoneExcluded
+        };
+        Ok(HostCpuPlacementDecision {
+            outcome,
+            capture_host_cpu: Some(host_cpu),
+            allowed_host_cpus,
+        })
     }
 
-    /// The CPU identities a restore pod built from `context` may land on when
-    /// labeled: [`Self::allowed_host_cpus`] of
-    /// [`Self::restore_host_cpu_requirement`]. Empty renders no CPU constraint.
-    pub(super) async fn restore_allowed_host_cpus(
+    /// The capture host CPU a restore pod must require so it lands only where
+    /// the snapshot's vCPU state can be loaded, or `None` to render no CPU
+    /// constraint. See [`Self::restore_host_cpu_decision`].
+    #[cfg(test)]
+    pub(crate) async fn restore_host_cpu_requirement(
         &self,
         sandbox: &Sandbox,
         context: &PodCreateContext<'_>,
         node_group_placement: Option<&NodeGroupPlacement>,
         environment: Option<&PodEnvironment>,
-    ) -> Result<Vec<HostCpu>, SubstrateError> {
-        let capture = self
-            .restore_host_cpu_requirement(sandbox, context, node_group_placement, environment)
+    ) -> Result<Option<HostCpu>, SubstrateError> {
+        let decision = self
+            .restore_host_cpu_decision(sandbox, context, node_group_placement, environment)
             .await?;
-        Ok(self.allowed_host_cpus(capture.as_ref()))
+        Ok((!decision.allowed_host_cpus.is_empty())
+            .then_some(decision.capture_host_cpu)
+            .flatten())
+    }
+
+    /// Emit the gate-only per-restore-pod diagnostic log line carrying the
+    /// pod's identity and host-CPU placement decision before scheduling binds.
+    pub(crate) fn log_restore_pod_host_cpu_decision(
+        &self,
+        sandbox_id: SandboxId,
+        pod: &SandboxPodView,
+        restore_kind: &'static str,
+        decision: &HostCpuPlacementDecision,
+    ) {
+        if !self
+            .k8s
+            .sandbox_pod_config
+            .restore_host_cpu_placement_enabled
+        {
+            return;
+        }
+        let allowed_host_cpus = decision
+            .allowed_host_cpus
+            .iter()
+            .map(HostCpu::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::info!(
+            sandbox_id = %sandbox_id,
+            pod_name = %pod.name(),
+            pod_uid = pod.uid().unwrap_or(""),
+            restore_kind,
+            host_cpu = %decision.outcome,
+            capture_host_cpu = decision
+                .capture_host_cpu
+                .as_ref()
+                .map(HostCpu::as_str)
+                .unwrap_or(""),
+            allowed_host_cpus = %allowed_host_cpus,
+            "restore pod host-CPU placement decision"
+        );
     }
 
     /// Whether `node` publishes a CPU that can load state captured on

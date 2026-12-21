@@ -7,8 +7,12 @@ use super::*;
 /// restore pod.
 pub(crate) enum RedriveOutcome {
     /// The pinned pod was confirmed unschedulable, torn down, and a source-less
-    /// successor was created and persisted under the same generation.
-    Redriven(Arc<SandboxPodView>),
+    /// successor was created and persisted under the same generation, carrying
+    /// the successor's own bounded host-CPU placement decision.
+    Redriven {
+        pod: Arc<SandboxPodView>,
+        host_cpu: crate::metrics::sandbox::restore::HostCpuPlacement,
+    },
     /// No successor from this attempt: the authoritative read found the pod
     /// bound after all (the caller's `Unschedulable` verdict was stale) or
     /// already replaced by a concurrent re-drive's successor (required pin
@@ -41,7 +45,7 @@ fn redrive_metric_outcome(
 ) -> crate::metrics::sandbox::restore::RedriveOutcome {
     use crate::metrics::sandbox::restore::RedriveOutcome as Metric;
     match result {
-        Ok(RedriveOutcome::Redriven(_)) => Metric::Redriven,
+        Ok(RedriveOutcome::Redriven { .. }) => Metric::Redriven,
         Ok(RedriveOutcome::PodRetained { .. }) => Metric::Retained,
         Ok(RedriveOutcome::OwnershipLost) => Metric::OwnershipLost,
         Err(_) => Metric::Failed,
@@ -423,6 +427,7 @@ struct CleanFail<'a> {
     key: FailKey,
     pod_name: &'a str,
     pod: SandboxPodView,
+    host_cpu_decision: &'a super::HostCpuPlacementDecision,
     error: SubstrateError,
 }
 
@@ -705,6 +710,7 @@ impl KubernetesSubstrate {
             key,
             pod_name,
             pod,
+            host_cpu_decision,
             error: e,
         } = req;
         let id = key.sandbox_id;
@@ -718,7 +724,13 @@ impl KubernetesSubstrate {
             .await?
         {
             None => match self.owned_redriven_pod(((id, g), own), pod.uid()).await {
-                Ok(true) => Ok(Redriven(Arc::new(pod))),
+                Ok(true) => {
+                    self.log_restore_pod_host_cpu_decision(id, &pod, "user", host_cpu_decision);
+                    Ok(Redriven {
+                        pod: Arc::new(pod),
+                        host_cpu: host_cpu_decision.outcome,
+                    })
+                }
                 Ok(false) => Ok(OwnershipLost),
                 Err(s) => Err(inf(format!("{pfx}{s}"))),
             },
@@ -1150,8 +1162,8 @@ impl KubernetesSubstrate {
                 .await?;
             // The successor drops the source pin, not the capture CPU: landing
             // "anywhere" must still mean on a host that can load the snapshot.
-            let allowed_host_cpus = self
-                .restore_allowed_host_cpus(
+            let host_cpu_decision = self
+                .restore_host_cpu_decision(
                     sandbox,
                     &cross_node_context,
                     node_group_placement.placement(),
@@ -1186,7 +1198,7 @@ impl KubernetesSubstrate {
                         node_group_placement: node_group_placement.placement(),
                         environment,
                         client_id,
-                        allowed_host_cpus: &allowed_host_cpus,
+                        allowed_host_cpus: &host_cpu_decision.allowed_host_cpus,
                     },
                     cross_node_context,
                 ),
@@ -1273,7 +1285,18 @@ impl KubernetesSubstrate {
             let pr =
                 self.persist_redrive_pod((false, rarg.as_tuple(), (pod_name, &cross_node_pod)));
             match pr.await {
-                Ok(Some(pod)) => Ok(Redriven(pod)),
+                Ok(Some(pod)) => {
+                    self.log_restore_pod_host_cpu_decision(
+                        sandbox.id,
+                        &pod,
+                        "user",
+                        &host_cpu_decision,
+                    );
+                    Ok(Redriven {
+                        pod,
+                        host_cpu: host_cpu_decision.outcome,
+                    })
+                }
                 Ok(None) => {
                     // Materialization ownership was revoked between the two
                     // creates; drop the cross-node pod we just made and let the
@@ -1307,6 +1330,7 @@ impl KubernetesSubstrate {
                         },
                         pod_name,
                         pod: cross_node_pod,
+                        host_cpu_decision: &host_cpu_decision,
                         error: e,
                     })
                     .await
@@ -1322,7 +1346,7 @@ impl KubernetesSubstrate {
         match redrive_result {
             Err(err) if upgrade_pod_sent => Err(err),
             Ok(outcome) => {
-                if matches!(outcome, RedriveOutcome::Redriven(_)) {
+                if matches!(outcome, RedriveOutcome::Redriven { .. }) {
                     tracing::info!(
                         sandbox_id = %sandbox.id,
                         pod_name = %pod_name,

@@ -875,7 +875,13 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
             .await;
         match want_ok {
             Some(false) => assert!(matches!(out?, RedriveOutcome::OwnershipLost)),
-            Some(true) => assert!(matches!(out?, RedriveOutcome::Redriven(_))),
+            Some(true) => assert!(matches!(
+                out?,
+                RedriveOutcome::Redriven {
+                    host_cpu: crate::metrics::sandbox::restore::HostCpuPlacement::Off,
+                    ..
+                }
+            )),
             None => assert!(matches!(out, Err(SubstrateError::Unavailable { .. }))),
         }
         assert_eq!(lag_dels.load(Ordering::SeqCst), want_dels);

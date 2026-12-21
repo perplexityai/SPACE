@@ -38,6 +38,7 @@ pub(super) use create_request::pinned_node_lacks_environment;
 mod delete;
 mod ensure_pod;
 mod host_cpu;
+pub(crate) use host_cpu::HostCpuPlacementDecision;
 mod read;
 mod redrive;
 mod restore;
