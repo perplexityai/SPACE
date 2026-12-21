@@ -1753,7 +1753,7 @@ async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
             Ok(outcome) => panic!(
                 "the re-drive ended {}",
                 match outcome {
-                    super::super::pod_ops::RedriveOutcome::Redriven(_) => "redriven",
+                    super::super::pod_ops::RedriveOutcome::Redriven { .. } => "redriven",
                     super::super::pod_ops::RedriveOutcome::PodRetained { .. } =>
                         "with the pod retained",
                     super::super::pod_ops::RedriveOutcome::OwnershipLost => "with ownership lost",

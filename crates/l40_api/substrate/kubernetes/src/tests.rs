@@ -10747,6 +10747,284 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn restore_host_cpu_decision_covers_all_bounded_outcomes() -> Result<(), BoxError> {
+        use crate::metrics::sandbox::restore::HostCpuPlacement as P;
+        use k8s_openapi::api::core::v1::Taint;
+
+        const ICE_LAKE: &str = "genuineintel-6-106-6";
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sandbox_id = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "suspended").await?;
+        let sk_uri = "s3://space-test/suspend-snapshots/decision-skylake?region=us-east-1";
+        let unk_uri = "s3://space-test/suspend-snapshots/decision-unknown?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, sk_uri, Some(SKYLAKE)).await?;
+        seed_full_snapshot_with_host_cpu(&db.pool, sandbox_id, unk_uri, None).await?;
+        let mut sbx = test_sandbox_with_lifecycle("suspended");
+        sbx.id = sandbox_id;
+        let mut stopped = sbx.clone();
+        stopped.lifecycle = "stopped".to_string();
+
+        let (on, off, compat) = (
+            host_cpu_placement_on(),
+            SandboxPodConfigValues::default(),
+            skylake_loads_on_cascade_lake(),
+        );
+        let sk = node_with_host_cpu("sk", &on, Some(SKYLAKE), false);
+        let cl = node_with_host_cpu("cl", &on, Some(CASCADE_LAKE), false);
+        let tainted_ice = {
+            let mut n = (*node_with_host_cpu("ice-tainted", &on, Some(ICE_LAKE), false)).clone();
+            n.spec.get_or_insert_with(Default::default).taints = Some(vec![Taint {
+                key: "experiment".into(),
+                value: Some("balloon".into()),
+                effect: "NoSchedule".into(),
+                ..Default::default()
+            }]);
+            Arc::new(n)
+        };
+        let non_sandbox_ice = {
+            let mut n = (*node_with_host_cpu("sys-ice", &on, Some(ICE_LAKE), false)).clone();
+            n.metadata.labels.as_mut().unwrap().clear();
+            n.metadata.labels.as_mut().unwrap().insert(
+                pplx_space_sandbox_pod::HOST_CPU_LABEL.into(),
+                ICE_LAKE.into(),
+            );
+            Arc::new(n)
+        };
+        let local_only = PodCreateContext::Restore(RestoreContext::UserRestore {
+            suspend_restore_storage_uri: None,
+            suspend_restore_source_node: Some("sk"),
+            direct_node_name: Some("sk"),
+            preferred_node_name: None,
+            runtime_upgrade: None,
+        });
+        let eval = |nodes: &[Arc<Node>], ready: bool, cfg: &SandboxPodConfigValues| {
+            substrate_with_store_and_nodes(&db.pool, nodes, ready, cfg.clone())
+        };
+
+        // Off, NotApplicable (local-only, stopped, on-demand), WithheldNoLabeled (cold, unlabeled),
+        // UnknownCapture, WithheldNoCompatible, NoneExcluded (homogeneous, compat-pair, non-sandbox
+        // node ignored), RenderedUnreachable (tainted), Rendered (mixed, non-canonical label).
+        let check_empty = |d: crate::pod_ops::HostCpuPlacementDecision, expected: P| {
+            assert_eq!(d.outcome, expected);
+            assert!(d.allowed_host_cpus.is_empty());
+        };
+        check_empty(
+            eval(std::slice::from_ref(&sk), true, &off)
+                .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+                .await?,
+            P::Off,
+        );
+        let mixed = eval(&[sk.clone(), cl.clone()], true, &on);
+        check_empty(
+            mixed
+                .restore_host_cpu_decision(&sbx, &local_only, None, None)
+                .await?,
+            P::NotApplicable,
+        );
+        check_empty(
+            mixed
+                .restore_host_cpu_decision(&stopped, &portable_restore(sk_uri), None, None)
+                .await?,
+            P::NotApplicable,
+        );
+        check_empty(
+            mixed
+                .restore_host_cpu_decision(&sbx, &PodCreateContext::OnDemand, None, None)
+                .await?,
+            P::NotApplicable,
+        );
+        check_empty(
+            eval(std::slice::from_ref(&sk), false, &on)
+                .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+                .await?,
+            P::WithheldNoLabeled,
+        );
+        check_empty(
+            eval(&[node_with_host_cpu("u", &on, None, false)], true, &on)
+                .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+                .await?,
+            P::WithheldNoLabeled,
+        );
+        check_empty(
+            mixed
+                .restore_host_cpu_decision(&sbx, &portable_restore(unk_uri), None, None)
+                .await?,
+            P::UnknownCapture,
+        );
+
+        let withheld = eval(std::slice::from_ref(&cl), true, &on)
+            .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+            .await?;
+        assert_eq!(
+            withheld.capture_host_cpu.as_ref().map(HostCpu::as_str),
+            Some(SKYLAKE)
+        );
+        check_empty(withheld, P::WithheldNoCompatible);
+
+        let none_excl = eval(&[sk.clone(), non_sandbox_ice], true, &on)
+            .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+            .await?;
+        assert_eq!(none_excl.outcome, P::NoneExcluded);
+        assert_eq!(none_excl.allowed_host_cpus, vec![HostCpu::parse(SKYLAKE)?]);
+        let compat_none = eval(&[sk.clone(), cl.clone()], true, &compat)
+            .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+            .await?;
+        assert_eq!(compat_none.outcome, P::NoneExcluded);
+        assert_eq!(
+            compat_none.allowed_host_cpus,
+            vec![HostCpu::parse(SKYLAKE)?, HostCpu::parse(CASCADE_LAKE)?]
+        );
+        let unreach = eval(&[sk.clone(), cl.clone(), tainted_ice], true, &compat)
+            .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+            .await?;
+        assert_eq!(unreach.outcome, P::RenderedUnreachable);
+        assert_eq!(
+            unreach.allowed_host_cpus,
+            vec![HostCpu::parse(SKYLAKE)?, HostCpu::parse(CASCADE_LAKE)?]
+        );
+        let rendered = mixed
+            .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+            .await?;
+        assert_eq!(rendered.outcome, P::Rendered);
+        assert_eq!(rendered.allowed_host_cpus, vec![HostCpu::parse(SKYLAKE)?]);
+        let non_canon = node_with_host_cpu("nc", &on, Some("GenuineIntel-6-85-7"), false);
+        let rendered_nc = eval(&[sk, non_canon], true, &on)
+            .restore_host_cpu_decision(&sbx, &portable_restore(sk_uri), None, None)
+            .await?;
+        assert_eq!(rendered_nc.outcome, P::Rendered);
+        assert_eq!(
+            rendered_nc.allowed_host_cpus,
+            vec![HostCpu::parse(SKYLAKE)?]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redrive_renders_successor_host_cpu_affinity_and_propagates_outcome()
+    -> Result<(), BoxError> {
+        use crate::metrics::sandbox::restore::{HostCpuPlacement, RedrivePath};
+        use crate::pod_ops::RedriveOutcome;
+        use crate::test_fixtures as tf;
+        use axum::http::{Method, StatusCode};
+
+        let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+        let sid = SandboxId::new();
+        insert_unplaced_k8s_sandbox(&db.pool, sid, "restoring").await?;
+        let uri = "s3://space-test/suspend-snapshots/redrive-skylake?region=us-east-1";
+        seed_full_snapshot_with_host_cpu(&db.pool, sid, uri, Some(SKYLAKE)).await?;
+        let mut sbx = test_sandbox_with_lifecycle("restoring");
+        sbx.id = sid;
+        let on = host_cpu_placement_on();
+        let nodes = vec![
+            node_with_host_cpu("sk-node", &on, Some(SKYLAKE), false),
+            node_with_host_cpu("cl-node", &on, Some(CASCADE_LAKE), false),
+        ];
+        let mut sub = substrate_with_store_and_nodes(&db.pool, &nodes, true, on.clone());
+        let mut claim = sub.store.ensure_active_execution_claim(sid).await?;
+        sub.store
+            .persist_pod_metadata(sid, claim.row.generation, Some("pred-uid"), None, None)
+            .await?;
+        claim.row.pod_uid = Some("pred-uid".parse()?);
+        let pn = claim.row.pod_name.clone();
+
+        let gets = Arc::new(AtomicUsize::new(0));
+        let posted = Arc::new(std::sync::Mutex::new(Vec::<Pod>::new()));
+        let (gets_cb, posted_cb, pn_cb) = (Arc::clone(&gets), Arc::clone(&posted), pn.clone());
+        sub.k8s.client = tf::scripted_kube_client(move |req| match req.method {
+            Method::DELETE => tf::kube_status(StatusCode::OK, "Success"),
+            Method::POST => {
+                let body: Pod = serde_json::from_value(req.body.clone().unwrap()).unwrap();
+                posted_cb.lock().unwrap().push(body);
+                let mut s = Pod::default();
+                s.metadata.name = Some(pn_cb.clone());
+                s.metadata.namespace = Some("space".into());
+                s.metadata.uid = Some("succ-uid".into());
+                tf::pod_reply(&s)
+            }
+            _ if gets_cb.fetch_add(1, Ordering::SeqCst) == 0 => {
+                let p: Pod = serde_json::from_value(serde_json::json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": { "name": pn_cb, "namespace": "space", "uid": "pred-uid", "resourceVersion": "1" },
+                    "spec": { "affinity": { "nodeAffinity": { "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{ "matchFields": [{ "key": "metadata.name", "operator": "In", "values": ["src-node"] }] }]
+                    } } } },
+                    "status": { "phase": "Pending", "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable" }] }
+                })).unwrap();
+                tf::pod_reply(&p)
+            }
+            _ => tf::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+        }).0;
+
+        let out = sub
+            .redrive_unschedulable_restore_cross_node_with_predecessor(
+                RedrivePath::Retry,
+                &sbx,
+                &claim,
+                SandboxLifecycle::Restoring,
+                (Some("src-node"), Some("pred-uid"), Some(uri)),
+                (None, None, None),
+            )
+            .await?;
+        assert!(
+            matches!(out, RedriveOutcome::Redriven { ref pod, host_cpu: HostCpuPlacement::Rendered } if pod.uid() == Some("succ-uid"))
+        );
+        let posts = posted.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        let terms = &posts[0]
+            .spec
+            .as_ref()
+            .unwrap()
+            .affinity
+            .as_ref()
+            .unwrap()
+            .node_affinity
+            .as_ref()
+            .unwrap()
+            .required_during_scheduling_ignored_during_execution
+            .as_ref()
+            .unwrap()
+            .node_selector_terms;
+        assert!(terms.iter().any(|term| {
+            term.match_expressions
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|expr| {
+                    expr.key == pplx_space_sandbox_pod::HOST_CPU_LABEL
+                        && expr.operator == "In"
+                        && expr.values.as_deref() == Some(&[SKYLAKE.to_string()][..])
+                })
+        }));
+        let committed = sub.store.ensure_active_execution_claim(sid).await?;
+        assert_eq!(committed.row.pod_uid.as_deref(), Some("succ-uid"));
+
+        let post_count_retained = Arc::new(AtomicUsize::new(0));
+        let (post_cb2, pn_r) = (Arc::clone(&post_count_retained), pn.clone());
+        sub.k8s.client = tf::scripted_kube_client(move |req| {
+            if req.method == Method::POST {
+                post_cb2.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut b = (*tf::sandbox_pod_on_node(&pn_r, "sk-node", 1, "Running")).clone();
+            b.metadata.uid = Some("succ-uid".into());
+            tf::pod_reply(&b)
+        })
+        .0;
+        let out2 = sub
+            .redrive_unschedulable_restore_cross_node_with_predecessor(
+                RedrivePath::Retry,
+                &sbx,
+                &committed,
+                SandboxLifecycle::Restoring,
+                (Some("src-node"), Some("pred-uid"), Some(uri)),
+                (None, None, None),
+            )
+            .await?;
+        assert!(matches!(out2, RedriveOutcome::PodRetained { .. }));
+        assert_eq!(post_count_retained.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
     fn node_with_group_and_services(
         name: &str,
         config: &SandboxPodConfigValues,

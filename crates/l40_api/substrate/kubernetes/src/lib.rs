@@ -1390,6 +1390,11 @@ impl KubernetesSubstrate {
         allowed_host_cpus: &[HostCpu],
     ) -> Vec<String> {
         if !self.k8s.caches.nodes_ready() {
+            if !allowed_host_cpus.is_empty() {
+                crate::metrics::sandbox::restore::host_cpu_shortlist(
+                    crate::metrics::sandbox::restore::HostCpuShortlistResult::SourceOnly,
+                );
+            }
             return vec![source_node.to_string()];
         }
         let config = &self.k8s.sandbox_pod_config;
@@ -1533,7 +1538,7 @@ impl KubernetesSubstrate {
             .filter(|node| !exclude_not_ready_services || !adapter::node_services_not_ready(node))
             .collect();
         // The readiness filter must not leave an excluded source without a
-        // schedulable fallback: `restore_host_cpu_requirement` decided a
+        // schedulable fallback: `restore_host_cpu_decision` decided a
         // compatible host exists without consulting readiness, and a shortlist
         // of only an incompatible source (or only nodes with untolerated
         // taints) can't place the pod at all. A not-ready node costs a slower
@@ -1554,12 +1559,14 @@ impl KubernetesSubstrate {
         // candidates before shortlist truncation so tainted workers cannot
         // crowd out a usable fallback. Keep the default-off / compatible-source
         // path untouched.
+        let mut used_not_ready_fallback = false;
         let candidates: Vec<String> = if source_excluded {
             let ready_viable: Vec<_> = services_ready
                 .into_iter()
                 .filter(|node| node_taints_tolerated(node, &tolerations))
                 .collect();
             let pool = if ready_viable.is_empty() {
+                used_not_ready_fallback = true;
                 cpu_compatible
                     .into_iter()
                     .filter(|node| node_taints_tolerated(node, &tolerations))
@@ -1581,7 +1588,24 @@ impl KubernetesSubstrate {
         } else {
             RESTORE_NODE_SHORTLIST_FALLBACKS_WITH_HOST_CPU
         };
-        shortlist_from_candidates_with_cap(sandbox_id, source_node, candidates, max_fallbacks)
+        let shortlist =
+            shortlist_from_candidates_with_cap(sandbox_id, source_node, candidates, max_fallbacks);
+        if !allowed_host_cpus.is_empty() {
+            use crate::metrics::sandbox::restore::HostCpuShortlistResult;
+            let result = if shortlist.len() > 1 {
+                if used_not_ready_fallback {
+                    HostCpuShortlistResult::NotReadyFallback
+                } else {
+                    HostCpuShortlistResult::Fallbacks
+                }
+            } else if source_excluded {
+                HostCpuShortlistResult::Empty
+            } else {
+                HostCpuShortlistResult::SourceOnly
+            };
+            crate::metrics::sandbox::restore::host_cpu_shortlist(result);
+        }
+        shortlist
     }
 
     /// Kubernetes Nodes in the sandbox placement set — those carrying every

@@ -1,11 +1,18 @@
-//! Per-restore placement metrics for source-aware restore placement.
+//! Per-restore placement metrics for source-aware and host-CPU-aware restore
+//! placement.
 //!
-//! [`placement_directed`] fires once per restore pod the API substrate
-//! creates, capturing where the pod was directed relative to its snapshot
-//! source node and how the source was pinned. A `cross_node` sample with
-//! `pin=none` is emitted both when no source was known and when a
-//! source-pinned pod was re-driven cross-node after the source left it
-//! `Unschedulable`.
+//! [`placement_directed`] fires once per winning restore materialization the
+//! API substrate creates, capturing where the pod was directed relative to its
+//! snapshot source node, how the source was pinned, and the bounded
+//! [`HostCpuPlacement`] decision (`host_cpu` tag). A `cross_node` sample with
+//! `pin=none` is emitted both when no source was known and when a source-pinned
+//! pod was re-driven cross-node after the source left it `Unschedulable`; both
+//! in-request and retry re-drives tag the final sample with the successor pod's
+//! own `host_cpu` decision. If an in-request re-drive instead retains a
+//! different or unknown-UID pod (for example, an ambiguous successor POST or a
+//! concurrent re-drive) whose host-CPU decision this request did not observe,
+//! the placement sample is suppressed rather than misattributing the replaced
+//! pinned pod's tag. A pod adopted after a `409` emits nothing.
 //!
 //! Emission is request-local, not durably deduplicated: a request that crashes
 //! between creating a pod and emitting drops that sample, and a concurrent
@@ -13,6 +20,35 @@
 //! crash/concurrency rate of restore recovery — noise well inside the
 //! cross-node-share signal this counter feeds — and are deliberately not worth
 //! a durable per-execution emission marker.
+//!
+//! [`host_cpu_shortlist`] fires once per source-aware restore shortlist built
+//! while a host-CPU allowlist is in effect (`sandbox.restore.host_cpu.shortlist`,
+//! bounded `result` tag); silent when gate-off, withheld, or without a shortlist.
+//!
+//! With the gate on, each committed fresh restore-pod create (including the
+//! persistence-error `live_pod_tracked` confirmation path) and each committed
+//! cross-node re-drive successor emits one `tracing::info!` line carrying
+//! `sandbox_id`, `pod_name`, `pod_uid`, `restore_kind`, `host_cpu`,
+//! `capture_host_cpu`, and `allowed_host_cpus` for per-pod join diagnostics
+//! (an in-request fresh re-drive therefore logs both committed pods while
+//! emitting one final placement sample).
+//!
+//! ## Host-CPU telemetry emission contract for rollout owners
+//!
+//! - **Pre-enable:** ensure the metrics backend allowlists `host_cpu` on
+//!   `sandbox.restore.placement` (preserving existing allowed tags) and verify
+//!   `host_cpu:off` on restore traffic before enabling the gate.
+//! - **Post-enable:** once all API replicas roll with the gate enabled,
+//!   `host_cpu:off` drops to zero; eligible remote full restores with a known
+//!   capture CPU and at least one reachable compatible host emit
+//!   `none_excluded` when zero cached sandbox-selector (`base_node_selector`)
+//!   nodes are excluded, `rendered_unreachable` when only unreachable cached
+//!   sandbox-selector nodes are excluded, and `rendered` when at least one
+//!   reachable sandbox-selector node is excluded.
+//! - **Rollback:** additive bounded telemetry; disabling the gate in API config
+//!   returns newly built restore pods to `host_cpu:off` and silences the
+//!   shortlist counter and log line as replicas roll (already-persisted pods
+//!   keep their existing binding).
 //!
 //! [`cross_node_redrive`] fires once per in-request cross-node re-drive
 //! attempt on a `required_affinity` pod the scheduler ruled `Unschedulable`.
@@ -112,6 +148,62 @@ impl std::fmt::Display for SourcePin {
     }
 }
 
+/// Bounded outcome of host-CPU restore placement evaluation for one restore pod.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostCpuPlacement {
+    /// The host-CPU restore placement gate is off.
+    Off,
+    /// The restore does not load a remote full VM snapshot (local-only,
+    /// disk-only `Stopped` lifecycle, stopped materialization, or runtime
+    /// upgrade).
+    NotApplicable,
+    /// No reachable schedulable node inside the restore's placement bounds
+    /// published a canonical host-CPU label (including a cold node cache).
+    WithheldNoLabeled,
+    /// Reachable labeled nodes exist, but the snapshot's capture CPU is
+    /// unknown.
+    UnknownCapture,
+    /// The capture CPU is known, but no reachable schedulable node inside the
+    /// restore's placement bounds publishes a compatible CPU identity.
+    WithheldNoCompatible,
+    /// A compatible reachable host exists and the pod renders the paired
+    /// `(HOST_CPU_LABEL In allowed) OR (HOST_CPU_LABEL DoesNotExist)` affinity
+    /// to guard against unseen CPUs, while every currently cached labeled
+    /// sandbox-selector (`base_node_selector`) node satisfies `allowed` (zero
+    /// cached sandbox-selector nodes excluded).
+    NoneExcluded,
+    /// A compatible reachable host exists and the pod renders the paired CPU
+    /// affinity; at least one cached sandbox-selector (`base_node_selector`)
+    /// node publishes an excluded CPU identity, but no reachable node inside
+    /// the pod's placement bounds does.
+    RenderedUnreachable,
+    /// A compatible reachable host exists and the pod renders the paired CPU
+    /// affinity, excluding at least one reachable node inside the pod's
+    /// placement bounds.
+    Rendered,
+}
+
+impl HostCpuPlacement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NotApplicable => "not_applicable",
+            Self::WithheldNoLabeled => "withheld_no_labeled",
+            Self::UnknownCapture => "unknown_capture",
+            Self::WithheldNoCompatible => "withheld_no_compatible",
+            Self::NoneExcluded => "none_excluded",
+            Self::RenderedUnreachable => "rendered_unreachable",
+            Self::Rendered => "rendered",
+        }
+    }
+}
+
+impl std::fmt::Display for HostCpuPlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One restore pod's placement decision, captured at create time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlacementSample {
@@ -120,6 +212,7 @@ pub struct PlacementSample {
     /// restore is a local-copy option, not just an S3 pull).
     pub local_snapshot_present: bool,
     pub pin: SourcePin,
+    pub host_cpu: HostCpuPlacement,
 }
 
 /// Emit the per-restore placement decision. Called once per created restore
@@ -130,8 +223,55 @@ pub fn placement_directed(sample: PlacementSample) {
         tag("placement", sample.placement.as_str()),
         tag("local_snapshot_present", sample.local_snapshot_present),
         tag("pin", sample.pin.as_str()),
+        tag("host_cpu", sample.host_cpu.as_str()),
     ];
     counter("sandbox.restore.placement", 1, &tags);
+}
+
+/// Bounded outcome of building a source-aware restore shortlist while a
+/// host-CPU allowlist is in effect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostCpuShortlistResult {
+    /// At least one CPU-compatible fallback node was listed (services-ready
+    /// fallbacks when the readiness filter applies, otherwise all compatible
+    /// fallbacks).
+    Fallbacks,
+    /// The source node's CPU is excluded, no viable services-ready compatible
+    /// fallback existed, and only services-not-ready compatible fallbacks were
+    /// listed.
+    NotReadyFallback,
+    /// No fallback node was listed and the source node is not known to be
+    /// CPU-excluded (compatible, unlabeled, or uncached), leaving the bare
+    /// source pin.
+    SourceOnly,
+    /// No fallback node was listed and the source node's CPU is excluded.
+    Empty,
+}
+
+impl HostCpuShortlistResult {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fallbacks => "fallbacks",
+            Self::NotReadyFallback => "not_ready_fallback",
+            Self::SourceOnly => "source_only",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+impl std::fmt::Display for HostCpuShortlistResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Emit one host-CPU-constrained restore shortlist decision.
+pub fn host_cpu_shortlist(result: HostCpuShortlistResult) {
+    counter(
+        "sandbox.restore.host_cpu.shortlist",
+        1,
+        &[tag("result", result.as_str())],
+    );
 }
 
 /// Which request path ran a cross-node re-drive.

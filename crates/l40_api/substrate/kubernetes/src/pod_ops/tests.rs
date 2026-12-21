@@ -310,10 +310,13 @@ fn classify_precondition_reread_covers_all_post_conflict_shapes() {
 
 #[test]
 fn restore_placement_sample_reflects_pin_shape() {
-    use crate::metrics::sandbox::restore::{RestorePlacement, SourcePin};
+    use crate::metrics::sandbox::restore::{HostCpuPlacement, RestorePlacement, SourcePin};
 
     // On-demand carries no placement decision.
-    assert!(restore_placement_sample(&PodCreateContext::OnDemand, true).is_none());
+    assert!(
+        restore_placement_sample(&PodCreateContext::OnDemand, true, HostCpuPlacement::Off)
+            .is_none()
+    );
 
     // Portable restore, hard-pin on -> required affinity, same node.
     let portable = PodCreateContext::Restore(RestoreContext::UserRestore {
@@ -323,15 +326,17 @@ fn restore_placement_sample_reflects_pin_shape() {
         preferred_node_name: Some("source-node"),
         runtime_upgrade: None,
     });
-    let required = restore_placement_sample(&portable, true).unwrap();
+    let required = restore_placement_sample(&portable, true, HostCpuPlacement::Rendered).unwrap();
     assert_eq!(required.placement, RestorePlacement::SameNode);
     assert_eq!(required.pin, SourcePin::RequiredAffinity);
+    assert_eq!(required.host_cpu, HostCpuPlacement::Rendered);
     assert!(required.local_snapshot_present);
 
     // Same inputs, hard-pin off -> preferred affinity.
-    let preferred = restore_placement_sample(&portable, false).unwrap();
+    let preferred = restore_placement_sample(&portable, false, HostCpuPlacement::Off).unwrap();
     assert_eq!(preferred.pin, SourcePin::PreferredAffinity);
     assert_eq!(preferred.placement, RestorePlacement::SameNode);
+    assert_eq!(preferred.host_cpu, HostCpuPlacement::Off);
 
     // Local-only restore (no S3) -> spec.nodeName pin.
     let local = PodCreateContext::Restore(RestoreContext::UserRestore {
@@ -341,9 +346,11 @@ fn restore_placement_sample_reflects_pin_shape() {
         preferred_node_name: None,
         runtime_upgrade: None,
     });
-    let local_sample = restore_placement_sample(&local, true).unwrap();
+    let local_sample =
+        restore_placement_sample(&local, true, HostCpuPlacement::NotApplicable).unwrap();
     assert_eq!(local_sample.pin, SourcePin::NodeName);
     assert_eq!(local_sample.placement, RestorePlacement::SameNode);
+    assert_eq!(local_sample.host_cpu, HostCpuPlacement::NotApplicable);
 
     // Storage-only restore (source unknown) -> cross-node, no pin.
     let storage_only = PodCreateContext::Restore(RestoreContext::UserRestore {
@@ -353,9 +360,11 @@ fn restore_placement_sample_reflects_pin_shape() {
         preferred_node_name: None,
         runtime_upgrade: None,
     });
-    let cross = restore_placement_sample(&storage_only, true).unwrap();
+    let cross =
+        restore_placement_sample(&storage_only, true, HostCpuPlacement::NoneExcluded).unwrap();
     assert_eq!(cross.placement, RestorePlacement::CrossNode);
     assert_eq!(cross.pin, SourcePin::None);
+    assert_eq!(cross.host_cpu, HostCpuPlacement::NoneExcluded);
     assert!(!cross.local_snapshot_present);
 
     // Evacuation always drops the pin -> cross-node.
@@ -365,9 +374,26 @@ fn restore_placement_sample_reflects_pin_shape() {
         extra_tolerations: &[],
         extra_required_affinity: None,
     });
-    let evac_sample = restore_placement_sample(&evac, true).unwrap();
+    let evac_sample =
+        restore_placement_sample(&evac, true, HostCpuPlacement::RenderedUnreachable).unwrap();
     assert_eq!(evac_sample.placement, RestorePlacement::CrossNode);
     assert_eq!(evac_sample.pin, SourcePin::None);
+    assert_eq!(evac_sample.host_cpu, HostCpuPlacement::RenderedUnreachable);
+
+    // Retained pod with same UID preserves the original host_cpu sample.
+    let mut same_uid = Some(required);
+    reconcile_retained_placement_sample(&mut same_uid, Some("uid-a"), Some("uid-a"), false);
+    assert_eq!(same_uid, Some(required));
+
+    // Retained replacement pod (different or unknown UID) suppresses the
+    // unprovable sample instead of attributing pod A's host_cpu tag to pod B.
+    let mut replaced = Some(required);
+    reconcile_retained_placement_sample(&mut replaced, Some("uid-a"), Some("uid-b"), true);
+    assert!(replaced.is_none());
+
+    let mut unknown_uid = Some(required);
+    reconcile_retained_placement_sample(&mut unknown_uid, Some("uid-a"), None, false);
+    assert!(unknown_uid.is_none());
 }
 
 fn pod_with_phase(phase: &str) -> Pod {
