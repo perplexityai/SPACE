@@ -96,9 +96,13 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     the SHA-256 digest of each OCI tarball, and stages the Bazel-built guest
     binaries (`spaced`, `spaced-svc`) into a directory passed via
     `SPACE_SEED_GUEST_BIN_DIR`.
-  - Runs `infra/space/kind/scripts/kind-node-image.sh ensure`,
-    `infra/space/kind/scripts/prepare-cluster.sh` (with `--observability` when
-    `telemetry_mode != "off"`), and [`up.sh`](../../infra/space/kind/scripts/up.sh)
+  - Loads the pinned stock base and [SPACE node](../kind_node/BUILD.bazel)
+    tarballs into Docker and verifies their layer IDs. The latter adds
+    source-built btrfs tools, bootstrap scripts, enabled units and drop-ins
+    to Kind's own containerd and kubelet settings. The base digest, config
+    transformer, tools and node files determine the image, not service code.
+  - Runs `infra/space/kind/scripts/prepare-cluster.sh` (with `--observability`
+    when `telemetry_mode != "off"`), then [`up.sh`](../../infra/space/kind/scripts/up.sh)
     with `SPACE_KIND_PREBUILT_SERVICE_IMAGES=1` and
     `SPACE_KIND_PREBUILT_TARBALLS_MANIFEST` pointing to the Bazel tarballs.
   - Emits two schema blobs: `systemtest.ports` (API and data-plane host/port)
@@ -249,7 +253,7 @@ is bound to pushes to `main`. Kind Direct writes there; pull requests and
 merge-queue runs read what `main` wrote. The Kind matrix and firewall shards
 are read-only by design, so their results are never uploaded.
 
-What a hit costs: Bazel has to assemble the eight image tarballs locally
+What a hit costs: Bazel has to assemble the service and node tarballs locally
 before it can look the test up, because `OCITarball` is `no-remote-cache`.
 Measured on one Kind Direct shard with a fresh Bazel server and output base,
 where only the test result was in a local cache and every build action came
@@ -489,12 +493,11 @@ Two reusable workflows run the Bazel Kind lanes on
     `run_kind_firewall_rules=true` when manually dispatching the firewall
     matrix).
 
-Both workflows overlap Kind node-image preparation (`kind-node-image.sh ensure`
-and `prepare-cluster.sh`) in a background subshell with the single `bazel test`
-build phase by setting `SPACE_KIND_PRECREATED_CLUSTER=1` and
-`SPACE_KIND_PRECREATE_DONE_FILE`. The `kind_plugin` waits for that sentinel file
-while verifying and loading OCI tarballs, cutting wall-clock time without
-running Bazel twice.
+Both workflows build and load the two node images with
+[`load-kind-nodes.sh`](load-kind-nodes.sh) before starting `prepare-cluster.sh`
+in the background alongside `bazel test`. With `SPACE_KIND_PRECREATED_CLUSTER=1`
+the plugin checks both loaded images against its tarballs without loading
+them again and waits for `SPACE_KIND_PRECREATE_DONE_FILE` before running Tilt.
 
 Pull CI evaluates the three target groups in a single Bazel diff gate.
 Unlabelled drafts defer affected groups; `kind-smoke` forces the smoke and
