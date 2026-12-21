@@ -389,6 +389,17 @@ filegroup(
 )
 
 filegroup(
+    name = "fuzz_crate_sources",
+    srcs = [
+        "//crates/l10_foundation/common/proto/build:crate_sources",
+        "//crates/l10_foundation/domain/name:crate_sources",
+        "//crates/l10_foundation/ip/cidr:crate_sources",
+        "//crates/l20_domain/net/common:crate_sources",
+    ],
+    visibility = ["//fuzz:__pkg__"],
+)
+
+filegroup(
     name = "supply_chain_files",
     srcs = [
         "supply-chain/audits.toml",

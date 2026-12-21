@@ -94,7 +94,6 @@ reviews:
           - "!.github/workflows/kind-direct-ci.yml"
           - "!.github/workflows/kind-release-ci.yml"
           - "!.github/workflows/quarantine-ci.yml"
-          - "!.github/workflows/dhcp-fuzz-ci.yml"
           - "!.github/workflows/oss-registry.yml"
           - "!.github/pull_request_template.md"
           # Composite actions run inside the jobs that use them, with those
