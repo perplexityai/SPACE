@@ -3,6 +3,7 @@
 import collections
 import os
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -103,13 +104,82 @@ def test_unnamed_step_is_named_by_its_id(fixture_repo):
     assert any(p.startswith("pull-ci.yml/lint/echo no id: no entry") for p in found)
 
 
-def test_reusable_workflow_from_another_repository_fails_closed(fixture_repo):
-    write_plan(fixture_repo, "")
-    (fixture_repo / ".github/workflows/pull-ci.yml").write_text(
+def write_remote_job(repo):
+    (repo / ".github/workflows/pull-ci.yml").write_text(
         "jobs:\n  remote:\n    uses: other/repo/.github/workflows/check.yml@v1\n"
     )
-    with pytest.raises(preflight.Unsupported, match="pull-ci.yml/remote"):
-        problems(fixture_repo)
+
+
+def test_reusable_workflow_from_another_repository_without_entry_fails(fixture_repo):
+    write_plan(fixture_repo, "")
+    write_remote_job(fixture_repo)
+    assert problems(fixture_repo) == [
+        "pull-ci.yml/remote: calls a workflow in another repository, which cannot run locally; "
+        "give it a [[job]] entry with a ci_only reason in ci/preflight/steps.toml"
+    ]
+
+
+def test_reusable_workflow_from_another_repository_with_job_entry_is_ci_only(fixture_repo):
+    write_plan(fixture_repo, '[[job]]\nid = "pull-ci.yml/remote"\nci_only = "hosted only"\n')
+    write_remote_job(fixture_repo)
+    local, ci_only, found = preflight.classify(fixture_repo, preflight.load_plan(fixture_repo))
+    assert (local, ci_only, found) == ([], [("pull-ci.yml/remote", "hosted only")], [])
+
+
+def test_clean_command_quotes_paths_and_names_the_repo():
+    repo, cache = Path("/src/my space"), Path("/home/a user/.cache/space-preflight/abc")
+    words = list(shlex.shlex(preflight.clean_command(repo, cache), posix=True, punctuation_chars=True))
+    assert words[words.index("cd") + 1:words.index("cd") + 3] == ["--", "/home/a user/.cache/space-preflight/abc/tree"]
+    assert words[words.index("-C") + 1] == "/src/my space"
+    assert words[words.index("--force") + 1:words.index("--force") + 3] == ["--", "/home/a user/.cache/space-preflight/abc/tree"]
+    assert words[-3:] == ["-rf", "--", str(cache)]
+
+
+def test_clean_command_paths_are_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    words = list(shlex.shlex(preflight.clean_command(Path("-repo"), Path("-cache")), posix=True, punctuation_chars=True))
+    assert str(tmp_path / "-repo") in words and str(tmp_path / "-cache") in words
+    assert not any(w.startswith("-") and w.endswith(("repo", "cache", "tree")) for w in words)
+
+
+def test_bazel_user_root_follows_xdg_cache_home(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/u")
+    assert preflight.bazel_user_root({}, "u") == Path("/home/u/.cache/bazel/_bazel_u")
+    assert preflight.bazel_user_root({"XDG_CACHE_HOME": "/x c"}, "u") == Path("/x c/bazel/_bazel_u")
+
+
+@pytest.mark.parametrize("xdg", ["", "relative/cache", "-x"])
+def test_cache_home_ignores_an_xdg_cache_home_that_is_not_absolute(monkeypatch, xdg):
+    monkeypatch.setenv("HOME", "/home/u")
+    assert preflight.cache_home({"XDG_CACHE_HOME": xdg}) == Path("/home/u/.cache")
+
+
+@pytest.mark.parametrize("entry", ["local = true", 'ci_only = ""', 'local = true\nci_only = "why"', "ci_only = 1"])
+def test_job_entry_needs_a_reason_and_no_local(fixture_repo, entry):
+    write_plan(fixture_repo, f'[[job]]\nid = "pull-ci.yml/lint"\n{entry}\n')
+    write_pull_ci(fixture_repo, '[{name: Check, run: "true"}]')
+    assert problems(fixture_repo) == [
+        'pull-ci.yml/lint: a [[job]] entry needs a non-empty `ci_only = "reason"` and no `local`; jobs cannot be marked local'
+    ]
+
+
+def test_unknown_expression_in_working_directory_fails(fixture_repo):
+    write_plan(fixture_repo, '[[step]]\nid = "pull-ci.yml/lint/Check"\nlocal = true\n')
+    write_pull_ci(fixture_repo, '[{name: Check, run: "true", working-directory: "${{ inputs.dir }}"}]')
+    assert problems(fixture_repo) == ["pull-ci.yml/lint/Check working-directory: `${{ inputs.dir }}` has no local value"]
+
+
+def test_failed_query_prints_a_command_that_can_be_pasted(tmp_path, monkeypatch):
+    (tmp_path / ".bazelrc").write_text("test:ci --test_tag_filters=-a\n")
+    monkeypatch.setattr(preflight.subprocess, "run", lambda *a, **k: subprocess_result(1))
+    with pytest.raises(SystemExit) as stop:
+        preflight.exclude_tests(tmp_path, {"t": "why"}, {}, "bazel")
+    (command,) = re.findall(r"`(bazel query .*)` failed", str(stop.value))
+    assert shlex.split(command)[:2] == ["bazel", "query"] and len(shlex.split(command)) == 3
+
+
+def subprocess_result(rc):
+    return collections.namedtuple("result", "returncode stdout stderr")(rc, "", "")
 
 
 def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
@@ -117,6 +187,7 @@ def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as stop:
         preflight.check_disk([tmp_path / "missing/dir"], 40)
     assert "1.0 GiB free; this run needs about 40 GiB" in str(stop.value)
+    assert f"Bazel output base ({tmp_path / 'missing/dir'})" in str(stop.value)
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=50 * 2**30))
     preflight.check_disk([tmp_path], 40)
 

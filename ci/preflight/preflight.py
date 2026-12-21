@@ -18,6 +18,7 @@ import getpass
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,7 +51,8 @@ def steps_of(repo: Path):
     """Yields (step id, job id, step) for every step reachable from ROOTS, in file order.
 
     A step is named by its `name:`, else its `uses:`, else its `id:`, else the
-    first line of its script."""
+    first line of its script. A job that calls a workflow in another repository
+    is yielded once, with step None, so that only a [[job]] entry can cover it."""
     seen = set()
 
     def walk(rel):
@@ -64,7 +66,8 @@ def steps_of(repo: Path):
                 yield from walk(job["uses"][2:])
                 continue
             if "uses" in job:
-                raise Unsupported(f"{name}/{job_id}: reusable workflow from another repository")
+                yield f"{name}/{job_id}", f"{name}/{job_id}", None, {}, {}
+                continue
             if "defaults" in job or "container" in job:
                 raise Unsupported(f"{name}/{job_id}: job defaults or container")
             for step in job.get("steps", []):
@@ -82,9 +85,11 @@ def load_plan(repo: Path) -> dict:
 def classify(repo: Path, plan: dict):
     """Returns (local steps in plan order, ci_only (id, reason) list, problems)."""
     by_step = {s["id"]: s for s in plan.get("step", [])}
-    by_job = {j["id"]: j["ci_only"] for j in plan.get("job", [])}
+    by_job = {j["id"]: j.get("ci_only") for j in plan.get("job", [])}
     ids = [e["id"] for e in plan.get("step", []) + plan.get("job", [])]
     problems = [f"{i}: steps.toml lists it more than once" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    problems += [f"{j['id']}: a [[job]] entry needs a non-empty `ci_only = \"reason\"` and no `local`; jobs cannot be marked local"
+                 for j in plan.get("job", []) if "local" in j or not isinstance(j.get("ci_only"), str) or not j["ci_only"].strip()]
     seen = set()
     uses = plan.get("uses", {})
     local, ci_only, used = {}, [], set()
@@ -93,7 +98,14 @@ def classify(repo: Path, plan: dict):
         if sid in seen:
             problems.append(f"{sid}: two steps in this job have the same name; give one a distinct `name:`")
         seen.add(sid)
-        if sid in by_step:
+        if step is None:
+            if job in by_job:
+                ci_only.append((job, by_job[job]))
+                used.add(job)
+            else:
+                problems.append(f"{job}: calls a workflow in another repository, which cannot run locally; "
+                                "give it a [[job]] entry with a ci_only reason in ci/preflight/steps.toml")
+        elif sid in by_step:
             used.add(sid)
             entry = by_step[sid]
             if (entry.get("local") is True) == bool(entry.get("ci_only")):
@@ -132,6 +144,7 @@ def check_expressions(local, plan: dict) -> list:
                 if key not in drop:
                     expand(value, values, f"{sid} env {key}")
             expand(step["run"], values, sid)
+            expand(step.get("working-directory", "."), values, f"{sid} working-directory")
             if step.get("shell") not in SHELLS:
                 raise Unsupported(f"{sid}: shell {step.get('shell')!r}")
         except Unsupported as err:
@@ -189,7 +202,7 @@ def check_disk(paths, need_gb: int):
         free = shutil.disk_usage(path).free / 2**30
         if free < need_gb:
             sys.exit(f"preflight: {path} has {free:.1f} GiB free; this run needs about {need_gb} GiB "
-                     "for its worktree, runner temp and Bazel output base (~/.cache/space-preflight, ~/.cache/bazel). "
+                     f"for its worktree, runner temp and Bazel output base ({', '.join(map(str, paths))}). "
                      "Free space there, for example with `bazel clean --expunge` in checkouts you no longer build, or "
                      "run from a machine whose home disk has room, then rerun.")
 
@@ -332,7 +345,7 @@ def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
         raise Unsupported(f"{sid}: shell {shell!r}")
     script = ctx["temp"] / "step.sh"
     script.write_text(expand(step["run"], values, sid))
-    cwd = ctx["tree"] / step.get("working-directory", ".")
+    cwd = ctx["tree"] / expand(step.get("working-directory", "."), values, sid)
     print(f"\n=== {sid}", flush=True)
     started = time.monotonic()
     rc = subprocess.run([*SHELLS[shell], str(script)], cwd=cwd, env=env).returncode
@@ -342,6 +355,24 @@ def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     for key, value in read_env_file(files["GITHUB_OUTPUT"]).items():
         print(f"    output {key}={value}")
     return rc
+
+
+def clean_command(repo: Path, cache: Path) -> str:
+    """The printed command that removes this run's worktree, cache and Bazel output base; it works from any directory."""
+    repo, cache = Path(repo).absolute(), Path(cache).absolute()
+    repo, tree, cache = shlex.quote(str(repo)), shlex.quote(str(cache / "tree")), shlex.quote(str(cache))
+    return f"(cd -- {tree} && bazel clean --expunge); git -C {repo} worktree remove --force -- {tree}; rm -rf -- {cache}"
+
+
+def cache_home(environ) -> Path:
+    """$XDG_CACHE_HOME, or ~/.cache when it is unset, empty or not absolute (as the XDG spec says)."""
+    xdg = environ.get("XDG_CACHE_HOME", "")
+    return Path(xdg) if os.path.isabs(xdg) else Path.home() / ".cache"
+
+
+def bazel_user_root(environ, user: str) -> Path:
+    """Bazel's default output user root: $XDG_CACHE_HOME/bazel when set, else ~/.cache/bazel."""
+    return cache_home(environ) / "bazel" / f"_bazel_{user}"
 
 
 def main() -> int:
@@ -362,9 +393,9 @@ def main() -> int:
     base, head = git("rev-parse", f"{args.base}^{{commit}}", cwd=repo), git("rev-parse", f"{args.head}^{{commit}}", cwd=repo)
     for line in untested(repo):
         print(line)
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
+    cache = cache_home(os.environ) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
-          f"preflight: to clean, when no run is using it: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
+          f"preflight: to clean, when no run is using it: {clean_command(repo, cache)}")
     cache.mkdir(parents=True, exist_ok=True)
     lock = (cache / "lock").open("w")
     try:
@@ -372,7 +403,7 @@ def main() -> int:
     except BlockingIOError:
         sys.exit(f"preflight: another run is using {cache}; wait for it to finish.")
     runner = load_plan(OWN)["runner"]
-    user_root = Path.home() / ".cache/bazel" / f"_bazel_{getpass.getuser()}"
+    user_root = bazel_user_root(os.environ, getpass.getuser())
     output_base = user_root / hashlib.md5(str(cache / "tree").encode()).hexdigest()
     check_disk([cache, user_root], runner["warm_free_gb" if is_warm(cache, output_base) else "cold_free_gb"])
     merge = make_merge(repo, base, head)
