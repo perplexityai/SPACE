@@ -1,4 +1,3 @@
-# gazelle:ignore
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
@@ -20,20 +19,28 @@ _ARGS = [
     "$(rlocationpath //crates/tools/net/gateway/bench:netgtw-traffic-control)",
     "--build-git-sha",
     "$(rlocationpath //docker:build_git_sha)",
+    "--python",
+    "$(PYTHON3)",
 ]
 
+# The declared Python toolchain lists the cases and builds the harness venv
+# from the hash-locked requirements with its bundled pip.
 _DATA = [
     "//crates/l50_app/net/gateway/svc:space-netgtw-svc",
     "//crates/tools/net/gateway/bench:netgtw-traffic-control",
     "//docker:build_git_sha",
     "//scripts:netgtw_traffic_srcs",
+    "@rules_python//python:current_py_toolchain",
 ]
+
+_TOOLCHAINS = ["@rules_python//python:current_py_toolchain"]
 
 sh_binary(
     name = "traffic",
     srcs = _RUNNER,
     args = _ARGS + _ALL_SUITES,
     data = _DATA + ["//:nftables_inputs"],
+    toolchains = _TOOLCHAINS,
     visibility = ["//bazel:__pkg__"],
     deps = ["@rules_shell//shell/runfiles"],
 )
@@ -42,13 +49,9 @@ sh_test(
     name = "wiring_test",
     size = "small",
     srcs = _RUNNER,
-    args = _ARGS + _ALL_SUITES + [
-        "--check-wiring",
-        "--python",
-        "$(PYTHON3)",
-    ],
-    data = _DATA + ["@rules_python//python:current_py_toolchain"],
-    toolchains = ["@rules_python//python:current_py_toolchain"],
+    args = _ARGS + _ALL_SUITES + ["--check-wiring"],
+    data = _DATA,
+    toolchains = _TOOLCHAINS,
     visibility = ["//bazel:__pkg__"],
     deps = ["@rules_shell//shell/runfiles"],
 )
@@ -62,10 +65,6 @@ sh_test(
         srcs = _RUNNER,
         args = _ARGS + ["--suite=" + directory],
         data = _DATA + ["//:nftables_inputs"],
-        env_inherit = [
-            "GATEWAY_TRAFFIC_UV",
-            "SPACE_RUNNER_FINGERPRINT",
-        ],
         tags = [
             "external",
             "functional_test",
@@ -75,6 +74,7 @@ sh_test(
             "no-sandbox",
             "requires-network",
         ],
+        toolchains = _TOOLCHAINS,
         visibility = ["//visibility:public"],
         deps = ["@rules_shell//shell/runfiles"],
     )

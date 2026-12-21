@@ -37,7 +37,7 @@ jobs:
         with:
           mode: gate
           groups: |
-            should_run=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test,//ci/scripts:ensure-uv.sh
+            should_run=//bazel:gateway_traffic_bins,//bazel:gateway_traffic_test,//bazel/gateway:*_test
 
   gateway-traffic:
     name: Gateway traffic (Bazel)
@@ -63,13 +63,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends nftables
           fi
-          UV_BIN="$(bash ci/scripts/ensure-uv.sh)"
-          echo "GATEWAY_TRAFFIC_UV=${UV_BIN}" >> "${GITHUB_ENV}"
           sudo mkdir -p /space
-          if [[ ! -r /etc/space-runner-fingerprint ]]; then
-            runner_fp="$(PATH="$(dirname "${UV_BIN}"):${PATH}" bash ci/scripts/runner-fingerprint.sh read)"
-            echo "SPACE_RUNNER_FINGERPRINT=${runner_fp}" >> "${GITHUB_ENV}"
-          fi
       - name: Test Gateway traffic suites
         shell: bash
         run: |

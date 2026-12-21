@@ -92,6 +92,9 @@ control_abs="$(realpath "$control")"
 if [[ "$python_bin" == */* ]]; then
   python_bin="$(realpath "$python_bin")"
 fi
+# The functional tests run unsandboxed: keep the toolchain's interpreter and
+# pip from writing bytecode into its external repository.
+export PYTHONDONTWRITEBYTECODE=1
 
 build_git_sha="unknown"
 if [[ -n "$build_git_sha_file" && -r "$build_git_sha_file" ]]; then
@@ -151,7 +154,6 @@ prepare_work_root() {
     trap cleanup_tmp EXIT
     base_dir="$runner_tmp"
     export HOME="$runner_tmp"
-    export UV_CACHE_DIR="$runner_tmp/uv-cache"
   else
     runner_tmp="$(mktemp -d)"
     trap cleanup_tmp EXIT
@@ -186,9 +188,6 @@ EOF
   cd "$work_root"
 }
 
-repo_root="${BUILD_WORKSPACE_DIRECTORY:-$(pwd)}"
-prepare_work_root "$repo_root"
-
 # Apply caller filters only to the standard suite. TLS always runs its full
 # matrix, including when the standard selection has no TLS counterpart.
 select_cases() {
@@ -208,9 +207,9 @@ list_cases() {
   done
 }
 
+# The wiring check only reads the declared suites from the runfiles, so it
+# runs before any work tree, Git or venv setup.
 if [[ "$mode" == "check" ]]; then
-  [[ -n "$(git rev-parse HEAD)" ]] || { echo "git rev-parse HEAD returned empty output" >&2; exit 1; }
-  [[ -z "$(git status --porcelain)" ]] || { echo "git status --porcelain was not clean" >&2; exit 1; }
   # Catch a missing suite even if the remaining targets all pass.
   "$python_bin" - "${suites[@]}" <<'PY'
 from pathlib import Path
@@ -224,9 +223,12 @@ PY
   list_cases
   # This standard-only filter must not empty the TLS selection.
   list_cases --filter '05-*' >/dev/null
-  echo "Verified gateway traffic binaries, git work tree, and scenario manifests."
+  echo "Verified gateway traffic binaries and scenario manifests."
   exit 0
 fi
+
+repo_root="${BUILD_WORKSPACE_DIRECTORY:-$(pwd)}"
+prepare_work_root "$repo_root"
 
 for arg in "$@"; do
   case "$arg" in
@@ -249,9 +251,6 @@ for tool in python3 openssl ip nft sysctl unshare mount timeout; do
   command -v "$tool" >/dev/null || { echo "Missing dependency: $tool" >&2; exit 1; }
 done
 
-# Bazel's test PATH does not include the runner's pinned uv installation.
-uv_bin="${GATEWAY_TRAFFIC_UV:-$(command -v uv)}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-${TMPDIR:-/tmp}/space-uv-cache}"
 if [[ -n "${TEST_TMPDIR:-}" ]]; then
   environment="${runner_tmp}/venv"
 else
@@ -259,14 +258,14 @@ else
   trap cleanup_tmp EXIT
   environment="${venv_tmp}/venv"
 fi
+# The declared interpreter's bundled pip installs only the hash-locked
+# wheels; no host uv or Python builds the harness environment.
 if [[ ! -x "${environment}/bin/python" ]]; then
-  "$uv_bin" venv --python python3 "$environment"
+  "$python_bin" -m venv --without-pip "$environment"
 fi
-if "$uv_bin" pip sync --offline --quiet --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt 2>/dev/null; then
-  echo "Installed the traffic harness's packages from uv's cache."
-else
-  "$uv_bin" pip sync --python "${environment}/bin/python" scripts/netgtw/traffic/requirements.txt
-fi
+"$python_bin" -m pip --python "${environment}/bin/python" install --quiet \
+  --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: \
+  --requirement scripts/netgtw/traffic/requirements.txt
 
 mkdir -p "${PWD}/target/gateway-traffic"
 owner="$(id -u):$(id -g)"
@@ -320,7 +319,7 @@ run_isolated_suite() {
   echo "Traffic artifacts: $output"
 
   relay_dir="$(mktemp -d /tmp/space-traffic-relay.XXXXXXXX)"
-  python3 scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
+  "$python_bin" scripts/netgtw/traffic/peer.py relay --socket "${relay_dir}/relay.sock" >"${output}/relay.log" 2>&1 &
   relay_pid=$!
   local relay_deadline=$((SECONDS + 30))
   until [[ -S "${relay_dir}/relay.sock" ]]; do
