@@ -748,7 +748,10 @@ base_image_dockerfiles() {
 # the cluster config names, and the build bases.
 shared_images() {
   local node base listed dockerfiles=() images=()
-  node="$(bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure)" || return 1
+  # A bench renders its config without the host's node image override
+  # (bench_env does not pass it), so hand over the image the bench will name.
+  node="$(env -u SPACE_KIND_NODE_IMAGE \
+    bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure)" || return 1
   base="$(bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" cluster-base)" || return 1
   docker image inspect "$base" >/dev/null 2>&1 || docker pull -q "$base" || return 1
   listed="$(base_image_dockerfiles)" || return 1
