@@ -34,6 +34,7 @@ bazel_dep(name = "gazelle_ts", version = "0.6.5", dev_dependency = True)
 bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
 bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
+bazel_dep(name = "patchelf", version = "0.19.1", dev_dependency = True)
 bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
 bazel_dep(name = "protobuf", version = "37.0")
