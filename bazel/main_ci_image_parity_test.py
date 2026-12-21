@@ -365,6 +365,25 @@ class ParityTests(unittest.TestCase):
                     ["link"],
                 )
 
+    def test_a_literal_commit_placeholder_differs_by_size(self) -> None:
+        # Inventories replace the build commit before hashing, so a stamped
+        # REVISION and one holding the placeholder itself hash alike.
+        def image(data: bytes) -> dict:
+            layout = self.tmp / f"rev-{len(data)}"
+            write_oci_layout(
+                layout, make_config(), [_layer([_member("space/REVISION", data=data)])]
+            )
+            return oci_inventory.inventory(layout, commit=COMMIT)
+
+        legacy = image(COMMIT.encode() + b"\n")
+        bazel = image(oci_inventory.COMMIT_PLACEHOLDER.encode() + b"\n")
+        path = "/space/REVISION"
+        self.assertEqual(
+            legacy["files"][path]["sha256"], bazel["files"][path]["sha256"]
+        )
+        diffs = parity.compare("api", legacy, bazel)
+        self.assertEqual([(d.kind, d.path) for d in diffs], [("content", path)])
+
     def test_unknown_normalizations_are_rejected(self) -> None:
         for item in ({"rule": "nope", "reason": "r"}, {"rule": "symlink-mode"}):
             with self.subTest(item=item), self.assertRaises(ValueError):

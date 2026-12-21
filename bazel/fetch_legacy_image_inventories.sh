@@ -32,12 +32,42 @@ if [[ "${#features[@]}" -eq 0 ]]; then
   exit 1
 fi
 
+# GitHub's API answers a share of requests with 502 or 504 under load. Retry
+# only those, a bounded number of times; every other failure fails at once.
+# `gh_retry <fresh-dir> gh-args...` empties <fresh-dir> (if given) before each
+# attempt and prints stdout only from the attempt that succeeded.
+gh_retry() {
+  local fresh="$1" attempt out err
+  shift
+  out="$(mktemp)"
+  err="$(mktemp)"
+  for attempt in 1 2 3; do
+    if [[ -n "${fresh}" ]]; then
+      rm -rf "${fresh}"
+      mkdir -p "${fresh}"
+    fi
+    if gh "$@" >"${out}" 2>"${err}"; then
+      cat "${err}" >&2
+      cat "${out}"
+      rm -f "${out}" "${err}"
+      return 0
+    fi
+    cat "${err}" >&2
+    if [[ "${attempt}" -eq 3 ]] || ! grep -Eq '\(HTTP 50[234]\)' "${err}"; then
+      rm -f "${out}" "${err}"
+      return 1
+    fi
+    echo "retrying gh $1 after a GitHub 5xx (attempt ${attempt} of 3)" >&2
+    sleep "$((attempt * 10))"
+  done
+}
+
 # Fork pull request runs may upload artifacts of the same names; only runs of
 # this repository's own branches count.
-repo_id="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .id)"
+repo_id="$(gh_retry "" api "repos/${GITHUB_REPOSITORY}" --jq .id)"
 listing="$(mktemp)"
 for feature in "${features[@]}"; do
-  gh api --paginate \
+  gh_retry "" api --paginate \
     "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=legacy-image-inventory-${feature}&per_page=100" \
     --jq '.artifacts[]' >>"${listing}"
 done
@@ -78,7 +108,7 @@ fi
 run_id="$(jq -r .run <<<"${pick}")"
 legacy_commit="$(jq -r .commit <<<"${pick}")"
 download="$(mktemp -d)"
-gh run download "${run_id}" --repo "${GITHUB_REPOSITORY}" \
+gh_retry "${download}" run download "${run_id}" --repo "${GITHUB_REPOSITORY}" \
   --pattern 'legacy-image-inventory-*' --dir "${download}" >&2
 mkdir -p "${out_dir}"
 for dir in "${download}"/legacy-image-inventory-*; do

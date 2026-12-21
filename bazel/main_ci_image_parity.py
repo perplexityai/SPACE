@@ -278,8 +278,11 @@ def compare(
                         image, kind, path, old.get(attribute), new.get(attribute)
                     )
                 )
+        # Inventories hash small files with the build commit replaced, so a
+        # file holding a literal `<commit>` hashes like a stamped one; only
+        # the size tells them apart.
         if old["type"] == new["type"] == "file" and (
-            old.get("sha256") != new.get("sha256")
+            old.get("sha256") != new.get("sha256") or old.get("size") != new.get("size")
         ):
             diffs.append(
                 Difference(
