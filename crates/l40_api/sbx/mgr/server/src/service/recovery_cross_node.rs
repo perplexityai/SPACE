@@ -723,8 +723,8 @@ fn adopt_restoring_row_under_recovery_claim(
     // The generation CAS below sees the newly written Restoring state, so it
     // cannot independently prove the prior row was still eligible for recovery.
     if recovery.is_some() {
-        let existing = crate::db::read::sandbox_view(&tx, canonical_id)
-            .status_and_retention()
+        let existing_state = crate::db::read::sandbox_view(&tx, canonical_id)
+            .current_status()
             .map_err(
                 |source| crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source },
             )?;
@@ -736,8 +736,8 @@ fn adopt_restoring_row_under_recovery_claim(
         // silently treat a corrupt state as "not quarantined or restoring" for
         // the right reason and a garbage state as the same thing for the wrong
         // one, with no way to tell them apart in the log.
-        if let Some(ref existing) = existing
-            && !existing.status.as_ref().is_ok_and(|state| {
+        if let Some(state) = existing_state
+            && !state.as_ref().is_ok_and(|state| {
                 matches!(
                     state.unowned(),
                     Some(SandboxState::Quarantined | SandboxState::Restoring)
@@ -746,23 +746,13 @@ fn adopt_restoring_row_under_recovery_claim(
         {
             tracing::info!(
                 %sandbox_id,
-                state = ?existing.status,
+                state = ?state,
                 "refusing quarantine recovery adoption: the sandbox left an \
                  activatable state after the claim was taken"
             );
             return Err(
                 crate::snapshot_restore::RestoreError::QuarantineRecoveryClaimSuperseded {
                     sandbox_id,
-                },
-            );
-        }
-        if let Some(existing) = existing
-            && existing.erase_safety != Some(crate::db::SandboxEraseSafety::Safe)
-        {
-            return Err(
-                crate::snapshot_restore::RestoreError::RetainedFilesystemOnlyCopy {
-                    sandbox_id,
-                    context: "orphan quarantine recovery adoption",
                 },
             );
         }
@@ -1486,16 +1476,6 @@ impl SandboxManagerService {
                         "refusing to remove orphan residue for live sandbox {canonical_id}"
                     )));
                 }
-                use crate::db::{QuarantineClaimEraseCheck as C, SandboxEraseSafety as Es};
-                if row.erase_safety() == Es::RetainedFilesystemOnlyCopy {
-                    return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                        sandbox_id,
-                        context: "orphan residue removal",
-                    });
-                }
-                if row.erase_safety() == Es::SuspendPublicationPending {
-                    return Err(RestoreError::QuarantineRecoveryClaimSuperseded { sandbox_id });
-                }
                 let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
                 if std::path::Path::new(&canonical_dir).exists() {
                     // This is intentionally whole-sandbox disposal, not partial
@@ -1506,26 +1486,6 @@ impl SandboxManagerService {
                             "connect node-manager for orphan cleanup {canonical_id}: {error}"
                         ))
                     })?;
-                    let check = {
-                        let db = self
-                            .db_conn()
-                            .map_err(|_| RestoreError::SandboxDatabaseMutexPoisoned)?;
-                        crate::db::read::sandbox_view(&db, &canonical_id)
-                            .quarantine()
-                            .claim_erase_safety(recovery.claim)
-                            .map_err(|source| RestoreError::ReadQuarantineRecoveryClaim {
-                                source,
-                            })?
-                    };
-                    if check == C::ClaimSuperseded {
-                        return Err(RestoreError::QuarantineRecoveryClaimSuperseded { sandbox_id });
-                    }
-                    if check == C::RetainedFilesystemOnlyCopy {
-                        return Err(RestoreError::RetainedFilesystemOnlyCopy {
-                            sandbox_id,
-                            context: "orphan residue removal",
-                        });
-                    }
                     super::cleanup_support::cleanup_sandbox_via_node(
                         &self.db,
                         &mut node,

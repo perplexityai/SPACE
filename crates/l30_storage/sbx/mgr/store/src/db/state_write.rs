@@ -724,8 +724,9 @@ pub enum StateWriteOutcome {
 /// also outside the from-set: a caller that must tell the two apart checks
 /// `from.contains(found)`, not the refusal.
 ///
-/// The failure reason, restore columns and receipts for another target are
-/// cleared, and a `deleting` write fails the active teardown jobs. Inside a
+/// Restore columns and receipts for another target are cleared, non-retained
+/// failure reasons are cleared (retained failure reasons stay intact except on
+/// `deleting`), and a `deleting` write fails the active teardown jobs. Inside a
 /// caller's transaction this runs in it. In autocommit it opens its own
 /// `IMMEDIATE` transaction, so the guard reads, the write and the job failure
 /// commit together; it never nests one.
@@ -855,9 +856,12 @@ fn write_state_from_in_transaction(
                  WHEN unowned_state IS NOT ?1 THEN ?2
                  ELSE state_changed_at
              END,
-             failure_reason = CASE WHEN ?1 = 'deleting' THEN NULL ELSE ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            " END,
+             failure_reason = CASE
+                 WHEN ?1 != 'deleting' AND NOT ",
+            without_retention_marker_sql!("failure_reason"),
+            " THEN failure_reason
+                 ELSE NULL
+             END,
              restore_origin = CASE WHEN ?1 = 'restoring' THEN restore_origin ELSE NULL END,
              restore_phase = CASE WHEN ?1 = 'restoring' THEN restore_phase ELSE NULL END,
              restore_storage_uri = CASE WHEN ?1 = 'restoring' THEN restore_storage_uri ELSE NULL END,

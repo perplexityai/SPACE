@@ -493,6 +493,23 @@ fn cases() -> Vec<Case> {
             expected: [T, T, F, T],
         },
         Case {
+            accessor: "cleanup_intent_dispatchable",
+            view: |s| {
+                flag(
+                    s.main()
+                        .cleanup_intent_dispatchable(CleanupCompletion::MarkStopped),
+                )
+            },
+            old: |s| {
+                flag(crate::db::cleanup_intent_dispatchable(
+                    &s.conn,
+                    s.main_text(),
+                    CleanupCompletion::MarkStopped,
+                ))
+            },
+            expected: [T, T, F, T],
+        },
+        Case {
             accessor: "activation_route_provenance",
             view: |s| value(s.main().activation_route_provenance()),
             old: |s| {

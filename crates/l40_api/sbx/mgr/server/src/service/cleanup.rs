@@ -112,7 +112,6 @@ pub(super) enum CleanupAdmissionError {
     RetainedFilesystemOnlyCopy {
         sandbox_id: SandboxId,
         detail: Option<String>,
-        operation: &'static str,
     },
     DiscardNotApplicable {
         sandbox_id: SandboxId,
@@ -173,14 +172,10 @@ impl CleanupAdmissionError {
                 );
                 status
             }
-            Self::RetainedFilesystemOnlyCopy {
-                sandbox_id,
-                detail,
-                operation,
-            } => {
+            Self::RetainedFilesystemOnlyCopy { sandbox_id, detail } => {
                 let message = detail.unwrap_or_else(|| {
                     format!(
-                        "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the {operation}"
+                        "sandbox {sandbox_id} has no published suspend artifact; its retained filesystem may be the only copy; recover it before retrying the delete"
                     )
                 });
                 pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(message)
@@ -438,39 +433,10 @@ pub(super) enum CleanupCompletionError {
     RowIntent(#[from] crate::db::CompleteRowIntentCleanupError),
 }
 
-fn enforce_retention_status(
-    sandbox_id: SandboxId,
-    row: &crate::db::SandboxRetentionStatus,
-    operation: &'static str,
-    refuse_suspend_pending: bool,
-) -> Result<(), CleanupAdmissionError> {
-    use {crate::db::SandboxEraseSafety as Es, CleanupAdmissionError as E};
-    let st =
-        row.status.as_ref().copied().map_err(|u| {
-            Status::unavailable(format!("{operation} admission: unknown status '{u}'"))
-        })?;
-    match row.erase_safety {
-        Some(Es::RetainedFilesystemOnlyCopy) => Err(E::RetainedFilesystemOnlyCopy {
-            sandbox_id,
-            operation,
-        }),
-        Some(Es::SuspendPublicationPending) if refuse_suspend_pending => {
-            Err(E::SuspendPublicationPending {
-                sandbox_id,
-                state: st,
-            })
-        }
-        Some(Es::Safe | Es::SuspendPublicationPending) => Ok(()),
-        None => {
-            Err(Status::unavailable(format!("{operation} admission: missing erase safety")).into())
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CleanupCompletionDisposition {
     Applied,
-    Quarantined(&'static str),
+    Quarantined,
     Superseded,
 }
 
@@ -632,7 +598,7 @@ impl CleanupCompletionDisposition {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
-            Self::Quarantined(_) => "quarantined",
+            Self::Quarantined => "quarantined",
             Self::Superseded => "superseded",
         }
     }
@@ -1359,24 +1325,6 @@ impl SandboxManagerService {
                     ))
                     .into());
                 }
-                if (target_state == SandboxState::Deleting && completion.deletes_row())
-                    || target_state == SandboxState::Stopping
-                {
-                    let row = crate::db::read::sandbox_view(&db, &sandbox_id_string)
-                        .status_and_retention()
-                        .map_err(|e| {
-                            Status::unavailable(format!("inspect retained filesystem failed: {e}"))
-                        })?;
-                    if let Some(row) = row.as_ref() {
-                        let is_stop = target_state == SandboxState::Stopping;
-                        enforce_retention_status(
-                            sandbox_id,
-                            row,
-                            if is_stop { "stop" } else { "delete" },
-                            !is_stop,
-                        )?;
-                    }
-                }
                 return Ok(CleanupAdmission::unpersisted(
                     sandbox_id,
                     None,
@@ -1438,28 +1386,25 @@ impl SandboxManagerService {
                 .into());
             }
         }
-        let mut cached_current_status = None;
-        let mut cached_execution_generation = None;
         if target_state == SandboxState::Deleting && completion.deletes_row() {
-            let row =
-                crate::db::read::sandbox(&transaction, &sandbox_id_string).map_err(|error| {
+            let erase_safety = crate::db::read::sandbox(&transaction, &sandbox_id_string)
+                .map_err(|error| {
                     Status::internal(format!(
                         "inspect suspend publication during delete admission failed: {error}"
                     ))
-                })?;
+                })?
+                .map(|row| (row.state, row.erase_safety(), row.failure_reason));
             if discard_retained_filesystem {
                 // A discard is the one delete that may erase a retained only
-                // copy, and it erases nothing else. Keep it restricted to
-                // terminal unowned rows while actively recoverable quarantine
-                // cleanup settles.
-                let discardable = row.as_ref().is_some_and(|row| {
-                    row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy
-                        && matches!(
-                            row.state.unowned(),
-                            Some(SandboxState::Failed | SandboxState::Quarantined)
-                        )
-                });
-                if !discardable {
+                // copy, and it erases nothing else.
+                if !matches!(
+                    erase_safety,
+                    Some((
+                        _,
+                        crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy,
+                        _
+                    ))
+                ) {
                     return Err(CleanupAdmissionError::DiscardNotApplicable { sandbox_id });
                 }
                 // Nor may it race a capture that can still finish. The window
@@ -1477,7 +1422,7 @@ impl SandboxManagerService {
                     });
                 }
             } else {
-                match row.as_ref().map(|row| (row.state, row.erase_safety(), row.failure_reason)) {
+                match erase_safety {
                     Some((state, crate::db::SandboxEraseSafety::SuspendPublicationPending, _)) => {
                         tracing::info!(
                             sandbox_id = %sandbox_id,
@@ -1506,20 +1451,10 @@ impl SandboxManagerService {
                     Some((_, crate::db::SandboxEraseSafety::Safe, _)) | None => {}
                 }
             }
-        } else if target_state == SandboxState::Stopping {
-            let ret = crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .status_and_retention()
-                .map_err(|e| Status::internal(format!("inspect stop status failed: {e}")))?;
-            if let Some(row) = ret.as_ref() {
-                enforce_retention_status(sandbox_id, row, "stop", false)?;
-            }
-            cached_current_status =
-                Some(ret.as_ref().and_then(|r| r.status.as_ref().ok().copied()));
-            cached_execution_generation = Some(ret.map_or(Ok(None), |r| r.execution_generation));
         }
         let current_execution_generation =
             match crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
-                .runtime_execution_generation_or(cached_execution_generation)
+                .runtime_execution_generation()
             {
                 Ok(generation) => generation,
                 Err(error) if require_generation_inspection => {
@@ -1658,15 +1593,13 @@ impl SandboxManagerService {
         } else {
             None
         };
-        let superseded_state = match cached_current_status {
-            Some(status) => status,
-            None => crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
+        let guest_flush = guest_flush.for_superseded_state(
+            crate::db::read::sandbox_view(&transaction, &sandbox_id_string)
                 .current_status()
                 .ok()
                 .flatten()
                 .and_then(Result::ok),
-        };
-        let guest_flush = guest_flush.for_superseded_state(superseded_state);
+        );
         match crate::db::update_state_superseding_activation_in_transaction(
             &transaction,
             &sandbox_id_string,
@@ -1679,10 +1612,9 @@ impl SandboxManagerService {
             Err(crate::db::SupersedeActivationError::StateWriteNotApplied(
                 crate::db::SandboxStateWriteNotApplied::Missing,
             )) => {
-                if mode.auto_lifecycle_delete_expectation().is_some() || discard_retained_filesystem
-                {
+                if mode.auto_lifecycle_delete_expectation().is_some() {
                     return Err(Status::unavailable(
-                        "sandbox disappeared during cleanup admission",
+                        "sandbox disappeared during auto-lifecycle delete admission",
                     )
                     .into());
                 }
@@ -2130,29 +2062,16 @@ impl SandboxManagerService {
         completion.owns_row_intent(row)
     }
 
-    #[cfg(test)]
     pub(super) fn cleanup_attempt_still_current(
         db: &crate::db::SharedConnection,
         sandbox_id: &str,
         completion: CleanupCompletion,
     ) -> Result<bool, String> {
-        Ok(matches!(
-            Self::cleanup_target_currency(db, sandbox_id, completion, None)?,
-            crate::db::CleanupTargetCurrency::Current(_)
-        ))
-    }
-
-    fn cleanup_target_currency(
-        db: &crate::db::SharedConnection,
-        sandbox_id: &str,
-        completion: CleanupCompletion,
-        cleanup_id: Option<SandboxCleanupEpisodeId>,
-    ) -> Result<crate::db::CleanupTargetCurrency, String> {
         let db = db
             .lock()
             .map_err(|error| format!("database mutex poisoned: {error}"))?;
 
-        if cleanup_id.is_none() && completion.deletes_row() {
+        if completion.deletes_row() {
             let sandbox_id = sandbox_id
                 .parse::<SandboxId>()
                 .map_err(|error| error.to_string())?;
@@ -2161,12 +2080,31 @@ impl SandboxManagerService {
                 .pending_matches_observed_execution()
                 .map_err(|error| error.to_string())?
             {
-                return Ok(crate::db::CleanupTargetCurrency::Superseded);
+                return Ok(false);
             }
         }
         crate::db::read::sandbox_view(&db, sandbox_id)
-            .cleanup_target_currency(completion, cleanup_id)
+            .cleanup_intent_dispatchable(completion)
             .map_err(|error| error.to_string())
+    }
+
+    fn async_cleanup_attempt_still_current(
+        db: &crate::db::SharedConnection,
+        sandbox_id: &str,
+        completion: CleanupCompletion,
+        cleanup_id: Option<SandboxCleanupEpisodeId>,
+    ) -> Result<bool, String> {
+        if let Some(cleanup_id) = cleanup_id {
+            let db = db
+                .lock()
+                .map_err(|error| format!("database mutex poisoned: {error}"))?;
+
+            return crate::db::read::sandbox_view(&db, sandbox_id)
+                .cleanup_episode()
+                .current(cleanup_id)
+                .map_err(|error| error.to_string());
+        }
+        Self::cleanup_attempt_still_current(db, sandbox_id, completion)
     }
 
     fn validate_quarantine_recovery_artifact(
@@ -2245,10 +2183,7 @@ impl SandboxManagerService {
             )),
         };
         let route_stream_sandbox_id = sandbox_id.parse().ok();
-        let completion_result: Result<
-            Option<crate::db::CompleteCleanupEpisodeOutcome>,
-            ApplyCleanupCompletionError,
-        > = self
+        let completion_result: Result<Option<()>, ApplyCleanupCompletionError> = self
             .apply_route_identity_mutations("cleanup_completion", || {
                 let result = recovery_validation.and_then(|()| {
                     let db = self
@@ -2258,7 +2193,7 @@ impl SandboxManagerService {
                     let applied = crate::db::complete_cleanup_episode_for_job(
                         &db, sandbox_id, cleanup_id, job_id,
                     )?;
-                    if matches!(applied, Some(crate::db::CompleteCleanupEpisodeOutcome::Applied))
+                    if applied.is_some()
                         && let Err(error) = self.retire_absent_sandbox_policy(&db, sandbox_id)
                     {
                         tracing::warn!(sandbox_id, %error, "retaining policy evidence after episode cleanup");
@@ -2277,12 +2212,7 @@ impl SandboxManagerService {
             });
 
         let outcome = match completion_result {
-            Ok(Some(crate::db::CompleteCleanupEpisodeOutcome::Applied)) => {
-                CleanupFinalizationOutcome::Applied
-            }
-            Ok(Some(crate::db::CompleteCleanupEpisodeOutcome::Quarantined(reason))) => {
-                CleanupFinalizationOutcome::UnsafeEvidenceQuarantined(reason.to_owned())
-            }
+            Ok(Some(())) => CleanupFinalizationOutcome::Applied,
             Ok(None) => CleanupFinalizationOutcome::Superseded,
             Err(error) if error.is_unsafe_evidence() => {
                 let error_message = error.to_string();
@@ -2426,8 +2356,8 @@ impl SandboxManagerService {
             crate::db::CompleteRowIntentCleanupDisposition::Applied => {
                 CleanupCompletionDisposition::Applied
             }
-            crate::db::CompleteRowIntentCleanupDisposition::Quarantined(reason) => {
-                CleanupCompletionDisposition::Quarantined(reason)
+            crate::db::CompleteRowIntentCleanupDisposition::Quarantined => {
+                CleanupCompletionDisposition::Quarantined
             }
             crate::db::CompleteRowIntentCleanupDisposition::Superseded => {
                 CleanupCompletionDisposition::Superseded
@@ -2778,8 +2708,10 @@ impl SandboxManagerService {
         // transient inspect error falls through to that check.
         if admission.is_none()
             && matches!(
-                Self::cleanup_target_currency(&self.db, sandbox_id, completion, cleanup_id),
-                Ok(crate::db::CleanupTargetCurrency::Superseded)
+                Self::async_cleanup_attempt_still_current(
+                    &self.db, sandbox_id, completion, cleanup_id,
+                ),
+                Ok(false)
             )
         {
             return Ok(CleanupOutcome::Superseded);
@@ -2837,27 +2769,23 @@ impl SandboxManagerService {
             _ => None,
         };
         let result = async {
-            let retained = match Self::cleanup_target_currency(
+            match Self::async_cleanup_attempt_still_current(
                 &self.db, sandbox_id, completion, cleanup_id,
             ) {
-                Ok(crate::db::CleanupTargetCurrency::Current(marker)) => marker.is_some(),
-                Ok(crate::db::CleanupTargetCurrency::Superseded) => {
-                    return Ok(CleanupOutcome::Superseded);
-                }
+                Ok(true) => {}
+                Ok(false) => return Ok(CleanupOutcome::Superseded),
                 Err(error) => {
                     return Err(Status::internal(format!(
                         "inspect cleanup target failed: {error}"
                     )));
                 }
-            };
+            }
             self.cancel_route_streams_for_generation(
                 parsed_sandbox_id,
                 expected_execution_generation,
             )?;
 
-            let refuse_destructive = retained && (!keep_filesystem || completion.deletes_row());
-            if !refuse_destructive
-                && completion.deletes_row()
+            if completion.deletes_row()
                 && let Err(error) = self
                     .cancel_restore_transfers_and_remove_staging(sandbox_id)
                     .await
@@ -2872,33 +2800,28 @@ impl SandboxManagerService {
                 return Err(error);
             }
 
-            if !refuse_destructive && completion == CleanupCompletion::DeletePoolClone {
+            if completion == CleanupCompletion::DeletePoolClone {
                 admit_prepared_clone_disposal_attempt(&self.db, sandbox_id, job_id)?;
             }
             // Restore compensation retains its entry artifact; it must not
             // submit that older capture under the interrupted execution.
-            if !refuse_destructive
-                && completion == CleanupCompletion::MarkSuspended
-                && cleanup_id.is_none()
+            if completion == CleanupCompletion::MarkSuspended && cleanup_id.is_none()
                 && let Some(outcome) = self.ensure_suspend_backup_before_cleanup(
                     sandbox_id, published_artifact.as_ref(), job_id, jiff::Timestamp::now,
                 ).await?
             {
                 return Ok(outcome);
             }
-            let dispatch = if refuse_destructive {
-                Ok(CleanupDispatchDisposition::Dispatched)
-            } else {
-                let dispatch_target = prepare_dispatch().await?;
-                Self::dispatch_cleanup_if_generation_current(
-                    &self.db,
-                    sandbox_id,
-                    expected_execution_generation,
-                    fence,
-                    || node_dispatch(dispatch_target),
-                )
-                .await
-            };
+            let dispatch_target = prepare_dispatch().await?;
+
+            let dispatch = Self::dispatch_cleanup_if_generation_current(
+                &self.db,
+                sandbox_id,
+                expected_execution_generation,
+                fence,
+                || node_dispatch(dispatch_target),
+            )
+            .await;
             match dispatch {
                 Ok(CleanupDispatchDisposition::Dispatched) => {}
                 Ok(CleanupDispatchDisposition::Superseded) => {
@@ -2986,7 +2909,7 @@ impl SandboxManagerService {
                                         let identity_changed = matches!(
                                             disposition,
                                             CleanupCompletionDisposition::Applied
-                                                | CleanupCompletionDisposition::Quarantined(_)
+                                                | CleanupCompletionDisposition::Quarantined
                                         );
                                         (disposition, identity_changed)
                                     })
@@ -3002,8 +2925,10 @@ impl SandboxManagerService {
                     CleanupCompletionDisposition::Superseded => {
                         return Ok(CleanupOutcome::Superseded);
                     }
-                    CleanupCompletionDisposition::Quarantined(reason) => {
-                        return Ok(CleanupOutcome::Quarantined(reason.to_owned()));
+                    CleanupCompletionDisposition::Quarantined => {
+                        return Ok(CleanupOutcome::Quarantined(
+                            crate::db::SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE.to_owned(),
+                        ));
                     }
                 }
             }
@@ -3113,15 +3038,27 @@ impl SandboxManagerService {
                 .map_err(|_| {
                     Status::unavailable("cleanup ownership cannot be decoded; retain resources")
                 })?;
-            request.completion == CleanupCompletion::DeleteRow
-                && crate::db::read::sandbox_view(&db, sandbox_id)
-                    .current_status()
-                    .map_err(|error| {
-                        Status::unavailable(format!(
-                            "inspect sandbox after unpersisted delete: {error}"
-                        ))
-                    })?
-                    .is_none()
+            if !request.keep_filesystem || request.completion.deletes_row() {
+                let row = crate::db::read::sandbox(&db, sandbox_id).map_err(|error| {
+                    Status::unavailable(format!(
+                        "inspect sandbox before unpersisted destructive cleanup: {error}"
+                    ))
+                })?;
+                if let Some(row) = row {
+                    if pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
+                        row.failure_reason.as_deref(),
+                    ) {
+                        return Err(Status::failed_precondition(format!(
+                            "sandbox {sandbox_id} carries retained filesystem evidence; refuse unpersisted destructive cleanup"
+                        )));
+                    }
+                    false
+                } else {
+                    request.completion == CleanupCompletion::DeleteRow
+                }
+            } else {
+                false
+            }
         };
         self.cancel_route_streams_for_generation(
             parsed_sandbox_id,
@@ -3216,15 +3153,35 @@ impl SandboxManagerService {
         }
     }
 
+    pub(super) fn schedule_async_cleanup_with_outcome(
+        &self,
+        request: AsyncCleanupRequest,
+    ) -> super::cleanup_executor::PersistCleanupRequestOutcome {
+        self.schedule_async_cleanup_using_admission(request, None)
+    }
+
     fn schedule_async_cleanup_using_admission(
         &self,
         request: AsyncCleanupRequest,
         admission: Option<CleanupAdmission>,
-    ) {
-        if let Err(error) = self.persist_cleanup_request(request, admission) {
-            tracing::warn!(%error, "cleanup dispatch deferred to durable recovery");
+    ) -> super::cleanup_executor::PersistCleanupRequestOutcome {
+        match self.persist_cleanup_request(request, admission) {
+            Ok(outcome @ super::cleanup_executor::PersistCleanupRequestOutcome::NotCurrent) => {
+                outcome
+            }
+            Ok(
+                outcome @ (super::cleanup_executor::PersistCleanupRequestOutcome::Persisted
+                | super::cleanup_executor::PersistCleanupRequestOutcome::DeferredToRecovery),
+            ) => {
+                self.ensure_cleanup_executor();
+                outcome
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cleanup dispatch deferred to durable recovery");
+                self.ensure_cleanup_executor();
+                super::cleanup_executor::PersistCleanupRequestOutcome::DeferredToRecovery
+            }
         }
-        self.ensure_cleanup_executor();
     }
 
     pub(super) fn schedule_activation_cleanup(

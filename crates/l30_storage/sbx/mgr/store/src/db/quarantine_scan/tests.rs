@@ -168,22 +168,3 @@ fn failed_page_restarts_the_sweep_instead_of_publishing_a_partial_backlog() {
             .is_some()
     );
 }
-
-#[test]
-fn periodic_quarantine_scan_excludes_retained_rows_without_blocking_siblings() {
-    use crate::db::{
-        SUSPEND_CAPTURE_UNRESOLVED as U, SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE as P,
-    };
-    let conn = crate::db::test_conn();
-    for expr in [format!("'{P}'"), format!("'{U}'"), "X'01'".into()] {
-        let q = format!("UPDATE sandboxes SET failure_reason = {expr} WHERE id = ?1");
-        conn.execute(&q, [episode(&conn).to_string()]).unwrap();
-    }
-    let eligible = episode(&conn);
-    let b = PeriodicQuarantineRecoveryScan::default()
-        .next_batch(&conn)
-        .unwrap();
-    let ids: Vec<_> = b.candidates.iter().map(|c| c.sandbox_id).collect();
-    let s = b.completed_sweep.unwrap();
-    assert!(ids == [eligible] && (s.pending_count, s.malformed_count) == (1, 0));
-}

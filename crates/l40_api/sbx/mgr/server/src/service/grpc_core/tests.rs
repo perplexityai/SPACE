@@ -1203,6 +1203,66 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
 }
 
 #[tokio::test]
+async fn nonblocking_delete_rejects_requested_pool_clone_with_retention_marker() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let marker = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
+    for hold_cleanup_fence in [false, true] {
+        let conn = crate::db::test_conn();
+        let (sandbox_id, cleanup_id) = insert_armed_pool_clone(&conn, "deploy");
+        let id = sandbox_id.to_string();
+        crate::db::request_cleanup_episode(
+            &conn,
+            &id,
+            cleanup_id,
+            SandboxQuarantineReasonCode::CreateInterrupted,
+            "requested pool clone",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
+            [marker, id.as_str()],
+        )
+        .unwrap();
+
+        let fixture = CleanupFixture::new(conn, 0);
+        let fence = hold_cleanup_fence.then(|| {
+            let CleanupLockTryResult::Acquired(fence) = fixture.service.try_cleanup_fence(&id)
+            else {
+                panic!("unused cleanup fence");
+            };
+            fence
+        });
+        let err = within_cleanup_wait(
+            "nonblocking marked pool clone delete",
+            fixture.service.delete_with_auto_lifecycle_expectation(
+                peer_request(
+                    DeleteRequest {
+                        sandbox_id: id.clone(),
+                        template_filter: None,
+                        blocking: false,
+                        discard_retained_filesystem_reason: None,
+                    },
+                    Some(root_peer()),
+                ),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+        drop(fence);
+        assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
+        assert!(fixture.active_cleanup_job(&id).is_none());
+        let row = crate::db::get_sandbox(&fixture.service.db_conn().unwrap(), &id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.failure_reason.as_deref(), Some(marker));
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn delete_removes_a_quarantine_whose_automatic_recovery_stopped() {
     if !enter_isolated_test_process() {
         return;

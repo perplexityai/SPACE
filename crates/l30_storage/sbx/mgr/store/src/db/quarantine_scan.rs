@@ -89,7 +89,7 @@ impl PeriodicQuarantineRecoveryScan {
             batch.completed_sweep = Some(self.complete(current_epoch)?);
             return Ok(batch);
         };
-        let mut statement = conn.prepare_cached(concat!(
+        let mut statement = conn.prepare_cached(
             "SELECT s.id, qs.quarantine_id, qs.entered_at, s.state, qs.reason_code,
                     s.current_local_artifact_id, s.current_local_artifact_kind,
                     s.current_local_artifact_origin, qs.attempt_count,
@@ -97,18 +97,15 @@ impl PeriodicQuarantineRecoveryScan {
                     qs.rowid,
                     (s.state IN ('quarantined', 'restoring')
                      AND qs.source = ?3 AND cleanup.sandbox_id IS NULL
-                     AND (qs.next_action_owner IS NULL OR qs.next_action_owner = ?4)
-                     AND ",
-            without_retention_marker_sql!("s.failure_reason"),
-            ") IS TRUE,
+                     AND (qs.next_action_owner IS NULL OR qs.next_action_owner = ?4)) IS TRUE,
                     qs.last_error,
                     s.failure_reason
                FROM sandbox_quarantine_state qs
                LEFT JOIN sandboxes s ON s.id = qs.sandbox_id
                LEFT JOIN sandbox_cleanup_episodes cleanup ON cleanup.sandbox_id = s.id
               WHERE qs.rowid >= ?1 AND qs.rowid <= ?2
-              ORDER BY qs.rowid LIMIT 128"
-        ))?;
+              ORDER BY qs.rowid LIMIT 128",
+        )?;
         let mut rows = statement.query(params![
             self.next,
             through,

@@ -71,8 +71,7 @@ pub fn pin_suspended_artifact_for_cleanup(
     let tx = immediate_transaction(conn)?;
     upsert_suspend_local_artifact(&tx, id, local_artifact_id, local_path)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET cleanup_state = 'required',
              current_local_artifact_id = ?1,
              current_local_artifact_kind = ?2,
@@ -80,17 +79,14 @@ pub fn pin_suspended_artifact_for_cleanup(
              suspend_predecessor_artifact_id = NULL,
              cleanup_completion = ?4,
              cleanup_keep_filesystem = TRUE,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE
                  WHEN cleanup_state IS NOT 'required' THEN ?5
                  ELSE state_changed_at
              END,
              updated_at = ?5
          WHERE id = ?6
-           AND unowned_state = 'suspending'"
-        ),
+           AND unowned_state = 'suspending'",
         params![
             local_artifact_id.to_string(),
             ArtifactKind::Full.as_str(),
@@ -118,16 +114,13 @@ pub fn rollback_published_suspend_to_paused(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'paused',
              current_local_artifact_id = ?1,
              current_local_artifact_kind = 'full',
              current_local_artifact_origin = 'suspend',
              suspend_predecessor_artifact_id = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = ?2, updated_at = ?2
          WHERE id = ?3 AND unowned_state = 'suspending'
            AND suspend_attempt_artifact_id = ?1
@@ -135,8 +128,7 @@ pub fn rollback_published_suspend_to_paused(
            AND space_api_route_execution_generation IS ?6
            AND current_local_artifact_id IS NULL
            AND suspend_predecessor_artifact_id IS ?7
-           AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL"
-        ),
+           AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL",
         params![
             artifact.to_string(),
             now()?,
@@ -557,12 +549,9 @@ fn publish_restored_artifact_impl(
         &ts,
     )?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = ?1,
-             failure_reason = CASE WHEN ?7 THEN ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            " ELSE failure_reason END,
+             failure_reason = CASE WHEN ?7 THEN NULL ELSE failure_reason END,
              restore_origin = NULL,
              restore_phase = NULL,
              restore_storage_uri = NULL,
@@ -573,8 +562,7 @@ fn publish_restored_artifact_impl(
              updated_at = ?5
          WHERE id = ?6
            AND state = 'restoring'
-           AND current_local_artifact_id IS NULL"
-        ),
+           AND current_local_artifact_id IS NULL",
         params![
             publication.state,
             local_artifact_id.to_string(),
@@ -601,12 +589,9 @@ fn publish_restored_artifact_impl(
 pub fn publish_restored_suspended_without_artifact(conn: &Connection, id: &str) -> Result<()> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'suspended',
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              restore_origin = NULL,
              restore_phase = NULL,
              restore_storage_uri = NULL,
@@ -617,8 +602,7 @@ pub fn publish_restored_suspended_without_artifact(conn: &Connection, id: &str) 
              updated_at = ?1
          WHERE id = ?2
            AND state = 'restoring'
-           AND current_local_artifact_id IS NULL"
-        ),
+           AND current_local_artifact_id IS NULL",
         params![now()?, id],
     )?;
     if changed != 1 {
@@ -632,12 +616,9 @@ pub fn publish_restored_suspended_without_artifact(conn: &Connection, id: &str) 
 pub fn publish_restored_disk_as_new(conn: &Connection, id: &str) -> Result<()> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'stopped',
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              restore_origin = NULL,
              restore_phase = NULL,
              restore_storage_uri = NULL,
@@ -646,8 +627,7 @@ pub fn publish_restored_disk_as_new(conn: &Connection, id: &str) -> Result<()> {
              current_local_artifact_origin = NULL,
              state_changed_at = CASE WHEN state != 'stopped' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
-         WHERE id = ?2 AND state = 'restoring'"
-        ),
+         WHERE id = ?2 AND state = 'restoring'",
         params![now()?, id],
     )?;
     if changed != 1 {
@@ -822,8 +802,7 @@ pub fn publish_stopped_artifact(
         &ts,
     )?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'stopped',
              cleanup_state = NULL,
              current_local_artifact_id = ?1,
@@ -848,9 +827,7 @@ pub fn publish_stopped_artifact(
              guest_uptime_secs = NULL,
              cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE WHEN state != 'stopped' THEN ?4 ELSE state_changed_at END,
              updated_at = ?4
          WHERE id = ?5
@@ -865,8 +842,7 @@ pub fn publish_stopped_artifact(
                    AND current_local_artifact_id IS NULL
                )
            )
-           AND node_execution_id IS ?6"
-        ),
+           AND node_execution_id IS ?6",
         params![
             local_artifact_id.to_string(),
             ArtifactKind::Disk.as_str(),

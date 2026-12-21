@@ -274,7 +274,7 @@ pub fn current(conn: &Connection, work: &CleanupWork) -> crate::db::Result<bool>
         return Ok(false);
     }
     if let Some(episode) = work.cleanup_id {
-        return cleanup_episode_current(conn, &id, episode);
+        return cleanup_episode_current_for_work(conn, &id, episode, work.keep_filesystem);
     }
     if work.completion == CleanupCompletion::DeleteRow
         && !auto_lifecycle_delete_receipts::pending_receipt_matches_observed_execution(
@@ -284,7 +284,7 @@ pub fn current(conn: &Connection, work: &CleanupWork) -> crate::db::Result<bool>
     {
         return Ok(false);
     }
-    cleanup_intent_current(conn, &id, work.completion)
+    cleanup_intent_dispatchable_for_work(conn, &id, work.completion, work.keep_filesystem)
 }
 
 /// Requeue every running cleanup job: none survives a restart.

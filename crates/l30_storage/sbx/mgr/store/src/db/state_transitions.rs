@@ -65,17 +65,13 @@ pub fn restore_checkpoint_state(
         return Err(Error::invalid_query());
     }
     let changed = conn.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = ?1,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
              updated_at = ?2
          WHERE id = ?3
-           AND state = 'checkpointing'"
-        ),
+           AND state = 'checkpointing'",
         params![stable_state.as_str(), now()?, id],
     )?;
     Ok(changed == 1)
@@ -131,17 +127,13 @@ pub fn recover_interrupted_pause_state(
 ) -> Result<bool> {
     let target_state = target.sandbox_state();
     let changed = conn.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = ?1,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
              updated_at = ?2
          WHERE id = ?3
-           AND state = 'pausing'"
-        ),
+           AND state = 'pausing'",
         params![target_state.as_str(), now()?, id],
     )?;
     Ok(changed == 1)
@@ -290,12 +282,9 @@ pub fn begin_activation_with_route_evidence(
     // Only activation authorizes node allocation. Filesystem-only staging keeps
     // an unbound request identity and must not become an allocation predecessor.
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = ?1,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              restore_origin = CASE WHEN ?1 = 'restoring' THEN 'local' ELSE NULL END,
              restore_phase = CASE WHEN ?1 = 'restoring' THEN 'activation' ELSE NULL END,
              restore_storage_uri = NULL,
@@ -325,8 +314,7 @@ pub fn begin_activation_with_route_evidence(
            AND (
                (cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL)
                OR (cleanup_completion = ?2 AND cleanup_keep_filesystem = ?3)
-           )"
-        ),
+           )",
         params![
             activation_state.as_str(),
             completion.as_str(),
@@ -429,16 +417,15 @@ pub fn mark_teardown_suspend_backup_permanently_failed(
 ) -> Result<bool> {
     let reason = pplx_space_sbx_mgr_protocol::TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON;
     let changed = conn.execute(
-        concat!(
+        &format!(
             "UPDATE sandboxes
          SET failure_reason = ?1,
              updated_at = ?2
          WHERE id = ?3
            AND unowned_state = 'suspending'
            AND current_local_artifact_id = ?4
-           AND (failure_reason IS NULL OR failure_reason != ?1)
-           AND ",
-            without_retention_marker_sql!()
+           AND {WITHOUT_RETENTION_MARKER_SQL}
+           AND (failure_reason IS NULL OR failure_reason != ?1)"
         ),
         params![reason, now()?, id, staged_artifact.to_string()],
     )?;
@@ -511,15 +498,11 @@ pub fn mark_cross_node_restore_staging_failed(
     failure_reason: &str,
 ) -> Result<bool> {
     let changed = conn.execute(
-        concat!(
-            "UPDATE sandboxes
-         SET failure_reason = ",
-            preserve_retention_failure_reason_sql!("?1"),
-            ",
+        "UPDATE sandboxes
+         SET failure_reason = ?1,
              updated_at = ?2
          WHERE id = ?3
-           AND state = 'restoring'"
-        ),
+           AND state = 'restoring'",
         params![failure_reason, now()?, id],
     )?;
     Ok(changed == 1)
@@ -725,12 +708,9 @@ pub fn mark_start_succeeded(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'started',
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              current_local_artifact_id = NULL,
              current_local_artifact_kind = NULL,
              current_local_artifact_origin = NULL,
@@ -745,8 +725,7 @@ pub fn mark_start_succeeded(
                 WHERE episode.sandbox_id = sandboxes.id
                   AND episode.cleanup_id = ?3
                   AND episode.phase = 'armed'
-           ))"
-        ),
+           ))",
         params![now()?, id, cleanup_id.map(|id| id.to_string())],
     )?;
     if changed == 1
@@ -857,12 +836,9 @@ pub fn mark_restore_succeeded(
     }
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = ?1,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
              restore_origin = NULL,
@@ -877,8 +853,7 @@ pub fn mark_restore_succeeded(
                 WHERE episode.sandbox_id = sandboxes.id
                   AND episode.cleanup_id = ?4
                   AND episode.phase = 'armed'
-           ))"
-        ),
+           ))",
         params![
             final_state.as_str(),
             now()?,
@@ -943,8 +918,7 @@ fn arm_auto_lifecycle_after_activation(conn: &Connection, id: &str) -> Result<()
 
 pub fn begin_suspend(conn: &Connection, id: &str, artifact_id: LocalArtifactId) -> Result<bool> {
     let changed = conn.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'suspending',
              suspend_attempt_artifact_id = ?3,
              suspend_attempt_started_at = ?1,
@@ -960,14 +934,11 @@ pub fn begin_suspend(conn: &Connection, id: &str, artifact_id: LocalArtifactId) 
              current_local_artifact_id = NULL,
              current_local_artifact_kind = NULL,
              current_local_artifact_origin = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE WHEN state != 'suspending' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
          WHERE id = ?2 AND state = 'paused'
-           AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL"
-        ),
+           AND cleanup_completion IS NULL AND cleanup_keep_filesystem IS NULL",
         params![now()?, id, artifact_id.to_string()],
     )?;
     Ok(changed == 1)
@@ -983,8 +954,7 @@ pub fn begin_teardown_suspend(
     let claim = ensure_teardown_suspend_operation(&tx, id, execution_generation)?;
     mark_teardown_suspend_operation_running(&tx, id, execution_generation)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'suspending',
              suspend_attempt_artifact_id = ?3,
              suspend_attempt_started_at = ?1,
@@ -1000,14 +970,11 @@ pub fn begin_teardown_suspend(
              current_local_artifact_id = NULL,
              current_local_artifact_kind = NULL,
              current_local_artifact_origin = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE WHEN state != 'suspending' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
          WHERE id = ?2
-           AND state = 'paused'"
-        ),
+           AND state = 'paused'",
         params![now()?, id, artifact_id.to_string()],
     )?;
     if changed != 1 {
@@ -1020,8 +987,7 @@ pub fn begin_teardown_suspend(
 
 pub fn rollback_suspending_to_paused(conn: &Connection, id: &str) -> Result<bool> {
     let changed = conn.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'paused',
              current_local_artifact_id = suspend_predecessor_artifact_id,
              current_local_artifact_kind = CASE
@@ -1033,14 +999,11 @@ pub fn rollback_suspending_to_paused(conn: &Connection, id: &str) -> Result<bool
              suspend_predecessor_artifact_id = NULL,
              cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              state_changed_at = CASE WHEN state != 'paused' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
          WHERE id = ?2
-           AND unowned_state = 'suspending'"
-        ),
+           AND unowned_state = 'suspending'",
         params![now()?, id],
     )?;
     Ok(changed == 1)
@@ -1156,12 +1119,9 @@ fn rollback_activation_episode(
         return Err(RollbackActivationEpisodeError::RestoreUpgradeArmed);
     }
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
             SET state = ?1,
-                failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+                failure_reason = NULL,
                 cleanup_completion = NULL,
                 cleanup_keep_filesystem = NULL,
                 restore_origin = NULL,
@@ -1176,8 +1136,7 @@ fn rollback_activation_episode(
                  WHERE episode.sandbox_id = sandboxes.id
                    AND episode.cleanup_id = ?5
                    AND episode.phase = 'armed'
-            )"
-        ),
+            )",
         params![
             restored_state.as_str(),
             now()?,
@@ -1210,20 +1169,16 @@ fn rollback_activation_state(
         return Err(Error::invalid_query());
     }
     let changed = conn.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = ?1,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              restore_origin = CASE WHEN ?4 = 'restoring' THEN NULL ELSE restore_origin END,
              restore_phase = CASE WHEN ?4 = 'restoring' THEN NULL ELSE restore_phase END,
              restore_storage_uri = CASE WHEN ?4 = 'restoring' THEN NULL ELSE restore_storage_uri END,
              state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
              updated_at = ?2
          WHERE id = ?3
-           AND state = ?4"
-        ),
+           AND state = ?4",
         params![restored_state.as_str(), now()?, id, expected_state.as_str()],
     )?;
     Ok(changed == 1)

@@ -48,12 +48,7 @@ pub(super) async fn cleanup_sandbox_via_node_with_options(
             )
             .bool_field(SandboxEventBoolField::ImmediateKill, immediate_kill),
     );
-    let (fence, retained) = read_fence_and_retention(db, sandbox_id)?;
-    if !keep_filesystem && retained {
-        return Err(Status::failed_precondition(
-            "refusing destructive node cleanup for retained sandbox",
-        ));
-    }
+    let fence = read_node_execution_fence(db, sandbox_id)?;
     let request = CleanupSandboxRequest {
         execution_fence: fence.map(Into::into),
         sandbox_id: sandbox_id.to_string(),
@@ -96,29 +91,16 @@ pub(super) async fn cleanup_sandbox_via_node_with_options(
     Ok(())
 }
 
-fn read_fence_and_retention(
-    db: &crate::db::SharedConnection,
-    sandbox_id: &str,
-) -> Result<
-    (
-        Option<pplx_space_node_mgr_client::execution_fence::ExecutionFence>,
-        bool,
-    ),
-    Status,
-> {
-    let db = db
-        .lock()
-        .map_err(|_| Status::unavailable("sandbox database mutex poisoned"))?;
-    crate::db::read::sandbox_view(&db, sandbox_id)
-        .node_execution_fence_and_retention()
-        .map_err(|e| Status::unavailable(format!("read node execution authority: {e}")))
-}
-
 pub(super) fn read_node_execution_fence(
     db: &crate::db::SharedConnection,
     sandbox_id: &str,
 ) -> Result<Option<pplx_space_node_mgr_client::execution_fence::ExecutionFence>, Status> {
-    Ok(read_fence_and_retention(db, sandbox_id)?.0)
+    let db = db
+        .lock()
+        .map_err(|_| Status::unavailable("sandbox database mutex poisoned"))?;
+    crate::db::read::sandbox_view(&db, sandbox_id)
+        .node_execution_fence()
+        .map_err(|error| Status::unavailable(format!("read node execution authority: {error}")))
 }
 
 pub(super) fn admit_prepared_clone_disposal_attempt(
@@ -187,11 +169,6 @@ pub(super) async fn service_cleanup_via_node_with_options(
             .map_err(|e| Status::internal(format!("read disposal authority: {e}")))?
     };
     if let Some(episode) = episode.filter(|e| e.completion == CleanupCompletion::DeletePoolClone) {
-        if !options.keep_filesystem && read_fence_and_retention(db, sandbox_id)?.1 {
-            return Err(Status::failed_precondition(
-                "refusing destructive clone cleanup for retained sandbox",
-            ));
-        }
         let result = node_client
             .cleanup_prepared_clone(
                 pplx_space_node_mgr_client::proto::CleanupPreparedCloneRequest {

@@ -41,51 +41,6 @@ pub use handle::OptionalExtension;
 use handle::db_private_outside_tests;
 pub use handle::{Connection, ConnectionGuard, Error, Result, SharedConnection, Transaction};
 
-/// SQL predicate excluding rows with a retention marker (fails closed on non-text).
-macro_rules! without_retention_marker_sql {
-    ($col:literal) => {
-        concat!(
-            "(", $col, " IS NULL OR (typeof(", $col, ") = 'text' AND ", $col,
-            " NOT IN ('suspend_publish_failed_no_artifact_runtime_gone', 'suspend_capture_unresolved')))"
-        )
-    };
-    () => { without_retention_marker_sql!("failure_reason") };
-}
-const WITHOUT_RETENTION_MARKER_SQL: &str = without_retention_marker_sql!();
-const WITHOUT_S_RETENTION_MARKER_SQL: &str = without_retention_marker_sql!("s.failure_reason");
-
-pub(crate) fn row_retention_marker(val: rusqlite::types::ValueRef<'_>) -> Option<&'static str> {
-    use rusqlite::types::ValueRef as V;
-    match val {
-        V::Null => None,
-        V::Text(b) => match std::str::from_utf8(b) {
-            Ok(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE) => {
-                Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE)
-            }
-            Ok(SUSPEND_CAPTURE_UNRESOLVED) | Err(_) => Some(SUSPEND_CAPTURE_UNRESOLVED),
-            Ok(_) => None,
-        },
-        _ => Some(SUSPEND_CAPTURE_UNRESOLVED),
-    }
-}
-
-pub(crate) fn row_has_retention_marker(val: rusqlite::types::ValueRef<'_>) -> bool {
-    row_retention_marker(val).is_some()
-}
-
-/// SQL expression preserving retention markers in `sandboxes.failure_reason`.
-macro_rules! preserve_retention_failure_reason_sql {
-    ($incoming:literal) => {
-        concat!(
-            "CASE WHEN typeof(failure_reason) = 'text' AND failure_reason IN (",
-            "'suspend_publish_failed_no_artifact_runtime_gone', 'suspend_capture_unresolved'",
-            ") THEN failure_reason ELSE ",
-            $incoming,
-            " END"
-        )
-    };
-}
-
 pub mod activation_seal;
 pub mod auto_lifecycle_delete_receipts;
 pub mod cleanup_jobs;
@@ -117,6 +72,36 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{RouteGeneration, SpaceApiRouteIdentity};
 
 const DB_PATH: &str = pplx_space_host_layout::paths::SANDBOX_MANAGER_DB;
+
+const _: () = assert!(RESTORE_UPGRADE_RETAINED_BACKUP.len() == 31);
+
+/// Fail-closed SQLite predicate matching rows whose `failure_reason` does NOT
+/// carry a retention marker (neither the two legacy suspend sentinels nor the
+/// `restore_upgrade_retained_backup` sentinel/prefix). Non-text storage classes
+/// fail closed.
+macro_rules! without_retention_marker_sql {
+    ($col:literal) => {
+        concat!(
+            "(",
+            $col,
+            " IS NULL OR (typeof(",
+            $col,
+            ") = 'text' AND ",
+            $col,
+            " NOT IN ('suspend_publish_failed_no_artifact_runtime_gone', \
+'suspend_capture_unresolved', 'restore_upgrade_retained_backup') \
+AND substr(",
+            $col,
+            ", 1, 32) NOT IN ('restore_upgrade_retained_backup:', \
+'restore_upgrade_retained_backup;', 'restore_upgrade_retained_backup ')))"
+        )
+    };
+}
+
+pub(crate) const WITHOUT_RETENTION_MARKER_SQL: &str =
+    without_retention_marker_sql!("failure_reason");
+pub(crate) const WITHOUT_S_RETENTION_MARKER_SQL: &str =
+    without_retention_marker_sql!("s.failure_reason");
 
 mod quarantine_scan;
 mod sandbox_row;

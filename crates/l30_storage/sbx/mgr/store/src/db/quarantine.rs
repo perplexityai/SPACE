@@ -572,13 +572,17 @@ pub fn recover_pause_failed_quarantine(
     let tx = immediate_transaction(conn)?;
     let Some(quarantine_id): Option<String> = tx
         .query_row(
-            "SELECT qs.quarantine_id
-               FROM sandboxes s
-               JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
-              WHERE s.id = ?1
-                AND s.state = 'quarantined'
-                AND qs.source = ?2
-                AND qs.reason_code = ?3",
+            concat!(
+                "SELECT qs.quarantine_id
+                   FROM sandboxes s
+                   JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+                  WHERE s.id = ?1
+                    AND s.state = 'quarantined'
+                    AND ",
+                without_retention_marker_sql!("s.failure_reason"),
+                "   AND qs.source = ?2
+                    AND qs.reason_code = ?3"
+            ),
             params![&sandbox_id, source, reason],
             |row| row.get(0),
         )
@@ -591,22 +595,22 @@ pub fn recover_pause_failed_quarantine(
     let changed = tx.execute(
         concat!(
             "UPDATE sandboxes
-            SET state = ?1,
-                failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
-                state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
-                updated_at = ?2
-          WHERE id = ?3
-            AND state = 'quarantined'
-            AND EXISTS (
-                SELECT 1
-                  FROM sandbox_quarantine_state
-                 WHERE sandbox_id = ?3
-                   AND quarantine_id = ?4
-                   AND source = ?5
-                   AND reason_code = ?6
-            )"
+                SET state = ?1,
+                    failure_reason = NULL,
+                    state_changed_at = CASE WHEN state IS NOT ?1 THEN ?2 ELSE state_changed_at END,
+                    updated_at = ?2
+              WHERE id = ?3
+                AND state = 'quarantined'
+                AND ",
+            without_retention_marker_sql!("failure_reason"),
+            "   AND EXISTS (
+                    SELECT 1
+                      FROM sandbox_quarantine_state
+                     WHERE sandbox_id = ?3
+                       AND quarantine_id = ?4
+                       AND source = ?5
+                       AND reason_code = ?6
+                )"
         ),
         params![
             target_state.as_str(),
@@ -807,13 +811,10 @@ fn mark_quarantined_inner(
 
     let tx = Transaction::deferred(conn)?;
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
          SET state = 'quarantined',
              cleanup_state = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("?1"),
-            ",
+             failure_reason = ?1,
              suspend_predecessor_artifact_id = NULL,
              restore_origin = NULL,
              restore_phase = NULL,
@@ -827,8 +828,7 @@ fn mark_quarantined_inner(
              state_changed_at = CASE WHEN state != 'quarantined' THEN ?2 ELSE state_changed_at END,
              updated_at = ?2
          WHERE id = ?3
-           AND (?4 IS NULL OR (state = ?4 AND cleanup_state IS ?5))"
-        ),
+           AND (?4 IS NULL OR (state = ?4 AND cleanup_state IS ?5))",
         params![
             failure_reason,
             ts,

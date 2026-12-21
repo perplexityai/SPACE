@@ -944,7 +944,7 @@ impl SandboxManagerService {
 
         for (id, runtime_label) in to_delete.iter() {
             let (sandbox_id, uuid8) = Self::cleanup_identity(id, runtime_label.as_ref())?;
-            let (clone_disposal, quarantined) = {
+            let (clone_disposal, quarantined, retained) = {
                 let db = self
                     .db
                     .lock()
@@ -954,13 +954,22 @@ impl SandboxManagerService {
                     .strict()
                     .map_err(|e| Status::internal(format!("read clone disposal: {e}")))?
                     .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
-                let quarantined = episode.is_some()
-                    && crate::db::read::sandbox_view(&db, id)
-                        .current_status()
-                        .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?
-                        .and_then(Result::ok)
-                        .is_some_and(|status| status.is_unowned(SandboxState::Quarantined));
-                (episode, quarantined)
+                let (quarantined, retained) = if episode.is_some() {
+                    let row = crate::db::read::sandbox(&db, id)
+                        .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?;
+                    (
+                        row.as_ref()
+                            .is_some_and(|row| row.state.is_unowned(SandboxState::Quarantined)),
+                        row.as_ref().is_some_and(|row| {
+                            crate::db::suspend_evidence_requires_retention(
+                                row.failure_reason.as_deref(),
+                            )
+                        }),
+                    )
+                } else {
+                    (false, false)
+                };
+                (episode, quarantined, retained)
             };
             if discard.is_some() && clone_disposal.is_some() {
                 return Err(
@@ -995,6 +1004,8 @@ impl SandboxManagerService {
                     {
                         return Err(Status::aborted("clone disposal hold changed"));
                     }
+                } else if retained {
+                    return Err(Status::aborted("clone disposal hold changed"));
                 }
                 if blocking {
                     self.run_cleanup_episode_to_completion(
@@ -1011,18 +1022,19 @@ impl SandboxManagerService {
                         episode.id,
                     )
                     .await?;
-                } else {
-                    self.schedule_async_cleanup(AsyncCleanupRequest {
-                        sandbox_id,
-                        uuid8,
-                        keep_filesystem: false,
-                        context: "explicit prepared clone disposal",
-                        completion: CleanupCompletion::DeletePoolClone,
-                        immediate_kill: false,
-                        guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
-                        persist_intent: false,
-                        cleanup_id: Some(episode.id),
-                    });
+                } else if self.schedule_async_cleanup_with_outcome(AsyncCleanupRequest {
+                    sandbox_id,
+                    uuid8,
+                    keep_filesystem: false,
+                    context: "explicit prepared clone disposal",
+                    completion: CleanupCompletion::DeletePoolClone,
+                    immediate_kill: false,
+                    guest_flush: crate::db::cleanup_jobs::GuestFlush::Unrequested,
+                    persist_intent: false,
+                    cleanup_id: Some(episode.id),
+                }) == super::cleanup_executor::PersistCleanupRequestOutcome::NotCurrent
+                {
+                    return Err(Status::aborted("clone disposal hold changed"));
                 }
                 mark_sandbox_dirty(&self.db, id);
                 deleted_ids.push(id.clone());

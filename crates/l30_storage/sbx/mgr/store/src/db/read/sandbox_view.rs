@@ -115,11 +115,6 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
-    /// Narrow read of status, retention flags, and runtime execution generation.
-    pub fn status_and_retention(&self) -> Result<Option<crate::db::SandboxRetentionStatus>> {
-        crate::db::status_and_retention(self.conn, self.id)
-    }
-
     /// The route's execution generation, `None` without a row or without a
     /// generation; a stored generation that is not positive fails the read.
     pub fn runtime_execution_generation(&self) -> Result<Option<ExecutionGeneration>> {
@@ -154,26 +149,10 @@ impl SandboxView<'_> {
         crate::db::cleanup_intent_current(self.conn, self.id, completion)
     }
 
-    pub fn cleanup_target_currency(
-        &self,
-        completion: CleanupCompletion,
-        cleanup_id: Option<SandboxCleanupEpisodeId>,
-    ) -> Result<crate::db::CleanupTargetCurrency> {
-        crate::db::cleanup_target_currency(self.conn, self.id, completion, cleanup_id)
-    }
-
-    pub fn node_execution_fence_and_retention(&self) -> Result<(Option<ExecutionFence>, bool)> {
-        crate::db::node_execution_fence_and_retention(self.conn, self.id)
-    }
-
-    pub fn runtime_execution_generation_or(
-        &self,
-        cached: Option<std::result::Result<Option<ExecutionGeneration>, String>>,
-    ) -> std::result::Result<Option<ExecutionGeneration>, String> {
-        cached.unwrap_or_else(|| {
-            self.runtime_execution_generation()
-                .map_err(|e| e.to_string())
-        })
+    /// Whether `completion` owns the row's cleanup intent and may dispatch
+    /// without violating a retained-filesystem hold.
+    pub fn cleanup_intent_dispatchable(&self, completion: CleanupCompletion) -> Result<bool> {
+        crate::db::cleanup_intent_dispatchable(self.conn, self.id, completion)
     }
 
     /// The current and last-observed route provenance. A missing row is an
@@ -305,8 +284,9 @@ impl CleanupEpisodeFacet<'_> {
         }
     }
 
-    /// Whether `cleanup_id` is the requested episode and the row's cleanup
-    /// intent still matches it. Joins the row; `false` without one.
+    /// Whether `cleanup_id` is the requested episode, the row's cleanup intent
+    /// still matches it, and destructive/filesystem-erasing episodes carry no
+    /// retention marker. Joins the row; `false` without one.
     pub fn current(self, cleanup_id: SandboxCleanupEpisodeId) -> Result<bool> {
         crate::db::cleanup_episode_current(self.0.conn, self.0.id, cleanup_id)
     }
@@ -479,15 +459,6 @@ impl QuarantineFacet<'_> {
     /// that sandbox's state and cleanup episode; `false` without a row.
     pub fn claim_is_current(self, claimed: &ClaimedQuarantineRecoveryCandidate) -> Result<bool> {
         crate::db::quarantine_recovery_claim_is_current(self.0.conn, claimed)
-    }
-
-    /// Single-query claim currency and erase-safety check before removing
-    /// canonical orphan residue.
-    pub fn claim_erase_safety(
-        self,
-        claimed: &ClaimedQuarantineRecoveryCandidate,
-    ) -> Result<crate::db::QuarantineClaimEraseCheck> {
-        crate::db::quarantine_recovery_claim_erase_safety(self.0.conn, claimed)
     }
 }
 

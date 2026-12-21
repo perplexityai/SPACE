@@ -795,9 +795,6 @@ impl SandboxManagerService {
                 .map_err(|e| Status::internal(format!("db sandbox lookup failed: {e}")))?
                 .ok_or_else(|| Status::not_found(format!("sandbox {sandbox_id} not found")))?
         };
-        if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
-            return Err(retained_eviction_refusal(sandbox_id));
-        }
 
         // Exclude live staging for failed-restoring and quarantined rows.
         // For the failed-restoring shape: the marker only says
@@ -968,7 +965,19 @@ impl SandboxManagerService {
                         // be the only copy. The row stays for an operator's
                         // discard; node-ctl defers and retries the eviction.
                         Ok(crate::db::QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy) => {
-                            return Err(retained_eviction_refusal(sandbox_id));
+                            tracing::warn!(
+                                sandbox_id,
+                                "refusing cluster-deleted eviction: the retained filesystem may \
+                                 be the sandbox's only copy; discard it explicitly to release it"
+                            );
+                            return Err(
+                                pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(
+                                    format!(
+                                        "sandbox {sandbox_id}'s retained filesystem may be its \
+                                         only copy; only a discard delete erases it"
+                                    ),
+                                ),
+                            );
                         }
                         Err(error) => Err(error),
                     }
@@ -1154,9 +1163,6 @@ impl SandboxManagerService {
             };
             (row, state_changed_at, held)
         };
-        if row.erase_safety() == crate::db::SandboxEraseSafety::RetainedFilesystemOnlyCopy {
-            return Err(retained_eviction_refusal(&sandbox_id));
-        }
         let claim = match row.state.unowned() {
             Some(crate::state::SandboxState::Stopped) => EvictionClaim::Stopped,
             Some(crate::state::SandboxState::Quarantined) => EvictionClaim::Quarantined,
@@ -1439,15 +1445,4 @@ impl SandboxManagerService {
             crate::sandbox_eviction::run_loop(service, cfg, shutdown_token).await;
         });
     }
-}
-
-fn retained_eviction_refusal(sandbox_id: &str) -> Status {
-    tracing::warn!(
-        sandbox_id,
-        "refusing eviction: retained filesystem may be only copy"
-    );
-    let msg = format!(
-        "sandbox {sandbox_id}'s retained filesystem may be its only copy; only a discard delete erases it"
-    );
-    pplx_space_sbx_mgr_client::retained_filesystem_only_copy_status(msg)
 }

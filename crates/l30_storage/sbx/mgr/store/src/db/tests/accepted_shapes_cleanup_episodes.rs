@@ -889,7 +889,7 @@ fn row_intent_completion_applies_the_owned_intent() {
         || {
             assert_eq!(
                 complete_intent(&conn, &lost, CleanupCompletion::MarkSuspended, None),
-                CompleteRowIntentCleanupDisposition::Quarantined(lost_reason)
+                CompleteRowIntentCleanupDisposition::Quarantined
             )
         },
         ExpectedDiff::new().sandbox(&lost, cells).inserted(

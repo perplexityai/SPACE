@@ -312,73 +312,6 @@ pub(crate) fn current_status_if_known(
     Ok(current_status_or_text(conn, id)?.and_then(Result::ok))
 }
 
-/// Narrow status, retention, and execution-generation view for a sandbox row.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SandboxRetentionStatus {
-    pub status: ReadStatus,
-    pub erase_safety: Option<super::SandboxEraseSafety>,
-    pub execution_generation: std::result::Result<Option<ExecutionGeneration>, String>,
-}
-
-pub(crate) fn status_and_retention(
-    conn: &Connection,
-    id: &str,
-) -> Result<Option<SandboxRetentionStatus>> {
-    use rusqlite::types::ValueRef as V;
-    const Q4: &str = "SELECT state, cleanup_state, cleanup_completion, failure_reason FROM sandboxes WHERE id = ?1";
-    const Q5: &str = "SELECT state, cleanup_state, cleanup_completion, failure_reason, space_api_route_execution_generation FROM sandboxes WHERE id = ?1";
-    let dec = |r: &rusqlite::Row<'_>, g| -> rusqlite::Result<_> {
-        let (st, cs, cp) = (
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-        );
-        Ok((st, cs, cp, row_retention_marker(r.get_ref(3)?), g))
-    };
-    let q5 = conn.query_row(Q5, [id], |r| {
-        let g = match r.get_ref(4)? {
-            V::Null => Ok(None),
-            V::Integer(v) => ExecutionGeneration::new(v)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-            o => Err(format!("invalid generation type: {:?}", o.data_type())),
-        };
-        dec(r, g)
-    });
-    let row = match q5.optional() {
-        Ok(row) => row,
-        Err(e) => conn
-            .query_row(Q4, [id], |r| dec(r, Err(e.to_string())))
-            .optional()?,
-    };
-    let Some((state, cleanup_state, comp, marker, execution_generation)) = row else {
-        return Ok(None);
-    };
-    let (status, erase_safety) = match SandboxStatus::from_columns(&state, cleanup_state.as_deref())
-    {
-        Some(s) => {
-            let c = comp
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|_| Error::invalid_query())?;
-            (Ok(s), Some(super::sandbox_erase_safety(s, c, marker)))
-        }
-        None => (
-            Err(UnknownStatus {
-                state,
-                cleanup_state,
-            }),
-            None,
-        ),
-    };
-    Ok(Some(SandboxRetentionStatus {
-        status,
-        erase_safety,
-        execution_generation,
-    }))
-}
-
 db_private_outside_tests! {
     /// The row's status, `None` without a row. Columns that name no status
     /// are a conversion error.
@@ -562,37 +495,6 @@ db_private_outside_tests! {
             None if previous.is_none() => Ok(None),
             None => Err(Error::invalid_query()),
         }
-    }
-}
-
-pub(crate) fn node_execution_fence_and_retention(
-    conn: &Connection,
-    sandbox_id: &str,
-) -> Result<(
-    Option<pplx_space_node_mgr_protocol::execution_fence::ExecutionFence>,
-    bool,
-)> {
-    use pplx_space_node_mgr_protocol::execution_fence::ExecutionFence;
-    const Q: &str = "SELECT node_execution_id, previous_node_execution_id, failure_reason FROM sandboxes WHERE id = ?1";
-    let (cur, prev, ret): (Option<String>, Option<String>, bool) =
-        conn.query_row(Q, [sandbox_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                row_has_retention_marker(r.get_ref(2)?),
-            ))
-        })?;
-    let p = |s: String| {
-        s.parse::<SandboxActivationAttemptId>()
-            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
-    };
-    match (cur, prev) {
-        (Some(c), prev) => Ok((
-            Some(ExecutionFence::new(p(c)?, prev.map(p).transpose()?)),
-            ret,
-        )),
-        (None, None) => Ok((None, ret)),
-        (None, Some(_)) => Err(Error::invalid_query()),
     }
 }
 
@@ -813,8 +715,7 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
         .map_err(Error::to_sql_conversion)?;
 
     let rows_affected = conn.execute(
-        concat!(
-            "INSERT INTO sandboxes (id, uuid8, state, template, template_hash, user, runtime, snapshots_enabled, rootfs_size_mb, pool_template, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, network_policy_override_json, network_policy_generation, network_policy_authority, auto_lifecycle_authority, volume_encryption, created_at, updated_at, state_changed_at, restore_origin, restore_phase, restore_storage_uri, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, node_execution_retired, guest_image_contract_json)
+        "INSERT INTO sandboxes (id, uuid8, state, template, template_hash, user, runtime, snapshots_enabled, rootfs_size_mb, pool_template, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, network_policy_override_json, network_policy_generation, network_policy_authority, auto_lifecycle_authority, volume_encryption, created_at, updated_at, state_changed_at, restore_origin, restore_phase, restore_storage_uri, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, node_execution_retired, guest_image_contract_json)
          VALUES (?1, ?2, 'restoring', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?23, ?18, ?18, ?18, 'remote', ?24, ?25, ?26, ?27, ?28, 1, ?29)
          ON CONFLICT(id) DO UPDATE SET
              uuid8 = excluded.uuid8,
@@ -857,9 +758,7 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
              next_auto_event_at = excluded.next_auto_event_at,
              auto_lifecycle_delete_block_reason = NULL,
              auto_lifecycle_delete_blocked_at = NULL,
-             failure_reason = ",
-            preserve_retention_failure_reason_sql!("NULL"),
-            ",
+             failure_reason = NULL,
              cleanup_completion = NULL,
              cleanup_keep_filesystem = NULL,
              network_tx_bytes = 0,
@@ -903,8 +802,7 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
            AND sandboxes.applied_network_policy_generation = 0
            AND sandboxes.applied_network_policy_source = ''
            AND sandboxes.network_policy_authority = 'cluster'
-           AND sandboxes.auto_lifecycle_authority = 'cluster'"
-        ),
+           AND sandboxes.auto_lifecycle_authority = 'cluster'",
         params![
             id,
             uuid8.as_str(),
@@ -1851,7 +1749,7 @@ pub fn delete_sandbox_if_inventory_witness_matches(
         current.state.unowned(),
         Some(SandboxState::Stopping | SandboxState::Deleting | SandboxState::Quarantined)
     ) || current.erase_safety() == super::SandboxEraseSafety::RetainedFilesystemOnlyCopy
-        || suspend_evidence_requires_retention(current.failure_reason.as_deref())
+        || super::suspend_evidence_requires_retention(current.failure_reason.as_deref())
     {
         return Ok(InventoryStaleRowMutation::Deferred(
             InventoryOwnershipReason::LifecycleOwned,
@@ -1865,13 +1763,7 @@ pub fn delete_sandbox_if_inventory_witness_matches(
     let execution_generation = current.space_api_route_identity.execution_generation;
     delete_sandbox_child_rows(&tx, &observed.id)?;
     let deleted = tx
-        .execute(
-            concat!(
-                "DELETE FROM sandboxes WHERE id = ?1 AND ",
-                without_retention_marker_sql!()
-            ),
-            params![&observed.id],
-        )
+        .execute("DELETE FROM sandboxes WHERE id = ?1", params![&observed.id])
         .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
     if deleted != 1 {
         return Ok(InventoryStaleRowMutation::WitnessChanged);
