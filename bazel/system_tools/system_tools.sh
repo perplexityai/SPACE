@@ -50,4 +50,10 @@ if [[ -n "${SPACE_BAZEL_EXACT_RUST_TEST:-}" ]]; then
   fi
   unset SPACE_BAZEL_EXACT_RUST_TEST
 fi
+# Rust path_tools tests opt in: Bazel passes --test_filter only as
+# TESTBRIDGE_TEST_ONLY, which libtest takes as a positional filter.
+if [[ -n "${SPACE_BAZEL_FORWARD_TEST_FILTER:-}" && -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
+  set -- "$@" "${TESTBRIDGE_TEST_ONLY}"
+fi
+unset SPACE_BAZEL_FORWARD_TEST_FILTER
 exec "${script_path}" "$@"

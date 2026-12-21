@@ -1077,12 +1077,16 @@ def space_rust_path_test(name, test, path_tools, args, env = None, **kwargs):
       path_tools: Executable labels whose directories are prepended to PATH.
       args: Arguments for this invocation of the test binary.
       env: Runtime environment for this invocation.
-      **kwargs: Additional sh_test attributes.
+      **kwargs: Additional sh_test attributes, except shard_count. A
+        `--test_filter` is passed to the binary as a libtest filter.
     """
     if not _DEV_TEST_RULES_ENABLED:
         return
+    if kwargs.get("shard_count"):
+        fail("space_rust_path_test runs every selected case in one process and cannot shard; remove shard_count from " + name)
     binary = ":_" + test + "_raw"
     test_env = dict(_prefix_manifest_dir(env or {}))
+    test_env["SPACE_BAZEL_FORWARD_TEST_FILTER"] = "1"
     test_env["SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS"] = " ".join(["$(rlocationpaths %s)" % tool for tool in path_tools])
     _sh_test(
         name = name,
@@ -1123,11 +1127,23 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     kwargs = _with_test_hooks_binary(name, kwargs)
     kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
     tags = list(kwargs.get("tags") or [])
+    needs_pg = "service-postgres" in tags
+    needs_redis = "service-redis" in tags
+    needs_redis_cluster = "service-redis-cluster" in tags
+    is_priv_rbe = "privileged-rbe" in tags
+    is_priv_btrfs = "privileged-btrfs" in tags
+    if not is_priv_rbe and not is_priv_btrfs:
+        kwargs["env"] = _unprivileged_env(kwargs.get("env"))
+    if privileged_filters:
+        kwargs["args"] = list(kwargs.get("args") or []) + ["--skip=" + f for f in privileged_filters]
+        kwargs["env"] = dict(kwargs.get("env") or {}, SPACE_PRIVILEGED_TEST_FILTERS = "\n".join(privileged_filters))
     if path_tools:
         if not _DEV_TEST_RULES_ENABLED:
             return
         if any([tag.startswith("service-") or tag.startswith("privileged-") for tag in tags]):
             fail("path_tools is only supported on standalone Rust tests")
+        if kwargs.get("shard_count"):
+            fail("path_tools tests run every selected case in one process and cannot shard; remove shard_count from " + name)
         raw_name = "_" + name + "_raw"
         _space_rust_test(
             name = raw_name,
@@ -1146,19 +1162,8 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
             visibility = kwargs.get("visibility"),
             exec_properties = kwargs.get("exec_properties"),
             env_inherit = kwargs.get("env_inherit"),
-            shard_count = kwargs.get("shard_count"),
         )
         return
-    needs_pg = "service-postgres" in tags
-    needs_redis = "service-redis" in tags
-    needs_redis_cluster = "service-redis-cluster" in tags
-    is_priv_rbe = "privileged-rbe" in tags
-    is_priv_btrfs = "privileged-btrfs" in tags
-    if not is_priv_rbe and not is_priv_btrfs:
-        kwargs["env"] = _unprivileged_env(kwargs.get("env"))
-    if privileged_filters:
-        kwargs["args"] = list(kwargs.get("args") or []) + ["--skip=" + f for f in privileged_filters]
-        kwargs["env"] = dict(kwargs.get("env") or {}, SPACE_PRIVILEGED_TEST_FILTERS = "\n".join(privileged_filters))
     companion = struct(
         firecracker = nonroot_firecracker,
         install_root = nonroot_install_root,
