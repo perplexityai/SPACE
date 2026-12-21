@@ -2999,6 +2999,148 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_implicit_wake_refuses_and_releases_claim_when_policy_disables_wake_before_claim()
+    -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+        let pool = db.pool.clone();
+
+        for initial_lifecycle in ["suspended", "restoring"] {
+            let sandbox_id = SandboxId::new();
+            let artifact_id = Uuid::now_v7();
+            let storage_uri = format!(
+                "s3://space-test/suspend-snapshots/policy-race-{initial_lifecycle}?region=us-east-1"
+            );
+            insert_unplaced_k8s_sandbox(&pool, sandbox_id, initial_lifecycle).await?;
+            insert_ready_full_snapshot_relative_to_lifecycle(
+                &pool,
+                sandbox_id,
+                &storage_uri,
+                -10,
+                artifact_id,
+            )
+            .await?;
+            let command_wake: pplx_space_auto_lifecycle::AutoLifecyclePolicy =
+                serde_json::from_value(serde_json::json!({"wake": {"on": ["command"]}}))?;
+            if !pplx_space_sandbox_store::set_auto_lifecycle_policy(
+                &pool,
+                sandbox_id,
+                &command_wake,
+            )
+            .await?
+            {
+                return Err("the initial command-wake policy must be written".into());
+            }
+            // Read the snapshot while command wake is still enabled.
+            let stale_sandbox = Arc::new(
+                fetch_sandbox(&pool, sandbox_id)
+                    .await?
+                    .expect("inserted sandbox must be visible"),
+            );
+
+            // Hold the sandbox row lock while disabling command wake, matching
+            // a concurrent policy update racing with the restore claim.
+            let mut policy_update = pool.begin().await?;
+            pplx_space_sandbox_store::row_locks::lock_id(&mut *policy_update, sandbox_id)
+                .await?
+                .ok_or("sandbox row must exist")?;
+            if !pplx_space_sandbox_store::set_auto_lifecycle_policy(
+                &mut *policy_update,
+                sandbox_id,
+                &pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled(),
+            )
+            .await?
+            {
+                return Err("the disabled wake policy must be written".into());
+            }
+
+            let pod_creates = Arc::new(Mutex::new(Vec::new()));
+            let substrate = substrate_with_store_and_client(
+                pool.clone(),
+                existing_then_created_running_pod_kubernetes_client(
+                    Arc::clone(&pod_creates),
+                    "space-sbx-policy-race-unused",
+                ),
+            );
+            let wake_substrate = substrate.clone();
+            let wake_sandbox = Arc::clone(&stale_sandbox);
+            let wake = tokio::spawn(async move {
+                wake_substrate
+                    .wake_execution_with_metric_identity_and_activity(
+                        &wake_sandbox,
+                        Duration::from_secs(5),
+                        SandboxApiMetricIdentity::native("session_route"),
+                        pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+                        Some(ExecutionActivityKind::Command),
+                    )
+                    .await
+            });
+
+            let claim_waiting = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if wake.is_finished() {
+                        return Ok::<_, sqlx::Error>(false);
+                    }
+                    let waiting = sqlx::query_scalar::<_, bool>(sql!(
+                        "SELECT EXISTS (
+                             SELECT 1
+                               FROM pg_stat_activity
+                              WHERE datname = current_database()
+                                AND pid <> pg_backend_pid()
+                                AND wait_event_type = 'Lock'
+                                AND query LIKE '%sandboxes%'
+                         )"
+                    ))
+                    .fetch_one(&pool)
+                    .await?;
+                    if waiting {
+                        return Ok::<_, sqlx::Error>(true);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await??;
+            assert!(
+                claim_waiting,
+                "{initial_lifecycle}: restore claim must block on the sandbox row lock before policy commit"
+            );
+
+            policy_update.commit().await?;
+            let result = tokio::time::timeout(Duration::from_secs(5), wake).await??;
+
+            let error = result.expect_err("the newly disabled wake policy must refuse the restore");
+            assert!(
+                matches!(error, SubstrateError::FailedPrecondition { .. }),
+                "{initial_lifecycle}: {error:?}"
+            );
+            assert!(
+                pod_creates
+                    .lock()
+                    .expect("capture mutex poisoned")
+                    .is_empty(),
+                "{initial_lifecycle}: zero pods must be created when the policy disables wake before the claim"
+            );
+            let after = fetch_sandbox(&pool, sandbox_id)
+                .await?
+                .ok_or("sandbox row must exist")?;
+            assert_eq!(after.lifecycle, initial_lifecycle, "{initial_lifecycle}");
+            let lease_released = sqlx::query_scalar::<_, bool>(sql!(
+                "SELECT restore_lease_token IS NULL OR restore_lease_expires_at <= NOW()
+                   FROM sandboxes
+                  WHERE id = $1"
+            ))
+            .bind(sandbox_id)
+            .fetch_one(&pool)
+            .await?;
+            assert!(
+                lease_released,
+                "{initial_lifecycle}: the refused restore claim must release its lease"
+            );
+        }
+
+        Ok(())
+    }
+
     /// The old Pod is live during materialization, then stops before the
     /// selected-route GET. Subsequent creates belong to the restored execution.
     fn suspend_handoff_kubernetes_client(

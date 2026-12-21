@@ -343,9 +343,13 @@ impl StoredAccess {
         sandbox: &pplx_space_sandbox_store::direct::sandbox_listing::Sandbox,
     ) -> Result<started_recovery::Eligibility, Status> {
         let placed = sandbox.active_node_id.is_some();
+        let substrate_supported = self
+            .controller
+            .substrate_capabilities()
+            .recovers_unplaced_started_execution;
         let unplaced_started = sandbox.lifecycle == SandboxLifecycle::Started.as_str() && !placed;
-        // Only a stranded row costs the second read.
-        let activation_pending = unplaced_started && {
+        // Only a stranded row on a substrate that can recover it costs the second read.
+        let activation_pending = unplaced_started && substrate_supported && {
             let target_id = pplx_space_public_api::PublicSandboxId::from(sandbox.id).to_string();
             pplx_space_sandbox_store::activation_observation(
                 &self.db,
@@ -362,6 +366,7 @@ impl StoredAccess {
         Ok(started_recovery::judge(
             &sandbox.lifecycle,
             placed,
+            substrate_supported,
             sandbox.placement_changed_at,
             activation_pending,
             time::OffsetDateTime::now_utc(),
@@ -389,6 +394,17 @@ fn validate_access(lifecycle: SandboxLifecycle, access_wake: bool) -> Result<(),
     Ok(())
 }
 
+fn map_implicit_wake_activity(activity: ImplicitWakeActivity) -> ExecutionActivityKind {
+    match activity {
+        ImplicitWakeActivity::Command => ExecutionActivityKind::Command,
+        // Unspecified, as from a resolver that does not name it, is the
+        // stricter rule.
+        ImplicitWakeActivity::Access | ImplicitWakeActivity::Unspecified => {
+            ExecutionActivityKind::Access
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl IngressActivation for Activator {
     async fn queue_implicit_wake(
@@ -400,14 +416,23 @@ impl IngressActivation for Activator {
         if self.owners.shutdown.is_cancelled() {
             return Err(Status::unavailable("ingress activation is shutting down"));
         }
-        let activity = match activity {
-            ImplicitWakeActivity::Command => ExecutionActivityKind::Command,
-            // Unspecified, as from a resolver that does not name it, is the
-            // stricter rule.
-            ImplicitWakeActivity::Access | ImplicitWakeActivity::Unspecified => {
-                ExecutionActivityKind::Access
-            }
-        };
+        // An ordinary implicit wake never authorizes started recovery, even if
+        // the row is `started` without a node by the time the owner reads it.
+        self.backend
+            .queue_implicit_wake(id, map_implicit_wake_activity(activity))
+            .await
+    }
+
+    async fn request_started_recovery(
+        &self,
+        id: SandboxId,
+        activity: ImplicitWakeActivity,
+        _timeout: Duration,
+    ) -> Result<bool, Status> {
+        if self.owners.shutdown.is_cancelled() {
+            return Err(Status::unavailable("ingress activation is shutting down"));
+        }
+        let activity = map_implicit_wake_activity(activity);
         if let Some(recoveries) = &self.started_recovery {
             match self.backend.started_recovery_eligibility(id).await {
                 Ok(started_recovery::Eligibility::Eligible) => {

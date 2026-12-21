@@ -228,13 +228,14 @@ async fn session_route_started_recovery_drives_the_kubernetes_wake_path()
         JustUnplaced,
         ActivationQueued,
     }
-    for (enabled, shape, recreates_pod) in [
-        (true, Row::Settled, true),
-        (true, Row::JustUnplaced, false),
-        (true, Row::ActivationQueued, false),
-        (false, Row::Settled, false),
+    for (enabled, explicit_recovery, shape, recreates_pod) in [
+        (true, true, Row::Settled, true),
+        (true, false, Row::Settled, false),
+        (true, true, Row::JustUnplaced, false),
+        (true, true, Row::ActivationQueued, false),
+        (false, true, Row::Settled, false),
     ] {
-        let case = format!("enabled={enabled} {shape:?}");
+        let case = format!("enabled={enabled} explicit_recovery={explicit_recovery} {shape:?}");
         let id = SandboxId::new();
         seed_pooled(
             &db.pool,
@@ -304,9 +305,15 @@ async fn session_route_started_recovery_drives_the_kubernetes_wake_path()
             }),
         };
 
-        let keep_waiting = activator
-            .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
-            .await?;
+        let keep_waiting = if explicit_recovery {
+            activator
+                .request_started_recovery(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
+                .await?
+        } else {
+            activator
+                .queue_implicit_wake(id, ImplicitWakeActivity::Command, Duration::from_secs(5))
+                .await?
+        };
         tasks.close();
         tokio::time::timeout(Duration::from_secs(60), tasks.wait()).await?;
 

@@ -1779,6 +1779,45 @@ impl KubernetesSubstrate {
         };
         let mut intent = intent.clone();
         let mut live = intent.charge.take_live();
+        // Judge an implicit wake's activity against the sandbox policy current
+        // when the restore claim was won (fresh suspended claim, restoring
+        // retry, or takeover), releasing the claim before charging, dropping
+        // saved memory, or creating a pod if the policy now disallows it.
+        let prepared_lifecycle = match parse_sandbox_lifecycle(&prepared.sandbox.lifecycle) {
+            Ok(lifecycle) => lifecycle,
+            Err(err) => {
+                if let Some(mut live) = live {
+                    live.no_pod_yet();
+                }
+                if restore_claim_handling.preclaimed.is_none()
+                    && let Some(won_claim) = prepared.restore_claim
+                {
+                    self.release_rejected_restore_claim(sandbox_id, won_claim)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(activity) = intent.target.activity()
+            && matches!(
+                prepared_lifecycle,
+                SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
+            )
+            && !activity.allows_implicit_wake(&prepared.sandbox.auto_lifecycle)
+        {
+            if let Some(mut live) = live {
+                live.no_pod_yet();
+            }
+            if restore_claim_handling.preclaimed.is_none()
+                && let Some(won_claim) = prepared.restore_claim
+            {
+                self.release_rejected_restore_claim(sandbox_id, won_claim)
+                    .await;
+            }
+            return Err(SubstrateError::FailedPrecondition {
+                message: "automatic wake is disabled for the suspended sandbox".to_owned(),
+            });
+        }
         // The claim-winner decides its live cap, then pays the deferred
         // activation charge; a refusal or rejection releases the claim it just
         // won so another caller can take over.
