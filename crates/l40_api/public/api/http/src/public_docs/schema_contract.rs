@@ -160,6 +160,7 @@ pub(super) fn insert_generated_stable_schemas(spec: &mut Value) {
     response_generator
         .subschema_for::<pplx_space_public_api::credential_references::CredentialReference>();
     response_generator.subschema_for::<pplx_space_public_api::SandboxOperationResponse>();
+    response_generator.subschema_for::<pplx_space_public_api::ReleaseSandboxBindingResponse>();
     response_generator.subschema_for::<pplx_space_public_api::SetSandboxTimeoutResponse>();
     response_generator
         .subschema_for::<pplx_space_public_api::PublicPage<pplx_space_public_api::PublicSandbox>>();

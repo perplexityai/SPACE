@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod sandbox_bindings;
+
 const KEY: &str = "native-federated-test-key";
 const ORG: &str = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
 const OTHER_ORG: &str = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a02";

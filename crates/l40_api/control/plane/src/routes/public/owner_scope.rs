@@ -131,6 +131,24 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
     let Path(params) = Path::<HashMap<String, String>>::from_request_parts(&mut parts, state)
         .await
         .map_err(|_| PublicApiError::bad_request("invalid resource path"))?;
+    // A binding key is the organization's, with no owner of its own: only
+    // an organization whose sandboxes belong to its local credentials can
+    // share one key space. An asserted owner, and a local credential in an
+    // organization materialized for federated owners, are both refused
+    // before either route reads or writes a key.
+    if params.contains_key("binding_key")
+        && (owner.is_some()
+            || !pplx_space_accounts_store::organizations::organization_has_local_owner(
+                &state.pool,
+                org_id,
+            )
+            .await
+            .map_err(database_error)?)
+    {
+        return Err(PublicApiError::forbidden(
+            "sandbox bindings require a local organization credential",
+        ));
+    }
     if let Some(raw) = params.get("sandbox_id") {
         // Lifecycle actions share the {sandbox_id} mount with point reads.
         let raw = raw.split_once(':').map_or(raw.as_str(), |(id, _)| id);

@@ -111,6 +111,11 @@ pub(crate) fn operation_id(generator: &mut SchemaGenerator) -> Schema {
     string_with_pattern(generator, prefixed_uuid_pattern(OperationId::PREFIX))
 }
 
+pub(crate) fn optional_public_sandbox_id(generator: &mut SchemaGenerator) -> Schema {
+    let id = public_sandbox_id(generator);
+    schemars::json_schema!({ "anyOf": [id, { "type": "null" }] })
+}
+
 pub(crate) fn page_cursor(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = string_with_pattern(generator, "^pc1_[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$");
     schema.insert("maxLength".into(), 4096.into());

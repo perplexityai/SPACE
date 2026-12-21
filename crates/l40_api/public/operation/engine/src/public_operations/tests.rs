@@ -3127,3 +3127,74 @@ async fn operation_reads_survive_a_column_change_on_the_same_connection() -> Tes
     );
     Ok(())
 }
+
+/// A create admitted for a binding key that is released before it commits:
+/// the handler's lock-free look at the key saw nothing, so the create's own
+/// transaction is the only thing left to refuse it.
+#[tokio::test]
+async fn a_bound_create_commits_only_while_its_key_holds_nothing() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let fingerprint = RequestFingerprint::parse("b".repeat(64))?;
+    let bound_create = async |key: &IdempotencyKey, sandbox_id: PublicSandboxId| {
+        let idempotency = CreatePublicOperationIdempotency {
+            method: HttpOperationMethod::Post,
+            path_template: OperationPathTemplate::new("/v1/sandbox-bindings/{binding_key}"),
+            key,
+            request_fingerprint: &fingerprint,
+        };
+        let mut admission = store
+            .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+            .await?;
+        admission.bind_sandbox(&idempotency);
+        admission
+            .create(CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Native,
+                kind: OperationKind::CreateSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&sandbox_id.to_string()),
+                payload_json: serde_json::json!({}),
+                idempotency: Some(idempotency.clone()),
+                traceparent: None,
+            })
+            .await
+    };
+
+    let released = IdempotencyKey::parse("released-first")?;
+    assert_eq!(
+        store.release_sandbox_binding(org_id, &released).await?,
+        None
+    );
+    let refused = PublicSandboxId::new();
+    assert!(matches!(
+        bound_create(&released, refused).await,
+        Err(PublicOperationStoreError::SandboxBindingTaken)
+    ));
+    assert!(
+        target_operations(&db.pool, org_id, &refused.to_string(), None)
+            .await?
+            .is_empty(),
+        "the refused create left an operation behind"
+    );
+
+    let free = IdempotencyKey::parse("never-released")?;
+    let sandbox_id = PublicSandboxId::new();
+    let CreatePublicOperationResult::Created(operation_id) =
+        bound_create(&free, sandbox_id).await?
+    else {
+        panic!("a free key takes its first create");
+    };
+    assert_eq!(
+        store.release_sandbox_binding(org_id, &free).await?,
+        Some(BoundSandbox {
+            sandbox_id,
+            operation_id,
+        })
+    );
+    Ok(())
+}

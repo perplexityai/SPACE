@@ -4,11 +4,11 @@ use super::OPENAPI_HTTP_METHODS;
 use pplx_space_public_api::{
     OperationId, PublicSandboxId, PublicSnapshotId, SandboxLifecycleAction, SessionKind,
     routes::{
-        CHECKPOINT_SANDBOX, CREATE_COMMAND, CREATE_SANDBOX, DELETE_SANDBOX,
+        CHECKPOINT_SANDBOX, CREATE_BOUND_SANDBOX, CREATE_COMMAND, CREATE_SANDBOX, DELETE_SANDBOX,
         DISABLE_SANDBOX_SNAPSHOTS, ENABLE_SANDBOX_SNAPSHOTS, GET_OPERATION, GET_PROCESS,
         GET_SANDBOX, KILL_PROCESS, KILL_SANDBOX, LIST_PROCESSES, LIST_SANDBOXES, NativeOperation,
-        PAUSE_SANDBOX, RESTORE_SANDBOX, RESUME_SANDBOX, ROLLBACK_SANDBOX, SIGNAL_PROCESS,
-        START_SANDBOX, STOP_SANDBOX, SUSPEND_SANDBOX, WAKE_SANDBOX,
+        PAUSE_SANDBOX, RELEASE_SANDBOX_BINDING, RESTORE_SANDBOX, RESUME_SANDBOX, ROLLBACK_SANDBOX,
+        SIGNAL_PROCESS, START_SANDBOX, STOP_SANDBOX, SUSPEND_SANDBOX, WAKE_SANDBOX,
     },
 };
 
@@ -187,6 +187,64 @@ pub(super) fn insert_sandbox_operation_paths(
                 "429": { "description": "The organization or per-user sandbox limit is reached (`quota_exceeded`). Not retryable: the limit lifts once a delete completes or an in-flight create ends" },
                 "500": { "description": "Sandbox operation could not be persisted" },
                 "503": { "description": "Sandbox operation is temporarily unavailable" }
+            }
+        }),
+    );
+    insert_public_route(
+        paths,
+        CREATE_BOUND_SANDBOX,
+        json!({
+            "summary": "Create the sandbox a binding key names",
+            "description": "Creates a sandbox under a caller-chosen key that names at most one create in the organization, for a client that drives sandboxes under identifiers of its own.\n\nThe key is the request's idempotency key and takes no `Idempotency-Key` header. Unlike a header key, it does not expire: a repeat of the request answers with the same operation for as long as the key exists, so a client that lost the first answer recovers its sandbox by sending the create again.\n\nA released key takes no create. Serves local organization credentials only.",
+            "requestBody": {
+                "required": true,
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/CreateSandboxRequest" }
+                    }
+                }
+            },
+            "responses": {
+                "202": {
+                    "description": "Sandbox creation operation accepted, or the operation the key already holds",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/SandboxOperationResponse" }
+                        }
+                    }
+                },
+                "400": { "description": "Invalid binding key or sandbox request" },
+                "401": { "description": "Authentication required" },
+                "403": { "description": "The caller is not a local organization credential" },
+                "409": { "description": "The key holds a create for a different request (`idempotency_conflict`), was released (`sandbox_binding_released`), or holds a create whose operation is no longer retained (`sandbox_binding_bound`); releasing the key returns its sandbox" },
+                "413": { "description": "Request body is too large" },
+                "415": { "description": "Content-Type must be application/json" },
+                "422": { "description": "JSON body does not match CreateSandboxRequest" },
+                "429": { "description": "The organization sandbox limit is reached (`quota_exceeded`)" },
+                "500": { "description": "Sandbox operation could not be persisted" },
+                "503": { "description": "Sandbox operation is temporarily unavailable; retry the same request" }
+            }
+        }),
+    );
+    insert_public_route(
+        paths,
+        RELEASE_SANDBOX_BINDING,
+        json!({
+            "summary": "Release a sandbox binding key",
+            "description": "Gives the key up for good and returns the sandbox its create targets. From the moment this answers, the key takes no create, so a create that was still in flight cannot leave a sandbox the caller does not know about.\n\nReleasing does not delete: delete the returned sandbox with `DELETE /v1/sandboxes/{sandbox_id}`, which also cancels a create that has not run. Repeating the request returns the same answer.",
+            "responses": {
+                "200": {
+                    "description": "The key is released",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/ReleaseSandboxBindingResponse" }
+                        }
+                    }
+                },
+                "400": { "description": "Invalid binding key" },
+                "401": { "description": "Authentication required" },
+                "403": { "description": "The caller is not a local organization credential" },
+                "503": { "description": "The release could not be recorded; retry" }
             }
         }),
     );
@@ -529,6 +587,12 @@ fn path_parameter_schema(name: &str) -> Value {
             })
         }
         "port" => json!({ "type": "integer", "minimum": 1, "maximum": 65535 }),
+        "binding_key" => json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._-]+$"
+        }),
         _ => json!({ "type": "string", "minLength": 1 }),
     }
 }

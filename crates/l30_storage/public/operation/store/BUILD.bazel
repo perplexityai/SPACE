@@ -3,6 +3,7 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/bindings.rs",
         "src/claim_queue.rs",
         "src/events.rs",
         "src/idempotency.rs",
@@ -44,6 +45,7 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/bindings.rs",
         "src/claim_queue.rs",
         "src/events.rs",
         "src/idempotency.rs",
@@ -52,6 +54,7 @@ space_rust_test(
         "src/quota.rs",
         "src/test_support.rs",
         "src/tests.rs",
+        "src/tests/bindings.rs",
         "src/tests/guarded.rs",
     ],
     aliases = {
