@@ -26,6 +26,7 @@ fn operator_drain_is_idempotent_persisted_and_reversible() {
         restarted.state(),
         AdmissionState {
             operator_draining: true,
+            drain_persisted: true,
             shutting_down: false,
         }
     );
@@ -67,6 +68,14 @@ fn failed_marker_write_still_closes_admission() {
         Err(SetDrainingError::Persist { .. })
     ));
     assert!(admission.state().closed());
+    assert!(
+        !admission.state().retirement_fenced(),
+        "a drain a restart would lose must not fence the node for retirement"
+    );
+
+    std::fs::create_dir(dir.path().join("missing-dir")).unwrap();
+    admission.set_operator_draining(true).unwrap();
+    assert!(admission.state().retirement_fenced());
 }
 
 #[test]

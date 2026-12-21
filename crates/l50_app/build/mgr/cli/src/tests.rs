@@ -168,3 +168,20 @@ async fn drain_wait_times_out_at_the_deadline_not_after_a_full_poll_interval() {
     // the exact time the wait took: its deadline, not a 600s poll.
     assert_eq!(start.elapsed(), std::time::Duration::from_millis(50));
 }
+
+#[tokio::test(start_paused = true)]
+async fn drain_wait_drops_a_status_read_still_running_at_the_deadline() {
+    let start = tokio::time::Instant::now();
+    let error = wait_until_drained(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(1),
+        std::future::pending::<anyhow::Result<DrainStatus>>,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("read did not finish"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(50));
+}

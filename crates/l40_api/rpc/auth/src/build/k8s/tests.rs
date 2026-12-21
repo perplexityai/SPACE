@@ -690,3 +690,32 @@ fn only_listed_lifecycle_accounts_may_change_admission() {
         Code::PermissionDenied
     );
 }
+
+#[tokio::test]
+async fn a_lifecycle_only_account_reaches_only_the_drain_rpcs() {
+    let (mut reviewer, _) = reviewer(
+        service_account_status(
+            "space-build-manager",
+            "system:serviceaccount:space:space-builder-retirement",
+        ),
+        "space-build-manager",
+    );
+    reviewer.policy =
+        policy("space-build-manager").with_lifecycle(accounts(&["space-builder-retirement"]));
+    let auth = authenticator(reviewer, false);
+    for (method, expected) in [
+        ("SetDraining", None),
+        ("GetDrainStatus", None),
+        ("StartBuild", Some(Code::PermissionDenied)),
+        ("UploadBlob", Some(Code::PermissionDenied)),
+        ("GetBuildStatus", Some(Code::PermissionDenied)),
+    ] {
+        let result = auth
+            .authenticate(
+                &format!("/build.manager.v1.BuildManager/{method}"),
+                Some(&format!("Bearer {TOKEN}")),
+            )
+            .await;
+        assert_eq!(result.err().map(|error| error.code()), expected, "{method}");
+    }
+}

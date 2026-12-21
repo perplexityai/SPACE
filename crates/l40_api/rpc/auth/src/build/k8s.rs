@@ -68,6 +68,9 @@ pub(super) struct BuildPolicy {
     /// Accounts that may change build-manager admission (drain and undrain).
     /// Build authority never implies it.
     lifecycle: BTreeSet<String>,
+    /// Lifecycle accounts admitted only for that: they reach the drain RPCs
+    /// and nothing else on build-manager.
+    drain_only: BTreeSet<String>,
     /// Whether tenant authority on this surface is limited to dispatched
     /// builds' grants. Publication asserts ownership of an output; build
     /// submission asserts the requester the gateway resolved.
@@ -96,12 +99,15 @@ impl BuildPolicy {
             granted_system,
             tenant,
             lifecycle: BTreeSet::new(),
+            drain_only: BTreeSet::new(),
             tenant_requires_grant: matches!(surface, BuildSurface::Publication),
         }
     }
 
-    /// Admits `lifecycle` accounts and lets only them change admission.
+    /// Admits `lifecycle` accounts and lets only them change admission. An
+    /// account admitted only through this list reaches only the drain RPCs.
     fn with_lifecycle(mut self, lifecycle: BTreeSet<String>) -> Self {
+        self.drain_only = lifecycle.difference(&self.allowed).cloned().collect();
         self.allowed.extend(lifecycle.iter().cloned());
         self.lifecycle = lifecycle;
         self
@@ -402,6 +408,7 @@ impl BuildPolicy {
             system,
             node,
             lifecycle: self.lifecycle.contains(username),
+            drain_only: self.drain_only.contains(username),
         })
     }
 }

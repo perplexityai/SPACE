@@ -40,12 +40,23 @@ pub enum SetDrainingError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AdmissionState {
     pub(crate) operator_draining: bool,
+    /// The operator drain is durable: its marker is on disk, or the gate has
+    /// no marker to write. A drain whose marker write failed still closes
+    /// admission but is not durable, since a restart would reopen it.
+    pub(crate) drain_persisted: bool,
     pub(crate) shutting_down: bool,
 }
 
 impl AdmissionState {
     pub(crate) fn closed(self) -> bool {
         self.operator_draining || self.shutting_down
+    }
+
+    /// Whether the node is fenced for retirement: an operator drain that a
+    /// restart keeps. Shutdown alone is not, because the next build-manager
+    /// on the node opens admission again.
+    pub(crate) fn retirement_fenced(self) -> bool {
+        self.operator_draining && self.drain_persisted
     }
 }
 
@@ -80,6 +91,7 @@ impl Admission {
         Ok(Self {
             state: RwLock::new(AdmissionState {
                 operator_draining,
+                drain_persisted: operator_draining,
                 shutting_down: false,
             }),
             marker: Some(marker),
@@ -109,13 +121,16 @@ impl Admission {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if draining {
             state.operator_draining = true;
-            self.persist(true)
+            let result = self.persist(true);
+            state.drain_persisted = result.is_ok();
+            result
         } else {
             if state.shutting_down {
                 return Err(SetDrainingError::ShuttingDown);
             }
             self.persist(false)?;
             state.operator_draining = false;
+            state.drain_persisted = false;
             Ok(())
         }
     }

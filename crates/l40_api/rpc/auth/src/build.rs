@@ -173,6 +173,7 @@ impl BuildAuthenticator {
             tenant: TenantTemplateAuthority::Granted,
             system: SystemTemplateAuthority::Granted,
             lifecycle: false,
+            drain_only: false,
         }))
     }
 
@@ -198,7 +199,15 @@ impl BuildAuthenticator {
         };
         let is_static = constant_time_eq(token, &self.static_token);
         let mode = if is_static { "static" } else { self.mode() };
-        let result = self.authenticate_token(token, is_static).await;
+        let result =
+            self.authenticate_token(token, is_static)
+                .await
+                .and_then(|caller| match caller {
+                    Some(caller) if caller.drain_only && !is_build_manager_drain_rpc(path) => Err(
+                        Status::permission_denied("lifecycle-only caller may only call drain RPCs"),
+                    ),
+                    caller => Ok(caller),
+                });
         let (outcome, reason) = match &result {
             Ok(_) => ("allow", "ok"),
             Err(status) => (
@@ -281,6 +290,9 @@ pub struct BuildAuthenticatedCaller {
     /// from `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, never from
     /// their build authorities.
     lifecycle: bool,
+    /// Admitted only for lifecycle work: every other build-manager RPC
+    /// (builds, uploads, status) is refused.
+    drain_only: bool,
 }
 
 pub use super::AuthenticatedKubernetesNode as AuthenticatedBuildNode;
@@ -300,6 +312,7 @@ impl BuildAuthenticatedCaller {
             tenant: TenantTemplateAuthority::Unconditional,
             system: SystemTemplateAuthority::Unconditional,
             lifecycle: true,
+            drain_only: false,
         }
     }
 
@@ -329,6 +342,15 @@ pub fn authorize_template_build<T>(
         )),
         _ => Ok(()),
     }
+}
+
+/// The build-manager RPCs a lifecycle-only caller may reach.
+fn is_build_manager_drain_rpc(path: &str) -> bool {
+    matches!(
+        path,
+        "/build.manager.v1.BuildManager/SetDraining"
+            | "/build.manager.v1.BuildManager/GetDrainStatus"
+    )
 }
 
 /// Builder lifecycle changes (drain and undrain) change admission for every

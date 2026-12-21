@@ -430,7 +430,7 @@ Prefetch requires the catalog to confirm generic-only release resolution from th
 | `SPACE_BUILD_MANAGER_ENDPOINT` | `127.0.0.1:9900` | |
 | `SPACE_BUILD_MANAGER_TLS_SERVER_NAME` | from endpoint | |
 | `SPACE_BUILD_MANAGER_AUTH_ALLOWED_SERVICE_ACCOUNTS` | empty | |
-| `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS` | empty | With Kubernetes auth on: accounts that may drain and undrain build-manager (`SetDraining`). They're admitted to build-manager but get no build authority from this list, and build authority never grants drain changes. Empty refuses every drain change. With static credentials, the deployment's internal token may drain. |
+| `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS` | empty | With Kubernetes auth on: accounts that may drain and undrain build-manager (`SetDraining`). An account listed only here reaches only `SetDraining` and `GetDrainStatus`; build authority never grants drain changes. Empty refuses every drain change. With static credentials, the deployment's internal token may drain. |
 | `SPACE_BUILD_EXPORT_<NAME>` | unset = not exported | Opt a value into recipe `env_refs` as guest variable `NAME`; see [build environment exports](../templates/firecracker/seed/README.md#build-environment-exports). |
 | `SPACE_BUILDER_ECR_REPOSITORIES` | unset | JSON. |
 | `SPACE_UBUNTU_APT_MIRROR` | preserve base sources when building from an image or template; `https://archive.ubuntu.com/ubuntu` when creating a seed | An explicit value rewrites Ubuntu archive/security sources during the build. Without it, inherited sources keep their transport and trust requirements, including in builds derived from older or custom templates. |

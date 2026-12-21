@@ -44,7 +44,11 @@ message DrainStatus {
   uint64 running_jobs = 3;
   // An operator drain is set and pending_jobs == 0 && running_jobs == 0: safe
   // to retire the node. A shutdown alone never reports drained, because the
-  // next build-manager on the node would open admission again.
+  // next build-manager on the node would open admission again, and neither
+  // does a drain whose marker write failed. Drained means no accepted build is
+  // left to run, not that callers have read finished results: those live only
+  // in the node's job store, so keep the node up until callers have read the
+  // outcomes they need.
   bool drained = 4;
   // The process received its shutdown signal; admission cannot be reopened.
   bool shutting_down = 5;

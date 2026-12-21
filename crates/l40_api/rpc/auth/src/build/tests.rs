@@ -291,24 +291,28 @@ fn build_manager_lifecycle_requires_lifecycle_authority_not_build_authority() {
             tenant: TenantTemplateAuthority::Unconditional,
             system: SystemTemplateAuthority::Unconditional,
             lifecycle: false,
+            drain_only: false,
         }),
         Some(BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Granted,
             system: SystemTemplateAuthority::Unconditional,
             lifecycle: false,
+            drain_only: false,
         }),
         Some(BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Unconditional,
             system: SystemTemplateAuthority::Granted,
             lifecycle: false,
+            drain_only: false,
         }),
         Some(BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Denied,
             system: SystemTemplateAuthority::Denied,
             lifecycle: false,
+            drain_only: false,
         }),
     ] {
         assert_eq!(
