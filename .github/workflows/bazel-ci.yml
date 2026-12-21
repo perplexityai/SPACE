@@ -52,7 +52,7 @@ jobs:
           bep_json="$(mktemp "${RUNNER_TEMP:-/tmp}/windows-bep.XXXXXX.json")"
           trap 'rm -f "${bep_json}"' EXIT
           bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
-            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules \
+            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel \
             --profile=bazel-profiles/test.profile.gz \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/docs/site\.tar$' \

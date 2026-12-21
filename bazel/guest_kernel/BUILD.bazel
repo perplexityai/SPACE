@@ -57,6 +57,9 @@ py_binary(
             "--out-config=$(execpath " + arch + "/config)",
         ],
         exec_compatible_with = _LINUX_AMD64_ONLY,
+        # bazel-guest-kernel-ci.yml owns the kernel builds; the primary Bazel
+        # CI lane filters this tag so it never compiles them.
+        tags = ["guest-kernel"],
         tool = ":build_kernel_action_tool",
         tools = [
             "@guest_kernel_toolchain_apt//:flat",
@@ -94,6 +97,8 @@ py_binary(
         exec_compatible_with = _LINUX_AMD64_ONLY,
         main = "qemu_smoke_test.py",
         tags = ["guest-kernel"],
+        # The pinned QEMU is linux/amd64 only.
+        target_compatible_with = _LINUX_AMD64_ONLY,
         deps = [
             ":sysroot_lib",
             "@rules_python//python/runfiles",
