@@ -50,11 +50,64 @@ jobs:
     permissions:
       contents: read
 
-  bazel_guest_kernel:
+  # One graph walk on a standard runner. Never use the union for either lane.
+  diff-gate:
+    name: Bazel diff gate
     if: github.repository == 'perplexityai/SPACE'
+    env:
+      # Weakened Safeguards Are Justified: PRs including forks only get read-only cache access.
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      guest: ${{ steps.selection.outputs.guest }}
+      artifacts: ${{ steps.selection.outputs.artifacts }}
+      probe: ${{ steps.selection.outputs.probe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        uses: ./.github/actions/bazel-diff-gate
+        with:
+          mode: gate
+          groups: |
+            guest=//bazel/guest_kernel:guest_kernel_smoke_*test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+            probe=//bazel:image_exec_test
+            artifacts=//bazel:main_ci_artifacts,//bazel:main_ci_artifact_tests,//bazel:release_features_test,//bazel:main_ci_artifact_parity_test,//bazel:image_exec_test
+      - id: selection
+        env:
+          DECISIONS: ${{ steps.gate.outputs.groups_json }}
+        run: |
+          # Only an explicit string "false" certifies a skip. Missing, malformed
+          # or unexpected output leaves the corresponding work enabled.
+          jq -rs '
+            (if length == 1 and (.[0] | type) == "object" then .[0] else {} end) as $groups |
+            ("guest", "artifacts", "probe") as $name |
+            "\($name)=\($groups[$name] != "false")"
+          ' <<< "$DECISIONS" >> "$GITHUB_OUTPUT" || echo "::warning::Invalid gate output; running all groups"
+
+  bazel_guest_kernel:
+    needs: diff-gate
+    if: >-
+      ${{ !cancelled() && github.repository == 'perplexityai/SPACE' &&
+          (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.guest != 'false') }}
     uses: ./.github/workflows/bazel-guest-kernel-ci.yml
     permissions:
       contents: read
+
+  # Call even on a negative: the reusable job reports a skipped check rather
+  # than leaving a required context pending. Still outside space-pull-ci.
+  bazel_main_artifacts:
+    needs: diff-gate
+    if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
+    uses: ./.github/workflows/bazel-main-artifacts-ci.yml
+    permissions:
+      contents: read
+    with:
+      skip_artifacts: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.artifacts == 'false' }}
+      skip_probe: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.probe == 'false' }}
 
   # The gateway's traffic suites run via Bazel, on a host runner.
   bazel_gateway_traffic:
@@ -175,10 +228,17 @@ jobs:
       - bazel_ci
       - bazel_host_tests
       - bazel_dependency_vetting
+      - diff-gate
       - bazel_guest_kernel
       - bazel_gateway_traffic
       - kind_paths
       - kind_smoke
+    env:
+      # Normalize only a certified guest skip, for both the check and the record.
+      BAZEL_GUEST_KERNEL_RESULT: >-
+        ${{ needs.bazel_guest_kernel.result == 'skipped' &&
+            needs.diff-gate.result == 'success' && needs.diff-gate.outputs.guest == 'false' &&
+            'success' || needs.bazel_guest_kernel.result }}
     steps:
       - name: Require every pull-request check
         env:
@@ -186,7 +246,6 @@ jobs:
           BAZEL_CI_RESULT: ${{ needs.bazel_ci.result }}
           BAZEL_HOST_TESTS_RESULT: ${{ needs.bazel_host_tests.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
-          BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           KIND_PATHS_RESULT: ${{ needs.kind_paths.result }}
           KIND_NEEDED: ${{ needs.kind_paths.outputs.needed }}
@@ -230,19 +289,30 @@ jobs:
           done
           if [ "${cancelled_any}" = true ] && [ "${failed_any}" = false ] && [ "${KIND_NEEDED}" != deferred ]; then
             if [ -n "${RECORD}" ] || [ "${all_top_cancelled}" = true ]; then
-              candidates="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&status=success&per_page=100" \
+              candidates="$(gh api "repos/${REPO}/actions/runs?head_sha=${HEAD_SHA}&event=pull_request&per_page=100" \
                 --jq ".workflow_runs[] | select(.id > ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
                   and any(.pull_requests[]; .number == ${PR_NUMBER} and .base.sha == \"${BASE_SHA}\")) | .id")"
               for candidate in ${candidates}; do
+                # A shadow job can fail or still be running after the required
+                # check passes. Look for that exact check across all job pages.
+                if ! jobs="$(gh api --paginate --slurp "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100")"; then
+                  echo "::warning::Could not fetch jobs for a newer run; checking remaining candidates."
+                  continue
+                fi
+                if ! jq -e 'any(.[].jobs[]; .name == "space-pull-ci" and .conclusion == "success")' <<< "${jobs}" >/dev/null; then
+                  continue
+                fi
                 if [ -n "${RECORD}" ]; then
-                  has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
-                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"
+                  if ! has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
+                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"; then
+                    echo "::warning::Could not fetch artifacts for a newer run; checking remaining candidates."
+                    continue
+                  fi
                   if [ "${has_record}" != true ]; then
                     continue
                   fi
                   if [ "${KIND_NEEDED}" = true ]; then
-                    has_kind="$(gh api "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100" \
-                      --jq 'any(.jobs[]; (.name | startswith("kind_smoke /")) and .conclusion == "success")')"
+                    has_kind="$(jq 'any(.[].jobs[]; (.name | startswith("kind_smoke /")) and .conclusion == "success")' <<< "${jobs}")"
                     if [ "${has_kind}" != true ]; then
                       continue
                     fi
@@ -282,7 +352,7 @@ jobs:
           needs.kind_paths.outputs.record != '' &&
           needs.bazel_rust_static.result == 'success' && needs.bazel_ci.result == 'success' &&
           needs.bazel_host_tests.result == 'success' &&
-          needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
+          needs.bazel_dependency_vetting.result == 'success' && env.BAZEL_GUEST_KERNEL_RESULT == 'success' &&
           needs.bazel_gateway_traffic.result == 'success'
         env:
           RECORD: ${{ needs.kind_paths.outputs.record }}
@@ -293,7 +363,7 @@ jobs:
           needs.kind_paths.outputs.record != '' &&
           needs.bazel_rust_static.result == 'success' && needs.bazel_ci.result == 'success' &&
           needs.bazel_host_tests.result == 'success' &&
-          needs.bazel_dependency_vetting.result == 'success' && needs.bazel_guest_kernel.result == 'success' &&
+          needs.bazel_dependency_vetting.result == 'success' && env.BAZEL_GUEST_KERNEL_RESULT == 'success' &&
           needs.bazel_gateway_traffic.result == 'success'
         continue-on-error: true
         # This job made no network call before; a stalled upload must not

@@ -29,6 +29,7 @@ exports_files(
         "Dockerfile.space-rollout-mng",
         "Dockerfile.ui",
         "Dockerfile.worker",
+        "image_exec.yaml",
         "run-cargo-with-sccache.sh",
     ],
     visibility = ["//visibility:public"],
@@ -251,7 +252,7 @@ pkg_tar(
 venv_python_launcher(
     name = "api_smoke_venv_python",
     binary = ":space_cluster_smoke",
-    install_dir = "/space/smoke/bin",
+    relative_bin_dir = "../../bin",
 )
 
 pkg_files(

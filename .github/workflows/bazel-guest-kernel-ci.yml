@@ -20,31 +20,8 @@ env:
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
-  diff-gate:
-    name: Bazel diff gate
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      should_run: ${{ steps.gate.outputs.should_run }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: gate
-        uses: ./.github/actions/bazel-diff-gate
-        with:
-          mode: gate
-          groups: |
-            should_run=//bazel/guest_kernel:guest_kernel_smoke_x86_64_test,//bazel/guest_kernel:guest_kernel_smoke_aarch64_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
-
   guest-kernel:
     name: Guest Kernel Smoke (Bazel)
-    needs: [diff-gate]
-    if: >-
-      always() && !cancelled() &&
-      (needs.diff-gate.result != 'success' || needs.diff-gate.outputs.should_run != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
