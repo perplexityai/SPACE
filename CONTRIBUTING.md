@@ -98,6 +98,9 @@ which this does not turn on; see "Privileged tests and the CI host" in
 
 ## Submit a pull request
 
+Before every push, run `bazel run //ci/preflight`; it runs the required pull
+request CI steps that can run without root on the merge with `main`.
+
 Keep the change focused and link the relevant issue when there is one. Start
 the pull request description from the
 [template](.github/pull_request_template.md). It asks what merging the change

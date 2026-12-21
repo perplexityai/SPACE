@@ -115,6 +115,13 @@ exports_files(
     visibility = ["//visibility:public"],
 )
 
+# The workflows //ci/preflight:preflight_test reads.
+filegroup(
+    name = "required_ci_workflows",
+    srcs = glob([".github/workflows/*.yml"]),
+    visibility = ["//ci/preflight:__pkg__"],
+)
+
 filegroup(
     name = "bundled_recipes",
     srcs = glob(["templates/*/recipes/**"]) + ["//templates/firecracker/recipes:srcs"],

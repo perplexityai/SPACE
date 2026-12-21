@@ -1,0 +1,282 @@
+"""Run the required pull-request CI steps locally, from the workflow files.
+
+`bazel run //ci/preflight -- [--base origin/main]` builds the merge of HEAD
+with its base, as Pull CI does, in a separate worktree, and runs there each
+step that steps.toml marks `local`, with the step's own `run:` script read
+from that merge's workflow files. Nothing here restates a CI command, so a
+change to a workflow changes this run too. Steps that need what a uid-1000
+machine does not have are `ci_only`, and every run prints them with their
+reasons. preflight_test.py fails when a step in a required job has no entry.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+import yaml
+
+ROOTS = (".github/workflows/pull-ci.yml", ".github/workflows/merge-queue-ci.yml")
+EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
+SHELLS = {"bash": ["bash", "--noprofile", "--norc", "-eo", "pipefail"], None: ["bash", "-e"]}
+
+
+# Set by `bazel run` for this binary; CI steps never see them.
+BAZEL_RUN_ENV = ("RUNFILES_", "PYTHON", "BUILD_WORKSPACE_DIRECTORY", "BUILD_WORKING_DIRECTORY", "JAVA_RUNFILES")
+
+
+class Unsupported(Exception):
+    pass
+
+
+def steps_of(repo: Path):
+    """Yields (step id, job id, step) for every step reachable from ROOTS, in file order."""
+    seen = set()
+
+    def walk(rel):
+        if rel in seen:
+            return
+        seen.add(rel)
+        doc = yaml.safe_load((repo / rel).read_text())
+        name = Path(rel).name
+        for job_id, job in doc["jobs"].items():
+            if job.get("uses", "").startswith("./"):
+                yield from walk(job["uses"][2:])
+                continue
+            if "defaults" in job or "container" in job:
+                raise Unsupported(f"{name}/{job_id}: job defaults or container")
+            for step in job.get("steps", []):
+                label = step.get("name") or step.get("uses") or step["run"].strip().splitlines()[0]
+                yield f"{name}/{job_id}/{label}", f"{name}/{job_id}", step, doc.get("env", {}), job.get("env", {})
+
+    for root in ROOTS:
+        yield from walk(root)
+
+
+def load_plan(repo: Path) -> dict:
+    return tomllib.loads((repo / "ci/preflight/steps.toml").read_text())
+
+
+def classify(repo: Path, plan: dict):
+    """Returns (local steps in plan order, ci_only (id, reason) list, problems)."""
+    by_step = {s["id"]: s for s in plan.get("step", [])}
+    by_job = {j["id"]: j["ci_only"] for j in plan.get("job", [])}
+    uses = plan.get("uses", {})
+    local, ci_only, problems, used = {}, [], [], set()
+    order = {}
+    for sid, job, step, wenv, jenv in steps_of(repo):
+        if sid in by_step:
+            used.add(sid)
+            entry = by_step[sid]
+            if "local" in entry and "uses" not in step:
+                local[sid] = (job, step, wenv, jenv)
+                order.setdefault(job, []).append(sid)
+            elif "ci_only" in entry:
+                ci_only.append((sid, entry["ci_only"]))
+            else:
+                problems.append(f"{sid}: a `uses:` step cannot run locally; mark it ci_only")
+        elif job in by_job:
+            if job not in used:
+                ci_only.append((job, by_job[job]))
+            used.add(job)
+        elif "uses" in step and any(step["uses"].startswith(p) for p in uses):
+            pass
+        else:
+            problems.append(f"{sid}: no entry in ci/preflight/steps.toml (mark it local or ci_only with a reason)")
+    for key in list(by_step) + list(by_job):
+        if key not in used:
+            problems.append(f"{key}: steps.toml names a step or job that no required workflow has")
+    planned = [s["id"] for s in plan.get("step", []) if "local" in s and s["id"] in local]
+    for job, ids in order.items():
+        if [i for i in planned if i in ids] != ids:
+            problems.append(f"{job}: steps.toml lists its local steps out of workflow order")
+    return [(sid, *local[sid]) for sid in planned], ci_only, problems
+
+
+def check_expressions(local, plan: dict) -> list:
+    """Problems that would stop a local step before it runs: unknown `${{ }}` or shell."""
+    values, drop, problems = dict.fromkeys(plan["expressions"], ""), set(plan["runner"]["drop_env"]), []
+    for sid, _job, step, wenv, jenv in local:
+        try:
+            for key, value in {**wenv, **jenv, **step.get("env", {})}.items():
+                if key not in drop:
+                    expand(value, values, f"{sid} env {key}")
+            expand(step["run"], values, sid)
+            if step.get("shell") not in SHELLS:
+                raise Unsupported(f"{sid}: shell {step.get('shell')!r}")
+        except Unsupported as err:
+            problems.append(str(err))
+    return problems
+
+
+def expand(text: str, values: dict, where: str) -> str:
+    def one(match):
+        if match.group(1) not in values:
+            raise Unsupported(f"{where}: `${{{{ {match.group(1)} }}}}` has no local value")
+        return values[match.group(1)]
+
+    return EXPR.sub(one, str(text))
+
+
+def read_env_file(path: Path) -> dict:
+    out, lines = {}, path.read_text().splitlines() if path.exists() else []
+    while lines:
+        line = lines.pop(0)
+        if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
+            key, end = line.split("<<", 1)
+            body = []
+            while lines and lines[0] != end:
+                body.append(lines.pop(0))
+            lines and lines.pop(0)
+            out[key] = "\n".join(body)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            out[key] = value
+    path.write_text("")
+    return out
+
+
+def git(*args, cwd=None, env=None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, text=True, capture_output=True).stdout.strip()
+
+
+def check_tools(tree: Path):
+    want = (tree / ".bazelversion").read_text().strip()
+    got = subprocess.run(["bazel", "--version"], cwd=tree, text=True, capture_output=True).stdout.split()[-1:]
+    if got != [want]:
+        sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `bazel --version` here prints {got}. Use bazelisk.")
+    for tool in ("git", "jq", "python3"):
+        if not shutil.which(tool):
+            sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
+
+
+def make_merge(repo: Path, base: str, head: str) -> str:
+    result = subprocess.run(["git", "merge-tree", "--write-tree", base, head], cwd=repo, text=True, capture_output=True)
+    if result.returncode != 0:
+        sys.exit(f"preflight: {head} does not merge cleanly with {base}; CI cannot test it either.\n{result.stdout}")
+    ident = {"GIT_AUTHOR_NAME": "preflight", "GIT_AUTHOR_EMAIL": "preflight@localhost",
+             "GIT_COMMITTER_NAME": "preflight", "GIT_COMMITTER_EMAIL": "preflight@localhost",
+             "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
+    env = dict(os.environ, **ident)
+    tree = result.stdout.split()[0]
+    return git("commit-tree", tree, "-p", base, "-p", head, "-m", f"Merge {head} into {base}", cwd=repo, env=env)
+
+
+def prepare_tree(repo: Path, cache: Path, merge: str) -> Path:
+    tree = cache / "tree"
+    git("worktree", "prune", cwd=repo)
+    listed = git("worktree", "list", "--porcelain", cwd=repo)
+    if f"worktree {tree}" not in listed.splitlines():
+        if tree.exists():
+            shutil.rmtree(tree)
+        git("worktree", "add", "--detach", "--force", str(tree), merge, cwd=repo)
+    git("checkout", "--detach", "--force", merge, cwd=tree)
+    git("clean", "-ffdxq", cwd=tree)
+    return tree
+
+
+def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
+    values = ctx["values"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(BAZEL_RUN_ENV)}
+    for key, value in {**wenv, **jenv, **step.get("env", {})}.items():
+        if key not in ctx["drop_env"]:
+            env[key] = expand(value, values, sid)
+    env.update(job_env)
+    env["PATH"] = os.pathsep.join(job_path + [env["PATH"]])
+    files = {k: ctx["temp"] / f"{k.lower()}.txt" for k in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
+    for key, path in files.items():
+        path.write_text("")
+        env[key] = str(path)
+    env.update(ctx["runner_env"])
+    shell = step.get("shell")
+    if shell not in SHELLS:
+        raise Unsupported(f"{sid}: shell {shell!r}")
+    script = ctx["temp"] / "step.sh"
+    script.write_text(expand(step["run"], values, sid))
+    cwd = ctx["tree"] / step.get("working-directory", ".")
+    print(f"\n=== {sid}", flush=True)
+    started = time.monotonic()
+    rc = subprocess.run([*SHELLS[shell], str(script)], cwd=cwd, env=env).returncode
+    print(f"=== {sid}: exit {rc} after {time.monotonic() - started:.0f}s", flush=True)
+    job_env.update(read_env_file(files["GITHUB_ENV"]))
+    job_path[:0] = [p for p in files["GITHUB_PATH"].read_text().splitlines()[::-1] if p]
+    for key, value in read_env_file(files["GITHUB_OUTPUT"]).items():
+        print(f"    output {key}={value}")
+    return rc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--base", default="origin/main", help="branch the PR targets (default origin/main); fetched first when it is origin/<branch>")
+    parser.add_argument("--head", default="HEAD", help="commit to test (default HEAD); uncommitted changes are not tested, as in CI")
+    args = parser.parse_args()
+    repo = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY") or git("rev-parse", "--show-toplevel"))
+    if args.base.startswith("origin/"):
+        branch = args.base.removeprefix("origin/")
+        git("fetch", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=repo)
+    base, head = git("rev-parse", f"{args.base}^{{commit}}", cwd=repo), git("rev-parse", f"{args.head}^{{commit}}", cwd=repo)
+    if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
+        print("preflight: the working tree has uncommitted changes; they are not tested.")
+    merge = make_merge(repo, base, head)
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
+    cache.mkdir(parents=True, exist_ok=True)
+    tree = prepare_tree(repo, cache, merge)
+    print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
+    check_tools(tree)
+    plan = load_plan(tree)
+    local, ci_only, problems = classify(tree, plan)
+    problems += check_expressions(local, plan)
+    if problems:
+        print("preflight: ci/preflight/steps.toml does not match the workflows:\n  " + "\n  ".join(problems))
+        return 1
+    temp = cache / "runner-temp"
+    for child in temp.glob("*") if temp.exists() else []:
+        if child.name not in plan["runner"]["keep"]:
+            shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
+    temp.mkdir(exist_ok=True)
+    values = {k: v.format(base=base, head=head, merge=merge, temp=temp, tree=tree, draft="false")
+              for k, v in plan["expressions"].items()}
+    runner_env = {k: v.format(base=base, head=head, merge=merge, temp=temp, tree=tree) for k, v in plan["runner"]["env"].items()}
+    ctx = {"values": values, "drop_env": set(plan["runner"]["drop_env"]), "temp": temp, "tree": tree, "runner_env": runner_env}
+    ci_bin = temp / "space-ci-bin"
+    ci_bin.mkdir(exist_ok=True)
+    (ci_bin / "bazel").symlink_to(tree / "tools/ci/bazel.sh")
+    runner_env["BAZEL_REAL"] = shutil.which("bazel")
+    failed, ran, envs = None, [], {}
+    try:
+        for sid, job, step, wenv, jenv in local:
+            job_env, job_path = envs.setdefault(job, ({}, [str(ci_bin)]))
+            if run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) != 0:
+                failed = sid
+                break
+            ran.append(sid)
+    except Unsupported as err:
+        print(f"preflight: {err}; failing closed")
+        failed = sid
+    print(f"\npreflight: base {base}, head {head}, merge {merge}")
+    print(f"preflight: {len(ran)} of {len(local)} local steps passed")
+    print("preflight: not run here, CI only:")
+    for sid, reason in ci_only:
+        print(f"  - {sid}: {reason}")
+    for prefix, reason in plan["uses"].items():
+        print(f"  - every `uses: {prefix}...` step: {reason}")
+    if failed:
+        print(f"preflight: FAILED at {failed}; the CI job {failed.rsplit('/', 1)[0]} would fail.")
+        print("preflight: steps after it did not run.")
+        return 1
+    if not ran:
+        print("preflight: no step ran; failing.")
+    return 0 if ran else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

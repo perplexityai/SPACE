@@ -1,0 +1,174 @@
+# Every step of every job that the required space-pull-ci check reaches from
+# .github/workflows/pull-ci.yml and merge-queue-ci.yml, and whether
+# `bazel run //ci/preflight` runs it on a developer machine (uid 1000, no root,
+# no Docker or KVM needed). preflight.py runs each `local` step's own `run:`
+# script from the workflow file, in the order listed here; it copies no
+# command. A `ci_only` step or job is printed with its reason after every run.
+# //ci/preflight:preflight_test fails when a step has no entry here, when an
+# entry names a step that no longer exists, or when a local step uses a
+# `${{ }}` expression that [expressions] has no value for.
+
+# `${{ }}` values for the local steps: the pull_request event of a PR from
+# head into base. Anything else fails the run.
+[expressions]
+"github.event_name" = "pull_request"
+"github.event.pull_request.head.sha" = "{head}"
+"github.event.pull_request.base.sha" = "{base}"
+"github.event.pull_request.draft" = "{draft}"
+"contains(github.event.pull_request.labels.*.name, 'kind-smoke')" = "false"
+"github.event.merge_group.base_sha" = ""
+"github.event.before" = ""
+"runner.temp" = "{temp}"
+
+[runner]
+# What actions/checkout and setup-buildbuddy give a CI step, set locally.
+env = { RUNNER_TEMP = "{temp}", GITHUB_WORKSPACE = "{tree}", GITHUB_EVENT_NAME = "pull_request", GITHUB_SHA = "{merge}", BAZEL_REPOSITORY_CACHE = "{temp}/bazel-repository-cache" }
+# BuildBuddy keys stay in CI. Local Bazel uses the caller's own remote
+# configuration (.bazelrc.user), or none.
+drop_env = ["BB_RO_KEY", "BB_RW_KEY"]
+# Runner-temp entries kept between runs; everything else is deleted first.
+keep = ["bazel-repository-cache", "cargo-home"]
+
+# `uses:` steps that only move CI state; they never run locally.
+[uses]
+"actions/checkout@" = "the run checks out the merge in its own worktree instead"
+"./.github/actions/setup-buildbuddy" = "installs Bazel and its cache; locally bazelisk runs the .bazelversion Bazel through tools/ci/bazel.sh"
+"actions/cache" = "GitHub Actions cache"
+"actions/upload-artifact@" = "uploads CI artifacts"
+"actions/download-artifact@" = "downloads CI artifacts"
+
+[[step]]
+id = "pull-ci.yml/kind_paths/Decide whether this PR needs the Kind smoke"
+local = true
+
+[[step]]
+id = "pull-ci.yml/kind_paths/Name the trees this run tests"
+ci_only = "names the merge-queue reuse record"
+
+[[step]]
+id = "bazel-ci.yml/lint/Check Gazelle diff and Lefthook lint (Buildifier & shell syntax)"
+local = true
+
+[[step]]
+id = "bazel-ci.yml/lint/Check gofmt with the Bazel Go SDK"
+local = true
+
+[[step]]
+id = "bazel-ci.yml/lint/Run base-relative migration guards via Lefthook"
+local = true
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-format/Check Rust formatting, error policy, and generated env contract"
+local = true
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Run workspace Clippy, isolated-feature Clippy, Windows guest Clippy, and hermetic archcheck"
+local = true
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Name the Cargo registry cache"
+ci_only = "GitHub Actions cache key"
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Prepare the Cargo registry cache"
+ci_only = "GitHub Actions cache"
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Run sbx-mgr graph guards, release feature check, and Kind exclusion check"
+local = true
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Report the Cargo registry"
+ci_only = "GitHub Actions cache"
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Trim the Cargo registry for upload"
+ci_only = "GitHub Actions cache, main pushes only"
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Locate pinned Lefthook"
+local = true
+
+[[step]]
+id = "bazel-rust-static-ci.yml/rust-clippy/Run base-aware archcheck against comparison base"
+local = true
+
+[[step]]
+id = "bazel-dependency-vetting-ci.yml/dependency-vetting/Run cargo-deny and cargo-vet"
+local = true
+
+[[step]]
+id = "bazel-ci.yml/bazel/Build and test"
+local = true
+
+[[step]]
+id = "bazel-ci.yml/bazel/Run main-only tests"
+ci_only = "main pushes only"
+
+[[job]]
+id = "quarantine-ci.yml/inventory"
+ci_only = "inventory only; space-pull-ci does not depend on it"
+
+[[job]]
+id = "bazel-ci.yml/windows-guest"
+ci_only = "runs the Windows guest test binaries on a windows-2025 runner"
+
+[[job]]
+id = "bazel-ci.yml/bazel-diff-base-hashes"
+ci_only = "main pushes only"
+
+[[job]]
+id = "bazel-host-tests-ci.yml/diff-gate"
+ci_only = "selects the host lanes from Actions-cached main hashes; the host lanes are CI only"
+
+[[job]]
+id = "bazel-host-tests-ci.yml/privileged-btrfs-rust"
+ci_only = "needs root: sudo, btrfs, ext4 loop mounts and dm-crypt targets"
+
+[[job]]
+id = "bazel-guest-kernel-ci.yml/diff-gate"
+ci_only = "selects the guest kernel lane from Actions-cached main hashes"
+
+[[job]]
+id = "bazel-guest-kernel-ci.yml/guest-kernel"
+ci_only = "builds a guest kernel in Docker and boots it; needs Docker, KVM and up to 180 minutes"
+
+[[job]]
+id = "bazel-gateway-traffic-ci.yml/diff-gate"
+ci_only = "selects the gateway traffic lane from Actions-cached main hashes"
+
+[[job]]
+id = "bazel-gateway-traffic-ci.yml/gateway-traffic"
+ci_only = "needs root: network namespaces and nftables"
+
+[[job]]
+id = "kind-ci.yml/rust_artifacts"
+ci_only = "Kind smoke: Docker image build and GHCR"
+
+[[job]]
+id = "kind-ci.yml/rust_artifacts_publish"
+ci_only = "Kind smoke: publishes to GHCR"
+
+[[job]]
+id = "kind-ci.yml/rust_artifacts_started"
+ci_only = "Kind smoke: waits on another CI job"
+
+[[job]]
+id = "kind-ci.yml/smoke"
+ci_only = "Kind smoke: needs Docker, KVM and root on a large runner; the run prints whether this PR selects it"
+
+[[job]]
+id = "kind-ci.yml/direct_smoke"
+ci_only = "Kind smoke: needs Docker, KVM and root on a large runner"
+
+[[job]]
+id = "pull-ci.yml/space-pull-ci"
+ci_only = "combines the other jobs' results"
+
+[[job]]
+id = "merge-queue-ci.yml/reuse"
+ci_only = "merge queue only"
+
+[[job]]
+id = "merge-queue-ci.yml/space-pull-ci"
+ci_only = "merge queue only"
