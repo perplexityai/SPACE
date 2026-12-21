@@ -1293,27 +1293,6 @@ advisory ones `WARNING`.
   deleted file's stale entry, would be dropped and the job would pass. A
   required finding already on the base branch fails it too, as
   `tests/repository.rs` fails every pull request's tests then.
-- GitHub shows a step's first 10 warning annotations, and the report lists
-  findings rule by rule, not by pull request. So
-  [`order-archcheck-findings.sh`](../../../ci/scripts/order-archcheck-findings.sh)
-  hands the advisory run the pull request's own findings first, then the rest.
-  First come all `no_new_entries` and `no_raised_caps` findings: they compare
-  with the base's copy by table and key, so they include the entries of a
-  renamed or split pattern table even though those lines are unchanged.
-  `crate_names.policy_changed` and `layers.policy_changed` findings, which
-  compare with the base's `ARCHITECTURE.toml`, come with them, although the
-  report lists them last.
-  Then come findings in the files the pull request changes (old or new name),
-  and stale entries in the baseline for files it changes, such as files it
-  deletes, or, in `[crate_names]`, for a crate whose `Cargo.toml` it changes,
-  at the entry's member path. Each group keeps report order. With `file`, this
-  changes nothing that is shown. Required findings are annotated from the
-  report as it is, in their own run, in every file. The step logs how many own
-  advisory findings reviewdog will show under the step's filter mode (with
-  `file`, none in a file renamed without edits); with more than 10, it says in
-  the step summary that at most 10 are annotated. Annotations are not the full
-  inventory: every finding is in the step's log and its rdjson output, or run
-  `cargo arch`.
 
 A required finding, such as a new catch-all crate's on its own `Cargo.toml`,
 is annotated wherever it is, and its `ERROR` fails the job, including for a

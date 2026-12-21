@@ -47,7 +47,7 @@ GitHub's Rust tests job runs that inventory in two containers on one runner,
 from one build. `run-rust-checks.sh tests-unprivileged` runs as the CI image's
 `space-ci` user (the runner user's uid) with `--cap-drop=ALL`,
 `no-new-privileges`, no host network and no Docker socket, on a bridge network
-where the runner started Postgres and Redis (`ci/scripts/ci-test-services.sh`);
+where the runner started Postgres and Redis;
 the nextest setup scripts take those servers' addresses from
 `SPACE_NEXTEST_POSTGRES_ADDRESS` and `SPACE_NEXTEST_REDIS_ADDRESS` instead of
 starting their own. It builds everything, checks the `privileged` group in

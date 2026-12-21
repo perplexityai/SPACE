@@ -53,9 +53,9 @@ publish_postgres() {
     printf 'SPACE_TEST_POSTGRES_ADMIN_URL=%s\n' "${admin_database_url}" >>"${NEXTEST_ENV}"
 }
 
-# The caller already runs a server for this nextest run, as GitHub CI's
-# unprivileged Rust job does (ci/scripts/ci-test-services.sh): there is no
-# Docker daemon to start one, and the caller removes it. A bare server is
+# The caller already runs a server for this nextest run and names it in
+# SPACE_NEXTEST_POSTGRES_ADDRESS: there is no Docker daemon to start one, and
+# the caller removes it. A bare server is
 # never that one, which other tests share.
 if [ "${bare}" = false ] && [ -n "${SPACE_NEXTEST_POSTGRES_ADDRESS:-}" ]; then
     publish_postgres "postgres://postgres@${SPACE_NEXTEST_POSTGRES_ADDRESS}/postgres?sslmode=disable"
