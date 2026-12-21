@@ -1795,6 +1795,32 @@ higher backlog until its samples age out, so filter to the current leader
 where possible. Use the `total` gauges rather than summing the tagged ones
 for the same reason.
 
+## Public operations retention
+
+The cluster controller's elected leader runs public-operation retention every
+five minutes. A run first deletes finished operations past their retention,
+with the idempotency records that name them, and expired idempotency records,
+in batches that each commit on their own. It then scrubs the sensitive payload
+paths that operation owners register (federated service grants) from finished
+operations. Each scrub rule runs in a transaction of its own under a
+`statement_timeout` shorter than the role's, so a slow scrub neither rolls back
+the deletes nor stops the other rules. A scrub that times out or fails changes
+nothing; its rows still carry the path and the next run scrubs them. Only
+failed deletes fail a run. Each run emits:
+
+| Metric | Tags | Value |
+| --- | --- | --- |
+| `operations.retention.runs` | `outcome` (`ok`, `failed`) | One per run |
+| `operations.retention.deleted` | `table` (`operations`, `idempotency_records`) | Rows the run deleted, zeros included |
+| `operations.retention.duration_ms` | `outcome` | How long the run took, scrubs included |
+| `operations.retention.scrub_batches` | `kind`, `outcome` (`ok`, `timeout`, `error`) | One per scrub statement |
+| `operations.retention.scrubbed` | `kind` | Operations those statements scrubbed, zeros included |
+
+Because `deleted` is emitted as zero on runs that delete nothing, a series
+summing to zero while `runs` reports means retention runs but prunes nothing,
+while a missing series means no runs. A scrub that times out or fails also logs
+at `warn`, as does a failed run.
+
 ## Public operations duration
 
 Every process that terminalizes a public operation (the cluster-controller
