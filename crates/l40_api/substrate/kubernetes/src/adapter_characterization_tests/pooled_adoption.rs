@@ -42,7 +42,6 @@ async fn started_pool_claim_uses_applied_receipt_from_readiness_when_wake_has_no
             applied_vcpu: Some(2),
             applied_memory_mib: None,
             memory_mib: None,
-            applied_limits: true,
         }),
     };
     let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
@@ -81,7 +80,6 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
         applied_vcpu: Some(1),
         applied_memory_mib: Some(3968),
         memory_mib: Some(3968),
-        applied_limits: true,
     });
     *ack = response.encode_to_vec().into();
     let worker = start_scripted_worker(ScriptedWorkerConfig::new(

@@ -42,7 +42,6 @@ fn capture_applied_receipt(
             applied_vcpu: Some(2),
             applied_memory_mib: Some(1024),
             memory_mib: Some(1024),
-            applied_limits: true,
         })
         .unwrap();
     let layer = CapturedEventsLayer::new().with_event_filter(move |fields| {
@@ -60,7 +59,6 @@ fn assert_applied_receipt(events: pplx_space_observability::test_capture::Captur
     use pplx_space_observability::test_capture::field_value;
     let events = events.events();
     assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(field_value(&events[0], "applied_limits"), Some("true"));
     assert_eq!(field_value(&events[0], "applied_vcpu"), Some("2"));
     assert_eq!(field_value(&events[0], "applied_memory_mib"), Some("1024"));
 }

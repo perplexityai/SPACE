@@ -124,7 +124,6 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     assert_eq!(legacy.applied_vcpu, None);
     assert_eq!(legacy.memory_mib, Some(3968));
     assert_eq!(legacy.applied_memory_mib, None);
-    assert!(!legacy.applied_limits);
     std::fs::write(path.join("memory.max"), (4096_u64 << 20).to_string()).unwrap();
     std::fs::write(path.join("cpu.max"), "100000 100000\n").unwrap();
     let resumed = read().unwrap();
@@ -132,7 +131,6 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     assert_eq!(resumed.applied_vcpu, Some(1));
     assert_eq!(resumed.memory_mib, Some(3968));
     assert_eq!(resumed.applied_memory_mib, Some(3968));
-    assert!(resumed.applied_limits);
     assert_eq!(
         recorded_effective_shape_in(root.path(), &id, None, None),
         effective_shape(None, None, Some(1), None)

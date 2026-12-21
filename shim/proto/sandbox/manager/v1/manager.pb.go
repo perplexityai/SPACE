@@ -14064,8 +14064,7 @@ type SandboxEffectiveShape struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Vcpu      *uint32                `protobuf:"varint,1,opt,name=vcpu,proto3,oneof" json:"vcpu,omitempty"`                            // Guest topology, including captured vCPUs on restore
 	MemoryMib *uint32                `protobuf:"varint,2,opt,name=memory_mib,json=memoryMib,proto3,oneof" json:"memory_mib,omitempty"` // Guest RAM in MiB, not the VM cgroup limit
-	// Certifies only the applied fields, never the guest shape in fields 1 and 2.
-	AppliedLimits    bool    `protobuf:"varint,4,opt,name=applied_limits,json=appliedLimits,proto3" json:"applied_limits,omitempty"`
+	// Each applied dimension is verified independently. Absence means unknown.
 	AppliedVcpu      *uint32 `protobuf:"varint,5,opt,name=applied_vcpu,json=appliedVcpu,proto3,oneof" json:"applied_vcpu,omitempty"`                  // Live CPU quota, not the launch reservation
 	AppliedMemoryMib *uint32 `protobuf:"varint,6,opt,name=applied_memory_mib,json=appliedMemoryMib,proto3,oneof" json:"applied_memory_mib,omitempty"` // Verified guest allocation excluding host headroom
 	unknownFields    protoimpl.UnknownFields
@@ -14114,13 +14113,6 @@ func (x *SandboxEffectiveShape) GetMemoryMib() uint32 {
 		return *x.MemoryMib
 	}
 	return 0
-}
-
-func (x *SandboxEffectiveShape) GetAppliedLimits() bool {
-	if x != nil {
-		return x.AppliedLimits
-	}
-	return false
 }
 
 func (x *SandboxEffectiveShape) GetAppliedVcpu() uint32 {
@@ -15412,18 +15404,17 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\btemplate\x18\x02 \x01(\tR\btemplate\"n\n" +
 	"\x14PromoteSuspendUpload\x12*\n" +
 	"\x11local_artifact_id\x18\x01 \x01(\tR\x0flocalArtifactId\x12*\n" +
-	"\x11backup_attempt_id\x18\x02 \x01(\tR\x0fbackupAttemptId\"\xa6\x02\n" +
+	"\x11backup_attempt_id\x18\x02 \x01(\tR\x0fbackupAttemptId\"\x95\x02\n" +
 	"\x15SandboxEffectiveShape\x12\x17\n" +
 	"\x04vcpu\x18\x01 \x01(\rH\x00R\x04vcpu\x88\x01\x01\x12\"\n" +
 	"\n" +
-	"memory_mib\x18\x02 \x01(\rH\x01R\tmemoryMib\x88\x01\x01\x12%\n" +
-	"\x0eapplied_limits\x18\x04 \x01(\bR\rappliedLimits\x12&\n" +
+	"memory_mib\x18\x02 \x01(\rH\x01R\tmemoryMib\x88\x01\x01\x12&\n" +
 	"\fapplied_vcpu\x18\x05 \x01(\rH\x02R\vappliedVcpu\x88\x01\x01\x121\n" +
 	"\x12applied_memory_mib\x18\x06 \x01(\rH\x03R\x10appliedMemoryMib\x88\x01\x01B\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\x0f\n" +
 	"\r_applied_vcpuB\x15\n" +
-	"\x13_applied_memory_mibJ\x04\b\x03\x10\x04R\bdisk_mib*\x9f\x02\n" +
+	"\x13_applied_memory_mibJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\bdisk_mibR\x0eapplied_limits*\x9f\x02\n" +
 	"\x19GuestUpdateOperationPhase\x12,\n" +
 	"(GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED\x10\x00\x12(\n" +
 	"$GUEST_UPDATE_OPERATION_PHASE_PENDING\x10\x01\x12'\n" +

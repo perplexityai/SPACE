@@ -47,9 +47,10 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
     };
     assert_eq!(read(None), None);
     // Legacy ResumeResponse: 8 guest CPUs, 4096 MiB RAM and 10240 MiB disk.
-    // The old disk varint must never certify the guest topology as a live quota.
+    // Neither a legacy disk size nor a retired marker proves an applied limit.
     let legacy =
-        ResumeResponse::decode(&[0x12, 8, 8, 8, 16, 0x80, 0x20, 24, 0x80, 0x50][..]).unwrap();
+        ResumeResponse::decode(&[0x12, 10, 8, 8, 16, 0x80, 0x20, 24, 0x80, 0x50, 32, 1][..])
+            .unwrap();
     assert_eq!(
         EffectiveSandboxShape::from_proto(legacy.effective_shape),
         None
@@ -59,10 +60,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
         applied_vcpu: None,
         applied_memory_mib: None,
         memory_mib: Some(8192),
-        applied_limits: false,
     };
-    assert_eq!(read(Some(shape)), None);
-    shape.applied_limits = true;
     assert_eq!(read(Some(shape)), None);
     shape.applied_memory_mib = Some(8192);
     assert_eq!(read(Some(shape)).unwrap().vcpu, None);
@@ -75,7 +73,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
         })
     );
     shape.applied_vcpu = Some(2);
-    shape.applied_memory_mib = None;
+    shape.applied_memory_mib = Some(0);
     assert_eq!(
         read(Some(shape)),
         Some(EffectiveSandboxShape {

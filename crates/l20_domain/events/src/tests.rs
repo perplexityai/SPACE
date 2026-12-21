@@ -458,10 +458,6 @@ fn only_observed_dimensions_mark_lifecycle_events_as_applied() {
                 .find(|(key, _)| key == name)
                 .map(|(_, v)| v.as_str())
         };
-        assert_eq!(
-            value("applied_limits"),
-            (cpu.is_some() || memory.is_some()).then_some("true")
-        );
         assert_eq!(value("effective_vcpu"), Some("\"8\""));
         assert_eq!(value("effective_memory_mib"), Some("\"512\""));
         assert_eq!(value("applied_vcpu"), cpu.map(|_| "\"2\""));

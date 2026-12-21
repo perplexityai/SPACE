@@ -69,8 +69,7 @@ pub struct SandboxEventDetails {
     pub vcpu: Option<String>,
     pub memory_mib: Option<String>,
     pub disk_mib: Option<String>,
-    /// True only for observed limits, not legacy guest topology.
-    pub applied_limits: Option<bool>,
+    /// Verified live quota and guest allocation, independently optional.
     pub applied_vcpu: Option<String>,
     pub applied_memory_mib: Option<String>,
     /// Guest CPU topology, not the cgroup quota.
@@ -353,9 +352,8 @@ impl SandboxEventDetails {
 
     /// Only pass locally observed limits or a verified node receipt.
     pub fn applied_shape(mut self, vcpu: Option<u32>, memory_mib: Option<u32>) -> Self {
-        self.applied_vcpu = vcpu.map(|v| v.to_string());
-        self.applied_memory_mib = memory_mib.map(|v| v.to_string());
-        self.applied_limits = (vcpu.is_some() || memory_mib.is_some()).then_some(true);
+        self.applied_vcpu = vcpu.filter(|v| *v > 0).map(|v| v.to_string());
+        self.applied_memory_mib = memory_mib.filter(|v| *v > 0).map(|v| v.to_string());
         self
     }
 

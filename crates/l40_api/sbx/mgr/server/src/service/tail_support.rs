@@ -141,13 +141,15 @@ pub(super) fn effective_shape(
     let applied_vcpu = applied_vcpu.filter(|count| *count > 0);
     let memory_mib = memory_mib.filter(|mib| *mib > 0);
     let applied_memory_mib = applied_memory_mib.filter(|mib| *mib > 0);
-    let applied_limits = applied_vcpu.is_some() || applied_memory_mib.is_some();
-    (vcpu.is_some() || memory_mib.is_some() || applied_limits).then_some(SandboxEffectiveShape {
+    (vcpu.is_some()
+        || memory_mib.is_some()
+        || applied_vcpu.is_some()
+        || applied_memory_mib.is_some())
+    .then_some(SandboxEffectiveShape {
         vcpu,
         applied_vcpu,
         applied_memory_mib,
         memory_mib,
-        applied_limits,
     })
 }
 

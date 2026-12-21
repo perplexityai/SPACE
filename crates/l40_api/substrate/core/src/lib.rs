@@ -215,7 +215,7 @@ impl EffectiveSandboxShape {
     pub fn from_proto(
         shape: Option<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>,
     ) -> Option<Self> {
-        let shape = shape.filter(|s| s.applied_limits)?;
+        let shape = shape?;
         let vcpu = shape.applied_vcpu.filter(|v| *v > 0);
         let memory_mib = shape.applied_memory_mib.filter(|v| *v > 0);
         (vcpu.is_some() || memory_mib.is_some()).then_some(Self { vcpu, memory_mib })

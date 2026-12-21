@@ -113,12 +113,11 @@ context. Keep event names domain-level: prefer `pause_requested` or
   local artifact ID, metadata SHA, storage URI presence, restore codec, and
   rootfs/kernel versions. Do not include the exact storage URI because endpoint
   query parameters can contain credentials.
-- On activation events, require `applied_limits = true` before interpreting
-  `applied_vcpu` as live CPU quota or `applied_memory_mib` as capped guest
-  memory excluding host overhead. The existing `effective_vcpu` and
-  `effective_memory_mib` describe guest shape, never proof of applied limits.
-  The marker covers only present applied dimensions;
-  missing values are unknown, not zero or the requested size.
+- On activation events, `applied_vcpu` is the live CPU quota and
+  `applied_memory_mib` is capped guest memory excluding host overhead.
+  Each is verified independently. Missing values are unknown. Never use
+  requested sizes or guest shape (`effective_vcpu`, `effective_memory_mib`)
+  as a fallback.
 - For runtime and guest readiness events, include boot type, runtime PID,
   guest CID/IP/gateway, network slot, readiness elapsed time, guest uptime,
   guest `spaced_version`, and timeout/error details when available. For

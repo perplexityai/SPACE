@@ -200,9 +200,10 @@ so a temporary reduction does not permanently prevent raising the quota again.
 Activation receipts distinguish applied limits from requested sizes and
 snapshot topology. The node reports whole vCPUs from the VM's `cpu.max` and
 guest MiB without host headroom. A memory-limit increase changes the guest's
-allocation ceiling, not the VM's physical RAM. A missing field, an older
-receipt without `applied_limits`, or pod readiness alone cannot establish a
-rate. Each fork target reports its own allocation on create; the source's
+allocation ceiling, not the VM's physical RAM. Only `applied_vcpu` and
+`applied_memory_mib` establish the corresponding limits. Missing dimensions
+remain unknown, even when a legacy receipt reports guest shape or the pod
+is ready. Each fork target reports its own allocation on create; the source's
 fork completion is not a new activation. On resume or reattach, a live
 ceiling above the recorded guest size plus fixed headroom could reflect
 scaled overhead or a resize. Without evidence to distinguish them, memory

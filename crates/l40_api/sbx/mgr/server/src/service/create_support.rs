@@ -291,7 +291,7 @@ pub(super) fn emit_runtime_activated_event(event: RuntimeActivatedEvent<'_>) {
         details = details.vcpu(vcpu.to_string());
     }
     details = details.effective_shape(event.guest_vcpu, event.guest_memory_mib);
-    if let Some(shape) = event.applied.filter(|shape| shape.applied_limits) {
+    if let Some(shape) = event.applied {
         details = details.applied_shape(shape.applied_vcpu, shape.applied_memory_mib);
     }
     if let Some(execution_generation) = event.execution_generation {

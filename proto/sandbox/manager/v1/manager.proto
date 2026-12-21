@@ -2405,11 +2405,12 @@ message PromoteSuspendUpload {
 message SandboxEffectiveShape {
   optional uint32 vcpu = 1; // Guest topology, including captured vCPUs on restore
   optional uint32 memory_mib = 2; // Guest RAM in MiB, not the VM cgroup limit
-  // A prior shape used this varint for disk MiB. Nonzero sizes decode as true.
+  // Never reinterpret legacy disk sizes or the former aggregate marker.
   reserved 3;
   reserved "disk_mib";
-  // Certifies only the applied fields, never the guest shape in fields 1 and 2.
-  bool applied_limits = 4;
+  reserved 4;
+  reserved "applied_limits";
+  // Each applied dimension is verified independently. Absence means unknown.
   optional uint32 applied_vcpu = 5; // Live CPU quota, not the launch reservation
   optional uint32 applied_memory_mib = 6; // Verified guest allocation excluding host headroom
 }
