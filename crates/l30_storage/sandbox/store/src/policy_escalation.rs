@@ -46,15 +46,34 @@ struct DuePolicyEscalationRow {
 /// `next_policy_escalation_expires_at <= now` inside one transaction.
 ///
 /// Uses `FOR UPDATE SKIP LOCKED` so concurrent or overlapping ticks never
-/// double-process the same row. Callers should enqueue node reconciliation
-/// triggers for returned rows with `active_node_id.is_some()`.
+/// double-process the same row. Callers that need to enqueue node reconcile
+/// refs and triggers atomically with the revocation should call
+/// [`sweep_expired_escalations_tx`] inside their own transaction.
 pub async fn sweep_expired_escalations(
     db: &Db,
     now: OffsetDateTime,
     limit: i64,
 ) -> Result<Vec<RevokedPolicyEscalation>, SandboxStoreError> {
     let mut tx = db.begin().await?;
+    let revoked = sweep_expired_escalations_tx(&mut tx, now, limit).await?;
+    tx.commit().await?;
+    Ok(revoked)
+}
 
+/// Transactional variant of [`sweep_expired_escalations`] so callers can
+/// enqueue per-sandbox reconcile refs and node triggers in the same
+/// transaction as the revocation.
+///
+/// The caller must pass its open transaction: a `Tx`, or a driver
+/// transaction's connection as `&mut *tx`.
+pub async fn sweep_expired_escalations_tx<C>(
+    tx: &mut C,
+    now: OffsetDateTime,
+    limit: i64,
+) -> Result<Vec<RevokedPolicyEscalation>, SandboxStoreError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
     let due_rows = sqlx::query_as::<_, DuePolicyEscalationRow>(sql!(
         "SELECT id AS sandbox_id,
                 active_node_id,
@@ -68,11 +87,10 @@ pub async fn sweep_expired_escalations(
     ))
     .bind(now)
     .bind(limit)
-    .fetch_all((&mut tx).into_sqlx())
+    .fetch_all((&mut *tx).into_sqlx())
     .await?;
 
     if due_rows.is_empty() {
-        tx.commit().await?;
         return Ok(Vec::new());
     }
 
@@ -98,7 +116,7 @@ pub async fn sweep_expired_escalations(
             .bind(row.sandbox_id)
             .bind(guest_config_override.as_ref().map(Json))
             .bind(next_expiry)
-            .execute((&mut tx).into_sqlx())
+            .execute((&mut *tx).into_sqlx())
             .await?;
 
             revoked.push(RevokedPolicyEscalation {
@@ -115,11 +133,10 @@ pub async fn sweep_expired_escalations(
             ))
             .bind(row.sandbox_id)
             .bind(next_expiry)
-            .execute((&mut tx).into_sqlx())
+            .execute((&mut *tx).into_sqlx())
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(revoked)
 }
