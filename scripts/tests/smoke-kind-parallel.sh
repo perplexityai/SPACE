@@ -56,7 +56,8 @@
 # SPACE_SMOKE_TIERS (default routine), SPACE_SMOKE_INCLUDE_SCENARIOS,
 # SPACE_SMOKE_RUN_SCENARIOS (what --scenario and --repeat set),
 # SPACE_SMOKE_SUBSTRATE, SPACE_SMOKE_KNOWN_FAILURES, SPACE_KIND_TELEMETRY_MODE
-# (default otel) and SPACE_CI_IMAGE_MIRROR pass through to every bench. SPACE_KIND_BENCH_ROOT
+# (default otel), SPACE_CI_IMAGE_MIRROR and SPACE_KIND_NODE_IMAGE_REPOSITORY pass
+# through to every bench. SPACE_KIND_BENCH_ROOT
 # (default ~/.space-benches) holds the benches' Docker data. SPACE_KIND_REGISTRY_MIRROR
 # and SPACE_KIND_RUST_DIGESTS_FILE let the host's Rust step reuse main's image by
 # digest through a pull-through mirror of ghcr.io (rust-artifact-handoff.py reuse).
@@ -748,8 +749,8 @@ base_image_dockerfiles() {
 # the cluster config names, and the build bases.
 shared_images() {
   local node base listed dockerfiles=() images=()
-  # A bench renders its config without the host's node image override
-  # (bench_env does not pass it), so hand over the image the bench will name.
+  # Hand over the image a bench will name: bench_env passes the repository
+  # override to the benches, but not a whole-image override.
   node="$(env -u SPACE_KIND_NODE_IMAGE \
     bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure)" || return 1
   base="$(bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" cluster-base)" || return 1
@@ -877,7 +878,7 @@ bench_env() {
     # The lanes' settings (README: release build, Direct substrate) too.
     for name in SPACE_CI_IMAGE_MIRROR \
         SPACE_KIND_RUST_BUILD SPACE_CONSOLE_PASSWORD SPACE_KIND_STORAGE_CREDENTIALS \
-        SPACE_SMOKE_KNOWN_FAILURES; do
+        SPACE_SMOKE_KNOWN_FAILURES SPACE_KIND_NODE_IMAGE_REPOSITORY; do
       [[ -n "${!name:-}" ]] && printf '%s=%s\n' "$name" "${!name}"
     done
     handoff_env
