@@ -615,13 +615,12 @@ impl KubernetesSubstrate {
                         break Ok(Ok((pod_ip, *binding)));
                     }
                     Ok(Ok(OwnedCreatePodProxyOutcome::KueueAdmissionTimedOut(kueue_timeout))) => {
-                        cancel_guard.mark_cause(CancelCause::KueueCleanupPreserveTracking);
                         let cleanup_budget = self.budgets.kueue_cleanup;
                         let cleanup_deadline = *kueue_cleanup_deadline
                             .get_or_insert_with(|| Instant::now() + cleanup_budget);
                         let resolution = match tokio::time::timeout_at(
                             cleanup_deadline,
-                            self.cleanup_kueue_admission_timed_out_create(
+                            self.cleanup_kueue_admission_timed_out_create_with_hook(
                                 KueueTimeoutCleanupTarget {
                                     sandbox_id,
                                     pod_name: &pod_name,
@@ -631,6 +630,10 @@ impl KubernetesSubstrate {
                                 },
                                 &kueue_timeout,
                                 cleanup_deadline,
+                                || {
+                                    cancel_guard
+                                        .mark_cause(CancelCause::KueueCleanupPreserveTracking);
+                                },
                             ),
                         )
                         .await
@@ -1202,11 +1205,28 @@ impl KubernetesSubstrate {
     ///   sees `ExecutionChanged`, return `Failed` (leaving any unretired
     ///   `creating` row for the orphan reconciler to finalize once the store
     ///   recovers).
+    #[cfg(test)]
     pub(crate) async fn cleanup_kueue_admission_timed_out_create(
         &self,
         target: KueueTimeoutCleanupTarget<'_>,
         kueue_timeout: &KueueAdmissionTimeout,
         cleanup_deadline: Instant,
+    ) -> KueueTimeoutResolution {
+        self.cleanup_kueue_admission_timed_out_create_with_hook(
+            target,
+            kueue_timeout,
+            cleanup_deadline,
+            || {},
+        )
+        .await
+    }
+
+    async fn cleanup_kueue_admission_timed_out_create_with_hook(
+        &self,
+        target: KueueTimeoutCleanupTarget<'_>,
+        kueue_timeout: &KueueAdmissionTimeout,
+        cleanup_deadline: Instant,
+        on_before_delete: impl FnOnce(),
     ) -> KueueTimeoutResolution {
         let KueueTimeoutCleanupTarget {
             sandbox_id,
@@ -1223,10 +1243,11 @@ impl KubernetesSubstrate {
             });
         };
 
-        // Verify in Postgres that this attempt is still authorized to tear
-        // down the execution (attempt matches with a live lease, lifecycle is
-        // not protected) BEFORE sending the Kubernetes DELETE so a protected
-        // or successor-owned execution's pod is never removed.
+        // Start the lease clock before querying Postgres so query latency is
+        // counted against the remaining activation lease, and verify that this
+        // attempt is still authorized to tear down the execution BEFORE sending
+        // the Kubernetes DELETE.
+        let auth_started_at = Instant::now();
         let lease_remaining = match self
             .store
             .created_pod_cleanup_authorized(
@@ -1268,10 +1289,28 @@ impl KubernetesSubstrate {
             }
         };
 
-        let cleanup_deadline = cleanup_deadline.min(Instant::now() + lease_remaining);
+        let cleanup_deadline = cleanup_deadline.min(auth_started_at + lease_remaining);
+        if Instant::now() >= cleanup_deadline {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name,
+                generation,
+                "cleanup deadline or activation lease elapsed before Kueue admission timeout DELETE; \
+                 leaving pod and execution untouched"
+            );
+            return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                message: format!(
+                    "sandbox pod {pod_name} remained Kueue scheduling-gated after {:?}, \
+                     but cleanup authorization deadline elapsed before DELETE",
+                    kueue_timeout.timeout
+                ),
+            });
+        }
 
         let (initial_state, stale_uid_before_delete) =
             self.initial_pod_delete_state(pod_name, Some(kueue_timeout.pod_uid.as_str()));
+
+        on_before_delete();
 
         let delete_outcome = match tokio::time::timeout_at(
             cleanup_deadline,

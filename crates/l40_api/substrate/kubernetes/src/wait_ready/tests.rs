@@ -1365,11 +1365,100 @@ async fn cleanup_kueue_admission_timed_out_create_retirement_failure_after_delet
         "unmatched attempt must leave execution active"
     );
 
-    // Case 2: fresh execution + store error (closed pool) after fenced delete -> must issue one fenced DELETE and return Failed.
+    // Case 2: authorized attempt succeeds DELETE and confirms pod absence, then
+    // the store fails during retirement -> must issue exactly one fenced DELETE
+    // and return Finished(Failed), never GpuCapacityUnavailable.
+    let sandbox_id_retire = SandboxId::new();
+    let (pod_name_retire, pod_uid_retire) = (
+        "space-sbx-kueue-retire-after-del-g1",
+        "kueue-retire-after-del-uid",
+    );
+    let (attempt_id_retire, updated_at_retire) = setup_claimed_k8s_create_execution(
+        &db.pool,
+        sandbox_id_retire,
+        pod_name_retire,
+        pod_uid_retire,
+    )
+    .await?;
+    let gated_pod_retire =
+        kueue_gated_pending_pod(pod_name_retire, pod_uid_retire, sandbox_id_retire);
+    let gated_pod_retire_delete = gated_pod_retire.clone();
+    let gated_pod_retire_reply = gated_pod_retire.clone();
+    let expected_path_retire = pod_path(pod_name_retire);
+    let (delete_seen_tx, delete_seen_rx) = tokio::sync::oneshot::channel::<()>();
+    let delete_seen_tx = Arc::new(Mutex::new(Some(delete_seen_tx)));
+    let pool_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pool_closed_h = Arc::clone(&pool_closed);
+    let (client_retire, log_retire) = scripted_kube_client(move |req| {
+        if req.method == Method::DELETE && req.path == expected_path_retire {
+            if let Some(tx) = delete_seen_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            return pod_reply(&gated_pod_retire_reply);
+        }
+        if req.method == Method::GET && req.path == expected_path_retire {
+            if pool_closed_h.load(Ordering::SeqCst) {
+                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+            }
+            return pod_reply(&gated_pod_retire_reply);
+        }
+        kube_status(StatusCode::BAD_REQUEST, "BadRequest")
+    });
+    let (substrate_retire, writer_retire, events_tx_retire) =
+        build_reflector_substrate(db.pool.clone(), client_retire, None);
+    writer_retire
+        .lock()
+        .unwrap()
+        .apply_watcher_event(&Event::Apply(gated_pod_retire.into()));
+    let timeout_retire = KueueAdmissionTimeout {
+        pod_uid: PodUid::parse(pod_uid_retire)?,
+        resource_version: PodResourceVersion::parse(KUEUE_GATED_RV)?,
+        timeout: Duration::from_millis(80),
+    };
+
+    let (res_retire_err, ()) = tokio::join!(
+        substrate_retire.cleanup_kueue_admission_timed_out_create(
+            KueueTimeoutCleanupTarget {
+                sandbox_id: sandbox_id_retire,
+                pod_name: pod_name_retire,
+                generation: 1,
+                activation_attempt_id: attempt_id_retire,
+                execution_updated_at: updated_at_retire,
+            },
+            &timeout_retire,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ),
+        async {
+            let _ = delete_seen_rx.await;
+            db.pool.close().await;
+            pool_closed.store(true, Ordering::SeqCst);
+            writer_retire
+                .lock()
+                .unwrap()
+                .apply_watcher_event(&Event::Delete(gated_pod_retire_delete.into()));
+            let _ = events_tx_retire.send(PodEventSignal::Pod(pod_name_retire.to_owned()));
+        }
+    );
+    let deletes_case2_retire = requests_matching(&log_retire, &Method::DELETE);
+    assert_eq!(
+        deletes_case2_retire.len(),
+        1,
+        "post-DELETE retirement failure must have issued exactly one fenced DELETE, got {}",
+        deletes_case2_retire.len()
+    );
+    assert!(
+        matches!(
+            res_retire_err,
+            KueueTimeoutResolution::Finished(SubstrateError::Failed { .. })
+        ),
+        "store failure during retirement after accepted DELETE must return Finished(Failed), got {res_retire_err:?}"
+    );
+
+    // Case 3: closed pool during pre-DELETE authorization check -> must not issue DELETE and return TransientAuthCheckFailure.
     let sandbox_id_2 = SandboxId::new();
     let (pod_name_2, pod_uid_2) = ("space-sbx-kueue-retire-err-g1", "kueue-retire-err-uid");
-    let (attempt_id_2, updated_at_2) =
-        setup_claimed_k8s_create_execution(&db.pool, sandbox_id_2, pod_name_2, pod_uid_2).await?;
+    let attempt_id_2 = SandboxActivationAttemptId::new();
+    let updated_at_2 = updated_at;
     let gated_pod_2 = kueue_gated_pending_pod(pod_name_2, pod_uid_2, sandbox_id_2);
     let expected_path_2 = pod_path(pod_name_2);
     let (client_2, log_2) = scripted_kube_client(move |req| {
@@ -1386,7 +1475,6 @@ async fn cleanup_kueue_admission_timed_out_create_retirement_failure_after_delet
         timeout: Duration::from_millis(80),
     };
 
-    db.pool.close().await;
     let res_store = substrate_2
         .cleanup_kueue_admission_timed_out_create(
             KueueTimeoutCleanupTarget {
@@ -1400,11 +1488,11 @@ async fn cleanup_kueue_admission_timed_out_create_retirement_failure_after_delet
             tokio::time::Instant::now() + Duration::from_secs(10),
         )
         .await;
-    let deletes_case2 = requests_matching(&log_2, &Method::DELETE);
+    let deletes_case3 = requests_matching(&log_2, &Method::DELETE);
     assert!(
-        deletes_case2.is_empty(),
+        deletes_case3.is_empty(),
         "closed-pool pre-DELETE authorization failure must not issue DELETE, got {} DELETEs",
-        deletes_case2.len()
+        deletes_case3.len()
     );
     assert!(
         matches!(res_store, KueueTimeoutResolution::TransientAuthCheckFailure),
