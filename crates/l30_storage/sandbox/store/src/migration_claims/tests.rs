@@ -29,6 +29,9 @@ use super::{
     EnrollOutcome as EnOut, MigrationClaim as Claim, MigrationClaimError as E,
     OperationAdmission as Adm, SourceLifecycle as SrcLc, SourceSuspendOwnership as Own, *,
 };
+use crate::action_stamp::{
+    ActionStamp as ASt, StartSubstrate as Sub, stamp_action_lifecycle, stamp_started_after_start,
+};
 use crate::ingest::{
     PublishedExecutionIdentity, PublishedSuspendArtifact, SuspendedFinalizationCandidate,
     converge_published_restoring_to_started, finalize_suspended,
@@ -43,6 +46,22 @@ use crate::{
 macro_rules! is { ($v:expr => $($p:tt)+) => { match &$v { $($p)+ => {} o => panic!("{o:?}") } }; }
 macro_rules! exec_sql { ($p:expr, $q:expr $(; $($a:expr),+)?) => { sqlx::query(AssertSqlSafe($q))$($(.bind($a))+)? .execute($p).await?; }; }
 macro_rules! fx_or_skip { ($($n:expr)?) => { match Fx::open(0 $(+ $n)?).await? { Some(fx) => fx, None => return Ok(()) } }; }
+macro_rules! fail_snap { ($p:expr, $id:expr) => { exec_sql!($p, "UPDATE snapshots SET state='failed' WHERE id=$1"; $id) }; }
+macro_rules! snap_for {
+    ($fx:expr, $c:expr, $ts:expr, $ms:expr) => {
+        $fx.snap(Snap::for_claim($c, $ts + TimeDuration::milliseconds($ms)))
+            .await?
+    };
+}
+macro_rules! lock_proj {
+    ($db:expr, $id:expr) => {
+        ro_tx!($db, |tx| ready_suspend_projection::lock_candidates(
+            &mut tx, $id
+        )
+        .await?)
+        .len()
+    };
+}
 macro_rules! run_tx {
     ($db:expr, |$tx:ident| $b:expr) => {{
         let mut $tx = $db.begin().await?;
@@ -122,17 +141,18 @@ impl Snap {
         self
     }
     async fn insert(self, tx: &mut Tx<'_>) -> TestResult<(SnapId, ArtId)> {
-        let (snap, art) = (SnapId::new(), self.art.unwrap_or_default());
-        let (orig, name) = if self.manual {
-            ("snapshot", Some("manual"))
-        } else {
-            ("suspend", None)
-        };
+        let ((snap, art), (orig, name)) = (
+            (SnapId::new(), self.art.unwrap_or_default()),
+            if self.manual {
+                ("snapshot", Some("manual"))
+            } else {
+                ("suspend", None)
+            },
+        );
         let q = "INSERT INTO snapshots (id,sandbox_id,org_id,type,state,timestamp,source_node_id,local_artifact_id,artifact_kind,artifact_origin,artifact_snapshot_name,generation,migration_claim_nonce) VALUES ($1,$2,$3,'full',$4,$5,$6,$7,'full',$8,$9,$10,$11)";
         exec_sql!(tx.into_sqlx(), q; snap, self.sbx, SEED_ORG_ID, self.state, self.ts, self.node, art, orig, name, self.g, self.nonce);
         if let Some(orphaned) = self.storage {
-            let ql = "INSERT INTO snapshot_storage_locations (snapshot_id,org_id,storage_connection_string,orphaned_at) VALUES ($1,$2,$3,$4)";
-            exec_sql!(tx.into_sqlx(), ql; snap, SEED_ORG_ID, format!("s3://test-bucket/{snap}"), orphaned.then(Ts::now_utc));
+            exec_sql!(tx.into_sqlx(), "INSERT INTO snapshot_storage_locations (snapshot_id,org_id,storage_connection_string,orphaned_at) VALUES ($1,$2,$3,$4)"; snap, SEED_ORG_ID, format!("s3://test-bucket/{snap}"), orphaned.then(Ts::now_utc));
         }
         Ok((snap, art))
     }
@@ -172,10 +192,10 @@ impl Fx {
         };
         run_tx!(&self.db, |tx| bind_artifact(&mut tx, f, &r).await)
     }
-    async fn complete(&self, f: &Fence<'_>, n: NodeId, e: Uuid, fb: bool) -> Result<DoneOut, E> {
+    async fn complete(&self, f: &Fence<'_>, n: NodeId, ex: Uuid, fb: bool) -> Result<DoneOut, E> {
         let r = CompleteClaimRequest {
             destination_node_id: n,
-            destination_execution_id: e,
+            destination_execution_id: ex,
             used_fallback: fb,
         };
         run_tx!(&self.db, |tx| complete(&mut tx, f, &r).await)
@@ -186,13 +206,8 @@ impl Fx {
         Ok(())
     }
     async fn fin_art(&self, s: Sbx, a: ArtId) -> TestResult {
-        run_tx!(&self.db, |tx| suspend::finalize_with_committed_artifact(
-            &mut tx,
-            s,
-            a,
-            ArtifactKind::Full
-        )
-        .await)?;
+        let f = suspend::finalize_with_committed_artifact;
+        run_tx!(&self.db, |tx| f(&mut tx, s, a, ArtifactKind::Full).await)?;
         Ok(())
     }
     async fn lock_pub(
@@ -213,33 +228,26 @@ impl Fx {
         let mut tx = self.pool.begin().await?;
         let r = qpub::lock_suspended_projection_candidates(&mut *tx, n, j, b).await?;
         if fin {
-            let (kind, origin) = (ArtifactKind::Full, ArtifactOrigin::Suspend);
-            let pa = Some(PublishedSuspendArtifact {
+            let art = PublishedSuspendArtifact {
                 id: a,
-                kind,
-                origin,
-            });
-            let pe = Some(PublishedExecutionIdentity {
+                kind: ArtifactKind::Full,
+                origin: ArtifactOrigin::Suspend,
+            };
+            let id = PublishedExecutionIdentity {
                 generation: Gen::new(1)?,
                 pod_uid: p.clone(),
                 pod_uid_was_missing: false,
-            });
+            };
             let c = SuspendedFinalizationCandidate {
                 sandbox_id: s,
                 clear_marker: r[0].1,
-                published_artifact: pa,
-                published_execution_identity: pe,
+                published_artifact: Some(art),
+                published_execution_identity: Some(id),
             };
             assert_eq!(finalize_suspended(&mut *tx, &[c]).await?, [(s, false)]);
             tx.commit().await?;
         }
         Ok(r.len())
-    }
-    async fn lock_proj(&self, snap: SnapId) -> TestResult<usize> {
-        let mut tx = self.db.begin().await?;
-        Ok(ready_suspend_projection::lock_candidates(&mut tx, snap)
-            .await?
-            .len())
     }
     async fn node(&self) -> TestResult<TestNode> {
         let id = NodeId::new();
@@ -276,10 +284,6 @@ impl Fx {
     async fn snap(&self, p: Snap) -> TestResult<(SnapId, ArtId)> {
         run_tx!(&self.db, |tx| p.insert(&mut tx).await)
     }
-    async fn snap_for(&self, c: &Claim, ts: Ts, ms: i64) -> TestResult<(SnapId, ArtId)> {
-        let sp = Snap::for_claim(c, ts + TimeDuration::milliseconds(ms));
-        self.snap(sp).await
-    }
     async fn restore(&self, s: Sbx, n: &TestNode, lc: SrcLc, g: i64) -> TestResult<Uuid> {
         let e = self.exec(s, n, g).await?;
         exec_sql!(&self.pool, "UPDATE sandboxes SET lifecycle=$2,placement='placed',active_node_id=$3,placement_changed_at=NOW() WHERE id=$1"; s, lc.as_str(), n.id);
@@ -287,10 +291,10 @@ impl Fx {
     }
     fn spawn_suspend(&self, c: &Claim) -> JH<Result<Own, E>> {
         let (db, c) = (self.db.clone(), c.clone());
-        tokio::spawn(async move {
-            let (f, p) = (c.fence(), &c.source_pod_uid);
-            run_tx!(&db, |tx| claim_source_suspend(&mut tx, &f, p).await)
-        })
+        let f = claim_source_suspend;
+        tokio::spawn(
+            async move { run_tx!(&db, |tx| f(&mut tx, &c.fence(), &c.source_pod_uid).await) },
+        )
     }
     async fn lock_tx(&self, s: Option<Sbx>) -> TestResult<(Tx<'_>, i32)> {
         let mut tx = self.db.begin().await?;
@@ -335,14 +339,10 @@ impl Fx {
         exec_sql!(&self.pool, "UPDATE nodes SET drain_phase='draining',drain_mode='forced',drain_engine=NULL WHERE id=$1"; n.id);
         let (lcs, uid) = (&["suspending", "restoring"], format!("uid-{}", n.id));
         let mut tx = self.db.begin().await?;
-        let locked = drain::lock_failable_residents_on_gone_node(&mut tx, n.id, lcs).await?;
+        let l = drain::lock_failable_residents_on_gone_node(&mut tx, n.id, lcs).await?;
         let f = drain::fail_resident_sandboxes_on_gone_node;
-        let failed = f(&mut tx, n.id, "draining", lcs, Some(&uid), &[s], d).await?;
-        assert!(locked.is_empty() && failed.is_empty());
-        Ok(())
-    }
-    async fn fail_snap(&self, snap: SnapId) -> TestResult {
-        exec_sql!(&self.pool, "UPDATE snapshots SET state='failed' WHERE id=$1"; snap);
+        let fl = f(&mut tx, n.id, "draining", lcs, Some(&uid), &[s], d).await?;
+        assert!(l.is_empty() && fl.is_empty());
         Ok(())
     }
     async fn commit_race<R>(&self, pid: i32, tx: Tx<'_>, t: JH<R>) -> TestResult<R> {
@@ -356,14 +356,21 @@ impl Fx {
 async fn full_lifecycle_started_and_paused_with_preferred_and_fallback_completion() -> TestResult {
     is!(CG::new(0) => Err(E::InvalidInput("claim_generation", _)));
     is!(CG::new(-5) => Err(E::InvalidInput("claim_generation", _)));
-    let act = [St::Claimed, St::Suspending, St::ArtifactBound];
-    assert!(CG::new(7)?.get() == 7 && act.into_iter().all(St::is_active));
+    assert_eq!(CG::new(7)?.get(), 7);
+    assert!(
+        [St::Claimed, St::Suspending, St::ArtifactBound]
+            .into_iter()
+            .all(St::is_active)
+    );
     assert!(
         [St::Completed, St::Cancelled]
             .into_iter()
             .all(St::is_settled)
     );
-    assert!(Lc::from(SrcLc::Started) == Lc::Started && Lc::from(SrcLc::Paused) == Lc::Paused);
+    assert_eq!(
+        (Lc::from(SrcLc::Started), Lc::from(SrcLc::Paused)),
+        (Lc::Started, Lc::Paused)
+    );
     let fx = fx_or_skip!();
     let (na, nb, p) = (fx.node().await?, fx.node().await?, &fx.pool);
     for (lc, src_lc, fb) in [
@@ -385,19 +392,39 @@ async fn full_lifecycle_started_and_paused_with_preferred_and_fallback_completio
         let f = c.fence();
         is!(fx.auth(sbx, None).await? => Adm::BlockedByActiveClaim { .. });
         is!(fx.auth(sbx, Some(&f)).await? => Adm::AuthorizedOwner(_));
-        let l1 = list_active_by_status(p, St::Claimed, 10).await?.len();
-        let l2 = list_active_for_campaign_wave(p, "rollout-2026-12", "wave-1", 10)
+        let l1 = list_active_by_status(p, St::Claimed, None, 10).await?.len();
+        let l2 = list_active_for_campaign_wave(p, "rollout-2026-12", "wave-1", None, 10)
             .await?
             .len();
-        let l3 = list_active_for_source_node(p, na.id, 10).await?.len();
+        let l3 = list_active_for_source_node(p, na.id, None, 10).await?.len();
         assert_eq!((l1, l2, l3), (1, 1, 1));
+        if !fb {
+            let (sbx2, c2) = fx.claimed(&na, Lc::Started).await?;
+            let p1 = list_active_by_status(p, St::Claimed, None, 1).await?;
+            let cur = Some(p1[0].scan_cursor());
+            let p2 = list_active_by_status(p, St::Claimed, cur, 1).await?;
+            let w2 = list_active_for_campaign_wave(p, "rollout-2026-12", "wave-1", cur, 1).await?;
+            let n2 = list_active_for_source_node(p, na.id, cur, 1).await?;
+            assert_eq!((p1.len(), p2.len()), (1, 1));
+            assert!(p1[0].claim_nonce != p2[0].claim_nonce && p2 == w2 && p2 == n2);
+            fx.cancel(&c2.fence()).await?;
+            assert!(get_active(p, sbx2).await?.is_none());
+        }
+        for st in [ASt::Pause, ASt::Resume, ASt::Stop, ASt::Suspend] {
+            assert!(!stamp_action_lifecycle(&fx.db, sbx, st).await?);
+        }
         let own = fx.suspend(&f, &pod).await?;
         is!(own => Own::Claimed(..));
         let (cs, ts) = (own.claim(), own.lifecycle_changed_at());
         is!(fx.suspend(&f, &pod).await? => Own::AlreadyOwned(cs2, _) if cs2.claim_nonce == cs.claim_nonce);
         assert!(cs.status == St::Suspending && fx.lc(sbx).await? == "suspending");
         is!(fx.cancel(&f).await => Err(E::InvalidSandboxLifecycle(..)));
-        let (snap, art) = fx.snap_for(cs, ts, 10).await?;
+        let del_art = ArtId::new();
+        let sp_del = Snap::for_claim(cs, ts + TimeDuration::milliseconds(5))
+            .with(|s| (s.state, s.art, s.storage) = ("deleting", Some(del_art), Some(false)));
+        fx.snap(sp_del).await?;
+        is!(fx.commit_susp(&f, &pod, del_art).await => Err(E::ArtifactClaimedForDeletion(_, a)) if *a == del_art);
+        let (snap, art) = snap_for!(fx, cs, ts, 10);
         fx.commit_susp(&f, &pod, art).await?;
         fx.commit_susp(&f, &pod, art).await?;
         is!(fx.commit_susp(&f, &pod, ArtId::new()).await => Err(E::CommittedArtifactMismatch(..)));
@@ -465,14 +492,15 @@ async fn monotonic_generations_fencing_isolation_and_pruning() -> TestResult {
     rr!(tx => yield_to_unowned_source_suspend_and_cancel(&mut tx, &f1, &pod));
     rr!(tx => relinquish_committed_source_suspend_and_cancel(&mut tx, &f1, &pod));
     rr!(tx => cancel_superseded_source_suspend(&mut tx, &f1));
-    // `wake::complete_wake` rejects REPEATABLE READ snapshots that could miss concurrent enrollment.
     let (sbx_w, _) = fx.sbx(&na, Lc::Paused).await?;
     let mut w_tx = fx.db.begin().await?;
     exec_sql!(
         w_tx.into_sqlx(),
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
     );
-    assert!(wake::complete_wake(&mut w_tx, sbx_w, true).await.is_err());
+    let _ = wake::complete_wake(&mut w_tx, sbx_w, true)
+        .await
+        .unwrap_err();
     w_tx.rollback().await?;
     assert_eq!(fx.lc(sbx_w).await?, "paused");
     is!(fx.cancel(&f1).await? => CancelOut::Cancelled(_));
@@ -486,15 +514,11 @@ async fn monotonic_generations_fencing_isolation_and_pruning() -> TestResult {
     fx.suspend(&f2, &pod).await?;
     exec_sql!(p, "UPDATE sandboxes SET lifecycle='restoring' WHERE id=$1"; sbx);
     is!(fx.cancel(&f2).await => Err(E::InvalidSandboxLifecycle(..)));
-    let del_r = sqlx::query(sql!("DELETE FROM sandboxes WHERE id=$1"))
-        .bind(sbx)
-        .execute(p)
-        .await;
-    assert!(del_r.is_err());
+    let del_q = sql!("DELETE FROM sandboxes WHERE id=$1");
+    let _ = sqlx::query(del_q).bind(sbx).execute(p).await.unwrap_err();
     exec_sql!(p, "UPDATE sandboxes SET lifecycle='deleted' WHERE id=$1"; sbx);
     is!(fx.cancel(&f2).await? => CancelOut::Cancelled(_));
     assert!(get_active(p, sbx).await?.is_none());
-    // Pruning keeps the highest generation on live sandboxes and clears tombstoned/deleted ones.
     let (live, lex) = fx.sbx(&na, Lc::Started).await?;
     let l1 = fx.enroll_gen(live, &na, lex, 1, 1).await?.into_claim();
     fx.cancel(&l1.fence()).await?;
@@ -503,12 +527,18 @@ async fn monotonic_generations_fencing_isolation_and_pruning() -> TestResult {
     let (del_sbx, del_c) = fx.claimed(&na, Lc::Started).await?;
     fx.cancel(&del_c.fence()).await?;
     exec_sql!(p, "DELETE FROM sandboxes WHERE id=$1"; del_sbx);
-    let cutoff = Ts::now_utc() + TimeDuration::minutes(1);
-    assert_eq!(prune_settled(p, cutoff, 100).await?, 4);
-    assert!(get_by_nonce(p, l1.claim_nonce).await?.is_none());
-    assert!(get_by_nonce(p, l2.claim_nonce).await?.is_some());
-    assert!(get_by_nonce(p, del_c.claim_nonce).await?.is_none());
-    assert!(get_by_nonce(p, c2.claim_nonce).await?.is_none());
+    assert_eq!(
+        prune_settled(p, Ts::now_utc() + TimeDuration::minutes(1), 100).await?,
+        4
+    );
+    for (n, keep) in [
+        (l1.claim_nonce, false),
+        (l2.claim_nonce, true),
+        (del_c.claim_nonce, false),
+        (c2.claim_nonce, false),
+    ] {
+        assert_eq!(get_by_nonce(p, n).await?.is_some(), keep);
+    }
     is!(fx.enroll_gen(live, &na, lex, 1, 2).await => Err(E::StaleClaimGeneration(_, g, e)) if g.get()==2 && e.get()==3);
     is!(fx.enroll_gen(live, &na, lex, 1, 3).await? => EnOut::Enrolled(c) if c.claim_generation.get()==3);
     Ok(())
@@ -518,22 +548,17 @@ async fn monotonic_generations_fencing_isolation_and_pruning() -> TestResult {
 async fn race_enrollment_and_idle_auto_suspend_ownership() -> TestResult {
     let fx = fx_or_skip!(16);
     let na = fx.node().await?;
-    // Six competing enrollments under lock admit exactly one winner.
     let (sbx, ex) = fx.sbx(&na, Lc::Started).await?;
     let pod = pod_uid(sbx, 1);
     let (lock_tx, pid) = fx.lock_tx(Some(sbx)).await?;
-    let tasks: Vec<_> = ["c1", "c2", "c3", "c4", "c5", "c6"]
-        .map(|owner| {
-            let (db, pod) = (fx.db.clone(), pod.clone());
-            tokio::spawn(async move {
-                let r = EnrollClaimRequest {
-                    owner_id: owner,
-                    ..req(sbx, na.id, ex, 1, &pod, 1)
-                };
-                run_tx!(&db, |tx| enroll(&mut tx, &r).await)
-            })
+    let tasks = ["c1", "c2", "c3", "c4", "c5", "c6"].map(|owner| {
+        let (db, pod) = (fx.db.clone(), pod.clone());
+        tokio::spawn(async move {
+            let mut r = req(sbx, na.id, ex, 1, &pod, 1);
+            r.owner_id = owner;
+            run_tx!(&db, |tx| enroll(&mut tx, &r).await)
         })
-        .into();
+    });
     fx.wait_blocked(pid, 6).await?;
     lock_tx.commit().await?;
     let (mut ok, mut dup) = (0, 0);
@@ -576,7 +601,7 @@ async fn race_enrollment_and_idle_auto_suspend_ownership() -> TestResult {
     let (f3, pod3) = (c3.fence(), &c3.source_pod_uid);
     let ms10 = TimeDuration::milliseconds(10);
     let (idle_snap, idle_art) = fx.snap(Snap::ready(sbx3, na.id, ts3 + ms10)).await?;
-    assert_eq!(fx.lock_proj(idle_snap).await?, 0);
+    assert_eq!(lock_proj!(&fx.db, idle_snap), 0);
     assert_eq!(fx.lock_pub(na.id, sbx3, idle_art, pod3, false).await?, 0);
     is!(fx.release(&f3, pod3).await => Err(E::ConcurrentSuspendInProgress(..)));
     fx.commit_susp(&f3, pod3, idle_art).await?;
@@ -585,7 +610,7 @@ async fn race_enrollment_and_idle_auto_suspend_ownership() -> TestResult {
     is!(fx.release(&f3, pod3).await => Err(E::StaleSourceExecution(..)));
     is!(fx.yield_unowned(&f3, pod3).await? => CancelOut::Cancelled(_));
     assert_eq!(fx.lc(sbx3).await?, "suspending");
-    assert_eq!(fx.lock_proj(idle_snap).await?, 1);
+    assert_eq!(lock_proj!(&fx.db, idle_snap), 1);
     assert_eq!(fx.lock_pub(na.id, sbx3, idle_art, pod3, false).await?, 1);
     // Yield is rejected if no unowned snapshot exists or if a migration-owned snapshot exists.
     let (sbx4, c4, ts4) = fx.suspending(&na, Lc::Started).await?;
@@ -644,10 +669,10 @@ async fn race_ordinary_suspend_claim_after_enroll_is_not_adopted_or_reverted() -
     is!(fx.release(&fb, pod_b).await => Err(E::ConcurrentSuspendInProgress(..)));
     fx.commit_susp(&fb, pod_b, art_b).await?;
     is!(fx.relinquish(&fb, pod_b).await => Err(E::ConcurrentSuspendInProgress(..)));
-    fx.fail_snap(snap_b).await?;
+    fail_snap!(p, snap_b);
     let (snap_ok, _) = fx.snap(sp_new.with(|s| s.art = Some(art_b))).await?;
     is!(fx.relinquish(&fb, pod_b).await => Err(E::ConcurrentSuspendInProgress(..)));
-    fx.fail_snap(snap_ok).await?;
+    fail_snap!(p, snap_ok);
     // A permanently unbindable claim-stamped `ready` backup (pre-cutoff) must not wedge recovery.
     let sp_old =
         Snap::for_claim(&c_b, ts_b - TimeDuration::seconds(1)).with(|s| s.art = Some(art_b));
@@ -659,11 +684,8 @@ async fn race_ordinary_suspend_claim_after_enroll_is_not_adopted_or_reverted() -
     is!(fx.relinquish(&fb, pod_b).await? => CancelOut::Cancelled(_));
     is!(fx.relinquish(&fb, pod_b).await? => CancelOut::AlreadyCancelled(_));
     let cm_b = suspend_reads::committed_marker(p, sbx_b, g1, pod_b).await?;
-    assert!(
-        fx.lc(sbx_b).await? == "suspending"
-            && get_active(p, sbx_b).await?.is_none()
-            && cm_b.is_some()
-    );
+    assert_eq!(fx.lc(sbx_b).await?, "suspending");
+    assert!(get_active(p, sbx_b).await?.is_none() && cm_b.is_some());
     // Preserve v1 evacuation markers and fence both acquisition orders + concurrent race.
     exec_sql!(p, "UPDATE nodes SET drain_phase='draining',drain_mode='forced',drain_engine=NULL WHERE id=$1"; na.id);
     let (sbx_v1, ex_v1) = fx.sbx(&na, Lc::Started).await?;
@@ -677,8 +699,8 @@ async fn race_ordinary_suspend_claim_after_enroll_is_not_adopted_or_reverted() -
         drain::claim_evacuation_suspend(&p_v3, sbx_v3, na.id, Lc::Started).await
     });
     assert!(!fx.commit_race(pid_v3, tx_v3, t_v3).await??);
-    let ev_again = drain::claim_evacuation_suspend(p, sbx_v3, na.id, Lc::Started).await?;
-    assert!(!ev_again && fx.lc(sbx_v3).await? == "started");
+    assert!(!drain::claim_evacuation_suspend(p, sbx_v3, na.id, Lc::Started).await?);
+    assert_eq!(fx.lc(sbx_v3).await?, "started");
     let (sbx_susp, _) = fx.sbx(&na, Lc::Suspended).await?;
     exec_sql!(p, "UPDATE sandboxes SET placement='unplaced',active_node_id=NULL,evacuation_restore_target='started' WHERE id=$1"; sbx_susp);
     fx.snap(Snap::ready(sbx_susp, na.id, Ts::now_utc())).await?;
@@ -704,7 +726,7 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
     let b = Snap::for_claim(&c, ok_ts);
     let (unc_snap, unc_art) = fx.snap(b.with(|s| s.ts = ok_ts - ms(2))).await?;
     is!(fx.bind(&f, unc_snap, unc_art, &pod2).await => Err(E::SourceSuspendNotCommitted(..)));
-    fx.fail_snap(unc_snap).await?;
+    fail_snap!(p, unc_snap);
     fx.commit_susp(&f, &pod2, ArtId::new()).await?;
     for spec in [
         b.with(|s| s.nonce = None),
@@ -721,7 +743,7 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
         fx.pin_art(sbx, Some(art)).await?;
         is!(fx.bind(&f, snap, art, &pod2).await => Err(E::ArtifactNotEligible(..)));
         if spec.state == "creating" {
-            fx.fail_snap(snap).await?;
+            fail_snap!(p, snap);
         }
     }
     let old_art = ArtId::new();
@@ -760,7 +782,7 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
     }
     assert_eq!(fx.lc(sbx_c).await?, "started");
     let (sbx_p, c_p, p_ts) = fx.suspending(&na, Lc::Started).await?;
-    let (p_snap, p_art) = fx.snap_for(&c_p, p_ts, 10).await?;
+    let (p_snap, p_art) = snap_for!(fx, &c_p, p_ts, 10);
     let f_p = c_p.fence();
     is!(fx.cancel_superseded(&f_p).await => Err(E::InvalidSandboxLifecycle(..)));
     let repl_p = fx.replace_pod(sbx_p, &na, &c_p.source_pod_uid).await?;
@@ -797,29 +819,39 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
     let (na, nb, p) = (fx.node().await?, fx.node().await?, &fx.pool);
     let (sbx, c, ts) = fx.suspending(&na, Lc::Paused).await?;
     let (f, pod) = (c.fence(), &c.source_pod_uid);
-    let (snap, art) = fx.snap_for(&c, ts, 10).await?;
+    let (snap, art) = snap_for!(fx, &c, ts, 10);
     let user = || rl::claim_user_restore_checked(p, sbx, 60, Uuid::now_v7(), 30, None);
-    let mig_call = |ttl, tok, owner: &'static str, cg: ClaimGeneration| {
-        let mut fc = f;
-        (fc.owner_id, fc.claim_generation) = (owner, cg);
+    let mig_call = |ttl, tok, owner_id: &'static str, claim_generation: ClaimGeneration| {
+        let fc = Fence {
+            owner_id,
+            claim_generation,
+            ..f
+        };
         async move { rl::claim_migration_restore_checked(p, sbx, ttl, tok, 30, &fc).await }
     };
     let mig = |tok| mig_call(60, tok, "controller-a", f.claim_generation);
     let cm = suspend_reads::missing_suspending_pod_clear_marker;
     let miss = ro_tx!(&fx.db, |tx| cm(&mut tx, sbx, 1, pod.as_str()).await?);
-    let pub0 = fx.lock_pub(na.id, sbx, art, pod, false).await?;
-    assert!(pub0 == 0 && miss.is_none() && mig(Uuid::now_v7()).await?.is_none());
-    // Restore prelock keeps row-local eligibility: committed `suspending` with uncommitted `suspended` returns `None` immediately.
+    assert!(fx.lock_pub(na.id, sbx, art, pod, false).await? == 0 && miss.is_none());
+    assert!(mig(Uuid::now_v7()).await?.is_none());
     let mut t_uncomm = p.begin().await?;
     exec_sql!(&mut *t_uncomm, "UPDATE sandboxes SET lifecycle='suspended' WHERE id=$1"; sbx);
-    let fast = tokio::time::timeout(Duration::from_millis(250), user()).await??;
-    assert!(fast.is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), user())
+            .await??
+            .is_none()
+    );
     t_uncomm.rollback().await?;
     fx.commit_susp(&f, pod, art).await?;
-    assert_eq!(fx.lock_proj(snap).await?, 0);
+    assert_eq!(lock_proj!(&fx.db, snap), 0);
     is!(fx.bind(&f, snap, art, pod).await? => BindOut::Bound(_));
-    assert_eq!(fx.lock_proj(snap).await?, 1);
-    assert_eq!(fx.lock_pub(na.id, sbx, art, pod, true).await?, 1);
+    assert_eq!(
+        (
+            lock_proj!(&fx.db, snap),
+            fx.lock_pub(na.id, sbx, art, pod, true).await?
+        ),
+        (1, 1)
+    );
     assert_eq!(fx.lc(sbx).await?, "suspended");
     is!(fx.bind(&f, snap, art, &wrong_pod(sbx)).await => Err(E::StaleSourceExecution(..)));
     is!(fx.bind(&f, snap, art, pod).await? => BindOut::AlreadyBound(_));
@@ -839,38 +871,40 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
         assert!(mig(Uuid::now_v7()).await?.is_none());
     }
     fx.pin_art(sbx, Some(art)).await?;
-    // Reverted user-restore takeover and memory drop are fenced while an active migration claim exists.
     let qr = "UPDATE sandbox_k8s_executions SET active=TRUE,restore_dispatch_fence_token=$2,restore_dispatch_fence_expires_at=NOW() WHERE sandbox_id=$1";
     exec_sql!(p, qr; sbx, Uuid::now_v7());
     exec_sql!(p, "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '1 minute' WHERE id=$1"; sbx);
-    let mut tx_r = fx.db.begin().await?;
-    let took = rdf::take_over_reverted_user_restore(&mut tx_r, sbx, 60, Uuid::now_v7(), 60).await?;
-    assert!(took.is_none());
-    tx_r.rollback().await?;
+    let rev = ro_tx!(&fx.db, |tx| rdf::take_over_reverted_user_restore(
+        &mut tx,
+        sbx,
+        60,
+        Uuid::now_v7(),
+        60
+    )
+    .await?);
+    assert!(rev.is_none());
     exec_sql!(p, "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1"; sbx);
     exec_sql!(p, "DELETE FROM node_k8s WHERE node_id=$1"; na.id);
     let seal_d = Duration::from_secs(60);
-    let mut tx_md = fx.db.begin().await?;
-    let sealed = memory_drop::seal(&mut tx_md, sbx, Uuid::now_v7(), seal_d).await?;
-    let cand0 = memory_drop::candidate(p, sbx, CandidateRead::Plain).await?;
-    let ref0 = memory_drop::refusal(p, sbx).await?;
-    assert!(sealed.is_none() && cand0.is_none() && ref0 == Some(MemoryDropRefusal::Placed));
-    cancel(&mut tx_md, &f).await?;
-    assert!(
-        memory_drop::candidate(&mut tx_md, sbx, CandidateRead::Plain)
-            .await?
-            .is_some()
-    );
-    tx_md.rollback().await?;
-    // Lease starts from post-lock DB wall clock, not a stale caller tx NOW().
+    ro_tx!(&fx.db, |tx| {
+        let sealed = memory_drop::seal(&mut tx, sbx, Uuid::now_v7(), seal_d).await?;
+        let cand0 = memory_drop::candidate(p, sbx, CandidateRead::Plain).await?;
+        let ref0 = memory_drop::refusal(p, sbx).await?;
+        assert!(sealed.is_none() && cand0.is_none() && ref0 == Some(MemoryDropRefusal::Placed));
+        cancel(&mut tx, &f).await?;
+        assert!(
+            memory_drop::candidate(&mut tx, sbx, CandidateRead::Plain)
+                .await?
+                .is_some()
+        );
+    });
     let tok = Uuid::now_v7();
     let mut aged = p.begin().await?;
     exec_sql!(&mut *aged, "SELECT pg_sleep(1.2)");
     let got = rl::claim_migration_restore_checked(&mut aged, sbx, 1, tok, 30, &f).await?;
     aged.commit().await?;
-    assert!(got.unwrap().restore_lease_token == Some(tok) && mig(Uuid::now_v7()).await?.is_none());
-    assert_eq!(fx.lc(sbx).await?, "restoring");
-    // Fence restore takeovers, ordinary wake completion, and restoring convergence.
+    assert_eq!(got.unwrap().restore_lease_token, Some(tok));
+    assert!(mig(Uuid::now_v7()).await?.is_none() && fx.lc(sbx).await? == "restoring");
     fx.restore(sbx, &nb, SrcLc::Paused, 2).await?;
     let qp1 = "UPDATE sandboxes SET lifecycle='restoring',restore_lease_expires_at=NOW()-INTERVAL '1 hour',restore_lease_token=$2,lifecycle_changed_at=NOW()-INTERVAL '1 hour' WHERE id=$1";
     let qp2 = "UPDATE sandbox_k8s_executions SET restore_dispatch_fence_token=$2,restore_dispatch_fence_expires_at=NOW()-INTERVAL '1 second' WHERE sandbox_id=$1 AND active";
@@ -887,11 +921,11 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
             .await?
             .is_empty()
     );
-    let mut tx_c = fx.db.begin().await?;
-    let unsent = rdf::take_over_unsent_user_restore(&mut tx_c, sbx, 60, Uuid::now_v7()).await?;
-    let conv = sweeper::converge_restoring(&mut tx_c, sbx, k8s, Lc::Started, age).await?;
-    assert!(unsent.is_none() && !conv);
-    tx_c.rollback().await?;
+    ro_tx!(&fx.db, |tx| {
+        let unsent = rdf::take_over_unsent_user_restore(&mut tx, sbx, 60, Uuid::now_v7()).await?;
+        let conv = sweeper::converge_restoring(&mut tx, sbx, k8s, Lc::Started, age).await?;
+        assert!(unsent.is_none() && !conv);
+    });
     let ps = serde_json::json!([{"sandbox_id": sbx.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "heartbeat"}]);
     assert!(
         converge_published_restoring_to_started(&fx.db, nb.id, ps)
@@ -900,15 +934,16 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
     );
     let r_w = wake::complete_redriven_wake(p, sbx).await?
         || wake::complete_wake(&fx.db, sbx, true).await?
-        || wake::complete_wake(&fx.db, sbx, false).await?;
+        || wake::complete_wake(&fx.db, sbx, false).await?
+        || stamp_action_lifecycle(&fx.db, sbx, ASt::Stop).await?
+        || stamp_action_lifecycle(&fx.db, sbx, ASt::Start(Sub::ClaimsRestoring)).await?
+        || stamp_started_after_start(&fx.db, sbx, Sub::ClaimsRestoring).await?;
     assert!(!r_w && fx.lc(sbx).await? == "restoring");
-    // Gone-node write-off also spares a markerless `suspending` migration claim with a durable backup.
     let ng = fx.node().await?;
     let (sbx_g, c_g, ts_g) = fx.suspending(&ng, Lc::Started).await?;
-    fx.snap_for(&c_g, ts_g, 10).await?;
+    snap_for!(fx, &c_g, ts_g, 10);
     fx.assert_gone_node_spared(&ng, sbx_g, seal_d).await?;
     assert_eq!(fx.lc(sbx_g).await?, "suspending");
-    // Destination pod cleanup must not clear the bound artifact pin or strand owner retries.
     exec_sql!(p, "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1"; sbx);
     let rec = pod_tracking::recover_markerless_restoring_after_execution_cleanup;
     run_tx!(&fx.db, |tx| rec(&mut tx, sbx).await)?;

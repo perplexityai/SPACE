@@ -245,26 +245,23 @@ pub async fn stamp_action_lifecycle(
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )"
     );
-    // Stamps that exclude `restoring` (`Resume`, `Pause`, `Suspend`) are
-    // rejected via PostgreSQL EPQ once a concurrent runtime-upgrade producer
-    // commits `lifecycle = 'restoring'`, so they need no extra prelock round
-    // trip. `Start(_)` and `Stop` admit `restoring`, so they lock in a
-    // separate statement before checking unsettled dispatches under a fresh
-    // `READ COMMITTED` snapshot.
-    if !stamp.admits(SandboxLifecycle::Restoring) {
-        let result = executor
-            .execute_single(
-                sqlx::query(query)
-                    .bind(stamp.lifecycle().as_str())
-                    .bind(id)
-                    .bind(stamp.admitted_values()),
-            )
-            .await?;
-        return Ok(result.rows_affected() > 0);
-    }
+    // Lock `sandboxes` in a separate statement before checking unsettled
+    // runtime-upgrade dispatches and active migration claims under a fresh
+    // `READ COMMITTED` snapshot (enrollment leaves `started`/`paused`
+    // unchanged, so every admitted stamp needs this post-lock re-check).
     let mut tx = executor.begin_guard_tx().await?;
+    crate::migration_claims::ensure_read_committed(
+        tx.as_sqlx(),
+        "action_stamp::stamp_action_lifecycle",
+    )
+    .await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
            FROM sandboxes
@@ -303,6 +300,11 @@ pub async fn stamp_started_after_start(
 ) -> Result<bool, DbError> {
     let admitted = ActionStamp::Start(substrate).admitted_values();
     let mut tx = executor.begin_guard_tx().await?;
+    crate::migration_claims::ensure_read_committed(
+        tx.as_sqlx(),
+        "action_stamp::stamp_started_after_start",
+    )
+    .await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
            FROM sandboxes
@@ -341,7 +343,12 @@ pub async fn stamp_started_after_start(
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )"
     ))
     .bind(id)
     .bind(ActionStamp::Start(substrate).admitted_values())
