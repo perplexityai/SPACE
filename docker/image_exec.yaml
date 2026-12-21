@@ -1,5 +1,5 @@
-# Builder is a scratch transfer bundle; rollout and UI have no Rust entrypoint.
-payload_only: [builder, rollout-mng, ui]
+# Builder is a scratch transfer bundle with no runtime filesystem.
+payload_only: [builder]
 
 # Match every product CLI in these directories, excluding helper scripts.
 # Explicit lists fail on both missing and newly untested binaries.
@@ -100,3 +100,30 @@ command_probes:
     argv: [-c, 'import space_smoke, e2b, e2b_code_interpreter, pydantic, boto3; print("suite imports OK")']
     exit_code: 0
     output_regex: 'suite imports OK'
+  # Keep the image's default user, working directory and origins. Wait for
+  # server.listen's callback, not a fixed delay, before the loopback request.
+  - image: ui
+    entrypoint: /usr/local/bin/node
+    argv:
+      - --input-type=module
+      - -e
+      - |
+        import { spawn } from 'node:child_process';
+        import { createInterface } from 'node:readline';
+        const server = spawn(process.execPath, ['server.js'], {
+          stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        try {
+          const lines = createInterface({ input: server.stdout });
+          for await (const line of lines) {
+            if (!line.startsWith('space-ui listening on ')) continue;
+            const res = await fetch('http://127.0.0.1:3000/healthz', { redirect: 'error' });
+            if (res.status !== 200 || await res.text() !== 'ok') throw Error('unhealthy UI');
+            console.log('UI health OK');
+            break;
+          }
+        } finally {
+          server.kill();
+        }
+    exit_code: 0
+    output_regex: 'UI health OK'
