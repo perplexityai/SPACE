@@ -1230,10 +1230,14 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
         }
 
         let owner = QueuingOwner::default();
+        let requests = super::started_recovery::StartedRecoveryRequests::with_backoff(
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+        );
         let resolved = Box::pin(resolve_session_route(
             Duration::from_secs(5),
             Some(&owner),
-            None,
+            Some(&requests),
             &Db::from(pool.clone()),
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),

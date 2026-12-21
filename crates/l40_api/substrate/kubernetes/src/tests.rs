@@ -3028,18 +3028,24 @@ mod kubernetes_tests {
                 artifact_id,
             )
             .await?;
-            if marked_evacuation {
-                sqlx::query(sql!(
-                    "UPDATE sandboxes
-                        SET evacuation_restore_target = 'started',
-                            restore_attempt_count = 2,
-                            next_restore_attempt_at = NOW() - INTERVAL '1 second'
-                      WHERE id = $1"
-                ))
-                .bind(sandbox_id)
-                .execute(&pool)
-                .await?;
-            }
+            let expected_next_restore_attempt_at: Option<time::OffsetDateTime> =
+                if marked_evacuation {
+                    Some(
+                        sqlx::query_scalar(sql!(
+                            "UPDATE sandboxes
+                                SET evacuation_restore_target = 'started',
+                                    restore_attempt_count = 2,
+                                    next_restore_attempt_at = NOW() - INTERVAL '1 second'
+                              WHERE id = $1
+                          RETURNING next_restore_attempt_at"
+                        ))
+                        .bind(sandbox_id)
+                        .fetch_one(&pool)
+                        .await?,
+                    )
+                } else {
+                    None
+                };
             let command_wake: pplx_space_auto_lifecycle::AutoLifecyclePolicy =
                 serde_json::from_value(serde_json::json!({"wake": {"on": ["command"]}}))?;
             if !pplx_space_sandbox_store::set_auto_lifecycle_policy(
@@ -3158,17 +3164,20 @@ mod kubernetes_tests {
                 "{label}: the refused restore claim must release its lease"
             );
             if marked_evacuation {
-                let (marker, attempt_count, has_next_attempt): (Option<String>, i32, bool) =
-                    sqlx::query_as(sql!(
-                        "SELECT evacuation_restore_target,
-                                restore_attempt_count,
-                                next_restore_attempt_at IS NOT NULL
-                           FROM sandboxes
-                          WHERE id = $1"
-                    ))
-                    .bind(sandbox_id)
-                    .fetch_one(&pool)
-                    .await?;
+                let (marker, attempt_count, next_attempt): (
+                    Option<String>,
+                    i32,
+                    Option<time::OffsetDateTime>,
+                ) = sqlx::query_as(sql!(
+                    "SELECT evacuation_restore_target,
+                            restore_attempt_count,
+                            next_restore_attempt_at
+                       FROM sandboxes
+                      WHERE id = $1"
+                ))
+                .bind(sandbox_id)
+                .fetch_one(&pool)
+                .await?;
                 assert_eq!(
                     marker.as_deref(),
                     Some("started"),
@@ -3178,8 +3187,8 @@ mod kubernetes_tests {
                     attempt_count, 2,
                     "{label}: refused implicit wake must preserve restore_attempt_count"
                 );
-                assert!(
-                    has_next_attempt,
+                assert_eq!(
+                    next_attempt, expected_next_restore_attempt_at,
                     "{label}: refused implicit wake must preserve next_restore_attempt_at"
                 );
                 let pending =

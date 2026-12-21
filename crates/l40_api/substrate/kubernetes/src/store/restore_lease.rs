@@ -755,7 +755,7 @@ impl K8sStore {
             .db_context("failed to release sandbox restore lease")
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) async fn prepare_wake_sandbox(
         &self,
         sandbox: &Sandbox,
