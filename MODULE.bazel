@@ -550,6 +550,9 @@ include("//bazel:crates.MODULE.bazel")
 dev_test_rules = use_extension("//bazel:dev_test_rules.bzl", "dev_test_rules")
 use_repo(dev_test_rules, "space_dev_test_rules")
 
+bazel_files = use_extension("//bazel:bazel_files_repo.bzl", "bazel_files", dev_dependency = True)
+use_repo(bazel_files, "space_bazel_files")
+
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
 go_sdk.download(version = "1.26.0")
 go_sdk.nogo(
