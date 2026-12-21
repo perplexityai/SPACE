@@ -239,6 +239,11 @@ _OBSERVABILITY_METRICS_VARIANTS = (
 _ISOLATED_FEATURE_VARIANTS = {
     ("crates/l10_foundation/feature/flags", "lib"): (
         (
+            "default_features",
+            ["default", "openfeature"],
+            ("//crates/l10_foundation/env/vars:lib", "@crates//:open-feature-flagd-"),
+        ),
+        (
             "no_default_features",
             [],
             (
@@ -573,7 +578,7 @@ def _doc_test_deps(deps):
     kept = [dep for dep in deps if not dep.endswith((":lib_test_hooks", ":build_script"))]
     return kept + [dep for dep in extra if dep not in kept]
 
-def _space_rust_doc_tests(unit_test_kwargs):
+def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_visibility):
     """Runs the package's documentation examples, as `cargo test --doc` does.
 
     Declared with `unit_test`, which every library has and which follows it in
@@ -583,6 +588,8 @@ def _space_rust_doc_tests(unit_test_kwargs):
 
     Args:
       unit_test_kwargs: The attributes of the package's `unit_test`.
+      doc_test_flags: Extra rustdoc flags for the main doctest.
+      variant_doc_test_visibility: Visibility overrides keyed by variant suffix.
     """
     lib = native.existing_rule("lib")
     if not lib:
@@ -592,6 +599,7 @@ def _space_rust_doc_tests(unit_test_kwargs):
         timeout = _DEFAULT_TEST_TIMEOUT,
         crate = ":lib",
         crate_features = lib.get("crate_features"),
+        rustdoc_flags = doc_test_flags,
         proc_macro_deps = unit_test_kwargs.get("proc_macro_deps") or [],
         deps = _doc_test_deps(unit_test_kwargs.get("deps") or []),
     )
@@ -599,6 +607,7 @@ def _space_rust_doc_tests(unit_test_kwargs):
         variant = _with_isolated_feature_variant(unit_test_kwargs, features, excluded_dep_prefixes)
         _rust_doc_test(
             name = "lib_" + suffix + "_doc_test",
+            visibility = variant_doc_test_visibility.get(suffix, ["//visibility:private"]),
             timeout = _DEFAULT_TEST_TIMEOUT,
             crate = ":lib_" + suffix,
             crate_features = list(features),
@@ -1039,7 +1048,7 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), **kwargs):
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
@@ -1049,6 +1058,10 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
       nonroot_install_root: Prepare an empty root-owned /space in disposable
         OCI isolation, then drop privileges before running the companion.
       nonroot_path_tools: Tool labels to add to the companion's PATH in order.
+      doc_test_flags: Extra rustdoc flags for the package doctest generated
+        by unit_test.
+      variant_doc_test_visibility: Map from isolated feature variant suffix
+        to a visibility list for its otherwise private doctest.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
         `service-postgres` / `service-redis` / `service-redis-cluster` /
         `private-cgroup-ns` targets,
@@ -1056,7 +1069,7 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     """
     _register_crate_sources()
     if name == "unit_test":
-        _space_rust_doc_tests(kwargs)
+        _space_rust_doc_tests(kwargs, doc_test_flags, variant_doc_test_visibility)
     kwargs = _with_test_hooks_binary(name, kwargs)
     kwargs = _with_flaky(name, _with_test_timeout(name, _with_test_data(name, _with_test_hooks_deps(_with_lint_config(kwargs)))))
     tags = list(kwargs.get("tags") or [])
