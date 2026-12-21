@@ -89,7 +89,7 @@ def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=2**30))
     with pytest.raises(SystemExit) as stop:
         preflight.check_disk([tmp_path / "missing/dir"], 40)
-    assert "1.0 GiB free; a full run needs about 40 GiB" in str(stop.value)
+    assert "1.0 GiB free; this run needs about 40 GiB" in str(stop.value)
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=50 * 2**30))
     preflight.check_disk([tmp_path], 40)
 

@@ -156,8 +156,8 @@ def check_disk(paths, need_gb: int):
             path = path.parent
         free = shutil.disk_usage(path).free / 2**30
         if free < need_gb:
-            sys.exit(f"preflight: {path} has {free:.1f} GiB free; a full run needs about {need_gb} GiB "
-                     "(worktree, runner temp and its Bazel output base). Free space and rerun.")
+            sys.exit(f"preflight: {path} has {free:.1f} GiB free; this run needs about {need_gb} GiB "
+                     "for its worktree, runner temp and Bazel output base. Free space and rerun.")
 
 
 def check_tools(tree: Path):
@@ -269,7 +269,8 @@ def main() -> int:
     if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
         print("preflight: the working tree has uncommitted changes; they are not tested.")
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
-    check_disk([cache, Path.home() / ".cache/bazel"], load_plan(OWN)["runner"]["min_free_gb"])
+    runner = load_plan(OWN)["runner"]
+    check_disk([cache, Path.home() / ".cache/bazel"], runner["warm_free_gb" if (cache / "tree").exists() else "cold_free_gb"])
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
           f"preflight: to clean: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
     merge = make_merge(repo, base, head)
