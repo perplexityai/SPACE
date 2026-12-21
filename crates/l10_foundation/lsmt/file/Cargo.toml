@@ -11,9 +11,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }

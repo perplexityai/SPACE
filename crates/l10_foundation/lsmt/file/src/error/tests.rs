@@ -65,3 +65,35 @@ fn the_cause_of_the_error_is_kept_and_neither_printed_nor_searched() {
     assert_eq!(format!("{err:#}"), "ring failed");
     assert_eq!(err.source().map(ToString::to_string), Some(text));
 }
+
+fn refuse_above_four(len: usize) -> Result<usize> {
+    if len > 4 {
+        bail!("write len {len} exceeds buffer range");
+    }
+    Ok(len)
+}
+
+/// `bail!` returns from the function with the formatted text; the error has no cause.
+#[test]
+fn bail_returns_an_error_with_the_formatted_message() {
+    assert_eq!(refuse_above_four(4).unwrap(), 4);
+
+    let err = refuse_above_four(5).unwrap_err();
+    assert_eq!(err.to_string(), "write len 5 exceeds buffer range");
+    assert_eq!(format!("{err:#}"), "write len 5 exceeds buffer range");
+    assert_eq!(err.kind(), FileErrorKind::Other);
+    assert!(err.source().is_none());
+}
+
+#[test]
+fn context_on_an_option_gives_the_value_or_the_message() {
+    assert_eq!(7_u64.checked_add(1).context("offset overflow").unwrap(), 8);
+
+    let err = u64::MAX
+        .checked_add(1)
+        .context("offset overflow")
+        .unwrap_err();
+    assert_eq!(err.to_string(), "offset overflow");
+    assert_eq!(err.kind(), FileErrorKind::Other);
+    assert!(err.source().is_none());
+}

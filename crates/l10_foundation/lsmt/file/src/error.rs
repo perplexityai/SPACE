@@ -4,8 +4,12 @@
 //! struct with a small kind, for a caller that must decide by it.
 
 use std::error::Error as StdError;
+use std::fmt::Display;
 
 type Cause = Box<dyn StdError + Send + Sync + 'static>;
+
+/// The result of a call of the file layer.
+pub type Result<T, E = FileError> = std::result::Result<T, E>;
 
 /// What a [`FileError`] is, for a caller that must turn it into a reply code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,23 +24,34 @@ pub enum FileErrorKind {
 
 /// The error of the file layer.
 ///
-/// It prints as the error it holds, with `{}` and with `{:#}`. The causes of that error are
-/// not printed; `source()` gives them.
+/// It prints as the message or the error it holds, with `{}` and with `{:#}`. The causes of
+/// that error are not printed; `source()` gives them.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct FileError(Repr);
 
 #[derive(Debug, thiserror::Error)]
 enum Repr {
+    /// A message without a cause: `bail!`, and `context` on an `Option`.
+    #[error("{0}")]
+    Message(String),
     /// An error taken over as it is, for example by `?`.
     #[error(transparent)]
     Wrapped(Cause),
 }
 
 impl FileError {
+    /// An error with a message and no cause.
+    pub(crate) fn msg(message: impl Into<String>) -> Self {
+        Self(Repr::Message(message.into()))
+    }
+
     /// The kind of the error. Only the error itself is looked at, not its causes.
     pub fn kind(&self) -> FileErrorKind {
-        let Repr::Wrapped(cause) = &self.0;
+        let cause = match &self.0 {
+            Repr::Message(_) => return FileErrorKind::Other,
+            Repr::Wrapped(cause) => cause,
+        };
         match cause.downcast_ref::<std::io::Error>() {
             Some(io) => io
                 .raw_os_error()
@@ -57,6 +72,26 @@ impl From<nix::errno::Errno> for FileError {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }
+
+/// `.context(..)` on an `Option`, with the call shape of the ported lines.
+pub(crate) trait Context<T> {
+    /// The value, or an error that holds `context` as its message.
+    fn context<C: Display>(self, context: C) -> Result<T>;
+}
+
+impl<T> Context<T> for Option<T> {
+    fn context<C: Display>(self, context: C) -> Result<T> {
+        self.ok_or_else(|| FileError::msg(context.to_string()))
+    }
+}
+
+/// Returns from the function with an error that holds the formatted message.
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return Err($crate::error::FileError::msg(format!($($arg)*)))
+    };
+}
+pub(crate) use bail;
 
 #[cfg(test)]
 mod tests;
