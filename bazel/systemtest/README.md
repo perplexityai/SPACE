@@ -96,11 +96,8 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     the SHA-256 digest of each OCI tarball, and stages the Bazel-built guest
     binaries (`spaced`, `spaced-svc`) into a directory passed via
     `SPACE_SEED_GUEST_BIN_DIR`.
-  - Loads the pinned stock base and [SPACE node](../kind_node/BUILD.bazel)
-    tarballs into Docker and verifies their layer IDs. The latter adds
-    source-built btrfs tools, bootstrap scripts, enabled units and drop-ins
-    to Kind's own containerd and kubelet settings. The base digest, config
-    transformer, tools and node files determine the image, not service code.
+  - Loads the [node tarballs](../kind_node/BUILD.bazel) by manifest-derived
+    tag and pins the live cluster check to both verified Docker image IDs.
   - Runs `infra/space/kind/scripts/prepare-cluster.sh` (with `--observability`
     when `telemetry_mode != "off"`), then [`up.sh`](../../infra/space/kind/scripts/up.sh)
     with `SPACE_KIND_PREBUILT_SERVICE_IMAGES=1` and
