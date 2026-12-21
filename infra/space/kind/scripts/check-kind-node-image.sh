@@ -11,8 +11,8 @@
 # service pods would wait for a btrfs /space/cache that never appears, or run
 # on a layer the tree no longer describes. As with a production node image, the
 # remedy is to replace the nodes; for kind, that is recreating the cluster.
-# Published images carry org.opencontainers.image.version. A local Bazel
-# fallback uses manifest-derived references and verified Docker IDs instead.
+# Both paths carry org.opencontainers.image.version. A local Bazel fallback
+# additionally requires archive verification and live Docker ID checks.
 #
 # Does not modify the cluster or Docker images; verifying a Bazel-fallback
 # cluster invokes `bazel build` to check tarball diff_ids. Exits 0 when the
@@ -75,17 +75,18 @@ for node in $nodes; do
     2>/dev/null || echo "missing missing")
   if [[ "$title" != space-kind-node ]]; then
     stale+=("$node runs $(docker inspect "$node" --format '{{.Config.Image}}' 2>/dev/null || echo 'an unknown image'), not the SPACE Kind node image")
+    continue
+  fi
+  # A matching checkout label does not prove that a manifest-tagged node
+  # still matches the archives. Select that verifier before comparing labels.
+  ref="$(docker inspect "$node" --format '{{.Config.Image}}')"
+  if [[ "$ref" =~ (^|/)space-kind-node:[0-9a-f]{64}$ ]]; then
+    images="$(bash "$SCRIPT_DIR/kind-node-image.sh" bazel-images)" ||
+      die "cannot verify the Bazel images for $KIND_CLUSTER; check the build or recreate the cluster"
+    read -r _ _ SPACE_KIND_NODE_IMAGE_ID _ SPACE_KIND_BASE_NODE_IMAGE_ID <<<"$images"
+    export SPACE_KIND_PREBUILT_NODES=1 SPACE_KIND_NODE_IMAGE_ID SPACE_KIND_BASE_NODE_IMAGE_ID
+    exec bash "$SCRIPT_DIR/check-kind-node-image.sh" "$KIND_CLUSTER"
   elif [[ "$tag" != "$expected_tag" ]]; then
-    # On restart we no longer have the original loader's environment. Use
-    # the container's reference only to select the verifier, not as proof.
-    ref="$(docker inspect "$node" --format '{{.Config.Image}}')"
-    if [[ "$ref" =~ (^|/)space-kind-node:[0-9a-f]{64}$ ]]; then
-      images="$(bash "$SCRIPT_DIR/kind-node-image.sh" bazel-images)" ||
-        die "cannot verify the Bazel images for $KIND_CLUSTER; check the build or recreate the cluster"
-      read -r _ _ SPACE_KIND_NODE_IMAGE_ID _ SPACE_KIND_BASE_NODE_IMAGE_ID <<<"$images"
-      export SPACE_KIND_PREBUILT_NODES=1 SPACE_KIND_NODE_IMAGE_ID SPACE_KIND_BASE_NODE_IMAGE_ID
-      exec bash "$SCRIPT_DIR/check-kind-node-image.sh" "$KIND_CLUSTER"
-    fi
     stale+=("$node runs SPACE Kind node image $tag; this tree builds $expected_tag")
   fi
 done
