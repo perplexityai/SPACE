@@ -113,11 +113,20 @@ impl Admission {
         *self.read_gate()
     }
 
-    /// Whether the persisted drain marker is still on disk. Processes that
-    /// share a store share one marker, so a peer's undrain removes this
-    /// process's fence too; a gate with no marker answers `true`.
+    /// Whether the drain marker is durably on disk now. Processes that share
+    /// a store share one marker, so a peer's undrain removes this process's
+    /// fence too, and a peer's interrupted drain can leave an unsynced
+    /// replacement; each read syncs the marker and its directory rather than
+    /// trusting existence. A gate with no marker answers `true`.
     pub(crate) fn marker_present(&self) -> io::Result<bool> {
-        self.marker.as_deref().map_or(Ok(true), Path::try_exists)
+        let Some(marker) = self.marker.as_deref() else {
+            return Ok(true);
+        };
+        match confirm_marker(marker) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn read_gate(&self) -> RwLockReadGuard<'_, AdmissionState> {

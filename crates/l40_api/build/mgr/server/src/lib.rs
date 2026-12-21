@@ -226,9 +226,9 @@ impl BuildManagerDaemonService {
     pub fn drain_status(&self) -> Result<DrainStatus, database::Error> {
         let gate = self.admission.read_gate();
         let state = *gate;
-        // A peer sharing the store may have undrained and removed the marker
-        // this process confirmed, so the fence is rechecked on disk. An
-        // unreadable marker never counts as present.
+        // A peer sharing the store may have undrained, or left an unsynced
+        // replacement marker, so the fence is reconfirmed on disk. A marker
+        // that can't be confirmed never counts as present.
         let marker_present = self.admission.marker_present().unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to check the build-manager drain marker");
             false
