@@ -330,6 +330,32 @@ db_private_outside_tests! {
     }
 }
 
+/// Read `(state, cleanup_state, failure_reason)` without decoding unrelated
+/// columns like `process_env_json`; fails closed on decode errors.
+pub(crate) fn status_and_failure_reason(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(SandboxStatus, Option<String>)>> {
+    conn.query_row(
+        "SELECT state, cleanup_state, failure_reason FROM sandboxes WHERE id = ?1",
+        params![id],
+        |row| {
+            let s: String = row.get(0)?;
+            let c: Option<String> = row.get(1)?;
+            let r: Option<String> = row.get(2)?;
+            let status = SandboxStatus::from_columns(&s, c.as_deref()).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    Type::Text,
+                    format!("unknown sandbox status '{s}'").into(),
+                )
+            })?;
+            Ok((status, r))
+        },
+    )
+    .optional()
+}
+
 pub fn record_remote_restore_artifact_staging(conn: &Connection, sandbox_id: &str) -> Result<bool> {
     let changed = conn.execute(
         "UPDATE sandboxes

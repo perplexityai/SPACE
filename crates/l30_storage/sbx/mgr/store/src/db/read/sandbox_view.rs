@@ -115,6 +115,14 @@ impl SandboxView<'_> {
         crate::db::current_status_or_text(self.conn, self.id)
     }
 
+    /// The decoded status and `failure_reason` without reading unrelated
+    /// metadata columns; fails closed if either column cannot be decoded.
+    pub fn status_and_failure_reason(
+        &self,
+    ) -> Result<Option<(crate::state::SandboxStatus, Option<String>)>> {
+        crate::db::status_and_failure_reason(self.conn, self.id)
+    }
+
     /// The route's execution generation, `None` without a row or without a
     /// generation; a stored generation that is not positive fails the read.
     pub fn runtime_execution_generation(&self) -> Result<Option<ExecutionGeneration>> {

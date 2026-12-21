@@ -1202,6 +1202,48 @@ async fn delete_of_a_pool_clone_disposal_requires_an_operator_after_quarantine()
     }
 }
 
+fn requested_pool_clone_conn(sql: &str, val: Option<&str>) -> (crate::db::Connection, String) {
+    let conn = crate::db::test_conn();
+    let (sandbox_id, cleanup_id) = insert_armed_pool_clone(&conn, "deploy");
+    let id = sandbox_id.to_string();
+    crate::db::request_cleanup_episode(
+        &conn,
+        &id,
+        cleanup_id,
+        SandboxQuarantineReasonCode::CreateInterrupted,
+        "requested pool clone",
+    )
+    .unwrap();
+    if let Some(v) = val {
+        conn.execute(sql, [v, id.as_str()]).unwrap();
+    } else {
+        conn.execute(sql, [id.as_str()]).unwrap();
+    }
+    (conn, id)
+}
+
+async fn nonblocking_delete_req(
+    service: &SandboxManagerService,
+    id: &str,
+) -> Result<tonic::Response<DeleteResponse>, Status> {
+    within_cleanup_wait(
+        "nonblocking pool clone delete",
+        service.delete_with_auto_lifecycle_expectation(
+            peer_request(
+                DeleteRequest {
+                    sandbox_id: id.to_string(),
+                    template_filter: None,
+                    blocking: false,
+                    discard_retained_filesystem_reason: None,
+                },
+                Some(root_peer()),
+            ),
+            None,
+        ),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn nonblocking_delete_rejects_requested_pool_clone_with_retention_marker() {
     if !enter_isolated_test_process() {
@@ -1209,23 +1251,10 @@ async fn nonblocking_delete_rejects_requested_pool_clone_with_retention_marker()
     }
     let marker = pplx_space_sbx_mgr_client::RESTORE_UPGRADE_RETAINED_BACKUP;
     for hold_cleanup_fence in [false, true] {
-        let conn = crate::db::test_conn();
-        let (sandbox_id, cleanup_id) = insert_armed_pool_clone(&conn, "deploy");
-        let id = sandbox_id.to_string();
-        crate::db::request_cleanup_episode(
-            &conn,
-            &id,
-            cleanup_id,
-            SandboxQuarantineReasonCode::CreateInterrupted,
-            "requested pool clone",
-        )
-        .unwrap();
-        conn.execute(
+        let (conn, id) = requested_pool_clone_conn(
             "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-            [marker, id.as_str()],
-        )
-        .unwrap();
-
+            Some(marker),
+        );
         let fixture = CleanupFixture::new(conn, 0);
         let fence = hold_cleanup_fence.then(|| {
             let CleanupLockTryResult::Acquired(fence) = fixture.service.try_cleanup_fence(&id)
@@ -1234,23 +1263,9 @@ async fn nonblocking_delete_rejects_requested_pool_clone_with_retention_marker()
             };
             fence
         });
-        let err = within_cleanup_wait(
-            "nonblocking marked pool clone delete",
-            fixture.service.delete_with_auto_lifecycle_expectation(
-                peer_request(
-                    DeleteRequest {
-                        sandbox_id: id.clone(),
-                        template_filter: None,
-                        blocking: false,
-                        discard_retained_filesystem_reason: None,
-                    },
-                    Some(root_peer()),
-                ),
-                None,
-            ),
-        )
-        .await
-        .unwrap_err();
+        let err = nonblocking_delete_req(&fixture.service, &id)
+            .await
+            .unwrap_err();
         drop(fence);
         assert_eq!(err.code(), tonic::Code::Aborted, "{err}");
         assert!(fixture.active_cleanup_job(&id).is_none());
@@ -1260,6 +1275,25 @@ async fn nonblocking_delete_rejects_requested_pool_clone_with_retention_marker()
         assert_eq!(row.failure_reason.as_deref(), Some(marker));
         fixture.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn nonblocking_delete_allows_unmarked_pool_clone_with_malformed_process_env_json() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let (conn, id) = requested_pool_clone_conn(
+        "UPDATE sandboxes SET process_env_json = '{not-json' WHERE id = ?1",
+        None,
+    );
+    let fixture = CleanupFixture::new(conn, 0);
+    let response = nonblocking_delete_req(&fixture.service, &id)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.deleted_ids, vec![id.clone()]);
+    assert!(fixture.active_cleanup_job(&id).is_some());
+    fixture.shutdown().await;
 }
 
 #[tokio::test]

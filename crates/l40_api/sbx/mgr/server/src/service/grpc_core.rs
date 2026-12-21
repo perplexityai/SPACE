@@ -955,15 +955,14 @@ impl SandboxManagerService {
                     .map_err(|e| Status::internal(format!("read clone disposal: {e}")))?
                     .filter(|episode| episode.completion == CleanupCompletion::DeletePoolClone);
                 let (quarantined, retained) = if episode.is_some() {
-                    let row = crate::db::read::sandbox(&db, id)
+                    let row = crate::db::read::sandbox_view(&db, id)
+                        .status_and_failure_reason()
                         .map_err(|e| Status::internal(format!("read clone disposal state: {e}")))?;
                     (
                         row.as_ref()
-                            .is_some_and(|row| row.state.is_unowned(SandboxState::Quarantined)),
-                        row.as_ref().is_some_and(|row| {
-                            crate::db::suspend_evidence_requires_retention(
-                                row.failure_reason.as_deref(),
-                            )
+                            .is_some_and(|(state, _)| state.is_unowned(SandboxState::Quarantined)),
+                        row.as_ref().is_some_and(|(_, reason)| {
+                            crate::db::suspend_evidence_requires_retention(reason.as_deref())
                         }),
                     )
                 } else {

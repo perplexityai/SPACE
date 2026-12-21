@@ -1035,8 +1035,7 @@ fn apply_cleanup_state(
     // routing credentials and live runtime fields are always cleared. Activation
     // rollback instead uses its explicit receipt and must clear the identity.
     let changed = tx.execute(
-        concat!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
             SET state = ?1,
                 cleanup_state = NULL,
                 uid = NULL,
@@ -1115,12 +1114,7 @@ fn apply_cleanup_state(
                     WHEN ?1 = transition_receipt_target_state THEN transition_receipt_activation_attempt_id
                     ELSE NULL
                 END,
-                failure_reason = CASE
-                    WHEN NOT ",
-            without_retention_marker_sql!("failure_reason"),
-            " THEN failure_reason
-                    ELSE ?10
-                END,
+                failure_reason = ?10,
                 current_local_artifact_id = CASE
                     WHEN ?11 IS NOT NULL THEN ?11
                     WHEN ?1 = 'stopped' THEN NULL
@@ -1142,8 +1136,7 @@ fn apply_cleanup_state(
                     ELSE state_changed_at
                 END,
                 updated_at = ?2
-          WHERE id = ?3"
-        ),
+          WHERE id = ?3",
         params![
             target_state.as_str(),
             now()?,

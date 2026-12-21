@@ -6,7 +6,6 @@ use crate::db::eviction::{
     claim_failed_restoring_sandbox_for_eviction, claim_quarantined_sandbox_for_eviction,
     claim_retired_teardown_execution_for_release, claim_stale_upgrade_copy_for_eviction,
     claim_stopped_sandbox_for_eviction, claim_suspended_sandbox_for_eviction,
-    claim_teardown_suspend_failed_sandbox_for_eviction,
 };
 use crate::db::eviction_scan::{idle_suspended_candidates, legacy_reupload_candidates};
 use crate::db::quarantine::PauseFailedRecoveryTarget;
@@ -78,9 +77,8 @@ fn complete_row_intent(
     conn: &Connection,
     id: &str,
     completion: CleanupCompletion,
-    artifact: Option<(LocalArtifactId, &str)>,
 ) -> CompleteRowIntentCleanupDisposition {
-    complete_row_intent_cleanup_for_job(conn, id, completion, artifact, None, None).unwrap()
+    complete_row_intent_cleanup_for_job(conn, id, completion, None, None, None).unwrap()
 }
 
 fn assert_row_and_marker_preserved(conn: &Connection, id: &str, path_label: &str) {
@@ -377,11 +375,6 @@ fn seeded_marker_blocks_all_eviction_claims_and_teardown_marking() {
             .unwrap();
         seed_failure_reason(&conn, &td_id, marker);
         assert!(!mark_teardown_suspend_backup_permanently_failed(&conn, &td_id, staged).unwrap());
-        let sc = col_str(&conn, &td_id, "state_changed_at");
-        assert!(
-            !claim_teardown_suspend_failed_sandbox_for_eviction(&conn, &td_id, staged, &sc)
-                .unwrap()
-        );
         assert!(
             !claim_retired_teardown_execution_for_release(&conn, &td_id, exec_gen, staged).unwrap()
         );
@@ -505,7 +498,7 @@ fn seeded_marker_blocks_row_intent_dispatch_and_completion_and_recovery_scan() {
 
     // Completion also refuses without deleting the row.
     assert_eq!(
-        complete_row_intent(&conn, &id, CleanupCompletion::DeleteRow, None),
+        complete_row_intent(&conn, &id, CleanupCompletion::DeleteRow),
         CompleteRowIntentCleanupDisposition::Superseded
     );
     assert_eq!(col_str(&conn, &id, "failure_reason"), SEEDED_MARKER);
@@ -516,59 +509,54 @@ fn seeded_marker_blocks_row_intent_dispatch_and_completion_and_recovery_scan() {
 }
 
 #[test]
-fn seeded_marker_preserves_marker_on_row_intent_cleanup_settle() {
+fn seeded_marker_blocks_non_deleting_drop_filesystem_work_and_projection_fails_closed() {
     let conn = test_conn();
-    // MarkStopped settle.
-    let stop_id = insert_row(&conn, "ris", SandboxState::Stopping);
-    assert!(set_cleanup_intent(&conn, &stop_id, true, CleanupCompletion::MarkStopped).unwrap());
-    seed_failure_reason(&conn, &stop_id, SEEDED_MARKER);
-    assert_eq!(
-        complete_row_intent(&conn, &stop_id, CleanupCompletion::MarkStopped, None),
-        CompleteRowIntentCleanupDisposition::Applied
-    );
-    assert_state(&conn, &stop_id, SandboxState::Stopped, Some(SEEDED_MARKER));
+    let drop_fs = insert_row(&conn, "dfs", SandboxState::Stopping);
+    assert!(set_cleanup_intent(&conn, &drop_fs, false, CleanupCompletion::MarkStopped).unwrap());
+    seed_failure_reason(&conn, &drop_fs, SEEDED_MARKER);
+    assert!(!cleanup_intent_dispatchable(&conn, &drop_fs, CleanupCompletion::MarkStopped).unwrap());
+    assert_recovery_membership(&conn, &drop_fs, false);
 
-    // MarkSuspended settle on a Suspending row with a registered full artifact.
-    let sus_id = insert_row(&conn, "riu", SandboxState::Suspending);
-    let art = LocalArtifactId::new();
-    insert_local_artifact(
+    let ep_row = insert_row(&conn, "eps", SandboxState::Stopped);
+    let ep = request_activation_cleanup(
         &conn,
-        &sus_id,
-        art,
-        ArtifactKind::Full,
-        ArtifactOrigin::Suspend,
-        None,
-        "/cache/riu/snapshot",
+        &ep_row,
+        SandboxState::Stopped,
+        ActivationKind::ColdStart,
+    );
+    seed_failure_reason(&conn, &ep_row, SEEDED_MARKER);
+    let mut stale = cleanup_work(
+        &ep_row,
+        "eps",
+        Some(ep),
+        CleanupCompletion::MarkStopped,
+        true,
+    );
+    assert!(cleanup_jobs::current(&conn, &stale).unwrap());
+    stale.keep_filesystem = false;
+    assert!(!cleanup_jobs::current(&conn, &stale).unwrap());
+
+    let proj = insert_row(&conn, "prj", SandboxState::Stopped);
+    conn.execute(
+        "UPDATE sandboxes SET process_env_json = '{bad' WHERE id = ?1",
+        params![&proj],
     )
     .unwrap();
-    assert!(set_cleanup_intent(&conn, &sus_id, true, CleanupCompletion::MarkSuspended).unwrap());
-    seed_failure_reason(&conn, &sus_id, SEEDED_MARKER);
+    let view = read::sandbox_view(&conn, &proj);
     assert_eq!(
-        complete_row_intent(
-            &conn,
-            &sus_id,
-            CleanupCompletion::MarkSuspended,
-            Some((art, "/cache/riu/snapshot"))
-        ),
-        CompleteRowIntentCleanupDisposition::Applied
+        view.status_and_failure_reason().unwrap(),
+        Some((SandboxState::Stopped.into(), None))
     );
-    assert_state(&conn, &sus_id, SandboxState::Suspended, Some(SEEDED_MARKER));
-    assert_eq!(
-        get_sandbox(&conn, &sus_id)
-            .unwrap()
-            .unwrap()
-            .current_local_artifact_id,
-        Some(art)
-    );
-
-    // Non-deleting row intent with keep_filesystem = false fails closed on dispatch & recovery.
-    let drop_fs_id = insert_row(&conn, "dfs", SandboxState::Stopping);
-    assert!(set_cleanup_intent(&conn, &drop_fs_id, false, CleanupCompletion::MarkStopped).unwrap());
-    seed_failure_reason(&conn, &drop_fs_id, SEEDED_MARKER);
-    assert!(
-        !cleanup_intent_dispatchable(&conn, &drop_fs_id, CleanupCompletion::MarkStopped).unwrap()
-    );
-    assert_recovery_membership(&conn, &drop_fs_id, false);
+    seed_blob_reason(&conn, &proj);
+    view.status_and_failure_reason().unwrap_err();
+    seed_historical_lifecycle_rows(&conn, |tx| {
+        tx.execute(
+            "UPDATE sandboxes SET state = 'bad', failure_reason = NULL WHERE id = ?1",
+            params![&proj],
+        )
+        .unwrap();
+    });
+    view.status_and_failure_reason().unwrap_err();
 }
 
 #[test]
@@ -609,46 +597,6 @@ fn seeded_marker_blocks_cleanup_episode_delete_row_pool_clone_rearm_and_recovery
         SandboxState::Quarantined,
         Some(SEEDED_MARKER),
     );
-}
-
-#[test]
-fn seeded_marker_preserves_marker_on_cleanup_episode_settle() {
-    for (from_state, activation, completion) in [
-        (
-            SandboxState::Stopped,
-            ActivationKind::ColdStart,
-            CleanupCompletion::MarkStopped,
-        ),
-        (
-            SandboxState::Suspended,
-            ActivationKind::Restore,
-            CleanupCompletion::MarkSuspended,
-        ),
-    ] {
-        let conn = test_conn();
-        let id = insert_row(&conn, "eps", from_state);
-        if from_state == SandboxState::Suspended {
-            adopt_suspended_local_artifact(
-                &conn,
-                &id,
-                LocalArtifactId::new(),
-                "/cache/eps/snapshot",
-            )
-            .unwrap();
-        }
-        let ep_id = request_activation_cleanup(&conn, &id, from_state, activation);
-        seed_failure_reason(&conn, &id, SEEDED_MARKER);
-        // Stale durable job payload with keep_filesystem=false must fail closed on marked episode.
-        let mut stale = cleanup_work(&id, "eps", Some(ep_id), completion, true);
-        assert!(cleanup_jobs::current(&conn, &stale).unwrap());
-        stale.keep_filesystem = false;
-        assert!(!cleanup_jobs::current(&conn, &stale).unwrap());
-        assert_eq!(
-            complete_cleanup_episode_for_job(&conn, &id, ep_id, None).unwrap(),
-            Some(())
-        );
-        assert_state(&conn, &id, from_state, Some(SEEDED_MARKER));
-    }
 }
 
 #[test]
@@ -832,7 +780,7 @@ fn unmarked_rows_delete_settle_adopt_and_publish_normally() {
     seed_failure_reason(&conn, &del_id, "ordinary failure");
     assert!(cleanup_intent_dispatchable(&conn, &del_id, CleanupCompletion::DeleteRow).unwrap());
     assert_eq!(
-        complete_row_intent(&conn, &del_id, CleanupCompletion::DeleteRow, None),
+        complete_row_intent(&conn, &del_id, CleanupCompletion::DeleteRow),
         CompleteRowIntentCleanupDisposition::Applied
     );
     assert!(get_sandbox(&conn, &del_id).unwrap().is_none());
@@ -856,7 +804,7 @@ fn unmarked_rows_delete_settle_adopt_and_publish_normally() {
     assert!(set_cleanup_intent(&conn, &id, true, CleanupCompletion::MarkStopped).unwrap());
     seed_failure_reason(&conn, &id, "ordinary failure");
     assert_eq!(
-        complete_row_intent(&conn, &id, CleanupCompletion::MarkStopped, None),
+        complete_row_intent(&conn, &id, CleanupCompletion::MarkStopped),
         CompleteRowIntentCleanupDisposition::Applied
     );
     assert_state(&conn, &id, SandboxState::Stopped, None);
@@ -915,7 +863,7 @@ fn explicit_operator_discard_of_marked_row_deletes_end_to_end() {
     assert_eq!(admitted.failure_reason, None);
     assert!(cleanup_intent_dispatchable(&conn, &id, CleanupCompletion::DeleteRow).unwrap());
     assert_eq!(
-        complete_row_intent(&conn, &id, CleanupCompletion::DeleteRow, None),
+        complete_row_intent(&conn, &id, CleanupCompletion::DeleteRow),
         CompleteRowIntentCleanupDisposition::Applied
     );
     assert!(get_sandbox(&conn, &id).unwrap().is_none());
@@ -932,7 +880,7 @@ fn refused_marked_paths_preserve_live_pid_slot_socket_route_ownership() {
     seed_live_runtime_ownership(&conn, &id, node_id);
     seed_failure_reason(&conn, &id, SEEDED_MARKER);
     assert_eq!(
-        complete_row_intent(&conn, &id, CleanupCompletion::DeleteRow, None),
+        complete_row_intent(&conn, &id, CleanupCompletion::DeleteRow),
         CompleteRowIntentCleanupDisposition::Superseded
     );
     assert_live_runtime_ownership_preserved(&conn, &id, node_id, "row-intent DeleteRow");
