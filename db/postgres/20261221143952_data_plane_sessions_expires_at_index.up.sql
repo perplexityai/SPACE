@@ -1,0 +1,23 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Non-partial B-tree index on `data_plane_sessions.expires_at` so
+-- `delete_ended_sessions` (data-plane-session-retention) can find expired
+-- sessions with a bounded index range scan (`WHERE expires_at IS NOT NULL AND
+-- expires_at < $cutoff ORDER BY expires_at ASC LIMIT $limit`) instead of a
+-- sequential scan over the full table.
+--
+-- Non-partial by design: the migration guard forbids partial indexes (see
+-- db/README.md). B-tree deduplication stores NULL entries compactly as posting
+-- lists while keeping non-null expiry timestamps sorted at the leading end of
+-- the index. `expires_at` is set on INSERT and never updated, so existing HOT
+-- updates on `data_plane_sessions` remain HOT.
+--
+-- CONCURRENTLY avoids blocking concurrent session writes during the index
+-- build; IF NOT EXISTS is omitted so an aborted build leaving an INVALID index
+-- is not silently recorded as applied. If a concurrent build fails, quiesce
+-- space-db-migrator, confirm no session is still building on
+-- public.data_plane_sessions, run this migration's down statement by hand, and
+-- rerun `space-db-migrator control-plane up`.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_data_plane_sessions_expires_at
+    ON public.data_plane_sessions USING btree (expires_at);
