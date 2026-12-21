@@ -3,9 +3,8 @@
 # pinned downloads (//bazel/iac) and every check reads only checked-in files.
 # init, validate and terraform test need provider downloads and are not here.
 
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-
-_STATIC_CHECK = "//bazel/iac:static_check.sh"
+load("@rules_python//python:defs.bzl", "py_test")
+load("//bazel/iac:iac_test.bzl", "iac_test")
 
 _TERRAFORM_ROOTS = [
     "modules/ecr-repositories",
@@ -20,17 +19,16 @@ _TERRAFORM_FMT_EXTENSIONS = [
     ".tfvars",
 ]
 
-sh_test(
+# Local `terraform init` output and local-backend overrides; never checked in.
+_LOCAL_ONLY = [
+    "**/.terraform/**",
+    "**/*_override.tf",
+]
+
+iac_test(
     name = "terraform_fmt_test",
     size = "small",
-    srcs = [_STATIC_CHECK],
-    args = [
-        "terraform-fmt",
-        "$(rootpath //bazel/iac:terraform)",
-    ] + ["infra/space/aws/" + root for root in _TERRAFORM_ROOTS],
-    data = [
-        "//bazel/iac:terraform",
-    ] + glob(
+    srcs = glob(
         # Every file type `terraform fmt -recursive` formats.
         [
             root + "/**/*" + ext
@@ -39,72 +37,68 @@ sh_test(
         ],
         # Not every root has every file type yet.
         allow_empty = True,
-        # Local `terraform init` output; never checked in.
-        exclude = ["**/.terraform/**"],
+        exclude = _LOCAL_ONLY,
     ),
+    args = ["infra/space/aws/" + root for root in _TERRAFORM_ROOTS],
+    mode = "terraform-fmt",
+    tool = "//bazel/iac:terraform",
 )
 
-sh_test(
+# A provider or backend block would stop other roots from calling the module.
+py_test(
     name = "ecr_module_no_provider_backend_test",
     size = "small",
-    srcs = [_STATIC_CHECK],
-    args = [
-        "no-provider-backend",
-        "infra/space/aws/modules/ecr-repositories",
-    ],
-    data = glob(
-        ["modules/ecr-repositories/**/*.tf"],
-        exclude = ["**/.terraform/**"],
+    srcs = ["no_provider_backend_test.py"],
+    args = ["$(rlocationpaths :ecr_module_tf)"],
+    data = [":ecr_module_tf"],
+    main = "no_provider_backend_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+filegroup(
+    name = "ecr_module_tf",
+    testonly = True,
+    srcs = glob(
+        ["modules/ecr-repositories/*.tf"],
+        exclude = _LOCAL_ONLY,
     ),
 )
 
-sh_test(
+iac_test(
     name = "postgresql_chart_lint_test",
     size = "small",
-    srcs = [_STATIC_CHECK],
+    srcs = glob(["reference/addons/charts/postgresql/**"]),
     args = [
-        "helm-lint",
-        "$(rootpath //bazel/system_tools:helm)",
         "infra/space/aws/reference/addons/charts/postgresql",
         "--set",
         "credentials.password=lint",
         "--set",
         "image=lint",
     ],
-    data = [
-        "//bazel/system_tools:helm",
-    ] + glob(["reference/addons/charts/postgresql/**"]),
+    mode = "helm-lint",
+    tool = "//bazel/system_tools:helm",
 )
 
-sh_test(
+iac_test(
     name = "valkey_chart_lint_test",
     size = "small",
-    srcs = [_STATIC_CHECK],
+    srcs = glob(["reference/addons/charts/valkey/**"]),
     args = [
-        "helm-lint",
-        "$(rootpath //bazel/system_tools:helm)",
         "infra/space/aws/reference/addons/charts/valkey",
         "--set",
         "password=lint",
         "--set",
         "image=lint",
     ],
-    data = [
-        "//bazel/system_tools:helm",
-    ] + glob(["reference/addons/charts/valkey/**"]),
+    mode = "helm-lint",
+    tool = "//bazel/system_tools:helm",
 )
 
-sh_test(
+iac_test(
     name = "addons_verify_shellcheck_test",
     size = "small",
-    srcs = [_STATIC_CHECK],
-    args = [
-        "shellcheck",
-        "$(rootpath //bazel/iac:shellcheck)",
-        "infra/space/aws/reference/addons/verify.sh",
-    ],
-    data = [
-        "reference/addons/verify.sh",
-        "//bazel/iac:shellcheck",
-    ],
+    srcs = ["reference/addons/verify.sh"],
+    args = ["infra/space/aws/reference/addons/verify.sh"],
+    mode = "shellcheck",
+    tool = "//bazel/iac:shellcheck",
 )

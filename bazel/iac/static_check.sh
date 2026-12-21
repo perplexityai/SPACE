@@ -1,15 +1,27 @@
 #!/usr/bin/env bash
-# Hermetic infrastructure checks for Bazel tests. Each tool is a pinned,
-# checksummed download passed in by runfiles path; nothing is looked up on PATH.
-# Sources are copied out of the runfiles tree first because the tools skip
-# symlinked files when they walk a directory.
+# --- begin runfiles.bash initialization v3 ---
+set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+# shellcheck disable=SC1090
+source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$0.runfiles/$f" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+# --- end runfiles.bash initialization v3 ---
+
+# Hermetic infrastructure checks for Bazel tests (see iac_test.bzl). Each tool
+# is a pinned, checksummed download passed in by runfiles key; nothing is
+# looked up on PATH. The declared sources, listed after --srcs, are copied by
+# runfiles key to their workspace paths under a work tree first: the tools
+# skip symlinked files when they walk a directory, and a manifest-only
+# runfiles layout has no directories to walk.
 #
-# Usage, from the runfiles root (the test's working directory):
-#   static_check.sh terraform-fmt TERRAFORM DIR...
-#   static_check.sh no-provider-backend DIR
-#   static_check.sh packer-fmt PACKER DIR
-#   static_check.sh helm-lint HELM CHART_DIR [HELM_LINT_ARGS...]
-#   static_check.sh shellcheck SHELLCHECK FILE...
+# Usage (DIR and FILE are workspace paths of staged sources):
+#   static_check.sh terraform-fmt TERRAFORM DIR... --srcs KEY...
+#   static_check.sh packer-fmt PACKER DIR --srcs KEY...
+#   static_check.sh helm-lint HELM CHART_DIR [HELM_LINT_ARGS...] --srcs KEY...
+#   static_check.sh shellcheck SHELLCHECK FILE... --srcs KEY...
 set -euo pipefail
 
 # Terraform and Packer otherwise call home to check for newer releases.
@@ -24,21 +36,52 @@ trap 'rm -rf "${work}"' EXIT
 # Keep Helm state inside the test sandbox.
 export HELM_CACHE_HOME="${work}/.helm/cache" HELM_CONFIG_HOME="${work}/.helm/config" HELM_DATA_HOME="${work}/.helm/data"
 
-tool() {
-  local path="$1"
-  if [[ ! -x "${path}" ]]; then
-    echo "static_check: pinned tool ${path} is missing or not executable" >&2
+resolve() {
+  local path
+  path="$(rlocation "$1")" || true
+  if [[ -z "${path}" || ! -e "${path}" ]]; then
+    echo "static_check: runfile $1 is missing" >&2
     exit 1
   fi
-  printf '%s\n' "$(cd "$(dirname "${path}")" && pwd)/$(basename "${path}")"
+  printf '%s\n' "${path}"
 }
 
-# Copy DIR under the work tree and require at least one file matching NAME.
-copy_dir() {
+tool() {
+  local path
+  path="$(resolve "$1")"
+  if [[ ! -x "${path}" ]]; then
+    echo "static_check: pinned tool $1 is not executable" >&2
+    exit 1
+  fi
+  printf '%s\n' "${path}"
+}
+
+# Split the mode arguments from the --srcs keys and stage each source.
+args=()
+while (($#)) && [[ "$1" != --srcs ]]; do
+  args+=("$1")
+  shift
+done
+(($#)) || { echo "static_check: no --srcs" >&2; exit 1; }
+shift
+for key in "$@"; do
+  if [[ "${key}" != _main/* ]]; then
+    echo "static_check: ${key} is not a workspace source" >&2
+    exit 1
+  fi
+  src="$(resolve "${key}")"
+  mkdir -p "${work}/$(dirname "${key#_main/}")"
+  cp -L "${src}" "${work}/${key#_main/}"
+done
+set -- "${args[@]}"
+
+# Require at least one staged file matching NAME under DIR.
+require() {
   local dir="$1" name="$2" count
-  mkdir -p "${work}/${dir}"
-  cp -RL "${dir}/." "${work}/${dir}/"
-  count="$(find "${work}/${dir}" -type f -name "${name}" | wc -l | tr -d "[:space:]")"
+  count=0
+  if [[ -d "${work}/${dir}" ]]; then
+    count="$(find "${work}/${dir}" -type f -name "${name}" | wc -l | tr -d "[:space:]")"
+  fi
   if ((count == 0)); then
     echo "static_check: ${dir} has no ${name} files; the check would test nothing" >&2
     exit 1
@@ -52,24 +95,15 @@ case "${mode}" in
     shift
     "${terraform}" version
     for dir in "$@"; do
-      copy_dir "${dir}" '*.tf'
+      require "${dir}" '*.tf'
       (cd "${work}" && "${terraform}" fmt -check -recursive -diff "${dir}")
     done
-    ;;
-  no-provider-backend)
-    dir="$1"
-    copy_dir "${dir}" '*.tf'
-    # A provider or backend block would stop other roots from calling the module.
-    if grep -rnE '^[[:space:]]*(provider|backend)[[:space:]]*"' --include='*.tf' "${work}/${dir}"; then
-      echo "static_check: ${dir} must not declare a provider or backend block" >&2
-      exit 1
-    fi
     ;;
   packer-fmt)
     packer="$(tool "$1")"
     dir="$2"
     "${packer}" version
-    copy_dir "${dir}" '*.pkr.hcl'
+    require "${dir}" '*.pkr.hcl'
     (cd "${work}/${dir}" && "${packer}" fmt -check -diff .)
     ;;
   helm-lint)
@@ -77,17 +111,13 @@ case "${mode}" in
     chart="$2"
     shift 2
     "${helm}" version --short
-    copy_dir "${chart}" 'Chart.yaml'
+    require "${chart}" 'Chart.yaml'
     "${helm}" lint --strict "${work}/${chart}" "$@"
     ;;
   shellcheck)
     shellcheck="$(tool "$1")"
     shift
     "${shellcheck}" --version
-    for file in "$@"; do
-      mkdir -p "${work}/$(dirname "${file}")"
-      cp -L "${file}" "${work}/${file}"
-    done
     (cd "${work}" && "${shellcheck}" "$@")
     ;;
   *)
