@@ -220,3 +220,16 @@ def test_resolves_main_repo_at_prefix_loads() -> None:
     }
     violations = find_violations(files, seed_prefixes=("crates/",))
     assert len(violations) == 1 and "bazel/helper.bzl:1" in violations[0]
+
+
+def test_follows_select_keys_in_configurable_metadata_attrs() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/lib/BUILD.bazel": (
+            'rust_library(name = "lib", features = select({"//build_config:enabled": ["f"], "//conditions:default": []}), '
+            'visibility = ["//visibility:public"])\n'
+        ),
+        "build_config/BUILD.bazel": 'load("@rules_python//python:defs.bzl", "py_test")\nconfig_setting(name = "enabled")\n',
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert len(violations) == 1 and "build_config/BUILD.bazel:1" in violations[0]

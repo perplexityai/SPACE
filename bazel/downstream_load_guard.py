@@ -9,13 +9,11 @@ import re
 
 _LABEL_RE = re.compile(r"(?<![@a-zA-Z0-9_./:-])//([a-zA-Z0-9_./-]*)(?::([a-zA-Z0-9_./-]+))?")
 _DEFAULT_FORBIDDEN_NON_CRATE_LOADS = ("@space_dev_test_rules", "//bazel:sh_test.bzl", "//bazel:pytest.bzl")
-_METADATA_ATTRS = frozenset({
-    "name", "visibility", "tags", "features", "deprecation", "edition", "version",
-    "size", "timeout", "crate_name", "importpath", "message", "out", "outs",
-})
 _NON_BARE_REF_ATTRS = frozenset({
-    "args", "cmd", "env", "copts", "cxxopts", "linkopts", "rustc_flags", "rustc_env",
-    "defines", "local_defines", "includes", "go_package", "import_prefix", "strip_import_prefix", "testonly",
+    "args", "cmd", "copts", "crate_name", "cxxopts", "defines", "deprecation", "edition", "env",
+    "features", "go_package", "import_prefix", "importpath", "includes", "linkopts", "local_defines",
+    "message", "out", "outs", "rustc_env", "rustc_flags", "size", "strip_import_prefix", "tags",
+    "testonly", "timeout", "version",
 })
 
 
@@ -179,7 +177,7 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
         for kw in call.keywords:
             if kw.arg == "visibility":
                 is_public = "//visibility:public" in _iter_str_constants(kw.value)
-            elif kw.arg not in _METADATA_ATTRS:
+            elif kw.arg != "name":
                 for val in _iter_str_constants(kw.value):
                     norm = val.removeprefix("@@").removeprefix("@") if val.startswith(("@//", "@@//")) else val
                     if norm.startswith(":") and len(norm) > 1:
