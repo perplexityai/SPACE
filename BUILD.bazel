@@ -462,13 +462,13 @@ filegroup(
 )
 
 exports_files(
-    glob(["infra/space/kind/node/**"]),
+    ["MODULE.bazel"] + glob(["infra/space/kind/node/**"]),
     visibility = ["//bazel/kind_node:__pkg__"],
 )
 
 filegroup(
     name = "kind_node_files",
-    srcs = glob(["infra/space/kind/node/**"]),
+    srcs = glob(["infra/space/kind/node/**"]) + ["//bazel/kind_node:key_only_inputs"],
     visibility = [
         "//ci/scripts:__pkg__",
         "//scripts/tests:__pkg__",
@@ -509,6 +509,7 @@ filegroup(
     ) + [
         "Tiltfile",
         "examples/first_sandbox.py",
+        "//bazel/kind_node:key_only_inputs",
         "//ci:kind-direct-known-failures.txt",
         "//ci:mirrored-images.txt",
         "//ci/scripts:kind_host_inputs",

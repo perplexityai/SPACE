@@ -2545,13 +2545,14 @@ The production init container still stages the guest kernel into the cache.
 Recreate existing Kind clusters to pick up this node-image change.
 
 **Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) computes
-the tag from the first 16 hex digits of a SHA-256 over the input checksums
-and publication format. The build context holds only the Dockerfile and the
-files it copies. `ensure` uses a local image with that tag, else pulls it from
+the tag from the first 16 hex digits of a SHA-256 over the Docker context,
+Bazel node recipes, module pins and publication format. The Docker context
+holds only the Dockerfile and the files it copies. The `inputs` command lists
+all files in the key. `ensure` uses a local image with that tag, else pulls it from
 `ghcr.io/perplexityai/space-kind-node`, else builds it (about ten seconds on a
 warm Docker cache). The bring-up runs it before `kind create`, and the
 renderer writes the tag into the cluster config. Main CI publishes each new tag
-once; Kind CI jobs pull it and fall back to a build. Builds take the
+once; Bazel Kind CI instead loads its own manifest-tagged images. Local Docker builds take the
 `kindest/node` base from the third-party image mirror (`ci/mirrored-images.txt`)
 when `SPACE_CI_IMAGE_MIRROR` is set, and from the source otherwise.
 

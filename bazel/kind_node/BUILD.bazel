@@ -1,4 +1,6 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
@@ -76,8 +78,24 @@ pkg_tar(
     target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
-# Preserve the path order used by kind-node-image.sh inputs. The Dockerfile
-# participates in that public cache key, but not in layer construction.
+# Hash the Docker context first, then the Bazel recipes and pins in the
+# same order as kind-node-image.sh inputs. Only the former is staged by Docker.
+_KEY_ONLY_INPUTS = [
+    "//:MODULE.bazel",
+    "//bazel/kind_node:BUILD.bazel",
+    "//bazel/kind_node:configure.py",
+    "//bazel/kind_node:publish_metadata.py",
+    "//bazel/worker:BUILD.bazel",
+    "//bazel/worker:btrfs_progs.BUILD.bazel",
+    "//bazel/worker:util_linux.BUILD.bazel",
+]
+
+filegroup(
+    name = "key_only_inputs",
+    srcs = _KEY_ONLY_INPUTS,
+    visibility = ["//:__pkg__"],
+)
+
 _PUBLISHED_INPUTS = [
     _NODE + "Dockerfile",
     _NODE + "space-kind-node.sh",
@@ -86,7 +104,7 @@ _PUBLISHED_INPUTS = [
 ] + [_NODE + "systemd/" + unit for unit in _UNITS] + [
     "//infra/space/identity:node-identities.sh",
     "//scripts:lib/space-loop-devices.sh",
-]
+] + _KEY_ONLY_INPUTS
 
 py_binary(
     name = "publish_metadata",
@@ -119,6 +137,35 @@ oci_image(
         ":settings",
     ],
     visibility = ["//visibility:public"],
+)
+
+# Every explicit workspace source and each package defining image rules
+# must participate in the key. External archives are pinned by MODULE.bazel;
+# repository overlays are key-only inputs, not visible in deps(:image).
+_KEY_PACKAGES = [src.split(":")[0][2:] for src in _PUBLISHED_INPUTS if src.endswith(":BUILD.bazel")]
+
+genquery(
+    name = "unkeyed_image_deps",
+    expression = (
+        'let local = filter("^@{0,2}//", deps(//bazel/kind_node:image)) in ' +
+        '(kind("source file", $local) except set(%s)) union ' % " ".join(_PUBLISHED_INPUTS) +
+        '(kind("rule$", $local) except filter("^@{0,2}//(%s):", $local))' % "|".join(_KEY_PACKAGES)
+    ),
+    opts = ["--noimplicit_deps"],
+    scope = [":image"],
+)
+
+write_file(
+    name = "no_missing_inputs",
+    out = "no_missing_inputs.txt",
+    content = [],
+)
+
+diff_test(
+    name = "published_inputs_test",
+    failure_message = "Add missing image sources or rule packages' BUILD files to both publication input lists",
+    file1 = ":no_missing_inputs",
+    file2 = ":unkeyed_image_deps",
 )
 
 oci_push(
