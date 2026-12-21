@@ -9,7 +9,7 @@ import space_smoke as smoke
     "local.legacy_restore_publishes_route",
     tier="manual",
     manual_reason="Requires an isolated two-worker bench with restore preparation reuse enabled; briefly pauses scheduling.",
-    required_tools=("aws",),
+    required_tools=("aws", "kubectl", "docker"),
     sandbox=smoke.SandboxConfig(timeout=900),
 )
 def legacy_restore_publishes_route(test: smoke.KindEcw) -> None:
