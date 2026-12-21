@@ -87,13 +87,7 @@ jobs:
           bazel test "${PROFILE_FLAGS[@]}" --profile=bazel-profiles/repo-structure-test.profile.gz --config=ci --config=clippy \
             --test_tag_filters= --test_output=errors \
             //bazel:repo_structure_test //bazel:observability_otel_datadog_free_test \
-            //bazel:sbxmgr_graph_test
-          bazel test --config=ci --test_output=errors --//bazel/core:kind_test_hooks=true \
-            --output_groups=-clippy_checks,-rustfmt_checks //bazel:sbxmgr_graph_test
-          # Request the release-only test explicitly: a missing feature
-          # setting must fail rather than silently skip the configured graph.
-          bazel test --config=ci --config=release --noskip_incompatible_explicit_targets --test_output=errors \
-            --output_groups=-clippy_checks,-rustfmt_checks //bazel:release_features_test
+            //bazel:sbxmgr_graph_test //bazel:kind_sbxmgr_graph_test //bazel:lint_release_features_test
       - name: Name the Cargo registry cache
         id: cargo-cache-keys
         run: python3 ci/scripts/package-cache.py key cargo --output-prefix cargo-

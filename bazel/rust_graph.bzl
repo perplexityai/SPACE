@@ -1,6 +1,15 @@
 """Extract configured Rust dependency and feature facts, without compiling the roots."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@with_cfg.bzl", "with_cfg")
+
+# Check the release feature closure without stamping the lint build.
+# buildifier: disable=unused-variable
+release_features_filegroup, _release_features_internal = (
+    with_cfg(native.filegroup)
+        .set(Label("//bazel/core:release_features"), True)
+        .build()
+)
 
 _GraphInfo = provider("Configured Rust crate and transitive graph rows.", fields = ["crate", "rows"])
 
