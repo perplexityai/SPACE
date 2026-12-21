@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Provide the Kind node image for SPACE sandbox workers and builders
-# (infra/space/kind/node/Dockerfile) without rebuilding it on every bring-up.
+# (//bazel/kind_node:image) without rebuilding it on every bring-up.
 #
 # The immutable publication tag is a checkout key, not a manifest digest.
-# Hash the Docker context and Bazel build inputs (paths and contents), then
+# Hash the node layer's sources and Bazel build inputs (paths and contents), then
 # the format salt. Local Bazel tarballs use separate manifest-derived tags.
 #
 #   ref      print the image reference for the current tree
-#   base     print the pinned kindest/node base (the Dockerfile's FROM)
+#   base     print the pinned kindest/node base (BASE_IMAGE below)
 #   cluster-base
 #            print the kindest/node the cluster config names for the nodes
 #            that do not run the SPACE image: the base, or, when
@@ -41,13 +41,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 MIRROR_IMAGES="${REPO_ROOT}/ci/scripts/mirror-images.sh"
 REPOSITORY="${SPACE_KIND_NODE_IMAGE_REPOSITORY:-ghcr.io/perplexityai/space-kind-node}"
-DOCKERFILE=infra/space/kind/node/Dockerfile
-# The node layer's sources. Nothing builds the Dockerfile any more: it pins the
-# base (`base`) and stays in the key, so the published tag does not move.
-# //bazel/kind_node hashes this list in the same order, and its
-# published_inputs_test fails when the image gains a source the key lacks.
+# The node image kind v0.30.0 (install-prereqs.sh) defaults to, pinned by its
+# multi-platform index. The control-plane and infra nodes run it unchanged, so
+# every node runs one Kubernetes version. //bazel/kind_node:image builds on its
+# linux/amd64 manifest, which MODULE.bazel pins and ci/mirrored-images.txt
+# pairs with this index; scripts/tests/test-kind-node-image.sh holds the three
+# together.
+BASE_IMAGE=kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a
+# The node layer's sources. //bazel/kind_node hashes this list in the same
+# order, and its published_inputs_test fails when the image gains a source the
+# key lacks.
 INPUTS=(
-  "${DOCKERFILE}"
   infra/space/kind/node/space-kind-node.sh
   infra/space/kind/node/containerd/space-runtime.toml
   infra/space/kind/node/kubelet/50-space.conf
@@ -98,11 +102,11 @@ image_ref() {
 }
 
 base_ref() {
-  awk 'toupper($1) == "FROM" { print $2; exit }' "${REPO_ROOT}/${DOCKERFILE}"
+  printf '%s\n' "${BASE_IMAGE}"
 }
 
 # `kind create` pulls a node image only when the reference the config gives it
-# does not resolve locally. The Dockerfile pins the multi-platform index, and
+# does not resolve locally. BASE_IMAGE pins the multi-platform index, and
 # the mirror holds that index's linux/amd64 manifest, so the copy `ensure`
 # pulls from the mirror resolves under the manifest's digest and not the
 # index's. The config names that digest only while the mirror's record of the

@@ -2549,9 +2549,9 @@ Recreate existing Kind clusters to pick up this node-image change.
 **Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) computes
 the tag from the first 16 hex digits of a SHA-256 over the node layer's
 sources, Bazel node recipes, module pins and publication format. The `inputs`
-command lists all files in the key. Nothing builds
-[`node/Dockerfile`](node/Dockerfile) any more: it pins the base and stays in
-the key. `ensure` uses a local image with that tag, else pulls it from
+command lists all files in the key. The script also pins the `kindest/node`
+base by its multi-platform index; `MODULE.bazel` pins the linux/amd64 manifest
+the image is built on. `ensure` uses a local image with that tag, else pulls it from
 `ghcr.io/perplexityai/space-kind-node`. The bring-up runs it before
 `kind create`, and the renderer writes the tag into the cluster config. Main CI
 publishes each new tag once; Bazel Kind CI instead loads its own

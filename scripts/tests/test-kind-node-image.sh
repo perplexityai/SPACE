@@ -39,26 +39,22 @@ while IFS= read -r input; do
 done < <(bash "$image_script" inputs)
 [[ "$(copy_ref)" == "$ref" ]] || fail "restoring the inputs did not restore the tag"
 
-# Every file the Dockerfile copies is an input, so none can change the image
-# without changing the tag.
-inputs="$(bash "$image_script" inputs)"
-while read -r source; do
-  if [[ "$source" == */ ]]; then
-    for file in "$repo_root/$source"*; do
-      grep -qxF "${file#"$repo_root/"}" <<<"$inputs" \
-        || fail "the Dockerfile copies ${file#"$repo_root/"}, which the tag does not cover"
-    done
-  else
-    grep -qxF "$source" <<<"$inputs" || fail "the Dockerfile copies $source, which the tag does not cover"
-  fi
-done < <(awk 'toupper($1) == "COPY" { for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' \
-  "$repo_root/infra/space/kind/node/Dockerfile")
+# //bazel/kind_node:published_inputs_test holds the other direction: every
+# source the image takes is an input.
 
 # ── One base for every node, and the mirror carries it ───────────────────────
 base="$(bash "$image_script" base)"
 [[ "$base" =~ ^kindest/node:v[0-9.]+@sha256:[0-9a-f]{64}$ ]] || fail "the base is not pinned by digest: $base"
 bash "$repo_root/ci/scripts/mirror-images.sh" listed "$base" \
   || fail "$base is not in ci/mirrored-images.txt"
+# The SPACE node image builds on the linux/amd64 manifest the mirror list pairs
+# with that index, so the other nodes cannot drift to another Kubernetes build.
+listed_manifest="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$base")"
+listed_manifest="${listed_manifest##*@}"
+bazel_manifest="$(awk '/name = "oci_kindest_node"/ { found = 1 } found && /digest = / { gsub(/[",]/, "", $3); print $3; exit }' \
+  "$repo_root/MODULE.bazel")"
+[[ "$bazel_manifest" =~ ^sha256:[0-9a-f]{64}$ && "$bazel_manifest" == "$listed_manifest" ]] \
+  || fail "MODULE.bazel builds the node image on ${bazel_manifest:-no digest}, not the ${listed_manifest} that ci/mirrored-images.txt pairs with $base"
 
 # In GitHub CI the other nodes name the base by the digest the mirror holds,
 # the one a pull from the mirror resolves under, but only while the mirror's

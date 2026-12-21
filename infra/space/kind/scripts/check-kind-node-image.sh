@@ -5,7 +5,7 @@
 # Sandbox workers and builders get their node layer (btrfs /space/cache,
 # cgroup subtree, loop devices, device permissions, /space skeleton) from that
 # image, baked in at build time the way a production node image bakes it
-# (infra/space/kind/node/Dockerfile). Docker fixes a container's image when it
+# (//bazel/kind_node:image). Docker fixes a container's image when it
 # creates the container, so a cluster created before the image existed, or from
 # an older build of it, keeps its node layer for its whole life: the node
 # service pods would wait for a btrfs /space/cache that never appears, or run
