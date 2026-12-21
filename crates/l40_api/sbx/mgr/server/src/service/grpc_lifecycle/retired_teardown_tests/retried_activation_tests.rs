@@ -29,9 +29,14 @@ impl CurrencyClusterApi {
         }
     }
 
-    fn bound() -> Self {
+    fn unpublished() -> Self {
         let mut api = Self::new(ExecutionCurrency::Current);
         api.response.pod_uid = Some("restore-pod".into());
+        api
+    }
+
+    fn bound() -> Self {
+        let mut api = Self::unpublished();
         api.response.route_activation_id =
             Some(crate::service::recovery_cross_node::tests::RESTORE_ROUTE.into());
         api
@@ -229,6 +234,8 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
     other_pod.pod_uid = Some("successor".into());
     let mut other_route = api.response.clone();
     other_route.route_activation_id = Some(SandboxActivationAttemptId::new().to_string());
+    let mut malformed = api.response.clone();
+    malformed.route_activation_id = Some(String::new());
     let cases = [
         (
             CurrencyClusterApi::new(ExecutionCurrency::Retired).response,
@@ -242,8 +249,10 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
             CurrencyClusterApi::new(ExecutionCurrency::Current).response,
             Unavailable,
         ),
+        (CurrencyClusterApi::unpublished().response, Unavailable),
         (other_pod, FailedPrecondition),
         (other_route, FailedPrecondition),
+        (malformed, FailedPrecondition),
     ];
     api.replies
         .lock()
@@ -373,11 +382,12 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
 async fn prepared_restore_withholds_an_unpublished_in_place_replacement() {
     let api = CurrencyClusterApi::bound();
     api.replies.lock().unwrap().extend([
-        api.response.clone(), // before receive
-        Default::default(),   // refuse admission
-        api.response.clone(), // admit, but verification fails
-        api.response.clone(), // admit the verified replacement
-        Default::default(),   // refuse activation after repinning
+        api.response.clone(),                       // before receive
+        CurrencyClusterApi::unpublished().response, // binding lost during receive
+        api.response.clone(),                       // admit, but verification fails
+        api.response.clone(),                       // admit the verified replacement
+        CurrencyClusterApi::unpublished().response, // binding lost after repinning
+        CurrencyClusterApi::unpublished().response, // still missing on retry
     ]);
     with_cluster_api(api, async || Box::pin(check_in_place_replacement()).await).await;
 }
@@ -585,9 +595,7 @@ async fn check_in_place_replacement() {
 
     // Retry from B's durable row and receipt, not the pre-receive row for A.
     service.reuse_restore_preparation = true;
-    let response = with_completed_restore_scope(
-        &service,
-        scope,
+    let retry = || {
         Box::pin(service.start_sandbox(
             StartRequest {
                 sandbox_id: id.clone(),
@@ -599,8 +607,13 @@ async fn check_in_place_replacement() {
                 ..Default::default()
             },
             false,
-        )),
-    )
+        ))
+    };
+    let response = with_completed_restore_scope(&service, scope, async {
+        assert_eq!(retry().await.unwrap_err().code(), tonic::Code::Unavailable);
+        refuse_local(&service, b).await;
+        retry().await
+    })
     .await
     .unwrap();
     assert_eq!(response.into_inner().pid, 4242);
@@ -792,7 +805,7 @@ async fn prepared_restore_upgrade_stage_retires_the_scope_before_cold_boot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
+async fn prepared_restore_keeps_legacy_checkpoints_on_the_ordinary_path() {
     use crate::service::{restore_preparation, start, tail_support};
     with_cluster_api(CurrencyClusterApi::bound(), async || {
         for shape in [Checkpoint::VersionOne, Checkpoint::WithoutArtifactId] {
@@ -814,10 +827,13 @@ async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
                 )
             );
             assert!(
-                restore_preparation::admit_checkpoint(Some(claim), &staged.meta)
-                    .await
-                    .unwrap()
-                    .is_none()
+                restore_preparation::admit_checkpoint(
+                    Some(restore_preparation::CheckpointClaim::Bound(claim)),
+                    &staged.meta
+                )
+                .await
+                .unwrap()
+                .is_none()
             );
             // Recover the complete canonical root without a receipt or
             // another pull. No transfer or node service is listening.
@@ -860,6 +876,99 @@ async fn prepared_restore_keeps_legacy_execution_on_the_ordinary_path() {
                     .exists()
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_route_does_not_require_a_prepared_checkpoint() {
+    use crate::service::restore_preparation::{CheckpointClaim, admit_checkpoint};
+    let api = CurrencyClusterApi::bound();
+    let mut wrong_pod = CurrencyClusterApi::unpublished().response;
+    wrong_pod.pod_uid = Some("other-pod".into());
+    api.replies.lock().unwrap().extend([
+        wrong_pod,
+        CurrencyClusterApi::new(ExecutionCurrency::Current).response,
+        CurrencyClusterApi::unpublished().response,
+    ]);
+    with_cluster_api(api, async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, received, staged, _) = received_suspend(dir.path(), Checkpoint::Current);
+        let admit = || {
+            admit_checkpoint(
+                Some(CheckpointClaim::Initial(&received.claim)),
+                &staged.meta,
+            )
+        };
+        for expected in [tonic::Code::FailedPrecondition, tonic::Code::Unavailable] {
+            let Err(crate::snapshot_restore::RestoreError::AdmissionRejected(error)) =
+                admit().await
+            else {
+                panic!("invalid binding must refuse a first restore");
+            };
+            assert_eq!(error.code(), expected);
+        }
+        assert!(admit().await.unwrap().is_none());
+        assert_eq!(
+            admit().await.unwrap(),
+            Some((&received.claim, received.artifact))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_route_can_finish_an_interrupted_ordinary_restore() {
+    use crate::service::{recovery_cross_node::tests::write_received, restore_preparation, start};
+    let api = CurrencyClusterApi::bound();
+    api.replies.lock().unwrap().extend([
+        CurrencyClusterApi::unpublished().response,
+        CurrencyClusterApi::unpublished().response,
+    ]);
+    with_cluster_api(api, async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, received, staged, request) =
+            received_suspend(dir.path(), Checkpoint::Current);
+        let id = &staged.meta.sandbox_id;
+        let root = service.cache_root().join(id);
+        // The root rename landed, but the writer died before publishing
+        // the ordinary checkpoint. A checkpoint without a producer pin
+        // cannot be a reusable preparation.
+        let mut unpinned = staged.meta.clone();
+        unpinned.local_artifact_id = None;
+        write_received(&root, &received.source, &unpinned);
+        service.stage_missing_checkpoint(request).await.unwrap();
+        let row = service.lookup_sandbox(id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, None);
+        service.require_published_checkpoint(id).unwrap();
+        // A later in-place restage also settles its transfer without a
+        // handoff, even if the route appears while the receive is running.
+        let scope = service
+            .create_restore_transfer_scope(
+                id,
+                received.scope.execution_generation,
+                received.scope.activation_attempt_id,
+            )
+            .unwrap();
+        let claim = service
+            .retry_preparation_claim(&row, &received.claim)
+            .await
+            .unwrap();
+        write_received(&root, &received.source, &staged.meta);
+        let ordinary = start::finish_in_place_restore(&service, &row, scope, claim, staged.clone())
+            .await
+            .unwrap();
+        assert!(ordinary.preparation.is_none());
+        service.require_published_checkpoint(id).unwrap();
+        assert_eq!(
+            service
+                .lookup_sandbox(id)
+                .unwrap()
+                .current_local_artifact_id,
+            Some(received.artifact)
+        );
+        assert!(!root.join(restore_preparation::RECEIPT).exists());
     })
     .await;
 }
