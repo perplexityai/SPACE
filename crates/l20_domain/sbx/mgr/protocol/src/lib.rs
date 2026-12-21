@@ -185,19 +185,59 @@ pub const SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE: &str =
 /// evidence. Its runtime may still be live; deleting its files is not a safe
 /// recovery action.
 pub const SUSPEND_CAPTURE_UNRESOLVED: &str = "suspend_capture_unresolved";
+/// Reserved `failure_reason` prefix recognized on a sandbox held with an
+/// unretired restore-upgrade backup (`d-operation-restore-upgrade-*`).
+/// Like suspend retention evidence, ordinary delete and cluster-deleted
+/// eviction refuse the row until an operator explicitly discards it.
+pub const RESTORE_UPGRADE_RETAINED_BACKUP: &str = "restore_upgrade_retained_backup";
 
-/// The shared retention policy for suspend evidence: whether a quarantined or
-/// failed sandbox with this `failure_reason` keeps its retained filesystem.
-/// An ordinary delete refuses such a row, and so does the eviction that
-/// follows a cluster-deleted report. Only an operator's discard delete
-/// (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
-/// Here so the CLI checks a row by the same rule before it sends a discard,
-/// which an older sandbox-manager would run as an ordinary delete.
-pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
+/// Response header on `State` advertising that this sandbox-manager recognizes
+/// [`RESTORE_UPGRADE_RETAINED_BACKUP`] in erase-safety and discard admission.
+/// Absent on older managers, including pre-discard servers that ignore
+/// `DeleteRequest.discard_retained_filesystem_reason` and run an ordinary
+/// delete (which refuses only the two legacy suspend sentinels).
+pub const RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA: &str =
+    "x-space-restore-upgrade-retention-supported";
+
+pub fn response_supports_restore_upgrade_retention(
+    metadata: &tonic::metadata::MetadataMap,
+) -> bool {
+    metadata
+        .get(RESTORE_UPGRADE_RETENTION_SUPPORTED_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
+/// Whether `failure_reason` matches one of the two legacy exact suspend
+/// sentinels. Used by store quarantine classification so only suspend
+/// capture/publish failures receive `SuspendSnapshotPublicationFailed`.
+pub fn legacy_suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
     matches!(
         failure_reason,
         Some(SUSPEND_PUBLISH_FAILED_NO_ARTIFACT_RUNTIME_GONE | SUSPEND_CAPTURE_UNRESOLVED)
     )
+}
+
+/// Whether `failure_reason` carries the restore-upgrade retained-backup marker.
+pub fn is_restore_upgrade_retained_backup_reason(failure_reason: Option<&str>) -> bool {
+    matches!(failure_reason, Some(RESTORE_UPGRADE_RETAINED_BACKUP))
+        || failure_reason.is_some_and(|reason| {
+            reason
+                .strip_prefix(RESTORE_UPGRADE_RETAINED_BACKUP)
+                .is_some_and(|rest| {
+                    rest.starts_with(':') || rest.starts_with(';') || rest.starts_with(' ')
+                })
+        })
+}
+
+/// The shared retention policy for erase safety: whether a quarantined or
+/// failed sandbox with this `failure_reason` keeps its retained filesystem
+/// (either suspend capture/publish evidence or a restore-upgrade retained
+/// backup). An ordinary delete refuses such a row, and so does the eviction
+/// that follows a cluster-deleted report. Only an operator's discard delete
+/// (`DeleteRequest.discard_retained_filesystem_reason`) removes it.
+pub fn suspend_evidence_requires_retention(failure_reason: Option<&str>) -> bool {
+    legacy_suspend_evidence_requires_retention(failure_reason)
+        || is_restore_upgrade_retained_backup_reason(failure_reason)
 }
 pub const PROCESS_OUTPUT_CURSOR_HEALTH_SERVICE: &str =
     "space.sandbox-manager.capability.process-output-cursor.v1";

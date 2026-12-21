@@ -98,7 +98,8 @@ impl PeriodicQuarantineRecoveryScan {
                     (s.state IN ('quarantined', 'restoring')
                      AND qs.source = ?3 AND cleanup.sandbox_id IS NULL
                      AND (qs.next_action_owner IS NULL OR qs.next_action_owner = ?4)) IS TRUE,
-                    qs.last_error
+                    qs.last_error,
+                    s.failure_reason
                FROM sandbox_quarantine_state qs
                LEFT JOIN sandboxes s ON s.id = qs.sandbox_id
                LEFT JOIN sandbox_cleanup_episodes cleanup ON cleanup.sandbox_id = s.id

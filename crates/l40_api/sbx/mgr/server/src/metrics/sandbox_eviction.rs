@@ -117,8 +117,13 @@ pub fn malformed_updated_at(rows: u64) {
 ///   snapshot no local artifact records (a publication that failed after
 ///   writing it), which the eviction would delete. It stays until someone
 ///   backs the snapshot up or deletes it, so the row is backed off.
-/// - `local_read_error` — the node-local SQLite read of one candidate failed;
-///   that row is backed off while the scan continues.
+/// - `retained_filesystem_only_copy` — the sandbox holds a retained
+///   filesystem-only copy (such as an unretired restore-upgrade backup on
+///   disk) that eviction must not erase. It stays until the backup is retired
+///   or the sandbox is deleted, so the row is backed off.
+/// - `local_read_error` — reading one candidate's node-local SQLite state or
+///   snapshot directory failed; that row is backed off while the scan
+///   continues.
 /// - `rpc_error` — a candidate-specific cluster response failed or was
 ///   malformed; that row is backed off while the scan continues.
 /// - `rpc_transport_error` — the cluster dependency is unavailable; the scan

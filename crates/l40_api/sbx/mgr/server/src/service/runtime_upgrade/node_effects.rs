@@ -602,4 +602,7 @@ impl RuntimeUpgradeEffects for NodeRuntimeUpgradeEffects {
 }
 
 #[cfg(test)]
+mod restore_retention_tests;
+
+#[cfg(test)]
 pub(in crate::service::runtime_upgrade) mod tests;

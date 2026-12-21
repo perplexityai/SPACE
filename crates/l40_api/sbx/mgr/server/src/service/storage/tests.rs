@@ -24,11 +24,16 @@ async fn cancelled_local_eviction_retains_writer_until_cleanup_persistence_finis
         crate::service::eviction::EvictionClaim::SuspendedPinned(None),
         None,
     ));
-    assert!(eviction.as_mut().poll(&mut context).is_pending());
-    assert_eq!(
-        service.lookup_sandbox(ID).unwrap().state,
-        crate::state::SandboxStatus::from(crate::state::SandboxState::Deleting),
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while service.lookup_sandbox(ID).unwrap().state
+            != crate::state::SandboxStatus::from(crate::state::SandboxState::Deleting)
+        {
+            assert!(eviction.as_mut().poll(&mut context).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("eviction should finish snapshot scan and claim while cleanup_io is held");
     let drain_pending = {
         let db = service.db.lock().unwrap();
         drop(capacity);

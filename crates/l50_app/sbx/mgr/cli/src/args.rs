@@ -373,10 +373,11 @@ pub(super) enum Commands {
         /// Wait until matching rows are deleted
         #[arg(long)]
         blocking: bool,
-        /// Delete a sandbox an interrupted suspend quarantined with no usable
-        /// capture, discarding its retained filesystem, which may be its only
-        /// copy. Refused for every other sandbox. Takes the sandbox's full UUID
-        /// and needs --reason.
+        /// Delete a sandbox whose retained filesystem holds it back from
+        /// ordinary deletion (a quarantined/failed suspend-evidence row or a
+        /// `restore_upgrade_retained_backup` row), deleting the entire sandbox
+        /// and its filesystem. Refused for every other sandbox. Takes the
+        /// sandbox's full UUID and needs --reason.
         #[arg(long, requires = "reason", conflicts_with_all = ["all", "template"])]
         discard_retained_filesystem: bool,
         /// Why the retained filesystem is discarded, recorded in the

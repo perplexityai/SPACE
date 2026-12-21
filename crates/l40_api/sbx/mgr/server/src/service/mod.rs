@@ -2106,7 +2106,9 @@ pub(crate) mod drain;
 mod eviction;
 pub(crate) mod snapshot_capture;
 pub(crate) mod write_gate;
-pub(crate) use eviction::{EvictionClaim, is_unrecorded_snapshot_refusal};
+pub(crate) use eviction::{
+    EvictionClaim, is_pre_claim_eviction_inspection_error, is_unrecorded_snapshot_refusal,
+};
 mod bounded_stream;
 mod drain_node;
 mod external_addresses;
