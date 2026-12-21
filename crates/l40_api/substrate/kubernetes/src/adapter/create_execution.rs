@@ -877,6 +877,7 @@ impl KubernetesSubstrate {
                 // degrades to teardown (`Err(Elapsed)` / `Ok(None)` both fall
                 // through) rather than overrunning the margin and re-tripping
                 // the latency cliff.
+                let mut observed_admitted_live_pod = false;
                 if create_wait_should_preserve_node_work(&err)
                     && let Ok(Some(node_id)) =
                         tokio::time::timeout(self.budgets.preserve_decision, async {
@@ -932,6 +933,10 @@ impl KubernetesSubstrate {
                             {
                                 return None;
                             }
+                            // Authoritative uncached read proved the same-UID pod
+                            // was admitted without a deletionTimestamp, so any
+                            // earlier RV-fenced Kueue DELETE did not delete it.
+                            observed_admitted_live_pod = true;
                             let node_name = assigned_pod_node_name(&pod)?;
                             let target = PodProxyWaitTarget {
                                 pod_name: &pod_name,
@@ -1007,6 +1012,30 @@ impl KubernetesSubstrate {
                         active_node_id: Some(node_id),
                         command_ready: false,
                     });
+                }
+                if unconfirmed_kueue_delete
+                    && !observed_admitted_live_pod
+                    && !create_wait_should_preserve_node_work(&err)
+                    && let Some(expected_uid) = pod_uid.as_deref()
+                    && let Ok(Ok(Some(pod))) = tokio::time::timeout(
+                        self.budgets.preserve_decision,
+                        fetch_sandbox_pod_uncached(&self.k8s, &pod_name),
+                    )
+                    .await
+                    && pod.uid() == Some(expected_uid)
+                    && !crate::wait_ready::is_terminal_or_deleting(&pod)
+                    && !pod.has_kueue_scheduling_gate()
+                {
+                    observed_admitted_live_pod = true;
+                }
+                if unconfirmed_kueue_delete && observed_admitted_live_pod {
+                    // Authoritative uncached read showed Kueue admitted the
+                    // same-UID pod without a deletionTimestamp, so the earlier
+                    // RV-fenced DELETE did not delete it; restore normal
+                    // UID-fenced creator teardown so the failed create cannot
+                    // strand a live GPU pod.
+                    unconfirmed_kueue_delete = false;
+                    cancel_guard.mark_cause(CancelCause::CallerDropped);
                 }
                 if unconfirmed_kueue_delete {
                     // An earlier fenced Kueue DELETE failed transiently or
