@@ -369,6 +369,7 @@ fn published_restore_is_recoverable_after_state_commit_gap() {
         transfer_scope_id: Some(pplx_space_snapshot_model::TransferScopeId::new()),
         credential_subject_id: sandbox_id.to_string(),
         filesystem_scope_id: None,
+        in_place_runtime_staging_root: None,
     };
     let canonical_dir = tmp.path().join(&sandbox_id_string);
 
@@ -527,6 +528,7 @@ fn canonical_restore_exchange_publishes_replacement_and_scopes_the_old_root() {
         transfer_scope_id: Some(transfer_scope_id),
         credential_subject_id: sandbox_id.to_string(),
         filesystem_scope_id: None,
+        in_place_runtime_staging_root: None,
     };
 
     write_canonical_restore_exchange_receipt(
@@ -639,6 +641,7 @@ fn same_source_exchange_receipt_recovers_cleanup_after_commit_gap() {
         transfer_scope_id: Some(transfer_scope_id),
         credential_subject_id: sandbox_id.to_string(),
         filesystem_scope_id: None,
+        in_place_runtime_staging_root: None,
     };
     write_canonical_restore_exchange_receipt(
         &staged.sandbox_dir,
@@ -1019,6 +1022,7 @@ async fn admission_rejection_preserves_completed_restore_work_for_retry() {
         transfer_scope_id: None,
         credential_subject_id: "019e31d9-79a6-7132-b90f-007f1c62ddea".to_string(),
         filesystem_scope_id: None,
+        in_place_runtime_staging_root: None,
     };
     let error = RestoreError::AdmissionRejected(tonic::Status::resource_exhausted(
         "pull admission limit reached",
@@ -2321,7 +2325,7 @@ fn a_refused_stopped_materialization_is_a_source_mismatch_stage_failure() {
 // retry can't help, so they're the only ones the `Start` paths report as
 // `FailedPrecondition`. A sibling source-mismatch variant stays retryable.
 #[test]
-fn only_the_stopped_refusals_are_classified_as_permanent() {
+fn only_the_artifact_pin_refusals_are_classified_as_permanent() {
     let unsuitable = RestoreError::StoppedMaterializationArtifactUnsuitable {
         kind: None,
         origin: None,
@@ -2331,9 +2335,19 @@ fn only_the_stopped_refusals_are_classified_as_permanent() {
         expected: LocalArtifactId::new(),
         staged: LocalArtifactId::new(),
     };
-    assert!(unsuitable.is_stopped_materialization_refusal());
-    assert!(mismatch.is_stopped_materialization_refusal());
-    assert!(!RestoreError::MissingSandboxOwnershipMetadata.is_stopped_materialization_refusal());
+    let suspend_mismatch = RestoreError::SuspendedRestoreArtifactMismatch {
+        expected: LocalArtifactId::new(),
+        staged: None,
+    };
+    let suspend_unsuitable = RestoreError::SuspendedRestoreArtifactUnsuitable {
+        expected: Some(LocalArtifactId::new()),
+        kind: Some(ArtifactKind::Disk),
+    };
+    assert!(unsuitable.is_artifact_pin_refusal());
+    assert!(mismatch.is_artifact_pin_refusal());
+    assert!(suspend_mismatch.is_artifact_pin_refusal());
+    assert!(suspend_unsuitable.is_artifact_pin_refusal());
+    assert!(!RestoreError::MissingSandboxOwnershipMetadata.is_artifact_pin_refusal());
 }
 
 /// A Full-codec restore accepts a plain `instance/` directory only when the
@@ -2540,6 +2554,85 @@ fn volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache
     }
 }
 
+#[tokio::test]
+async fn restore_pull_rootfs_removes_stale_checkpoint_runtime_files_only_for_disk_artifacts() {
+    let storage_uri = build_storage_uri_for_tests(
+        "019e31d9-79a6-7132-b90f-007f1c62ddea",
+        "019253ab-cdef-7000-8123-000000000001",
+        "test-bucket",
+        "us-east-1",
+        "",
+    );
+    let owner: pplx_space_accounts::SandboxOwner =
+        "019e31d9-79a6-7132-b90f-007f1c62ddea".parse().unwrap();
+    let templates = crate::template_resolver::fake::FakeTemplateResolver::new(|| {
+        Err(crate::template_resolver::TemplateLookupError::Rpc(
+            tonic::Status::not_found("unused"),
+        ))
+    });
+    let node_manager = crate::node_manager_transport::fake::unbound_in_absent_dir();
+
+    for (artifact_kind, expect_runtime_files_removed) in
+        [(ArtifactKind::Full, false), (ArtifactKind::Disk, true)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sandbox_dir = tmp.path().join("sbx");
+        let snapshot_dir = sandbox_dir.join("snapshot");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        for name in ["vmstate", "memory", "snapshot.luks"] {
+            std::fs::write(snapshot_dir.join(name), b"stale-checkpoint").unwrap();
+        }
+        let mut meta = meta_with_diff_format(Some("btrfs-send-v1"));
+        meta.artifact_kind = Some(artifact_kind);
+        std::fs::write(
+            snapshot_dir.join("snapshot.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let stage = RestoreMetadataStaged {
+            sandbox_dir,
+            snapshot_dir: snapshot_dir.clone(),
+            instance_dir: tmp.path().join("sbx/instance"),
+            config: SnapshotUploadConfig::from_uri(&storage_uri).unwrap(),
+            storage_uri: storage_uri.clone(),
+            meta,
+            codec: RestoreCodec::BtrfsSendV1,
+            transfer_scope_id: None,
+            credential_subject_id: "019e31d9-79a6-7132-b90f-007f1c62ddea".to_string(),
+            filesystem_scope_id: None,
+            in_place_runtime_staging_root: None,
+        };
+        let fence = pplx_space_node_mgr_client::execution_fence::ExecutionFence::new(
+            pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            None,
+        );
+
+        let err = restore_pull_rootfs(
+            &stage,
+            &owner,
+            fence,
+            &node_manager,
+            &templates,
+            InstanceRequirement::Bootable,
+        )
+        .await
+        .expect_err("missing content_hash stops after runtime-file cleanup check");
+        assert!(
+            err.to_string().contains("has no source.content_hash"),
+            "unexpected error for {artifact_kind:?}: {err}"
+        );
+        assert!(snapshot_dir.join("snapshot.json").exists());
+        for name in ["vmstate", "memory", "snapshot.luks"] {
+            assert_eq!(
+                !snapshot_dir.join(name).exists(),
+                expect_runtime_files_removed,
+                "{artifact_kind:?}: unexpected existence of {name}"
+            );
+        }
+    }
+}
+
 /// The control plane's two terminal refusals stay terminal: `NOT_FOUND` is
 /// an unregistered snapshot and `FAILED_PRECONDITION` an ambiguous restore
 /// source. Anything else is retryable `Other`.
@@ -2561,4 +2654,392 @@ fn suspend_snapshot_location_refusals_keep_their_meaning() {
         suspend_snapshot_location_error(sandbox, &tonic::Status::unavailable("blip")),
         RestoreError::Other(_)
     ));
+}
+#[test]
+fn validate_suspended_restore_pin_rejects_disk_only_sidecar_as_unsuitable() {
+    let expected = LocalArtifactId::new();
+    let mut meta = meta_with_diff_format(Some("btrfs-send-v1"));
+    meta.local_artifact_id = Some(expected);
+    meta.artifact_kind = Some(ArtifactKind::Disk);
+
+    let err = validate_suspended_restore_pin(&meta, Some(expected))
+        .expect_err("a Disk sidecar must be rejected for a suspended restore");
+    assert!(matches!(
+        err,
+        RestoreError::SuspendedRestoreArtifactUnsuitable {
+            expected: Some(got),
+            kind: Some(ArtifactKind::Disk),
+        } if got == expected
+    ));
+    assert!(err.is_artifact_pin_refusal());
+}
+
+#[test]
+fn validate_in_place_suspended_restore_metadata_rejects_unpinned_encrypted_disk() {
+    let mut meta = meta_with_diff_format(Some("btrfs-send-v1"));
+    meta.encrypted = true;
+    meta.artifact_kind = Some(ArtifactKind::Disk);
+    meta.local_artifact_id = Some(LocalArtifactId::new());
+
+    let err = validate_in_place_restore_metadata(
+        &meta,
+        None,
+        InPlaceArtifactPolicy::RequireSuspendedCheckpoint,
+    )
+    .expect_err("unpinned in-place suspend restore must reject encrypted Disk metadata");
+    assert!(matches!(
+        err,
+        RestoreError::SuspendedRestoreArtifactUnsuitable {
+            expected: None,
+            kind: Some(ArtifactKind::Disk),
+        }
+    ));
+    assert!(err.is_artifact_pin_refusal());
+
+    // Interrupted disk restore-as-new retries also use the canonical in-place
+    // metadata path with AllowDisk; they must remain allowed when unpinned.
+    validate_in_place_restore_metadata(&meta, None, InPlaceArtifactPolicy::AllowDisk)
+        .expect("in-place restore-as-new retry must still allow Disk metadata");
+}
+
+#[tokio::test]
+async fn in_place_restage_keeps_runtime_files_outside_canonical_snapshot_until_publication() {
+    let cache = tempfile::tempdir().unwrap();
+    let sandbox_dir = cache.path().join("sandbox-1");
+    let canonical_snapshot = sandbox_dir.join("snapshot");
+    let instance_dir = sandbox_dir.join("instance");
+    let staging_root = cache.path().join(".sandbox-1.restore-staging.test");
+    let staging_snapshot = staging_root.join("snapshot");
+    std::fs::create_dir_all(&canonical_snapshot).unwrap();
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::create_dir_all(&staging_snapshot).unwrap();
+
+    // Start with checkpoint A in canonical snapshot/.
+    let artifact_a = LocalArtifactId::new();
+    let artifact_b = LocalArtifactId::new();
+    let mut meta_a = meta_with_diff_format(Some("full"));
+    meta_a.local_artifact_id = Some(artifact_a);
+    let mut meta_b = meta_with_diff_format(Some("full"));
+    meta_b.local_artifact_id = Some(artifact_b);
+    std::fs::write(canonical_snapshot.join("vmstate"), b"vmstate-A").unwrap();
+    std::fs::write(canonical_snapshot.join("memory"), b"memory-A").unwrap();
+    std::fs::write(canonical_snapshot.join("rootfs.ext4"), b"rootfs-A").unwrap();
+    std::fs::write(
+        canonical_snapshot.join("snapshot.json"),
+        serde_json::to_vec(&meta_a).unwrap(),
+    )
+    .unwrap();
+
+    let stage = RestoreMetadataStaged {
+        sandbox_dir,
+        snapshot_dir: canonical_snapshot.clone(),
+        instance_dir,
+        config: SnapshotUploadConfig::from_uri("s3://bucket/prefix?region=us-west-2").unwrap(),
+        storage_uri: "s3://bucket/prefix?region=us-west-2".to_string(),
+        meta: meta_b.clone(),
+        codec: RestoreCodec::Full,
+        transfer_scope_id: None,
+        credential_subject_id: "sandbox-1".to_string(),
+        filesystem_scope_id: None,
+        in_place_runtime_staging_root: Some(staging_root.clone()),
+    };
+
+    // Simulate a queued backup of A paused right before reading `rootfs.ext4`
+    // (after submitting A's `vmstate` and `memory`): staging B writes ALL
+    // full-codec artifacts — including `rootfs.ext4` — into the hidden staging
+    // directory, leaving canonical `snapshot/rootfs.ext4` and `snapshot.json`
+    // untouched with A's bytes until publication.
+    let prepared_upload_a = crate::snapshot_upload::SnapshotUploadJobs {
+        snapshot_id: SnapshotId::new().to_string(),
+        snapshot_dir: canonical_snapshot.clone(),
+        metadata_staging_dir: None,
+        config: stage.config.clone(),
+        storage_uri: stage.storage_uri.clone(),
+        meta: meta_a.clone(),
+        job_ids: Vec::new(),
+        includes_metadata_job: true,
+        execution_generation: None,
+        execution_generation_names_capture: false,
+        failure_scope: crate::snapshot_upload::UploadFailureScope::Attempt,
+        superseded: false,
+        deferred_metadata: false,
+        push_priority: 0,
+    };
+    crate::snapshot_upload::check_prepared_artifact_identity(&prepared_upload_a).unwrap();
+    let uploaded_vmstate = std::fs::read(canonical_snapshot.join("vmstate")).unwrap();
+    let uploaded_memory = std::fs::read(canonical_snapshot.join("memory")).unwrap();
+
+    remove_stale_checkpoint_runtime_files(&canonical_snapshot)
+        .await
+        .unwrap();
+    std::fs::write(
+        staging_snapshot.join("snapshot.json"),
+        serde_json::to_vec(&meta_b).unwrap(),
+    )
+    .unwrap();
+    let destinations = full_codec_artifact_destinations(&stage);
+    for (artifact, dest_path) in &destinations {
+        let payload = match artifact {
+            SnapshotArtifact::VmState => {
+                assert_eq!(dest_path, &staging_snapshot.join("vmstate"));
+                b"vmstate-B".as_slice()
+            }
+            SnapshotArtifact::Memory => {
+                assert_eq!(dest_path, &staging_snapshot.join("memory"));
+                b"memory-B".as_slice()
+            }
+            SnapshotArtifact::Rootfs => {
+                assert_eq!(dest_path, &staging_snapshot.join("rootfs.ext4"));
+                b"rootfs-B".as_slice()
+            }
+            other => panic!("unexpected full-codec artifact: {other:?}"),
+        };
+        std::fs::write(dest_path, payload).unwrap();
+    }
+
+    assert!(!canonical_snapshot.join("vmstate").exists());
+    assert!(!canonical_snapshot.join("memory").exists());
+    assert!(!canonical_snapshot.join("snapshot.luks").exists());
+    assert!(!canonical_snapshot.join("cow.luks").exists());
+
+    // Resuming A's uploader before publication reads ONLY A's rootfs bytes
+    // while canonical `snapshot.json` still names A — never mixing A and B.
+    let uploaded_rootfs = std::fs::read(canonical_snapshot.join("rootfs.ext4")).unwrap();
+    crate::snapshot_upload::check_prepared_artifact_identity(&prepared_upload_a).unwrap();
+    assert_eq!(uploaded_vmstate, b"vmstate-A");
+    assert_eq!(uploaded_memory, b"memory-A");
+    assert_eq!(uploaded_rootfs, b"rootfs-A");
+
+    // Publication moves B's sidecar first, then rootfs and runtime files, into
+    // canonical snapshot/, so any late identity check for A sees Superseded.
+    publish_in_place_runtime_staging(&stage).await.unwrap();
+
+    crate::snapshot_upload::check_prepared_artifact_identity(&prepared_upload_a).unwrap_err();
+    assert_eq!(
+        std::fs::read(canonical_snapshot.join("rootfs.ext4")).unwrap(),
+        b"rootfs-B"
+    );
+    assert_eq!(
+        std::fs::read(canonical_snapshot.join("vmstate")).unwrap(),
+        b"vmstate-B"
+    );
+    assert_eq!(
+        std::fs::read(canonical_snapshot.join("memory")).unwrap(),
+        b"memory-B"
+    );
+    assert!(!staging_root.exists());
+}
+
+#[tokio::test]
+async fn encrypted_in_place_restage_moves_verified_replica_provenance_for_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox_id = SandboxId::new();
+    let sandbox_dir = dir.path().join(sandbox_id.to_string());
+    let canonical_snapshot = sandbox_dir.join("snapshot");
+    let instance_dir = sandbox_dir.join("instance");
+    let staging_root = dir.path().join(".restage-enc-b");
+    let staging_snapshot = staging_root.join("snapshot");
+    std::fs::create_dir_all(&canonical_snapshot).unwrap();
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::create_dir_all(&staging_snapshot).unwrap();
+
+    let uri_a = ExactStorageUri::parse("s3://bucket/prefix/a?region=us-west-2").unwrap();
+    let uri_b = ExactStorageUri::parse("s3://bucket/prefix/b?region=us-west-2").unwrap();
+    let config_a = SnapshotUploadConfig::from_uri(uri_a.as_wire()).unwrap();
+    let config_b = SnapshotUploadConfig::from_uri(uri_b.as_wire()).unwrap();
+
+    let mut meta_a = meta_with_diff_format(Some("full"));
+    meta_a.sandbox_id = sandbox_id.to_string();
+    meta_a.encrypted = true;
+    meta_a.local_artifact_id = Some(LocalArtifactId::new());
+    let mut meta_b = meta_with_diff_format(Some("full"));
+    meta_b.sandbox_id = sandbox_id.to_string();
+    meta_b.encrypted = true;
+    meta_b.local_artifact_id = Some(LocalArtifactId::new());
+
+    // Canonical snapshot/ initially holds encrypted checkpoint A + A's provenance.
+    for (file, artifact, bytes) in [
+        (
+            "snapshot.json",
+            SnapshotArtifact::Metadata,
+            serde_json::to_vec(&meta_a).unwrap(),
+        ),
+        (
+            "cow.luks",
+            SnapshotArtifact::EncryptedRootfsCow,
+            b"cow-ciphertext-A".to_vec(),
+        ),
+        (
+            "snapshot.luks",
+            SnapshotArtifact::EncryptedSnapshotVolume,
+            b"snap-ciphertext-A".to_vec(),
+        ),
+    ] {
+        let p = canonical_snapshot.join(file);
+        std::fs::write(&p, &bytes).unwrap();
+        write_test_replica_provenance(&p, sandbox_id, &config_a, artifact);
+    }
+
+    // Staging dir holds encrypted checkpoint B + B's provenance.
+    for (file, artifact, bytes) in [
+        (
+            "snapshot.json",
+            SnapshotArtifact::Metadata,
+            serde_json::to_vec(&meta_b).unwrap(),
+        ),
+        (
+            "cow.luks",
+            SnapshotArtifact::EncryptedRootfsCow,
+            b"cow-ciphertext-B".to_vec(),
+        ),
+        (
+            "snapshot.luks",
+            SnapshotArtifact::EncryptedSnapshotVolume,
+            b"snap-ciphertext-B".to_vec(),
+        ),
+    ] {
+        let p = staging_snapshot.join(file);
+        std::fs::write(&p, &bytes).unwrap();
+        write_test_replica_provenance(&p, sandbox_id, &config_b, artifact);
+    }
+
+    let stage = RestoreMetadataStaged {
+        sandbox_dir: sandbox_dir.clone(),
+        snapshot_dir: canonical_snapshot.clone(),
+        instance_dir,
+        config: config_b,
+        storage_uri: uri_b.as_wire().to_string(),
+        meta: meta_b.clone(),
+        codec: RestoreCodec::Full,
+        transfer_scope_id: None,
+        credential_subject_id: sandbox_id.to_string(),
+        filesystem_scope_id: None,
+        in_place_runtime_staging_root: Some(staging_root),
+    };
+    publish_in_place_runtime_staging(&stage).await.unwrap();
+
+    // Recovery after A->B replacement must reject A as a canonical root
+    // conflict and recognize ONLY B as published.
+    let recovered_a = recover_published_remote_restore_at(&sandbox_dir, sandbox_id, &uri_a, None);
+    assert!(
+        matches!(recovered_a, Err(RestoreError::CanonicalRootConflict { .. })),
+        "URI A must be rejected after B replaced canonical provenance, got {recovered_a:?}"
+    );
+    let recovered_b = recover_published_remote_restore_at(&sandbox_dir, sandbox_id, &uri_b, None)
+        .expect("recovery check for B should not error")
+        .expect("URI B must be recognized as complete with moved verified provenance");
+    assert_eq!(recovered_b.meta.local_artifact_id, meta_b.local_artifact_id);
+}
+
+#[tokio::test]
+async fn encrypted_restore_as_new_in_place_retry_publishes_cow_luks_and_clears_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let child_id = SandboxId::new();
+    let source_id = SandboxId::new();
+    let sandbox_dir = dir.path().join(child_id.to_string());
+    let canonical_snapshot = sandbox_dir.join("snapshot");
+    let instance_dir = sandbox_dir.join("instance");
+    let staging_root = dir.path().join(".restage-as-new");
+    let staging_snapshot = staging_root.join("snapshot");
+    std::fs::create_dir_all(&canonical_snapshot).unwrap();
+    std::fs::create_dir_all(&instance_dir).unwrap();
+    std::fs::create_dir_all(&staging_snapshot).unwrap();
+
+    // Interrupted encrypted restore-as-new retry: canonical sandbox dir already
+    // exists, old cow.luks was removed, `.restage-in-progress` is set, and the
+    // downloaded cow.luks + source metadata sit in the hidden staging dir.
+    mark_in_place_restage_incomplete(&canonical_snapshot).unwrap();
+    let uri = ExactStorageUri::parse("s3://bucket/prefix/disk?region=us-west-2").unwrap();
+    let config = SnapshotUploadConfig::from_uri(uri.as_wire()).unwrap();
+    let mut source_meta = disk_artifact_meta(source_id);
+    source_meta.encrypted = true;
+    let cow_staging = staging_snapshot.join("cow.luks");
+    std::fs::write(&cow_staging, b"encrypted-child-disk").unwrap();
+    write_test_replica_provenance(
+        &cow_staging,
+        child_id,
+        &config,
+        SnapshotArtifact::EncryptedRootfsCow,
+    );
+    std::fs::write(
+        staging_snapshot.join("snapshot.json"),
+        serde_json::to_vec(&source_meta).unwrap(),
+    )
+    .unwrap();
+
+    let mut rebound_meta = source_meta;
+    rebound_meta.sandbox_id = child_id.to_string();
+    let mut stage = RestoreMetadataStaged {
+        sandbox_dir: sandbox_dir.clone(),
+        snapshot_dir: canonical_snapshot.clone(),
+        instance_dir,
+        config,
+        storage_uri: uri.as_wire().to_string(),
+        meta: rebound_meta,
+        codec: RestoreCodec::Full,
+        transfer_scope_id: None,
+        credential_subject_id: child_id.to_string(),
+        filesystem_scope_id: None,
+        in_place_runtime_staging_root: Some(staging_root.clone()),
+    };
+
+    assert!(stage.has_in_place_runtime_staging());
+    assert!(!canonical_snapshot.join("cow.luks").exists());
+
+    publish_in_place_runtime_staging(&stage).await.unwrap();
+    publish_remote_restore_metadata_to(&mut stage, child_id, sandbox_dir.clone()).unwrap();
+    clear_in_place_restage_incomplete(&stage.snapshot_dir).unwrap();
+
+    // Cold start reads canonical `snapshot/cow.luks` and expects the restage
+    // marker to be cleared before the child transitions to `Stopped`.
+    assert!(!in_place_restage_incomplete(&canonical_snapshot));
+    assert!(!staging_root.exists());
+    assert_eq!(
+        std::fs::read(canonical_snapshot.join("cow.luks")).unwrap(),
+        b"encrypted-child-disk"
+    );
+    assert!(verified_replica_provenance_path(canonical_snapshot.join("cow.luks")).exists());
+}
+
+#[tokio::test]
+async fn lock_sidecar_replace_dir_waits_for_detached_blocking_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot_dir = dir.path().join("snapshot");
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_bg = std::sync::Arc::clone(&completed);
+
+    let first_guard = lock_sidecar_replace_dir(&snapshot_dir).await;
+    let blocking_handle = tokio::task::spawn_blocking(move || {
+        let _guard = first_guard;
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        completed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // Wait until the blocking task owns the guard, then drop the JoinHandle
+    // to mirror a cancelled request future.
+    entered_rx.await.unwrap();
+    drop(blocking_handle);
+
+    let second_dir = snapshot_dir.clone();
+    let second_completed = std::sync::Arc::clone(&completed);
+    let second = tokio::spawn(async move {
+        let _guard = lock_sidecar_replace_dir(&second_dir).await;
+        assert!(
+            second_completed.load(std::sync::atomic::Ordering::SeqCst),
+            "second caller must not acquire the sidecar lock before the first blocking write finishes"
+        );
+    });
+
+    tokio::task::yield_now().await;
+    assert!(
+        !second.is_finished(),
+        "second caller must remain blocked while the detached blocking write holds the lock"
+    );
+
+    release_tx.send(()).unwrap();
+    second.await.unwrap();
 }

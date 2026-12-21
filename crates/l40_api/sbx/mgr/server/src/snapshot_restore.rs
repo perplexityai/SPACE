@@ -76,6 +76,8 @@ pub struct RestorePrepared {
     pub local_artifact_id: Option<LocalArtifactId>,
     /// Artifact kind paired with `local_artifact_id` in the snapshot metadata.
     pub artifact_kind: Option<ArtifactKind>,
+    /// Artifact origin paired with `local_artifact_id` in the snapshot metadata.
+    pub artifact_origin: Option<ArtifactOrigin>,
 }
 
 /// Outcome of [`restore_pull_metadata_scoped`] — phase 1 of cross-node restore.
@@ -99,6 +101,23 @@ pub struct RestoreMetadataStaged {
     /// scoped to the source artifact owner.
     credential_subject_id: String,
     filesystem_scope_id: Option<pplx_space_snapshot_model::TransferScopeId>,
+    /// For in-place restages, the hidden staging root (`<cache>/.<id>.restore-staging.<scope>`)
+    /// whose `snapshot/` holds B's sidecar and runtime files (`vmstate`, `memory`,
+    /// `snapshot.luks`, `cow.luks`) until `restore_pull_rootfs` finishes replacing
+    /// `instance/` and publication atomically renames them into canonical `snapshot/`.
+    in_place_runtime_staging_root: Option<PathBuf>,
+}
+
+impl RestoreMetadataStaged {
+    pub(crate) fn has_in_place_runtime_staging(&self) -> bool {
+        self.in_place_runtime_staging_root.is_some()
+    }
+
+    fn in_place_runtime_staging_dir(&self) -> Option<PathBuf> {
+        self.in_place_runtime_staging_root
+            .as_ref()
+            .map(|root| root.join("snapshot"))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +225,34 @@ pub enum RestoreError {
     StoppedMaterializationArtifactMismatch {
         expected: LocalArtifactId,
         staged: LocalArtifactId,
+    },
+    /// The staged sidecar does not name the artifact the caller pinned on a
+    /// suspended restore.
+    ///
+    /// Checked before the rootfs and memory transfer so a stale or unpinned
+    /// backup fails after reading `snapshot.json` rather than after pulling a
+    /// multi-gigabyte checkpoint or overwriting an in-place local snapshot.
+    #[error(
+        "restoring a suspended sandbox expected artifact {expected} but the staged metadata \
+         names {staged:?}"
+    )]
+    SuspendedRestoreArtifactMismatch {
+        expected: LocalArtifactId,
+        staged: Option<LocalArtifactId>,
+    },
+    /// The staged sidecar names the requested artifact on a suspended restore
+    /// but is not a `Full` checkpoint (for example, a `Disk`-only artifact).
+    ///
+    /// Checked before the rootfs transfer so a `checkpoint = "suspend"` restore
+    /// fails permanently after reading `snapshot.json` rather than downloading
+    /// the rootfs and failing finalize with a retryable error.
+    #[error(
+        "restoring a suspended sandbox expected a full checkpoint (expected={expected:?}) \
+         but the staged metadata has artifact_kind {kind:?}"
+    )]
+    SuspendedRestoreArtifactUnsuitable {
+        expected: Option<LocalArtifactId>,
+        kind: Option<ArtifactKind>,
     },
     #[error("artifact snapshot is missing sandbox ownership metadata")]
     MissingSandboxOwnershipMetadata,
@@ -325,15 +372,17 @@ pub enum RestoreError {
 }
 
 impl RestoreError {
-    /// Whether this is a stopped materialization refused because the staged
-    /// artifact isn't the evacuated disk the caller named. Retrying can't
-    /// help — the same request stages the same artifact — so callers report
-    /// it as `FailedPrecondition` rather than a retryable `Unavailable`.
-    pub(crate) fn is_stopped_materialization_refusal(&self) -> bool {
+    /// Whether this restore was refused because the staged sidecar does not
+    /// carry the artifact pin the caller named. Retrying cannot help — the
+    /// same request stages the same artifact — so callers report it as
+    /// `FailedPrecondition` rather than a retryable `Unavailable`.
+    pub(crate) fn is_artifact_pin_refusal(&self) -> bool {
         matches!(
             self,
             Self::StoppedMaterializationArtifactUnsuitable { .. }
                 | Self::StoppedMaterializationArtifactMismatch { .. }
+                | Self::SuspendedRestoreArtifactMismatch { .. }
+                | Self::SuspendedRestoreArtifactUnsuitable { .. }
         )
     }
 
@@ -352,6 +401,8 @@ impl RestoreError {
             | Self::ArtifactSourceUriMismatch { .. }
             | Self::StoppedMaterializationArtifactUnsuitable { .. }
             | Self::StoppedMaterializationArtifactMismatch { .. }
+            | Self::SuspendedRestoreArtifactMismatch { .. }
+            | Self::SuspendedRestoreArtifactUnsuitable { .. }
             | Self::MissingSandboxOwnershipMetadata => Kind::SourceMismatch,
             Self::CreateDirectory { .. }
             | Self::RemoveFile { .. }
@@ -482,6 +533,8 @@ impl RestoreError {
             | Self::SandboxDatabaseMutexPoisoned
             | Self::StoppedMaterializationArtifactUnsuitable { .. }
             | Self::StoppedMaterializationArtifactMismatch { .. }
+            | Self::SuspendedRestoreArtifactMismatch { .. }
+            | Self::SuspendedRestoreArtifactUnsuitable { .. }
             | Self::CanonicalRootConflict { .. } => Some(self.to_string()),
         }
     }
@@ -538,6 +591,10 @@ impl RestoreError {
             }
             Self::StoppedMaterializationArtifactMismatch { .. } => {
                 "stopped_materialization_artifact_mismatch"
+            }
+            Self::SuspendedRestoreArtifactMismatch { .. } => "suspended_restore_artifact_mismatch",
+            Self::SuspendedRestoreArtifactUnsuitable { .. } => {
+                "suspended_restore_artifact_unsuitable"
             }
             Self::Other(..) => "other",
         }
@@ -1383,21 +1440,36 @@ fn replacement_for_pull(local_path: &Path, s3_uri: &str, adopted: bool) -> PullR
 /// ([`restore_pull_metadata_scoped`] + [`restore_pull_rootfs`]) instead. Metadata is
 /// first pulled under a hidden, non-inventory name; the caller commits a
 /// `Restoring` row and publishes that directory before the slow rootfs phase.
-pub async fn prepare_restore_dir(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "in-place restore preparation bundles identity, fence, scope, pin, pre-overwrite hook, and transport dependencies"
+)]
+pub async fn prepare_restore_dir<F>(
     sandbox_id: &str,
     owner: &pplx_space_accounts::SandboxOwner,
     execution_fence: pplx_space_node_mgr_client::execution_fence::ExecutionFence,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+    before_in_place_overwrite: F,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     templates: &dyn crate::template_resolver::TemplateResolver,
-) -> Result<RestorePrepared, RestoreError> {
+) -> Result<RestorePrepared, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     let latest = latest_ready_snapshot(sandbox_id).await?;
-    let staged = restore_pull_metadata_from_source(
+    let staged = restore_pull_metadata_from_source_with_pin(
         sandbox_id,
         latest,
         RestoreMetadataDestination::InPlace(transfer_scope_id),
+        expected_local_artifact_id,
+        before_in_place_overwrite,
     )
     .await?;
+    let mut staging_guard = staged
+        .in_place_runtime_staging_root
+        .as_deref()
+        .map(|root| SandboxCacheDirGuard::for_restore_staging(root, None));
     restore_pull_rootfs(
         &staged,
         owner,
@@ -1407,35 +1479,55 @@ pub async fn prepare_restore_dir(
         InstanceRequirement::Bootable,
     )
     .await?;
+    publish_in_place_runtime_staging(&staged).await?;
+    if let Some(guard) = staging_guard.as_mut() {
+        guard.disarm();
+    }
     Ok(RestorePrepared {
         snapshot_dir: staged.snapshot_dir,
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
         artifact_kind: staged.meta.artifact_kind,
+        artifact_origin: staged.meta.artifact_origin,
         meta: staged.meta,
     })
 }
 
-pub async fn prepare_restore_dir_from_uri(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "in-place restore preparation bundles identity, fence, URI, scope, pin, pre-overwrite hook, and transport dependencies"
+)]
+pub async fn prepare_restore_dir_from_uri<F>(
     sandbox_id: &str,
     owner: &pplx_space_accounts::SandboxOwner,
     execution_fence: pplx_space_node_mgr_client::execution_fence::ExecutionFence,
     storage_uri: &str,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+    before_in_place_overwrite: F,
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     templates: &dyn crate::template_resolver::TemplateResolver,
-) -> Result<RestorePrepared, RestoreError> {
+) -> Result<RestorePrepared, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     let config = SnapshotUploadConfig::from_uri(storage_uri)
         .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?;
-    let staged = restore_pull_metadata_from_source(
+    let staged = restore_pull_metadata_from_source_with_pin(
         sandbox_id,
         LatestReadySnapshot {
             config,
             storage_uri: storage_uri.to_string(),
         },
         RestoreMetadataDestination::InPlace(transfer_scope_id),
+        expected_local_artifact_id,
+        before_in_place_overwrite,
     )
     .await?;
+    let mut staging_guard = staged
+        .in_place_runtime_staging_root
+        .as_deref()
+        .map(|root| SandboxCacheDirGuard::for_restore_staging(root, None));
     restore_pull_rootfs(
         &staged,
         owner,
@@ -1445,11 +1537,16 @@ pub async fn prepare_restore_dir_from_uri(
         InstanceRequirement::Bootable,
     )
     .await?;
+    publish_in_place_runtime_staging(&staged).await?;
+    if let Some(guard) = staging_guard.as_mut() {
+        guard.disarm();
+    }
     Ok(RestorePrepared {
         snapshot_dir: staged.snapshot_dir,
         storage_uri: staged.storage_uri,
         local_artifact_id: staged.meta.local_artifact_id,
         artifact_kind: staged.meta.artifact_kind,
+        artifact_origin: staged.meta.artifact_origin,
         meta: staged.meta,
     })
 }
@@ -1809,6 +1906,9 @@ async fn restore_pull_metadata_from_uri_as_new_at_destination(
             storage_uri: storage_uri.to_string(),
         },
         destination,
+        None,
+        InPlaceArtifactPolicy::AllowDisk,
+        || Ok(()),
     )
     .await
 }
@@ -1818,8 +1918,30 @@ async fn restore_pull_metadata_from_source(
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
 ) -> Result<RestoreMetadataStaged, RestoreError> {
-    restore_pull_metadata_from_source_for_identity(sandbox_id, sandbox_id, latest, destination)
+    restore_pull_metadata_from_source_with_pin(sandbox_id, latest, destination, None, || Ok(()))
         .await
+}
+
+async fn restore_pull_metadata_from_source_with_pin<F>(
+    sandbox_id: &str,
+    latest: LatestReadySnapshot,
+    destination: RestoreMetadataDestination,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+    before_in_place_overwrite: F,
+) -> Result<RestoreMetadataStaged, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
+    restore_pull_metadata_from_source_for_identity(
+        sandbox_id,
+        sandbox_id,
+        latest,
+        destination,
+        expected_local_artifact_id,
+        InPlaceArtifactPolicy::RequireSuspendedCheckpoint,
+        before_in_place_overwrite,
+    )
+    .await
 }
 
 /// Create `sandbox_dir`, the directory `destination` restores into.
@@ -1883,45 +2005,132 @@ pub(crate) fn validate_restore_metadata_identity(
     Ok(())
 }
 
-async fn restore_pull_metadata_from_source_for_identity(
+pub(crate) fn validate_suspended_restore_pin(
+    meta: &crate::snapshot_upload::SnapshotMeta,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+) -> Result<(), RestoreError> {
+    if let Some(expected) = expected_local_artifact_id {
+        if meta.local_artifact_id != Some(expected) {
+            return Err(RestoreError::SuspendedRestoreArtifactMismatch {
+                expected,
+                staged: meta.local_artifact_id,
+            });
+        }
+        if meta.artifact_kind != Some(ArtifactKind::Full) {
+            return Err(RestoreError::SuspendedRestoreArtifactUnsuitable {
+                expected: Some(expected),
+                kind: meta.artifact_kind,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reject disk-only metadata on an in-place suspend-checkpoint restage even
+/// when the caller omitted `expected_local_artifact_id`. Staging an encrypted
+/// disk-only artifact over a node retaining `instance/snapshot.luks` would
+/// otherwise remove `snapshot/snapshot.luks` and let launch fall back to the
+/// old VM memory volume paired with the new disk.
+pub(crate) fn validate_in_place_suspended_restore_metadata(
+    meta: &crate::snapshot_upload::SnapshotMeta,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+) -> Result<(), RestoreError> {
+    validate_suspended_restore_pin(meta, expected_local_artifact_id)?;
+    if meta.artifact_kind == Some(ArtifactKind::Disk) {
+        return Err(RestoreError::SuspendedRestoreArtifactUnsuitable {
+            expected: expected_local_artifact_id,
+            kind: meta.artifact_kind,
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InPlaceArtifactPolicy {
+    AllowDisk,
+    RequireSuspendedCheckpoint,
+}
+
+/// Validates metadata for an in-place restore according to the operation policy.
+/// Suspended checkpoint restores reject `ArtifactKind::Disk` even when
+/// unpinned (preventing encrypted disk restores from removing
+/// `snapshot/snapshot.luks` and falling back to retained instance VM memory);
+/// restore-as-new retries allow disk artifacts while keeping the pin check.
+pub(crate) fn validate_in_place_restore_metadata(
+    meta: &crate::snapshot_upload::SnapshotMeta,
+    expected_local_artifact_id: Option<LocalArtifactId>,
+    policy: InPlaceArtifactPolicy,
+) -> Result<(), RestoreError> {
+    match policy {
+        InPlaceArtifactPolicy::RequireSuspendedCheckpoint => {
+            validate_in_place_suspended_restore_metadata(meta, expected_local_artifact_id)
+        }
+        InPlaceArtifactPolicy::AllowDisk => {
+            validate_suspended_restore_pin(meta, expected_local_artifact_id)
+        }
+    }
+}
+
+async fn restore_pull_metadata_from_source_for_identity<F>(
     sandbox_id: &str,
     expected_source_sandbox_id: &str,
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
-) -> Result<RestoreMetadataStaged, RestoreError> {
+    expected_local_artifact_id: Option<LocalArtifactId>,
+    in_place_artifact_policy: InPlaceArtifactPolicy,
+    before_in_place_overwrite: F,
+) -> Result<RestoreMetadataStaged, RestoreError>
+where
+    F: FnOnce() -> Result<(), RestoreError>,
+{
     let config = latest.config;
 
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(sandbox_id));
-    let (sandbox_dir, transfer_scope_id, filesystem_scope_id, sandbox_row_exists) =
-        match destination {
-            RestoreMetadataDestination::InPlace(scope) => {
-                #[allow(
-                    clippy::expect_used,
-                    reason = "sandbox_cache_dir always joins a sandbox to the absolute cache root"
-                )]
-                let legacy_staging_dir = canonical_sandbox_dir
-                    .parent()
-                    .expect("sandbox cache path has a parent")
-                    .join(format!(".{sandbox_id}.restore-metadata"));
-                match std::fs::remove_dir_all(&legacy_staging_dir) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => tracing::warn!(
-                        sandbox_id,
-                        path = %legacy_staging_dir.display(),
-                        %error,
-                        "failed to remove stale pre-row restore metadata staging"
-                    ),
-                }
-                (canonical_sandbox_dir, Some(scope), None, true)
+    let (
+        sandbox_dir,
+        scoped_metadata_dir,
+        transfer_scope_id,
+        filesystem_scope_id,
+        sandbox_row_exists,
+    ) = match destination {
+        RestoreMetadataDestination::InPlace(scope) => {
+            #[allow(
+                clippy::expect_used,
+                reason = "sandbox_cache_dir always joins a sandbox to the absolute cache root"
+            )]
+            let legacy_staging_dir = canonical_sandbox_dir
+                .parent()
+                .expect("sandbox cache path has a parent")
+                .join(format!(".{sandbox_id}.restore-metadata"));
+            match std::fs::remove_dir_all(&legacy_staging_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    sandbox_id,
+                    path = %legacy_staging_dir.display(),
+                    %error,
+                    "failed to remove stale pre-row restore metadata staging"
+                ),
             }
-            RestoreMetadataDestination::Scoped(scope) => (
-                remote_restore_metadata_staging_dir(sandbox_id, scope),
+            (
+                canonical_sandbox_dir,
+                Some((
+                    scope,
+                    remote_restore_metadata_staging_dir(sandbox_id, scope),
+                )),
                 Some(scope),
-                Some(scope),
-                false,
-            ),
-        };
+                None,
+                true,
+            )
+        }
+        RestoreMetadataDestination::Scoped(scope) => (
+            remote_restore_metadata_staging_dir(sandbox_id, scope),
+            None,
+            Some(scope),
+            Some(scope),
+            false,
+        ),
+    };
     let snapshot_dir = sandbox_dir.join("snapshot");
     let instance_dir = sandbox_dir.join("instance");
     // `snapshots/` (plural) is the rolling-btrfs-snapshots directory. The
@@ -1930,28 +2139,57 @@ async fn restore_pull_metadata_from_source_for_identity(
     // here so the directory shape matches what `start_from_checkpoint`'s
     // downstream callers expect to find.
     let snapshots_dir = sandbox_dir.join("snapshots");
-    create_restore_root(
-        &sandbox_dir,
-        destination,
-        crate::transfer_directory::shared_cache_group(),
-    )
-    .map_err(|source| RestoreError::CreateDirectory {
-        path: sandbox_dir.clone(),
-        source,
-    })?;
+
+    // For an in-place restage, pull `snapshot.json` into the scoped staging
+    // directory first and validate identity, pin, and codec before touching
+    // `<sandbox>/snapshot/snapshot.json`. That keeps a refused remote sidecar
+    // from clobbering local files that already sit in `<sandbox>/snapshot/`.
+    let mut scoped_metadata_guard = None;
+    let pull_snapshot_dir = if let Some((scope, ref scoped_dir)) = scoped_metadata_dir {
+        create_restore_root(
+            scoped_dir,
+            RestoreMetadataDestination::Scoped(scope),
+            crate::transfer_directory::shared_cache_group(),
+        )
+        .map_err(|source| RestoreError::CreateDirectory {
+            path: scoped_dir.clone(),
+            source,
+        })?;
+        scoped_metadata_guard = Some(SandboxCacheDirGuard::for_restore_staging(scoped_dir, None));
+        let dir = scoped_dir.join("snapshot");
+        std::fs::create_dir_all(&dir).map_err(|source| RestoreError::CreateDirectory {
+            path: dir.clone(),
+            source,
+        })?;
+        dir
+    } else {
+        create_restore_root(
+            &sandbox_dir,
+            destination,
+            crate::transfer_directory::shared_cache_group(),
+        )
+        .map_err(|source| RestoreError::CreateDirectory {
+            path: sandbox_dir.clone(),
+            source,
+        })?;
+        std::fs::create_dir_all(&snapshot_dir).map_err(|source| RestoreError::CreateDirectory {
+            path: snapshot_dir.clone(),
+            source,
+        })?;
+        std::fs::create_dir_all(&snapshots_dir).map_err(|source| {
+            RestoreError::CreateDirectory {
+                path: snapshots_dir.clone(),
+                source,
+            }
+        })?;
+        snapshot_dir.clone()
+    };
+
     // Before a sandbox row exists this is a hidden, non-inventory directory.
     // A retry with an existing Restoring row keeps attributed files when
     // admission rejects metadata; the next attempt can reuse them safely.
     let mut sandbox_dir_guard =
         SandboxCacheDirGuard::for_restore_staging(&sandbox_dir, transfer_scope_id);
-    std::fs::create_dir_all(&snapshot_dir).map_err(|source| RestoreError::CreateDirectory {
-        path: snapshot_dir.clone(),
-        source,
-    })?;
-    std::fs::create_dir_all(&snapshots_dir).map_err(|source| RestoreError::CreateDirectory {
-        path: snapshots_dir.clone(),
-        source,
-    })?;
 
     // Phase 1: pull `metadata.json` *before* the rootfs so we can
     // dispatch on the sidecar's codec marker. The metadata wire-format
@@ -1963,7 +2201,7 @@ async fn restore_pull_metadata_from_source_for_identity(
             credential_subject_id: expected_source_sandbox_id,
         },
         &config,
-        snapshot_dir.join("snapshot.json"),
+        pull_snapshot_dir.join("snapshot.json"),
         SnapshotArtifact::Metadata,
         transfer_scope_id,
     )
@@ -1977,22 +2215,93 @@ async fn restore_pull_metadata_from_source_for_identity(
     // `RestoreCodec::Full`, which then 404'd in S3 on the wrong artifact
     // key and turned a clear "sidecar broken" into a confusing
     // wrong-blob fetch.
-    let meta_path = snapshot_dir.join("snapshot.json");
-    let meta_bytes = std::fs::read(&meta_path)
-        .map_err(|e| RestoreError::Other(format!("read {}: {e}", meta_path.display())))?;
+    let pulled_meta_path = pull_snapshot_dir.join("snapshot.json");
+    let meta_bytes = std::fs::read(&pulled_meta_path)
+        .map_err(|e| RestoreError::Other(format!("read {}: {e}", pulled_meta_path.display())))?;
     let mut meta: crate::snapshot_upload::SnapshotMeta = serde_json::from_slice(&meta_bytes)
-        .map_err(|e| RestoreError::Other(format!("parse {}: {e}", meta_path.display())))?;
+        .map_err(|e| RestoreError::Other(format!("parse {}: {e}", pulled_meta_path.display())))?;
+    let stripped_send_source = meta.rootfs_send_source_id.take().is_some();
+    validate_restore_metadata_identity(&meta, sandbox_id, expected_source_sandbox_id)?;
+    if scoped_metadata_dir.is_some() {
+        validate_in_place_restore_metadata(
+            &meta,
+            expected_local_artifact_id,
+            in_place_artifact_policy,
+        )?;
+    } else {
+        validate_suspended_restore_pin(&meta, expected_local_artifact_id)?;
+    }
+    let codec = codec_from_meta(&meta).map_err(|error| RestoreError::Other(error.to_string()))?;
+
     // A retained source identity is node-local. Uploads no longer carry one,
     // but a restored artifact never has the bundle it would name, and its
     // local sidecar must describe the pulled stream. Volume-manager wrote the
     // pulled file under its own identity, so replace it through a sibling and
     // a rename rather than opening it for writing.
-    if meta.rootfs_send_source_id.take().is_some() {
+    //
+    // For in-place restages, keep the new sidecar and runtime files
+    // (`vmstate`, `memory`, `snapshot.luks`, `cow.luks`) inside the hidden
+    // scoped staging directory until `restore_pull_rootfs` finishes replacing
+    // `instance/` and `publish_in_place_runtime_staging` renames them into
+    // canonical `<sandbox>/snapshot/`. Meanwhile clear stale runtime files from
+    // canonical `<sandbox>/snapshot/` so a `SIGKILL` mid-restage followed by
+    // rollback to an older worker cannot see new `vmstate` paired with old disk.
+    let mut in_place_runtime_staging_root = None;
+    if let Some((_, scoped_dir)) = scoped_metadata_dir {
+        create_restore_root(
+            &sandbox_dir,
+            destination,
+            crate::transfer_directory::shared_cache_group(),
+        )
+        .map_err(|source| RestoreError::CreateDirectory {
+            path: sandbox_dir.clone(),
+            source,
+        })?;
+        std::fs::create_dir_all(&snapshot_dir).map_err(|source| RestoreError::CreateDirectory {
+            path: snapshot_dir.clone(),
+            source,
+        })?;
+        std::fs::create_dir_all(&snapshots_dir).map_err(|source| {
+            RestoreError::CreateDirectory {
+                path: snapshots_dir.clone(),
+                source,
+            }
+        })?;
+        let sidecar_guard = lock_sidecar_replace_dir(&snapshot_dir).await;
+        // Mark the canonical checkpoint incomplete before clearing the SQLite
+        // pin or mutating `<sandbox>/snapshot/`, and clear the marker only
+        // after the rootfs commits, runtime files publish, and SQLite repins.
+        mark_in_place_restage_incomplete(&snapshot_dir)?;
+        before_in_place_overwrite()?;
+        remove_stale_checkpoint_runtime_files(&snapshot_dir).await?;
+        let staged_snapshot_dir = scoped_dir.join("snapshot");
+        let meta_path = staged_snapshot_dir.join("snapshot.json");
+        let (guard, rewritten) = tokio::task::spawn_blocking(move || {
+            let _sidecar_guard = sidecar_guard;
+            let rewritten = replace_restored_sidecar(&staged_snapshot_dir, &meta).map(|()| meta);
+            (sandbox_dir_guard, rewritten)
+        })
+        .await
+        .map_err(|source| {
+            RestoreError::Other(format!("join rewrite of {}: {source}", meta_path.display()))
+        })?;
+        sandbox_dir_guard = guard;
+        meta = rewritten
+            .map_err(|e| RestoreError::Other(format!("rewrite {}: {e}", meta_path.display())))?;
+        if let Some(guard) = scoped_metadata_guard.as_mut() {
+            guard.disarm();
+        }
+        in_place_runtime_staging_root = Some(scoped_dir);
+    } else if stripped_send_source {
         // The durable replacement syncs a file and its directory, so it runs
-        // off the async workers. The staging guard travels with it: a
-        // cancelled restore cannot remove the directory mid-replacement.
+        // off the async workers. Both the staging guard and the per-directory
+        // sidecar lock travel with it: a cancelled restore cannot remove the
+        // directory or let a concurrent restore race its rename mid-replacement.
+        let sidecar_guard = lock_sidecar_replace_dir(&snapshot_dir).await;
+        let meta_path = snapshot_dir.join("snapshot.json");
         let dir = snapshot_dir.clone();
         let (guard, rewritten) = tokio::task::spawn_blocking(move || {
+            let _sidecar_guard = sidecar_guard;
             let rewritten = replace_restored_sidecar(&dir, &meta).map(|()| meta);
             (sandbox_dir_guard, rewritten)
         })
@@ -2004,8 +2313,6 @@ async fn restore_pull_metadata_from_source_for_identity(
         meta = rewritten
             .map_err(|e| RestoreError::Other(format!("rewrite {}: {e}", meta_path.display())))?;
     }
-    validate_restore_metadata_identity(&meta, sandbox_id, expected_source_sandbox_id)?;
-    let codec = codec_from_meta(&meta).map_err(|error| RestoreError::Other(error.to_string()))?;
     tracing::info!(
         sandbox_id,
         codec = ?codec,
@@ -2025,7 +2332,37 @@ async fn restore_pull_metadata_from_source_for_identity(
         transfer_scope_id,
         credential_subject_id: expected_source_sandbox_id.to_string(),
         filesystem_scope_id,
+        in_place_runtime_staging_root,
     })
+}
+
+/// Serialize blocking `snapshot.json` replacements per canonical checkpoint
+/// directory. Because `OwnedMutexGuard` moves into the `spawn_blocking`
+/// closure, cancelling the request future cannot release the lock before the
+/// blocking temp-file write, rename, and directory sync finish.
+pub(crate) async fn lock_sidecar_replace_dir(
+    snapshot_dir: &Path,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let lock = {
+        let mut guard = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(snapshot_dir).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            guard.insert(snapshot_dir.to_path_buf(), Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    lock.lock_owned().await
 }
 
 /// Replace a pulled `snapshot.json` with `meta` through a sibling and a
@@ -2086,19 +2423,29 @@ pub async fn restore_pull_rootfs(
         sandbox_id,
         credential_subject_id: &stage.credential_subject_id,
     };
+    let artifact_kind = crate::snapshot_upload::artifact_kind_from_meta(&stage.meta);
+    let runtime_staging_dir = stage.in_place_runtime_staging_dir();
+    let runtime_dir = runtime_staging_dir
+        .as_deref()
+        .unwrap_or(&stage.snapshot_dir);
+    if artifact_kind == ArtifactKind::Disk {
+        remove_stale_checkpoint_runtime_files(&stage.snapshot_dir).await?;
+    }
 
     // BYOK encrypted snapshot: pull the two sealed ciphertext artifacts
     // (snapshot.luks = vmstate+memory, cow.luks = rootfs delta) into the
-    // snapshot dir. The plaintext origin is cloned from the local template by
-    // `prepare_sandbox`; the launch path (create.rs) reconstructs the dm-crypt
-    // rootfs from cow.luks and opens the snapshot volume from snapshot.luks.
+    // runtime dir (hidden staging dir for in-place restage, canonical snapshot
+    // dir for cross-node restore). The plaintext origin is cloned from the
+    // local template by `prepare_sandbox`; the launch path (create.rs)
+    // reconstructs the dm-crypt rootfs from cow.luks and opens the snapshot
+    // volume from snapshot.luks.
     if stage.meta.encrypted {
         let stage_result = stage_encrypted_restore(
             transfer_identity,
             &stage.config,
-            &stage.snapshot_dir,
+            runtime_dir,
             stage.transfer_scope_id,
-            crate::snapshot_upload::artifact_kind_from_meta(&stage.meta),
+            artifact_kind,
         )
         .await;
         if let Err(ref e) = stage_result {
@@ -2113,9 +2460,10 @@ pub async fn restore_pull_rootfs(
                 transfer_identity,
                 owner,
                 &stage.config,
-                &stage.snapshot_dir.join("snapshot.json"),
+                &runtime_dir.join("snapshot.json"),
                 &stage.snapshot_dir,
-                crate::snapshot_upload::artifact_kind_from_meta(&stage.meta),
+                runtime_dir,
+                artifact_kind,
                 stage.transfer_scope_id,
                 target,
                 node_manager,
@@ -2137,6 +2485,102 @@ pub async fn restore_pull_rootfs(
         handle_restore_stage_failure(stage, target, e, node_manager).await;
     }
     stage_result
+}
+
+const IN_PLACE_RESTAGE_INCOMPLETE_MARKER: &str = ".restage-in-progress";
+
+/// Whether an in-place remote restage started overwriting `<sandbox>/snapshot/`
+/// and has not yet committed its rootfs and SQLite pin.
+pub(crate) fn in_place_restage_incomplete(snapshot_dir: &Path) -> bool {
+    snapshot_dir
+        .join(IN_PLACE_RESTAGE_INCOMPLETE_MARKER)
+        .exists()
+}
+
+fn mark_in_place_restage_incomplete(snapshot_dir: &Path) -> Result<(), RestoreError> {
+    let marker = snapshot_dir.join(IN_PLACE_RESTAGE_INCOMPLETE_MARKER);
+    std::fs::write(&marker, b"in-progress\n")
+        .map_err(|e| RestoreError::Other(format!("write {}: {e}", marker.display())))
+}
+
+/// Clear the incomplete-restage marker once an in-place remote restage has
+/// committed both its rootfs and its SQLite artifact pin.
+pub(crate) fn clear_in_place_restage_incomplete(snapshot_dir: &Path) -> Result<(), RestoreError> {
+    let marker = snapshot_dir.join(IN_PLACE_RESTAGE_INCOMPLETE_MARKER);
+    match std::fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RestoreError::RemoveFile {
+            path: marker,
+            source,
+        }),
+    }
+}
+
+/// Publish staged sidecar and VM runtime files from an in-place restage's
+/// hidden staging directory into canonical `<sandbox>/snapshot/` once
+/// `restore_pull_rootfs` has finished replacing `instance/`.
+///
+/// Renames `vmstate` and `snapshot.luks` last so an older worker that does not
+/// read `.restage-in-progress` cannot adopt a half-published directory.
+pub(crate) async fn publish_in_place_runtime_staging(
+    stage: &RestoreMetadataStaged,
+) -> Result<(), RestoreError> {
+    let Some(staging_root) = stage.in_place_runtime_staging_root.clone() else {
+        return Ok(());
+    };
+    let staging_snapshot_dir = staging_root.join("snapshot");
+    let canonical_snapshot_dir = stage.snapshot_dir.clone();
+    let sidecar_guard = lock_sidecar_replace_dir(&canonical_snapshot_dir).await;
+    tokio::task::spawn_blocking(move || -> Result<(), RestoreError> {
+        let _sidecar_guard = sidecar_guard;
+        // Order matters for both reupload coherence and rollback safety:
+        // `snapshot.json` lands first so any concurrent backup's final identity
+        // check observes the new artifact before any canonical payload file
+        // (`rootfs.ext4`, `memory`, `cow.luks`, `snapshot.luks`, `vmstate`) is
+        // replaced; `vmstate` / `snapshot.luks` land last so an older worker
+        // that does not read `.restage-in-progress` cannot adopt a partial dir.
+        for name in [
+            crate::snapshot_upload::SNAPSHOT_METADATA_FILENAME,
+            "rootfs.ext4",
+            "memory",
+            "cow.luks",
+            "snapshot.luks",
+            "vmstate",
+        ] {
+            let src = staging_snapshot_dir.join(name);
+            if src.exists() {
+                let dst = canonical_snapshot_dir.join(name);
+                move_verified_replica(&src, &dst)?;
+            }
+        }
+        let dir = std::fs::File::open(&canonical_snapshot_dir).map_err(|source| {
+            RestoreError::Other(format!("open canonical snapshot dir: {source}"))
+        })?;
+        dir.sync_all().map_err(|source| {
+            RestoreError::Other(format!("sync canonical snapshot dir: {source}"))
+        })?;
+        let _ = std::fs::remove_dir_all(&staging_root);
+        Ok(())
+    })
+    .await
+    .map_err(|source| RestoreError::Other(format!("join publish in-place restage: {source}")))?
+}
+
+/// Remove leftover VM runtime checkpoint files (`vmstate`, `memory`,
+/// `snapshot.luks`, `cow.luks`) before staging over a sandbox directory.
+pub(crate) async fn remove_stale_checkpoint_runtime_files(
+    snapshot_dir: &Path,
+) -> Result<(), RestoreError> {
+    for name in ["vmstate", "memory", "snapshot.luks", "cow.luks"] {
+        let path = snapshot_dir.join(name);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(RestoreError::RemoveFile { path, source }),
+        }
+    }
+    Ok(())
 }
 
 /// Whether a Full-codec restore's `instance/` has to be one a later disk
@@ -2181,6 +2625,19 @@ async fn handle_restore_stage_failure(
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
 ) {
     if matches!(error, RestoreError::AdmissionRejected(_)) {
+        if in_place_restage_incomplete(&stage.snapshot_dir) {
+            if let Err(cleanup_error) =
+                remove_stale_checkpoint_runtime_files(&stage.snapshot_dir).await
+            {
+                tracing::warn!(
+                    sandbox_id = %stage.meta.sandbox_id,
+                    snapshot_dir = %stage.snapshot_dir.display(),
+                    error = %cleanup_error,
+                    "failed to remove uncommitted runtime files after in-place restore admission rejection"
+                );
+            }
+            return;
+        }
         preserve_completed_restore_artifacts(stage);
         tracing::info!(
             sandbox_id = %stage.meta.sandbox_id,
@@ -2610,6 +3067,20 @@ async fn run_staging_transfers(
     pull_results.into_iter().collect()
 }
 
+fn full_codec_artifact_destinations(
+    stage: &RestoreMetadataStaged,
+) -> Vec<(SnapshotArtifact, PathBuf)> {
+    let snapshot_dir = &stage.snapshot_dir;
+    let runtime_staging_dir = stage.in_place_runtime_staging_dir();
+    let runtime_dir = runtime_staging_dir.as_deref().unwrap_or(snapshot_dir);
+    let include_runtime_state =
+        crate::snapshot_upload::artifact_kind_from_meta(&stage.meta) == ArtifactKind::Full;
+    full_codec_artifacts(include_runtime_state)
+        .into_iter()
+        .map(|(artifact, local_name)| (artifact, runtime_dir.join(local_name)))
+        .collect()
+}
+
 /// Restore-side staging for the historical rootfs codec. Full artifacts pull
 /// vmstate, memory, and rootfs; disk artifacts pull only rootfs. Both reflink
 /// the rootfs into the instance directory.
@@ -2622,20 +3093,20 @@ async fn stage_full_codec_artifacts(
 ) -> Result<(), RestoreError> {
     let sandbox_id = identity.sandbox_id;
     let config = &stage.config;
-    let snapshot_dir = &stage.snapshot_dir;
+    let runtime_staging_dir = stage.in_place_runtime_staging_dir();
+    let runtime_dir = runtime_staging_dir
+        .as_deref()
+        .unwrap_or(&stage.snapshot_dir);
     let instance_rootfs = stage.instance_dir.join("rootfs.ext4");
     let instance_rootfs = instance_rootfs.as_path();
     let transfer_scope_id = stage.transfer_scope_id;
-    let include_runtime_state =
-        crate::snapshot_upload::artifact_kind_from_meta(&stage.meta) == ArtifactKind::Full;
-    let artifacts = full_codec_artifacts(include_runtime_state);
-    let pulls = artifacts
+    let pulls = full_codec_artifact_destinations(stage)
         .into_iter()
-        .map(|(artifact, local_name)| -> BoxFuture<'_, _> {
+        .map(|(artifact, dest_path)| -> BoxFuture<'_, _> {
             Box::pin(pull_artifact(
                 identity,
                 config,
-                snapshot_dir.join(local_name),
+                dest_path,
                 artifact,
                 transfer_scope_id,
             ))
@@ -2645,8 +3116,9 @@ async fn stage_full_codec_artifacts(
 
     // `prepare_sandbox` skips the template clone when
     // `instance/rootfs.ext4` is present, so seed it with a btrfs reflink
-    // of the snapshot rootfs to preserve CoW semantics.
-    let snapshot_rootfs = snapshot_dir.join("rootfs.ext4");
+    // of the staged snapshot rootfs to preserve CoW semantics without
+    // mutating canonical `snapshot/rootfs.ext4` before publication.
+    let snapshot_rootfs = runtime_dir.join("rootfs.ext4");
     let rootfs_metadata = tokio::fs::symlink_metadata(&snapshot_rootfs)
         .await
         .map_err(|error| RestoreError::Other(format!("inspect restored rootfs: {error}")))?;

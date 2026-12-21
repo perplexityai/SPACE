@@ -348,7 +348,7 @@ fn interrupted_restore_as_new_publishes_metadata_and_finalizes_as_stopped() {
         sandbox_dir.path(),
         &meta,
         true,
-        CrossNodeRestoreTarget::SuspendedCheckpoint,
+        CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
     );
 
     assert!(
@@ -691,7 +691,7 @@ fn each_finalize_arm_is_selected_by_the_request_not_by_the_artifact() {
         sandbox_dir.path(),
         &forked_meta,
         true,
-        CrossNodeRestoreTarget::SuspendedCheckpoint,
+        CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
     )
     .expect("a fork request must still take the restore-as-new arm");
     assert_eq!(
@@ -727,7 +727,7 @@ fn each_finalize_arm_is_selected_by_the_request_not_by_the_artifact() {
         sandbox_dir.path(),
         &meta,
         false,
-        CrossNodeRestoreTarget::SuspendedCheckpoint,
+        CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
     )
     .expect_err("the checkpoint arm must not accept a disk artifact");
     assert!(
@@ -2017,7 +2017,11 @@ fn prepared_restore_survives_publication_crashes_but_not_a_writer_or_a_new_owner
     crate::snapshot_restore::publish_staged_root(&staging, &root).unwrap();
     assert!(prepared.matches(&root));
     prepared
-        .publish(&open(), &root, CrossNodeRestoreTarget::SuspendedCheckpoint)
+        .publish(
+            &open(),
+            &root,
+            CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
+        )
         .unwrap();
     prepared
         .check_owner(&open(), SandboxState::Suspended)
@@ -2068,7 +2072,11 @@ fn prepared_restore_consumption_precedes_guest_writes_and_survives_restart() {
     let (_, prepared) = reconstructed_checkpoint(&conn, &root);
     prepared.seal(&root, || Ok(())).unwrap();
     prepared
-        .publish(&conn, &root, CrossNodeRestoreTarget::SuspendedCheckpoint)
+        .publish(
+            &conn,
+            &root,
+            CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
+        )
         .unwrap();
     prepared.consume(&conn).unwrap();
     drop(conn);
@@ -2145,7 +2153,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
-                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
             })
             .await,
@@ -2171,7 +2179,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 first_materialization: Some(&first_materialization(&service, &valid_id)),
                 recovery: None,
                 restore_artifact_as_new: None,
-                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
             })
             .await,
@@ -2312,7 +2320,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
-                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
             })
             .await;
@@ -2352,7 +2360,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
             first_materialization: Some(&first_materialization(&service, &sandbox_id)),
             recovery: None,
             restore_artifact_as_new: None,
-            target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+            target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
             staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
         }),
     )
@@ -2533,7 +2541,7 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
                 first_materialization: Some(&first_materialization(&service, &sandbox_id)),
                 recovery: None,
                 restore_artifact_as_new: None,
-                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint { expected: None },
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
             })
             .await,
@@ -2692,4 +2700,65 @@ async fn orphan_restore_declines_a_plan_for_a_different_quarantine_reason() {
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn suspended_checkpoint_finalize_enforces_expected_local_artifact_pin() {
+    let conn = crate::db::test_conn();
+    let sandbox_dir = tempfile::tempdir().unwrap();
+    let snapshot_dir = sandbox_dir.path().join("snapshot");
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+
+    let mut meta = evacuated_stop_disk_meta();
+    meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Full);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend);
+    let staged_pin = meta.local_artifact_id.expect("fixture carries artifact id");
+    let wrong_pin = LocalArtifactId::new();
+
+    for (staged, expected) in [(Some(staged_pin), wrong_pin), (None, wrong_pin)] {
+        let sandbox_id = SandboxId::new().to_string();
+        insert_restoring_row(&conn, &sandbox_id);
+        let mut candidate_meta = meta.clone();
+        candidate_meta.local_artifact_id = staged;
+        let error = transition_restored_sandbox(
+            &conn,
+            &sandbox_id,
+            &candidate_meta,
+            CrossNodeRestoreTarget::SuspendedCheckpoint {
+                expected: Some(expected),
+            },
+        )
+        .expect_err("mismatched or unpinned checkpoint must be refused");
+        assert!(
+            matches!(
+                error,
+                crate::snapshot_restore::RestoreError::SuspendedRestoreArtifactMismatch {
+                    expected: actual_expected,
+                    staged: actual_staged,
+                } if actual_expected == expected && actual_staged == staged
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.is_artifact_pin_refusal());
+    }
+
+    let matching_id = SandboxId::new().to_string();
+    insert_restoring_row(&conn, &matching_id);
+    std::fs::write(
+        snapshot_dir.join("snapshot.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    let matching_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(matching_dir.path().join("snapshot")).unwrap();
+    transition_restored_sandbox(
+        &conn,
+        &matching_id,
+        &meta,
+        CrossNodeRestoreTarget::SuspendedCheckpoint {
+            expected: Some(staged_pin),
+        },
+    )
+    .expect("matching suspended checkpoint pin must finalize");
+    assert_eq!(current_pin(&conn, &matching_id), Some(staged_pin));
 }

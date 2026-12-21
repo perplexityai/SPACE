@@ -375,6 +375,130 @@ fn spawn_sandbox_manager_capability_bridge(
     })
 }
 
+const SHIM_PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
+const SHIM_CAPABILITY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const SHIM_CAPABILITY_PROBE_OUTPUT_LIMIT: u64 = 4096;
+const SHIM_BINARY_ENV: &str = "SPACE_SHIM_BINARY";
+const DEFAULT_SHIM_REAL_BINARY: &str = "/usr/local/lib/space/containerd-shim-space-v2";
+const DEFAULT_SHIM_WRAPPER_BINARY: &str = "/usr/local/bin/containerd-shim-space-v2";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShimCapabilitiesLine {
+    capabilities: Vec<String>,
+}
+
+fn resolve_shim_binary_path() -> PathBuf {
+    if let Ok(path) = std::env::var(SHIM_BINARY_ENV)
+        && !path.trim().is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    let real = PathBuf::from(DEFAULT_SHIM_REAL_BINARY);
+    if real.exists() {
+        return real;
+    }
+    PathBuf::from(DEFAULT_SHIM_WRAPPER_BINARY)
+}
+
+async fn shim_binary_supports_capability(program: &Path, capability: &str) -> bool {
+    let program = program.to_path_buf();
+    let probe = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+
+        let mut child = std::process::Command::new(&program)
+            .arg(SHIM_PRINT_CAPABILITIES_FLAG)
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        let mut output = Vec::new();
+        (&mut stdout)
+            .take(SHIM_CAPABILITY_PROBE_OUTPUT_LIMIT + 1)
+            .read_to_end(&mut output)
+            .ok()?;
+        let status = child.wait().ok()?;
+        Some((status, output))
+    });
+    let Ok(Ok(Some((status, output)))) =
+        tokio::time::timeout(SHIM_CAPABILITY_PROBE_TIMEOUT, probe).await
+    else {
+        return false;
+    };
+    if !status.success() || output.len() as u64 > SHIM_CAPABILITY_PROBE_OUTPUT_LIMIT {
+        return false;
+    }
+    let line = output.strip_suffix(b"\n").unwrap_or(&output);
+    if line.is_empty() || line.contains(&b'\n') {
+        return false;
+    }
+    serde_json::from_slice::<ShimCapabilitiesLine>(line)
+        .ok()
+        .is_some_and(|parsed| parsed.capabilities.iter().any(|cap| cap == capability))
+}
+
+fn spawn_shim_and_sandbox_manager_capability_bridge(
+    capability: &'static str,
+    health_reporter: HealthReporter,
+    sandbox_manager_socket: PathBuf,
+    shim_binary: PathBuf,
+    shutdown_token: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_serving = None;
+        loop {
+            let serving = tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => break,
+                result = async {
+                    let manager_ok = match sandbox_manager_capability_serving(&sandbox_manager_socket, capability).await {
+                        Ok(serving) => serving,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                capability,
+                                "sandbox-manager capability probe failed; withholding node-api capability"
+                            );
+                            false
+                        }
+                    };
+                    if !manager_ok {
+                        return false;
+                    }
+                    shim_binary_supports_capability(&shim_binary, capability).await
+                } => result,
+            };
+            if last_serving != Some(serving) {
+                health_reporter
+                    .set_service_status(
+                        capability,
+                        if serving {
+                            ReporterServingStatus::Serving
+                        } else {
+                            ReporterServingStatus::NotServing
+                        },
+                    )
+                    .await;
+                tracing::info!(
+                    capability,
+                    serving,
+                    shim_binary = %shim_binary.display(),
+                    "updated node-api pod-path capability from shim and sandbox-manager"
+                );
+                last_serving = Some(serving);
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_token.cancelled() => break,
+                _ = tokio::time::sleep(SANDBOX_MANAGER_CAPABILITY_REFRESH_INTERVAL) => {}
+            }
+        }
+    })
+}
+
 async fn wait_for_sandbox_manager_capabilities(socket_path: &Path) {
     let mut retry_index = 0;
     loop {
@@ -725,6 +849,7 @@ pub async fn run(
                 for capability in [
                     pplx_space_sbx_mgr_client::OPERATION_ACTIVATION_RECEIPT_HEALTH_SERVICE,
                     pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
+                    pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE,
                 ] {
                     health_reporter
                         .set_service_status(capability, ReporterServingStatus::NotServing)
@@ -744,10 +869,18 @@ pub async fn run(
                 );
                 let forward_rules_capability_task = spawn_sandbox_manager_capability_bridge(
                     pplx_space_sbx_mgr_client::EGRESS_FORWARD_RULES_POLICIES_HEALTH_SERVICE,
-                    health_reporter,
+                    health_reporter.clone(),
                     PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
                     shutdown_token.clone(),
                 );
+                let suspend_restore_artifact_pin_capability_task =
+                    spawn_shim_and_sandbox_manager_capability_bridge(
+                        pplx_space_sbx_mgr_client::SUSPEND_RESTORE_ARTIFACT_PIN_HEALTH_SERVICE,
+                        health_reporter,
+                        PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
+                        resolve_shim_binary_path(),
+                        shutdown_token.clone(),
+                    );
                 let resource_status_reader = crate::NodeResourceStatusReader::new();
                 let open_stream_drain_token =
                     open_stream_drain_token(&shutdown_token, config.open_stream_drain_grace);
@@ -796,6 +929,7 @@ pub async fn run(
                 shutdown_token.cancel();
                 let _ = operation_receipt_capability_task.await;
                 let _ = forward_rules_capability_task.await;
+                let _ = suspend_restore_artifact_pin_capability_task.await;
                 if let Err(error) = activation_policy_capability_task.await {
                     tracing::warn!(%error, "activation policy capability bridge failed");
                 }

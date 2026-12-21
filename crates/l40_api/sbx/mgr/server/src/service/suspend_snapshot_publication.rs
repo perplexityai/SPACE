@@ -288,6 +288,8 @@ pub(super) enum SuspendSnapshotPublicationDecision {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SuspendSnapshotValidationError {
+    #[error("snapshot directory {snapshot_dir} has an incomplete in-place remote restage")]
+    IncompleteInPlaceRestage { snapshot_dir: String },
     #[error("read snapshot metadata from {snapshot_dir} failed: {source}")]
     ReadMetadata {
         snapshot_dir: String,
@@ -379,7 +381,8 @@ impl SuspendSnapshotValidationError {
                 source.kind() == std::io::ErrorKind::NotFound
             }
             Self::HostArchitecture(_) | Self::RetainedSourcePending { .. } => false,
-            Self::ParseMetadata { .. }
+            Self::IncompleteInPlaceRestage { .. }
+            | Self::ParseMetadata { .. }
             | Self::SandboxIdentityMismatch { .. }
             | Self::MissingArtifactIdentity { .. }
             | Self::ArtifactShapeMismatch { .. }
@@ -411,6 +414,7 @@ impl SuspendSnapshotValidationError {
                 source.kind() != std::io::ErrorKind::NotFound
             }
             Self::HostArchitecture(_)
+            | Self::IncompleteInPlaceRestage { .. }
             | Self::ParseMetadata { .. }
             | Self::SandboxIdentityMismatch { .. }
             | Self::MissingArtifactIdentity { .. }
@@ -608,6 +612,11 @@ pub(super) fn validate_suspend_snapshot_metadata(
     snapshot_dir: &Path,
     expected_sandbox_id: Option<SandboxId>,
 ) -> Result<ValidatedSuspendSnapshotMetadata, SuspendSnapshotValidationError> {
+    if crate::snapshot_restore::in_place_restage_incomplete(snapshot_dir) {
+        return Err(SuspendSnapshotValidationError::IncompleteInPlaceRestage {
+            snapshot_dir: path_label(snapshot_dir),
+        });
+    }
     let metadata = suspended_snapshot_dir_metadata(snapshot_dir)?;
     if let Some(expected_sandbox_id) = expected_sandbox_id
         && metadata.sandbox_id != expected_sandbox_id.to_string()

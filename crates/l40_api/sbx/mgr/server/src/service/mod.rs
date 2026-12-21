@@ -263,6 +263,13 @@ impl Drop for TeardownSuspendDriverSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StartedCheckpointArtifact {
+    pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+    pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    pub(super) local_artifact_id: pplx_space_snapshot_model::LocalArtifactId,
+}
+
 #[derive(Clone)]
 pub struct SandboxManagerService {
     db: crate::db::SharedConnection,
@@ -286,6 +293,12 @@ pub struct SandboxManagerService {
     /// are rejected rather than queued, and the next poll retries.
     stats_admission: Arc<tokio::sync::Semaphore>,
     guest_auto_updates: Arc<guest_update::automatic::Automatic>,
+    /// Verified artifact provenance for live `Started` checkpoint activations
+    /// in this process. Used to verify pinned `Started` reattachment without a
+    /// SQLite schema migration; missing provenance (for example after restart
+    /// or an unpinned launch) fails closed with `FailedPrecondition`.
+    started_checkpoint_artifacts:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, StartedCheckpointArtifact>>>,
     automatic_guest_updates: bool,
     /// Shared blocking cleanup I/O budget, acquired before task allocation.
     cleanup_io: Arc<tokio::sync::Semaphore>,
@@ -1797,6 +1810,7 @@ impl SandboxManagerService {
                 grpc_spaced_files::STATS_CONCURRENCY_CAP,
             )),
             guest_auto_updates: Arc::default(),
+            started_checkpoint_artifacts: Arc::default(),
             automatic_guest_updates: options.automatic_guest_updates,
             cleanup_io: Arc::new(tokio::sync::Semaphore::new(CLEANUP_IO_CONCURRENCY_CAP)),
             cleanup_target_streams: Arc::new(tokio::sync::Semaphore::new(4)),
