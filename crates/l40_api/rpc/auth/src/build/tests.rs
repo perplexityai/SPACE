@@ -271,7 +271,7 @@ async fn direct_publication_requires_both_credentials_and_an_independent_build_g
 }
 
 #[test]
-fn build_manager_lifecycle_requires_full_deployment_authority() {
+fn build_manager_lifecycle_requires_lifecycle_authority_not_build_authority() {
     let request_with = |caller: Option<BuildAuthenticatedCaller>| {
         let mut request = tonic::Request::new(());
         if let Some(caller) = caller {
@@ -285,20 +285,30 @@ fn build_manager_lifecycle_requires_full_deployment_authority() {
     .unwrap();
     for caller in [
         None,
+        // Full build authority, as the identity that forwards builds holds.
+        Some(BuildAuthenticatedCaller {
+            node: None,
+            tenant: TenantTemplateAuthority::Unconditional,
+            system: SystemTemplateAuthority::Unconditional,
+            lifecycle: false,
+        }),
         Some(BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Granted,
             system: SystemTemplateAuthority::Unconditional,
+            lifecycle: false,
         }),
         Some(BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Unconditional,
             system: SystemTemplateAuthority::Granted,
+            lifecycle: false,
         }),
         Some(BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Denied,
             system: SystemTemplateAuthority::Denied,
+            lifecycle: false,
         }),
     ] {
         assert_eq!(

@@ -172,6 +172,7 @@ impl BuildAuthenticator {
             node: None,
             tenant: TenantTemplateAuthority::Granted,
             system: SystemTemplateAuthority::Granted,
+            lifecycle: false,
         }))
     }
 
@@ -276,6 +277,10 @@ pub struct BuildAuthenticatedCaller {
     node: Option<AuthenticatedBuildNode>,
     tenant: TenantTemplateAuthority,
     system: SystemTemplateAuthority,
+    /// May change build-manager admission. Kubernetes callers get it only
+    /// from `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, never from
+    /// their build authorities.
+    lifecycle: bool,
 }
 
 pub use super::AuthenticatedKubernetesNode as AuthenticatedBuildNode;
@@ -294,6 +299,7 @@ impl BuildAuthenticatedCaller {
             node: None,
             tenant: TenantTemplateAuthority::Unconditional,
             system: SystemTemplateAuthority::Unconditional,
+            lifecycle: true,
         }
     }
 
@@ -326,21 +332,20 @@ pub fn authorize_template_build<T>(
 }
 
 /// Builder lifecycle changes (drain and undrain) change admission for every
-/// caller, so they need the deployment's full authority: unconditional system
-/// and tenant publication. Grant-bound or partial callers are refused.
+/// caller, so they need lifecycle authority of their own. A static trusted
+/// deployment credential carries it; a Kubernetes caller carries it only when
+/// listed in `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, so the
+/// identity that forwards builds cannot drain its builder.
 pub fn authorize_build_manager_lifecycle<T>(request: &Request<T>) -> Result<(), Status> {
     if request
         .extensions()
         .get::<BuildAuthenticatedCaller>()
-        .is_some_and(|caller| {
-            caller.system == SystemTemplateAuthority::Unconditional
-                && caller.tenant == TenantTemplateAuthority::Unconditional
-        })
+        .is_some_and(|caller| caller.lifecycle)
     {
         Ok(())
     } else {
         Err(Status::permission_denied(
-            "changing build-manager drain requires trusted deployment authority",
+            "changing build-manager drain requires build-manager lifecycle authority",
         ))
     }
 }

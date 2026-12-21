@@ -504,18 +504,21 @@ For that release to succeed, the running teardown must still own the staged capt
 
 ## Retiring a builder node
 
-Cordoning a builder node doesn't stop its build-manager from taking work: the job queue lives in a SQLite store on the node, and the queue driver keeps claiming from it. Before you terminate a builder, drain its build-manager from inside the build-manager pod, where `space-buildmgr` reaches the local daemon:
+Cordoning a builder node doesn't stop its build-manager from taking work: the job queue lives in a SQLite store on the node, and the queue driver keeps claiming from it. Before you terminate a builder, drain its build-manager from inside the build-manager pod, where `space-buildmgr` reaches the local daemon.
+
+With Kubernetes auth on, changing the drain needs a token for an account listed in `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, with audience `space-build-manager`; the identities that submit builds can't drain. The list is empty by default, which refuses every drain change. Put the token in a file in the pod and point `SPACE_BUILD_MANAGER_TOKEN_PATH` at it:
 
 ```sh
+export SPACE_BUILD_MANAGER_TOKEN_PATH=/tmp/retirement-token
 space-buildmgr drain --wait --timeout-seconds 7200
 space-buildmgr drain-status --require-drained
 ```
 
-While draining, `StartBuild` answers `UNAVAILABLE` with the draining message before it enqueues anything, so the API retries the build on another builder. Builds the node already accepted, pending or running, still run to completion, and `space-buildmgr status` keeps answering for them. `drain-status` reports `Pending jobs` and `Running jobs` from one read of the node's store, counting every build-manager process that shares it; a failed read is an error, never a zero. `Drained: true` means admission is closed and both counts are zero. `drain --wait` and `drain-status --require-drained` exit non-zero on anything else.
+While draining, `StartBuild` answers `UNAVAILABLE` with the draining message before it enqueues anything, so the API retries the build on another builder. Builds the node already accepted, pending or running, still run to completion, and `space-buildmgr status` keeps answering for them. `drain-status` reports `Pending jobs` and `Running jobs` from one read of the node's store, counting every build-manager process that shares it; a failed read is an error, never a zero. `Drained: true` means an operator drain is set and both counts are zero; a SIGTERM shutdown on its own never reports drained, because the next build-manager on the node would open admission again. `drain --wait` and `drain-status --require-drained` exit non-zero on anything else.
 
 The drain closes admission only in the process you ran it against. If more than one build-manager process serves the node's store, drain each of them, or stop routing to the others, before you trust `Drained: true`.
 
-The drain is persisted beside the store as `<db>.draining`, so a restarted build-manager on the node stays draining. A build-manager from before this drain existed ignores the marker and accepts builds, so don't roll the builder back to one while it's being retired; keep traffic away from it or finish the retirement on a drain-aware build-manager. `space-buildmgr undrain` reopens admission; it's refused once the process is shutting down. Changing the drain needs the deployment's full build authority; reading it needs any authenticated caller.
+The drain is persisted beside the store as `<db>.draining`, so a restarted build-manager on the node stays draining. A build-manager from before this drain existed ignores the marker and accepts builds, so don't roll the builder back to one while it's being retired; keep traffic away from it or finish the retirement on a drain-aware build-manager. `space-buildmgr undrain` reopens admission; it's refused once the process is shutting down. Reading the drain needs any caller build-manager admits.
 
 `Drained: true` says nothing is left to run, not that every caller has read its result. A finished build's status lives only in the node's store, so the API and `space-buildmgr status` can't report it once the node is gone. Before you terminate the node, keep it up until callers have read the outcomes they need, for example until no template build on it is still waiting for a terminal status. One operator owns a retirement: nobody undrains the node between the last check and termination, and the last `drain-status --require-drained` runs right before you terminate it.
 

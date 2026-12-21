@@ -42,7 +42,9 @@ message DrainStatus {
   // Claimed build jobs still running, across every build-manager process
   // sharing this node's job store.
   uint64 running_jobs = 3;
-  // draining && pending_jobs == 0 && running_jobs == 0: safe to retire the node.
+  // An operator drain is set and pending_jobs == 0 && running_jobs == 0: safe
+  // to retire the node. A shutdown alone never reports drained, because the
+  // next build-manager on the node would open admission again.
   bool drained = 4;
   // The process received its shutdown signal; admission cannot be reopened.
   bool shutting_down = 5;

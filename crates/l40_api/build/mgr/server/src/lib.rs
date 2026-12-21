@@ -236,7 +236,10 @@ impl BuildManagerDaemonService {
             draining,
             pending_jobs: counts.pending as u64,
             running_jobs: counts.running as u64,
-            drained: draining && counts.pending == 0 && counts.running == 0,
+            // Only an operator drain is a retirement fence: a SIGTERM drain
+            // ends with this process, and the next one on the node would
+            // open admission without anyone undraining it.
+            drained: state.operator_draining && counts.pending == 0 && counts.running == 0,
             shutting_down: state.shutting_down,
         })
     }

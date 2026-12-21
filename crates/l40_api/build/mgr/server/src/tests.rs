@@ -1782,6 +1782,24 @@ async fn drain_rpcs_require_authority_and_shutdown_cannot_be_undrained() -> Test
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn shutdown_without_an_operator_drain_is_never_drained() -> TestResult {
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service = BuildManagerDaemonService::with_backend(1, backend)?;
+    service.start_draining();
+    let status = service.drain_status()?;
+    assert!(status.draining && status.shutting_down);
+    assert_eq!((status.pending_jobs, status.running_jobs), (0, 0));
+    assert!(
+        !status.drained,
+        "an empty queue under SIGTERM alone must not pass the retirement check"
+    );
+
+    service.set_operator_draining(true)?;
+    assert!(service.drain_status()?.drained);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn unreadable_job_store_is_a_drain_status_error_not_zero() -> TestResult {
     let backend = Arc::new(BlockingBuildBackend::default());
     let service = BuildManagerDaemonService::with_backend(1, backend)?;
