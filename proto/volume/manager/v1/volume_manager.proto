@@ -48,6 +48,11 @@ service VolumeManager {
     rpc GetPushCapabilities(GetPushCapabilitiesRequest) returns (GetPushCapabilitiesResponse);
     rpc SubmitPushBtrfsSend(PushBtrfsSendRequest) returns (SubmitTransferResponse);
 
+    // Download a `rootfs.btrfs-send` object from S3, decompress inline if zstd,
+    // and stream directly to node-manager's `BtrfsReceiveStream` RPC without
+    // writing a staging `rootfs.btrfs-send` file to disk.
+    rpc PullBtrfsReceive(PullBtrfsReceiveRequest) returns (PullBtrfsReceiveResponse);
+
     // Submit a download job. Returns immediately with a job_id.
     rpc SubmitPullFile(PullFileRequest) returns (SubmitTransferResponse);
 
@@ -492,4 +497,25 @@ message PushBtrfsSendRequest {
     // Higher values run before lower values when transfers compete for the
     // same worker capacity. Zero is the default priority.
     int32 priority = 5;
+}
+
+message PullBtrfsReceiveRequest {
+    // Subject authorized to read `s3_uri` (e.g. "sandbox:<source_id>").
+    string subject_id = 1;
+    string s3_uri = 2;
+    // Target sandbox receiving the reconstructed `instance/` subvolume.
+    string sandbox_id = 3;
+    string template_name = 4;
+    string content_hash = 5;
+    // Required restore staging scope ID. Streamed receives are restricted to
+    // isolated restore scopes and never target canonical sandbox disks.
+    string restore_scope_id = 6;
+    // Optional environment tag when template lives under an environment partition.
+    string environment = 7;
+    int32 priority = 8;
+}
+
+message PullBtrfsReceiveResponse {
+    uint64 wire_bytes = 1;
+    uint64 stream_bytes = 2;
 }

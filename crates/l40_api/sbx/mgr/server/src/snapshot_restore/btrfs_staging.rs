@@ -84,36 +84,131 @@ pub(super) async fn stage_btrfs_send_restore(
     // additionally carry binfile + memfile; disk artifacts cold-boot and must
     // not require runtime-state blobs. metadata.json was pulled by the
     // dispatcher.
-    let mut rootfs_pulls = Vec::with_capacity(1);
     let mut runtime_pulls = Vec::with_capacity(2);
     for (artifact, local_name) in btrfs_restore_artifacts(artifact_kind) {
-        let pull: BoxFuture<'_, _> = Box::pin(pull_artifact(
-            identity,
-            config,
-            snapshot_dir.join(local_name),
-            artifact,
-            transfer_scope_id,
-        ));
-        if artifact == SnapshotArtifact::RootfsBtrfsSend {
-            rootfs_pulls.push(pull);
-        } else {
-            runtime_pulls.push(pull);
+        if artifact != SnapshotArtifact::RootfsBtrfsSend {
+            runtime_pulls.push(Box::pin(pull_artifact(
+                identity,
+                config,
+                snapshot_dir.join(local_name),
+                artifact,
+                transfer_scope_id,
+            )) as BoxFuture<'_, _>);
         }
     }
-    run_btrfs_staging(
-        Box::pin(lookup_local_template(
-            templates,
+
+    let template = Box::pin(lookup_local_template(
+        templates,
+        sandbox_id,
+        owner,
+        template_name,
+        content_hash,
+        environment,
+        false,
+    )) as BoxFuture<'_, _>;
+
+    // Streamed volmgr -> node-manager receive is strictly scoped to
+    // RestoreScope staging targets (cross-node restores and forks). Canonical
+    // Execution targets fall directly into the staged sbx-mgr -> node-manager
+    // path so template lookup and rootfs download continue overlapping.
+    let stream_attempt = match target {
+        pplx_space_node_mgr_client::execution_fence::InstanceTarget::RestoreScope(scope) => {
+            Some(Box::pin(async move {
+                let stream_result = try_stream_btrfs_receive(
+                    identity,
+                    config,
+                    template_name,
+                    content_hash,
+                    environment,
+                    scope,
+                )
+                .instrument(tracing::info_span!(
+                    "sbxmgr.start.stage",
+                    sandbox_id,
+                    stage = "restore.snapshot.btrfs_receive_stream",
+                    otel.name = "restore.snapshot.btrfs_receive_stream",
+                    codec = RestoreCodec::BtrfsSendV1.as_str(),
+                ))
+                .await;
+
+                match stream_result {
+                    Ok((wire_bytes, stream_bytes)) => {
+                        tracing::info!(
+                            sandbox_id,
+                            template = %template_name,
+                            content_hash,
+                            wire_bytes,
+                            stream_bytes,
+                            "btrfs-send codec: instance subvolume reconstructed (streamed via volmgr->nodemgr)",
+                        );
+                        Ok(StreamReceiveOutcome::Completed)
+                    }
+                    Err(status) if should_fallback_to_staged(&status) => {
+                        tracing::info!(
+                            sandbox_id,
+                            template = %template_name,
+                            content_hash,
+                            code = ?status.code(),
+                            error = status.message(),
+                            "btrfs-send codec: falling back from streamed receive to file-staged restore",
+                        );
+                        Ok(StreamReceiveOutcome::Fallback)
+                    }
+                    Err(status) => Err(RestoreError::BtrfsReceive {
+                        source: crate::btrfs_via_nodemgr::BtrfsViaNodemgrError::Rpc {
+                            rpc: "PullBtrfsReceive",
+                            status,
+                        },
+                    }),
+                }
+            })
+                as BoxFuture<'_, Result<StreamReceiveOutcome, RestoreError>>)
+        }
+        pplx_space_node_mgr_client::execution_fence::InstanceTarget::Execution(_) => None,
+    };
+
+    let rootfs_pulls = vec![Box::pin(pull_artifact(
+        identity,
+        config,
+        stream_path.clone(),
+        SnapshotArtifact::RootfsBtrfsSend,
+        transfer_scope_id,
+    )) as BoxFuture<'_, _>];
+
+    let receive = Box::pin(async move {
+        crate::btrfs_via_nodemgr::receive_instance(
             sandbox_id,
-            owner,
             template_name,
             content_hash,
             environment,
-            false,
-        )),
+            target,
+            node_manager,
+        )
+        .instrument(tracing::info_span!(
+            "sbxmgr.start.stage",
+            sandbox_id,
+            stage = "restore.snapshot.btrfs_receive",
+            otel.name = "restore.snapshot.btrfs_receive",
+            codec = RestoreCodec::BtrfsSendV1.as_str(),
+        ))
+        .await
+        .map_err(|source| RestoreError::BtrfsReceive { source })?;
+        tracing::info!(
+            sandbox_id,
+            template = %template_name,
+            content_hash,
+            "btrfs-send codec: instance subvolume reconstructed (via nodemgr)",
+        );
+        Ok(())
+    }) as BoxFuture<'_, _>;
+
+    run_btrfs_staging(
+        template,
+        stream_attempt,
         rootfs_pulls,
         runtime_pulls,
         |initial_template_dir| {
-            Box::pin(async move {
+            Box::pin(async {
                 ensure_stream_parent_template(
                     templates,
                     sandbox_id,
@@ -125,39 +220,57 @@ pub(super) async fn stage_btrfs_send_restore(
                     &stream_path,
                 )
                 .await
-                .map(drop)
+                .map(|_| ())
             })
         },
-        Box::pin(async {
-            // Node-manager retains privileged receive and execution fencing.
-            crate::btrfs_via_nodemgr::receive_instance(
-                sandbox_id,
-                template_name,
-                content_hash,
-                environment,
-                target,
-                node_manager,
-            )
-            .instrument(tracing::info_span!(
-                "sbxmgr.start.stage",
-                sandbox_id,
-                stage = "restore.snapshot.btrfs_receive",
-                otel.name = "restore.snapshot.btrfs_receive",
-                codec = RestoreCodec::BtrfsSendV1.as_str(),
-            ))
-            .await
-            .map_err(|source| RestoreError::BtrfsReceive { source })
-        }),
+        receive,
     )
-    .await?;
+    .await
+}
 
-    tracing::info!(
-        sandbox_id,
-        template = %template_name,
-        content_hash,
-        "btrfs-send codec: instance subvolume reconstructed (via nodemgr)",
-    );
-    Ok(())
+pub(super) enum StreamReceiveOutcome {
+    Completed,
+    Fallback,
+}
+
+pub(super) fn should_fallback_to_staged(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unimplemented
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::InvalidArgument
+            | tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+    )
+}
+
+async fn try_stream_btrfs_receive(
+    identity: RestoreTransferIdentity<'_>,
+    config: &SnapshotUploadConfig,
+    template_name: &str,
+    content_hash: &str,
+    environment: Option<pplx_space_execution_spec::EnvironmentReference>,
+    restore_scope_id: pplx_space_snapshot_model::TransferScopeId,
+) -> Result<(u64, u64), tonic::Status> {
+    let s3_uri =
+        super::restore_artifact_uri(config, crate::snapshot_upload::ROOTFS_BTRFS_SEND_FILENAME);
+    let mut client = pplx_space_volmgr_client::lazy(std::path::Path::new(
+        pplx_space_volmgr_client::VOLMGR_SOCKET,
+    ));
+    let response = client
+        .pull_btrfs_receive(pplx_space_volmgr_client::proto::PullBtrfsReceiveRequest {
+            subject_id: format!("sandbox:{}", identity.credential_subject_id),
+            s3_uri,
+            sandbox_id: identity.sandbox_id.to_owned(),
+            template_name: template_name.to_owned(),
+            content_hash: content_hash.to_owned(),
+            restore_scope_id: restore_scope_id.to_string(),
+            environment: environment.map(|env| env.to_string()).unwrap_or_default(),
+            priority: pplx_space_volmgr_client::RESTORE_PRIORITY,
+        })
+        .await?
+        .into_inner();
+    Ok((response.wire_bytes, response.stream_bytes))
 }
 
 pub(super) fn btrfs_restore_artifacts(
@@ -183,28 +296,55 @@ pub(super) fn btrfs_restore_artifacts(
 
 pub(super) async fn run_btrfs_staging<'a, T>(
     template: BoxFuture<'a, Result<T, RestoreError>>,
+    stream_attempt: Option<BoxFuture<'a, Result<StreamReceiveOutcome, RestoreError>>>,
     rootfs_pulls: Vec<BoxFuture<'a, Result<(), RestoreError>>>,
     runtime_pulls: Vec<BoxFuture<'a, Result<(), RestoreError>>>,
     ensure_parent: impl FnOnce(T) -> BoxFuture<'a, Result<(), RestoreError>>,
     receive: BoxFuture<'a, Result<(), RestoreError>>,
 ) -> Result<(), RestoreError> {
     let rootfs = async {
-        let (template_result, pulls) = tokio::join!(template, join_all(rootfs_pulls));
-        let rootfs_result: Result<(), RestoreError> = pulls.into_iter().collect();
-        let (template_result, receive_result) = match (template_result, &rootfs_result) {
-            (Ok(template_value), Ok(())) => {
-                let ensure_result = ensure_parent(template_value).await;
-                let receive_result = if ensure_result.is_ok() {
-                    receive.await
-                } else {
-                    Ok(())
+        match stream_attempt {
+            Some(stream) => match template.await {
+                Err(error) => (Err(error), Ok(()), Ok(())),
+                Ok(template_value) => match stream.await {
+                    Ok(StreamReceiveOutcome::Completed) => (Ok(()), Ok(()), Ok(())),
+                    Ok(StreamReceiveOutcome::Fallback) => {
+                        let rootfs_result: Result<(), RestoreError> =
+                            join_all(rootfs_pulls).await.into_iter().collect();
+                        if rootfs_result.is_ok() {
+                            let ensure_result = ensure_parent(template_value).await;
+                            let receive_result = if ensure_result.is_ok() {
+                                receive.await
+                            } else {
+                                Ok(())
+                            };
+                            (ensure_result, rootfs_result, receive_result)
+                        } else {
+                            (Ok(()), rootfs_result, Ok(()))
+                        }
+                    }
+                    Err(error) => (Ok(()), Ok(()), Err(error)),
+                },
+            },
+            None => {
+                let (template_result, pulls) = tokio::join!(template, join_all(rootfs_pulls));
+                let rootfs_result: Result<(), RestoreError> = pulls.into_iter().collect();
+                let (template_result, receive_result) = match (template_result, &rootfs_result) {
+                    (Ok(template_value), Ok(())) => {
+                        let ensure_result = ensure_parent(template_value).await;
+                        let receive_result = if ensure_result.is_ok() {
+                            receive.await
+                        } else {
+                            Ok(())
+                        };
+                        (ensure_result, receive_result)
+                    }
+                    (Ok(_), Err(_)) => (Ok(()), Ok(())),
+                    (Err(error), _) => (Err(error), Ok(())),
                 };
-                (ensure_result, receive_result)
+                (template_result, rootfs_result, receive_result)
             }
-            (Ok(_), Err(_)) => (Ok(()), Ok(())),
-            (Err(error), _) => (Err(error), Ok(())),
-        };
-        (template_result, rootfs_result, receive_result)
+        }
     };
     // Do not cancel sibling downloads or receive on failure: cleanup must only
     // run after all staging work finishes. Preserve the previous error order,
@@ -547,6 +687,43 @@ pub(super) fn template_pull_error(
             template: template_name.to_string(),
             content_hash: content_hash.to_string(),
             source: error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_fallback_tests {
+    use super::should_fallback_to_staged;
+    use tonic::{Code, Status};
+
+    #[test]
+    fn mixed_version_and_parent_mismatch_codes_fall_back_to_file_staging() {
+        for code in [
+            Code::Unimplemented,
+            Code::FailedPrecondition,
+            Code::InvalidArgument,
+            Code::Unavailable,
+        ] {
+            assert!(
+                should_fallback_to_staged(&Status::new(code, "test")),
+                "{code:?} should fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_storage_and_admission_errors_do_not_double_fetch() {
+        for code in [
+            Code::NotFound,
+            Code::PermissionDenied,
+            Code::ResourceExhausted,
+            Code::Cancelled,
+            Code::Internal,
+        ] {
+            assert!(
+                !should_fallback_to_staged(&Status::new(code, "test")),
+                "{code:?} should not fall back"
+            );
         }
     }
 }

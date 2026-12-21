@@ -24,12 +24,13 @@ use tonic::{Request, Response, Status};
 
 use crate::db;
 use crate::executor::{
-    ArtifactPayload, ShadowComparisonController, TransferExecutor, TransferExecutorConfig,
-    TransferPayload,
+    ArtifactPayload, ShadowComparisonController, StreamPullContext, TransferExecutor,
+    TransferExecutorConfig, TransferPayload,
 };
 use crate::staging::{StagingDir, StagingError};
 
 pub use admission::TransferAdmission;
+pub(crate) use admission::TransferAdmissionLease;
 use auth::SANDBOX_MANAGER_PEERS;
 
 #[cfg(test)]
@@ -70,7 +71,7 @@ use {
 };
 
 const PUSH_KIND: &str = "push";
-const PULL_KIND: &str = "pull";
+pub(crate) const PULL_KIND: &str = "pull";
 const PUSH_ARTIFACT_KIND: &str = "push_artifact";
 const PULL_ARTIFACT_KIND: &str = "pull_artifact";
 
@@ -82,7 +83,10 @@ pub struct VolumeManagerService {
     pub(crate) btrfs_push_enabled: bool,
     /// The node-manager `get_push_capabilities` asks; `None` dials the
     /// node-local socket. Tests set a served one.
-    node_manager: Option<pplx_space_node_mgr_client::NodeManagerGrpcClient>,
+    pub(crate) node_manager: Option<pplx_space_node_mgr_client::NodeManagerGrpcClient>,
+    pub(crate) stream_pull: StreamPullContext,
+    pub(crate) stream_receive_scopes: crate::btrfs_receive::StreamReceiveScopeRegistry,
+    pub(crate) stream_teardown_timeout: Duration,
     shadow_comparisons: ShadowComparisonController,
     staging: StagingDir,
     transfer_admission: TransferAdmission,
@@ -121,6 +125,7 @@ impl VolumeManagerService {
             && config.executor.snapshot_upload_mode.buffer_budget_bytes() > 0;
         let executor = TransferExecutor::new(config.executor, staging.root().to_path_buf());
         let shadow_comparisons = executor.shadow_comparison_controller();
+        let stream_pull = executor.stream_pull_context();
         let worker = db.background_worker(executor, worker_config);
         Ok(Self {
             db,
@@ -129,6 +134,9 @@ impl VolumeManagerService {
             btrfs_submission: Default::default(),
             btrfs_push_enabled,
             node_manager: None,
+            stream_pull,
+            stream_receive_scopes: Default::default(),
+            stream_teardown_timeout: crate::btrfs_receive::TEARDOWN_DRAIN_TIMEOUT,
             staging,
             transfer_admission: TransferAdmission::open(),
             peer_authorizer: UdsPeerAuthorizer::new(
@@ -188,6 +196,10 @@ impl VolumeManagerService {
 
     pub fn transfer_admission(&self) -> TransferAdmission {
         self.transfer_admission.clone()
+    }
+
+    pub(crate) fn stream_receive_scopes(&self) -> crate::btrfs_receive::StreamReceiveScopeRegistry {
+        self.stream_receive_scopes.clone()
     }
 
     /// Count durable transfer rows that have not reached a terminal state.

@@ -59,7 +59,9 @@ struct Waiter {
     granted: oneshot::Sender<usize>,
 }
 
-pub(crate) struct PriorityPermit {
+/// RAII concurrency slot held against a kind's priority scheduler.
+/// Dropping the permit releases the slot and wakes the next eligible waiter.
+pub struct PriorityPermit {
     scheduler: Arc<PriorityScheduler>,
     band: usize,
 }

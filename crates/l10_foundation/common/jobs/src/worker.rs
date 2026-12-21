@@ -1197,6 +1197,19 @@ impl<E: JobExecutor> BackgroundWorker<E> {
             .map_err(|e| Status::internal(format!("db error: {e}")))
     }
 
+    /// Acquire a concurrency permit from `kind`'s configured priority scheduler
+    /// for non-queued work that shares `kind`'s concurrency and priority-band
+    /// limits. Dropping the returned future cancels waiting cleanly; dropping
+    /// the permit releases the slot.
+    pub fn acquire_kind_permit(
+        &self,
+        kind: &str,
+        priority: JobPriority,
+    ) -> impl Future<Output = PriorityPermit> + Send + 'static {
+        let scheduler = self.scheduler_for(kind);
+        async move { scheduler.acquire(JobId::new(), priority).await }
+    }
+
     /// Number of currently executing tasks.
     pub fn inflight(&self) -> usize {
         self.inflight.load(Ordering::SeqCst)

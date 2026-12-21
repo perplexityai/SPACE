@@ -34,7 +34,7 @@ use std::time::Duration;
 use pplx_space_common_jobs::BackgroundWorker;
 pub use pplx_space_common_jobs::{
     DuplicatePolicy, Job, JobError, JobExecutor, JobFailure, JobFailureKind, JobFailureReason,
-    JobPriority, JobStatus, PriorityBand, WorkerConfig,
+    JobPriority, JobStatus, PriorityBand, PriorityPermit, WorkerConfig,
 };
 use pplx_space_job_id::JobId;
 use tokio_util::sync::CancellationToken;
@@ -213,6 +213,17 @@ impl<E: JobExecutor> JobWorker<E> {
         limit: u32,
     ) -> Result<Vec<Job>, Status> {
         self.0.list_jobs(subject_id, status, limit)
+    }
+
+    /// Acquire a concurrency permit from `kind`'s configured priority scheduler
+    /// for non-queued work that shares `kind`'s concurrency and priority-band
+    /// limits.
+    pub fn acquire_kind_permit(
+        &self,
+        kind: &str,
+        priority: JobPriority,
+    ) -> impl Future<Output = PriorityPermit> + Send + 'static {
+        self.0.acquire_kind_permit(kind, priority)
     }
 
     /// Number of currently executing tasks.

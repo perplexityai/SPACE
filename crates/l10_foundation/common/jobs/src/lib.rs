@@ -30,6 +30,7 @@ pub mod metrics;
 mod scheduler;
 mod worker;
 
+pub use scheduler::PriorityPermit;
 pub use worker::{
     BackgroundWorker, COMPLETED_JOB_RETENTION, DuplicatePolicy, FAILED_JOB_RETENTION, LeaseConfig,
     PriorityBand, PruneTerminalJobsError, SubjectConcurrency, TERMINAL_JOB_PRUNE_INTERVAL,

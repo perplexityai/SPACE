@@ -602,6 +602,7 @@ pub async fn run(
     let worker = service.worker();
     let shadow_comparisons = service.shadow_comparison_controller();
     let transfer_admission = service.transfer_admission();
+    let stream_receive_scopes = service.stream_receive_scopes();
     worker.recover_and_log("vol-mgr.transfer");
     let source_cleanup_token = shutdown_token.child_token();
     let source_cleanup = tokio::spawn(
@@ -687,14 +688,21 @@ pub async fn run(
     let transfer_drain_timeout = config.transfer_drain_timeout;
     let transfer_drain_deadline = tokio::time::Instant::now() + transfer_drain_timeout;
     tracing::info!("finishing running transfers; new submissions are persisted for the successor");
-    let (executors_quiescent, shadow_comparisons_drained) = tokio::join!(
+    let (executors_quiescent, shadow_comparisons_drained, stream_receives_drained) = tokio::join!(
         worker.wait_for_executors(transfer_drain_timeout),
         shadow_comparisons.shutdown(transfer_drain_timeout),
+        stream_receive_scopes.wait_for_idle(transfer_drain_timeout),
     );
     if !shadow_comparisons_drained {
         tracing::warn!(
             drain_timeout_secs = config.transfer_drain_timeout.as_secs(),
             "sparse shadow comparisons exceeded the service drain deadline"
+        );
+    }
+    if !stream_receives_drained {
+        tracing::warn!(
+            drain_timeout_secs = config.transfer_drain_timeout.as_secs(),
+            "streamed btrfs receives exceeded the service drain deadline"
         );
     }
 

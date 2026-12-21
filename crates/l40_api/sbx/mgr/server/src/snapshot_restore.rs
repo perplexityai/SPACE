@@ -2752,7 +2752,8 @@ mod btrfs_staging;
 use self::btrfs_staging::stage_btrfs_send_restore;
 #[cfg(test)]
 use self::btrfs_staging::{
-    btrfs_restore_artifacts, ensure_local_template, run_btrfs_staging, template_pull_error,
+    StreamReceiveOutcome, btrfs_restore_artifacts, ensure_local_template, run_btrfs_staging,
+    should_fallback_to_staged, template_pull_error,
 };
 
 #[cfg(test)]
