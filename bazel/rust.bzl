@@ -212,7 +212,7 @@ def _with_lint_config(kwargs):
     updated["lint_config"] = lint_config
     return updated
 
-# Mirror the independent no-default-feature runs in rust-side-checks.sh.
+# Independent no-default-feature variants of the observability crate.
 # Keep the SDK and Tokio dev-dependencies even in the featureless test.
 _OBSERVABILITY_NO_METRICS = (
     "@crates//:datadog-",
@@ -229,8 +229,8 @@ _OBSERVABILITY_METRICS_VARIANTS = (
     ("feature_datadog", ["datadog", "opentelemetry-otlp", "otel", "otlp-metrics"], ()),
 )
 
-# Isolated-feature library and unit-test variants matching the
-# `--no-default-features` Clippy checks in `ci/scripts/run-rust-checks.sh`.
+# Isolated-feature library and unit-test variants, each built and linted with
+# `--no-default-features` plus the listed features.
 # Emitting these variants in `bazel/rust.bzl` avoids duplicating
 # Gazelle-managed targets in `crates/*/BUILD.bazel`, keeps every variant
 # non-manual so `bazel build --config=ci --config=clippy //crates/...` and
@@ -456,13 +456,13 @@ _TEST_SUPPORT_STRIPPED_PACKAGES = (
     "crates/l40_api/control/plane",
 )
 
-# Wall-time budget for Rust test targets, replacing the per-test-case budget in
-# `ci/test-duration-budget.toml` with Bazel's own test timeout. Bazel's default
+# Wall-time budget for Rust test targets: Bazel's own per-target test timeout,
+# which replaced the former per-test-case duration budget. Bazel's default
 # for a test that sets neither `size` nor `timeout` is 300 s; a Rust test here
-# gets `short` (60 s) unless it is listed below, so a test that slows down by an
-# order of magnitude fails instead of going unnoticed. `test:ci` also passes
-# `--test_verbose_timeout_warnings`, which reports a listed target whose
-# timeout is far above its measured run time.
+# gets `short` (60 s) unless it is listed below, and fails when its total run
+# time exceeds that timeout; nothing compares it with a baseline. `test:ci`
+# also passes `--test_verbose_timeout_warnings`, which reports a listed target
+# whose timeout is far above its measured run time.
 #
 # List a target only when its measured run time on RBE is 10 s or more, and
 # prefer splitting or sharding it over raising the budget again.
@@ -517,7 +517,7 @@ _SERIAL_CASE_TESTS = {
 # did not cause, keyed by (package, target). `flaky = True` reruns a failed
 # shard, and Bazel reports a rerun that passes as FLAKY rather than PASSED, so
 # the failure stays visible. `test:ci` already gives every test one rerun, as
-# the legacy Rust tests job does with `--retries 1`; this table is the record
+# the retired Cargo Rust tests job did with `--retries 1`; this table is the record
 # of which targets are known to need it, and it gives them their reruns in a
 # local `bazel test` too.
 #

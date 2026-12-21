@@ -1,6 +1,6 @@
 """ci/scripts/check-kind-exclusions.py fails a non-test target that compiles a
-file the Kind path lists exclude as test-only. Rust clippy runs it against the
-real tree (ci/scripts/run-rust-checks.sh); these cases show it bites.
+file the Kind path lists exclude as test-only. The Bazel Rust static lane runs it
+against the real tree; these cases show it bites.
 
 Each case builds a checkout holding the real ci/kind-pull-paths.txt, and the
 messages and dep-info a clippy pass over it would write, so the globs under

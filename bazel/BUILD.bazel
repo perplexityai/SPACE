@@ -303,6 +303,22 @@ py_binary(
 )
 
 py_test(
+    name = "rust_toolchain_floor_test",
+    size = "small",
+    srcs = ["verify_rust_toolchain_floor.py"],
+    args = [
+        "$(rlocationpath //:MODULE.bazel)",
+        "$(rlocationpath //:Cargo.toml)",
+    ],
+    data = [
+        "//:Cargo.toml",
+        "//:MODULE.bazel",
+    ],
+    main = "verify_rust_toolchain_floor.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
     name = "suite_parity_test",
     size = "small",
     srcs = ["verify_suite_parity.py"],
@@ -580,7 +596,7 @@ test_suite(
 )
 
 # ---------------------------------------------------------------------------
-# Isolated-feature Rust Clippy targets (`run-rust-checks.sh` parity)
+# Isolated-feature Rust Clippy targets
 # ---------------------------------------------------------------------------
 
 filegroup(
@@ -961,8 +977,8 @@ py_test(
 # ---------------------------------------------------------------------------
 # Vendor-neutral observability links no Datadog SDK
 # ---------------------------------------------------------------------------
-# The `cargo tree --no-default-features --features otel` grep in
-# `ci/scripts/run-rust-checks.sh`, as a property of the build graph: the
+# A property of the build graph: the otel-only library variant from
+# `bazel/rust.bzl` must reach no Datadog crate.
 
 genquery(
     name = "observability_otel_datadog_deps",

@@ -13,7 +13,7 @@ merge queue restore the newest snapshot and never save.
           that restored a snapshot for its own inputs hit few compilations,
           and advises a larger cache only when it also ended nearly full
   prune   delete every snapshot on a ref except the newest of each job family;
-          Cargo target-directory snapshots (ci/scripts/rust-target-cache.sh)
+          Cargo target-directory snapshots (`space-target-v2-` keys)
           keep the newest of each recent build-inputs hash instead
 """
 
