@@ -1725,6 +1725,8 @@ async fn kueue_409_metadata_only_update_preserves_elapsed_admission_timer() -> T
     let reply_events_tx = events_tx.clone();
     let delete_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let delete_times_h = Arc::clone(&delete_times);
+    let deleted = Arc::new(AtomicBool::new(false));
+    let deleted_h = Arc::clone(&deleted);
     let (client, log) = scripted_kube_client(move |request| {
         let mut pod_name = reply_pod_name.lock().unwrap();
         match request.method {
@@ -1770,13 +1772,22 @@ async fn kueue_409_metadata_only_update_preserves_elapsed_admission_timer() -> T
                     ));
                     kube_status(StatusCode::CONFLICT, "PreconditionFailed")
                 } else {
+                    deleted_h.store(true, Ordering::SeqCst);
                     kube_status(StatusCode::OK, "Success")
                 }
             }
             Method::GET => {
-                let updated =
-                    kueue_gated_gpu_pod(&pod_name, &format!("{}-uid", *pod_name), sandbox_id, "43");
-                pod_reply(&updated)
+                if deleted_h.load(Ordering::SeqCst) {
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                } else {
+                    let updated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "43",
+                    );
+                    pod_reply(&updated)
+                }
             }
             _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
         }
