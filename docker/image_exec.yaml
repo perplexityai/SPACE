@@ -86,3 +86,17 @@ command_probes:
     argv: [s3, cp, /etc/os-release, 's3://example.invalid/kernel', --dryrun, --no-sign-request, --region, us-east-1]
     exit_code: 0
     output_regex: 'dryrun.*upload:'
+  - {image: rollout-mng, argv: [--help], exit_code: 0, output_regex: 'usage:'}
+  - {image: rollout-mng, entrypoint: /usr/local/bin/kubectl, argv: [version, --client], exit_code: 0, output_regex: 'Client Version: v[0-9]'}
+  # The runner rejects arguments before contacting a cluster.
+  - image: api
+    entrypoint: /space/smoke/venv/bin/python
+    argv: [/space/smoke/suites/scripts/space-cluster-smoke.py, --help]
+    exit_code: 1
+    output_regex: 'takes no arguments'
+  - image: api
+    entrypoint: /space/smoke/venv/bin/python
+    workdir: /space/smoke/suites
+    argv: [-c, 'import space_smoke, e2b, e2b_code_interpreter, pydantic, boto3; print("suite imports OK")']
+    exit_code: 0
+    output_regex: 'suite imports OK'
