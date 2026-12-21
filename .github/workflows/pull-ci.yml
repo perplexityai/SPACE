@@ -295,13 +295,19 @@ jobs:
               for candidate in ${candidates}; do
                 # A shadow job can fail or still be running after the required
                 # check passes. Look for that exact check across all job pages.
-                jobs="$(gh api --paginate --slurp "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100")"
+                if ! jobs="$(gh api --paginate --slurp "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100")"; then
+                  echo "::warning::Could not fetch jobs for a newer run; checking remaining candidates."
+                  continue
+                fi
                 if ! jq -e 'any(.[].jobs[]; .name == "space-pull-ci" and .conclusion == "success")' <<< "${jobs}" >/dev/null; then
                   continue
                 fi
                 if [ -n "${RECORD}" ]; then
-                  has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
-                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"
+                  if ! has_record="$(gh api "repos/${REPO}/actions/runs/${candidate}/artifacts?per_page=100" \
+                    --jq "any(.artifacts[]; .name == \"${RECORD}\" and (.expired | not))")"; then
+                    echo "::warning::Could not fetch artifacts for a newer run; checking remaining candidates."
+                    continue
+                  fi
                   if [ "${has_record}" != true ]; then
                     continue
                   fi
