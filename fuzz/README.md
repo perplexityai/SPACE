@@ -35,10 +35,14 @@ Formatting (`//fuzz:fuzz_rustfmt_test`) and Clippy run in
 (`//fuzz:slot_dhcp_seeds_test`) runs in `.github/workflows/bazel-ci.yml`.
 The 30-second AddressSanitizer fuzz run and `fuzz/Cargo.lock` verification
 (`//fuzz:slot_dhcp_fuzz_test`) run in `.github/workflows/bazel-host-tests-ci.yml`
-behind `bazel-diff-gate` when `fuzz/**`, root `Cargo.toml`, `net/common` (or
-its foundation crate/proto inputs) change, with failing inputs uploaded on
-failure. Manual local runs remain available using the commands above. This is a
-short regression budget, not exhaustive fuzz qualification.
+on pull requests when `bazel-diff-gate` reports the target affected or cannot
+determine impact. This includes changes to its declared harness, seeds, crate
+sources and proto inputs, not every file under `fuzz/`. Explicit dispatch of
+the host-tests workflow also runs the check; main pushes and merge-queue
+runs do not. The workflow uploads failing inputs if the fuzz step fails.
+
+Manual local runs remain available using the commands above. This is a short
+regression budget, not exhaustive fuzz qualification.
 
 Add targets as `[[bin]]` entries in `Cargo.toml`, with a thin wrapper under
 `fuzz_targets/` and at least one synthetic seed under `seeds/<target>/`.
