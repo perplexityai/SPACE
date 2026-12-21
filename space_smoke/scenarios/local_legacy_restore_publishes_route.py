@@ -8,7 +8,7 @@ import space_smoke as smoke
 @smoke.scenario(
     "local.legacy_restore_publishes_route",
     tier="manual",
-    manual_reason="Requires an isolated two-worker bench with restore preparation reuse enabled; cordons both workers.",
+    manual_reason="Requires an isolated two-worker bench with restore preparation reuse enabled; briefly pauses scheduling.",
     required_tools=("aws",),
     sandbox=smoke.SandboxConfig(timeout=900),
 )

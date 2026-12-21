@@ -4276,20 +4276,25 @@ class SuspendCodecAssertions:
         return self._control.other_sandbox_worker_node(node_name)
 
     def reconnect_legacy(self, source: str, snapshot: SnapshotRowFacts) -> None:
-        """With the source cordoned, hold the destination until the pod has no route."""
+        """Keep the destination eligible for admission but hold pod scheduling."""
         from concurrent.futures import ThreadPoolExecutor
 
         test, control = self._fixture, self._control
         destination = self.other_sandbox_worker(source)
         control.require_legacy_restore_bench(source, destination)
-        uncordon = self._scope.defer(
-            "restore destination scheduling", lambda: control.uncordon_kube_node(destination), critical=True,
+        nodes = control.control_plane_nodes()
+        test.verify(bool(nodes), "no control-plane node hosting the scheduler")
+        lease = self._scope.defer(
+            "release the public API mutation lease", control.acquire_public_api_mutation(), critical=True,
+        )
+        resume = self._scope.defer(
+            "resume kube-scheduler", lambda: control.resume_kube_scheduler(nodes), critical=True,
         )
         with ThreadPoolExecutor(max_workers=1) as calls:
             try:
-                control.cordon_kube_node(destination)
+                control.pause_kube_scheduler(nodes)
                 wake = calls.submit(test.reconnect_by_id)
-                deadline = time.monotonic() + 25
+                deadline = time.monotonic() + 10
                 while not (legacy := control.withhold_restore_route(test.sandbox.sandbox_id, snapshot)):
                     test.verify(not wake.done() and time.monotonic() < deadline,
                                 "no unscheduled restore with an owned activation")
@@ -4298,7 +4303,8 @@ class SuspendCodecAssertions:
                 test.record("unpublished_pod_uid", uid)
                 test.record("restore_attempt", attempt)
             finally:
-                uncordon.release()
+                resume.release()
+                lease.release()
             wake.result()
         landed = test.cross_node_restore.current_placement()
         published = control.published_restore_route(landed)

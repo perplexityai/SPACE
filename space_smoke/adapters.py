@@ -4293,12 +4293,13 @@ class KindHarness:
     def withhold_restore_route(self, sandbox_id: str, snapshot: SnapshotRowFacts) -> tuple[str, str] | None:
         """Model a pre-publication execution, never a route lost after admission."""
         self._require_isolated_kind("withholding a restore route")
-        lease = self._cordon_lease_ownership
-        if lease is None:
-            raise SmokeConfigurationError("legacy restore requires the worker cordon Lease")
-        record, _ = self._assert_lease_owned(lease, "withholding a restore route")
-        if set(_cordon_entries(record)) != set(self.sandbox_pool_nodes()):
-            raise SmokeConfigurationError("the run must hold both workers unschedulable")
+        action = "withholding a restore route"
+        record, _ = self._assert_lease_owned(self._held_public_api_lease(action), action)
+        annotations = record.get("annotations")
+        paused = annotations.get(PAUSED_SCHEDULER_ANNOTATION) if isinstance(annotations, dict) else None
+        nodes = _recorded_paused_scheduler_nodes(paused) if isinstance(paused, str) else []
+        if not nodes or set(nodes) != set(self.control_plane_nodes()):
+            raise SmokeConfigurationError("the run must hold the scheduler pause")
         pod = self._sandbox_pod_json(sandbox_id)
         if not pod:
             return None
