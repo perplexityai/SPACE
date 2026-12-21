@@ -115,6 +115,27 @@ pub fn is_policy_ref_mismatch(status: &tonic::Status) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+const UNGUARDED_FORWARD_RULES_METADATA: &str = "x-space-unguarded-forward-rules";
+
+/// `status`, keeping its code, marked as a network policy update refused
+/// because it would replace or install forward rules without an expected
+/// policy reference. The refusal concerns one sandbox's update, not the
+/// caller's connection.
+pub fn unguarded_forward_rules_refusal_status(mut status: tonic::Status) -> tonic::Status {
+    status.metadata_mut().insert(
+        UNGUARDED_FORWARD_RULES_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_unguarded_forward_rules_refusal(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(UNGUARDED_FORWARD_RULES_METADATA)
+        .is_some_and(|value| value == "true")
+}
+
 const MEMORY_POLICY_REFUSAL_PREFIX: &str = "requested memory_mib ";
 const MEMORY_POLICY_REFUSAL_INFIX: &str = " exceeds this node's allowed ";
 

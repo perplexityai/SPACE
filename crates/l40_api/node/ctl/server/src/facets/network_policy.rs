@@ -1067,6 +1067,22 @@ where
                     ),
                 );
             }
+            // Without an expected reference, the update would replace or
+            // install forward rules. The sandbox keeps what it has until the
+            // cluster sends the update with one.
+            Err(status)
+                if pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&status) =>
+            {
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!(
+                        "sandbox-manager refused an update without an expected reference over forward rules: {}",
+                        status.message()
+                    ),
+                );
+            }
             Err(error) => {
                 return Err(format!(
                     "failed to apply sandbox network policy {}: {error}",

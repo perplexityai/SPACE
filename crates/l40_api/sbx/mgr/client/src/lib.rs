@@ -23,12 +23,13 @@ pub use pplx_space_sbx_mgr_protocol::{
     is_memory_policy_refusal_message, is_policy_ref_mismatch, is_restart_retry_on_successor,
     is_restore_upgrade_retained_backup_reason, is_retained_filesystem_only_copy_status,
     is_stop_not_admitted, is_suspend_publication_pending_status, is_template_policy_dependency,
-    legacy_suspend_evidence_requires_retention, lifecycle, mark_restart_retry_on_successor,
-    memory_policy_refusal_status, operations, policy_ref_mismatch_status, proto,
-    response_supports_restore_upgrade_retention, restart_retry_on_successor_status,
-    retained_filesystem_only_copy_status, stop_not_admitted_status,
-    suspend_evidence_requires_retention, suspend_publication_pending_status,
-    template_policy_dependency_status,
+    is_unguarded_forward_rules_refusal, legacy_suspend_evidence_requires_retention, lifecycle,
+    mark_restart_retry_on_successor, memory_policy_refusal_status, operations,
+    policy_ref_mismatch_status, proto, response_supports_restore_upgrade_retention,
+    restart_retry_on_successor_status, retained_filesystem_only_copy_status,
+    stop_not_admitted_status, suspend_evidence_requires_retention,
+    suspend_publication_pending_status, template_policy_dependency_status,
+    unguarded_forward_rules_refusal_status,
 };
 
 #[cfg(any(test, feature = "test-support"))]

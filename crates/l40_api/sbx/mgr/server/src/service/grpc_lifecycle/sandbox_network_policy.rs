@@ -466,7 +466,11 @@ impl SandboxManagerService {
                 SandboxEventSource::SbxManager,
                 event_details().error(UNGUARDED_FORWARD_RULES).routine(),
             );
-            return Err(Status::failed_precondition(UNGUARDED_FORWARD_RULES));
+            return Err(
+                pplx_space_sbx_mgr_client::unguarded_forward_rules_refusal_status(
+                    Status::failed_precondition(UNGUARDED_FORWARD_RULES),
+                ),
+            );
         }
         let sandbox = self.lookup_sandbox(&sandbox.id)?;
         let effective_policy = self
