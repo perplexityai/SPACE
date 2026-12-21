@@ -4,8 +4,8 @@
 #
 # The image is content-addressed.
 # Its tag is the first 16 characters of the SHA-256 over the files it is built
-# from (INPUTS below, each hashed with its path). The build context holds those
-# files and nothing else, so the tag names everything that can reach the image.
+# from in the checkout build (INPUTS below, each hashed with its path). Bazel
+# preserves this lookup key for published images, not for its local OCI tags.
 #
 #   ref      print the image reference for the current tree
 #   base     print the pinned kindest/node base (the Dockerfile's FROM)
@@ -60,10 +60,8 @@ INPUTS=(
   infra/space/identity/node-identities.sh
   scripts/lib/space-loop-devices.sh
 )
-# Part of the tag, so that publishing the same inputs in a new form produces a
-# new tag instead of reusing the old one.
+# Historical format salt. Keep in sync with bazel/kind_node/publish_metadata.py.
 PUBLISH_FORMAT="zstd"
-BUILDER="space-kind-node-image"
 
 log() { printf '[kind-node-image] %s\n' "$*" >&2; }
 
@@ -198,29 +196,28 @@ ensure() {
 }
 
 publish() {
-  local ref context status=0
+  # Direct main-CI invocation prepares the same launcher as the workflow.
+  if [[ $# == 0 ]]; then
+    (
+      cd "${REPO_ROOT}"
+      local push
+      push="$(mktemp "${RUNNER_TEMP:?}/kind-node-push.XXXXXX")"
+      trap 'rm -f "$push"' EXIT
+      env -u GHCR_TOKEN bazel run --output_groups=-clippy_checks,-rustfmt_checks \
+        --script_path="$push" //bazel/kind_node:push
+      bazel run --output_groups=-clippy_checks,-rustfmt_checks \
+        //ci/scripts:infra_images -- publish-node "$push"
+    )
+    return
+  fi
+  local ref
   ref="$(image_ref)"
-  registry_login
-  if with_deadline "${SPACE_REGISTRY_READ_TIMEOUT_SECONDS:-60}" docker manifest inspect "${ref}" >/dev/null 2>&1; then
+  if with_deadline "${SPACE_REGISTRY_READ_TIMEOUT_SECONDS:-60}" "${CRANE:?}" digest "${ref}" >/dev/null 2>&1; then
     echo "${ref} is already published"
     return 0
   fi
-  if ! docker buildx inspect "${BUILDER}" >/dev/null 2>&1; then
-    docker buildx create --name "${BUILDER}" --driver docker-container >/dev/null
-  fi
-  context="$(mktemp -d)"
-  stage_context "${context}"
-  # zstd layers unpack faster than gzip; the docker driver cannot choose layer
-  # compression, so build on a container builder and push from it.
-  # shellcheck disable=SC2046 # one option per line, none containing spaces
-  docker buildx build --builder "${BUILDER}" \
-    --file "${context}/${DOCKERFILE}" $(mirrored_base) \
-    --build-arg "SPACE_KIND_NODE_IMAGE_TAG=${ref##*:}" \
-    --label "org.opencontainers.image.source=${SOURCE_URL}" \
-    --output "type=registry,name=${ref},oci-mediatypes=true,compression=${PUBLISH_FORMAT},force-compression=true" \
-    "${context}" || status=$?
-  rm -rf "${context}"
-  return "${status}"
+  "$1" --repository "${REPOSITORY}"
+  with_deadline "${SPACE_REGISTRY_READ_TIMEOUT_SECONDS:-60}" "$CRANE" digest "${ref}"
 }
 
 case "${1:-}" in
@@ -230,7 +227,7 @@ case "${1:-}" in
   inputs) printf '%s\n' "${INPUTS[@]}" ;;
   ensure) ensure ;;
   build) build_local && image_ref ;;
-  publish) publish ;;
+  publish) shift; publish "$@" ;;
   *)
     echo "usage: $0 ref|base|cluster-base|inputs|ensure|build|publish" >&2
     exit 2

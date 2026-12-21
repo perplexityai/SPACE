@@ -462,10 +462,7 @@ filegroup(
 )
 
 exports_files(
-    glob(
-        ["infra/space/kind/node/**"],
-        exclude = ["infra/space/kind/node/Dockerfile"],
-    ),
+    glob(["infra/space/kind/node/**"]),
     visibility = ["//bazel/kind_node:__pkg__"],
 )
 

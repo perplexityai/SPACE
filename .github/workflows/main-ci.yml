@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The host Docker daemon publishes only on main. Readers can use the
+  # Registry writes happen only on main. Readers can use the
   # upstream images or build the node locally, so this is not a space-ci gate.
   infra_images:
     if: github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main'
@@ -56,16 +56,21 @@ jobs:
           GHCR_TOKEN: ${{ github.token }}
         run: '"$RUNNER_TEMP/infra-images" publish-mirror'
 
-      # Keep the two publishes independent as when they ran in separate
-      # jobs. Even if mirroring fails, the node can pull its pinned base
-      # directly. Do not run on cancellation or without a ready launcher.
-      - name: Publish the Kind node image if its tag is new
+      # Build without write credentials, even if the independent mirror failed.
+      - name: Prepare the Kind node OCI publisher
+        id: node
         if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
-        timeout-minutes: 30
+        timeout-minutes: 15
+        run: >-
+          bazel run --output_groups=-clippy_checks,-rustfmt_checks
+          --script_path="$RUNNER_TEMP/kind-node-push" //bazel/kind_node:push
+
+      - name: Publish the Kind node image if its tag is new
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        timeout-minutes: 15
         env:
           GHCR_TOKEN: ${{ github.token }}
-          SPACE_CI_IMAGE_MIRROR: ghcr
-        run: '"$RUNNER_TEMP/infra-images" publish-node'
+        run: '"$RUNNER_TEMP/infra-images" publish-node "$RUNNER_TEMP/kind-node-push"'
 
   bazel_rust_static:
     if: github.repository == 'perplexityai/SPACE'
