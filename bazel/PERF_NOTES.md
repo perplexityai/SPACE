@@ -181,6 +181,7 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
      `//ci/scripts:with-nocow-test-filesystem.sh` (`run_btrfs`)
    - [`.github/workflows/bazel-gateway-traffic-ci.yml`](../.github/workflows/bazel-gateway-traffic-ci.yml):
      `//bazel:gateway_traffic_bins` + `//bazel:gateway_traffic_test` +
+     `//bazel/gateway:*_test` +
      `//ci/scripts:ensure-uv.sh`
    - [`.github/workflows/bazel-kind-matrix-ci.yml`](../.github/workflows/bazel-kind-matrix-ci.yml):
      the 14 `//bazel/systemtest:kind_smoke_shard_<n>_test` targets
