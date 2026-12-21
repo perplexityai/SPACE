@@ -819,29 +819,31 @@ async fn volume_by_id_is_none_for_another_organization_and_for_an_unknown_id() -
     Ok(())
 }
 
-/// The upstream organization is that of the volume's `org_id`, also when the
-/// volume's user is a member of another organization. The table has two
-/// separate foreign keys and does not make the two agree, so such a row can
-/// exist. Against the test of the two organizations above, one thing changes:
-/// the volume of `org` belongs to the user of `other_org`. It reads the
-/// upstream id of `org` and the subject of its user, and the organization of
-/// that user does not read it.
+/// A volume whose user is not a user of the volume's organization reads as
+/// `None`. The table has two separate foreign keys and does not make the two
+/// agree, so such a row can exist. Each of two organizations has a user of
+/// one issuer and one subject, and `org` has two volumes: the first of its
+/// own user, the second of the user of `other_org`. The first reads in `org`
+/// with its user's subject and the upstream id of `org`. The second reads as
+/// `None` in `org` and in `other_org`.
 #[tokio::test]
-async fn volume_by_id_reads_the_upstream_organization_of_the_volume_and_not_of_its_user()
--> TestResult {
+async fn volume_by_id_is_none_when_the_user_of_the_row_is_of_another_organization() -> TestResult {
     let db = pg_test_db().await?;
     let (org, other_org) = (id(100), id(110));
     insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
-    insert_federated_org_with_user(&db.pool, (other_org, "upstream-b"), (id(211), "subject-3"))
+    insert_federated_org_with_user(&db.pool, (other_org, "upstream-b"), (id(211), "subject-1"))
         .await?;
-    insert_for(&db.pool, id(1), org, id(211)).await?;
+    insert_for(&db.pool, id(1), org, id(201)).await?;
+    insert_for(&db.pool, id(2), org, id(211)).await?;
 
-    let upstream = [some(ISSUER), some("subject-3"), some("upstream-a")];
+    let upstream = [some(ISSUER), some("subject-1"), some("upstream-a")];
     assert_eq!(
         owner_of(&db.pool, org, id(1)).await?,
         ("federated_identity".to_owned(), upstream)
     );
-    let read = volume_by_id(&db.pool, OrgId::from_uuid(other_org), id(1)).await?;
-    assert_eq!(read, None);
+    for reader in [org, other_org] {
+        let read = volume_by_id(&db.pool, OrgId::from_uuid(reader), id(2)).await?;
+        assert_eq!(read, None, "{reader}");
+    }
     Ok(())
 }

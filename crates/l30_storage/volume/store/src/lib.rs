@@ -117,10 +117,12 @@ fn expired_sql() -> String {
 /// row and the identity of its owner.
 ///
 /// `owner_source`, `upstream_issuer` and `upstream_subject_id` are those of
-/// the `users` row of `user_id`. `upstream_org_id` is that of the
-/// `organizations` row of `org_id`. A `local` user has no issuer and no
-/// subject, also in an organization that has an upstream id. A
-/// `federated_identity` user has both.
+/// the `users` row of `user_id`, which is a user of `org_id`: the read
+/// returns `None` when the row's user is not a user of the row's
+/// organization. `upstream_org_id` is that of the `organizations` row of
+/// `org_id`. A `local` user has no issuer and no subject, also in an
+/// organization that has an upstream id. A `federated_identity` user has
+/// both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveVolume {
     pub id: Uuid,
@@ -140,8 +142,9 @@ pub struct LiveVolume {
 /// its owner.
 ///
 /// `None` when no row has that id, when the row is of another organization,
-/// and when the row is expired. An expired volume is absent from this read
-/// from the instant it expires, before [`prune_expired_volumes`] deletes it.
+/// when the row's user is not a user of the row's organization, and when the
+/// row is expired. An expired volume is absent from this read from the
+/// instant it expires, before [`prune_expired_volumes`] deletes it.
 pub async fn volume_by_id(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -154,7 +157,7 @@ pub async fn volume_by_id(
                     v.created_at, u.owner_source, u.upstream_issuer,
                     u.upstream_subject_id, o.upstream_org_id
                FROM volumes v
-               JOIN users u ON u.id = v.user_id
+               JOIN users u ON u.id = v.user_id AND u.org_id = v.org_id
                JOIN organizations o ON o.id = v.org_id
               WHERE v.id = $1
                 AND v.org_id = $2
