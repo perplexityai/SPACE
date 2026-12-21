@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    InsertVolumeError, NewVolume, VolumeRows, count_expired_volumes, insert_volume,
-    org_volume_rows, prune_expired_volumes, user_volume_rows,
+    InsertVolumeError, LiveVolume, NewVolume, VolumeRows, count_expired_volumes, insert_volume,
+    org_volume_rows, prune_expired_volumes, user_volume_rows, volume_by_id,
 };
 
 type StoredVolume = (
@@ -381,6 +381,12 @@ async fn every_verb_expires_a_volume_at_exactly_720_hours() -> TestResult {
         let by_user = user_volume_rows(&mut *tx, UserId::from_uuid(user)).await?;
         let by_org = org_volume_rows(&mut *tx, OrgId::from_uuid(org)).await?;
         assert_eq!((by_user, by_org), (before, before), "volume {volume}");
+        let by_id = volume_by_id(&mut *tx, OrgId::from_uuid(org), volume).await?;
+        assert_eq!(
+            by_id.is_some(),
+            before == VolumeRows::Live,
+            "volume {volume}"
+        );
         if by_user == VolumeRows::ExpiredOnly {
             expired_by_the_reads.push(volume);
         }
@@ -630,5 +636,214 @@ async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_i
     assert_eq!(deleted, 0);
     assert_eq!(volume_ids(&db.pool).await?, [id(1)]);
     assert_eq!(count_expired_volumes(&db.pool).await?, 0);
+    Ok(())
+}
+
+const ISSUER: &str = "test-issuer";
+
+/// Insert the organization of the upstream organization `upstream_org`, and
+/// in it the user of the upstream subject `subject`, both of [`ISSUER`].
+async fn insert_federated_org_with_user(
+    pool: &sqlx::PgPool,
+    (org_id, upstream_org): (Uuid, &str),
+    (user_id, subject): (Uuid, &str),
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO organizations (id, name, slug, owner_source, upstream_issuer, upstream_org_id)
+         VALUES ($1, 'federated test', $2, 'federated_identity', $3, $4)"
+    ))
+    .bind(org_id)
+    .bind(format!("federated-test-{org_id}"))
+    .bind(ISSUER)
+    .bind(upstream_org)
+    .execute(pool)
+    .await?;
+    insert_federated_user(pool, org_id, (user_id, subject)).await
+}
+
+/// Insert the user of the upstream subject `subject` of [`ISSUER`] in `org_id`.
+async fn insert_federated_user(
+    pool: &sqlx::PgPool,
+    org_id: Uuid,
+    (user_id, subject): (Uuid, &str),
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO users (id, email, password_hash, display_name, org_id, role,
+                            owner_source, upstream_issuer, upstream_subject_id)
+         VALUES ($1, $2, 'unused', 'federated test', $3, 'member',
+                 'federated_identity', $4, $5)"
+    ))
+    .bind(user_id)
+    .bind(format!("federated-test-{user_id}@example.com"))
+    .bind(org_id)
+    .bind(ISSUER)
+    .bind(subject)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What [`volume_by_id`] reads of the owner of a live volume: the source, the
+/// issuer, the subject and the upstream organization.
+async fn owner_of(
+    pool: &sqlx::PgPool,
+    org_id: Uuid,
+    volume: Uuid,
+) -> TestResult<(String, [Option<String>; 3])> {
+    let read = volume_by_id(pool, OrgId::from_uuid(org_id), volume).await?;
+    let read = read.expect("a live volume");
+    let upstream = [
+        read.upstream_issuer,
+        read.upstream_subject_id,
+        read.upstream_org_id,
+    ];
+    Ok((read.owner_source, upstream))
+}
+
+fn some(text: &str) -> Option<String> {
+    Some(text.to_owned())
+}
+
+/// The identity of a federated owner is of two rows: the issuer and the
+/// subject are the user's, and the upstream organization is the
+/// organization's. Two owners share one organization and a third is in
+/// another, so a volume that read another user's subject, or another
+/// organization's id, shows. The first volume has every field set.
+#[tokio::test]
+async fn volume_by_id_joins_a_federated_owner_from_its_user_and_its_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let (org, other_org) = (id(100), id(110));
+    insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
+    insert_federated_user(&db.pool, org, (id(202), "subject-2")).await?;
+    insert_federated_org_with_user(&db.pool, (other_org, "upstream-b"), (id(211), "subject-3"))
+        .await?;
+    let tenant = Uuid::now_v7();
+    let tagged = NewVolume {
+        id: id(1),
+        org_id: OrgId::from_uuid(org),
+        user_id: UserId::from_uuid(id(201)),
+        tenant_id: Some(tenant),
+        created_by: Some("subject-1"),
+        limit_mib: 51_200,
+    };
+    let created_at = insert_volume(&db.pool, &tagged).await?;
+    insert_for(&db.pool, id(2), org, id(202)).await?;
+    insert_for(&db.pool, id(3), other_org, id(211)).await?;
+
+    assert_eq!(
+        volume_by_id(&db.pool, tagged.org_id, tagged.id).await?,
+        Some(LiveVolume {
+            id: tagged.id,
+            org_id: tagged.org_id,
+            user_id: tagged.user_id,
+            tenant_id: Some(tenant),
+            created_by: some("subject-1"),
+            limit_mib: 51_200,
+            created_at,
+            owner_source: "federated_identity".to_owned(),
+            upstream_issuer: some(ISSUER),
+            upstream_subject_id: some("subject-1"),
+            upstream_org_id: some("upstream-a"),
+        })
+    );
+    let federated = |subject, upstream_org| {
+        let upstream = [some(ISSUER), some(subject), some(upstream_org)];
+        ("federated_identity".to_owned(), upstream)
+    };
+    assert_eq!(
+        owner_of(&db.pool, org, id(2)).await?,
+        federated("subject-2", "upstream-a")
+    );
+    assert_eq!(
+        owner_of(&db.pool, other_org, id(3)).await?,
+        federated("subject-3", "upstream-b")
+    );
+    Ok(())
+}
+
+/// A local owner has no issuer and no subject. That holds in a federated
+/// organization too, where only the upstream organization is set: the source
+/// is the user's and not the organization's. The federated user of the same
+/// organization is the control, so only the owner differs.
+#[tokio::test]
+async fn volume_by_id_reads_a_local_owner_without_an_issuer_or_a_subject() -> TestResult {
+    let db = pg_test_db().await?;
+    insert(&db.pool, id(1)).await?;
+    assert_eq!(
+        owner_of(&db.pool, SEED_ORG_ID, id(1)).await?,
+        ("local".to_owned(), [None, None, None])
+    );
+
+    let org = id(100);
+    insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
+    insert_user(&db.pool, org, id(202)).await?;
+    insert_for(&db.pool, id(2), org, id(202)).await?;
+    insert_for(&db.pool, id(3), org, id(201)).await?;
+    assert_eq!(
+        owner_of(&db.pool, org, id(2)).await?,
+        ("local".to_owned(), [None, None, some("upstream-a")])
+    );
+    assert_eq!(
+        owner_of(&db.pool, org, id(3)).await?,
+        (
+            "federated_identity".to_owned(),
+            [some(ISSUER), some("subject-1"), some("upstream-a")]
+        )
+    );
+    Ok(())
+}
+
+/// A volume is read with its own organization only. Each of two
+/// organizations has one volume: each reads its own and not the other's, so
+/// neither the id alone nor the organization alone finds a row. An id that no
+/// row has reads nothing.
+#[tokio::test]
+async fn volume_by_id_is_none_for_another_organization_and_for_an_unknown_id() -> TestResult {
+    let db = pg_test_db().await?;
+    let other_org = id(100);
+    insert_org_with_user(&db.pool, other_org, id(201)).await?;
+    insert(&db.pool, id(1)).await?;
+    insert_for(&db.pool, id(2), other_org, id(201)).await?;
+
+    for (org, volume, found) in [
+        (SEED_ORG_ID, id(1), true),
+        (other_org, id(2), true),
+        (SEED_ORG_ID, id(2), false),
+        (other_org, id(1), false),
+        (SEED_ORG_ID, id(9), false),
+    ] {
+        let read = volume_by_id(&db.pool, OrgId::from_uuid(org), volume).await?;
+        let read = read.map(|read| (read.org_id.as_uuid(), read.id));
+        assert_eq!(read, found.then_some((org, volume)), "{org} {volume}");
+    }
+    Ok(())
+}
+
+/// A volume whose user is not a user of the volume's organization reads as
+/// `None`. The table has two separate foreign keys and does not make the two
+/// agree, so such a row can exist. Each of two organizations has a user of
+/// one issuer and one subject, and `org` has two volumes: the first of its
+/// own user, the second of the user of `other_org`. The first reads in `org`
+/// with its user's subject and the upstream id of `org`. The second reads as
+/// `None` in `org` and in `other_org`.
+#[tokio::test]
+async fn volume_by_id_is_none_when_the_user_of_the_row_is_of_another_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let (org, other_org) = (id(100), id(110));
+    insert_federated_org_with_user(&db.pool, (org, "upstream-a"), (id(201), "subject-1")).await?;
+    insert_federated_org_with_user(&db.pool, (other_org, "upstream-b"), (id(211), "subject-1"))
+        .await?;
+    insert_for(&db.pool, id(1), org, id(201)).await?;
+    insert_for(&db.pool, id(2), org, id(211)).await?;
+
+    let upstream = [some(ISSUER), some("subject-1"), some("upstream-a")];
+    assert_eq!(
+        owner_of(&db.pool, org, id(1)).await?,
+        ("federated_identity".to_owned(), upstream)
+    );
+    for reader in [org, other_org] {
+        let read = volume_by_id(&db.pool, OrgId::from_uuid(reader), id(2)).await?;
+        assert_eq!(read, None, "{reader}");
+    }
     Ok(())
 }
