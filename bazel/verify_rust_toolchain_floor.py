@@ -9,6 +9,7 @@ from python.runfiles import runfiles
 
 rf = runfiles.Create()
 module, cargo = (Path(rf.Rlocation(key)).read_text() for key in sys.argv[1:3])
+module = re.sub(r"#[^\n]*", "", module)
 pins = re.findall(r'rust\.toolchain\([^)]*?\bversion = "([0-9.]+)"', module)
 floor = tomllib.loads(cargo)["workspace"]["package"]["rust-version"]
 versions = [tuple(map(int, v.split("."))) for v in [*pins, floor]]

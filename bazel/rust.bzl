@@ -459,10 +459,10 @@ _TEST_SUPPORT_STRIPPED_PACKAGES = (
 # Wall-time budget for Rust test targets: Bazel's own per-target test timeout,
 # which replaced the former per-test-case duration budget. Bazel's default
 # for a test that sets neither `size` nor `timeout` is 300 s; a Rust test here
-# gets `short` (60 s) unless it is listed below, so a test that slows down by an
-# order of magnitude fails instead of going unnoticed. `test:ci` also passes
-# `--test_verbose_timeout_warnings`, which reports a listed target whose
-# timeout is far above its measured run time.
+# gets `short` (60 s) unless it is listed below, and fails when its total run
+# time exceeds that timeout; nothing compares it with a baseline. `test:ci`
+# also passes `--test_verbose_timeout_warnings`, which reports a listed target
+# whose timeout is far above its measured run time.
 #
 # List a target only when its measured run time on RBE is 10 s or more, and
 # prefer splitting or sharding it over raising the budget again.

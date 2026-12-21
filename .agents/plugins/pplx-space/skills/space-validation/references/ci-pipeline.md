@@ -62,8 +62,8 @@ Preserve the complete test inventory. `test:ci` in `.bazelrc` excludes only
 the tags that need a host lane (each has its own workflow), `main-only`
 (a separate step on main) and `external`; do not add a tag or narrow a
 target pattern because local checks were enough for a focused change. Rust
-test targets get Bazel's `short` timeout unless `bazel/rust.bzl` lists them,
-so a test that slows down by an order of magnitude fails.
+test targets get Bazel's `short` timeout (60 s) unless `bazel/rust.bzl` lists
+them; a target fails when its total run time exceeds its timeout.
 
 Bazel rebuilds a crate when one of its declared inputs changes, and the
 sandbox hides undeclared ones. A file a crate reads while compiling
