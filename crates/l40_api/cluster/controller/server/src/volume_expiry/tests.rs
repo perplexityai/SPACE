@@ -57,6 +57,8 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
 struct FakeSink {
     requests: Arc<Mutex<Vec<u32>>>,
     reports: Arc<Mutex<Vec<TickReport>>>,
+    /// The reading of tokio's clock at each pass.
+    pass_instants: Arc<Mutex<Vec<tokio::time::Instant>>>,
 }
 
 impl FakeSink {
@@ -67,12 +69,40 @@ impl FakeSink {
     fn requests(&self) -> Vec<u32> {
         self.requests.lock().unwrap().clone()
     }
+
+    /// The time from `start` to each pass, on tokio's clock.
+    fn pass_times_since(&self, start: tokio::time::Instant) -> Vec<Duration> {
+        self.pass_instants
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|pass| pass.duration_since(start))
+            .collect()
+    }
 }
 
 impl VolumeExpirySink for FakeSink {
     async fn prune_expired(&self, max_records: u32) -> Result<TickReport, DbError> {
         self.requests.lock().unwrap().push(max_records);
+        self.pass_instants
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
         Ok(self.reports.lock().unwrap().pop().unwrap_or_default())
+    }
+}
+
+/// A [`FakeSink`] whose first pass fails.
+#[derive(Clone, Default)]
+struct FailFirstSink(FakeSink);
+
+impl VolumeExpirySink for FailFirstSink {
+    async fn prune_expired(&self, max_records: u32) -> Result<TickReport, DbError> {
+        let report = self.0.prune_expired(max_records).await?;
+        if self.0.requests().len() == 1 {
+            return Err(DbError::from(sqlx::Error::PoolTimedOut));
+        }
+        Ok(report)
     }
 }
 
@@ -107,6 +137,51 @@ fn config_defaults_to_the_built_in_tick_and_row_maximum() {
 
     assert_eq!(config.tick, Duration::from_secs(300));
     assert_eq!(config.max_records_per_tick, 1_000);
+}
+
+/// The loop on a paused clock, with the built-in tick of 300 s. 750 s is two
+/// and a half ticks, so no pass is due at the moment the passes are read.
+/// The fake records the clock at each pass, so the test asserts when the
+/// passes were made, not only how many there were.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn run_skips_the_first_tick_then_passes_once_per_tick_and_stops_on_cancel() {
+    let sink = FakeSink::default();
+    let config = ReconcilerConfig::default();
+    let token = CancellationToken::new();
+    let start = tokio::time::Instant::now();
+    let handle = tokio::spawn(run(config, sink.clone(), token.clone()));
+
+    tokio::time::sleep(Duration::from_secs(750)).await;
+
+    // One pass at 300 s and one at 600 s, and none at the start.
+    assert_eq!(
+        sink.pass_times_since(start),
+        vec![Duration::from_secs(300), Duration::from_secs(600)]
+    );
+    assert_eq!(sink.requests(), vec![1_000, 1_000]);
+
+    token.cancel();
+    let joined = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    assert!(matches!(joined, Ok(Ok(()))), "{joined:?}");
+    assert_eq!(sink.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn run_goes_on_after_a_failed_pass() {
+    let sink = FailFirstSink::default();
+    let config = ReconcilerConfig::default();
+    let token = CancellationToken::new();
+    let handle = tokio::spawn(run(config, sink.clone(), token.clone()));
+
+    tokio::time::sleep(Duration::from_secs(750)).await;
+
+    // The pass at 300 s fails, and the loop still makes the pass at 600 s.
+    assert_eq!(sink.0.requests(), vec![1_000, 1_000]);
+    assert!(!handle.is_finished());
+
+    token.cancel();
+    let joined = tokio::time::timeout(Duration::from_secs(1), handle).await;
+    assert!(matches!(joined, Ok(Ok(()))), "{joined:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -237,5 +312,48 @@ async fn tombstone_retention_does_not_change_the_volume_pass() -> TestResult {
             "{tombstone_retention:?}"
         );
     }
+    Ok(())
+}
+
+/// Reads the `volumes` ids again and again until `id` is not among them, and
+/// returns that last read. Each read waits on the database, and the other
+/// tasks of the thread run in that wait.
+async fn volume_ids_once_gone(pool: &sqlx::PgPool, id: Uuid) -> TestResult<Vec<Uuid>> {
+    loop {
+        let ids = volume_ids(pool).await?;
+        if !ids.contains(&id) {
+            return Ok(ids);
+        }
+    }
+}
+
+/// The loop on the real clock, because its pass waits on the database. The
+/// 30 s are only how long a loop that fails is waited for: a loop that works
+/// is done after one tick of 10 ms and one transaction.
+#[tokio::test(flavor = "current_thread")]
+async fn run_with_pool_deletes_an_expired_row_and_stops_on_cancel() -> TestResult {
+    const FAILURE_BOUND: Duration = Duration::from_secs(30);
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let expired = insert_volume_aged(&db.pool, lifetime_hours_plus(1)).await?;
+    let almost_expired = insert_volume_aged(&db.pool, lifetime_hours_plus(-1)).await?;
+    let new = insert_volume_aged(&db.pool, 0).await?;
+    let config = ReconcilerConfig {
+        tick: Duration::from_millis(10),
+        max_records_per_tick: 1_000,
+    };
+    let token = CancellationToken::new();
+    let handle = tokio::spawn(run_with_pool(config, db.pool.clone(), token.clone()));
+
+    let waited = tokio::time::timeout(FAILURE_BOUND, volume_ids_once_gone(&db.pool, expired)).await;
+    let Ok(ids) = waited else {
+        panic!("the loop did not delete the expired row in 30 s");
+    };
+    assert_eq!(ids?, sorted(vec![almost_expired, new]));
+
+    token.cancel();
+    let joined = tokio::time::timeout(FAILURE_BOUND, handle).await;
+    assert!(matches!(joined, Ok(Ok(()))), "{joined:?}");
     Ok(())
 }
