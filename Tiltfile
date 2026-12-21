@@ -765,6 +765,11 @@ local_resource(
     labels = ["bootstrap"],
 )
 
+# The verifier watches the same inputs that define the node-image identity.
+KIND_NODE_IMAGE_SCRIPT = "infra/space/kind/scripts/kind-node-image.sh"
+watch_file(KIND_NODE_IMAGE_SCRIPT)
+KIND_NODE_IMAGE_INPUTS = str(local(["bash", KIND_NODE_IMAGE_SCRIPT, "inputs"], quiet = True)).strip().split("\n")
+
 # Sandbox workers and builders boot the SPACE Kind node image, which bakes in
 # the node layer a production node image provides (btrfs /space/cache, cgroup
 # subtree, loop-device headroom, device permissions, SPACE accounts, /space
@@ -785,8 +790,7 @@ local_resource(
     allow_parallel = True,
     deps = ["infra/space/kind/scripts/check-kind-node-image.sh",
             "infra/space/kind/scripts/check-node-vendor.sh",
-            "infra/space/kind/scripts/kind-node-image.sh", "infra/space/kind/node",
-            "scripts/lib/space-loop-devices.sh", "infra/space/identity/node-identities.sh"],
+            KIND_NODE_IMAGE_SCRIPT, "infra/space/kind/node"] + KIND_NODE_IMAGE_INPUTS,
     labels = ["bootstrap"],
 )
 
