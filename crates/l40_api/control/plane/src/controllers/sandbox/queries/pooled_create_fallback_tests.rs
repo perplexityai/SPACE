@@ -336,6 +336,7 @@ fn validate_create_gpu_request_enforces_bounds_and_modes() {
         gpu_count: None,
         gpu_queue_name: None,
         gpu_priority_class: None,
+        guest_config: None,
     };
 
     assert!(
