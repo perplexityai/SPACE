@@ -1472,6 +1472,11 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
             AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
           RETURNING sandboxes.id, prior.lifecycle"
@@ -1513,6 +1518,11 @@ pub(crate) static LOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyL
                  WHERE d.sandbox_id = s.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = s.id
+            )
           ORDER BY s.id"
     ))
 });
