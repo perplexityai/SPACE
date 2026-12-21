@@ -72,10 +72,15 @@ impl IngressActivationApi for ActivationService {
         // An activity this build does not know is unspecified: access.
         let activity = ImplicitWakeActivity::try_from(request.activity)
             .unwrap_or(ImplicitWakeActivity::Unspecified);
-        let queued = self
-            .activation
-            .queue_implicit_wake(id, activity, preparation_timeout())
-            .await?;
+        let queued = if request.started_recovery {
+            self.activation
+                .request_started_recovery(id, activity, preparation_timeout())
+                .await?
+        } else {
+            self.activation
+                .queue_implicit_wake(id, activity, preparation_timeout())
+                .await?
+        };
         Ok(Response::new(QueueImplicitWakeResponse { queued }))
     }
 }

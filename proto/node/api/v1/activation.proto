@@ -26,6 +26,11 @@ enum ImplicitWakeActivity {
 message QueueImplicitWakeRequest {
   string sandbox_id = 1;
   ImplicitWakeActivity activity = 2;
+  // Set only when the route resolver verified that an active, unexpired
+  // session is waiting on an unplaced `started` sandbox and authorized
+  // started recovery. False or unset preserves ordinary at-rest implicit wake
+  // semantics, including for older or disabled resolvers.
+  bool started_recovery = 3;
 }
 message QueueImplicitWakeResponse {
   // Whether the session should keep waiting: a wake is now queued or running,
