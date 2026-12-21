@@ -91,35 +91,6 @@ collect_failure_telemetry() {
 # because the rules_systemtest Kind fixture already ran up.sh + full
 # image provenance verification on this fresh cluster.
 if [[ "${SMOKE_SHARD:-}" == 1/* ]]; then
-  # Exercise Service DNS and the packaged assets, not a host port-forward
-  # or just the pod-local readiness probe. Use Node from the deployed image.
-  kubectl -n space get pods -l app.kubernetes.io/name=space-ui -o json | jq -r '
-    .items[] | .metadata.creationTimestamp as $created
-    | .status.conditions[] | select(.type == "Ready" and .status == "True")
-    | "Kind UI pod ready in \((.lastTransitionTime | fromdateiso8601) - ($created | fromdateiso8601))s"'
-  kubectl get nodes -l space.pplx.net/infra=true -o json | jq -r '
-    .items[].status.images[]? | select(any(.names[]; contains("space-ui:")))
-    | "Kind UI image: \(.sizeBytes) bytes"'
-  kubectl -n space exec -i deployment/space-ui -- node --input-type=module - <<'JS'
-import assert from 'node:assert/strict';
-assert.equal(process.env.NEXT_PUBLIC_API_URL, 'http://space-api:8080');
-assert.equal(process.env.NEXT_PUBLIC_DATA_PLANE_URL, 'http://space-data-plane:8090');
-async function get(path) {
-  const response = await fetch('http://space-ui:3000' + path, { signal: AbortSignal.timeout(10000) });
-  assert.equal(response.status, 200, path);
-  return response;
-}
-assert.equal(await (await get('/healthz')).text(), 'ok');
-const html = await (await get('/')).text();
-const script = html.match(/<script\b[^>]*\bsrc="(\/assets\/[^"]+\.js)"/);
-assert.ok(script, 'missing UI script');
-const asset = await get(script[1]);
-assert.match(asset.headers.get('content-type'), /javascript/);
-const bytes = (await asset.arrayBuffer()).byteLength;
-assert.ok(bytes > 0);
-console.log('Kind UI served health and', script[1], bytes, 'bytes');
-JS
-
   baseline_log="${log_dir}/smoke-kind-e2e.log"
   set +e
   SKIP_BOOTSTRAP=1 \
@@ -141,9 +112,16 @@ trap 'rm -rf "${smoke_tmp}"' EXIT
 export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
 export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
 # The rules_systemtest Kind fixture just ran up.sh (including full mode and
-# 68-container image-provenance verification) on this fresh cluster; skip
+# image-provenance verification) on this fresh cluster; skip
 # repeating bootstrap_kind_stack inside space_smoke's suite startup.
 export SPACE_SMOKE_FIXTURE_VERIFIED=1
+
+# Only the Bazel baseline selects this manual-tier scenario. It uses the
+# injected smoke binary and the same live cluster as the rest of the suite.
+if [[ -n "${baseline_log:-}" ]]; then
+  SMOKE_SHARD="" SMOKE_SCENARIO=local.ui_service_serves_console \
+    bash scripts/tests/lib/kind-typed-shard.sh "${log_dir}/smoke-kind-ui.log"
+fi
 
 smoke_log="${log_dir}/smoke-kind.log"
 set +e

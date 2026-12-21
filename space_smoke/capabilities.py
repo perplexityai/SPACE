@@ -3909,6 +3909,16 @@ class ConsoleApiResponse:
     body: Any
 
 
+@dataclass(frozen=True)
+class ConsoleServiceResponse:
+    """A Service response, omitting the body of large static assets."""
+
+    status: int
+    content_type: str
+    size: int
+    text: str
+
+
 class ConsoleControl(Protocol):
     """Operations behind the admin console scenarios (`space_smoke/console.py`).
 
@@ -3917,6 +3927,10 @@ class ConsoleControl(Protocol):
     proxies, as the seeded operator: the scenarios' oracle is what that API
     answers, not what the page shows.
     """
+
+    def console_service_get(self, path: str) -> ConsoleServiceResponse:
+        """Read a public console path from inside the Kind cluster."""
+        ...
 
     def console_url(self) -> str:
         """The console's origin on this bench."""

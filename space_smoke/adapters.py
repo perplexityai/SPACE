@@ -84,6 +84,7 @@ from space_smoke.capabilities import (
     ColdCreatePod,
     ColdCreateSelection,
     ConsoleApiResponse,
+    ConsoleServiceResponse,
     DurableLifecycleSandbox,
     EcwCommandResult,
     EcwCreateAttempt,
@@ -8045,6 +8046,29 @@ class KindHarness:
     #
     # The admin console scenarios (`space_smoke.console`) read and write
     # through the API the bench's console proxies, as its seeded operator.
+
+    def console_service_get(self, path: str) -> ConsoleServiceResponse:
+        self._require_isolated_kind("console service checks")
+        if path not in ("/", "/healthz") and not path.startswith("/assets/"):
+            raise ValueError("expected a public console path")
+        # Use the UI image's own HTTP client so this traverses Service DNS,
+        # not a host port-forward. Keep the bundle itself out of test output.
+        client = """
+const path = process.argv[1];
+const response = await fetch('http://space-ui:3000' + path, {
+  redirect: 'manual', signal: AbortSignal.timeout(10000),
+});
+const body = Buffer.from(await response.arrayBuffer());
+console.log(JSON.stringify({
+  status: response.status, content_type: response.headers.get('content-type') || '',
+  size: body.length, text: path.startsWith('/assets/') ? '' : body.toString(),
+}));
+"""
+        result = self.kubectl(
+            "exec", "deployment/space-ui", "--", "node", "--input-type=module", "-e", client, path,
+            timeout=20,
+        )
+        return ConsoleServiceResponse(**json.loads(_require_ok(result, f"read console Service {path}")))
 
     def console_url(self) -> str:
         self._require_isolated_kind("admin console scenarios")
