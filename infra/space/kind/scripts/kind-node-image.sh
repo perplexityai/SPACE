@@ -2,7 +2,7 @@
 # Provide the Kind node image for SPACE sandbox workers and builders
 # (infra/space/kind/node/Dockerfile) without rebuilding it on every bring-up.
 #
-# The image is content-addressed, like the CI image (ci/scripts/ci-image.sh).
+# The image is content-addressed.
 # Its tag is the first 16 characters of the SHA-256 over the files it is built
 # from (INPUTS below, each hashed with its path). The build context holds those
 # files and nothing else, so the tag names everything that can reach the image.
@@ -32,7 +32,7 @@
 # costs a local build rather than the job.
 # SPACE_KIND_NODE_IMAGE_REPOSITORY overrides the repository. Builds take the
 # base from the repository's third-party image mirror when SPACE_CI_IMAGE_MIRROR
-# is set and the mirror has it (ci/mirrored-images.txt), as the CI image does;
+# is set and the mirror has it (ci/mirrored-images.txt);
 # otherwise from the Dockerfile's own FROM.
 set -euo pipefail
 

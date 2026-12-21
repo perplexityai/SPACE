@@ -38,16 +38,17 @@ jobs:
 
       - name: Set up Bazel
         timeout-minutes: 5
-        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+        uses: ./.github/actions/setup-buildbuddy
         with:
-          bazelisk-cache: true
-          repository-cache: false
+          repo-cache: "false"
 
       # Prepare the runfiles and launcher once without registry credentials.
       - name: Prepare the infrastructure image publisher
         id: launcher
         timeout-minutes: 10
-        run: bazel run --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
+        run: >-
+          bazel run --output_groups=-clippy_checks,-rustfmt_checks
+          --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
 
       - name: Copy missing digests to the CI mirror
         timeout-minutes: 20

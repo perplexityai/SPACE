@@ -26,12 +26,17 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
-# Only the launcher is built. The registry and host Docker operations happen
-# at bazel run time, outside cacheable actions. Keep the scripts at their
-# repository-relative paths: they resolve inputs from their own locations.
+_PUBLISHER_ARGS = [
+    "$(rlocationpath //:infra/space/kind/scripts/kind-node-image.sh)",
+    "$(rlocationpath :mirror-images.sh)",
+]
+
+# Only the launcher is built. Registry and host Docker operations happen at
+# bazel run time, outside cacheable actions.
 sh_binary(
     name = "infra_images",
     srcs = ["infra-images.sh"],
+    args = _PUBLISHER_ARGS,
     data = [
         "lib/test-deps.sh",
         "mirror-images.sh",
@@ -41,6 +46,7 @@ sh_binary(
         "//infra/space/identity:node-identities.sh",
         "//scripts:lib/space-loop-devices.sh",
     ],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 # Run by bazel-host-tests-ci.yml around `bazel test`, so no test depends on
@@ -103,7 +109,12 @@ _SH_TEST_DATA = {
         "run-guest-kernel-publish.sh",
         "//:firecracker_kernel",
     ],
-    "test-infra-images.sh": [":infra_images"],
+    "test-infra-images.sh": [
+        ":infra_images",
+        "mirror-images.sh",
+        "//:infra/space/kind/scripts/kind-node-image.sh",
+        "//ci:mirrored-images.txt",
+    ],
     "test-mirror-images.sh": [
         "lib/test-deps.sh",
         "mirror-images.sh",
@@ -175,6 +186,10 @@ assert_sh_test_parity(
         name = src.removesuffix(".sh").replace("-", "_"),
         timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
         src = src,
+        args = [
+            "$(rlocationpath :infra_images)",
+            "$(rlocationpath //ci:mirrored-images.txt)",
+        ] + _PUBLISHER_ARGS if src == "test-infra-images.sh" else [],
         data = _SH_TEST_DATA[src],
         system_tools = (
             ["//bazel/system_tools:rust"] if src in _RUST_SH_TESTS else []
@@ -188,6 +203,7 @@ assert_sh_test_parity(
             "local",
             "no-remote",
         ] if src in _EXTERNAL_SH_TESTS else [],
+        deps = ["@rules_shell//shell/runfiles"] if src == "test-infra-images.sh" else [],
     )
     for src in _SH_TEST_SRCS
 ]
