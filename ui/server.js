@@ -386,7 +386,7 @@ function resolveStaticFile(rawUrl, rootDir, forbidLegacyPrefix) {
   return null;
 }
 
-const server = http.createServer((req, res) => {
+export const server = http.createServer((req, res) => {
   const pathname = (req.url || '/').split('?')[0];
 
   if (pathname === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -480,7 +480,7 @@ server.requestTimeout = 0;
 server.headersTimeout = 60_000;
 
 server.listen(PORT, HOSTNAME, () => {
-  console.log(`space-ui listening on http://${HOSTNAME}:${PORT}`);
+  console.log(`space-ui listening on http://${HOSTNAME}:${server.address().port}`);
 });
 
 function shutdown() {

@@ -1,6 +1,7 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
-load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
+load("//bazel:ts.bzl", "space_ts_bundler_config", "space_ts_test", "space_vite_build")
 
 # gazelle:resolve_regexp ts ^@/(.*)/[^/]+$ //ui/src/$1
 
@@ -70,4 +71,23 @@ copy_to_directory(
         "legacy/dist": "_legacy",
     },
     visibility = ["//visibility:public"],
+)
+
+# The UI tsconfig enables allowJs. Give the type checker the same module
+# that the image runs, so the test imports its inferred server type.
+js_library(
+    name = "server",
+    types = ["server.js"],
+)
+
+space_ts_test(
+    name = "server_test",
+    timeout = "short",
+    srcs = ["server_test.ts"],
+    data = [":dist"],
+    tsconfig_types = ["node"],
+    deps = [
+        ":server",
+        "//:node_modules/@types/node",
+    ],
 )

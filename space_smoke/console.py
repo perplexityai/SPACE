@@ -278,6 +278,24 @@ class ConsoleAssertions:
         self._sessions: list[ConsoleSession] = []
         self._names = 0
 
+    def expect_service_assets(self) -> None:
+        """The in-cluster console must serve its built script, not the SPA fallback."""
+        health = self._control.console_service_get("/healthz")
+        self._fixture.verify(
+            health.status == 200 and health.text == "ok", "console health check failed", status=health.status,
+        )
+        page = self._control.console_service_get("/")
+        self._fixture.verify(page.status == 200, "console home page unavailable", status=page.status)
+        scripts = re.findall(r'<script\b[^>]*\bsrc="(/assets/[^"]+\.js)"', page.text)
+        self._fixture.verify(bool(scripts), "console home page must reference a built script")
+        asset = self._control.console_service_get(scripts[0])
+        self._fixture.verify(
+            asset.status == 200 and "javascript" in asset.content_type and asset.size > 0,
+            "console script must be nonempty JavaScript",
+            path=scripts[0], status=asset.status, content_type=asset.content_type, size=asset.size,
+        )
+        self._fixture.record("console_script_bytes", asset.size)
+
     # --- browser ----------------------------------------------------------
 
     def _launch(self) -> Browser:
