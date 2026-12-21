@@ -348,9 +348,13 @@ isolated Linux/KVM host. From the checkout root:
 
 ```bash
 # Pull-request profile. Substitute kind-release-thinlto for release smoke.
-SPACE_REPO_ROOT="$PWD" bazel test --config=kind-test-hooks --test_output=streamed \
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind-test-hooks \
+  --nocache_test_results --test_output=streamed \
   //bazel/systemtest:kind_smoke_shard_1_test
 ```
+
+`--nocache_test_results` forces a fresh run. Omit it to allow a cached pass
+without starting a cluster.
 
 For local shell runners, match the **typed scenario selection** instead.
 Use a clean shell without scenario overrides. Export the common settings
@@ -362,7 +366,6 @@ the tier alone.
 export SPACE_KIND_SUBSTRATE=kubernetes SPACE_KIND_STORAGE_CREDENTIALS=exchange
 export SPACE_KIND_TELEMETRY_MODE=otel SPACE_KIND_OBSERVABILITY_LAYOUT=ci
 export SPACE_KIND_SKIP_UI=0 SPACE_SMOKE_BROWSER_SCENARIOS=withhold
-export SPACE_KIND_API_MAX_SURGE=100% SPACE_KIND_NODECTL_POLL_INTERVAL_SECS=5
 ```
 
 ```bash
@@ -379,6 +382,18 @@ The shell runners manage their own image builds and bootstrap. Do not
 copy fixture verification flags or CI cache and mirror settings. The
 Bazel fixture also runs the baseline and a separate UI check on its first
 shard; neither is part of the typed partition.
+
+For a single local bench, you can also match CI rollout and polling
+settings before startup:
+
+```bash
+export SPACE_KIND_API_MAX_SURGE=100% SPACE_KIND_NODECTL_POLL_INTERVAL_SECS=5
+```
+
+Parallel benches start with a cleared environment and an explicit list of
+settings. They do not forward `SPACE_KIND_API_MAX_SURGE` or
+`SPACE_KIND_NODECTL_POLL_INTERVAL_SECS`, so the chart defaults apply.
+Neither setting changes typed scenario selection.
 
 ## The whole suite on one host
 
