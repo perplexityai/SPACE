@@ -101,3 +101,31 @@ alias(
     actual = "@oci_kindest_node",
     visibility = ["//visibility:public"],
 )
+
+# Give each Docker-save archive its own manifest-derived reference. Two
+# concurrent fixtures on one daemon must never load over each other's tags.
+py_binary(
+    name = "tags",
+    srcs = ["tags.py"],
+)
+
+run_binary(
+    name = "node_tags",
+    srcs = [
+        ":base",
+        ":image",
+    ],
+    outs = [
+        "base.tag",
+        "node.tag",
+    ],
+    args = [
+        "$(execpath :base)",
+        "$(execpath base.tag)",
+        "$(execpath :image)",
+        "$(execpath node.tag)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":tags",
+    visibility = ["//visibility:public"],
+)

@@ -133,6 +133,7 @@ type portsOutput struct {
 }
 
 type loadedImagesResult struct {
+	NodeEnv         map[string]string
 	RustImageID     string
 	ServiceTarballs map[string]string
 	SpacedPath      string
@@ -174,11 +175,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool, nodeEnv map[string]string) (bool, error) {
 	if p.provisionFn != nil {
 		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, p.clusterExists)
+	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, nodeEnv, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -365,12 +366,14 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 			log.Printf("prepared Bazel OCI service images for %q in %s", clusterName, time.Since(loadStart).Round(time.Millisecond))
 		}
 
+		var nodeEnv map[string]string
 		var loadedRustImageID string
 		var tarballsManifestPath string
 		var seedGuestBinDir string
 		var shimBin string
 		var seedRootfs *seedRootfsPaths
 		if loaded != nil {
+			nodeEnv = loaded.NodeEnv
 			loadedRustImageID = loaded.RustImageID
 			if len(loaded.ServiceTarballs) > 0 {
 				tarballsJSON, err := json.MarshalIndent(loaded.ServiceTarballs, "", "  ")
@@ -393,7 +396,7 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		}
 
 		provisionStart := time.Now()
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
+		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, tarballsManifestPath, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, nodeEnv)
 		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
 			if clusterTouched {
@@ -604,11 +607,16 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 }
 
 const rustBuildKindTag = "space-rust-build-kind:local"
-const kindNodeTag = "space-kind-node:bazel"
-const kindBaseTag = "space-kind-base:v1.34.0"
 
-func isNodeImage(tag string) bool {
-	return tag == kindNodeTag || tag == kindBaseTag
+func nodeImageKey(tag string) string {
+	repo, _, _ := strings.Cut(tag, ":")
+	switch repo {
+	case "space-kind-node":
+		return "SPACE_KIND_NODE_IMAGE"
+	case "space-kind-base":
+		return "SPACE_KIND_BASE_NODE_IMAGE"
+	}
+	return ""
 }
 
 // extractDockerTarballDiffIDs reads manifest.json and its referenced config
@@ -699,7 +707,7 @@ func inspectDockerImage(ctx context.Context, tag string) (string, []string, erro
 	if imageID == "" {
 		return "", nil, fmt.Errorf("docker image inspect returned empty ID for %s", tag)
 	}
-	layersOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", tag).Output()
+	layersOut, err := exec.CommandContext(ctx, "docker", "image", "inspect", "-f", "{{json .RootFS.Layers}}", imageID).Output()
 	if err != nil {
 		return "", nil, fmt.Errorf("inspecting %s RootFS.Layers: %w", tag, err)
 	}
@@ -739,7 +747,7 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 			return "", fmt.Errorf("verifying Bazel image tarball for %s: %w", img.Tag, err)
 		}
 	}
-	if img.Tag != rustBuildKindTag && !isNodeImage(img.Tag) {
+	if img.Tag != rustBuildKindTag && nodeImageKey(img.Tag) == "" {
 		// Runtime service and helper image tarballs are streamed directly into
 		// Kind node containerd via `ctr images import` in kind-load-image.py,
 		// skipping host `docker load` and `docker save` completely.
@@ -751,7 +759,7 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 	}
 	// CI loads the nodes before background cluster creation. Compare the
 	// loaded layers with this invocation's runfiles in either case.
-	if !isNodeImage(img.Tag) || os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") != "1" {
+	if nodeImageKey(img.Tag) == "" || os.Getenv("SPACE_KIND_PRECREATED_CLUSTER") != "1" {
 		cmd := exec.CommandContext(ctx, "docker", "load", "-i", tarPath)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return "", fmt.Errorf("docker load -i %s (%s): %w\n%s", tarPath, img.Tag, err, string(out))
@@ -769,9 +777,6 @@ func loadSingleOCIImage(ctx context.Context, img imageEntry, tarPath string) (st
 			expectedDiffIDs,
 		)
 	}
-	if isNodeImage(img.Tag) {
-		return "", nil
-	}
 	return id, nil
 }
 
@@ -780,7 +785,7 @@ func loadOCIImagesParallel(
 	images []imageEntry,
 	tarPaths []string,
 	loadFn func(ctx context.Context, img imageEntry, tarPath string) (string, error),
-) (string, error) {
+) (map[string]string, error) {
 	loadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -788,7 +793,7 @@ func loadOCIImagesParallel(
 		firstErrOnce sync.Once
 		firstErr     error
 	)
-	rustIDs := make([]string, len(images))
+	ids := make([]string, len(images))
 	var wg sync.WaitGroup
 	for i := range images {
 		wg.Add(1)
@@ -802,34 +807,26 @@ func loadOCIImagesParallel(
 				cancel()
 				return
 			}
-			rustIDs[idx] = id
+			ids[idx] = id
 		}(i)
 	}
 	wg.Wait()
 
 	if firstErr != nil {
-		return "", firstErr
+		return nil, firstErr
 	}
-	var loadedRustImageID string
-	for _, id := range rustIDs {
+	loaded := make(map[string]string)
+	for i, id := range ids {
 		if id != "" {
-			loadedRustImageID = id
+			loaded[images[i].Tag] = id
 		}
 	}
-	return loadedRustImageID, nil
+	return loaded, nil
 }
 
 func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error) {
 	if manifest == nil || len(manifest.Images) == 0 {
 		return nil, errors.New("missing Kind images manifest")
-	}
-	// Never let a missing input silently select a stale local Docker tag.
-	nodes := map[string]bool{kindNodeTag: true, kindBaseTag: true}
-	for _, img := range manifest.Images {
-		delete(nodes, img.Tag)
-	}
-	if len(nodes) != 0 {
-		return nil, errors.New("Kind images manifest must include both node images")
 	}
 	rf, err := runfiles.New()
 	if err != nil {
@@ -847,19 +844,29 @@ func loadOCIImages(ctx context.Context, manifest *imagesManifest) (*loadedImages
 			return nil, fmt.Errorf("resolving absolute path for %s: %w", tarPath, err)
 		}
 		tarPaths[i] = absPath
-		if img.Tag != rustBuildKindTag && !isNodeImage(img.Tag) {
+		if img.Tag != rustBuildKindTag && nodeImageKey(img.Tag) == "" {
 			name, _, _ := strings.Cut(img.Tag, ":")
 			if name != "" {
 				serviceTarballs[name] = absPath
 			}
 		}
 	}
-	rustID, err := loadOCIImagesParallel(ctx, manifest.Images, tarPaths, loadSingleOCIImage)
+	ids, err := loadOCIImagesParallel(ctx, manifest.Images, tarPaths, loadSingleOCIImage)
 	if err != nil {
 		return nil, err
 	}
+	nodeEnv := map[string]string{"SPACE_KIND_PREBUILT_NODES": "1"}
+	for tag, id := range ids {
+		if key := nodeImageKey(tag); key != "" {
+			nodeEnv[key], nodeEnv[key+"_ID"] = tag, id
+		}
+	}
+	if nodeEnv["SPACE_KIND_NODE_IMAGE"] == "" || nodeEnv["SPACE_KIND_BASE_NODE_IMAGE"] == "" {
+		return nil, errors.New("Kind images manifest must include both node images")
+	}
 	res := &loadedImagesResult{
-		RustImageID:     rustID,
+		NodeEnv:         nodeEnv,
+		RustImageID:     ids[rustBuildKindTag],
 		ServiceTarballs: serviceTarballs,
 	}
 	if manifest.GuestBins != nil {
@@ -1019,9 +1026,6 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 		timeout = "1800"
 	}
 	env := map[string]string{
-		"SPACE_KIND_NODE_IMAGE":              kindNodeTag,
-		"SPACE_KIND_PREBUILT_NODES":          "1",
-		"SPACE_KIND_BASE_NODE_IMAGE":         kindBaseTag,
 		"SPACE_KIND_CLUSTER":                 cfg.ClusterName,
 		"SPACE_KIND_SUBSTRATE":               cfg.Substrate,
 		"SPACE_KIND_RUST_BUILD":              cfg.RustBuild,
@@ -1201,6 +1205,7 @@ func provisionKindCluster(
 	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, loadedRustImageID, prebuiltTarballsManifest, seedGuestBinDir, shimBin string,
 	seedRootfs *seedRootfsPaths,
 	precreatedCluster bool,
+	nodeEnv map[string]string,
 	clusterExists func(ctx context.Context, clusterName string) (bool, error),
 ) (bool, error) {
 	var rustImageID, rustSHA string
@@ -1232,7 +1237,7 @@ func provisionKindCluster(
 	if err != nil {
 		return false, err
 	}
-	env := mergeEnv(os.Environ(), extraEnv)
+	env := mergeEnv(mergeEnv(os.Environ(), extraEnv), nodeEnv)
 
 	logPath := provisionLogPath(clusterName)
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
