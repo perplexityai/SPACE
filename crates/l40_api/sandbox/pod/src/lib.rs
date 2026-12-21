@@ -1542,7 +1542,7 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     // grep across `crates/` and `shim/`. Filtering user-supplied env vars by
     // these names is kept as defense-in-depth so a workload cannot accidentally
     // (or intentionally) shadow them in the pod-spec metadata.
-    let mut env_vars: Vec<EnvVar> = env
+    let env_vars: Vec<EnvVar> = env
         .iter()
         .filter_map(|(name, value)| {
             if name == DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY
