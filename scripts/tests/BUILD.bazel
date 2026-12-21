@@ -862,7 +862,11 @@ space_py_test(
         "//:.github/workflows/pull-ci.yml",
         "//ci/scripts:pull-ci-reuse.py",
     ],
-    deps = ["@pip//pytest"],
+    system_tools = ["//bazel/system_tools:jq"],
+    deps = [
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
 )
 
 space_py_test(
