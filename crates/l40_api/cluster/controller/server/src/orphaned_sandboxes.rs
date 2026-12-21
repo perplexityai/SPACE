@@ -2019,11 +2019,25 @@ impl OrphanActionSink for SubstrateActionSink {
             });
         }
 
-        if let OrphanDisposition::FinalizeDelete(_) = plan.disposition {
+        if let OrphanDisposition::FinalizeDelete(delete_reason) = plan.disposition {
             let from_lifecycle = plan.from_lifecycle;
             tx.rollback().await?;
+            // Abandoned creates fence pod deletion by the recorded UID so a
+            // concurrent replacement pod under the same name is never deleted.
+            // If that fenced delete returns `PreconditionFailed`, the recorded
+            // UID is already absent and the replacement was left untouched; let
+            // `finalize_tx` re-verify the DB row (UID + materialization lease)
+            // so a live replacement aborts finalization while a stale/superseded
+            // abandoned create finishes cleanup instead of deferring forever.
+            let allow_superseded_uid = delete_reason == OrphanDeleteReason::AbandonedCreate;
             if !self
-                .delete_observed_pod(sandbox_id, &guard, guard_reason, guard.observed_pod_uid())
+                .delete_observed_pod_with_options(
+                    sandbox_id,
+                    &guard,
+                    guard_reason,
+                    guard.observed_pod_uid(),
+                    allow_superseded_uid,
+                )
                 .await
             {
                 return Ok(ClassifyOutcome::Deferred {
@@ -2461,6 +2475,18 @@ impl SubstrateActionSink {
         reason: &'static str,
         expected_uid: Option<&PodUid>,
     ) -> bool {
+        self.delete_observed_pod_with_options(sandbox_id, guard, reason, expected_uid, false)
+            .await
+    }
+
+    async fn delete_observed_pod_with_options(
+        &self,
+        sandbox_id: SandboxId,
+        guard: &ClassifyGuard,
+        reason: &'static str,
+        expected_uid: Option<&PodUid>,
+        allow_superseded_uid: bool,
+    ) -> bool {
         let Some(pod_cleaner) = &self.pod_cleaner else {
             return true;
         };
@@ -2473,6 +2499,14 @@ impl SubstrateActionSink {
             .await
         {
             Ok(K8sBlockingDeleteOutcome::Deleted | K8sBlockingDeleteOutcome::NotFound) => true,
+            Ok(K8sBlockingDeleteOutcome::PreconditionFailed) if allow_superseded_uid => {
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    pod_name = %pod_name,
+                    "UID-fenced pod cleanup observed a different pod UID; recorded UID is already absent and replacement pod was left untouched"
+                );
+                true
+            }
             // `PreconditionFailed` comes only from a delete with
             // `expected_uid`: the pod of that name has another UID and was
             // left alone, so the observed pod's cleanup is unconfirmed.

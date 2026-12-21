@@ -311,6 +311,12 @@ where
     if let Some(pod) = observed_pod
         && row_pod_uid.is_none_or(|u| Some(u.as_str()) == pod.uid())
     {
+        if let Some(cached) = cached_pod
+            && cached.uid() == pod.uid()
+            && (cached.is_deleting() || terminal_pod_phase(&cached).is_some())
+        {
+            return Some(cached);
+        }
         return Some(pod);
     }
     match cached_pod {
