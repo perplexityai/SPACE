@@ -74,6 +74,90 @@ impl ReceiveRoot {
         self.receive_validated(stream, cancel)
     }
 
+    fn run_receiver(
+        &self,
+        stdin: File,
+        budget: std::time::Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<std::process::Output, Status> {
+        let mut command = std::process::Command::new("btrfs");
+        configure_receiver(&mut command, &self.directory).map_err(error)?;
+        crate::host_command::stream_in_namespace(
+            &mut command,
+            budget,
+            std::process::Stdio::from(stdin),
+            std::process::Stdio::piped(),
+            cancel,
+        )
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::TimedOut => {
+                Status::deadline_exceeded(format!("btrfs receive timed out: {err}"))
+            }
+            std::io::ErrorKind::Interrupted
+                if cancel.is_some_and(CancellationToken::is_cancelled) =>
+            {
+                Status::cancelled(format!("btrfs receive cancelled: {err}"))
+            }
+            _ => Status::unavailable(format!("btrfs receive failed: {err}")),
+        })
+    }
+
+    fn publish_received_instance(&self) -> Result<(), Status> {
+        let received = directory(&self.directory, "instance.ro".as_ref()).map_err(error)?;
+        let rootfs = trusted_paths::open_regular_file(&received, "rootfs.ext4".as_ref())?;
+        pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(
+            rootfs.metadata().map_err(error)?.len(),
+        )
+        .map_err(error)?;
+        btrfs::set_readonly(&received, false).map_err(error)?;
+        nix::fcntl::renameat(&self.directory, "instance.ro", &self.directory, "instance")
+            .map_err(error)?;
+        self.directory.sync_all().map_err(error)
+    }
+
+    /// Reject streamed receives into a restore scope that already contains a
+    /// published `instance` or canonical-root exchange receipt.
+    ///
+    /// After `sbx-mgr` exchanges a restore scope with the canonical sandbox
+    /// root, the scope path temporarily holds the displaced prior canonical
+    /// disk until cleanup. Refusing to overwrite or remove any pre-existing
+    /// instance ensures a delayed or replayed `BtrfsReceiveStream` RPC can
+    /// never destroy a retained predecessor or an already-published candidate,
+    /// while still accepting the `snapshot/` + `snapshots/` layout prepared by
+    /// `sbx-mgr` before rootfs staging.
+    #[cfg(target_os = "linux")]
+    fn ensure_fresh_restore_target(&self) -> Result<(), Status> {
+        use nix::errno::Errno;
+        use nix::fcntl::AtFlags;
+        use nix::sys::stat::fstatat;
+
+        for marker in ["instance", ".canonical-restore-exchange.json"] {
+            match fstatat(&self.directory, marker, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(_) => {
+                    return Err(Status::failed_precondition(format!(
+                        "restore scope already contains {marker}; refusing to overwrite"
+                    )));
+                }
+                Err(Errno::ENOENT) => {}
+                Err(errno) => return Err(error(std::io::Error::from(errno))),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_received_instance_noreplace(&self) -> Result<(), Status> {
+        self.ensure_fresh_restore_target()?;
+        let received = directory(&self.directory, "instance.ro".as_ref()).map_err(error)?;
+        let rootfs = trusted_paths::open_regular_file(&received, "rootfs.ext4".as_ref())?;
+        pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(
+            rootfs.metadata().map_err(error)?.len(),
+        )
+        .map_err(error)?;
+        btrfs::set_readonly(&received, false).map_err(error)?;
+        publish_entry_noreplace(&self.directory, File::sync_all)
+    }
+
     fn receive_validated(
         &self,
         stream: ValidatedStream,
@@ -85,21 +169,12 @@ impl ReceiveRoot {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(Status::cancelled("btrfs receive cancelled before scrub"));
         }
-        let mut command = std::process::Command::new("btrfs");
-        configure_receiver(&mut command, &self.directory).map_err(error)?;
         remove_at(&self.directory, "instance".as_ref())?;
         remove_at(&self.directory, "instance.ro".as_ref())?;
         let budget = deadline
             .checked_duration_since(std::time::Instant::now())
             .ok_or_else(|| Status::deadline_exceeded("btrfs receive timed out before execution"))?;
-        let output = crate::host_command::stream_in_namespace(
-            &mut command,
-            budget,
-            std::process::Stdio::from(stream.0),
-            std::process::Stdio::piped(),
-            cancel,
-        )
-        .map_err(|error| Status::unavailable(format!("btrfs receive failed: {error}")))?;
+        let output = self.run_receiver(stream.0, budget, cancel)?;
         if !output.status.success() {
             return Err(Status::internal(format!(
                 "btrfs receive exited with {}: {}",
@@ -112,17 +187,279 @@ impl ReceiveRoot {
                 "btrfs receive cancelled before publication",
             ));
         }
-        let received = directory(&self.directory, "instance.ro".as_ref()).map_err(error)?;
-        let rootfs = trusted_paths::open_regular_file(&received, "rootfs.ext4".as_ref())?;
-        pplx_space_sandbox_model::sandbox_storage::validate_rootfs_bytes(
-            rootfs.metadata().map_err(error)?.len(),
-        )
-        .map_err(error)?;
-        btrfs::set_readonly(&received, false).map_err(error)?;
-        nix::fcntl::renameat(&self.directory, "instance.ro", &self.directory, "instance")
-            .map_err(error)?;
-        self.directory.sync_all().map_err(error)
+        self.publish_received_instance()
     }
+
+    /// Receive a btrfs send stream directly from an in-memory chunk channel
+    /// into `btrfs receive` without staging `rootfs.btrfs-send` on disk.
+    ///
+    /// Every command is validated through `ValidatingCommandFilter` (protocol
+    /// v1 magic, allowed opcodes 1..=22, length <= 1 MiB, per-command CRC-32C,
+    /// exact `END`, no trailing data) BEFORE any of its bytes are written to
+    /// `btrfs receive`'s stdin pipe. Partial `instance.ro` is removed on any
+    /// framing, stream, or receiver error before returning.
+    #[cfg(target_os = "linux")]
+    pub(in crate::service) fn receive_streamed(
+        &self,
+        initial_validated: &[u8],
+        mut chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, Status>>,
+        filter: &mut crate::service::btrfs_send_stream::ValidatingCommandFilter,
+        budget: std::time::Duration,
+        cancel: Option<&CancellationToken>,
+        receiver_failed: &CancellationToken,
+    ) -> Result<(), Status> {
+        use std::io::Write;
+
+        use nix::fcntl::OFlag;
+        use nix::unistd::pipe2;
+
+        use crate::service::btrfs_send_stream::FilterError;
+
+        struct CancelOnErrorOrPanic<'a> {
+            token: &'a CancellationToken,
+            armed: bool,
+        }
+        impl<'a> CancelOnErrorOrPanic<'a> {
+            fn new(token: &'a CancellationToken) -> Self {
+                Self { token, armed: true }
+            }
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for CancelOnErrorOrPanic<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.token.cancel();
+                }
+            }
+        }
+
+        let deadline = std::time::Instant::now() + budget;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            receiver_failed.cancel();
+            return Err(Status::cancelled("btrfs receive cancelled before scrub"));
+        }
+        if let Err(err) = self.ensure_fresh_restore_target() {
+            receiver_failed.cancel();
+            return Err(err);
+        }
+        if let Err(err) = remove_at(&self.directory, "instance.ro".as_ref()) {
+            receiver_failed.cancel();
+            return Err(err);
+        }
+        let remaining_budget = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or_else(|| {
+                receiver_failed.cancel();
+                Status::deadline_exceeded("btrfs receive timed out before execution")
+            })?;
+
+        let (pipe_rx, pipe_tx) = pipe2(OFlag::O_CLOEXEC).map_err(|err| {
+            receiver_failed.cancel();
+            error(err)
+        })?;
+        let pipe_rx_file = File::from(pipe_rx);
+        let mut pipe_tx_file = Some(File::from(pipe_tx));
+        let child_cancel = cancel
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+
+        let (feed_outcome, receiver_outcome) = std::thread::scope(|scope| {
+            let child_cancel_ref = &child_cancel;
+            let receiver_handle = scope.spawn(move || {
+                // Signal `receiver_failed` on receiver error, nonzero exit, or
+                // panic. Clean `btrfs receive -e` exit at `END` disarms the
+                // guard so the feeder keeps verifying remaining client input
+                // until clean RPC EOF and never discards trailing bytes or
+                // transport errors.
+                let mut guard = CancelOnErrorOrPanic::new(receiver_failed);
+                let res = self.run_receiver(pipe_rx_file, remaining_budget, Some(child_cancel_ref));
+                if res.as_ref().is_ok_and(|output| output.status.success()) {
+                    guard.disarm();
+                }
+                res
+            });
+
+            let mut feed_err: Option<Status> = None;
+            let mut pipe_broken = false;
+
+            if let Some(writer) = pipe_tx_file.as_mut()
+                && !initial_validated.is_empty()
+                && let Err(io_err) = writer.write_all(initial_validated)
+            {
+                if io_err.kind() == std::io::ErrorKind::BrokenPipe {
+                    pipe_broken = true;
+                } else {
+                    feed_err = Some(error(io_err));
+                }
+            }
+
+            if feed_err.is_none() && !pipe_broken {
+                while let Some(item) = chunks.blocking_recv() {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        feed_err = Some(Status::cancelled("btrfs receive cancelled during stream"));
+                        break;
+                    }
+                    let chunk = match item {
+                        Ok(chunk) => chunk,
+                        Err(status) => {
+                            feed_err = Some(status);
+                            break;
+                        }
+                    };
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let Some(writer) = pipe_tx_file.as_mut() else {
+                        break;
+                    };
+                    enum FeedEmitError {
+                        Io(std::io::Error),
+                        ExtraSubvolume,
+                    }
+                    match filter.feed(&chunk, |validated| {
+                        // Reject any secondary SUBVOL (1) or SNAPSHOT (2)
+                        // command before writing a single byte to `btrfs
+                        // receive`, guaranteeing only the validated initial
+                        // `instance.ro` subvolume can ever be created.
+                        if let Some(&[c0, c1]) = validated.get(4..6)
+                            && matches!(u16::from_le_bytes([c0, c1]), 1 | 2)
+                        {
+                            return Err(FeedEmitError::ExtraSubvolume);
+                        }
+                        writer.write_all(validated).map_err(FeedEmitError::Io)
+                    }) {
+                        Ok(()) => {}
+                        Err(FilterError::Framing(framing_err)) => {
+                            feed_err = Some(Status::invalid_argument(format!(
+                                "invalid btrfs send stream: {framing_err}"
+                            )));
+                            break;
+                        }
+                        Err(FilterError::Emit(FeedEmitError::ExtraSubvolume)) => {
+                            feed_err = Some(Status::invalid_argument(
+                                "invalid btrfs send stream: multiple subvolume commands are not permitted",
+                            ));
+                            break;
+                        }
+                        Err(FilterError::Emit(FeedEmitError::Io(io_err)))
+                            if io_err.kind() == std::io::ErrorKind::BrokenPipe =>
+                        {
+                            pipe_broken = true;
+                            break;
+                        }
+                        Err(FilterError::Emit(FeedEmitError::Io(io_err))) => {
+                            feed_err = Some(error(io_err));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if feed_err.is_none()
+                && !pipe_broken
+                && !receiver_failed.is_cancelled()
+                && let Err(framing_err) = filter.finish()
+            {
+                feed_err = Some(Status::invalid_argument(format!(
+                    "invalid btrfs send stream: {framing_err}"
+                )));
+            }
+
+            // Close stdin pipe before joining receiver so `btrfs receive` sees
+            // EOF on normal completion or exits promptly after child_cancel.
+            drop(pipe_tx_file.take());
+            if feed_err.is_some() {
+                child_cancel.cancel();
+            }
+
+            let receiver_result = receiver_handle
+                .join()
+                .unwrap_or_else(|_| Err(Status::internal("btrfs receive worker panicked")));
+            (feed_err, receiver_result)
+        });
+
+        if let Some(status) = feed_outcome {
+            let _ = remove_at(&self.directory, "instance.ro".as_ref());
+            return Err(status);
+        }
+
+        let output = receiver_outcome.inspect_err(|_| {
+            let _ = remove_at(&self.directory, "instance.ro".as_ref());
+        })?;
+        if !output.status.success() {
+            let _ = remove_at(&self.directory, "instance.ro".as_ref());
+            return Err(Status::internal(format!(
+                "btrfs receive exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            )));
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let _ = remove_at(&self.directory, "instance.ro".as_ref());
+            return Err(Status::cancelled(
+                "btrfs receive cancelled before publication",
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = remove_at(&self.directory, "instance.ro".as_ref());
+            return Err(Status::deadline_exceeded(
+                "btrfs receive timed out before publication",
+            ));
+        }
+        let publish = self.publish_received_instance_noreplace();
+        if publish.is_err() {
+            let _ = remove_at(&self.directory, "instance.ro".as_ref());
+        }
+        publish
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::service) fn receive_streamed(
+        &self,
+        _initial_validated: &[u8],
+        _chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, Status>>,
+        _filter: &mut crate::service::btrfs_send_stream::ValidatingCommandFilter,
+        _budget: std::time::Duration,
+        _cancel: Option<&CancellationToken>,
+        _receiver_failed: &CancellationToken,
+    ) -> Result<(), Status> {
+        Err(error("btrfs receive requires Linux"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_entry_noreplace(
+    directory: &File,
+    sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), Status> {
+    use nix::errno::Errno;
+    use nix::fcntl::{RenameFlags, renameat2};
+
+    match renameat2(
+        directory,
+        "instance.ro",
+        directory,
+        "instance",
+        RenameFlags::RENAME_NOREPLACE,
+    ) {
+        Ok(()) => {}
+        Err(Errno::EEXIST) => {
+            return Err(Status::failed_precondition(
+                "restore scope already contains instance; refusing to overwrite",
+            ));
+        }
+        Err(errno) => return Err(error(std::io::Error::from(errno))),
+    }
+    if let Err(sync_err) = sync_dir(directory) {
+        // `RENAME_NOREPLACE` succeeded above, proving this call created
+        // `instance`; roll back only our own publication so retries are not
+        // blocked by an un-synced orphan.
+        let _ = remove_at(directory, "instance".as_ref());
+        return Err(error(sync_err));
+    }
+    Ok(())
 }
 
 /// The receiver consumes the same private inode that passed validation. An

@@ -35,6 +35,9 @@ pub const SERVICE_NAME: &str = "space-node-manager";
 const CAPTURE_VM_STATE_PATH: &str = "/space.node.v1.NodeManager/CaptureVmState";
 const CAPTURE_VM_STATE_RPC_BUDGET: Duration =
     pplx_space_node_mgr_client::MEMORY_CAPTURE_WAIT_TIMEOUT.saturating_add(Duration::from_secs(30));
+const BTRFS_RECEIVE_STREAM_PATH: &str = "/space.node.v1.NodeManager/BtrfsReceiveStream";
+const BTRFS_RECEIVE_STREAM_RPC_BUDGET: Duration =
+    crate::service::BTRFS_RECEIVE_STREAM_BUDGET.saturating_add(Duration::from_secs(30));
 
 /// Group name that controls who can connect to the node-manager socket.
 const SOCKET_GROUP: &str = group_names::SPACE_NODECLIENTS;
@@ -1076,6 +1079,8 @@ pub async fn run(
                 .layer(pplx_space_grpc_server::MethodTimeoutLayer(|path| {
                     if path == CAPTURE_VM_STATE_PATH {
                         CAPTURE_VM_STATE_RPC_BUDGET
+                    } else if path == BTRFS_RECEIVE_STREAM_PATH {
+                        BTRFS_RECEIVE_STREAM_RPC_BUDGET
                     } else {
                         pplx_space_grpc_server::GRPC_REQUEST_TIMEOUT
                     }

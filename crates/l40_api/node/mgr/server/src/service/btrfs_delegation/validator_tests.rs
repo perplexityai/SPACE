@@ -542,3 +542,84 @@ fn a_receive_uses_the_candidate_the_stream_descends_from() {
     let chosen = choose_stream_parent(passing(), None).unwrap();
     assert_eq!(chosen.digest_dir(), twin.digest_dir());
 }
+
+#[test]
+fn volume_manager_stream_receive_is_restricted_to_restore_staging_scopes() {
+    let scope = InstanceTarget::RestoreScope(pplx_space_snapshot_model::TransferScopeId::new());
+    let canonical = InstanceTarget::Execution(
+        pplx_space_node_mgr_client::execution_fence::ExecutionFence::new(
+            pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
+            None,
+        ),
+    );
+    let volmgr = UdsPeerPrincipal::Service(user_names::SPACE_VOLMGR);
+    let sbxmgr = UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR);
+
+    authorize_stream_receive_target(volmgr, scope).unwrap();
+    let err = authorize_stream_receive_target(volmgr, canonical).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    authorize_stream_receive_target(sbxmgr, scope).unwrap();
+    let err = authorize_stream_receive_target(sbxmgr, canonical).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    let err = authorize_stream_receive_target(UdsPeerPrincipal::Root, canonical).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+#[test]
+fn validate_initial_stream_subvolume_requires_instance_ro_and_single_subvol() {
+    fn build_cmd(cmd: u16, attrs: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for &(attr, val) in attrs {
+            payload.extend_from_slice(&attr.to_le_bytes());
+            payload.extend_from_slice(&u16::try_from(val.len()).unwrap().to_le_bytes());
+            payload.extend_from_slice(val);
+        }
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&cmd.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn with_stream_header(cmds: &[u8]) -> Vec<u8> {
+        let mut out = b"btrfs-stream\0\x01\0\0\0".to_vec();
+        out.extend_from_slice(cmds);
+        out
+    }
+
+    // Valid SNAPSHOT naming `instance.ro` passes.
+    let valid_snap = with_stream_header(&build_cmd(2, &[(15, b"instance.ro"), (19, &[7u8; 16])]));
+    validate_initial_stream_subvolume(&valid_snap).unwrap();
+
+    // Valid SUBVOL naming `instance.ro` passes.
+    let valid_subvol = with_stream_header(&build_cmd(1, &[(15, b"instance.ro")]));
+    validate_initial_stream_subvolume(&valid_subvol).unwrap();
+
+    // Naming `instance` or any other subvolume name is rejected.
+    for bad_name in [&b"instance"[..], &b"fixture"[..], &b""[..], &b"../evil"[..]] {
+        let bad = with_stream_header(&build_cmd(1, &[(15, bad_name)]));
+        let err = validate_initial_stream_subvolume(&bad).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    // Missing path attribute is rejected.
+    let missing_path = with_stream_header(&build_cmd(1, &[(1, &[1u8; 16])]));
+    assert_eq!(
+        validate_initial_stream_subvolume(&missing_path)
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // A second SUBVOL/SNAPSHOT command in the preflight buffer is rejected.
+    let mut double = build_cmd(1, &[(15, b"instance.ro")]);
+    double.extend_from_slice(&build_cmd(1, &[(15, b"evil")]));
+    assert_eq!(
+        validate_initial_stream_subvolume(&with_stream_header(&double))
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+}

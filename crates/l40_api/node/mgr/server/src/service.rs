@@ -787,19 +787,30 @@ impl NodeManagerService {
         Ok(())
     }
 
-    fn authorize_peer<T>(
+    fn authorize_peer_identity<T>(
         &self,
         request: &Request<T>,
         operation: &'static str,
         allowed: &[UdsPeerPrincipal],
-    ) -> Result<(), Status> {
-        self.peer_authorizer
+    ) -> Result<pplx_space_uds_peer_auth::AuthorizedUdsPeer, Status> {
+        let peer = self
+            .peer_authorizer
             .authorize_request(request, operation, allowed)?;
         if self.pool.shutdown_token.is_cancelled() {
             return Err(Status::unavailable(
                 pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
             ));
         }
+        Ok(peer)
+    }
+
+    fn authorize_peer<T>(
+        &self,
+        request: &Request<T>,
+        operation: &'static str,
+        allowed: &[UdsPeerPrincipal],
+    ) -> Result<(), Status> {
+        self.authorize_peer_identity(request, operation, allowed)?;
         Ok(())
     }
 }
@@ -810,6 +821,7 @@ pub(crate) mod artifact_fs;
 mod attempt_disk_gate;
 pub mod btrfs_balance;
 mod btrfs_delegation;
+pub(crate) use btrfs_delegation::BTRFS_RECEIVE_STREAM_BUDGET;
 mod btrfs_send_source;
 use pplx_space_btrfs::send_stream as btrfs_send_stream;
 mod attempt_discard;
