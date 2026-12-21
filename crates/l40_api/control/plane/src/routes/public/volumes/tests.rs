@@ -1061,9 +1061,15 @@ async fn create_volume_keeps_a_forged_owner_key_in_its_own_org(
     Ok(())
 }
 
+/// The handler shows the volume that the store returns, in each mount state,
+/// and has no expiry rule of its own. The store here is a stand-in: at 31
+/// days it returns a row that the real store would not. The real store hides
+/// a volume from 720 hours, so no caller reads an expired one:
+/// `postgres::an_http_read_hides_a_volume_from_720_hours_by_the_database_clock`
+/// here, and `every_verb_expires_a_volume_at_exactly_720_hours` in
+/// `pplx-space-volume-store`.
 #[tokio::test]
-async fn get_volume_exposes_mount_state_and_applies_original_expiry_after_cleanup()
--> TestDbResult<()> {
+async fn get_volume_exposes_mount_state_and_shows_a_stored_volume_at_any_age() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let key = "vol-read";
@@ -1164,7 +1170,7 @@ async fn get_volume_exposes_mount_state_and_applies_original_expiry_after_cleanu
                 json!("mount_failed"),
             ),
         ] {
-            // Bound volumes do not expire, even while the first mount is in flight.
+            // A bound volume reads the same at both ages.
             {
                 let mut volumes = store.volumes.lock().unwrap();
                 let volume = volumes.get_mut(&(org_id, id)).unwrap();
@@ -1184,17 +1190,14 @@ async fn get_volume_exposes_mount_state_and_applies_original_expiry_after_cleanu
                 latest_operation_id: Some(operation),
             };
         }
+        // Available again after cleanup, the volume keeps its last operation.
+        // This store returns the row at both ages, so the handler shows it.
         let (status, _, actual) = read().await;
-        if age == 29 {
-            let mut cleaned = created.clone();
-            cleaned["created_at"] = expected["created_at"].clone();
-            cleaned["latest_operation_id"] = json!(operation);
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(actual, cleaned);
-        } else {
-            assert_eq!(status, StatusCode::NOT_FOUND);
-            assert_eq!(actual["code"], "not_found");
-        }
+        let mut cleaned = created.clone();
+        cleaned["created_at"] = expected["created_at"].clone();
+        cleaned["latest_operation_id"] = json!(operation);
+        assert_eq!(status, StatusCode::OK, "{age} days");
+        assert_eq!(actual, cleaned);
         assert_eq!(
             store.volumes.lock().unwrap()[&(org_id, id)]
                 .record
@@ -1289,8 +1292,7 @@ async fn unsupported_volume_methods_reject_before_owner_lookup() -> TestDbResult
 }
 
 #[tokio::test]
-async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_routes()
--> TestDbResult<()> {
+async fn get_volume_hides_foreign_and_missing_resources_and_unmounted_routes() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
     let other = OrgId::from_uuid(Uuid::from_u128(2));
@@ -1386,17 +1388,6 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
         }
     }
     assert_eq!(store.get_calls.load(Ordering::SeqCst), before);
-    {
-        let mut volumes = store.volumes.lock().unwrap();
-        let volume = volumes.get_mut(&(org, id)).unwrap();
-        let now = OffsetDateTime::now_utc();
-        volume.record.created_at = now - time::Duration::days(30);
-        assert!(!volume.expired_at(now - time::Duration::nanoseconds(1)));
-        assert!(volume.expired_at(now));
-    }
-    let (status, _, body) = send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body, missing);
     Ok(())
 }
 

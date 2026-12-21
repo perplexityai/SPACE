@@ -138,17 +138,6 @@ pub struct StoredVolume {
     pub state: VolumeState,
 }
 
-impl StoredVolume {
-    /// Binding keeps a volume visible but does not restart its 30 days
-    /// from creation. After cleanup, GET shows the last operation only
-    /// until that deadline; at or beyond it GET immediately returns 404.
-    /// This visibility check does not delete the record.
-    pub fn expired_at(&self, now: OffsetDateTime) -> bool {
-        matches!(self.state, VolumeState::Available { .. })
-            && now - self.record.created_at >= time::Duration::days(30)
-    }
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum VolumeStatus {
@@ -281,6 +270,9 @@ pub trait VolumeStore: Send + Sync {
     /// changes the body of a replay.
     fn create_volume(&self, input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_>;
 
+    /// The volume `volume_id` of `org_id`, or `None`. Expiry is the store's
+    /// rule alone: a store returns no expired volume, and the handler shows
+    /// what it returns without a clock of its own.
     fn get_volume(
         &self,
         org_id: OrgId,
@@ -321,7 +313,6 @@ pub(super) async fn authorize_volume(
         .filter(|volume| {
             volume.record.org_id == org_id
                 && volume.record.id == id
-                && !volume.expired_at(OffsetDateTime::now_utc())
                 && match (&volume.record.owner, owner) {
                     (VolumeOwner::Local, None) => true,
                     (VolumeOwner::FederatedIdentity(stored), Some(owner)) => {

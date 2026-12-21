@@ -847,6 +847,55 @@ async fn a_read_of_a_local_user_in_a_federated_organization_is_a_local_owner() -
     Ok(())
 }
 
+/// A read over HTTP on the real store: the store hides a volume from 720
+/// hours by the database clock, and the handler adds no rule. One minute
+/// short of 720 hours the volume reads 200. At exactly 720 hours it reads the
+/// 404 of an unknown id, while its row is still in the table. The exact
+/// second is the store's test, `every_verb_expires_a_volume_at_exactly_720_hours`
+/// in `pplx-space-volume-store`: one transaction there seeds and reads, which
+/// a read over HTTP cannot do.
+#[tokio::test]
+async fn an_http_read_hides_a_volume_from_720_hours_by_the_database_clock() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "age-key", false).await?;
+    let store = TestStore::new(StoreKind::Postgres, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some("age-key"), "age-1", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let rid = [("x-request-id", "req-volume-age")];
+    let read = async |id: PublicVolumeId| {
+        let path = format!("/v1/volumes/{id}");
+        let (status, _, body) =
+            send(&app, Method::GET, &path, Some("age-key"), None, &rid, None).await;
+        (status, body)
+    };
+    let missing = read(PublicVolumeId::new()).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    // Give the row an age of 720 hours less `short_by`, by the database clock.
+    let age = async |short_by: &str| {
+        sqlx::query(sql!(
+            "UPDATE volumes SET created_at = now() - INTERVAL '720 hours' + $1::INTERVAL"
+        ))
+        .bind(short_by)
+        .execute(&db.pool)
+        .await
+    };
+
+    assert_eq!(age("1 minute").await?.rows_affected(), 1);
+    let (status, body) = read(id).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = created.clone();
+    expected["created_at"] = body["created_at"].clone();
+    assert_eq!(body, expected);
+    assert_ne!(body["created_at"], created["created_at"]);
+
+    assert_eq!(age("0 seconds").await?.rows_affected(), 1);
+    assert_eq!(read(id).await, missing);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}
+
 /// The service does not use the Postgres store yet: the state it builds for
 /// production has no volume store, so the route stays absent.
 #[tokio::test]
