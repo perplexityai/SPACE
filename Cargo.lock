@@ -7090,6 +7090,16 @@ name = "pplx-space-lru-reaper"
 version = "0.8.2"
 
 [[package]]
+name = "pplx-space-lsmt-file"
+version = "0.8.2"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-lsmt-index"
 version = "0.8.2"
 dependencies = [
