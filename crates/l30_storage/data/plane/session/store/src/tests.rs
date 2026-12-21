@@ -730,6 +730,56 @@ async fn sweep_keeps_a_closed_command_session_until_it_expires() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn sweep_respects_limit_across_expired_and_ended_branches() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = insert_suspended_sandbox(
+        pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+    )
+    .await?;
+    // Two expired rows + two revoked (non-expired) rows = 4 eligible rows.
+    let rows = [
+        ("proc_00000000-0000-7000-8000-000000000021", "open", true),
+        ("proc_00000000-0000-7000-8000-000000000022", "open", true),
+        ("proc_00000000-0000-7000-8000-000000000023", "revoked", false),
+        ("proc_00000000-0000-7000-8000-000000000024", "revoked", false),
+    ];
+    for (session_id, state, expired) in rows {
+        sqlx::query(sql!(
+            "INSERT INTO data_plane_sessions (
+                 session_id, org_id, sandbox_id, kind, state, expires_at, updated_at,
+                 backend_process_id
+             )
+             SELECT $1, org_id, id, 'process', $2,
+                    NOW() + CASE WHEN $3 THEN INTERVAL '-2 hours' ELSE INTERVAL '20 hours' END,
+                    NOW() - INTERVAL '2 hours',
+                    $1
+               FROM sandboxes
+              WHERE id = $4"
+        ))
+        .bind(session_id)
+        .bind(state)
+        .bind(expired)
+        .bind(sandbox_id)
+        .execute(pool)
+        .await?;
+    }
+
+    // Limit 3 takes both expired rows plus 1 ended row, leaving 1 ended row.
+    let first = delete_ended_sessions(pool, 3600, 3).await?;
+    assert_eq!(first, 3);
+    assert_eq!(remaining_sessions(pool).await?.len(), 1);
+
+    // Second sweep drains the remaining ended row.
+    let second = delete_ended_sessions(pool, 3600, 3).await?;
+    assert_eq!(second, 1);
+    assert_eq!(remaining_sessions(pool).await?, Vec::<String>::new());
+    Ok(())
+}
+
 async fn remaining_sessions(pool: &sqlx::PgPool) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(sql!(
         "SELECT session_id FROM data_plane_sessions ORDER BY session_id"
