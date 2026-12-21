@@ -666,7 +666,14 @@ fn guest_mib(limit_mib: u64, scale: Option<u64>) -> Option<u32> {
     .filter(|n| *n > 0)
 }
 
-pub fn applied_resources(path: &Path, recorded_guest_mib: Option<u64>) -> AppliedResources {
+/// The guest allocation and its corresponding host ceiling, including headroom.
+#[derive(Clone, Copy)]
+pub struct MemoryAllocation {
+    pub guest_mib: u32,
+    pub cgroup_mib: u64,
+}
+
+pub fn applied_resources(path: &Path, allocation: Option<MemoryAllocation>) -> AppliedResources {
     let vcpu = fs::read_to_string(path.join("cpu.max"))
         .ok()
         .and_then(|v| parse_cpu_budget(v.trim()).ok())
@@ -675,11 +682,8 @@ pub fn applied_resources(path: &Path, recorded_guest_mib: Option<u64>) -> Applie
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|bytes| bytes.is_multiple_of(MIB_BYTES))
-        // A larger limit could be scaled overhead or a live resize. Without
-        // the write-time policy we cannot distinguish them from memory.max.
-        .and_then(|bytes| (bytes / MIB_BYTES).checked_sub(DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB))
-        .filter(|guest| Some(*guest) == recorded_guest_mib)
-        .and_then(|guest| u32::try_from(guest).ok());
+        .and_then(|bytes| allocation.filter(|a| a.cgroup_mib == bytes / MIB_BYTES))
+        .map(|a| a.guest_mib);
     AppliedResources { vcpu, memory_mib }
 }
 

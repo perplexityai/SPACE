@@ -113,6 +113,11 @@ context. Keep event names domain-level: prefer `pause_requested` or
   local artifact ID, metadata SHA, storage URI presence, restore codec, and
   rootfs/kernel versions. Do not include the exact storage URI because endpoint
   query parameters can contain credentials.
+- On activation events, require `applied_limits = true` before interpreting
+  `effective_vcpu` as live CPU quota or `effective_memory_mib` as capped guest
+  memory excluding host overhead. Older events can report guest topology
+  under the same field names. The marker covers only present dimensions;
+  missing values are unknown, not zero or the requested size.
 - For runtime and guest readiness events, include boot type, runtime PID,
   guest CID/IP/gateway, network slot, readiness elapsed time, guest uptime,
   guest `spaced_version`, and timeout/error details when available. For

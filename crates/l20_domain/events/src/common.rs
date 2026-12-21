@@ -84,6 +84,7 @@ macro_rules! sandbox_event {
             vcpu = detail_str(&$details.vcpu),
             memory_mib = detail_str(&$details.memory_mib),
             disk_mib = detail_str(&$details.disk_mib),
+            applied_limits = detail_bool($details.applied_limits),
             effective_vcpu = detail_str(&$details.effective_vcpu),
             effective_memory_mib = detail_str(&$details.effective_memory_mib),
             shape_source = detail_str(&$details.shape_source),

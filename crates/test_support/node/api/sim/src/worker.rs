@@ -598,7 +598,7 @@ impl WorkerApi for SimWorkerApiService {
             log_path: String::new(),
             vsock_uds_path: String::new(),
             route_identity: Some(route_identity),
-            effective_shape: None,
+            effective_shape: self.state.activation_shape.get().cloned(),
         }))
     }
 
@@ -1121,7 +1121,7 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::SpacedWaitReadyResponse {
-            effective_shape: None,
+            effective_shape: self.state.activation_shape.get().cloned(),
             guest_uptime: None,
         }))
     }

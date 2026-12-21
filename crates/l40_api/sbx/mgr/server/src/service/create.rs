@@ -1552,11 +1552,17 @@ impl SandboxManagerService {
                 route_identity_provenance,
             },
         )?;
-        let applied = super::tail_support::live_shape(id, None);
         // A legacy snapshot without memory evidence gets the node ceiling,
         // which is not evidence of its guest allocation.
-        let effective_shape =
-            super::tail_support::effective_shape(applied.and_then(|s| s.vcpu), snapshot_memory_mib);
+        let effective_shape = super::tail_support::live_shape(
+            id,
+            snapshot_memory_mib.map(|guest_mib| {
+                pplx_space_node_runtime_core::cgroup::MemoryAllocation {
+                    guest_mib,
+                    cgroup_mib: cgroup_memory_mib,
+                }
+            }),
+        );
         drop(activation_fence);
         drop(activation_lock_owner);
         emit_runtime_activated_event(RuntimeActivatedEvent {
@@ -1574,7 +1580,7 @@ impl SandboxManagerService {
             vcpu: cpu_budget.map(|count| count.get().get()),
             memory_mib: u32::try_from(cgroup_memory_mib).unwrap_or(u32::MAX),
             guest_vcpu: effective_shape.and_then(|s| s.vcpu),
-            guest_memory_mib: snapshot_memory_mib,
+            guest_memory_mib: effective_shape.and_then(|s| s.memory_mib),
             has_netns_path,
             execution: &resolved_execution_metadata,
             execution_generation: execution_generation.map(|value| value.get()),

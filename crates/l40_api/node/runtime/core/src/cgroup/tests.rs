@@ -337,7 +337,15 @@ fn resize_records_only_landed_limits_at_the_write_boundary() {
     let memory = path.join("memory.max");
     fs::write(path.join("cpu.max"), "400000 100000").unwrap();
     fs::write(&memory, (1152 * MIB_BYTES).to_string()).unwrap();
-    let read = || applied_resources(path, Some(1024));
+    let read = || {
+        applied_resources(
+            path,
+            Some(MemoryAllocation {
+                guest_mib: 1024,
+                cgroup_mib: 1152,
+            }),
+        )
+    };
     let initial = read();
     assert_eq!(
         initial,
@@ -419,7 +427,18 @@ fn resize_records_only_landed_limits_at_the_write_boundary() {
             AppliedLimit::GuestMemoryMib(expected)
         );
     }
-    assert_eq!(applied_resources(path, Some(2048)).memory_mib, None);
+    let observed = |cgroup_mib| {
+        applied_resources(
+            path,
+            Some(MemoryAllocation {
+                guest_mib: 2048,
+                cgroup_mib,
+            }),
+        )
+        .memory_mib
+    };
+    assert_eq!(observed(2176), None);
+    assert_eq!(observed(2184), Some(2048));
 }
 
 /// A live memory update raises a VM's `memory.max` or writes the same limit

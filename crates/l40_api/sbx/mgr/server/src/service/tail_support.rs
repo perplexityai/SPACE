@@ -1,5 +1,6 @@
 use super::*;
 pub(super) use crate::sidecar::sidecar_alive;
+use pplx_space_node_runtime_core::cgroup::{DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB, MemoryAllocation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeArtifactReadError {
@@ -65,13 +66,21 @@ pub(super) fn recorded_effective_shape(sandbox_id: &str) -> Option<SandboxEffect
     // Legacy restores with no guest memory evidence use the host ceiling.
     // Metadata proves the limit was guest-derived, but its launch value may
     // have been superseded by a live update.
-    let known_guest = sandbox_guest_memory(sandbox_id).map(|m| m.as_mib_floor());
-    live_shape(sandbox_id, known_guest)
+    // Without the launch policy, a larger ceiling could be scaled overhead
+    // or a later resize. Only accept the unambiguous fixed-headroom match.
+    let allocation = sandbox_guest_memory(sandbox_id).and_then(|m| {
+        let guest_mib = u32::try_from(m.as_mib_floor()).ok()?;
+        Some(MemoryAllocation {
+            guest_mib,
+            cgroup_mib: u64::from(guest_mib) + DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
+        })
+    });
+    live_shape(sandbox_id, allocation)
 }
 
 pub(super) fn live_shape(
     sandbox_id: &str,
-    known_guest: Option<u64>,
+    allocation: Option<MemoryAllocation>,
 ) -> Option<SandboxEffectiveShape> {
     let mounted = std::path::Path::new(crate::watchdog::SANDBOX_CGROUP_PARENT);
     let parent = if mounted.is_dir() {
@@ -79,17 +88,17 @@ pub(super) fn live_shape(
     } else {
         std::path::Path::new(pplx_space_node_runtime_core::cgroup_paths::CGROUP_BASE)
     };
-    recorded_effective_shape_in(parent, sandbox_id, known_guest)
+    recorded_effective_shape_in(parent, sandbox_id, allocation)
 }
 
 pub(super) fn recorded_effective_shape_in(
     parent: &std::path::Path,
     sandbox_id: &str,
-    known_guest: Option<u64>,
+    allocation: Option<MemoryAllocation>,
 ) -> Option<SandboxEffectiveShape> {
     let path =
         pplx_space_node_runtime_core::cgroup_paths::jailer_cgroup_path_in(parent, sandbox_id);
-    let live = pplx_space_node_runtime_core::cgroup::applied_resources(&path, known_guest);
+    let live = pplx_space_node_runtime_core::cgroup::applied_resources(&path, allocation);
     effective_shape(live.vcpu, live.memory_mib)
 }
 

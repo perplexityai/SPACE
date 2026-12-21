@@ -69,7 +69,9 @@ pub struct SandboxEventDetails {
     pub vcpu: Option<String>,
     pub memory_mib: Option<String>,
     pub disk_mib: Option<String>,
-    /// The vCPU count the node gave the guest, beside the requested `vcpu`.
+    /// True only for observed limits, not legacy guest topology.
+    pub applied_limits: Option<bool>,
+    /// The live CPU quota in vCPUs, beside the requested `vcpu`.
     pub effective_vcpu: Option<String>,
     /// The guest memory the node gave the VM. Differs from `memory_mib`, which
     /// is the requested shape on API events and the VM cgroup limit on
@@ -219,8 +221,6 @@ impl SandboxEventDetails {
         vcpu,
         memory_mib,
         disk_mib,
-        effective_vcpu,
-        effective_memory_mib,
         guest_cid,
         guest_ip,
         guest_gateway,
@@ -342,15 +342,12 @@ impl SandboxEventDetails {
         self
     }
 
-    /// Records the guest shape a node reported provisioning; an unknown
-    /// dimension stays absent.
+    /// Only pass locally observed limits or a verified node receipt.
+    /// Never infer missing dimensions from the request or guest topology.
     pub fn effective_shape(mut self, vcpu: Option<u32>, memory_mib: Option<u32>) -> Self {
-        if let Some(vcpu) = vcpu {
-            self.effective_vcpu = Some(vcpu.to_string());
-        }
-        if let Some(memory_mib) = memory_mib {
-            self.effective_memory_mib = Some(memory_mib.to_string());
-        }
+        self.effective_vcpu = vcpu.map(|v| v.to_string());
+        self.effective_memory_mib = memory_mib.map(|v| v.to_string());
+        self.applied_limits = (vcpu.is_some() || memory_mib.is_some()).then_some(true);
         self
     }
 

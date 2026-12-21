@@ -108,7 +108,16 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     let id = SandboxId::new().to_string();
     let path = root.path().join(&id);
     std::fs::create_dir(&path).unwrap();
-    let read = || recorded_effective_shape_in(root.path(), &id, Some(3968));
+    let read = || {
+        recorded_effective_shape_in(
+            root.path(),
+            &id,
+            Some(MemoryAllocation {
+                guest_mib: 3968,
+                cgroup_mib: 4096,
+            }),
+        )
+    };
     assert_eq!(read(), None);
     std::fs::write(path.join("memory.max"), (4096_u64 << 20).to_string()).unwrap();
     std::fs::write(path.join("cpu.max"), "100000 100000\n").unwrap();
@@ -121,6 +130,11 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     assert_eq!(read(), effective_shape(Some(4), Some(3968)));
     std::fs::write(path.join("cpu.max"), "max 100000").unwrap();
     assert_eq!(read(), effective_shape(None, Some(3968)));
+    std::fs::write(path.join("cpu.max"), "200000 100000").unwrap();
+    std::fs::write(path.join("memory.max"), (2048_u64 << 20).to_string()).unwrap();
+    assert_eq!(read(), effective_shape(Some(2), None));
+    std::fs::remove_file(path.join("memory.max")).unwrap();
+    assert_eq!(read(), effective_shape(Some(2), None));
 }
 
 /// Later lookups read the shape back from `metadata.json`, so a restore under
