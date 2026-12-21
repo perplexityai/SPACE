@@ -1,0 +1,163 @@
+//! Build admission: whether `StartBuild` may enqueue new work.
+//!
+//! Two independent reasons close admission. Process shutdown (SIGTERM) is
+//! one-way and also stops queue pickup in [`crate::run`]. The operator drain
+//! used for builder replacement only closes admission: jobs already accepted
+//! keep running, so the node's queue empties on its own while status reads
+//! keep answering. The operator drain is persisted as a marker file beside the
+//! job store, so a restarted build-manager on a draining node stays draining.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+
+/// Suffix appended to the build-manager database path to name the operator
+/// drain marker (for example `build-manager.db.draining`).
+pub const DRAIN_MARKER_SUFFIX: &str = ".draining";
+
+/// Where the operator drain marker for the job store at `db_path` lives.
+pub fn drain_marker_path(db_path: &Path) -> PathBuf {
+    let mut path = db_path.as_os_str().to_owned();
+    path.push(DRAIN_MARKER_SUFFIX);
+    PathBuf::from(path)
+}
+
+/// Why an operator drain change was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SetDrainingError {
+    /// Shutdown already closed admission for good.
+    #[error("build-manager is shutting down; admission cannot be reopened")]
+    ShuttingDown,
+    /// The marker could not be written or removed. Admission stays closed.
+    #[error("persist build-manager drain marker {path}: {source}")]
+    Persist {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AdmissionState {
+    pub(crate) operator_draining: bool,
+    pub(crate) shutting_down: bool,
+}
+
+impl AdmissionState {
+    pub(crate) fn closed(self) -> bool {
+        self.operator_draining || self.shutting_down
+    }
+}
+
+/// The admission gate. `StartBuild` holds a read guard from its check
+/// through its enqueue, and every change takes the write lock, so once a
+/// change that closes admission returns no submission that saw it open can
+/// still be enqueued.
+pub(crate) struct Admission {
+    state: RwLock<AdmissionState>,
+    marker: Option<PathBuf>,
+}
+
+impl Admission {
+    /// An unpersisted gate, open until closed.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self {
+            state: RwLock::new(AdmissionState::default()),
+            marker: None,
+        }
+    }
+
+    /// A gate persisted at `marker`; starts closed when the marker exists.
+    pub(crate) fn persisted(marker: PathBuf) -> io::Result<Self> {
+        let operator_draining = marker.try_exists()?;
+        if operator_draining {
+            tracing::warn!(
+                marker = %marker.display(),
+                "build-manager starting in operator drain; new builds are refused"
+            );
+        }
+        Ok(Self {
+            state: RwLock::new(AdmissionState {
+                operator_draining,
+                shutting_down: false,
+            }),
+            marker: Some(marker),
+        })
+    }
+
+    pub(crate) fn state(&self) -> AdmissionState {
+        *self.read_gate()
+    }
+
+    pub(crate) fn read_gate(&self) -> RwLockReadGuard<'_, AdmissionState> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shutting_down = true;
+    }
+
+    /// Closing takes effect in memory before the marker is written, and
+    /// reopening removes the marker before it takes effect, so a persistence
+    /// failure always leaves admission closed.
+    pub(crate) fn set_operator_draining(&self, draining: bool) -> Result<(), SetDrainingError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if draining {
+            state.operator_draining = true;
+            self.persist(true)
+        } else {
+            if state.shutting_down {
+                return Err(SetDrainingError::ShuttingDown);
+            }
+            self.persist(false)?;
+            state.operator_draining = false;
+            Ok(())
+        }
+    }
+
+    fn persist(&self, draining: bool) -> Result<(), SetDrainingError> {
+        let Some(marker) = &self.marker else {
+            return Ok(());
+        };
+        let result = if draining {
+            write_marker(marker)
+        } else {
+            remove_marker(marker)
+        };
+        result.map_err(|source| SetDrainingError::Persist {
+            path: marker.clone(),
+            source,
+        })
+    }
+}
+
+fn write_marker(marker: &Path) -> io::Result<()> {
+    let file = std::fs::File::create(marker)?;
+    file.sync_all()?;
+    sync_parent(marker)
+}
+
+fn remove_marker(marker: &Path) -> io::Result<()> {
+    match std::fs::remove_file(marker) {
+        Ok(()) => sync_parent(marker),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => std::fs::File::open(parent)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -310,3 +310,52 @@ fn count_other_active_builds_excludes_self_and_terminal_rows() {
         0
     );
 }
+
+#[test]
+fn queue_counts_split_pending_and_running_build_jobs_only() {
+    let conn = test_db();
+    assert_eq!(
+        build_job_queue_counts(&conn).unwrap(),
+        BuildJobQueueCounts::default()
+    );
+    insert_build_job(
+        &conn,
+        "019d84bd-280d-7331-99c6-000000000011",
+        "a",
+        "pending",
+    );
+    insert_build_job(
+        &conn,
+        "019d84bd-280d-7331-99c6-000000000012",
+        "a",
+        "pending",
+    );
+    insert_build_job(
+        &conn,
+        "019d84bd-280d-7331-99c6-000000000013",
+        "b",
+        "running",
+    );
+    insert_build_job(
+        &conn,
+        "019d84bd-280d-7331-99c6-000000000014",
+        "b",
+        "completed",
+    );
+    insert_build_job(&conn, "019d84bd-280d-7331-99c6-000000000015", "c", "failed");
+    conn.0
+        .execute(
+            "INSERT INTO jobs (job_id, kind, payload, subject_id, status)
+             VALUES ('019d84bd-280d-7331-99c6-000000000016', 'other_kind', '{}', 'd', 'running')",
+            [],
+        )
+        .unwrap();
+
+    assert_eq!(
+        build_job_queue_counts(&conn).unwrap(),
+        BuildJobQueueCounts {
+            pending: 2,
+            running: 1,
+        }
+    );
+}

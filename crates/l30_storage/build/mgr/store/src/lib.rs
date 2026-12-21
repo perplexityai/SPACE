@@ -267,6 +267,37 @@ pub fn count_active_build_jobs(conn: &Connection) -> Result<usize, Error> {
     .map_err(Error::from)
 }
 
+/// Pending and running build jobs, read together in one statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BuildJobQueueCounts {
+    /// Accepted jobs no worker has claimed yet.
+    pub pending: usize,
+    /// Claimed jobs still running, whichever process holds the lease.
+    pub running: usize,
+}
+
+/// Pending and running build-job counts from a single read, so a drain check
+/// never pairs a pending count with a running count from a different moment.
+pub fn build_job_queue_counts(conn: &Connection) -> Result<BuildJobQueueCounts, Error> {
+    let conn = &conn.0;
+    conn.query_row(
+        sql!(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0)
+             FROM jobs
+             WHERE kind = ?1"
+        ),
+        params![BUILD_JOB_KIND],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .map(|(pending, running)| BuildJobQueueCounts {
+        pending: sqlite_count_to_usize(pending),
+        running: sqlite_count_to_usize(running),
+    })
+    .map_err(Error::from)
+}
+
 /// Number of running build jobs leased to `lease_owner`.
 pub fn count_running_build_jobs_by_lease_owner(
     conn: &Connection,

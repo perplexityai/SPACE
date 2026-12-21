@@ -325,6 +325,26 @@ pub fn authorize_template_build<T>(
     }
 }
 
+/// Builder lifecycle changes (drain and undrain) change admission for every
+/// caller, so they need the deployment's full authority: unconditional system
+/// and tenant publication. Grant-bound or partial callers are refused.
+pub fn authorize_build_manager_lifecycle<T>(request: &Request<T>) -> Result<(), Status> {
+    if request
+        .extensions()
+        .get::<BuildAuthenticatedCaller>()
+        .is_some_and(|caller| {
+            caller.system == SystemTemplateAuthority::Unconditional
+                && caller.tenant == TenantTemplateAuthority::Unconditional
+        })
+    {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "changing build-manager drain requires trusted deployment authority",
+        ))
+    }
+}
+
 /// Only an independently authorized system publisher may delegate publication
 /// to a build. A dual-authority publisher cannot mint its own authorization.
 pub fn authorize_system_publication_grant<T>(request: &Request<T>) -> Result<(), Status> {

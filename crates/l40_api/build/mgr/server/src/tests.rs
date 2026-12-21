@@ -52,6 +52,7 @@ impl BuildManagerDaemonService {
             max_concurrent_builds,
             backend,
             blob::BlobStore::local(),
+            Admission::in_memory(),
         ))
     }
 
@@ -62,11 +63,14 @@ impl BuildManagerDaemonService {
     ) -> Result<Self, NewServiceError> {
         let conn = database::open(Path::new(db_path)).map_err(NewServiceError::OpenDb)?;
         initialize_schema(conn.raw());
+        let admission = Admission::persisted(drain_marker_path(Path::new(db_path)))
+            .map_err(NewServiceError::ReadDrainMarker)?;
         Ok(Self::from_backend(
             SharedConnection::new(conn),
             max_concurrent_builds,
             backend,
             blob::BlobStore::local(),
+            admission,
         ))
     }
 }
@@ -319,6 +323,7 @@ async fn stalled_empty_data_marker_does_not_start_blob_upload() -> TestResult {
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
+        Admission::in_memory(),
     );
     let waiting_for_more_data = Arc::new(tokio::sync::Notify::new());
     let stream_wait = Arc::clone(&waiting_for_more_data);
@@ -356,6 +361,7 @@ async fn interrupted_explicit_blob_upload_is_not_published() -> TestResult {
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
+        Admission::in_memory(),
     );
     let stream = iter([Ok(UploadBlobChunk {
         data: b"partial upload".to_vec(),
@@ -378,6 +384,7 @@ async fn committed_blob_upload_is_published() -> TestResult {
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
+        Admission::in_memory(),
     );
     let chunks = [
         UploadBlobChunk {
@@ -408,6 +415,7 @@ async fn unspecified_blob_upload_phase_is_rejected() -> TestResult {
         1,
         Arc::new(MockBuildBackend::default()),
         blob::BlobStore::local_in(blob_dir.clone()),
+        Admission::in_memory(),
     );
     let chunks = [
         UploadBlobChunk {
@@ -1559,5 +1567,238 @@ async fn selected_build_survives_queue_and_old_wire_readers_reject_before_enqueu
     ambiguous["schema"] = serde_json::json!("environment_v2");
     unknown.payload = serde_json::to_string(&ambiguous)?;
     jobs::decode_payload(&unknown).unwrap_err();
+    Ok(())
+}
+
+async fn wait_for_drain_status(
+    service: &BuildManagerDaemonService,
+    expected: impl Fn(&DrainStatus) -> bool,
+) -> Result<DrainStatus, Box<dyn std::error::Error + Send + Sync>> {
+    let mut status = service.drain_status()?;
+    for _ in 0..200 {
+        if expected(&status) {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        status = service.drain_status()?;
+    }
+    Err(format!("drain status never matched; last {status:?}").into())
+}
+
+fn build_job_count(service: &BuildManagerDaemonService) -> i64 {
+    let conn = service.db.lock().unwrap();
+    conn.raw()
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE kind = ?1",
+            params![BUILD_JOB_KIND],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn operator_drain_refuses_new_builds_and_finishes_the_accepted_queue() -> TestResult {
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service = BuildManagerDaemonService::with_backend(1, backend.clone())?;
+    let queue_token = CancellationToken::new();
+    let queue_driver = tokio::spawn(service.clone().run_queue_driver(queue_token.clone()));
+
+    let running = service
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "seed",
+            vec![],
+        )))
+        .await?
+        .into_inner();
+    backend.wait_started().await;
+    // One build slot: the second accepted build waits in the queue.
+    let queued = service
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "code-runtime",
+            vec![],
+        )))
+        .await?
+        .into_inner();
+
+    service.set_operator_draining(true)?;
+    let error = service
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "late",
+            vec![],
+        )))
+        .await
+        .expect_err("a draining builder refuses new builds");
+    assert!(pplx_space_build_mgr_client::is_build_manager_draining_status(&error));
+    assert_eq!(
+        build_job_count(&service),
+        2,
+        "the refused build is not enqueued"
+    );
+
+    let status = service.drain_status()?;
+    assert_eq!(
+        status,
+        DrainStatus {
+            draining: true,
+            pending_jobs: 1,
+            running_jobs: 1,
+            drained: false,
+            shutting_down: false,
+        }
+    );
+
+    // Status reads keep answering for accepted work while draining.
+    let in_flight = service
+        .get_build_status(Request::new(GetBuildStatusRequest {
+            job_id: queued.job_id.clone(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(BuildState::try_from(in_flight.state)?, BuildState::Running);
+
+    backend.release();
+    let drained = wait_for_drain_status(&service, |status| status.drained).await?;
+    assert_eq!((drained.pending_jobs, drained.running_jobs), (0, 0));
+    assert!(drained.draining);
+    for job_id in [&running.job_id, &queued.job_id] {
+        let status = wait_for_terminal_status(&service, job_id).await?;
+        assert_eq!(BuildState::try_from(status.state)?, BuildState::Succeeded);
+    }
+    assert_eq!(backend.started_count(), 2);
+
+    queue_token.cancel();
+    queue_driver.await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn undrain_reopens_admission_and_idle_open_builder_is_not_drained() -> TestResult {
+    let backend = MockBuildBackend::with_build_result(Ok(BuildOutcome {
+        content_hash: Some(
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        ),
+        environment: None,
+    }));
+    let service = BuildManagerDaemonService::with_backend(1, backend)?;
+    assert_eq!(service.drain_status()?, DrainStatus::default());
+
+    service.set_operator_draining(true)?;
+    service.set_operator_draining(true)?;
+    assert!(service.drain_status()?.drained);
+
+    service.set_operator_draining(false)?;
+    service.set_operator_draining(false)?;
+    assert_eq!(service.drain_status()?, DrainStatus::default());
+    let response = service
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "seed",
+            vec![],
+        )))
+        .await?
+        .into_inner();
+    let status = wait_for_terminal_status(&service, &response.job_id).await?;
+    assert_eq!(BuildState::try_from(status.state)?, BuildState::Succeeded);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn operator_drain_survives_a_restart_on_the_same_job_store() -> TestResult {
+    let tempdir = tempfile::tempdir()?;
+    let db_path = tempdir.path().join("build-manager.db");
+    let db_path = db_path.to_string_lossy();
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service =
+        BuildManagerDaemonService::with_backend_and_db_path(&db_path, 1, backend.clone())?;
+    service.set_operator_draining(true)?;
+    drop(service);
+
+    let restarted =
+        BuildManagerDaemonService::with_backend_and_db_path(&db_path, 1, backend.clone())?;
+    let error = restarted
+        .start_build(authorized_request(start_build_request(
+            Some(test_recipe()),
+            "seed",
+            vec![],
+        )))
+        .await
+        .expect_err("a restarted draining builder still refuses new builds");
+    assert!(pplx_space_build_mgr_client::is_build_manager_draining_status(&error));
+    assert!(restarted.drain_status()?.drained);
+
+    restarted.set_operator_draining(false)?;
+    let reopened =
+        BuildManagerDaemonService::with_backend_and_db_path(&db_path, 1, backend.clone())?;
+    assert!(!reopened.drain_status()?.draining);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn drain_rpcs_require_authority_and_shutdown_cannot_be_undrained() -> TestResult {
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service = BuildManagerDaemonService::with_backend(1, backend)?;
+
+    let error = BuildManager::set_draining(
+        &service,
+        Request::new(SetDrainingRequest { draining: true }),
+    )
+    .await
+    .expect_err("unauthenticated callers cannot drain");
+    assert_eq!(error.code(), Code::PermissionDenied);
+    let error = service
+        .get_drain_status(Request::new(GetDrainStatusRequest {}))
+        .await
+        .expect_err("unauthenticated callers cannot read drain status");
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert!(!service.drain_status()?.draining);
+
+    let drained = BuildManager::set_draining(
+        &service,
+        authorized_request(SetDrainingRequest { draining: true }),
+    )
+    .await?
+    .into_inner();
+    assert!(drained.draining && drained.drained);
+    let read = service
+        .get_drain_status(authorized_request(GetDrainStatusRequest {}))
+        .await?
+        .into_inner();
+    assert_eq!(read, drained);
+
+    service.start_draining();
+    let error = BuildManager::set_draining(
+        &service,
+        authorized_request(SetDrainingRequest { draining: false }),
+    )
+    .await
+    .expect_err("shutdown admission cannot be reopened");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let status = service.drain_status()?;
+    assert!(status.draining && status.shutting_down);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unreadable_job_store_is_a_drain_status_error_not_zero() -> TestResult {
+    let backend = Arc::new(BlockingBuildBackend::default());
+    let service = BuildManagerDaemonService::with_backend(1, backend)?;
+    service.set_operator_draining(true)?;
+    {
+        let conn = service.db.lock().unwrap();
+        conn.raw()
+            .execute("ALTER TABLE jobs RENAME TO jobs_unreadable", [])?;
+    }
+
+    service
+        .drain_status()
+        .expect_err("a renamed jobs table fails the read");
+    let error = service
+        .get_drain_status(authorized_request(GetDrainStatusRequest {}))
+        .await
+        .expect_err("a failed read is never reported as drained");
+    assert_eq!(error.code(), Code::Internal);
     Ok(())
 }

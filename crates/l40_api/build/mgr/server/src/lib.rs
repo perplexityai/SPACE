@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -21,8 +20,9 @@ use pplx_space_build_mgr::{
 use pplx_space_build_mgr_client::BLOB_UPLOAD_LIMIT_BYTES;
 use pplx_space_build_mgr_client::proto::build_manager_server::BuildManager;
 use pplx_space_build_mgr_client::proto::{
-    BuildState, GetBuildStatusRequest, GetBuildStatusResponse, StartBuildRequest,
-    StartBuildResponse, UploadBlobChunk, UploadBlobPhase, UploadBlobResponse,
+    BuildState, DrainStatus, GetBuildStatusRequest, GetBuildStatusResponse, GetDrainStatusRequest,
+    SetDrainingRequest, StartBuildRequest, StartBuildResponse, UploadBlobChunk, UploadBlobPhase,
+    UploadBlobResponse,
 };
 use pplx_space_build_mgr_store::database::{self, SharedConnection};
 use pplx_space_build_mgr_store::jobs::{
@@ -30,16 +30,19 @@ use pplx_space_build_mgr_store::jobs::{
     drain_outstanding,
 };
 use pplx_space_build_mgr_store::{
-    BUILD_JOB_KIND, BuildJobResult, BuildTerminalState, count_active_build_jobs,
-    count_other_active_builds_for_subject, count_running_build_jobs_by_lease_owner,
-    fail_expired_running_builds, get_build_result,
+    BUILD_JOB_KIND, BuildJobResult, BuildTerminalState, build_job_queue_counts,
+    count_active_build_jobs, count_other_active_builds_for_subject,
+    count_running_build_jobs_by_lease_owner, fail_expired_running_builds, get_build_result,
 };
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::Instrument as _;
 
+mod admission;
 pub mod jobs;
 pub mod run;
+use admission::Admission;
+pub use admission::{DRAIN_MARKER_SUFFIX, SetDrainingError, drain_marker_path};
 use jobs::BuildJobPayload;
 pub use run::{
     BuildMgrRunConfig, DEFAULT_DRAIN_TIMEOUT_SECONDS, DEFAULT_LISTEN, RunBuildMgrError,
@@ -50,7 +53,7 @@ pub use run::{
 pub struct BuildManagerDaemonService {
     db: SharedConnection,
     worker: JobWorker<BuildExecutor>,
-    draining: Arc<AtomicBool>,
+    admission: Arc<Admission>,
     blob_store: blob::BlobStore,
 }
 
@@ -80,6 +83,8 @@ impl BuildManagerDaemonService {
         let blob_store = blob::BlobStore::from_env().map_err(NewServiceError::BlobStore)?;
         let build_vm_network_policy =
             build_vm_egress_policy_from_env().map_err(NewServiceError::BuildVmEgressPolicy)?;
+        let admission = Admission::persisted(drain_marker_path(Path::new(db_path)))
+            .map_err(NewServiceError::ReadDrainMarker)?;
         Ok(Self::from_backend(
             SharedConnection::new(conn),
             max_concurrent_builds,
@@ -87,6 +92,7 @@ impl BuildManagerDaemonService {
                 build_vm_network_policy,
             }),
             blob_store,
+            admission,
         ))
     }
 
@@ -95,6 +101,7 @@ impl BuildManagerDaemonService {
         max_concurrent_builds: usize,
         backend: Arc<dyn BuildBackend>,
         blob_store: blob::BlobStore,
+        admission: Admission,
     ) -> Self {
         let max_concurrent_builds = max_concurrent_builds.max(1);
         let executor = BuildExecutor {
@@ -114,7 +121,7 @@ impl BuildManagerDaemonService {
         Self {
             db,
             worker,
-            draining: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(admission),
             blob_store,
         }
     }
@@ -198,8 +205,36 @@ impl BuildManagerDaemonService {
         expired.len()
     }
 
+    /// Closes admission for process shutdown. Unlike the operator drain this
+    /// cannot be undone, and the caller also stops queue pickup.
     pub fn start_draining(&self) {
-        self.draining.store(true, Ordering::SeqCst);
+        self.admission.begin_shutdown();
+    }
+
+    /// Operator drain for builder replacement: closes (or reopens) admission
+    /// and persists the choice beside the job store. Accepted jobs keep
+    /// running and the queue driver keeps claiming already-accepted pending
+    /// jobs, so the node's queue empties on its own.
+    pub fn set_operator_draining(&self, draining: bool) -> Result<(), SetDrainingError> {
+        self.admission.set_operator_draining(draining)
+    }
+
+    /// Drain progress from one read of the node's job store. A failed read is
+    /// an error, never a zero count, so automation cannot mistake it for drained.
+    pub fn drain_status(&self) -> Result<DrainStatus, database::Error> {
+        let state = self.admission.state();
+        let counts = {
+            let conn = jobs::db_lock(&self.db)?;
+            build_job_queue_counts(&conn)?
+        };
+        let draining = state.closed();
+        Ok(DrainStatus {
+            draining,
+            pending_jobs: counts.pending as u64,
+            running_jobs: counts.running as u64,
+            drained: draining && counts.pending == 0 && counts.running == 0,
+            shutting_down: state.shutting_down,
+        })
     }
 
     pub fn running_build_count(&self) -> usize {
@@ -274,6 +309,8 @@ pub enum NewServiceError {
     BlobStore(#[source] blob::BlobError),
     #[error("configure build VM egress: {0}")]
     BuildVmEgressPolicy(#[source] BuildVmEgressPolicyError),
+    #[error("read build-manager drain marker: {0}")]
+    ReadDrainMarker(#[source] std::io::Error),
 }
 
 #[async_trait]
@@ -853,7 +890,10 @@ impl BuildManager for BuildManagerDaemonService {
             return Err(Status::invalid_argument("template_id is required"));
         }
 
-        if self.draining.load(Ordering::SeqCst) {
+        // Held through the enqueue: once a drain call returns, no submission
+        // that read the gate as open can still land in the queue.
+        let admission = self.admission.read_gate();
+        if admission.closed() {
             return Err(Status::unavailable(
                 pplx_space_build_mgr_client::BUILD_MANAGER_DRAINING_MESSAGE,
             ));
@@ -889,6 +929,7 @@ impl BuildManager for BuildManagerDaemonService {
             self.worker
                 .submit_json(BUILD_JOB_KIND, &payload, Some(&template_id), None)?
         };
+        drop(admission);
         tracing::info!(
             job_id = %job_id,
             template_id = %template_id,
@@ -970,6 +1011,45 @@ impl BuildManager for BuildManagerDaemonService {
             content_hash,
             error,
         }))
+    }
+
+    async fn set_draining(
+        &self,
+        request: Request<SetDrainingRequest>,
+    ) -> Result<Response<DrainStatus>, Status> {
+        pplx_space_rpc_auth::build::authorize_build_manager_lifecycle(&request)?;
+        let draining = request.into_inner().draining;
+        self.set_operator_draining(draining)
+            .map_err(|error| match error {
+                SetDrainingError::ShuttingDown => Status::failed_precondition(error.to_string()),
+                SetDrainingError::Persist { .. } => Status::internal(error.to_string()),
+            })?;
+        let status = self
+            .drain_status()
+            .map_err(|error| Status::internal(format!("read drain status: {error}")))?;
+        tracing::warn!(
+            draining = status.draining,
+            pending_jobs = status.pending_jobs,
+            running_jobs = status.running_jobs,
+            "build-manager operator drain {}",
+            if draining { "enabled" } else { "disabled" }
+        );
+        Ok(Response::new(status))
+    }
+
+    async fn get_drain_status(
+        &self,
+        request: Request<GetDrainStatusRequest>,
+    ) -> Result<Response<DrainStatus>, Status> {
+        request
+            .extensions()
+            .get::<pplx_space_rpc_auth::build::BuildAuthenticatedCaller>()
+            .ok_or_else(|| {
+                Status::permission_denied("drain status requires authenticated authority")
+            })?;
+        self.drain_status()
+            .map(Response::new)
+            .map_err(|error| Status::internal(format!("read drain status: {error}")))
     }
 
     async fn upload_blob(

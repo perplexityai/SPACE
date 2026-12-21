@@ -269,3 +269,43 @@ async fn direct_publication_requires_both_credentials_and_an_independent_build_g
         );
     }
 }
+
+#[test]
+fn build_manager_lifecycle_requires_full_deployment_authority() {
+    let request_with = |caller: Option<BuildAuthenticatedCaller>| {
+        let mut request = tonic::Request::new(());
+        if let Some(caller) = caller {
+            request.extensions_mut().insert(caller);
+        }
+        request
+    };
+    authorize_build_manager_lifecycle(&request_with(Some(
+        BuildAuthenticatedCaller::trusted_deployment(),
+    )))
+    .unwrap();
+    for caller in [
+        None,
+        Some(BuildAuthenticatedCaller {
+            node: None,
+            tenant: TenantTemplateAuthority::Granted,
+            system: SystemTemplateAuthority::Unconditional,
+        }),
+        Some(BuildAuthenticatedCaller {
+            node: None,
+            tenant: TenantTemplateAuthority::Unconditional,
+            system: SystemTemplateAuthority::Granted,
+        }),
+        Some(BuildAuthenticatedCaller {
+            node: None,
+            tenant: TenantTemplateAuthority::Denied,
+            system: SystemTemplateAuthority::Denied,
+        }),
+    ] {
+        assert_eq!(
+            authorize_build_manager_lifecycle(&request_with(caller))
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+}

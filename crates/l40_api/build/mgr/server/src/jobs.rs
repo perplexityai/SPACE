@@ -42,7 +42,7 @@ pub fn decode_payload(
     }
 }
 
-fn db_lock(db: &SharedConnection) -> Result<ConnectionGuard<'_>, database::Error> {
+pub(crate) fn db_lock(db: &SharedConnection) -> Result<ConnectionGuard<'_>, database::Error> {
     db.lock().map_err(|error| {
         database::Error::to_sql_conversion(std::io::Error::other(format!(
             "build-manager db mutex poisoned: {error}"
