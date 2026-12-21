@@ -6447,6 +6447,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-drive-backend"
+version = "0.8.2"
+dependencies = [
+ "pplx-space-byte-size",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-durations"
 version = "0.8.2"
 dependencies = [
