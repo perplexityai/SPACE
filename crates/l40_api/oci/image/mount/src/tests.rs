@@ -1329,6 +1329,10 @@ mod pull_retry_api_tests {
         PullFailureKind::ServerError
     )]
     #[case(
+        "failed to resolve reference \"docker.io/acme/unauthorized-agent@sha256:abc\": unexpected status from HEAD request to https://registry-1.docker.io/v2/acme/unauthorized-agent/manifests/sha256:abc: 503 Service Unavailable",
+        PullFailureKind::ServerError
+    )]
+    #[case(
         "failed to authorize: unexpected status from GET request to https://auth.docker.io/token: 502 Bad Gateway",
         PullFailureKind::ServerError
     )]

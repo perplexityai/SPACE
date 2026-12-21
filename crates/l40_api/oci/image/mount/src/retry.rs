@@ -39,10 +39,12 @@ impl PullFailureKind {
     }
 
     /// Classify `ctr images pull` stderr without retaining caller-controlled
-    /// references or tokens. Permanent classes are checked first; unrecognized
-    /// failures fail closed as [`Self::Other`].
+    /// references or tokens. URLs and image-reference tokens are scrubbed
+    /// before matching so repository names cannot influence classification.
+    /// Permanent classes are checked first; unrecognized failures fail closed
+    /// as [`Self::Other`].
     pub fn classify_stderr(stderr: &str) -> Self {
-        let lower = stderr.to_ascii_lowercase();
+        let lower = scrub_urls_and_references(&stderr.to_ascii_lowercase());
         if contains_any(
             &lower,
             &[
@@ -256,6 +258,19 @@ impl PullRetryPolicy {
                             "OCI image pull failed with transient error; retrying"
                         );
                         tokio::time::sleep(delay).await;
+                        if tokio::time::Instant::now() >= deadline {
+                            tracing::warn!(
+                                attempt,
+                                max_attempts,
+                                failure_kind = failure_label,
+                                retryable,
+                                stop_reason = "deadline_exceeded",
+                                elapsed_ms = duration_ms(started_at.elapsed()),
+                                deadline_ms,
+                                "OCI image pull retry deadline elapsed during backoff; not retrying"
+                            );
+                            return Err(error);
+                        }
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
@@ -296,6 +311,32 @@ fn duration_ms(duration: Duration) -> u64 {
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Remove URLs and OCI image-reference tokens from lowercased stderr so
+/// repository or path segments (e.g. `acme/unauthorized-agent`) cannot spoof
+/// failure classification.
+fn scrub_urls_and_references(lower: &str) -> String {
+    let mut cleaned = String::with_capacity(lower.len());
+    for token in lower.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':')
+        });
+        let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        let is_digest_ref = trimmed.contains("@sha256:") || trimmed.contains("@sha512:");
+        let is_path_ref = trimmed.contains('/')
+            && trimmed != "i/o"
+            && !trimmed.starts_with("net/http")
+            && !trimmed.starts_with("http/");
+        if is_url || is_digest_ref || is_path_ref {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(token);
+    }
+    cleaned
 }
 
 fn contains_http_status(lower: &str, code: &str) -> bool {
