@@ -1254,9 +1254,12 @@ pub(super) fn sandbox_policy_needs_apply(
     // deny-all, once it holds no cluster override: Sandbox Manager then
     // reports deny-all under local authority. A local override that differs
     // still needs the send, which Sandbox Manager skips: local authority keeps it.
+    // Until the gateway applies that deny-all, it reports the cleared
+    // override's generation as applied, and the send asks for a repair.
     if inherit_template && desired.template.is_empty() && local.orphaned {
         return local.authority == PolicyAuthority::Cluster.as_proto_i32()
-            || desired.policy != local.effective_policy;
+            || desired.policy != local.effective_policy
+            || local.applied_generation != local.effective_generation;
     }
     // Sandbox Manager delivers its stored copy next, so it must match
     // whatever the gateway holds now.

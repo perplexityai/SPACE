@@ -3070,6 +3070,14 @@ fn an_orphan_without_a_cluster_override_needs_no_clear() {
         Some(&local)
     ));
     local.effective_policy = desired.policy.clone();
+    // Nor is a deny-all the gateway hasn't applied yet: it still holds the
+    // cleared override's generation.
+    local.applied_generation = 3;
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    local.applied_generation = local.effective_generation;
 
     local.authority = PolicyAuthority::Cluster.as_proto_i32();
     assert!(network_policy::sandbox_policy_needs_apply(
