@@ -13,6 +13,18 @@ fileExistenceTests:
     permissions: "-rwxr-xr-x"
   - path: /usr/local/lib/space/kind-node/space-loop-devices.sh
   - path: /usr/local/lib/space/kind-node/node-identities.sh
+  - path: /etc/systemd/system/space-cache.service
+    permissions: "-rw-r--r--"
+  - path: /etc/systemd/system/space-cgroup.service
+    permissions: "-rw-r--r--"
+  - path: /etc/systemd/system/space-kind-devices.service
+    permissions: "-rw-r--r--"
+  - path: /etc/systemd/system/space-kind-vsock-jails.service
+    permissions: "-rw-r--r--"
+  - path: /etc/systemd/system/space-layout.service
+    permissions: "-rw-r--r--"
+  - path: /etc/systemd/system/space-loop-nodes.service
+    permissions: "-rw-r--r--"
   - path: /etc/systemd/system/multi-user.target.wants/space-cache.service
   - path: /etc/systemd/system/multi-user.target.wants/space-cgroup.service
   - path: /etc/systemd/system/multi-user.target.wants/space-kind-devices.service
