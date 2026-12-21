@@ -418,6 +418,73 @@ async fn the_idempotency_keys_are_every_recorded_key() -> TestResult {
     Ok(())
 }
 
+/// `delete_expired_and_lock_live` splits a record's life at its expiry: a
+/// record that expires exactly at `NOW()` has expired, so it is deleted and
+/// is not read as live, like one that expired a microsecond before, and one
+/// that expires a microsecond after is read as live and kept. The records
+/// are written, moved and read in one transaction, where `NOW()` is the
+/// transaction's start and does not move, so the test waits for nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_record_that_expires_exactly_now_is_deleted_and_not_read_as_live() -> TestResult {
+    const KEYS: [&str; 3] = ["before-now", "at-now", "after-now"];
+    let db = pg_test_db().await?;
+    let org_id = seed_org()?;
+    let key = |idempotency_key: &'static str| idempotency::IdempotencyKeyRef {
+        org_id,
+        method: "POST",
+        path_template: "/v1/test",
+        idempotency_key,
+    };
+
+    let mut tx = db.pool.begin().await?;
+    for idempotency_key in KEYS {
+        idempotency::insert_for_response_with_ttl(
+            &mut *tx,
+            Uuid::now_v7(),
+            "native",
+            key(idempotency_key),
+            &"f".repeat(64),
+            &serde_json::Value::from(idempotency_key),
+            24,
+        )
+        .await?;
+    }
+    let moved = sqlx::query(sql!(
+        "UPDATE public_idempotency_records AS r
+         SET expires_at = NOW() + shift.micros * INTERVAL '1 microsecond'
+         FROM (VALUES ('before-now', -1), ('at-now', 0), ('after-now', 1))
+             AS shift (idempotency_key, micros)
+         WHERE r.idempotency_key = shift.idempotency_key"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(moved.rows_affected(), 3, "each record gets its expiry");
+
+    let mut read_as_live = Vec::new();
+    for idempotency_key in KEYS {
+        let live =
+            idempotency::delete_expired_and_lock_live(&mut *tx, "native", key(idempotency_key))
+                .await?;
+        read_as_live.push(live.and_then(|record| record.response_json));
+    }
+    assert_eq!(
+        read_as_live,
+        [None, None, Some(serde_json::Value::from("after-now"))],
+        "only the record that expires after NOW() is read as live"
+    );
+    assert_eq!(
+        test_support::idempotency_keys(&mut *tx).await?,
+        [test_support::StoredIdempotencyKey {
+            org_id,
+            path_template: "/v1/test".to_owned(),
+            idempotency_key: "after-now".to_owned(),
+        }],
+        "the two expired records are deleted and the live one is kept"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
 /// `advisory_lock_key` gives the values that the operation engine's private
 /// copy is pinned to (`public_operations::golden_tests` there), for the same
 /// org and keys, so a writer that uses either takes the same lock. Do not
