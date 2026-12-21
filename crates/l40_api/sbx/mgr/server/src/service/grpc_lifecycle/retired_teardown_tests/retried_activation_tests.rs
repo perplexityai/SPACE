@@ -942,8 +942,8 @@ async fn unpublished_route_can_finish_an_interrupted_ordinary_restore() {
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(row.current_local_artifact_id, None);
         service.require_published_checkpoint(id).unwrap();
-        // A later in-place restage also settles its transfer without a
-        // handoff, even if the route appears while the receive is running.
+        // The in-place stage keeps its ordinary admission. A new lookup
+        // would return a bound route, but cannot promote this receive.
         let scope = service
             .create_restore_transfer_scope(
                 id,
@@ -969,6 +969,84 @@ async fn unpublished_route_can_finish_an_interrupted_ordinary_restore() {
             Some(received.artifact)
         );
         assert!(!root.join(restore_preparation::RECEIPT).exists());
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
+    use crate::service::recovery_cross_node::{
+        CrossNodeRestoreRequest, CrossNodeRestoreStagingAdmission, CrossNodeRestoreTarget,
+        tests::write_received,
+    };
+    use crate::snapshot_restore::tests::{SCOPED_RECEIVE, ScopedReceive};
+    use pplx_space_node_mgr_client::{execution_fence::InstanceTarget, proto as node};
+    with_cluster_api(CurrencyClusterApi::unpublished(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut service, received, staged, request) =
+            received_suspend(dir.path(), Checkpoint::Current);
+        let id = &request.sandbox_id;
+        let root = service.cache_root().join(id);
+        let scope = received.scope.transfer_scope_id;
+        let displaced = service.restore_staging_root(id.parse().unwrap(), scope);
+        let download = dir.path().join("replacement");
+        write_received(&download, &received.source, &staged.meta);
+        std::fs::write(root.join("old-root"), b"old").unwrap();
+        let remnant = displaced.join("old-root");
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let node = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary(
+                "BtrfsDeleteSandboxInstance",
+                move |req: node::BtrfsDeleteSandboxInstanceRequest| {
+                    assert_eq!(req.target, Some(InstanceTarget::RestoreScope(scope).into()));
+                    // Cancel the interrupted transfer first. Only after exchange
+                    // does the same scope contain the old canonical root.
+                    assert_eq!(
+                        remnant.is_file(),
+                        !first.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    );
+                    Ok(node::BtrfsDeleteSandboxInstanceResponse {})
+                },
+            )
+            .serve();
+        service.node_manager = node.connector();
+        let restore = service.run_cross_node_restore(CrossNodeRestoreRequest {
+            preparation_claim: Some(received.claim.clone()),
+            sandbox_id: id,
+            storage_uri: Some(received.source.as_wire()),
+            execution_generation: received.scope.execution_generation,
+            activation_attempt_id: received.scope.activation_attempt_id,
+            first_materialization: None,
+            recovery: None,
+            restore_artifact_as_new: None,
+            target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+            staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+        });
+        let transfer = ScopedReceive {
+            canonical: root.clone(),
+            download,
+        };
+        let result = with_completed_restore_scope(
+            &service,
+            scope,
+            SCOPED_RECEIVE.scope(transfer, Box::pin(restore)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.preparation.is_none());
+        assert_eq!(node.calls(), ["BtrfsDeleteSandboxInstance"; 2]);
+        assert!(!displaced.exists() && !root.join("old-root").exists());
+        assert!(
+            !root
+                .join(crate::service::restore_preparation::RECEIPT)
+                .exists()
+        );
+        let row = service.lookup_sandbox(id).unwrap();
+        assert!(row.state.is_unowned(SandboxState::Suspended));
+        assert_eq!(row.current_local_artifact_id, Some(received.artifact));
+        service.require_published_checkpoint(id).unwrap();
     })
     .await;
 }

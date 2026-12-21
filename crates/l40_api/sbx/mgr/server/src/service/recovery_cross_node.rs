@@ -2149,6 +2149,8 @@ impl SandboxManagerService {
             ensure_staged_restore_source(&restore_source, current_staged_source.as_ref())?;
 
             let canonical_dir = pplx_space_host_layout::paths::sandbox_cache_dir(&canonical_id);
+            #[cfg(test)]
+            let canonical_dir = crate::snapshot_restore::tests::canonical_or(canonical_dir.into());
             let current_source = reclaimable_published_remote_restore_source(sandbox_id).await?;
             if let Some(prepared) = preparation.as_ref() {
                 super::restore_preparation::require_current(&canonical_id, &prepared.claim)
