@@ -173,7 +173,8 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    - [`.github/workflows/bazel-kind-direct-ci.yml`](../.github/workflows/bazel-kind-direct-ci.yml):
      `//bazel/systemtest:kind_direct_smoke_test`
    - [`.github/workflows/bazel-guest-kernel-ci.yml`](../.github/workflows/bazel-guest-kernel-ci.yml):
-     `//bazel/guest_kernel:guest_kernel_smoke_test`,
+     `//bazel/guest_kernel:guest_kernel_smoke_x86_64_test`,
+     `//bazel/guest_kernel:guest_kernel_smoke_aarch64_test`,
      `//scripts/tests:test_firecracker_kernel_build`, and
      `//ci/scripts:test_guest_kernel_ci`
    - [`.github/workflows/bazel-host-tests-ci.yml`](../.github/workflows/bazel-host-tests-ci.yml):
