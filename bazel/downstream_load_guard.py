@@ -89,7 +89,7 @@ def parse_module_bazel(content: str) -> ModuleInfo:
                 for text in _extract_strs(call, {}):
                     for m in _LABEL_RE.finditer(text):
                         pkg, tgt = m.group(1), m.group(2)
-                        if pkg and not pkg.startswith(("visibility", "conditions")):
+                        if pkg and pkg not in ("visibility", "conditions"):
                             local_targets.add((pkg, tgt or pkg.rsplit("/", 1)[-1]))
 
     return ModuleInfo(frozenset(non_dev), frozenset(dev_only - non_dev), frozenset(local_targets))
@@ -148,44 +148,30 @@ def _build_pkg_map(files: dict[str, str]) -> dict[str, str]:
     return pkg_to_build
 
 
-def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tuple[bool, bool, set[tuple[str, str]]]]:
-    """Return {target_name: (is_public, is_test, dep_labels)} for a BUILD file."""
-    tree = ast.parse(content, filename=f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel")
+def _parse_targets(
+    content: str, pkg: str, known_pkgs: set[str], build_file: str
+) -> tuple[dict[str, tuple[bool, bool, set[tuple[str, str]]]], list[str]]:
+    """Return ({target_name: (is_public, is_test, dep_labels)}, unresolvable_errors) for a BUILD file."""
+    tree = ast.parse(content, filename=build_file)
     targets: dict[str, tuple[bool, bool, set[tuple[str, str]]]] = {}
     bare_refs: dict[str, set[str]] = {}
     local_strs: dict[str, list[str]] = {}
+    errors: list[str] = []
     default_public = False
 
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            tgt = stmt.targets[0]
-            if isinstance(tgt, ast.Name):
-                local_strs[tgt.id] = _extract_strs(stmt.value, local_strs)
-            elif (
-                isinstance(tgt, (ast.Tuple, ast.List))
-                and isinstance(stmt.value, (ast.Tuple, ast.List))
-                and len(tgt.elts) == len(stmt.value.elts)
-            ):
-                for name_elt, val_elt in zip(tgt.elts, stmt.value.elts):
-                    if isinstance(name_elt, ast.Name):
-                        local_strs[name_elt.id] = _extract_strs(val_elt, local_strs)
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            local_strs[stmt.targets[0].id] = _extract_strs(stmt.value, local_strs)
             continue
-        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
-            local_strs[stmt.target.id] = local_strs.get(stmt.target.id, []) + _extract_strs(stmt.value, local_strs)
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
             continue
-        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name)):
+            errors.append(
+                f"{build_file}:{stmt.lineno}: unsupported BUILD form ({type(stmt).__name__}); use literal values in target attributes"
+            )
             continue
         call = stmt.value
-        if (
-            isinstance(call.func, ast.Attribute)
-            and isinstance(call.func.value, ast.Name)
-            and call.func.attr in ("extend", "append")
-            and call.args
-        ):
-            var = call.func.value.id
-            local_strs[var] = local_strs.get(var, []) + _extract_strs(call.args[0], local_strs)
-            continue
-        fn = call.func.id if isinstance(call.func, ast.Name) else ""
+        fn = call.func.id
         if fn == "package":
             for kw in call.keywords:
                 if kw.arg == "default_visibility":
@@ -200,11 +186,15 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
                     targets.setdefault(exported, (True, False, set()))
                     bare_refs.setdefault(exported, set())
             continue
-        if not fn or fn in ("load", "licenses"):
+        if fn in ("load", "licenses"):
             continue
-        name = _kw_value(call, "name")
-        if not isinstance(name, str):
+        name_kw = next((kw for kw in call.keywords if kw.arg == "name"), None)
+        if name_kw is None:
             continue
+        if not (isinstance(name_kw.value, ast.Constant) and isinstance(name_kw.value.value, str)):
+            errors.append(f"{build_file}:{stmt.lineno}: non-literal target name in {fn}(...); use a string literal")
+            continue
+        name = name_kw.value.value
         is_public = default_public
         is_test = fn.endswith(("_test", "_tests")) or "test_wrapper" in fn or fn == "test_suite" or _kw_value(call, "testonly") is True
         deps: set[tuple[str, str]] = set()
@@ -220,7 +210,7 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
                     elif "//" in norm:
                         for m in _LABEL_RE.finditer(norm):
                             dp, dn = m.group(1), m.group(2)
-                            if dp in known_pkgs and not dp.startswith(("visibility", "conditions")):
+                            if dp in known_pkgs and dp not in ("visibility", "conditions"):
                                 deps.add((dp, dn or (dp.rsplit("/", 1)[-1] if dp else "")))
                     elif norm and not norm.startswith("@") and kw.arg not in _NON_BARE_REF_ATTRS:
                         refs.add(norm)
@@ -228,7 +218,7 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
         bare_refs[name] = refs
     for name, (_, _, deps) in targets.items():
         deps.update((pkg, ref) for ref in bare_refs[name] if ref in targets and ref != name)
-    return targets
+    return targets, errors
 
 
 def _matches_prefix(pkg: str, prefix: str) -> bool:
@@ -240,18 +230,20 @@ def derive_production_packages(
     seed_prefixes: tuple[str, ...],
     exclude_prefixes: tuple[str, ...],
     module_targets: frozenset[tuple[str, str]],
-) -> dict[str, str]:
-    """Derive production packages via target-level BFS from public non-test seed targets."""
+) -> tuple[dict[str, str], list[str]]:
+    """Derive production packages via target-level BFS and collect fail-closed parse errors."""
     pkg_to_build = _build_pkg_map(files)
     known_pkgs = set(pkg_to_build)
-    all_targets = {pkg: _parse_targets(files[bf], pkg, known_pkgs) for pkg, bf in pkg_to_build.items()}
+    parsed = {pkg: _parse_targets(files[bf], pkg, known_pkgs, bf) for pkg, bf in pkg_to_build.items()}
     derived: dict[str, str] = {}
+    seed_pkgs: set[str] = set()
     visited: set[tuple[str, str]] = set()
     queue: deque[tuple[str, str]] = deque()
 
     for pkg in sorted(known_pkgs):
         if any(_matches_prefix(pkg, s) for s in seed_prefixes) and not any(_matches_prefix(pkg, e) for e in exclude_prefixes):
-            for tname, (is_pub, is_test, _) in sorted(all_targets[pkg].items()):
+            seed_pkgs.add(pkg)
+            for tname, (is_pub, is_test, _) in sorted(parsed[pkg][0].items()):
                 if is_pub and not is_test:
                     derived.setdefault(pkg, "seed")
                     visited.add((pkg, tname))
@@ -266,7 +258,7 @@ def derive_production_packages(
 
     while queue:
         pkg, tname = queue.popleft()
-        info = all_targets.get(pkg, {}).get(tname)
+        info = parsed.get(pkg, ({}, []))[0].get(tname)
         if not info:
             continue
         for dp, dn in sorted(info[2]):
@@ -274,7 +266,8 @@ def derive_production_packages(
             if (dp, dn) not in visited:
                 visited.add((dp, dn))
                 queue.append((dp, dn))
-    return derived
+    parse_errors = [err for pkg in sorted(seed_pkgs | set(derived)) for err in parsed[pkg][1]]
+    return derived, parse_errors
 
 
 def find_violations(
@@ -287,7 +280,7 @@ def find_violations(
     module_info = parse_module_bazel(files["MODULE.bazel"])
     pkg_to_build = _build_pkg_map(files)
     known_pkgs = set(pkg_to_build)
-    prod_pkgs = derive_production_packages(files, seed_prefixes, exclude_prefixes, module_info.non_dev_local_targets)
+    prod_pkgs, violations = derive_production_packages(files, seed_prefixes, exclude_prefixes, module_info.non_dev_local_targets)
     loads_cache: dict[str, list[LoadEntry]] = {}
 
     def get_loads(path: str) -> list[LoadEntry]:
@@ -295,7 +288,6 @@ def find_violations(
             loads_cache[path] = parse_starlark_loads(files[path], path, _owning_pkg(path, known_pkgs)) if path in files else []
         return loads_cache[path]
 
-    violations: list[str] = []
     for pkg in sorted(prod_pkgs):
         build_file, origin, is_crate = pkg_to_build[pkg], prod_pkgs[pkg], pkg.startswith("crates/")
         seen_files = {build_file}

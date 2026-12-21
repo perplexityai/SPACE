@@ -113,26 +113,27 @@ def test_allows_shimmed_crate_loads_and_dev_only_packages() -> None:
     assert find_violations(files, seed_prefixes=("crates/",)) == []
 
 
-def test_follows_module_local_alias_lists_in_target_attrs() -> None:
-    dev_pkg = 'load("@rules_python//python:defs.bzl", "py_test")\nfilegroup(name = "rootfs")\n'
+def test_follows_module_local_alias_lists_and_exact_virtual_pkgs() -> None:
+    dev = 'load("@rules_python//python:defs.bzl", "py_test")\nfilegroup(name = "r")\n'
     files = {
         "MODULE.bazel": _MODULE,
-        "crates/api/BUILD.bazel": (
-            'DATA = ["//templates/a:rootfs"]\n'
-            'DATA += ["//templates/b:rootfs"]\n'
-            'DATA.extend(["//templates/c:rootfs"])\n'
-            'EXTRA, UNUSED = ["//templates/d:rootfs"], ["//templates/unused:rootfs"]\n'
-            'filegroup(name = "pkg", srcs = DATA + EXTRA + [x for x in ["//templates/e:rootfs"]], visibility = ["//visibility:public"])\n'
-        ),
-        "templates/a/BUILD.bazel": dev_pkg,
-        "templates/b/BUILD.bazel": dev_pkg,
-        "templates/c/BUILD.bazel": dev_pkg,
-        "templates/d/BUILD.bazel": dev_pkg,
-        "templates/e/BUILD.bazel": dev_pkg,
-        "templates/unused/BUILD.bazel": dev_pkg,
+        "crates/api/BUILD.bazel": 'DATA = ["//t/a:r", "//conditions_prod:r"]\nfilegroup(name = "p", srcs = DATA + [x for x in ["//t/b:r"]], visibility = ["//visibility:public"])\n',
+        "t/a/BUILD.bazel": dev, "t/b/BUILD.bazel": dev, "conditions_prod/BUILD.bazel": dev,
     }
-    violations = find_violations(files, seed_prefixes=("crates/",))
-    assert {v.split(":", 1)[0] for v in violations} == {f"templates/{k}/BUILD.bazel" for k in ("a", "b", "c", "d", "e")}
+    assert {v.split(":", 1)[0] for v in find_violations(files, seed_prefixes=("crates/",))} == {"t/a/BUILD.bazel", "t/b/BUILD.bazel", "conditions_prod/BUILD.bazel"}
+
+
+def test_fails_closed_on_unresolvable_build_forms_and_self_repo_loads() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/mut/BUILD.bazel": 'DATA = []\nALIAS = DATA\nDATA.append("//t:x")\nfilegroup(name = "p", srcs = ALIAS, visibility = ["//visibility:public"])\n',
+        "crates/var/BUILD.bazel": 'NAME = "lib"\nfilegroup(name = NAME, visibility = ["//visibility:public"])\n',
+        "crates/selfref/BUILD.bazel": 'load("@space//bazel:h.bzl", "x")\nfilegroup(name = "p", visibility = ["//visibility:public"])\n',
+    }
+    v = find_violations(files, seed_prefixes=("crates/",))
+    assert any("crates/mut/BUILD.bazel:3" in x and "unsupported BUILD form" in x for x in v)
+    assert any("crates/var/BUILD.bazel:2" in x and "non-literal target name" in x for x in v)
+    assert any("crates/selfref/BUILD.bazel:1" in x and "@space" in x for x in v)
 
 
 def test_follows_constraint_label_dependencies() -> None:
