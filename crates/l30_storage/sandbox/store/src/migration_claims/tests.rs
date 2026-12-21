@@ -9,7 +9,7 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sandbox_model::{
-    ExecutionGeneration, SandboxId, SandboxLifecycle as Lc,
+    ExecutionGeneration as Gen, SandboxId as Sbx, SandboxLifecycle as Lc,
     SandboxQuarantineRecoveryPolicy as QPol, SandboxQuarantineSource as QSrc,
     SandboxTransitionReceiptKind as QKind,
 };
@@ -20,52 +20,44 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::{AssertSqlSafe, PgPool};
 use time::{Duration as TimeDuration, OffsetDateTime as Ts};
+use tokio::task::JoinHandle as JH;
 use uuid::Uuid;
 
 use super::{
     BindArtifactOutcome as BindOut, CancelClaimOutcome as CancelOut, ClaimFence as Fence,
-    ClaimStatus as St, CompleteClaimOutcome as DoneOut, EnrollOutcome as EnOut,
-    MigrationClaimError as E, OperationAdmission as Adm, SourceLifecycle as SrcLc,
-    SourceSuspendOwnership as Own, *,
+    ClaimGeneration as CG, ClaimStatus as St, CompleteClaimOutcome as DoneOut,
+    EnrollOutcome as EnOut, MigrationClaim as Claim, MigrationClaimError as E,
+    OperationAdmission as Adm, SourceLifecycle as SrcLc, SourceSuspendOwnership as Own, *,
 };
 use crate::ingest::{
     PublishedExecutionIdentity, PublishedSuspendArtifact, SuspendedFinalizationCandidate,
     converge_published_restoring_to_started, finalize_suspended,
 };
 use crate::{
-    evacuation_restores, k8s_executions, quarantine_publication as qpub, ready_suspend_projection,
-    restore_dispatch_fence as rdf, restore_lease as rl, suspend, suspend_reads, sweeper, wake,
+    evacuation_restores, k8s_executions, pod_tracking, quarantine_publication as qpub,
+    ready_suspend_projection, restore_dispatch_fence as rdf, restore_lease as rl, suspend,
+    suspend_reads, sweeper, wake,
 };
 
-macro_rules! is {
-    ($v:expr => $($p:tt)+) => { match &$v { $($p)+ => {} other => panic!("unexpected: {other:?}") } };
-}
+macro_rules! is { ($v:expr => $($p:tt)+) => { match &$v { $($p)+ => {} other => panic!("{other:?}") } }; }
 macro_rules! take {
     ($v:expr => $p:pat => $o:expr) => {
         match $v {
             $p => $o,
-            other => panic!("unexpected: {other:?}"),
+            other => panic!("{other:?}"),
         }
     };
 }
+macro_rules! exec_sql { ($p:expr, $q:expr $(; $($a:expr),+)?) => { sqlx::query(AssertSqlSafe($q))$($(.bind($a))+)? .execute($p).await?; }; }
 macro_rules! fx_or_skip {
     () => {
         fx_or_skip!(8)
     };
     ($n:expr) => {
-        match try_pg_test_db_with_max_connections($n).await? {
-            Some(t) => Fx {
-                pool: t.pool.clone(),
-                db: Db::from(t.pool.clone()),
-                _db: t,
-            },
+        match Fx::open($n).await? {
+            Some(fx) => fx,
             None => return Ok(()),
         }
-    };
-}
-macro_rules! exec_sql {
-    ($pool:expr, $q:expr $(; $($a:expr),+)?) => {
-        sqlx::query(AssertSqlSafe($q))$($(.bind($a))+)? .execute($pool).await?;
     };
 }
 macro_rules! run_tx {
@@ -74,34 +66,31 @@ macro_rules! run_tx {
         let r = $body;
         if r.is_ok() {
             $tx.commit().await?;
-        } else {
-            $tx.rollback().await?;
         }
         r
     }};
 }
-
-fn pod_uid(sbx: SandboxId, g: i64) -> PodUid {
-    PodUid::parse(format!("pod-uid-{sbx}-{g}")).unwrap()
+macro_rules! ro_tx {
+    ($p:expr, |$tx:ident| $body:expr) => {{
+        let mut $tx = $p.begin().await?;
+        $body
+    }};
 }
-fn req<'a>(
-    s: SandboxId,
-    n: NodeId,
-    ex: Uuid,
-    g: i64,
-    p: &'a PodUid,
-    cg: i64,
-) -> EnrollClaimRequest<'a> {
+
+fn pod_uid(s: Sbx, g: i64) -> PodUid {
+    PodUid::parse(format!("pod-uid-{s}-{g}")).unwrap()
+}
+fn req<'a>(s: Sbx, n: NodeId, ex: Uuid, g: i64, p: &'a PodUid, cg: i64) -> EnrollClaimRequest<'a> {
     EnrollClaimRequest {
         claim_nonce: Uuid::now_v7(),
         sandbox_id: s,
-        expected_claim_generation: ClaimGeneration::new(cg).unwrap(),
+        expected_claim_generation: CG::new(cg).unwrap(),
         campaign_id: "rollout-2026-12",
         wave_id: "wave-1",
         owner_id: "controller-a",
         source_node_id: n,
         source_execution_id: ex,
-        source_execution_generation: ExecutionGeneration::new(g).unwrap(),
+        source_execution_generation: Gen::new(g).unwrap(),
         source_pod_uid: p,
         preferred_cohort: None,
     }
@@ -114,41 +103,34 @@ struct TestNode {
 
 #[derive(Clone, Copy)]
 struct Snap {
-    sbx: SandboxId,
+    sbx: Sbx,
     node: NodeId,
     g: Option<i64>,
     state: &'static str,
-    origin: Option<&'static str>,
-    name: Option<&'static str>,
+    manual: bool,
     nonce: Option<Uuid>,
     art: Option<ArtId>,
     ts: Ts,
     storage: Option<bool>,
 }
 impl Snap {
-    fn ready(sbx: SandboxId, node: NodeId, ts: Ts) -> Self {
-        let (g, state, origin, storage) = (Some(1), "ready", Some("suspend"), Some(false));
+    fn ready(sbx: Sbx, node: NodeId, ts: Ts) -> Self {
         Self {
             sbx,
             node,
-            g,
-            state,
-            origin,
-            name: None,
+            g: Some(1),
+            state: "ready",
+            manual: false,
             nonce: None,
             art: None,
             ts,
-            storage,
+            storage: Some(false),
         }
     }
-    fn for_claim(c: &MigrationClaim, ts: Ts) -> Self {
-        let (g, nonce) = (
-            Some(c.source_execution_generation.get()),
-            Some(c.claim_nonce),
-        );
+    fn for_claim(c: &Claim, ts: Ts) -> Self {
         Self {
-            g,
-            nonce,
+            g: Some(c.source_execution_generation.get()),
+            nonce: Some(c.claim_nonce),
             ..Self::ready(c.sandbox_id, c.source_node_id, ts)
         }
     }
@@ -158,16 +140,20 @@ impl Snap {
     }
     async fn insert(self, tx: &mut Tx<'_>) -> TestResult<(SnapId, ArtId)> {
         let (snap, art) = (SnapId::new(), self.art.unwrap_or_else(ArtId::new));
+        let (orig, name) = if self.manual {
+            ("snapshot", Some("manual"))
+        } else {
+            ("suspend", None)
+        };
         let q = "INSERT INTO snapshots (id,sandbox_id,org_id,type,state,timestamp,source_node_id,\
                  local_artifact_id,artifact_kind,artifact_origin,artifact_snapshot_name,generation,\
                  migration_claim_nonce) VALUES ($1,$2,$3,'full',$4,$5,$6,$7,'full',$8,$9,$10,$11)";
         exec_sql!(tx.into_sqlx(), q; snap, self.sbx, SEED_ORG_ID, self.state, self.ts,
-            self.node, art, self.origin, self.name, self.g, self.nonce);
+            self.node, art, orig, name, self.g, self.nonce);
         if let Some(orphaned) = self.storage {
-            let uri = format!("s3://test-bucket/snapshots/{snap}");
             let ql = "INSERT INTO snapshot_storage_locations (snapshot_id,org_id,\
                       storage_connection_string,orphaned_at) VALUES ($1,$2,$3,$4)";
-            exec_sql!(tx.into_sqlx(), ql; snap, SEED_ORG_ID, uri, orphaned.then(Ts::now_utc));
+            exec_sql!(tx.into_sqlx(), ql; snap, SEED_ORG_ID, format!("s3://test-bucket/{snap}"), orphaned.then(Ts::now_utc));
         }
         Ok((snap, art))
     }
@@ -180,20 +166,26 @@ struct Fx {
 }
 macro_rules! fx_verbs {
     ($(async fn $m:ident($($a:ident: $t:ty),*) -> $ret:ty => $f:ident;)*) => {
-        $(async fn $m(&self, $($a: $t),*) -> Result<$ret, E> {
-            run_tx!(&self.db, |tx| $f(&mut tx, $($a),*).await)
-        })*
+        $(async fn $m(&self, $($a: $t),*) -> Result<$ret, E> { run_tx!(&self.db, |tx| $f(&mut tx, $($a),*).await) })*
     };
 }
 impl Fx {
+    async fn open(n: u32) -> TestResult<Option<Self>> {
+        Ok(try_pg_test_db_with_max_connections(n).await?.map(|t| Self {
+            pool: t.pool.clone(),
+            db: Db::from(t.pool.clone()),
+            _db: t,
+        }))
+    }
     fx_verbs! {
         async fn enroll(r: &EnrollClaimRequest<'_>) -> EnOut => enroll;
-        async fn auth(s: SandboxId, f: Option<&Fence<'_>>) -> Adm => authorize_operation;
+        async fn auth(s: Sbx, f: Option<&Fence<'_>>) -> Adm => authorize_operation;
         async fn suspend(f: &Fence<'_>, p: &PodUid) -> Own => claim_source_suspend;
-        async fn commit_susp(f: &Fence<'_>, p: &PodUid, a: ArtId) -> MigrationClaim => record_committed_source_suspend;
+        async fn commit_susp(f: &Fence<'_>, p: &PodUid, a: ArtId) -> Claim => record_committed_source_suspend;
         async fn cancel(f: &Fence<'_>) -> CancelOut => cancel;
         async fn release(f: &Fence<'_>, p: &PodUid) -> CancelOut => release_uncommitted_source_suspend_and_cancel;
         async fn yield_unowned(f: &Fence<'_>, p: &PodUid) -> CancelOut => yield_to_unowned_source_suspend_and_cancel;
+        async fn cancel_superseded(f: &Fence<'_>) -> CancelOut => cancel_superseded_source_suspend;
     }
     async fn bind(&self, f: &Fence<'_>, s: SnapId, a: ArtId, p: &PodUid) -> Result<BindOut, E> {
         let r = BindArtifactRequest {
@@ -211,17 +203,26 @@ impl Fx {
         };
         run_tx!(&self.db, |tx| complete(&mut tx, f, &r).await)
     }
-    async fn pin_art(&self, s: SandboxId, art: Option<ArtId>) -> TestResult {
+    async fn finalize_susp(&self, s: Sbx, a: ArtId) -> TestResult {
+        run_tx!(&self.db, |tx| suspend::finalize_with_committed_artifact(
+            &mut tx,
+            s,
+            a,
+            ArtifactKind::Full
+        )
+        .await)?;
+        Ok(())
+    }
+    async fn pin_art(&self, s: Sbx, art: Option<ArtId>) -> TestResult {
         let (k, o) = art.map_or((None, None), |_| (Some("full"), Some("suspend")));
-        let q = "UPDATE sandboxes SET current_local_artifact_id=$2,\
-                 current_local_artifact_kind=$3,current_local_artifact_origin=$4 WHERE id=$1";
+        let q = "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind=$3,current_local_artifact_origin=$4 WHERE id=$1";
         exec_sql!(&self.pool, q; s, art, k, o);
         Ok(())
     }
     async fn lock_pub(
         &self,
         n: NodeId,
-        s: SandboxId,
+        s: Sbx,
         a: ArtId,
         p: &PodUid,
         commit: bool,
@@ -232,135 +233,105 @@ impl Fx {
             exact_policy: QPol::ExactSuspendArtifact,
             exact_or_pre_quarantine_policy: QPol::ExactOrPreQuarantineSuspendArtifact,
         };
-        let j = serde_json::json!([{
-            "sandbox_id": s.as_uuid(), "published_lifecycle": "suspended",
+        let j = serde_json::json!([{"sandbox_id": s.as_uuid(), "published_lifecycle": "suspended",
             "current_local_artifact_id": a.as_uuid(), "current_local_artifact_kind": "full",
-            "current_local_artifact_origin": "suspend", "execution_generation": 1, "pod_uid": p.as_str(),
-        }]);
+            "current_local_artifact_origin": "suspend", "execution_generation": 1, "pod_uid": p.as_str()}]);
         let mut tx = self.pool.begin().await?;
         let r = qpub::lock_suspended_projection_candidates(&mut *tx, n, j, binds).await?;
-        let len = r.len();
         if commit {
-            let pa = PublishedSuspendArtifact {
+            let pa = Some(PublishedSuspendArtifact {
                 id: a,
                 kind: ArtifactKind::Full,
                 origin: ArtifactOrigin::Suspend,
-            };
-            let pe = PublishedExecutionIdentity {
-                generation: ExecutionGeneration::new(1)?,
+            });
+            let pe = Some(PublishedExecutionIdentity {
+                generation: Gen::new(1)?,
                 pod_uid: p.clone(),
                 pod_uid_was_missing: false,
-            };
-            let cand = [SuspendedFinalizationCandidate {
+            });
+            let c = SuspendedFinalizationCandidate {
                 sandbox_id: s,
                 clear_marker: r[0].1,
-                published_artifact: Some(pa),
-                published_execution_identity: Some(pe),
-            }];
-            assert_eq!(finalize_suspended(&mut *tx, &cand).await?, [(s, false)]);
+                published_artifact: pa,
+                published_execution_identity: pe,
+            };
+            assert_eq!(finalize_suspended(&mut *tx, &[c]).await?, [(s, false)]);
             tx.commit().await?;
-        } else {
-            tx.rollback().await?;
         }
-        Ok(len)
+        Ok(r.len())
     }
     async fn lock_proj(&self, snap: SnapId) -> TestResult<usize> {
-        let mut tx = self.pool.begin().await?;
-        let r = ready_suspend_projection::lock_candidates(&mut *tx, snap).await?;
-        tx.rollback().await?;
-        Ok(r.len())
+        let f = ready_suspend_projection::lock_candidates;
+        Ok(ro_tx!(&self.pool, |tx| f(&mut *tx, snap).await?).len())
     }
     async fn node(&self) -> TestResult<TestNode> {
         let id = NodeId::new();
         insert_ready_worker_node(&self.pool, id).await?;
-        let (k8s, uid) = (format!("k8s-node-{id}"), format!("uid-{id}"));
-        let q = "INSERT INTO node_k8s (node_id,k8s_node_name,k8s_node_uid) VALUES ($1,$2,$3) \
-                 ON CONFLICT (node_id) DO UPDATE SET k8s_node_name=EXCLUDED.k8s_node_name";
-        exec_sql!(&self.pool, q; id, &k8s, uid);
+        let k8s = format!("k8s-node-{id}");
+        let q = "INSERT INTO node_k8s (node_id,k8s_node_name,k8s_node_uid) VALUES ($1,$2,$3) ON CONFLICT (node_id) DO UPDATE SET k8s_node_name=EXCLUDED.k8s_node_name";
+        exec_sql!(&self.pool, q; id, &k8s, format!("uid-{id}"));
         Ok(TestNode { id, k8s })
     }
-    async fn exec(&self, s: SandboxId, n: &TestNode, g: i64) -> TestResult<Uuid> {
-        let (id, pn, pu) = (
-            Uuid::now_v7(),
-            format!("pod-{s}-{g}"),
-            format!("pod-uid-{s}-{g}"),
-        );
-        let q = "INSERT INTO sandbox_k8s_executions (id,sandbox_id,generation,pod_name,\
-                 pod_namespace,pod_uid,pod_ip,k8s_node_name,state,active) VALUES ($1,$2,$3,$4,\
-                 'sandboxes',$5,'10.0.0.2'::inet,$6,'running',TRUE)";
-        exec_sql!(&self.pool, q; id, s, g, pn, pu, &n.k8s);
+    async fn exec(&self, s: Sbx, n: &TestNode, g: i64) -> TestResult<Uuid> {
+        let id = Uuid::now_v7();
+        let q = "INSERT INTO sandbox_k8s_executions (id,sandbox_id,generation,pod_name,pod_namespace,pod_uid,pod_ip,k8s_node_name,state,active) VALUES ($1,$2,$3,$4,'sandboxes',$5,'10.0.0.2'::inet,$6,'running',TRUE)";
+        exec_sql!(&self.pool, q; id, s, g, format!("pod-{s}-{g}"), format!("pod-uid-{s}-{g}"), &n.k8s);
         Ok(id)
     }
-    async fn sbx(&self, n: &TestNode, lc: Lc) -> TestResult<(SandboxId, Uuid)> {
-        let s = SandboxId::new();
-        let q = "INSERT INTO sandboxes (id,user_id,org_id,managed_by,lifecycle,placement,\
-                 active_node_id,placement_changed_at,network_policy_generation) \
-                 VALUES ($1,$2,$3,$4,$5,'placed',$6,NOW(),1)";
+    async fn sbx(&self, n: &TestNode, lc: Lc) -> TestResult<(Sbx, Uuid)> {
+        let s = Sbx::new();
+        let q = "INSERT INTO sandboxes (id,user_id,org_id,managed_by,lifecycle,placement,active_node_id,placement_changed_at,network_policy_generation) VALUES ($1,$2,$3,$4,$5,'placed',$6,NOW(),1)";
         exec_sql!(&self.pool, q; s, SEED_USER_ID, SEED_ORG_ID, SubstrateKind::Kubernetes, lc.as_str(), n.id);
         Ok((s, self.exec(s, n, 1).await?))
     }
-    async fn enroll_gen(
-        &self,
-        s: SandboxId,
-        n: &TestNode,
-        e: Uuid,
-        g: i64,
-        cg: i64,
-    ) -> Result<EnOut, E> {
+    async fn enroll_gen(&self, s: Sbx, n: &TestNode, e: Uuid, g: i64, cg: i64) -> Result<EnOut, E> {
         self.enroll(&req(s, n.id, e, g, &pod_uid(s, g), cg)).await
     }
-    async fn claimed(&self, n: &TestNode, lc: Lc) -> TestResult<(SandboxId, MigrationClaim)> {
+    async fn claimed(&self, n: &TestNode, lc: Lc) -> TestResult<(Sbx, Claim)> {
         let (s, e) = self.sbx(n, lc).await?;
         Ok((s, self.enroll_gen(s, n, e, 1, 1).await?.into_claim()))
     }
-    async fn suspending(
-        &self,
-        n: &TestNode,
-        lc: Lc,
-    ) -> TestResult<(SandboxId, MigrationClaim, Ts)> {
+    async fn suspending(&self, n: &TestNode, lc: Lc) -> TestResult<(Sbx, Claim, Ts)> {
         let (s, c) = self.claimed(n, lc).await?;
-        let own = self.suspend(&c.fence(), &c.source_pod_uid).await?;
-        Ok((s, c, own.lifecycle_changed_at()))
+        let ts = self
+            .suspend(&c.fence(), &c.source_pod_uid)
+            .await?
+            .lifecycle_changed_at();
+        Ok((s, c, ts))
     }
-    async fn lc(&self, s: SandboxId) -> TestResult<String> {
+    async fn lc(&self, s: Sbx) -> TestResult<String> {
         Ok(crate::get(&self.pool, s).await?.unwrap().lifecycle)
     }
     async fn snap(&self, p: Snap) -> TestResult<(SnapId, ArtId)> {
         run_tx!(&self.db, |tx| p.insert(&mut tx).await)
     }
-    async fn restore(&self, s: SandboxId, n: &TestNode, lc: SrcLc, g: i64) -> TestResult<Uuid> {
+    async fn snap_for(&self, c: &Claim, ts: Ts, ms: i64) -> TestResult<(SnapId, ArtId)> {
+        self.snap(Snap::for_claim(c, ts + TimeDuration::milliseconds(ms)))
+            .await
+    }
+    async fn restore(&self, s: Sbx, n: &TestNode, lc: SrcLc, g: i64) -> TestResult<Uuid> {
         let e = self.exec(s, n, g).await?;
-        let q = "UPDATE sandboxes SET lifecycle=$2,placement='placed',active_node_id=$3,\
-                 placement_changed_at=NOW() WHERE id=$1";
-        exec_sql!(&self.pool, q; s, lc.as_str(), n.id);
+        exec_sql!(&self.pool, "UPDATE sandboxes SET lifecycle=$2,placement='placed',active_node_id=$3,placement_changed_at=NOW() WHERE id=$1"; s, lc.as_str(), n.id);
         Ok(e)
     }
-    fn spawn_suspend(&self, c: &MigrationClaim) -> tokio::task::JoinHandle<Result<Own, E>> {
-        let (db, s, n, g) = (
-            self.db.clone(),
-            c.sandbox_id,
-            c.claim_nonce,
-            c.claim_generation,
-        );
-        let pod = c.source_pod_uid.clone();
+    fn spawn_suspend(&self, c: &Claim) -> JH<Result<Own, E>> {
+        let (db, c) = (self.db.clone(), c.clone());
         tokio::spawn(async move {
-            let fc = Fence {
-                claim_nonce: n,
-                sandbox_id: s,
-                claim_generation: g,
-                owner_id: "controller-a",
-            };
-            run_tx!(&db, |tx| claim_source_suspend(&mut tx, &fc, &pod).await)
+            run_tx!(&db, |tx| claim_source_suspend(
+                &mut tx,
+                &c.fence(),
+                &c.source_pod_uid
+            )
+            .await)
         })
     }
-    async fn lock_tx(&self, s: Option<SandboxId>) -> TestResult<(Tx<'_>, i32)> {
+    async fn lock_tx(&self, s: Option<Sbx>) -> TestResult<(Tx<'_>, i32)> {
         let mut tx = self.db.begin().await?;
-        let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(tx.into_sqlx())
-            .await?;
+        let q = sql!("SELECT pg_backend_pid()");
+        let pid: i32 = sqlx::query_scalar(q).fetch_one(tx.into_sqlx()).await?;
         if let Some(sbx) = s {
-            let q = sql!("SELECT id FROM sandboxes WHERE id=$1 FOR UPDATE");
-            let _: Uuid = sqlx::query_scalar(q)
+            let ql = sql!("SELECT id FROM sandboxes WHERE id=$1 FOR UPDATE");
+            let _: Uuid = sqlx::query_scalar(ql)
                 .bind(sbx)
                 .fetch_one(tx.into_sqlx())
                 .await?;
@@ -370,9 +341,7 @@ impl Fx {
     async fn wait_blocked(&self, pid: i32, min: i64) -> TestResult {
         let dl = tokio::time::Instant::now() + Duration::from_secs(5);
         let q = sql!(
-            "SELECT COUNT(*) FILTER (WHERE wait_event_type='Lock' AND pid<>$1),\
-             BOOL_OR($1::int=ANY(pg_blocking_pids(pid))) FROM pg_stat_activity \
-             WHERE datname=current_database()"
+            "SELECT COUNT(*) FILTER (WHERE wait_event_type='Lock' AND pid<>$1),BOOL_OR($1::int=ANY(pg_blocking_pids(pid))) FROM pg_stat_activity WHERE datname=current_database()"
         );
         loop {
             let (n, hit): (i64, Option<bool>) =
@@ -384,12 +353,28 @@ impl Fx {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    async fn commit_race<R>(
-        &self,
-        pid: i32,
-        tx: Tx<'_>,
-        t: tokio::task::JoinHandle<R>,
-    ) -> TestResult<R> {
+    async fn replace_pod(&self, s: Sbx, n: &TestNode, orig: &PodUid) -> TestResult<PodUid> {
+        let repl = PodUid::parse(format!("pod-repl-{s}"))?;
+        let q =
+            sql!("SELECT updated_at FROM sandbox_k8s_executions WHERE sandbox_id=$1 AND active");
+        let ts: Ts = sqlx::query_scalar(q).bind(s).fetch_one(&self.pool).await?;
+        let m = k8s_executions::materialize::record_pod_metadata_on_node;
+        assert!(
+            m(
+                &self.pool,
+                s,
+                1,
+                Some(orig.as_str()),
+                Some(ts),
+                Some(repl.as_str()),
+                Some("10.0.0.3"),
+                Some(n.k8s.as_str())
+            )
+            .await?
+        );
+        Ok(repl)
+    }
+    async fn commit_race<R>(&self, pid: i32, tx: Tx<'_>, t: JH<R>) -> TestResult<R> {
         self.wait_blocked(pid, 1).await?;
         tx.commit().await?;
         Ok(t.await.unwrap())
@@ -440,9 +425,7 @@ async fn full_lifecycle_started_and_paused_with_preferred_and_fallback_completio
         assert!(cs.status == St::Suspending && fx.lc(sbx).await? == "suspending");
         is!(fx.cancel(&f).await => Err(E::InvalidSandboxLifecycle(..)));
 
-        let (snap, art) = fx
-            .snap(Snap::for_claim(&cs, ts + TimeDuration::milliseconds(10)))
-            .await?;
+        let (snap, art) = fx.snap_for(&cs, ts, 10).await?;
         fx.commit_susp(&f, &pod, art).await?;
         fx.commit_susp(&f, &pod, art).await?;
         is!(fx.commit_susp(&f, &pod, ArtId::new()).await => Err(E::CommittedArtifactMismatch(..)));
@@ -452,11 +435,7 @@ async fn full_lifecycle_started_and_paused_with_preferred_and_fallback_completio
         is!(fx.bind(&f, SnapId::new(), art, &pod).await => Err(E::IdempotencyConflict(..)));
         assert_eq!(b.artifact_binding.as_ref().unwrap().snapshot_id, snap);
 
-        let k = ArtifactKind::Full;
-        run_tx!(&fx.db, |tx| suspend::finalize_with_committed_artifact(
-            &mut tx, sbx, art, k
-        )
-        .await)?;
+        fx.finalize_susp(sbx, art).await?;
         let dst = fx.restore(sbx, &nb, src_lc, 2).await?;
         is!(fx.complete(&f, na.id, dst, fb).await => Err(E::InvalidCompletion(..)));
         let done = take!(fx.complete(&f, nb.id, dst, fb).await? => DoneOut::Completed(d) => d);
@@ -540,41 +519,36 @@ async fn concurrent_competing_enrollments_admit_exactly_one_winner() -> TestResu
 }
 
 #[tokio::test]
-async fn race_enroll_vs_concurrent_idle_begin_artifact_backup() -> TestResult {
+async fn race_idle_auto_suspend_vs_enroll_and_claim_source_suspend() -> TestResult {
     let fx = fx_or_skip!();
     let na = fx.node().await?;
-    let (sbx, ex) = fx.sbx(&na, Lc::Started).await?;
-    let pod = pod_uid(sbx, 1);
-    let (mut tx_b, pid) = fx.lock_tx(Some(sbx)).await?;
-    let sp =
-        Snap::ready(sbx, na.id, Ts::now_utc()).with(|s| (s.state, s.storage) = ("creating", None));
-    sp.insert(&mut tx_b).await?;
 
+    // Concurrent idle BeginArtifactBackup (holding FK share lock on `sandboxes`) blocks `enroll`.
+    let (sbx1, ex1) = fx.sbx(&na, Lc::Started).await?;
+    let pod1 = pod_uid(sbx1, 1);
+    let (mut tx1, pid1) = fx.lock_tx(Some(sbx1)).await?;
+    let sp =
+        Snap::ready(sbx1, na.id, Ts::now_utc()).with(|s| (s.state, s.storage) = ("creating", None));
+    sp.insert(&mut tx1).await?;
     let db = fx.db.clone();
-    let t = tokio::spawn(async move {
-        let r = req(sbx, na.id, ex, 1, &pod, 1);
+    let t1 = tokio::spawn(async move {
+        let r = req(sbx1, na.id, ex1, 1, &pod1, 1);
         run_tx!(&db, |tx| enroll(&mut tx, &r).await)
     });
-    is!(fx.commit_race(pid, tx_b, t).await? => Err(E::ConcurrentSuspendInProgress(..)));
-    assert!(get_active(&fx.pool, sbx).await?.is_none());
-    Ok(())
-}
+    is!(fx.commit_race(pid1, tx1, t1).await? => Err(E::ConcurrentSuspendInProgress(..)));
+    assert!(get_active(&fx.pool, sbx1).await?.is_none());
 
-#[tokio::test]
-async fn race_idle_auto_suspend_after_enroll_rejects_handshake_and_ambiguous_bind() -> TestResult {
-    let fx = fx_or_skip!();
-    let na = fx.node().await?;
-    let (sbx, c) = fx.claimed(&na, Lc::Started).await?;
-    let (f, pod) = (c.fence(), &c.source_pod_uid);
-    let (mut tx, pid) = fx.lock_tx(Some(sbx)).await?;
-    let (snap, art) = Snap::ready(sbx, na.id, Ts::now_utc())
-        .insert(&mut tx)
+    // Idle auto-suspend winning after `enroll` rejects `claim_source_suspend` and ambiguous `bind`.
+    let (sbx2, c) = fx.claimed(&na, Lc::Started).await?;
+    let (f, pod2) = (c.fence(), &c.source_pod_uid);
+    let (mut tx2, pid2) = fx.lock_tx(Some(sbx2)).await?;
+    let (snap, art) = Snap::ready(sbx2, na.id, Ts::now_utc())
+        .insert(&mut tx2)
         .await?;
-    suspend::finalize_with_committed_artifact(&mut tx, sbx, art, ArtifactKind::Full).await?;
-
-    let t = fx.spawn_suspend(&c);
-    is!(fx.commit_race(pid, tx, t).await? => Err(E::InvalidSandboxLifecycle(_, actual, "started")) if actual == "suspended");
-    is!(fx.bind(&f, snap, art, pod).await => Err(E::AmbiguousOrUnownedSuspend(..)));
+    suspend::finalize_with_committed_artifact(&mut tx2, sbx2, art, ArtifactKind::Full).await?;
+    let t2 = fx.spawn_suspend(&c);
+    is!(fx.commit_race(pid2, tx2, t2).await? => Err(E::InvalidSandboxLifecycle(_, actual, "started")) if actual == "suspended");
+    is!(fx.bind(&f, snap, art, pod2).await => Err(E::AmbiguousOrUnownedSuspend(..)));
     is!(fx.cancel(&f).await? => CancelOut::Cancelled(_));
     Ok(())
 }
@@ -616,7 +590,7 @@ async fn race_claim_source_suspend_locks_out_post_t1_idle_projection_and_bind() 
 #[tokio::test]
 async fn race_ordinary_suspend_claim_after_enroll_is_not_adopted_or_reverted() -> TestResult {
     let fx = fx_or_skip!();
-    let (na, p, g1) = (fx.node().await?, &fx.pool, ExecutionGeneration::new(1)?);
+    let (na, p, g1) = (fx.node().await?, &fx.pool, Gen::new(1)?);
     let (sbx, c) = fx.claimed(&na, Lc::Started).await?;
     let (f, pod) = (c.fence(), &c.source_pod_uid);
 
@@ -680,7 +654,7 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
         b.with(|s| s.g = None),
         b.with(|s| s.g = Some(1)),
         b.with(|s| s.node = nb.id),
-        b.with(|s| (s.origin, s.name) = (Some("snapshot"), Some("manual"))),
+        b.with(|s| s.manual = true),
         b.with(|s| s.storage = Some(true)),
         b.with(|s| (s.state, s.ts) = ("creating", ok_ts - ms(5))),
     ] {
@@ -707,11 +681,7 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
     is!(fx.bind(&f, good_snap, good_art, &pod2).await? => BindOut::Bound(_));
 
     // Missing `node_k8s` mapping fails `enroll`/`complete`; missing `pod_ip` fails `complete`.
-    let k = ArtifactKind::Full;
-    run_tx!(&fx.db, |tx| suspend::finalize_with_committed_artifact(
-        &mut tx, sbx, good_art, k
-    )
-    .await)?;
+    fx.finalize_susp(sbx, good_art).await?;
     let no_map = fx.node().await?;
     let (sbx_nm, ex_nm) = fx.sbx(&no_map, Lc::Started).await?;
     exec_sql!(p, "DELETE FROM node_k8s WHERE node_id=$1"; no_map.id);
@@ -727,43 +697,18 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
     is!(fx.complete(&f, nb.id, dst_ip, false).await? => DoneOut::Completed(_));
 
     // In-place pod replacement on same (execution_id, generation) rejects both UIDs on every source transition.
-    let replace = |s: SandboxId, orig: &PodUid| {
-        let (pool, kn) = (p.clone(), na.k8s.clone());
-        let orig = orig.as_str().to_owned();
-        async move {
-            let repl = PodUid::parse(format!("pod-repl-{s}"))?;
-            let q = sql!(
-                "SELECT updated_at FROM sandbox_k8s_executions WHERE sandbox_id=$1 AND active"
-            );
-            let ts: Ts = sqlx::query_scalar(q).bind(s).fetch_one(&pool).await?;
-            let (op, rp, k) = (Some(orig.as_str()), Some(repl.as_str()), Some(kn.as_str()));
-            assert!(
-                k8s_executions::materialize::record_pod_metadata_on_node(
-                    &pool,
-                    s,
-                    1,
-                    op,
-                    Some(ts),
-                    rp,
-                    Some("10.0.0.3"),
-                    k
-                )
-                .await?
-            );
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(repl)
-        }
-    };
     let (sbx_c, c_c) = fx.claimed(&na, Lc::Started).await?;
-    let repl_c = replace(sbx_c, &c_c.source_pod_uid).await?;
+    let repl_c = fx.replace_pod(sbx_c, &na, &c_c.source_pod_uid).await?;
     for pod in [&c_c.source_pod_uid, &repl_c] {
         is!(fx.suspend(&c_c.fence(), pod).await => Err(E::StaleSourceExecution(..)));
     }
     assert_eq!(fx.lc(sbx_c).await?, "started");
 
     let (sbx_p, c_p, p_ts) = fx.suspending(&na, Lc::Started).await?;
-    let (p_snap, p_art) = fx.snap(Snap::for_claim(&c_p, p_ts + ms(10))).await?;
-    let repl_p = replace(sbx_p, &c_p.source_pod_uid).await?;
+    let (p_snap, p_art) = fx.snap_for(&c_p, p_ts, 10).await?;
     let f_p = c_p.fence();
+    is!(fx.cancel_superseded(&f_p).await => Err(E::InvalidSandboxLifecycle(..)));
+    let repl_p = fx.replace_pod(sbx_p, &na, &c_p.source_pod_uid).await?;
     for pod in [&c_p.source_pod_uid, &repl_p] {
         is!(fx.suspend(&f_p, pod).await => Err(E::StaleSourceExecution(..)));
         is!(fx.commit_susp(&f_p, pod, p_art).await => Err(E::StaleSourceExecution(..)));
@@ -778,8 +723,15 @@ async fn race_stale_execution_generation_and_non_migration_receipt_rejection() -
         .bind(c_p.source_execution_id)
         .fetch_one(p)
         .await?;
-    let act_st = get_active(p, sbx_p).await?.unwrap().status;
-    assert!(st == "running" && ca.is_none() && act_st == St::Suspending);
+    assert!(
+        st == "running"
+            && ca.is_none()
+            && get_active(p, sbx_p).await?.unwrap().status == St::Suspending
+    );
+    is!(fx.cancel(&f_p).await => Err(E::InvalidSandboxLifecycle(..)));
+    is!(fx.cancel_superseded(&f_p).await? => CancelOut::Cancelled(_));
+    is!(fx.cancel_superseded(&f_p).await? => CancelOut::AlreadyCancelled(_));
+    assert!(get_active(p, sbx_p).await?.is_none() && fx.lc(sbx_p).await? == "suspending");
     Ok(())
 }
 
@@ -846,6 +798,7 @@ async fn mutating_verbs_reject_non_read_committed_isolation() -> TestResult {
     rr!(tx => cancel(&mut tx, &f));
     rr!(tx => release_uncommitted_source_suspend_and_cancel(&mut tx, &f, pod));
     rr!(tx => yield_to_unowned_source_suspend_and_cancel(&mut tx, &f, pod));
+    rr!(tx => cancel_superseded_source_suspend(&mut tx, &f));
     Ok(())
 }
 
@@ -856,9 +809,7 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
     let (na, nb, p) = (fx.node().await?, fx.node().await?, &fx.pool);
     let (sbx, c, ts) = fx.suspending(&na, Lc::Paused).await?;
     let (f, pod) = (c.fence(), &c.source_pod_uid);
-    let (snap, art) = fx
-        .snap(Snap::for_claim(&c, ts + TimeDuration::milliseconds(10)))
-        .await?;
+    let (snap, art) = fx.snap_for(&c, ts, 10).await?;
     let user = || rl::claim_user_restore_checked(p, sbx, 60, Uuid::now_v7(), 30, None);
     let mig_call = |tok, owner: &'static str, cg: ClaimGeneration| {
         let mut fc = f;
@@ -866,17 +817,15 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
         async move { rl::claim_migration_restore_checked(p, sbx, 60, tok, 30, &fc).await }
     };
     let mig = |tok| mig_call(tok, "controller-a", f.claim_generation);
-
-    let mut tx = p.begin().await?;
-    let miss =
-        suspend_reads::missing_suspending_pod_clear_marker(&mut *tx, sbx, 1, pod.as_str()).await?;
-    tx.rollback().await?;
+    let cm = suspend_reads::missing_suspending_pod_clear_marker;
+    let miss = ro_tx!(p, |tx| cm(&mut *tx, sbx, 1, pod.as_str()).await?);
     let pub0 = fx.lock_pub(na.id, sbx, art, pod, false).await?;
     assert!(pub0 == 0 && miss.is_none() && mig(Uuid::now_v7()).await?.is_none());
 
     fx.commit_susp(&f, pod, art).await?;
+    assert_eq!(fx.lock_proj(snap).await?, 0);
     is!(fx.bind(&f, snap, art, pod).await? => BindOut::Bound(_));
-    assert_eq!(fx.lock_pub(na.id, sbx, art, pod, true).await?, 1);
+    assert!(fx.lock_proj(snap).await? == 1 && fx.lock_pub(na.id, sbx, art, pod, true).await? == 1);
     assert_eq!(fx.lc(sbx).await?, "suspended");
 
     let wrong = PodUid::parse(format!("pod-wrong-{sbx}"))?;
@@ -885,9 +834,13 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
 
     let ev = rl::claim_evacuation_restore_checked(p, sbx, 60, 30, Some(Lc::Paused)).await?;
     assert!(user().await?.is_none() && ev.is_none());
+    for ttl in [0, -5] {
+        let r = rl::claim_migration_restore_checked(p, sbx, ttl, Uuid::now_v7(), 30, &f).await?;
+        assert!(r.is_none());
+    }
     for (o, g) in [
         ("other-owner", f.claim_generation),
-        ("controller-a", ClaimGeneration::new(2)?),
+        ("controller-a", CG::new(2)?),
     ] {
         assert!(mig_call(Uuid::now_v7(), o, g).await?.is_none());
     }
@@ -902,17 +855,24 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
               restore_dispatch_fence_expires_at=NOW() WHERE sandbox_id=$1";
     exec_sql!(p, qr; sbx, Uuid::now_v7());
     exec_sql!(p, "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '1 minute' WHERE id=$1"; sbx);
-    let mut tx = p.begin().await?;
-    let rev = rdf::take_over_reverted_user_restore(&mut *tx, sbx, 60, Uuid::now_v7(), 60).await?;
-    tx.rollback().await?;
-    assert!(rev.is_none());
+    let rev_fn = rdf::take_over_reverted_user_restore;
+    assert!(
+        ro_tx!(p, |tx| rev_fn(&mut *tx, sbx, 60, Uuid::now_v7(), 60)
+            .await?)
+        .is_none()
+    );
     exec_sql!(p, "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1"; sbx);
 
+    // Lease starts from post-lock DB wall clock, not a stale caller tx NOW().
     let tok = Uuid::now_v7();
-    assert_eq!(mig(tok).await?.unwrap().restore_lease_token, Some(tok));
-    assert_eq!(fx.lc(sbx).await?, "restoring");
+    let mut aged = p.begin().await?;
+    exec_sql!(&mut *aged, "SELECT pg_sleep(1.2)");
+    let got = rl::claim_migration_restore_checked(&mut aged, sbx, 1, tok, 30, &f).await?;
+    aged.commit().await?;
+    let ok = got.unwrap().restore_lease_token == Some(tok) && mig(Uuid::now_v7()).await?.is_none();
+    assert!(ok && fx.lc(sbx).await? == "restoring");
 
-    // Fence restore takeovers and ordinary restoring convergence (including paused migration target).
+    // Fence restore takeovers, ordinary wake completion, and restoring convergence.
     fx.restore(sbx, &nb, SrcLc::Paused, 2).await?;
     let qp1 = "UPDATE sandboxes SET lifecycle='restoring',restore_lease_expires_at=NOW()-INTERVAL '1 hour',\
                restore_lease_token=$2,lifecycle_changed_at=NOW()-INTERVAL '1 hour' WHERE id=$1";
@@ -921,24 +881,27 @@ async fn fences_node_published_finalization_and_ordinary_restores_until_owner_au
     exec_sql!(p, qp1; sbx, tok);
     exec_sql!(p, qp2; sbx, tok);
 
-    let mut tx = p.begin().await?;
-    let unsent = rdf::take_over_unsent_user_restore(&mut *tx, sbx, 60, Uuid::now_v7()).await?;
     let age = pplx_space_durations::PositiveDuration::new_panic(Duration::from_secs(60));
     let k8s = SubstrateKind::Kubernetes.as_str();
-    let conv = sweeper::converge_restoring(&mut *tx, sbx, k8s, Lc::Started, age).await?;
-    tx.rollback().await?;
+    let (unsent, conv) = ro_tx!(p, |tx| (
+        rdf::take_over_unsent_user_restore(&mut *tx, sbx, 60, Uuid::now_v7()).await?,
+        sweeper::converge_restoring(&mut *tx, sbx, k8s, Lc::Started, age).await?,
+    ));
     let ps = serde_json::json!([{"sandbox_id": sbx.as_uuid(), "published_lifecycle": "started", "transition_receipt_kind": "heartbeat"}]);
     let pub_r = converge_published_restoring_to_started(&fx.db, nb.id, ps).await?;
-    let redrive = wake::complete_redriven_wake(p, sbx).await?;
-    assert!(
-        unsent.is_none()
-            && !conv
-            && !redrive
-            && pub_r.is_empty()
-            && fx.lc(sbx).await? == "restoring"
+    let (redr, wf, wu) = (
+        wake::complete_redriven_wake(p, sbx).await?,
+        wake::complete_wake(&fx.db, sbx, true).await?,
+        wake::complete_wake(&fx.db, sbx, false).await?,
     );
+    let ok = unsent.is_none() && !conv && !redr && !wf && !wu && pub_r.is_empty();
+    assert!(ok && fx.lc(sbx).await? == "restoring");
 
+    // Destination pod cleanup must not clear the bound artifact pin or strand owner retries.
     exec_sql!(p, "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1"; sbx);
+    run_tx!(p, |tx| {
+        pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, sbx).await
+    })?;
     let mk = rl::claim_markerless_restoring_lease(p, sbx, 60, Uuid::now_v7(), 30).await?;
     assert!(mk.is_none() && user().await?.is_none() && mig(Uuid::now_v7()).await?.is_some());
     Ok(())

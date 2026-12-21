@@ -430,12 +430,12 @@ impl TryFrom<ClaimRow> for MigrationClaim {
             ExecutionGeneration::new(g).map_err(|_| E::CorruptRow(format!("gen {g}")))?;
         let pod =
             PodUid::parse(r.source_pod_uid).map_err(|e| E::CorruptRow(format!("pod: {e}")))?;
-        let cohort = match (r.preferred_cohort_key, r.preferred_cohort_value) {
+        let preferred_cohort = match (r.preferred_cohort_key, r.preferred_cohort_value) {
             (Some(key), Some(value)) => Some(PreferredCohort { key, value }),
             (None, None) => None,
             _ => return Err(E::CorruptRow("partial cohort".into())),
         };
-        let art = match (
+        let artifact_binding = match (
             r.bound_snapshot_id,
             r.bound_local_artifact_id,
             r.artifact_bound_at,
@@ -448,7 +448,7 @@ impl TryFrom<ClaimRow> for MigrationClaim {
             (None, None, None) => None,
             _ => return Err(E::CorruptRow("partial artifact".into())),
         };
-        let comp = match (
+        let completion = match (
             r.destination_node_id,
             r.destination_execution_id,
             r.used_fallback,
@@ -474,9 +474,9 @@ impl TryFrom<ClaimRow> for MigrationClaim {
             source_execution_id: r.source_execution_id,
             source_execution_generation: exec_gen,
             source_pod_uid: pod,
-            preferred_cohort: cohort,
-            artifact_binding: art,
-            completion: comp,
+            preferred_cohort,
+            artifact_binding,
+            completion,
             claimed_at: r.claimed_at,
             source_suspend_claimed_at: r.source_suspend_claimed_at,
             settled_at: r.settled_at,
@@ -581,13 +581,17 @@ fn conn<'a>(tx: &'a mut Tx<'_>) -> impl sqlx::PgExecutor<'a> {
     tx.into_sqlx()
 }
 async fn cancel_row(tx: &mut Tx<'_>, nonce: Uuid) -> ClaimResult<CancelClaimOutcome> {
-    let row = cq(&SQL_CANCEL).bind(nonce).fetch_one(conn(tx)).await;
-    Ok(CancelClaimOutcome::Cancelled(parse_one(row)?))
+    Ok(CancelClaimOutcome::Cancelled(parse_one(
+        cq(&SQL_CANCEL).bind(nonce).fetch_one(conn(tx)).await,
+    )?))
 }
 
 async fn require_read_committed(tx: &mut Tx<'_>) -> ClaimResult<()> {
-    let q = sql!("SELECT current_setting('transaction_isolation')");
-    let iso: String = db(sqlx::query_scalar(q).fetch_one(conn(tx)).await)?;
+    let iso: String = db(sqlx::query_scalar(sql!(
+        "SELECT current_setting('transaction_isolation')"
+    ))
+    .fetch_one(conn(tx))
+    .await)?;
     ensure!(iso == "read committed" => E::UnsupportedTransactionIsolation(iso));
     Ok(())
 }
@@ -615,10 +619,8 @@ async fn lock_sandbox(tx: &mut Tx<'_>, id: SandboxId) -> ClaimResult<Option<SbxR
 
 async fn lock_exec(tx: &mut Tx<'_>, id: SandboxId, ex: Uuid) -> ClaimResult<Option<ExecRow>> {
     let q = sql!(
-        "SELECT generation, state, active, k8s_node_name, pod_uid, \
-                (pod_ip IS NOT NULL) AS has_pod_ip \
-           FROM sandbox_k8s_executions \
-          WHERE sandbox_id = $1 AND id = $2 FOR UPDATE"
+        "SELECT generation, state, active, k8s_node_name, pod_uid, (pod_ip IS NOT NULL) AS has_pod_ip \
+           FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND id = $2 FOR UPDATE"
     );
     db(bind!(sqlx::query_as(q); id, ex)
         .fetch_optional(conn(tx))
@@ -642,14 +644,15 @@ async fn verify_exec(
         .fetch_one(conn(tx))
         .await)?;
     let st_ok = ex.state == "running" || (allow_susp && ex.state == "suspended");
+    let node_ok = !node_mismatch(
+        sbx.active_k8s_node_name.as_deref(),
+        ex.k8s_node_name.as_deref(),
+    );
     let ok = ex.active
         && st_ok
         && ex.pod_uid.as_deref() == Some(pod_uid.as_str())
         && ex.generation == g.get()
-        && !node_mismatch(
-            sbx.active_k8s_node_name.as_deref(),
-            ex.k8s_node_name.as_deref(),
-        )
+        && node_ok
         && !has_succ;
     ensure!(ok => stale());
     Ok(ex)
@@ -662,15 +665,14 @@ async fn verify_claim_source(
     expected_pod: &PodUid,
     allow_susp: bool,
 ) -> ClaimResult<ExecRow> {
-    let src = (
+    let (id, n, ex, g) = (
         c.sandbox_id,
         c.source_node_id,
         c.source_execution_id,
         c.source_execution_generation,
-        &c.source_pod_uid,
     );
-    ensure!(expected_pod == &c.source_pod_uid => E::StaleSourceExecution(src.0, src.2, src.3));
-    verify_exec(tx, sbx, src, allow_susp).await
+    ensure!(expected_pod == &c.source_pod_uid => E::StaleSourceExecution(id, ex, g));
+    verify_exec(tx, sbx, (id, n, ex, g, &c.source_pod_uid), allow_susp).await
 }
 
 const SNAP_SUSPEND_WHERE: &str = "sn.sandbox_id = $1 AND sn.type = 'full' \
@@ -682,7 +684,7 @@ const SNAP_SUSPEND_WHERE: &str = "sn.sandbox_id = $1 AND sn.type = 'full' \
 /// (or a legacy generationless row). Omits a `snapshots.timestamp` cutoff because
 /// `snapshot_store::insert` stamps transaction-start `NOW()`, which can predate
 /// `source_suspend_claimed_at` when an earlier backup tx waited on `sandboxes`.
-async fn ensure_no_snapshot(
+async fn ensure_no_snapshot_for(
     tx: &mut Tx<'_>,
     id: SandboxId,
     node: NodeId,
@@ -696,9 +698,18 @@ async fn ensure_no_snapshot(
         ))
     });
     let q = bind!(sqlx::query_scalar(sqlx::AssertSqlSafe(Q.as_str())); id, g.get(), node);
-    let exists: bool = db(q.fetch_one(conn(tx)).await)?;
-    ensure!(!exists => E::ConcurrentSuspendInProgress(id, g));
+    ensure!(!db::<bool>(q.fetch_one(conn(tx)).await)? => E::ConcurrentSuspendInProgress(id, g));
     Ok(())
+}
+
+async fn ensure_no_snapshot(tx: &mut Tx<'_>, c: &MigrationClaim) -> ClaimResult<()> {
+    ensure_no_snapshot_for(
+        tx,
+        c.sandbox_id,
+        c.source_node_id,
+        c.source_execution_generation,
+    )
+    .await
 }
 
 async fn lock_claim_opt(tx: &mut Tx<'_>, nonce: Uuid) -> ClaimResult<Option<MigrationClaim>> {
@@ -959,7 +970,7 @@ pub async fn enroll(tx: &mut Tx<'_>, req: &EnrollClaimRequest<'_>) -> ClaimResul
         req.source_execution_generation,
     );
     verify_exec(tx, &sbx, (id, node, ex_id, g, req.source_pod_uid), false).await?;
-    ensure_no_snapshot(tx, id, node, g).await?;
+    ensure_no_snapshot_for(tx, id, node, g).await?;
 
     let (ck, cv) = req
         .preferred_cohort
@@ -995,13 +1006,7 @@ pub async fn claim_source_suspend(
     let exp_lc = c.source_lifecycle.as_str();
     req_lc(c.sandbox_id, &sbx.lifecycle, exp_lc)?;
     verify_claim_source(tx, &sbx, &c, expected_source_pod_uid, false).await?;
-    ensure_no_snapshot(
-        tx,
-        c.sandbox_id,
-        c.source_node_id,
-        c.source_execution_generation,
-    )
-    .await?;
+    ensure_no_snapshot(tx, &c).await?;
 
     let q_upd = sql!(
         "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1 AND lifecycle = $2 AND active_node_id = $3 RETURNING lifecycle_changed_at"
@@ -1192,20 +1197,13 @@ pub async fn release_uncommitted_source_suspend_and_cancel(
         return Ok(CancelClaimOutcome::AlreadyCancelled(c));
     }
     verify_suspending(tx, &sbx, &c, expected_source_pod_uid, false).await?;
-    ensure_no_snapshot(
-        tx,
-        c.sandbox_id,
-        c.source_node_id,
-        c.source_execution_generation,
-    )
-    .await?;
+    ensure_no_snapshot(tx, &c).await?;
 
     let q = sql!(
         "UPDATE sandboxes SET lifecycle = $2 WHERE id = $1 AND lifecycle = 'suspending' AND active_node_id = $3"
     );
     let q = bind!(sqlx::query(q); c.sandbox_id, c.source_lifecycle.as_str(), c.source_node_id);
-    let n = rows(q.execute(conn(tx)).await)?;
-    ensure!(n == 1 => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
+    ensure!(rows(q.execute(conn(tx)).await)? == 1 => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
     cancel_row(tx, c.claim_nonce).await
 }
 
@@ -1241,6 +1239,32 @@ pub async fn yield_to_unowned_source_suspend_and_cancel(
     ensure!(has_unowned => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "unowned suspend snapshot in progress"));
     ensure!(!has_owned => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "no migration-owned suspend snapshot"));
     cancel_row(tx, c.claim_nonce).await
+}
+
+/// Cancel a `suspending` claim whose pinned source execution or pod has been
+/// superseded, leaving `sandboxes.lifecycle` untouched so ordinary suspend
+/// recovery can converge it without letting a replacement pod inherit the claim.
+pub async fn cancel_superseded_source_suspend(
+    tx: &mut Tx<'_>,
+    fence: &ClaimFence<'_>,
+) -> ClaimResult<CancelClaimOutcome> {
+    let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
+    if c.status == ClaimStatus::Cancelled {
+        return Ok(CancelClaimOutcome::AlreadyCancelled(c));
+    }
+    ensure!(c.status == ClaimStatus::Suspending => bad_status(&c, "suspending"));
+    req_lc(c.sandbox_id, &sbx.lifecycle, "suspending")?;
+    match verify_claim_source(tx, &sbx, &c, &c.source_pod_uid, true).await {
+        Err(E::StaleSourceExecution(..) | E::SourceNodeMismatch(..)) => {
+            cancel_row(tx, c.claim_nonce).await
+        }
+        Ok(_) => Err(E::InvalidSandboxLifecycle(
+            c.sandbox_id,
+            sbx.lifecycle,
+            "superseded source execution",
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

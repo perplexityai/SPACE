@@ -100,6 +100,12 @@ where
                      WHERE d.sandbox_id = s.id
                        AND d.settled_at IS NULL
                 ) IS NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = s.id
+                       AND mc.status = 'suspending'
+                )
                 AND (cap_pin.pins OR NOT ({clear_marker} OR s.current_local_artifact_id IS NULL) OR {k8s_current})
               FOR UPDATE OF s",
             clear_marker = eligibility.clear_marker,

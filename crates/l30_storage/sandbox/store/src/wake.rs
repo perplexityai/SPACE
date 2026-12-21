@@ -94,6 +94,11 @@ pub async fn complete_wake(
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )
         RETURNING TRUE"
     ))
     .bind(sandbox_id)
