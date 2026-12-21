@@ -30,7 +30,7 @@ On a disposable Linux environment with root loop-mount access, GNU tar,
 e2fsprogs, `attr`, `acl` and `libcap2-bin`, run:
 
 ```bash
-bash templates/firecracker/seed/test-ext4-population.sh
+bash templates/firecracker/seed/tests/test-ext4-population.sh
 ```
 
 Install the CLI from the same source version as the deployment:

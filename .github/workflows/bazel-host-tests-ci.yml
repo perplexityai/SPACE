@@ -38,7 +38,7 @@ jobs:
           mode: gate
           groups: |
             run_btrfs=//bazel:privileged_btrfs_rust_tests,//bazel:run_privileged_test,//ci/scripts:with-nocow-test-filesystem.sh,//scripts:lib/space-smoke-prereqs.sh
-            run_ext4=//templates/firecracker/seed:test_ext4_population,//bazel:run_privileged_test
+            run_ext4=//templates/firecracker/seed/tests:test_ext4_population,//bazel:run_privileged_test
             run_publish=//ci/scripts:test_guest_kernel_publish
 
   privileged-btrfs-rust:
@@ -128,7 +128,7 @@ jobs:
           bazel test --config=ci --profile=bazel-profiles/privileged-ext4.profile.gz \
             --output_groups=-clippy_checks,-rustfmt_checks \
             --test_tag_filters=privileged-ext4 --run_under=//bazel:run_privileged_test \
-            --test_output=errors //templates/firecracker/seed:test_ext4_population
+            --test_output=errors //templates/firecracker/seed/tests:test_ext4_population
       # The guest kernel publisher's test checks the AWS CLI and curl it signs
       # uploads with, so it runs here on the host, with the runner's own
       # tools, rather than on RBE (it is tagged external, local and
