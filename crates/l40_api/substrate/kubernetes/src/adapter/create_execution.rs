@@ -1447,6 +1447,7 @@ impl KubernetesSubstrate {
                 activation_attempt_id,
                 &kueue_timeout.pod_uid,
                 execution_updated_at,
+                None,
             )
             .await
         {
