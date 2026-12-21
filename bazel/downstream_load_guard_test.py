@@ -24,13 +24,14 @@ _MODULE = (
 
 
 def _walk_workspace_files(root: Path) -> dict[str, str]:
-    ignored = {".cache", ".git", ".terraform", ".venv", "__pycache__", "dist", "node_modules", "target"}
+    always_ignored = {".git", "__pycache__", "node_modules"}
+    root_ignored = {".cache", ".terraform", ".venv", "bazel-bin", "bazel-out", "bazel-testlogs", "dist", "target", f"bazel-{root.name}"}
     return {
         (Path(dp) / fn).relative_to(root).as_posix(): (Path(dp) / fn).read_text(encoding="utf-8")
         for dp, dns, fns in os.walk(root)
         if not dns.__setitem__(
             slice(None),
-            sorted(d for d in dns if d not in ignored and not (Path(dp) == root and d.startswith("bazel-"))),
+            sorted(d for d in dns if d not in always_ignored and not (Path(dp) == root and d in root_ignored)),
         )
         for fn in sorted(fns)
         if fn in ("MODULE.bazel", "BUILD.bazel", "BUILD") or fn.endswith(".bzl")
@@ -124,13 +125,20 @@ def test_allows_shimmed_crate_loads_and_dev_only_packages() -> None:
     assert find_violations(files, seed_prefixes=("crates/",)) == []
 
 
-def test_walk_preserves_nested_bazel_prefixed_packages(tmp_path: Path) -> None:
-    (tmp_path / "bazel-bin").mkdir()
-    (tmp_path / "bazel-bin" / "BUILD.bazel").write_text("# output\n", encoding="utf-8")
-    (tmp_path / "crates" / "bazel-helper").mkdir(parents=True)
-    (tmp_path / "crates" / "bazel-helper" / "BUILD.bazel").write_text("# pkg\n", encoding="utf-8")
+def test_walk_preserves_nested_and_non_output_directories(tmp_path: Path) -> None:
+    for rel in (
+        "bazel-bin/BUILD.bazel",
+        f"bazel-{tmp_path.name}/BUILD.bazel",
+        "target/BUILD.bazel",
+        "bazel-app/BUILD.bazel",
+        "crates/bazel-helper/BUILD.bazel",
+        "crates/app/target/rules.bzl",
+    ):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("# test\n", encoding="utf-8")
     walked = _walk_workspace_files(tmp_path)
-    assert "bazel-bin/BUILD.bazel" not in walked and "crates/bazel-helper/BUILD.bazel" in walked
+    assert "bazel-bin/BUILD.bazel" not in walked and f"bazel-{tmp_path.name}/BUILD.bazel" not in walked and "target/BUILD.bazel" not in walked
+    assert {"bazel-app/BUILD.bazel", "crates/bazel-helper/BUILD.bazel", "crates/app/target/rules.bzl"} <= set(walked)
 
 
 def test_follows_constraint_label_dependencies() -> None:
@@ -177,3 +185,38 @@ def test_skips_test_only_seed_packages_without_production_roots() -> None:
         "crates/app/tests/BUILD.bazel": 'load("@rules_shell//shell:sh_test.bzl", "sh_test")\nsh_test(name = "smoke", srcs = ["smoke.sh"])\n',
     }
     assert find_violations(files, seed_prefixes=("crates/",)) == []
+
+
+def test_ignores_metadata_attrs_for_bare_same_package_refs() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/lib/BUILD.bazel": (
+            'rust_library(name = "lib", tags = ["helper"], visibility = ["//visibility:public"])\n'
+            'filegroup(name = "helper", srcs = ["//dev_only:asset"])\n'
+        ),
+        "dev_only/BUILD.bazel": 'load("@rules_shell//shell:sh_test.bzl", "sh_test")\nfilegroup(name = "asset")\n',
+    }
+    assert find_violations(files, seed_prefixes=("crates/",)) == []
+
+
+def test_treats_public_exports_files_as_production_roots() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/assets/BUILD.bazel": 'load("@rules_shell//shell:sh_test.bzl", "sh_test")\nexports_files(["a.txt"])\n',
+        "crates/private/BUILD.bazel": (
+            'load("@rules_shell//shell:sh_test.bzl", "sh_test")\n'
+            'exports_files(["b.txt"], visibility = ["//visibility:private"])\n'
+        ),
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert len(violations) == 1 and "crates/assets/BUILD.bazel:1" in violations[0]
+
+
+def test_resolves_main_repo_at_prefix_loads() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "bazel/helper.bzl": 'load("@rules_python//python:defs.bzl", "py_test")\n',
+        "crates/lib/BUILD.bazel": 'load("@//bazel:helper.bzl", "py_test")\nrust_library(name = "lib", visibility = ["//visibility:public"])\n',
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert len(violations) == 1 and "bazel/helper.bzl:1" in violations[0]

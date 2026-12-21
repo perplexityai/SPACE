@@ -9,6 +9,14 @@ import re
 
 _LABEL_RE = re.compile(r"(?<![@a-zA-Z0-9_./:-])//([a-zA-Z0-9_./-]*)(?::([a-zA-Z0-9_./-]+))?")
 _DEFAULT_FORBIDDEN_NON_CRATE_LOADS = ("@space_dev_test_rules", "//bazel:sh_test.bzl", "//bazel:pytest.bzl")
+_METADATA_ATTRS = frozenset({
+    "name", "visibility", "tags", "features", "deprecation", "edition", "version",
+    "size", "timeout", "crate_name", "importpath", "message", "out", "outs",
+})
+_NON_BARE_REF_ATTRS = frozenset({
+    "args", "cmd", "env", "copts", "cxxopts", "linkopts", "rustc_flags", "rustc_env",
+    "defines", "local_defines", "includes", "go_package", "import_prefix", "strip_import_prefix", "testonly",
+})
 
 
 @dataclass(frozen=True)
@@ -103,16 +111,17 @@ def parse_starlark_loads(content: str, file_path: str, owning_pkg: str | None = 
         if not (call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
             continue
         spec = call.args[0].value
+        norm = spec.removeprefix("@@").removeprefix("@") if spec.startswith(("@//", "@@//")) else spec
         ext_repo: str | None = None
         local_bzl: str | None = None
-        if spec.startswith("@"):
-            raw = spec[1:]
+        if norm.startswith("@"):
+            raw = norm[1:].lstrip("@")
             ext_repo = raw.split("//", 1)[0] if "//" in raw else raw.split(":", 1)[0]
-        elif spec.startswith("//"):
-            pkg_part, _, file_part = spec[2:].partition(":")
+        elif norm.startswith("//"):
+            pkg_part, _, file_part = norm[2:].partition(":")
             local_bzl = f"{pkg_part}/{file_part}" if pkg_part else file_part
         else:
-            rel = spec[1:] if spec.startswith(":") else spec
+            rel = norm[1:] if norm.startswith(":") else norm
             local_bzl = f"{pkg}/{rel}" if pkg else rel
         entries.append(LoadEntry(call.lineno, spec, ext_repo, local_bzl))
     return entries
@@ -149,7 +158,16 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
                 if kw.arg == "default_visibility":
                     default_public = "//visibility:public" in _iter_str_constants(kw.value)
             continue
-        if not fn or fn in ("load", "exports_files", "licenses"):
+        if fn == "exports_files":
+            vis_kw = next((kw for kw in call.keywords if kw.arg == "visibility"), None)
+            ef_public = True if vis_kw is None else ("//visibility:public" in _iter_str_constants(vis_kw.value))
+            srcs_node = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "srcs"), None)
+            if ef_public and srcs_node is not None:
+                for exported in _iter_str_constants(srcs_node):
+                    targets.setdefault(exported, (True, False, set()))
+                    bare_refs.setdefault(exported, set())
+            continue
+        if not fn or fn in ("load", "licenses"):
             continue
         name = _kw_value(call, "name")
         if not isinstance(name, str):
@@ -161,17 +179,18 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
         for kw in call.keywords:
             if kw.arg == "visibility":
                 is_public = "//visibility:public" in _iter_str_constants(kw.value)
-            elif kw.arg != "name":
+            elif kw.arg not in _METADATA_ATTRS:
                 for val in _iter_str_constants(kw.value):
-                    if val.startswith(":") and len(val) > 1:
-                        deps.add((pkg, val[1:]))
-                    elif "//" in val:
-                        for m in _LABEL_RE.finditer(val):
+                    norm = val.removeprefix("@@").removeprefix("@") if val.startswith(("@//", "@@//")) else val
+                    if norm.startswith(":") and len(norm) > 1:
+                        deps.add((pkg, norm[1:]))
+                    elif "//" in norm:
+                        for m in _LABEL_RE.finditer(norm):
                             dp, dn = m.group(1), m.group(2)
                             if dp in known_pkgs and not dp.startswith(("visibility", "conditions")):
                                 deps.add((dp, dn or (dp.rsplit("/", 1)[-1] if dp else "")))
-                    elif val and not val.startswith("@"):
-                        refs.add(val)
+                    elif norm and not norm.startswith("@") and kw.arg not in _NON_BARE_REF_ATTRS:
+                        refs.add(norm)
         targets[name] = (is_public, is_test, deps)
         bare_refs[name] = refs
     for name, (_, _, deps) in targets.items():

@@ -4,14 +4,20 @@ Declared `dev_dependency = True` in `MODULE.bazel` so builds that import SPACE
 as a dependency module never evaluate this extension.
 """
 
-_IGNORED_DIRS = {
-    ".cache": True,
+_ALWAYS_IGNORED_DIRS = {
     ".git": True,
+    "__pycache__": True,
+    "node_modules": True,
+}
+
+_ROOT_IGNORED_DIRS = {
+    ".cache": True,
     ".terraform": True,
     ".venv": True,
-    "__pycache__": True,
+    "bazel-bin": True,
+    "bazel-out": True,
+    "bazel-testlogs": True,
     "dist": True,
-    "node_modules": True,
     "target": True,
 }
 
@@ -20,6 +26,7 @@ def _is_bazel_source(name):
 
 def _bazel_files_repo_impl(repository_ctx):
     root = repository_ctx.path(Label("//:Cargo.toml")).dirname
+    root_workspace_link = "bazel-" + root.basename
     rel_paths = []
     stack = [("", root)]
     for _ in range(100000):
@@ -30,7 +37,9 @@ def _bazel_files_repo_impl(repository_ctx):
             name = entry.basename
             rel = prefix + "/" + name if prefix else name
             if entry.is_dir:
-                if name in _IGNORED_DIRS or (prefix == "" and name.startswith("bazel-")):
+                if name in _ALWAYS_IGNORED_DIRS:
+                    continue
+                if prefix == "" and (name in _ROOT_IGNORED_DIRS or name == root_workspace_link):
                     continue
                 stack.append((rel, entry))
             elif _is_bazel_source(name):
