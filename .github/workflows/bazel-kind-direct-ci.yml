@@ -22,6 +22,9 @@ env:
 
 jobs:
   kind-direct:
+    permissions:
+      contents: read
+      packages: read
     name: Kind Direct Smoke (Bazel systemtest ${{ matrix.shard }}/5)
     if: github.repository == 'perplexityai/SPACE'
     runs-on: ubuntu-24.04-16core
