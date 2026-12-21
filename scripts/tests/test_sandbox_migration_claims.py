@@ -192,17 +192,22 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
 
     def test_valid_shapes_optional_cohort_and_lifecycle_transitions(self) -> None:
         # Cohort preference is optional (both NULL is valid) and paused source lifecycle is valid.
+        # Seed an explicitly old updated_at so the trigger assertion below catches a missing trigger
+        # regardless of clock resolution.
+        seeded_updated_at = datetime(2020, 1, 1, tzinfo=UTC)
         no_cohort = claim(
             self.sandbox,
             source_lifecycle="paused",
             preferred_cohort_key=None,
             preferred_cohort_value=None,
+            updated_at=seeded_updated_at,
         )
         insert_claim(self.conn, no_cohort)
         initial_updated = self.conn.execute(
             f"SELECT updated_at FROM {TABLE} WHERE claim_nonce = %s",
             (no_cohort["claim_nonce"],),
         ).fetchone()[0]
+        self.assertEqual(initial_updated, seeded_updated_at)
 
         # Bind exact durable artifact -> artifact_bound.
         snap_id = uuid.uuid4()
@@ -220,7 +225,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             f"SELECT updated_at FROM {TABLE} WHERE claim_nonce = %s",
             (no_cohort["claim_nonce"],),
         ).fetchone()[0]
-        self.assertGreaterEqual(after_bind_updated, initial_updated)
+        self.assertGreater(after_bind_updated, initial_updated)
 
         # Explicit completion clears active_sandbox_id, records non-source
         # destination + fallback outcome, and sets settled_at. With no
