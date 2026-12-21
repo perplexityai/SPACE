@@ -58,7 +58,8 @@ use crate::{
         ApiProduct, CreateInlinePublicOperationResult, CreatePublicOperation,
         CreatePublicOperationIdempotency, CreatePublicOperationResult, HttpOperationMethod,
         ObservePublicOperationIdempotency, OperationPathTemplate, PublicOperationAdmission,
-        PublicOperationStore, SandboxQuota, SandboxQuotaOutcome, SandboxQuotaRefusal,
+        PublicOperationStore, SandboxBindingObservation, SandboxQuota, SandboxQuotaOutcome,
+        SandboxQuotaRefusal,
     },
     public_sandbox_operations::{
         CreateSandboxOperationPayload, SandboxLifecycleOperationPayload,
@@ -78,6 +79,7 @@ use super::{
 };
 
 const CREATE_SANDBOX_PATH_TEMPLATE: &str = native_routes::CREATE_SANDBOX.path();
+const CREATE_BOUND_SANDBOX_PATH_TEMPLATE: &str = native_routes::CREATE_BOUND_SANDBOX.path();
 const UPDATE_SANDBOX_PATH_TEMPLATE: &str = native_routes::UPDATE_SANDBOX.path();
 const DEFAULT_SANDBOX_LIST_LIMIT: u16 = 100;
 const MAX_SANDBOX_LIST_LIMIT: u16 = 1000;
@@ -97,7 +99,6 @@ pub async fn create_sandbox(
     PublicJson(request): PublicJson<CreateSandboxRequest>,
 ) -> Result<impl IntoResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
-    let template_name = request.template.name().as_str().to_owned();
     let owner = federated
         .as_ref()
         .map(|Extension(AuthFederatedOwner(owner))| owner);
@@ -112,23 +113,57 @@ pub async fn create_sandbox(
         context.egress_profiles = Some(selected);
         context
     });
+    let federated_subject = owner.is_some().then_some(actor.id);
+    admit_native_create(
+        &state,
+        org.id,
+        actor.id,
+        (&idempotency_key).into(),
+        request,
+        federated_create,
+        federated_subject,
+        tenant,
+    )
+    .await
+}
+
+/// Record a native create under `key` with this process's warm-pool and
+/// inline wiring, and answer `202` with its operation. `federated_subject`
+/// is the caller's own user when it is a federated-identity caller, whose
+/// subject limit then applies.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the native create's request-scoped inputs; bundling them only moves the list"
+)]
+pub(super) async fn admit_native_create(
+    state: &AppState,
+    org_id: OrgId,
+    actor_user_id: UserId,
+    key: NativeCreateKey<'_>,
+    request: CreateSandboxRequest,
+    federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
+    federated_subject: Option<UserId>,
+    tenant: Tenant,
+) -> Result<impl IntoResponse + use<>, PublicApiError> {
+    let template_name = request.template.name().as_str().to_owned();
     let pool_claims = native_create_pool_claims_for_env(
         std::env::var(NATIVE_CREATE_POOL_CLAIM_ENV).ok().as_deref(),
         &state.sandbox_controller,
-        || inline_create::InlineCreate::from_env(&state),
+        || inline_create::InlineCreate::from_env(state),
     );
+    let sandbox_quota = state
+        .native_sandbox_limits
+        .for_create(org_id, federated_subject);
     let response = create_native_sandbox_operation(
         &state.pool,
-        org.id,
-        actor.id,
-        &idempotency_key,
+        org_id,
+        actor_user_id,
+        key,
         request,
         federated_create,
         tenant,
         pool_claims,
-        state
-            .native_sandbox_limits
-            .for_create(org.id, owner.is_some().then_some(actor.id)),
+        sandbox_quota,
         Some(&state.inline_lifecycle),
         state.sandbox_resource_limits,
     )
@@ -202,6 +237,33 @@ pub(crate) struct NativeCreatePoolClaims<'a> {
     pub(crate) inline: Option<inline_create::InlineCreate>,
 }
 
+/// The key a native create is recorded under, and the route that names it.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeCreateKey<'a> {
+    key: &'a IdempotencyKey,
+    binding: bool,
+}
+
+impl<'a> NativeCreateKey<'a> {
+    /// The key in the path of `POST /v1/sandbox-bindings/{binding_key}`. The
+    /// create is recorded under it as an idempotency key of that route and
+    /// bound to it as a sandbox binding key, which outlasts the idempotency
+    /// record and refuses the create once the key is released.
+    pub(crate) const fn binding(key: &'a IdempotencyKey) -> Self {
+        Self { key, binding: true }
+    }
+}
+
+/// The `Idempotency-Key` header of `POST /v1/sandboxes`.
+impl<'a> From<&'a IdempotencyKey> for NativeCreateKey<'a> {
+    fn from(key: &'a IdempotencyKey) -> Self {
+        Self {
+            key,
+            binding: false,
+        }
+    }
+}
+
 /// Record a native create.
 ///
 /// `pool_claims` is `None` when admission-time pool claiming is off, which
@@ -235,7 +297,7 @@ pub(crate) async fn create_native_sandbox_operation(
     db: &Db,
     org_id: OrgId,
     actor_user_id: UserId,
-    idempotency_key: &IdempotencyKey,
+    key: impl Into<NativeCreateKey<'_>>,
     request: CreateSandboxRequest,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     tenant: Tenant,
@@ -244,6 +306,10 @@ pub(crate) async fn create_native_sandbox_operation(
     inline: Option<&InlineLifecycle>,
     resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
+    let NativeCreateKey {
+        key: idempotency_key,
+        binding,
+    } = key.into();
     let (request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
         .as_ref()
@@ -263,12 +329,56 @@ pub(crate) async fn create_native_sandbox_operation(
         }))?;
     }
     let store = PublicOperationStore::new(db.clone());
+    let path_template = if binding {
+        CREATE_BOUND_SANDBOX_PATH_TEMPLATE
+    } else {
+        CREATE_SANDBOX_PATH_TEMPLATE
+    };
     let idempotency = CreatePublicOperationIdempotency {
         method: HttpOperationMethod::Post,
-        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        path_template: OperationPathTemplate::new(path_template),
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
+    if binding {
+        // The binding answers first: it outlasts the idempotency record,
+        // and a released key refuses even an exact replay. A key read as
+        // unbound here can still be taken before this create commits; the
+        // admission below then rolls the create back.
+        match store.observe_sandbox_binding(org_id, &idempotency).await? {
+            SandboxBindingObservation::Unbound => {}
+            SandboxBindingObservation::Bound(bound) => {
+                // The key outlives its create's operation, and the answer
+                // to a create is that operation.
+                if store
+                    .fetch_operation(org_id, bound.operation_id)
+                    .await?
+                    .is_none()
+                {
+                    return Err(PublicApiError::conflict_with_reason(
+                        "sandbox binding key holds a sandbox whose create operation is no longer retained; release the key to learn the sandbox",
+                        pplx_space_public_api::CONFLICT_REASON_SANDBOX_BINDING_BOUND,
+                    ));
+                }
+                return Ok(SandboxOperationResponse {
+                    operation_id: bound.operation_id,
+                    sandbox_id: bound.sandbox_id,
+                    operation: None,
+                });
+            }
+            SandboxBindingObservation::Conflict => {
+                return Err(PublicApiError::idempotency_conflict(
+                    "sandbox binding key was already used with a different request body",
+                ));
+            }
+            SandboxBindingObservation::Released => {
+                return Err(PublicApiError::conflict_with_reason(
+                    "sandbox binding key was released and takes no create",
+                    pplx_space_public_api::CONFLICT_REASON_SANDBOX_BINDING_RELEASED,
+                ));
+            }
+        }
+    }
     match check_ceiling_or_resolve_existing(
         &store,
         org_id,
@@ -368,6 +478,7 @@ pub(crate) async fn create_native_sandbox_operation(
             let result = create_unclaimed_operation(
                 &store,
                 &idempotency,
+                binding,
                 sandbox_quota,
                 create(fresh_sandbox_id, &sandbox_id_string, None),
                 cold_inline,
@@ -385,6 +496,9 @@ pub(crate) async fn create_native_sandbox_operation(
             let mut admission = store
                 .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
                 .await?;
+            if binding {
+                admission.bind_sandbox(&idempotency);
+            }
             // A retry or a conflict records no create, so its outcome is
             // never counted.
             match admission.observation().clone() {
@@ -495,6 +609,7 @@ pub(crate) async fn create_native_sandbox_operation(
                             let result = create_unclaimed_operation(
                                 &store,
                                 &idempotency,
+                                binding,
                                 sandbox_quota,
                                 create(fresh_sandbox_id, &sandbox_id_string, None),
                                 cold_inline,
@@ -584,6 +699,7 @@ async fn finished_operation(
 async fn create_unclaimed_operation(
     store: &PublicOperationStore,
     idempotency: &CreatePublicOperationIdempotency<'_>,
+    binding: bool,
     sandbox_quota: Option<SandboxQuota>,
     input: CreatePublicOperation<'_>,
     inline: Option<&InlineLifecycle>,
@@ -599,12 +715,16 @@ async fn create_unclaimed_operation(
         result
     };
     let inline = inline.filter(|_| not_offered.is_none());
-    if inline.is_none() && sandbox_quota.is_none() {
+    // A bound create is recorded through an admission, which binds it.
+    if inline.is_none() && sandbox_quota.is_none() && !binding {
         return Ok(count(store.create_operation(input).await?));
     }
     let mut admission = store
         .begin_operation_admission(org_id, ApiProduct::Native, idempotency)
         .await?;
+    if binding {
+        admission.bind_sandbox(idempotency);
+    }
     let Some(inline) = inline else {
         if let Some(quota) = sandbox_quota {
             admit_within_sandbox_quota(&mut admission, quota).await?;

@@ -1551,6 +1551,21 @@ pub struct PortExposureResponse {
     pub exposure: PortExposure,
 }
 
+/// What a released sandbox binding key holds.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleaseSandboxBindingResponse {
+    /// The sandbox the key's create targets, whether or not the create has
+    /// run. Delete it with `DELETE /v1/sandboxes/{sandbox_id}`. `null` when
+    /// no create was admitted under the key, and none will be.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_public_sandbox_id")
+    )]
+    pub sandbox_id: Option<PublicSandboxId>,
+}
+
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq)]
@@ -2324,6 +2339,16 @@ impl fmt::Display for CommandStartField {
         formatter.write_str(self.as_str())
     }
 }
+
+/// [`CONFLICT_REASON_DETAIL_KEY`] value of a `conflict` for a create under
+/// a sandbox binding key that was released. The key takes no create again;
+/// use a new key.
+pub const CONFLICT_REASON_SANDBOX_BINDING_RELEASED: &str = "sandbox_binding_released";
+
+/// [`CONFLICT_REASON_DETAIL_KEY`] value of a `conflict` for replaying a
+/// create under a sandbox binding key whose operation is no longer
+/// retained. The key still holds its sandbox; releasing the key returns it.
+pub const CONFLICT_REASON_SANDBOX_BINDING_BOUND: &str = "sandbox_binding_bound";
 
 /// [`CONFLICT_REASON_DETAIL_KEY`] value of a `conflict` for replaying a
 /// session create whose session was revoked, has expired or is no longer

@@ -10,7 +10,7 @@ use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_public_api::{
     OperationId, OperationKind, OperationState, OperationTargetType, PublicErrorCode,
     PublicOperationEvent, PublicOperationEventType, PublicOperationRecord, PublicOperationResult,
-    RequestFingerprint,
+    PublicSandboxId, RequestFingerprint,
 };
 use pplx_space_public_operation_store as operation_store;
 use pplx_space_public_operation_store::operations::{ClaimedPublicOperationRow, JoinableOperation};
@@ -132,6 +132,11 @@ pub enum PublicOperationStoreError {
     /// [`Self::Sql`] displayed it.
     #[error("database error: attempted to communicate with a crashed background worker")]
     InlineCommitUnanswered,
+    /// Another writer bound or released the key between this admission's
+    /// [`PublicOperationStore::observe_sandbox_binding`] and its create,
+    /// which was rolled back. Observing again says which.
+    #[error("sandbox binding key was bound or released by a concurrent request")]
+    SandboxBindingTaken,
     #[error("database error: {0}")]
     Sql(#[from] DbError),
 }
@@ -692,8 +697,56 @@ impl PublicOperationStore {
         Ok(PublicOperationAdmission {
             tx,
             observation,
+            binding: None,
             quota_lock_timeout: sandbox_quota::QUOTA_LOCK_TIMEOUT,
         })
+    }
+
+    /// What the sandbox binding key `idempotency.key` holds for
+    /// `idempotency`'s request. A read outside any admission: an `Unbound`
+    /// key can be bound or released before the caller's create commits,
+    /// which [`PublicOperationAdmission::bind_sandbox`] then refuses.
+    pub async fn observe_sandbox_binding(
+        &self,
+        org_id: OrgId,
+        idempotency: &CreatePublicOperationIdempotency<'_>,
+    ) -> Result<SandboxBindingObservation, PublicOperationStoreError> {
+        let Some(binding) =
+            operation_store::bindings::find(&self.db, org_id, idempotency.key.as_str()).await?
+        else {
+            return Ok(SandboxBindingObservation::Unbound);
+        };
+        Ok(match binding.create {
+            // The table admits no unreleased row without a create.
+            _ if binding.released => SandboxBindingObservation::Released,
+            None => SandboxBindingObservation::Released,
+            Some(create)
+                if create.request_fingerprint == idempotency.request_fingerprint.as_str() =>
+            {
+                SandboxBindingObservation::Bound(BoundSandbox {
+                    sandbox_id: create.sandbox_id,
+                    operation_id: create.operation_id,
+                })
+            }
+            Some(_) => SandboxBindingObservation::Conflict,
+        })
+    }
+
+    /// Release the sandbox binding key `key`, so it takes no create from
+    /// now on, and return the create it holds, if one was admitted. A create
+    /// for the key that commits first is the one returned; one that has yet
+    /// to commit is rolled back when it tries. Releasing again returns the
+    /// same create.
+    pub async fn release_sandbox_binding(
+        &self,
+        org_id: OrgId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<BoundSandbox>, PublicOperationStoreError> {
+        let binding = operation_store::bindings::release(&self.db, org_id, key.as_str()).await?;
+        Ok(binding.create.map(|create| BoundSandbox {
+            sandbox_id: create.sandbox_id,
+            operation_id: create.operation_id,
+        }))
     }
 
     pub async fn observe_operation_idempotency(
@@ -1374,9 +1427,39 @@ pub enum CreateInlinePublicOperationResult<P = ()> {
     NotCreated(CreatePublicOperationResult),
 }
 
+/// What a sandbox binding key holds for a create, as
+/// [`PublicOperationStore::observe_sandbox_binding`] read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxBindingObservation {
+    /// No create holds the key and it has not been released.
+    Unbound,
+    /// The key holds this request's create.
+    Bound(BoundSandbox),
+    /// The key holds a create recorded with another request body.
+    Conflict,
+    /// The key was released and takes no create.
+    Released,
+}
+
+/// The create a sandbox binding key holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundSandbox {
+    pub sandbox_id: PublicSandboxId,
+    /// The create's operation, which may no longer be retained.
+    pub operation_id: OperationId,
+}
+
+/// The key and request a new create in an admission is bound with.
+struct SandboxBindingClaim {
+    key: String,
+    request_fingerprint: String,
+}
+
 pub struct PublicOperationAdmission {
     tx: Tx<'static>,
     observation: ObservePublicOperationIdempotency,
+    /// Set by [`Self::bind_sandbox`].
+    binding: Option<SandboxBindingClaim>,
     /// The longest a create waits for one quota lock:
     /// [`sandbox_quota::QUOTA_LOCK_TIMEOUT`]. Tests wait less.
     quota_lock_timeout: Duration,
@@ -1385,6 +1468,62 @@ pub struct PublicOperationAdmission {
 impl PublicOperationAdmission {
     pub const fn observation(&self) -> &ObservePublicOperationIdempotency {
         &self.observation
+    }
+
+    /// Bind the sandbox this admission creates to `idempotency.key` as a
+    /// sandbox binding key, in the create's transaction. A create recorded
+    /// through this admission then commits only if the key held nothing:
+    /// when another create or a release took it first, the create fails
+    /// with [`PublicOperationStoreError::SandboxBindingTaken`] and the
+    /// transaction rolls back. A replay or a conflict records no create and
+    /// binds nothing.
+    pub fn bind_sandbox(&mut self, idempotency: &CreatePublicOperationIdempotency<'_>) {
+        self.binding = Some(SandboxBindingClaim {
+            key: idempotency.key.as_str().to_owned(),
+            request_fingerprint: idempotency.request_fingerprint.as_str().to_owned(),
+        });
+    }
+
+    /// [`create_operation_tx`] in this admission's transaction, followed by
+    /// the binding of a newly created sandbox operation when
+    /// [`Self::bind_sandbox`] asked for one.
+    async fn create_tx(
+        &mut self,
+        input: CreatePublicOperation<'_>,
+    ) -> Result<(CreatePublicOperationResult, SupersededCreates), PublicOperationStoreError> {
+        let org_id = input.org_id;
+        let sandbox_id = self
+            .binding
+            .as_ref()
+            .and(sandbox_queue_target(&input))
+            .and_then(|target_id| PublicSandboxId::from_str(target_id).ok());
+        let (result, superseded) = create_operation_tx(&mut self.tx, input).await?;
+        if let Some(binding) = &self.binding
+            && let CreatePublicOperationResult::Created(operation_id) = result
+        {
+            // A bound operation that targets no sandbox is refused like a
+            // lost key, rather than committed unbound.
+            let bound = match sandbox_id {
+                Some(sandbox_id) => {
+                    operation_store::bindings::bind_create(
+                        &mut self.tx,
+                        operation_store::bindings::NewBoundCreate {
+                            org_id,
+                            binding_key: &binding.key,
+                            request_fingerprint: &binding.request_fingerprint,
+                            operation_id,
+                            sandbox_id,
+                        },
+                    )
+                    .await?
+                }
+                None => false,
+            };
+            if !bound {
+                return Err(PublicOperationStoreError::SandboxBindingTaken);
+            }
+        }
+        Ok((result, superseded))
     }
 
     pub async fn sandbox_belongs_to_org(
@@ -1456,7 +1595,7 @@ impl PublicOperationAdmission {
         let api_product = input.api_product;
         let kind = input.kind;
         let target_type = input.target_type.clone();
-        let (result, superseded) = create_operation_tx(&mut self.tx, input).await?;
+        let (result, superseded) = self.create_tx(input).await?;
         self.tx.commit().await?;
         superseded.record();
         if matches!(result, CreatePublicOperationResult::Created(_)) {
@@ -1493,7 +1632,7 @@ impl PublicOperationAdmission {
         let target_type = input.target_type.clone();
         let org_id = input.org_id;
         let queue = sandbox_queue_target(&input);
-        let (created, superseded) = create_operation_tx(&mut self.tx, input).await?;
+        let (created, superseded) = self.create_tx(input).await?;
         let operation_id = match created {
             CreatePublicOperationResult::Created(operation_id) => operation_id,
             other => {
@@ -1671,7 +1810,7 @@ impl PublicOperationAdmission {
         let api_product = input.api_product;
         let kind = input.kind;
         let target_type = input.target_type.clone();
-        let (result, superseded) = create_operation_tx(&mut self.tx, input).await?;
+        let (result, superseded) = self.create_tx(input).await?;
         if !matches!(result, CreatePublicOperationResult::Created(_)) {
             self.tx.rollback().await?;
             return Ok(result);
@@ -1704,7 +1843,7 @@ impl PublicOperationAdmission {
         let api_product = input.api_product;
         let kind = input.kind;
         let target_type = input.target_type.clone();
-        let (created, superseded) = create_operation_tx(&mut self.tx, input).await?;
+        let (created, superseded) = self.create_tx(input).await?;
         let CreatePublicOperationResult::Created(operation_id) = created else {
             self.tx.rollback().await?;
             return Ok(CreateInlinePublicOperationResult::NotCreated(created));

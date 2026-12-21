@@ -196,8 +196,9 @@ pub(in crate::routes) fn contention_disposition(
 /// SQLSTATE" judgment lives here rather than being re-made in each module that
 /// touches the store. The non-`Sql` variants carry no SQLSTATE: decode
 /// failures on rows this service wrote, which no retry re-reads into
-/// something valid, and `InlineCommitUnanswered`, which only an inline
-/// execution's commit wait returns.
+/// something valid, `InlineCommitUnanswered`, which only an inline
+/// execution's commit wait returns, and `SandboxBindingTaken`, which only a
+/// create under a binding key returns and no admin surface makes.
 ///
 /// [`PublicOperationStore`]: crate::public_operations::PublicOperationStore
 pub(in crate::routes) fn store_contention_disposition(
@@ -216,7 +217,8 @@ pub(in crate::routes) fn store_contention_disposition(
         | StoreError::InvalidStoredForkResult
         | StoreError::InvalidStoredForkPayload(_)
         | StoreError::InvalidStoredFingerprint(_)
-        | StoreError::InlineCommitUnanswered => None,
+        | StoreError::InlineCommitUnanswered
+        | StoreError::SandboxBindingTaken => None,
     }
 }
 

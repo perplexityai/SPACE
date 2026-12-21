@@ -14,6 +14,14 @@ impl From<crate::public_operations::PublicOperationStoreError> for PublicApiErro
         {
             return contended;
         }
+        // The loser of a race for a sandbox binding key recorded nothing;
+        // its retry reads what the winner left.
+        if matches!(
+            error,
+            crate::public_operations::PublicOperationStoreError::SandboxBindingTaken
+        ) {
+            return Self::lock_contention();
+        }
         tracing::error!(error = %error, "public operation store error");
         Self::internal()
     }

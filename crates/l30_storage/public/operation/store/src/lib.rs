@@ -1,6 +1,8 @@
 //! Owning store for public operations state: the `public_operations` queue,
-//! each operation's `public_operation_events`, and the
-//! `public_idempotency_records` that replay a request's response.
+//! each operation's `public_operation_events`, the
+//! `public_idempotency_records` that replay a request's response, and the
+//! `public_sandbox_bindings` that pair a caller's key with its one sandbox
+//! create.
 //!
 //! Verbs are free functions that run in the caller's transaction and under
 //! the locks it holds. Most are executor-generic. This store also owns the
@@ -32,6 +34,7 @@
 //! them, the `lock_timeout` settings that bound a wait, and each outcome's
 //! consequences.
 
+pub mod bindings;
 pub mod claim_queue;
 pub mod events;
 pub mod idempotency;

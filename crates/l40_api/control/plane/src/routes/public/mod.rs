@@ -25,6 +25,7 @@ mod operations;
 mod owner_scope;
 mod ports;
 mod processes;
+mod sandbox_bindings;
 pub(crate) mod sandboxes;
 pub(crate) mod sessions;
 pub(crate) mod snapshots;
@@ -91,6 +92,14 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::GET_TEMPLATE, templates::get_template),
         mount(native::CREATE_SANDBOX, sandboxes::create_sandbox),
         mount(native::CREATE_VOLUME, volumes::create_volume),
+        mount(
+            native::CREATE_BOUND_SANDBOX,
+            sandbox_bindings::create_bound_sandbox,
+        ),
+        mount(
+            native::RELEASE_SANDBOX_BINDING,
+            sandbox_bindings::release_sandbox_binding,
+        ),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
