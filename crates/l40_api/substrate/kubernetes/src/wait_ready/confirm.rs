@@ -42,7 +42,10 @@ pub(super) fn is_live_execution_row(row: &ActiveExecutionStatusRow, generation: 
             Ok(L::Deleting | L::Quarantined | L::Failed) | Err(_)
         )
         && !row.records_stopped_runtime_upgrade
-        && row.state != ActiveExecutionState::RecoveryFailed
+        && !matches!(
+            row.state,
+            ActiveExecutionState::RecoveryFailed | ActiveExecutionState::Suspended
+        )
 }
 
 pub(super) fn target_uid_matches_row(

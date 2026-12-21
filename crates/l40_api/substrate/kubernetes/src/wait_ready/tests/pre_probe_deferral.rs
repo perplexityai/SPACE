@@ -72,6 +72,7 @@ enum OwnCase {
     Retired,
     SuccGen,
     Suspended,
+    SuspendCommitted,
     Deleting,
     DiffIp,
     ClearedIp,
@@ -83,6 +84,7 @@ enum OwnCase {
 #[case::retired(OwnCase::Retired, false)]
 #[case::successor_generation(OwnCase::SuccGen, false)]
 #[case::suspended(OwnCase::Suspended, false)]
+#[case::suspend_committed(OwnCase::SuspendCommitted, false)]
 #[case::deleting(OwnCase::Deleting, false)]
 #[case::different_pod_ip(OwnCase::DiffIp, false)]
 #[case::cleared_pod_ip(OwnCase::ClearedIp, false)]
@@ -116,6 +118,13 @@ async fn record_confirmed_published_rechecks_active_ownership(
                 .await?;
         }
         C::Suspended => stored_lifecycle(p, sbx, "suspended").await?,
+        C::SuspendCommitted => {
+            stored_lifecycle(p, sbx, "suspending").await?;
+            let q = sql!(
+                "UPDATE sandbox_k8s_executions SET state = 'suspended' WHERE sandbox_id = $1 AND generation = 1"
+            );
+            sqlx::query(q).bind(sbx).execute(p).await?;
+        }
         C::Deleting => stored_lifecycle(p, sbx, "deleting").await?,
         C::DiffIp => {
             let st = &sub.store;

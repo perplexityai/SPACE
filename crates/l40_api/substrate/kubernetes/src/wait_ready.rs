@@ -890,6 +890,9 @@ impl KubernetesSubstrate {
             }
         }
         check_pod_schedulable(&pod)?;
+        if unpinned_unsched && assigned_pod_ip(&pod)?.is_none() {
+            *skipped = skip_cached_until(cached_ver.clone(), window);
+        }
         if should_defer_pre_probe_metadata(target, cur_snap.is_recovering()) {
             if let Some(pod_ip) = assigned_pod_ip(&pod)? {
                 if live_rv.is_none() {
