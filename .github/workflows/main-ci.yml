@@ -130,14 +130,95 @@ jobs:
   artifacts:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/artifact-ci.yml
-    # Reads the third-party image mirror and writes the bundle builds' layer
-    # cache (ghcr.io/perplexityai/space-bundle-cache). It builds without
-    # publishing: bazel-main-artifacts-ci.yml publishes the images. The called
-    # bundle job declares id-token: write, so this caller must still grant it.
+    # Refresh the layer cache without publishing images.
     permissions:
       contents: read
       packages: write
+
+  main-artifacts:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-main-artifacts-ci.yml
+    permissions:
+      contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+
+  # Publishes the images main-artifacts verified to the private ECR
+  # repositories in the OSS account (`space/<feature>`), tagged with the
+  # commit. Main pushes only: pull requests, the merge queue and dispatches
+  # never reach this job, and the push role trusts only `main` (so no
+  # `environment`, which would change the OIDC subject). Commit tags are
+  # immutable: crane leaves a tag that already names this digest alone and
+  # the registry rejects one that names another.
+  publish-images:
+    name: Publish Main CI images
+    needs: main-artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && vars.SPACE_ECR_PUSH_ROLE_ARN != ''
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 45
+    permissions:
+      contents: read
       id-token: write
+    env:
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BAZEL_RELEASE_CONFIGS: ${{ needs.main-artifacts.outputs.release_configs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+      # Prepare scripts before exchanging credentials. OIDC permission is
+      # job-wide; the generated scripts run after role assumption.
+      - name: Build the push scripts
+        shell: bash
+        env:
+          # This job has no BuildBuddy writer key; main-artifacts already
+          # built and uploaded these outputs, so read them from the cache.
+          BB_READ_ONLY: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/push"
+          read -ra RELEASE_FLAGS <<<"${BAZEL_RELEASE_CONFIGS}"
+          [[ -n "${BAZEL_RELEASE_CONFIGS}" ]]
+          mapfile -t targets < <(bazel query --output=label 'filter("^//docker:push_", //docker:all)')
+          (( ${#targets[@]} > 0 ))
+          for target in "${targets[@]}"; do
+            bazel run --config=ci "${RELEASE_FLAGS[@]}" \
+              --output_groups=-clippy_checks,-rustfmt_checks \
+              --script_path="${RUNNER_TEMP}/push/${target#//docker:push_}" "${target}"
+          done
+      - name: Assume the ECR push role
+        uses: ./.github/actions/assume-aws-role
+        with:
+          role-arn: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN }}
+          session-name: space-bazel-image-push-${{ github.run_id }}
+          duration-seconds: "3600"
+      - name: Push the images
+        shell: bash
+        env:
+          ROLE_ARN: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN }}
+          REGION: ${{ vars.SPACE_ECR_REGION || 'us-east-1' }}
+        run: |
+          set -euo pipefail
+          registry="$(cut -d: -f5 <<<"${ROLE_ARN}").dkr.ecr.${REGION}.amazonaws.com"
+          # crane reads registry credentials from $DOCKER_CONFIG/config.json;
+          # keep the token in a job-scoped file without the Docker CLI.
+          token="$(aws ecr get-login-password --region "${REGION}")"
+          echo "::add-mask::${token}"
+          auth="$(printf 'AWS:%s' "${token}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          export DOCKER_CONFIG="${RUNNER_TEMP}/docker-config"
+          install -d -m 700 "${DOCKER_CONFIG}"
+          (
+            umask 077
+            printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${registry}" "${auth}" >"${DOCKER_CONFIG}/config.json"
+          )
+          for script in "${RUNNER_TEMP}"/push/*; do
+            feature="$(basename "${script}")"
+            "${script}" --repository "${registry}/space/${feature}" --tag "${GITHUB_SHA}"
+          done
 
   # Builds the Firecracker guest kernel (x86_64 and aarch64) and runs hermetic
   # QEMU TCG boot smoke tests on RBE alongside the shell unit tests.
@@ -375,6 +456,8 @@ jobs:
       - bazel_dependency_vetting
       - bazel_gateway_traffic
       - artifacts
+      - main-artifacts
+      - publish-images
       - bazel_guest_kernel
       - kind_smoke
     steps:
@@ -386,6 +469,9 @@ jobs:
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
+          VERIFIED_RESULT: ${{ needs.main-artifacts.result }}
+          PUBLISH_RESULT: ${{ needs.publish-images.result }}
+          PUBLISH_ENABLED: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN != '' }}
           BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
           KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
         run: |
@@ -397,10 +483,16 @@ jobs:
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
             "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
             "${ARTIFACTS_RESULT}" \
+            "${VERIFIED_RESULT}" \
             "${BAZEL_GUEST_KERNEL_RESULT}" \
             "${KIND_SMOKE_RESULT}"; do
             [[ "${result}" == success ]]
           done
+          if [[ "${PUBLISH_ENABLED}" == true ]]; then
+            [[ "${PUBLISH_RESULT}" == success ]]
+          else
+            [[ "${PUBLISH_RESULT}" == skipped ]]
+          fi
 
   notify-main-ci-failure:
     if: >-

@@ -1,8 +1,6 @@
 name: Bazel Main Artifacts CI
 
 on:
-  push:
-    branches: [main]
   workflow_call:
     inputs:
       skip_artifacts:
@@ -11,6 +9,12 @@ on:
       skip_probe:
         type: boolean
         default: false
+    secrets:
+      BB_RW_KEY:
+        required: false
+    outputs:
+      release_configs:
+        value: ${{ jobs.main-artifacts.outputs.release_configs }}
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -23,6 +27,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Optimize main and manual builds. PRs and queue builds reuse fastbuild.
+  BAZEL_RELEASE_CONFIGS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '--config=release --config=release-opt' || '--config=release' }}
   BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
@@ -32,18 +38,12 @@ jobs:
     if: github.event_name != 'pull_request' || !inputs.skip_artifacts || !inputs.skip_probe
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
-    # Not a required check during the Bazel shadow CI rollout while verifying
-    # stamped Main CI artifact parity (`--config=release`); make it required
-    # once Bazel replaces `artifact-ci.yml` builds.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
-    env:
-      # Main and manual dispatches build what would ship: the optimized
-      # profile the legacy artifact images use. Pull requests and the merge
-      # queue keep the fastbuild profile, whose Rust actions are already
-      # cached by the primary Bazel CI job. Every Bazel step in this job
-      # passes these configs so the analysis cache is reused.
-      BAZEL_RELEASE_CONFIGS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '--config=release --config=release-opt' || '--config=release' }}
+    outputs:
+      release_configs: ${{ steps.config.outputs.release_configs }}
     steps:
+      - id: config
+        run: echo "release_configs=${BAZEL_RELEASE_CONFIGS}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -98,80 +98,3 @@ jobs:
           path: bazel-profiles/*.profile.gz
           retention-days: 7
           if-no-files-found: ignore
-
-  # Publishes the images main-artifacts verified to the private ECR
-  # repositories in the OSS account (`space/<feature>`), tagged with the
-  # commit. Main pushes only: pull requests, the merge queue and dispatches
-  # never reach this job, and the push role trusts only `main` (so no
-  # `environment`, which would change the OIDC subject). Commit tags are
-  # immutable: crane leaves a tag that already names this digest alone and
-  # the registry rejects one that names another.
-  publish-images:
-    name: Publish Main CI images
-    needs: main-artifacts
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && vars.SPACE_ECR_PUSH_ROLE_ARN != ''
-    runs-on: ubuntu-24.04-16core
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      # Same configs as main-artifacts, so the push scripts wrap the images
-      # that job built and verified.
-      BAZEL_RELEASE_CONFIGS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '--config=release --config=release-opt' || '--config=release' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-buildbuddy
-        with:
-          repo-cache: "false"
-      # Everything Bazel builds or downloads happens here, before the push
-      # credentials exist; the push step only runs the written scripts.
-      - name: Build the push scripts
-        shell: bash
-        env:
-          # This job has no BuildBuddy writer key; main-artifacts already
-          # built and uploaded these outputs, so read them from the cache.
-          BB_READ_ONLY: "1"
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/push"
-          read -ra RELEASE_FLAGS <<<"${BAZEL_RELEASE_CONFIGS}"
-          mapfile -t targets < <(bazel query --output=label 'filter("^//docker:push_", //docker:all)')
-          (( ${#targets[@]} > 0 ))
-          for target in "${targets[@]}"; do
-            bazel run --config=ci "${RELEASE_FLAGS[@]}" \
-              --output_groups=-clippy_checks,-rustfmt_checks \
-              --script_path="${RUNNER_TEMP}/push/${target#//docker:push_}" "${target}"
-          done
-      - name: Assume the ECR push role
-        uses: ./.github/actions/assume-aws-role
-        with:
-          role-arn: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN }}
-          session-name: space-bazel-image-push-${{ github.run_id }}
-          duration-seconds: "3600"
-      - name: Push the images
-        shell: bash
-        env:
-          ROLE_ARN: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN }}
-          REGION: ${{ vars.SPACE_ECR_REGION || 'us-east-1' }}
-        run: |
-          set -euo pipefail
-          registry="$(cut -d: -f5 <<<"${ROLE_ARN}").dkr.ecr.${REGION}.amazonaws.com"
-          # crane reads registry credentials from $DOCKER_CONFIG/config.json;
-          # keep the token in a job-scoped file without the Docker CLI.
-          token="$(aws ecr get-login-password --region "${REGION}")"
-          echo "::add-mask::${token}"
-          auth="$(printf 'AWS:%s' "${token}" | base64 -w0)"
-          echo "::add-mask::${auth}"
-          export DOCKER_CONFIG="${RUNNER_TEMP}/docker-config"
-          install -d -m 700 "${DOCKER_CONFIG}"
-          (
-            umask 077
-            printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${registry}" "${auth}" >"${DOCKER_CONFIG}/config.json"
-          )
-          for script in "${RUNNER_TEMP}"/push/*; do
-            feature="$(basename "${script}")"
-            "${script}" --repository "${registry}/space/${feature}" --tag "${GITHUB_SHA}"
-          done
