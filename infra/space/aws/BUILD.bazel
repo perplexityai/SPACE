@@ -19,10 +19,11 @@ _TERRAFORM_FMT_EXTENSIONS = [
     ".tfvars",
 ]
 
-# Local `terraform init` output and local-backend overrides; never checked in.
+# Local `terraform init` output, and the local-backend overrides that
+# `reference/.gitignore` keeps out of git. Overrides elsewhere are checked.
 _LOCAL_ONLY = [
     "**/.terraform/**",
-    "**/*_override.tf",
+    "reference/**/*_override.tf",
 ]
 
 iac_test(
