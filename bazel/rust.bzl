@@ -1144,6 +1144,9 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
             tags = tags,
             timeout = kwargs.get("timeout"),
             visibility = kwargs.get("visibility"),
+            exec_properties = kwargs.get("exec_properties"),
+            env_inherit = kwargs.get("env_inherit"),
+            shard_count = kwargs.get("shard_count"),
         )
         return
     needs_pg = "service-postgres" in tags
