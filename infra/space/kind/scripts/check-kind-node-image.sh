@@ -27,6 +27,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 die() { printf '[check-kind-node-image] ERROR: %s\n' "$*" >&2; exit 1; }
 
+if [[ "${SPACE_KIND_PREBUILT_NODES:-}" == 1 ]]; then
+  # Pin every live container to the IDs the fixture verified against the
+  # declared tarballs. Never look a tag back up after that verification.
+  nodes="$(kind get nodes --name "$KIND_CLUSTER")"
+  [[ -n "$nodes" ]] || die "no nodes found in $KIND_CLUSTER"
+  for node in $nodes; do
+    pool="$(kubectl --context "$KCTX" get node "$node" -o 'jsonpath={.metadata.labels.space\.pplx\.net/node-pool}')"
+    case "$pool" in
+      sandbox|builder) expected="${SPACE_KIND_NODE_IMAGE_ID:?}" ;;
+      infra|"") expected="${SPACE_KIND_BASE_NODE_IMAGE_ID:?}" ;;
+      *) die "$node has unknown pool $pool" ;;
+    esac
+    actual="$(docker container inspect "$node" --format '{{.Image}}')"
+    [[ "$actual" == "$expected" ]] || die "$node runs $actual, expected $expected; recreate the cluster"
+  done
+  exit 0
+fi
+
 kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER" || exit 0
 
 expected_ref="$(bash "$SCRIPT_DIR/kind-node-image.sh" ref)"

@@ -1089,8 +1089,14 @@ alias(
     (
         oci_load(
             name = "kind_" + svc + "_load",
-            image = ":kind_" + svc + "_image",
-            repo_tags = [repo_tag],
+            image = {
+                "node": "//bazel/kind_node:image",
+                "node_base": "//bazel/kind_node:base",
+            }.get(
+                svc,
+                ":kind_" + svc + "_image",
+            ),
+            repo_tags = repo_tag if repo_tag.startswith("//") else [repo_tag],
             tags = ["manual"],
             target_compatible_with = _LINUX_AMD64_ONLY,
         ),
@@ -1122,6 +1128,8 @@ alias(
         ),
     )
     for svc, repo_tag in [
+        ("node", "//bazel/kind_node:node.tag.txt"),
+        ("node_base", "//bazel/kind_node:base.tag.txt"),
         ("api", "space-api:local"),
         ("cluster_controller", "space-cluster-controller:local"),
         ("data_plane", "space-data-plane:local"),
@@ -1150,6 +1158,8 @@ filegroup(
         ":kind_data_plane_tarball",
         ":kind_fake_ec2_tarball",
         ":kind_key_broker_tarball",
+        ":kind_node_base_tarball",
+        ":kind_node_tarball",
         ":kind_seed_publish_tarball",
         ":kind_sts_bridge_tarball",
         ":kind_ui_tarball",
@@ -1193,6 +1203,8 @@ cat > $@ <<EOF
     "sha256": "$${{rootfs_sha}}"
   }},
   "images": [
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:node.tag.txt))" $(execpath :kind_node_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:base.tag.txt))" $(execpath :kind_node_base_tarball_sha256)),
     $$(img_entry "space-api:local" $(execpath :kind_api_tarball_sha256)),
     $$(img_entry "space-data-plane:local" $(execpath :kind_data_plane_tarball_sha256)),
     $$(img_entry "space-ui:local" $(execpath :kind_ui_tarball_sha256)),
@@ -1210,6 +1222,10 @@ EOF
 genrule(
     name = "kind_service_images_manifest",
     srcs = [
+        "//bazel/kind_node:node.tag.txt",
+        "//bazel/kind_node:base.tag.txt",
+        ":kind_node_tarball_sha256",
+        ":kind_node_base_tarball_sha256",
         ":kind_api_tarball_sha256",
         ":kind_data_plane_tarball_sha256",
         ":kind_ui_tarball_sha256",

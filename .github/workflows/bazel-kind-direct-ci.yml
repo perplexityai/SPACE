@@ -32,6 +32,7 @@ jobs:
         shard: [1, 2, 3, 4, 5]
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
+      KIND_BAZEL_CONFIG: kind-test-hooks
       BB_READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
@@ -88,6 +89,12 @@ jobs:
           source scripts/lib/space-smoke-prereqs.sh
           space_smoke_prepare_encrypted_targets
 
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "true"
+          repo-cache-prefix: "bazel-repo-contents-kind-v1-${{ hashFiles('MODULE.bazel') }}"
+          runner-fingerprint-pin: "bazel/systemtest/kind_host_salt.txt"
+
       - name: Start background Kind cluster preparation
         env:
           SPACE_KIND_CLUSTER: space-local
@@ -99,27 +106,17 @@ jobs:
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
-          # Prepare the cluster while Bazel builds the service images and seed.
+          # Load first so cluster creation can overlap service builds.
+          source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
             exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
             trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
             t0=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh ensure ==="
-            bash infra/space/kind/scripts/kind-node-image.sh ensure
-            t1=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] precreate: kind-node-image.sh finished ($((t1 - t0))s) ==="
             bash infra/space/kind/scripts/prepare-cluster.sh
-            t2=$SECONDS
-            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((t2 - t1))s, total $((t2 - t0))s) ==="
+            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
           ' _ "${precreate_done}"
-
-      - uses: ./.github/actions/setup-buildbuddy
-        with:
-          repo-cache: "true"
-          repo-cache-prefix: "bazel-repo-contents-kind-v1"
-          runner-fingerprint-pin: "bazel/systemtest/kind_host_salt.txt"
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
@@ -145,7 +142,7 @@ jobs:
           SPACE_KIND_PRECREATED_CLUSTER=1 \
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
-              --config=kind-test-hooks \
+              --config="$KIND_BAZEL_CONFIG" \
               --remote_download_outputs=toplevel \
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \
