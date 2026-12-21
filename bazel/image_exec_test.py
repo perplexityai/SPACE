@@ -19,6 +19,20 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_oci_image as oci
 
 
+def check_coverage(raw, layouts):
+    """Every image must run a probe or be explicitly exempted."""
+    probed = {p["image"] for p in raw["placements"] if p["runtime"] == "image"}
+    payload = set(raw["payload_only"])
+    missing = layouts.keys() - probed - payload
+    unknown = (probed | payload) - layouts.keys()
+    overlap = probed & payload
+    if missing or unknown or overlap:
+        raise ValueError(
+            f"image coverage: untested={sorted(missing)}, "
+            f"unknown={sorted(unknown)}, also payload-only={sorted(overlap)}"
+        )
+
+
 def placements(raw, layouts):
     """Check explicit coverage in the final layout, including new binaries."""
     plan = {}
@@ -205,6 +219,7 @@ def main(policy, seed, debugfs, *images):
         name: oci.resolve_runfile(location, expect_dir=True).absolute()
         for name, location in (arg.split("=", 1) for arg in images)
     }
+    check_coverage(raw, layouts)
     plan = placements(raw, layouts)
     if os.geteuid() == 0:
         raise RuntimeError("the host runtime must run rootless")
