@@ -104,6 +104,7 @@ build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 # Dispatch-only release smoke: use opt defaults and ThinLTO instead of
 # kind-release's reduced optimization and parallel codegen settings.
 build:kind-release-thinlto --nostamp
+build:kind-release-thinlto --//bazel/core:release_features=true
 build:kind-release-thinlto --compilation_mode=opt
 build:kind-release-thinlto --@rules_rust//rust/settings:lto=thin
 build:kind-release-thinlto --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
