@@ -400,3 +400,130 @@ async fn inventory_reads_are_unavailable_while_space_is() {
         tonic::Code::Unavailable
     );
 }
+
+/// What the Gateway does on its own once a sandbox's delete has been
+/// answered: it reads the inventory, and never sends the delete again.
+async fn inventory_sweeps(driver: &SpaceComputeDriver, sandbox_id: &str) {
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        // What the reads return is not the point: nothing here deletes.
+        let _listed = driver
+            .list_sandboxes(Request::new(ListSandboxesRequest {}))
+            .await;
+        let _read = get(driver, sandbox_id).await;
+    }
+}
+
+/// The Gateway's cleanup of a sandbox whose create it gave up on, whatever
+/// the driver answers.
+async fn cleanup(driver: &SpaceComputeDriver, sandbox_id: &str) -> Result<bool, Status> {
+    driver
+        .delete_sandbox(Request::new(DeleteSandboxRequest {
+            sandbox_id: sandbox_id.to_owned(),
+            name: String::new(),
+        }))
+        .await
+        .map(|response| response.into_inner().deleted)
+}
+
+// The driver that sent a create is gone, and with it the request: only the
+// sandbox ID is left to find the create SPACE accepted.
+#[tokio::test(start_paused = true)]
+async fn delete_after_a_restart_reaches_a_create_space_accepted_and_has_not_listed() {
+    let space = FakeSpace::new();
+    space.hold_creates();
+    let timed_out = create(&driver(&space), gateway_sandbox("sb-1", &[])).await;
+    assert_eq!(timed_out.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+
+    let restarted = driver(&space);
+    delete(&restarted, "sb-1").await;
+    space.finish_creates();
+    inventory_sweeps(&restarted, "sb-1").await;
+
+    assert_eq!(space.sandboxes(), [], "the create outlived its delete");
+}
+
+// The create never reached SPACE before the Gateway cleaned up after it, so
+// the cleanup found nothing. Nothing may be created once it has answered.
+#[tokio::test(start_paused = true)]
+async fn a_create_that_reaches_space_after_its_cleanup_leaves_no_sandbox() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    space.strand_creates();
+    let unanswered = create(&driver, gateway_sandbox("sb-1", &[])).await;
+    assert_eq!(
+        unanswered.unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
+
+    delete(&driver, "sb-1").await;
+    space.deliver_stranded_creates();
+    inventory_sweeps(&driver, "sb-1").await;
+
+    assert_eq!(space.sandboxes(), [], "the create outlived its delete");
+}
+
+// The Gateway keeps a sandbox whose delete failed in `Deleting` and answers
+// a repeated delete itself, so the driver is not called for it again.
+#[tokio::test(start_paused = true)]
+async fn cleanup_that_space_failed_is_finished_without_another_delete_call() {
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    space.hold_creates();
+    let timed_out = create(&driver, gateway_sandbox("sb-1", &[])).await;
+    assert_eq!(timed_out.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+
+    space.set_unavailable(true);
+    let failed = cleanup(&driver, "sb-1").await;
+    assert!(failed.is_err(), "{failed:?}");
+    space.set_unavailable(false);
+    space.finish_creates();
+    inventory_sweeps(&driver, "sb-1").await;
+
+    assert_eq!(space.sandboxes(), [], "nothing finished the cleanup");
+}
+
+// Cleanup the Gateway asked one driver process for is owed by the next: the
+// Gateway does not ask again after a restart either.
+#[tokio::test(start_paused = true)]
+async fn cleanup_left_unfinished_is_finished_by_the_next_driver_process() {
+    let space = FakeSpace::new();
+    let stopping = CancellationToken::new();
+    let first = SpaceComputeDriver::new(config(), space.api(), stopping.clone());
+    create(&first, gateway_sandbox("sb-1", &[])).await.unwrap();
+    space.fail_deletes(usize::MAX);
+    let _answer = cleanup(&first, "sb-1").await;
+    assert_eq!(space.sandboxes().len(), 1, "the delete was meant to fail");
+    stopping.cancel();
+    drop(first);
+
+    space.fail_deletes(0);
+    let restarted = driver(&space);
+    inventory_sweeps(&restarted, "sb-1").await;
+
+    assert_eq!(space.sandboxes(), [], "nothing finished the cleanup");
+}
+
+// A delete SPACE keeps failing is retried for as long as the sandbox exists,
+// less and less often.
+#[tokio::test(start_paused = true)]
+async fn cleanup_space_keeps_failing_is_retried_less_often_and_not_given_up() {
+    const WINDOW: Duration = Duration::from_secs(600);
+    let space = FakeSpace::new();
+    let driver = driver(&space);
+    create(&driver, gateway_sandbox("sb-1", &[])).await.unwrap();
+    space.fail_deletes(usize::MAX);
+    let _answer = cleanup(&driver, "sb-1").await;
+
+    let answered = space.delete_keys().len();
+    tokio::time::sleep(WINDOW).await;
+    let first_window = space.delete_keys().len() - answered;
+    tokio::time::sleep(WINDOW).await;
+    let second_window = space.delete_keys().len() - answered - first_window;
+
+    assert!(second_window > 0, "the delete was given up");
+    assert!(
+        first_window > second_window,
+        "{first_window} deletes, then {second_window}: the retries did not back off"
+    );
+}
