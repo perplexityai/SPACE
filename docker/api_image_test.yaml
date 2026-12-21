@@ -29,6 +29,12 @@ fileExistenceTests:
     path: "/space/smoke/venv/bin/python"
     shouldExist: true
     permissions: "Lrwxrwxrwx"
+  - name: "/space belongs to space-api"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 952
+    gid: 952
   - name: "space-api-svc"
     path: "/space/bin/space-api-svc"
     shouldExist: true
@@ -81,6 +87,14 @@ fileContentTests:
     path: "/space/smoke/venv/bin/python"
     expectedContents:
       - '^#!/bin/sh\nexec /space/smoke/bin/space_cluster_smoke\.runfiles/_main/\S+\.venv/bin/python3 "\$@"\n$'
+  - name: "space-api resolves by name with HOME=/space"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-api:[^:]*:952:952:[^:]*:/space:[^:]*$"
+  - name: "group space-api resolves by name"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-api:[^:]*:952:"
   - name: "space_cluster_smoke uses shell bootstrap without system python3"
     path: "/space/smoke/bin/space_cluster_smoke"
     expectedContents:
