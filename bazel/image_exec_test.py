@@ -92,7 +92,8 @@ def command_probes(raw, layouts):
     for item in items:
         if (
             not isinstance(item, dict)
-            or not required <= item.keys() <= required | overrides
+            or not required <= item.keys() <= required | overrides | {"scratch_tmp"}
+            or not isinstance(item.get("scratch_tmp", False), bool)
             or item["image"] not in layouts
             or not isinstance(item["argv"], list)
             or not all(isinstance(arg, str) for arg in item["argv"])
@@ -118,6 +119,7 @@ def probe(
     entrypoint=None,
     workdir=None,
     user=None,
+    scratch_tmp=False,
     seed=False,
 ):
     # Podman honors the image's configured user/workdir. The seed runs as
@@ -136,6 +138,9 @@ def probe(
         "--http-proxy=false",
         "--env=LD_BIND_NOW=1",
     ]
+    if scratch_tmp:
+        # Private, bounded scratch space only; never mount a host directory.
+        command.append("--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=1m,mode=1777")
     for flag, value in (
         ("entrypoint", entrypoint),
         ("workdir", workdir),
@@ -155,9 +160,12 @@ def probe(
         check=False,
     )
     if run.returncode != exit_code or not re.search(output_regex, run.stdout):
+        output = run.stdout
+        if len(output) > 2000:
+            output = output[:1000] + "\n...\n" + output[-1000:]
         raise RuntimeError(
             f"{entrypoint or runtime} {argv}: expected {exit_code} and {output_regex!r}, "
-            f"got {run.returncode}: {run.stdout[:1000]}"
+            f"got {run.returncode}: {output}"
         )
 
 
