@@ -1,81 +1,98 @@
-load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+# Downstream-consumable seed rootfs (@space//bazel/seed:rootfs). Keep this
+# package free of dev_dependency loads; the OCI image lives in ./image and the
+# tests in ./tests. //bazel:downstream_load_guard_test enforces this.
+
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_distroless//distroless:defs.bzl", "cacerts")
-load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
-load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
-load("@rules_python//python:defs.bzl", "py_binary")
-load("//bazel:oci.bzl", "space_oci_image_test")
-load("//bazel:pytest.bzl", "space_py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
+load(":seed.bzl", "LINUX_SEED_COMPATIBLE", "SEED_ARCH_FLAG")
 
-_LINUX_SEED_COMPATIBLE = select({
-    "//bazel:linux_x86_64": [],
-    "//bazel:linux_aarch64": [],
-    "//conditions:default": ["@platforms//:incompatible"],
-})
+package(default_visibility = ["//bazel/seed:__subpackages__"])
 
-_SEED_ARCH = select({
-    "//bazel:linux_aarch64": "arm64",
-    "//bazel:linux_x86_64": "amd64",
-})
+# Hermetic e2fsprogs binaries from BCR e2fsprogs@1.47.4.bcr.1 for the seed
+# rootfs builder and Kind runtime SSH key injection (build-seed.sh);
+# //bazel/seed/tests:verify_seed_rootfs_test exercises them end-to-end.
+alias(
+    name = "debugfs",
+    actual = "@e2fsprogs//:debugfs",
+    visibility = ["//visibility:public"],
+)
 
-_SEED_ARCH_FLAG = select({
-    "//bazel:linux_aarch64": ["arm64"],
-    "//bazel:linux_x86_64": ["amd64"],
-})
+alias(
+    name = "dumpe2fs",
+    actual = "@e2fsprogs//:dumpe2fs",
+    visibility = ["//visibility:public"],
+)
 
-# Expose individual hermetic e2fsprogs binaries from upstream BCR
-# e2fsprogs@1.47.4.bcr.1 for both the seed rootfs builder action and Kind
-# runtime SSH key injection (build-seed.sh). The temporary local
-# bazel/patches/e2fsprogs-tools.patch (including e2fsprogs_tools_test) was
-# upstreamed into e2fsprogs@1.47.4.bcr.1 (bazelbuild/bazel-central-registry#12374),
-# and :verify_seed_rootfs_test exercises these binaries end-to-end on :rootfs.
-[
-    alias(
-        name = name,
-        actual = actual,
-        visibility = ["//visibility:public"],
-    )
-    for name, actual in [
-        ("debugfs", "//bazel/worker:debugfs"),
-        ("dumpe2fs", "//bazel/worker:dumpe2fs"),
-        ("e2fsck", "//bazel/worker:e2fsck"),
-        ("mke2fs", "//bazel/worker:mkfs.ext4"),
-        ("resize2fs", "//bazel/worker:resize2fs"),
-        ("tune2fs", "//bazel/worker:tune2fs"),
-    ]
-]
+alias(
+    name = "e2fsck",
+    actual = "@e2fsprogs//:e2fsck",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "mke2fs",
+    actual = "@e2fsprogs//:mkfs.ext4",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "resize2fs",
+    actual = "@e2fsprogs//:resize2fs",
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "tune2fs",
+    actual = "@e2fsprogs//:tune2fs",
+    visibility = ["//visibility:public"],
+)
 
 cacerts(
     name = "seed_cacerts",
     package = select({
-        "//bazel:linux_aarch64": "@seed_resolute_apt//ca-certificates/arm64:data",
-        "//bazel:linux_x86_64": "@seed_resolute_apt//ca-certificates/amd64:data",
+        "//bazel/core:linux_aarch64": "@seed_resolute_apt//ca-certificates/arm64:data",
+        "//bazel/core:linux_x86_64": "@seed_resolute_apt//ca-certificates/amd64:data",
     }),
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
 )
 
-py_binary(
-    name = "extract_spaced_version_bin",
-    srcs = ["extract_spaced_version.py"],
-    main = "extract_spaced_version.py",
-)
-
-run_binary(
+# Generated from the Starlark workspace version instead of //:Cargo.toml: the
+# root package loads dev-only rules, so downstream modules cannot read it.
+write_file(
     name = "spaced_version",
-    srcs = ["//:Cargo.toml"],
-    outs = ["spaced_version.txt"],
-    args = [
-        "--cargo-toml",
-        "$(execpath //:Cargo.toml)",
-        "--output",
-        "$(execpath spaced_version.txt)",
+    out = "spaced_version.txt",
+    content = [
+        WORKSPACE_VERSION,
+        "",
     ],
-    tool = ":extract_spaced_version_bin",
 )
 
 filegroup(
     name = "rootfs_files",
     srcs = glob(["rootfs_files/**"]),
+)
+
+exports_files(["e2fsck.conf"])
+
+py_library(
+    name = "build_seed_rootfs_lib",
+    srcs = ["build_seed_rootfs.py"],
+    imports = ["."],
+    deps = [
+        "//bazel/usrmerge:usrmerge_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Separate from build_seed_rootfs_lib so manifest edits do not rebuild the
+# rootfs images.
+py_library(
+    name = "write_seed_manifest_lib",
+    srcs = ["write_seed_manifest.py"],
+    imports = ["."],
 )
 
 py_binary(
@@ -90,10 +107,7 @@ py_binary(
         ":tune2fs",
     ],
     main = "build_seed_rootfs.py",
-    deps = [
-        "//bazel/worker:usrmerge_lib",
-        "@rules_python//python/runfiles",
-    ],
+    deps = [":build_seed_rootfs_lib"],
 )
 
 # Stage 1a: Cached Ubuntu 26.04 base ext4 rootfs (apt packages + CA bundle +
@@ -104,6 +118,7 @@ run_binary(
     srcs = [
         "e2fsck.conf",
         "mke2fs.conf",
+        "rootfs_files/etc/passwd",
         ":rootfs_files",
         ":seed_cacerts",
         "@seed_resolute_apt//:flat",
@@ -112,13 +127,13 @@ run_binary(
     args = [
         "base",
         "--arch",
-    ] + _SEED_ARCH_FLAG + [
+    ] + SEED_ARCH_FLAG + [
         "--apt-tar",
         "$(execpath @seed_resolute_apt//:flat)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
-        "--rootfs-files-dir",
-        "bazel/seed/rootfs_files",
+        "--rootfs-files-marker",
+        "$(execpath rootfs_files/etc/passwd)",
         "--mke2fs-config",
         "$(execpath mke2fs.conf)",
         "--e2fsck-config",
@@ -136,7 +151,7 @@ run_binary(
         "--output",
         "$(execpath base_rootfs.ext4)",
     ],
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
     tool = ":build_seed_rootfs_bin",
     tools = [
         ":debugfs",
@@ -186,7 +201,7 @@ run_binary(
         "--output",
         "$(execpath rootfs.ext4)",
     ],
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
     tool = ":build_seed_rootfs_bin",
     tools = [
         ":debugfs",
@@ -215,139 +230,13 @@ run_binary(
         "--rootfs",
         "$(execpath :rootfs)",
         "--arch",
-    ] + _SEED_ARCH_FLAG + [
+    ] + SEED_ARCH_FLAG + [
         "--sha256-out",
         "$(execpath rootfs.ext4.sha256)",
         "--manifest-out",
         "$(execpath seed-manifest.json)",
     ],
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
+    target_compatible_with = LINUX_SEED_COMPATIBLE,
     tool = ":write_seed_manifest_bin",
     visibility = ["//visibility:public"],
-)
-
-pkg_tar(
-    name = "seed_rootfs_layer",
-    srcs = [":rootfs"],
-    extension = "tar.gz",
-    mode = "0644",
-    package_dir = "/",
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-    visibility = ["//visibility:public"],
-)
-
-pkg_tar(
-    name = "seed_manifest_layer",
-    srcs = [":seed_manifest"],
-    mode = "0644",
-    package_dir = "/",
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-    visibility = ["//visibility:public"],
-)
-
-expand_template(
-    name = "seed_rootfs_image_labels",
-    out = "seed_rootfs_image.labels",
-    stamp = -1,
-    stamp_substitutions = {
-        "{STABLE_GIT_SHA}": "{{STABLE_GIT_SHA}}",
-    },
-    substitutions = {
-        "{STABLE_GIT_SHA}": "unknown",
-    },
-    template = [
-        "org.opencontainers.image.title=space-seed-rootfs",
-        "org.opencontainers.image.description=Immutable Firecracker seed ext4 rootfs artifact bundle.",
-        "org.opencontainers.image.revision={STABLE_GIT_SHA}",
-        "",
-    ],
-)
-
-oci_image(
-    name = "seed_rootfs_image",
-    architecture = _SEED_ARCH,
-    labels = ":seed_rootfs_image_labels",
-    os = "linux",
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-    tars = [
-        ":seed_rootfs_layer",
-        ":seed_manifest_layer",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-oci_push(
-    name = "seed_rootfs_image_push",
-    image = ":seed_rootfs_image",
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-    visibility = ["//visibility:public"],
-)
-
-space_py_test(
-    name = "build_seed_rootfs_test",
-    size = "small",
-    srcs = [
-        "build_seed_rootfs.py",
-        "build_seed_rootfs_test.py",
-        "extract_spaced_version.py",
-        "write_seed_manifest.py",
-    ],
-    data = [":rootfs_files"],
-    imports = ["."],
-    deps = [
-        "//bazel/worker:usrmerge_lib",
-        "@rules_python//python/runfiles",
-    ],
-)
-
-expand_template(
-    name = "seed_rootfs_image_test_config",
-    out = "seed_rootfs_image_test.resolved.yaml",
-    substitutions = select({
-        "//bazel:linux_aarch64": {
-            "{SEED_ARCH}": "arm64",
-        },
-        "//bazel:linux_x86_64": {
-            "{SEED_ARCH}": "amd64",
-        },
-    }),
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-    template = "seed_rootfs_image_test.yaml",
-)
-
-space_oci_image_test(
-    name = "seed_rootfs_image_test",
-    args = select({
-        "//bazel:linux_aarch64": [
-            "--platform",
-            "linux/arm64",
-        ],
-        "//bazel:linux_x86_64": [
-            "--platform",
-            "linux/amd64",
-        ],
-    }),
-    configs = [":seed_rootfs_image_test_config"],
-    image = ":seed_rootfs_image",
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-)
-
-space_py_test(
-    name = "verify_seed_rootfs_test",
-    size = "medium",
-    srcs = ["verify_seed_rootfs_test.py"],
-    data = [
-        "e2fsck.conf",
-        ":debugfs",
-        ":e2fsck",
-        ":rootfs",
-    ],
-    env = {
-        "DEBUGFS_BIN": "$(rlocationpath :debugfs)",
-        "E2FSCK_BIN": "$(rlocationpath :e2fsck)",
-        "E2FSCK_CONFIG_FILE": "$(rlocationpath e2fsck.conf)",
-        "SEED_ROOTFS": "$(rlocationpath :rootfs)",
-    },
-    target_compatible_with = _LINUX_SEED_COMPATIBLE,
-    deps = ["@rules_python//python/runfiles"],
 )

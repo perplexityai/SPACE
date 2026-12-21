@@ -14,12 +14,12 @@ load(
     _sh_test = "sh_test",
 )
 load("@with_cfg.bzl", "with_cfg")
+load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
 
 _REPO_ROOT = Label("//:Cargo.toml").workspace_root
 
-# Matches [workspace.package].version in Cargo.toml and version in MODULE.bazel
-# so targets without an explicit version attribute still receive CARGO_PKG_VERSION.
-_WORKSPACE_VERSION = "0.8.2"
+# Targets without an explicit version attribute still receive CARGO_PKG_VERSION.
+_WORKSPACE_VERSION = WORKSPACE_VERSION
 
 _LIBRARY_ROOTS = (
     "crates/l10_foundation/",

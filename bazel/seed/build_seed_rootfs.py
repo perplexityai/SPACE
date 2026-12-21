@@ -39,7 +39,7 @@ try:
         rewrite_usrmerge_path,
     )
 except ImportError:  # pragma: no cover - allows standalone pytest invocation from repo root
-    from bazel.worker.usrmerge_lib import (
+    from bazel.usrmerge.usrmerge_lib import (
         PRUNED_PREFIXES as _PRUNED_PREFIXES,
         USRMERGE_PREFIXES as _USRMERGE_PREFIXES,
         is_pruned_path,
@@ -885,6 +885,9 @@ def main() -> None:
     base_parser.add_argument("--apt-tar", required=True, type=Path)
     base_parser.add_argument("--cacerts-tar", required=True, type=Path)
     base_parser.add_argument("--rootfs-files-dir", type=Path, default=None)
+    # A file inside rootfs_files/ locates the directory under both _main and
+    # external/<repo>/ execroots, which a fixed relative directory cannot.
+    base_parser.add_argument("--rootfs-files-marker", type=Path, default=None)
     base_parser.add_argument("--mke2fs-config", type=Path, default=None)
     base_parser.add_argument("--e2fsck-config", type=Path, default=None)
     base_parser.add_argument("--e2fsprogs-bin", action="append", required=True)
@@ -906,6 +909,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "base":
+        if args.rootfs_files_marker is not None:
+            if args.rootfs_files_dir is not None:
+                parser.error("--rootfs-files-dir and --rootfs-files-marker are mutually exclusive")
+            args.rootfs_files_dir = args.rootfs_files_marker.parent.parent
         e2fsprogs_bins = _find_e2fsprogs_bins(
             args.e2fsprogs_bin, required=_BASE_REQUIRED_E2FSPROGS
         )

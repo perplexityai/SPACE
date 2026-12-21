@@ -136,8 +136,8 @@ space_py_test(
     ],
     env = {
         "SPACE_BAZEL_FILES_MANIFEST": "$(rlocationpath @space_bazel_files//:manifest.txt)",
-        "SPACE_DOWNSTREAM_EXCLUDE_PREFIXES": "shim/tests",
-        "SPACE_DOWNSTREAM_SEED_PREFIXES": "crates/,shim",
+        "SPACE_DOWNSTREAM_EXCLUDE_PREFIXES": "bazel/seed/image,bazel/seed/tests,shim/tests",
+        "SPACE_DOWNSTREAM_SEED_PREFIXES": "bazel/seed,crates/,shim",
     },
     deps = ["@rules_python//python/runfiles"],
 )
@@ -388,20 +388,14 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-config_setting(
+alias(
     name = "linux_x86_64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
+    actual = "//bazel/core:linux_x86_64",
 )
 
-config_setting(
+alias(
     name = "linux_aarch64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:aarch64",
-    ],
+    actual = "//bazel/core:linux_aarch64",
 )
 
 config_setting(
@@ -815,7 +809,7 @@ service_test(
 filegroup(
     name = "main_ci_artifacts",
     srcs = [
-        "//bazel/seed:seed_rootfs_image",
+        "//bazel/seed/image:seed_rootfs_image",
         "//docker:bundle_images",
         "//shim:containerd-shim-space-v2",
         "//shim:containerd-shim-space-v2_sha256",
@@ -872,8 +866,8 @@ test_suite(
     ] + [
         ":data_plane_discovery_test",
         ":non_data_plane_discovery_test",
-        "//bazel/guest:guest_graph_test",
-        "//bazel/seed:seed_rootfs_image_test",
+        "//bazel/guest/graph:guest_graph_test",
+        "//bazel/seed/tests:seed_rootfs_image_test",
         "//crates/l10_foundation/feature/flags:image_provider_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
