@@ -5,8 +5,8 @@ with its base, as Pull CI does, in a separate worktree, and runs there each
 step that steps.toml marks `local`, with the step's own `run:` script read
 from that merge's workflow files. Nothing here restates a CI command, so a
 change to a workflow changes this run too. Every other step is `ci_only`
-with a reason, and every run prints them. preflight_test.py fails when a
-step in a required job has no entry.
+with a reason, printed at the end of a run that gets as far as its steps.
+preflight_test.py fails when a step in a required job has no entry.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ import yaml
 
 OWN = Path(__file__).resolve().parents[2]  # the checkout this copy runs from
 ROOTS = (".github/workflows/pull-ci.yml", ".github/workflows/merge-queue-ci.yml")
-EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
+EXPR = re.compile(r"\$\{\{\s*(.*?)\s*\}\}", re.S)
 SHELLS = {"bash": ["bash", "--noprofile", "--norc", "-eo", "pipefail"], None: ["bash", "-e"]}
 
 
@@ -47,12 +47,13 @@ class Unsupported(Exception):
     pass
 
 
-def steps_of(repo: Path):
+def steps_of(repo: Path, covered=frozenset()):
     """Yields (step id, job id, step) for every step reachable from ROOTS, in file order.
 
     A step is named by its `name:`, else its `uses:`, else its `id:`, else the
-    first line of its script. A job that calls a workflow in another repository
-    is yielded once, with step None, so that only a [[job]] entry can cover it."""
+    first line of its script. A job in `covered` (a valid [[job]] ci_only
+    entry) or one that calls a workflow in another repository is yielded once,
+    with step None, and is not parsed further."""
     seen = set()
 
     def walk(rel):
@@ -65,11 +66,11 @@ def steps_of(repo: Path):
             if job.get("uses", "").startswith("./"):
                 yield from walk(job["uses"][2:])
                 continue
-            if "uses" in job:
+            if f"{name}/{job_id}" in covered or "uses" in job:
                 yield f"{name}/{job_id}", f"{name}/{job_id}", None, {}, {}
                 continue
-            if "defaults" in job or "container" in job:
-                raise Unsupported(f"{name}/{job_id}: job defaults or container")
+            if "defaults" in job or "container" in job or "defaults" in doc:
+                raise Unsupported(f"{name}/{job_id}: workflow or job defaults, or a job container")
             for step in job.get("steps", []):
                 label = step.get("name") or step.get("uses") or step.get("id") or step["run"].strip().splitlines()[0]
                 yield f"{name}/{job_id}/{label}", f"{name}/{job_id}", step, doc.get("env", {}), job.get("env", {})
@@ -88,13 +89,13 @@ def classify(repo: Path, plan: dict):
     by_job = {j["id"]: j.get("ci_only") for j in plan.get("job", [])}
     ids = [e["id"] for e in plan.get("step", []) + plan.get("job", [])]
     problems = [f"{i}: steps.toml lists it more than once" for i in sorted({i for i in ids if ids.count(i) > 1})]
-    problems += [f"{j['id']}: a [[job]] entry needs a non-empty `ci_only = \"reason\"` and no `local`; jobs cannot be marked local"
-                 for j in plan.get("job", []) if "local" in j or not isinstance(j.get("ci_only"), str) or not j["ci_only"].strip()]
+    invalid = [j["id"] for j in plan.get("job", []) if "local" in j or not isinstance(j.get("ci_only"), str) or not j["ci_only"].strip()]
+    problems += [f"{i}: a [[job]] entry needs a non-empty `ci_only = \"reason\"` and no `local`; jobs cannot be marked local" for i in invalid]
     seen = set()
     uses = plan.get("uses", {})
     local, ci_only, used = {}, [], set()
     order = {}
-    for sid, job, step, wenv, jenv in steps_of(repo):
+    for sid, job, step, wenv, jenv in steps_of(repo, frozenset(by_job) - set(invalid)):
         if sid in seen:
             problems.append(f"{sid}: two steps in this job have the same name; give one a distinct `name:`")
         seen.add(sid)
@@ -158,6 +159,8 @@ def expand(text: str, values: dict, where: str) -> str:
             raise Unsupported(f"{where}: `${{{{ {match.group(1)} }}}}` has no local value")
         return values[match.group(1)]
 
+    if "${{" in EXPR.sub("", str(text)):
+        raise Unsupported(f"{where}: a `${{{{` without its closing `}}}}`")
     return EXPR.sub(one, str(text))
 
 
@@ -179,13 +182,38 @@ def read_env_file(path: Path) -> dict:
     return out
 
 
-def git(*args, cwd=None, env=None) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, text=True, capture_output=True).stdout.strip()
+# Repository-location variables, as a git hook exports them, that would point
+# preflight's own git calls at another repository, index or object store:
+# `git rev-parse --local-env-vars` (git 2.53) without its config entries, plus
+# GIT_NAMESPACE. Config, auth and identity variables are kept, for the fetch.
+GIT_LOCATION = {"GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE",
+                "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_NAMESPACE"}
+
+
+def git_env(extra=None) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION}
+    return {**env, **(extra or {})}
+
+
+def git(*args, cwd=None, extra=None) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, env=git_env(extra), check=True, text=True, capture_output=True).stdout.strip()
+
+
+def resolve(repo: Path, base: str, head: str) -> tuple:
+    """(base, head) commit SHAs. An origin/<branch> base is fetched and read
+    from refs/remotes in full, so a tag or local branch of that name cannot
+    stand in for it."""
+    if base.startswith("origin/"):
+        branch = base.removeprefix("origin/")
+        git("fetch", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=repo)
+        base = f"refs/remotes/origin/{branch}"
+    return tuple(git("rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}", cwd=repo) for rev in (base, head))
 
 
 def untested(repo: Path) -> list:
     """Lines naming files the run does not test: it tests the committed head, as CI does."""
-    out = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], cwd=repo, check=True, text=True, capture_output=True).stdout
+    out = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], cwd=repo, env=git_env(), check=True, text=True, capture_output=True).stdout
     status = [line for line in out.split("\0") if line]
     groups = {"tracked files with uncommitted changes": [l[3:] for l in status if not l.startswith("??")],
               "untracked files not ignored by git": [l[3:] for l in status if l.startswith("??")]}
@@ -277,7 +305,7 @@ def test_cpu_reservation(requested):
     CI runs each test on its own remote executor. Here every test shares one
     machine with the other tests and with compile actions, and load-sensitive
     tests time out or lose races. Reserving cores for each test lowers how
-    many actions run beside it; every test still runs, with CI's attempts.
+    many actions run beside it; it leaves no test out, and CI's attempts apply.
     By default Bazel's own core count decides (HOST_CPUS, which follows the
     cgroup CPU quota). Bazel reads ~/.bazelrc after the worktree's
     .bazelrc.user, so a `test:ci --default_test_resources` line there wins."""
@@ -287,31 +315,52 @@ def test_cpu_reservation(requested):
     value, what = ("HOST_CPUS*.5", "half of the cores Bazel sees") if requested is None else (str(requested), f"{requested} cores")
     return (f"test:ci --default_test_resources=cpu={value}\n",
             f"preflight: test concurrency: each test reserves {what} (test:ci --default_test_resources=cpu={value}), "
-            "so fewer actions run beside it, since CI gives each test its own executor; every test still runs, with CI's attempts. "
+            "so fewer actions run beside it, since CI gives each test its own executor; it leaves no test out, and CI's attempts apply. "
             "--test-cpus N sets N cores, 0 adds nothing; a test:ci --default_test_resources line in ~/.bazelrc overrides this, "
             "and --local_test_jobs from any rc file still applies.")
 
 
 def make_merge(repo: Path, base: str, head: str) -> str:
-    result = subprocess.run(["git", "merge-tree", "--write-tree", base, head], cwd=repo, text=True, capture_output=True)
+    result = subprocess.run(["git", "merge-tree", "--write-tree", base, head], cwd=repo, env=git_env(), text=True, capture_output=True)
     if result.returncode != 0:
         sys.exit(f"preflight: {head} does not merge cleanly with {base}; CI cannot test it either.\n{result.stdout}")
     ident = {"GIT_AUTHOR_NAME": "preflight", "GIT_AUTHOR_EMAIL": "preflight@localhost",
              "GIT_COMMITTER_NAME": "preflight", "GIT_COMMITTER_EMAIL": "preflight@localhost",
              "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}
-    env = dict(os.environ, **ident)
     tree = result.stdout.split()[0]
-    return git("commit-tree", tree, "-p", base, "-p", head, "-m", f"Merge {head} into {base}", cwd=repo, env=env)
+    return git("commit-tree", tree, "-p", base, "-p", head, "-m", f"Merge {head} into {base}", cwd=repo, extra=ident)
+
+
+def refuse_symlinks(*paths):
+    for path in paths:
+        if path.is_symlink():
+            sys.exit(f"preflight: {path} is a symlink; preflight writes and deletes there, so it uses only a real "
+                     "directory. Remove the link and rerun.")
+
+
+def check_own_worktree(tree: Path):
+    """Exits, touching nothing, unless git in `tree` is the worktree at `tree` itself."""
+    try:
+        top = git("rev-parse", "--show-toplevel", cwd=tree)
+        gitdir = Path(git("rev-parse", "--absolute-git-dir", cwd=tree))
+        backlink = (gitdir / "gitdir").read_text().strip()
+    except (subprocess.CalledProcessError, OSError):
+        top, gitdir, backlink = "?", "?", "?"
+    if os.path.realpath(top) != os.path.realpath(tree) or os.path.realpath(backlink) != os.path.realpath(tree / ".git"):
+        sys.exit(f"preflight: git in {tree} resolves to {top} (git dir {gitdir}), not to that worktree; "
+                 "not touching it. Remove it with the clean command above and rerun.")
 
 
 def prepare_tree(repo: Path, cache: Path, merge: str) -> Path:
     tree = cache / "tree"
-    git("worktree", "prune", cwd=repo)
+    refuse_symlinks(cache, tree)
     listed = git("worktree", "list", "--porcelain", cwd=repo)
-    if f"worktree {tree}" not in listed.splitlines():
+    if f"worktree {tree}" not in listed.splitlines() or not (tree / ".git").exists():
         if tree.exists():
             shutil.rmtree(tree)
+        # --force also takes over this path's own stale registration; other worktrees are left alone.
         git("worktree", "add", "--detach", "--force", str(tree), merge, cwd=repo)
+    check_own_worktree(tree)
     git("checkout", "--detach", "--force", merge, cwd=tree)
     git("clean", "-ffdxq", cwd=tree)
     return tree
@@ -329,11 +378,15 @@ def reached_last_step(local, ran, failed) -> bool:
 
 def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     values = ctx["values"]
+    # As on a runner: workflow and job `env:`, then what earlier steps wrote to
+    # GITHUB_ENV, then the step's own `env:`, each overriding the one before.
     env = clean_env(ctx["allow"])
-    for key, value in {**wenv, **jenv, **step.get("env", {})}.items():
-        if key not in ctx["drop_env"]:
-            env[key] = expand(value, values, sid)
-    env.update(job_env)
+    for written, layer in ((False, wenv), (False, jenv), (True, job_env), (False, step.get("env", {}))):
+        for key, value in layer.items():
+            if written:
+                env[key] = value
+            elif key not in ctx["drop_env"]:
+                env[key] = expand(value, values, sid)
     env["PATH"] = os.pathsep.join(job_path + [env["PATH"]])
     files = {k: ctx["temp"] / f"{k.lower()}.txt" for k in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
     for key, path in files.items():
@@ -387,15 +440,13 @@ def main() -> int:
         sys.exit("preflight: CI steps call `bazel`, which is not on PATH.")
     need_tools("git", "jq", "python3")
     repo = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY") or git("rev-parse", "--show-toplevel"))
-    if args.base.startswith("origin/"):
-        branch = args.base.removeprefix("origin/")
-        git("fetch", "--no-tags", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", cwd=repo)
-    base, head = git("rev-parse", f"{args.base}^{{commit}}", cwd=repo), git("rev-parse", f"{args.head}^{{commit}}", cwd=repo)
+    base, head = resolve(repo, args.base, args.head)
     for line in untested(repo):
         print(line)
     cache = cache_home(os.environ) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
           f"preflight: to clean, when no run is using it: {clean_command(repo, cache)}")
+    refuse_symlinks(cache)
     cache.mkdir(parents=True, exist_ok=True)
     lock = (cache / "lock").open("w")
     try:
@@ -421,6 +472,7 @@ def main() -> int:
         print("preflight: ci/preflight/steps.toml does not match the workflows:\n  " + "\n  ".join(problems))
         return 1
     temp = cache / "runner-temp"
+    refuse_symlinks(temp)
     for child in temp.glob("*") if temp.exists() else []:
         if child.name not in plan["runner"]["keep"]:
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()

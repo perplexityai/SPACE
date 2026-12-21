@@ -100,9 +100,9 @@ which this does not turn on; see "Privileged tests and the CI host" in
 
 Before every push, run `bazel run //ci/preflight`. On the merge with `main`,
 it runs the required pull request CI steps that `ci/preflight/steps.toml`
-marks local, and prints the ones left to CI with the reason. Run it only on
-a base and head you trust: the merge supplies both the step scripts and the
-`steps.toml` policy, and they run unsandboxed as you.
+marks local and, once those have run, prints the ones left to CI with the
+reason. Run it only on a base and head you trust: the merge supplies both the
+step scripts and the `steps.toml` policy, and they run unsandboxed as you.
 
 Keep the change focused and link the relevant issue when there is one. Start
 the pull request description from the

@@ -182,6 +182,149 @@ def subprocess_result(rc):
     return collections.namedtuple("result", "returncode stdout stderr")(rc, "", "")
 
 
+GIT_LOCATION = {"GIT_DIR": "/victim/.git", "GIT_WORK_TREE": "/victim", "GIT_INDEX_FILE": "/victim/.git/index",
+                "GIT_COMMON_DIR": "/victim/.git", "GIT_OBJECT_DIRECTORY": "/victim/.git/objects"}
+GIT_KEPT = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": "x",
+            "GIT_SSH_COMMAND": "ssh -i k", "SSH_AUTH_SOCK": "/agent", "GIT_AUTHOR_NAME": "caller"}
+
+
+class FakeGit:
+    """Records preflight's git calls and answers them as a healthy worktree at `tree` would."""
+
+    def __init__(self, tmp_path, top=None):
+        self.calls, self.tree = [], tmp_path / "cache/tree"
+        self.gitdir = tmp_path / "repo/.git/worktrees/tree"
+        self.top = top or self.tree
+
+    def __call__(self, cmd, cwd=None, env=None, **kwargs):
+        self.calls.append((cmd, cwd, os.environ if env is None else env))
+        args, out = cmd[1:], ""
+        if args[:2] == ["worktree", "add"]:
+            (self.tree / ".git").parent.mkdir(parents=True, exist_ok=True)
+            (self.tree / ".git").write_text(f"gitdir: {self.gitdir}\n")
+            self.gitdir.mkdir(parents=True, exist_ok=True)
+            (self.gitdir / "gitdir").write_text(f"{self.tree / '.git'}\n")
+        out = {"merge-tree": "tree\n", "commit-tree": "merge\n"}.get(args[0], "")
+        if args == ["rev-parse", "--show-toplevel"]:
+            out = f"{self.top}\n"
+        if args == ["rev-parse", "--absolute-git-dir"]:
+            out = f"{self.gitdir}\n"
+        return collections.namedtuple("done", "returncode stdout stderr")(0, out, "")
+
+    def commands(self):
+        return [cmd[1] for cmd, _, _ in self.calls]
+
+
+def test_caller_git_location_never_reaches_preflight_git_but_config_and_auth_do(tmp_path, monkeypatch):
+    for key, value in {**GIT_LOCATION, **GIT_KEPT}.items():
+        monkeypatch.setenv(key, value)
+    fake = FakeGit(tmp_path)
+    monkeypatch.setattr(preflight.subprocess, "run", fake)
+    repo, cache = tmp_path / "repo", tmp_path / "cache"
+    preflight.prepare_tree(repo, cache, preflight.make_merge(repo, "base", "head"))
+    preflight.untested(repo)
+    preflight.resolve(repo, "origin/main", "HEAD")
+    assert {"merge-tree", "commit-tree", "worktree", "checkout", "clean", "status", "fetch", "rev-parse"} <= set(fake.commands())
+    for cmd, _cwd, env in fake.calls:
+        assert not set(GIT_LOCATION) & set(env), cmd
+        assert {k: env[k] for k in GIT_KEPT if k != "GIT_AUTHOR_NAME"} == {k: v for k, v in GIT_KEPT.items() if k != "GIT_AUTHOR_NAME"}
+    (commit,) = [env for cmd, _, env in fake.calls if cmd[1] == "commit-tree"]
+    assert commit["GIT_AUTHOR_NAME"] == "preflight" and commit["GIT_COMMITTER_DATE"] == "@0 +0000"
+    assert [cwd for cmd, cwd, _ in fake.calls if cmd[1] in ("checkout", "clean")] == [cache / "tree"] * 2
+
+
+def test_prepare_tree_never_prunes_other_worktrees(tmp_path, monkeypatch):
+    fake = FakeGit(tmp_path)
+    monkeypatch.setattr(preflight.subprocess, "run", fake)
+    preflight.prepare_tree(tmp_path / "repo", tmp_path / "cache", "merge")
+    preflight.prepare_tree(tmp_path / "repo", tmp_path / "cache", "merge")
+    assert not any(cmd[1:3] == ["worktree", "prune"] for cmd, _, _ in fake.calls)
+
+
+def test_symlink_at_cache_tree_is_refused_and_its_target_untouched(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "keep.ign").write_text("x")
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache/tree").symlink_to(other)
+    fake = FakeGit(tmp_path)
+    monkeypatch.setattr(preflight.subprocess, "run", fake)
+    with pytest.raises(SystemExit, match="is a symlink"):
+        preflight.prepare_tree(tmp_path / "repo", tmp_path / "cache", "merge")
+    assert fake.calls == [] and (other / "keep.ign").read_text() == "x"
+    with pytest.raises(SystemExit, match="is a symlink"):
+        preflight.refuse_symlinks(tmp_path / "cache/tree")
+
+
+def test_tree_that_git_resolves_elsewhere_is_not_checked_out_or_cleaned(tmp_path, monkeypatch):
+    fake = FakeGit(tmp_path, top=tmp_path / "home")
+    monkeypatch.setattr(preflight.subprocess, "run", fake)
+    with pytest.raises(SystemExit, match="not touching it"):
+        preflight.prepare_tree(tmp_path / "repo", tmp_path / "cache", "merge")
+    assert not {"checkout", "clean"} & set(fake.commands())
+
+
+def test_origin_base_is_read_from_remote_tracking_refs_in_full(tmp_path, monkeypatch):
+    # A tag or local branch named origin/main must not stand in for the fetched branch.
+    fake = FakeGit(tmp_path)
+    monkeypatch.setattr(preflight.subprocess, "run", fake)
+    preflight.resolve(tmp_path, "origin/main", "-x")
+    preflight.resolve(tmp_path, "abc123", "HEAD")
+    parsed = [cmd[2:] for cmd, _, _ in fake.calls if cmd[1] == "rev-parse"]
+    assert parsed == [["--verify", "--end-of-options", "refs/remotes/origin/main^{commit}"],
+                      ["--verify", "--end-of-options", "-x^{commit}"],
+                      ["--verify", "--end-of-options", "abc123^{commit}"],
+                      ["--verify", "--end-of-options", "HEAD^{commit}"]]
+
+
+def test_a_job_entry_skips_every_step_level_check(fixture_repo):
+    write_plan(fixture_repo, '[[job]]\nid = "pull-ci.yml/hosted"\nci_only = "hosted only"\n')
+    (fixture_repo / ".github/workflows/pull-ci.yml").write_text(
+        "jobs:\n  hosted:\n    defaults: {run: {shell: pwsh}}\n"
+        "    steps: [{name: Same, run: a}, {name: Same, run: b}, {uses: some/action@v1}, {}]\n")
+    local, ci_only, found = preflight.classify(fixture_repo, preflight.load_plan(fixture_repo))
+    assert (local, ci_only, found) == ([], [("pull-ci.yml/hosted", "hosted only")], [])
+
+
+@pytest.mark.parametrize(("run", "why"), [("echo ${{ github.sha ||\n  secrets.TOKEN }}", "secrets.TOKEN"), ("echo ${{ github.sha", "closing")])
+def test_multiline_or_unclosed_expression_in_local_step_fails(fixture_repo, run, why):
+    write_plan(fixture_repo, '[[step]]\nid = "pull-ci.yml/lint/Check"\nlocal = true\n')
+    (fixture_repo / ".github/workflows/pull-ci.yml").write_text(
+        "jobs:\n  lint:\n    steps:\n      - name: Check\n        run: " + repr(run).replace("'", '"') + "\n")
+    (found,) = problems(fixture_repo)
+    assert why in found
+
+
+def test_github_env_overrides_job_env_and_yields_to_step_env(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(preflight.subprocess, "run", lambda cmd, cwd, env: seen.update(env) or collections.namedtuple("d", "returncode")(0))
+    ctx = {"values": {}, "drop_env": set(), "allow": {"PATH": ""}, "temp": tmp_path, "tree": tmp_path, "runner_env": {}}
+    step = {"run": "true", "shell": "bash", "env": {"STEP": "step"}}
+    preflight.run_step("s", "j", step, {"WF": "workflow"}, {"JOB": "job"}, ctx, {"WF": "earlier", "JOB": "earlier", "STEP": "earlier"}, [])
+    assert (seen["WF"], seen["JOB"], seen["STEP"]) == ("earlier", "earlier", "step")
+
+
+@pytest.mark.parametrize("where", ["job", "workflow"])
+def test_defaults_or_container_in_a_job_with_a_job_entry_is_ci_only(fixture_repo, where):
+    write_plan(fixture_repo, '[[job]]\nid = "pull-ci.yml/hosted"\nci_only = "hosted only"\n')
+    top = "defaults: {run: {shell: bash}}\n" if where == "workflow" else ""
+    job = "    container: ubuntu\n" if where == "job" else ""
+    (fixture_repo / ".github/workflows/pull-ci.yml").write_text(
+        f"{top}jobs:\n  hosted:\n{job}    steps: [{{run: \"true\"}}]\n")
+    local, ci_only, found = preflight.classify(fixture_repo, preflight.load_plan(fixture_repo))
+    assert (local, ci_only, found) == ([], [("pull-ci.yml/hosted", "hosted only")], [])
+
+
+@pytest.mark.parametrize("entry", ["", '[[step]]\nid = "pull-ci.yml/lint/Check"\nlocal = true\n',
+                                   '[[job]]\nid = "pull-ci.yml/lint"\nlocal = true\n'])
+def test_defaults_or_container_in_a_job_without_a_valid_job_entry_fails_closed(fixture_repo, entry):
+    write_plan(fixture_repo, entry)
+    (fixture_repo / ".github/workflows/pull-ci.yml").write_text(
+        "jobs:\n  lint:\n    defaults: {run: {shell: bash}}\n    steps: [{name: Check, run: \"true\"}]\n")
+    with pytest.raises(preflight.Unsupported, match="pull-ci.yml/lint: workflow or job defaults"):
+        problems(fixture_repo)
+
+
 def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=2**30))
     with pytest.raises(SystemExit) as stop:
@@ -350,7 +493,7 @@ def test_bazelisk_pointing_at_a_directory_is_ignored(tmp_path, monkeypatch):
 def test_tests_reserve_half_of_bazels_cores_by_default():
     line, note = preflight.test_cpu_reservation(None)
     assert line == "test:ci --default_test_resources=cpu=HOST_CPUS*.5\n"
-    assert "each test reserves half of the cores Bazel sees" in note and "every test still runs" in note
+    assert "each test reserves half of the cores Bazel sees" in note and "it leaves no test out" in note
     assert "~/.bazelrc overrides this" in note and "--local_test_jobs from any rc file still applies" in note
 
 
