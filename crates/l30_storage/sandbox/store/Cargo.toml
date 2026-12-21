@@ -13,6 +13,7 @@ postgres = [
   "node_local_backup_pending",
   "sandbox_ecw_credential_epochs",
   "sandbox_k8s_executions",
+  "sandbox_migration_claims",
   "sandbox_port_exposures",
   "sandbox_runtime_upgrade_dispatches",
   "sandbox_snapshot_inventory",
