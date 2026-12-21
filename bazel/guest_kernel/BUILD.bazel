@@ -1,6 +1,7 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("@space_dev_test_rules//:defs.bzl", "sh_test")
+load("//bazel:pytest.bzl", "space_py_test")
 
 _LINUX_AMD64_ONLY = [
     "@platforms//os:linux",
@@ -13,6 +14,13 @@ py_library(
     imports = ["."],
 )
 
+space_py_test(
+    name = "guest_kernel_test",
+    size = "small",
+    srcs = ["guest_kernel_test.py"],
+    deps = [":sysroot_lib"],
+)
+
 py_binary(
     name = "build_kernel_action_tool",
     srcs = ["build_kernel_action.py"],
@@ -21,10 +29,10 @@ py_binary(
 )
 
 # Native hermetic Firecracker guest kernel builds (Linux 6.1.155, x86_64 and
-# aarch64). Invokes templates/firecracker/kernel/build-kernel.sh inside an
-# extracted Ubuntu 22.04 (jammy) rules_distroless toolchain sysroot with a
-# strict sysroot-only PATH so the action executes and caches cleanly on RBE
-# without Docker or host tools.
+# aarch64). Extracts the pinned Ubuntu 22.04 (jammy) rules_distroless toolchain
+# sysroot into a scratch directory, relocates every x86_64 ELF to the bundled
+# ld.so and RPATH via patchelf, verifies zero host-library leakage, and runs
+# templates/firecracker/kernel/build-kernel.sh with a strict sysroot-only PATH.
 [
     run_binary(
         name = "vmlinux_" + arch,
@@ -41,6 +49,7 @@ py_binary(
         args = [
             "--arch=" + arch,
             "--toolchain-tar=$(execpath @guest_kernel_toolchain_apt//:flat)",
+            "--patchelf=$(execpath @patchelf//:patchelf)",
             "--kernel-source-tar=$(execpath @guest_kernel_source//file)",
             "--base-config=$(execpath @guest_kernel_base_config_" + arch + "//file)",
             "--build-script=$(execpath //:templates/firecracker/kernel/build-kernel.sh)",
@@ -50,7 +59,10 @@ py_binary(
         ],
         exec_compatible_with = _LINUX_AMD64_ONLY,
         tool = ":build_kernel_action_tool",
-        tools = ["@guest_kernel_toolchain_apt//:flat"],
+        tools = [
+            "@guest_kernel_toolchain_apt//:flat",
+            "@patchelf",
+        ],
         visibility = ["//visibility:public"],
     )
     for arch in (
