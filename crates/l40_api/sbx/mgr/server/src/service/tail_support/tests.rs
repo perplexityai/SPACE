@@ -112,29 +112,37 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
         recorded_effective_shape_in(
             root.path(),
             &id,
+            Some(8),
             Some(MemoryAllocation {
                 guest_mib: 3968,
                 cgroup_mib: 4096,
             }),
         )
     };
-    assert_eq!(read(), None);
+    let legacy = read().unwrap();
+    assert_eq!(legacy.vcpu, Some(8));
+    assert_eq!(legacy.applied_vcpu, None);
+    assert!(!legacy.applied_limits);
     std::fs::write(path.join("memory.max"), (4096_u64 << 20).to_string()).unwrap();
     std::fs::write(path.join("cpu.max"), "100000 100000\n").unwrap();
-    assert_eq!(read(), effective_shape(Some(1), Some(3968)));
+    let resumed = read().unwrap();
+    assert_eq!(resumed.vcpu, Some(8));
+    assert_eq!(resumed.applied_vcpu, Some(1));
+    assert_eq!(resumed.memory_mib, Some(3968));
+    assert!(resumed.applied_limits);
     assert_eq!(
-        recorded_effective_shape_in(root.path(), &id, None),
-        effective_shape(Some(1), None)
+        recorded_effective_shape_in(root.path(), &id, None, None),
+        effective_shape(None, Some(1), None)
     );
     std::fs::write(path.join("cpu.max"), "400000 100000").unwrap();
-    assert_eq!(read(), effective_shape(Some(4), Some(3968)));
+    assert_eq!(read(), effective_shape(Some(8), Some(4), Some(3968)));
     std::fs::write(path.join("cpu.max"), "max 100000").unwrap();
-    assert_eq!(read(), effective_shape(None, Some(3968)));
+    assert_eq!(read(), effective_shape(Some(8), None, Some(3968)));
     std::fs::write(path.join("cpu.max"), "200000 100000").unwrap();
     std::fs::write(path.join("memory.max"), (2048_u64 << 20).to_string()).unwrap();
-    assert_eq!(read(), effective_shape(Some(2), None));
+    assert_eq!(read(), effective_shape(Some(8), Some(2), None));
     std::fs::remove_file(path.join("memory.max")).unwrap();
-    assert_eq!(read(), effective_shape(Some(2), None));
+    assert_eq!(read(), effective_shape(Some(8), Some(2), None));
 }
 
 /// Later lookups read the shape back from `metadata.json`, so a restore under

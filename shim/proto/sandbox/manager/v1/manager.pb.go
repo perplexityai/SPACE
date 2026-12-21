@@ -14062,10 +14062,11 @@ func (x *PromoteSuspendUpload) GetBackupAttemptId() string {
 // node did not record it.
 type SandboxEffectiveShape struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
-	Vcpu      *uint32                `protobuf:"varint,1,opt,name=vcpu,proto3,oneof" json:"vcpu,omitempty"`                            // Live CPU quota, not the launch reservation
+	Vcpu      *uint32                `protobuf:"varint,1,opt,name=vcpu,proto3,oneof" json:"vcpu,omitempty"`                            // Guest topology, including captured vCPUs on restore
 	MemoryMib *uint32                `protobuf:"varint,2,opt,name=memory_mib,json=memoryMib,proto3,oneof" json:"memory_mib,omitempty"` // Guest RAM in MiB, not the VM cgroup limit
-	// Older senders reported snapshot topology and launch-time metadata.
-	AppliedLimits bool `protobuf:"varint,4,opt,name=applied_limits,json=appliedLimits,proto3" json:"applied_limits,omitempty"`
+	// Certifies only applied_vcpu and memory_mib, never the guest topology.
+	AppliedLimits bool    `protobuf:"varint,4,opt,name=applied_limits,json=appliedLimits,proto3" json:"applied_limits,omitempty"`
+	AppliedVcpu   *uint32 `protobuf:"varint,5,opt,name=applied_vcpu,json=appliedVcpu,proto3,oneof" json:"applied_vcpu,omitempty"` // Live CPU quota, not the launch reservation
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -14119,6 +14120,13 @@ func (x *SandboxEffectiveShape) GetAppliedLimits() bool {
 		return x.AppliedLimits
 	}
 	return false
+}
+
+func (x *SandboxEffectiveShape) GetAppliedVcpu() uint32 {
+	if x != nil && x.AppliedVcpu != nil {
+		return *x.AppliedVcpu
+	}
+	return 0
 }
 
 type DrainNodeRequest_Drain struct {
@@ -15396,14 +15404,16 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\btemplate\x18\x02 \x01(\tR\btemplate\"n\n" +
 	"\x14PromoteSuspendUpload\x12*\n" +
 	"\x11local_artifact_id\x18\x01 \x01(\tR\x0flocalArtifactId\x12*\n" +
-	"\x11backup_attempt_id\x18\x02 \x01(\tR\x0fbackupAttemptId\"\xa3\x01\n" +
+	"\x11backup_attempt_id\x18\x02 \x01(\tR\x0fbackupAttemptId\"\xdc\x01\n" +
 	"\x15SandboxEffectiveShape\x12\x17\n" +
 	"\x04vcpu\x18\x01 \x01(\rH\x00R\x04vcpu\x88\x01\x01\x12\"\n" +
 	"\n" +
 	"memory_mib\x18\x02 \x01(\rH\x01R\tmemoryMib\x88\x01\x01\x12%\n" +
-	"\x0eapplied_limits\x18\x04 \x01(\bR\rappliedLimitsB\a\n" +
+	"\x0eapplied_limits\x18\x04 \x01(\bR\rappliedLimits\x12&\n" +
+	"\fapplied_vcpu\x18\x05 \x01(\rH\x02R\vappliedVcpu\x88\x01\x01B\a\n" +
 	"\x05_vcpuB\r\n" +
-	"\v_memory_mibJ\x04\b\x03\x10\x04R\bdisk_mib*\x9f\x02\n" +
+	"\v_memory_mibB\x0f\n" +
+	"\r_applied_vcpuJ\x04\b\x03\x10\x04R\bdisk_mib*\x9f\x02\n" +
 	"\x19GuestUpdateOperationPhase\x12,\n" +
 	"(GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED\x10\x00\x12(\n" +
 	"$GUEST_UPDATE_OPERATION_PHASE_PENDING\x10\x01\x12'\n" +

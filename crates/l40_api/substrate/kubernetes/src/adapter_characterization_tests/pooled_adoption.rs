@@ -26,6 +26,40 @@ fn assert_setup_precedes_wake(worker: &ScriptedWorker) {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn started_pool_claim_uses_applied_receipt_from_readiness_when_wake_has_none() -> TestResult {
+    if !pplx_space_node_api_sim::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let inputs = PooledInputs::new();
+    insert_unplaced_k8s_sandbox(&db.pool, inputs.claim.sandbox_id, "started").await?;
+    insert_claimed_pool_execution(&db.pool, &inputs.claim, None).await?;
+    let ready = sbx::SpacedWaitReadyResponse {
+        guest_uptime: None,
+        effective_shape: Some(sbx::SandboxEffectiveShape {
+            vcpu: Some(8),
+            applied_vcpu: Some(2),
+            memory_mib: None,
+            applied_limits: true,
+        }),
+    };
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+        started_setup(&inputs),
+        SPACED_WAIT_READY,
+        ScriptedReply::message(&ready),
+    )))
+    .await?;
+    let shape = prepare_with_shape(
+        &substrate_with_claimed_pod_store(&db.pool, worker.port),
+        &inputs,
+        true,
+    )
+    .await?;
+    assert_eq!(shape.and_then(|s| s.vcpu), Some(2));
+    Ok(())
+}
+
 /// A pooled adoption applies the adopter's identity, the request-resolved
 /// network policy, and the auto-lifecycle policy to the booted pod, all before
 /// it adopts the route identity with a Wake.
@@ -42,7 +76,8 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
         .unwrap();
     let mut response = sbx::WakeResponse::decode(ack.clone())?;
     response.effective_shape = Some(sbx::SandboxEffectiveShape {
-        vcpu: Some(1),
+        vcpu: Some(8),
+        applied_vcpu: Some(1),
         memory_mib: Some(3968),
         applied_limits: true,
     });
@@ -486,7 +521,7 @@ async fn pooled_readiness_poll_outlasts_a_slow_first_probe(
         },
     );
     advanced?;
-    let ready_binding = ready_binding?;
+    let (ready_binding, _) = ready_binding?;
     drop(release_clock);
     clock_hold.await?;
 

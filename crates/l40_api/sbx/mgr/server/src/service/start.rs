@@ -2996,6 +2996,7 @@ impl SandboxManagerService {
         }
         let effective_shape = super::tail_support::live_shape(
             id,
+            Some(vcpu),
             Some(pplx_space_node_runtime_core::cgroup::MemoryAllocation {
                 guest_mib: mem_mib,
                 cgroup_mib: memory_policy.cgroup_memory_mib,
@@ -3017,7 +3018,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: Some(vcpu),
             memory_mib: u32::try_from(memory_policy.cgroup_memory_mib).unwrap_or(u32::MAX),
-            guest_vcpu: effective_shape.and_then(|s| s.vcpu),
+            guest_vcpu: effective_shape.and_then(|s| s.applied_vcpu),
             guest_memory_mib: effective_shape.and_then(|s| s.memory_mib),
             has_netns_path: has_netns,
             execution: &resolved_execution_metadata,

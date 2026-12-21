@@ -615,6 +615,7 @@ pub(super) const GUEST_GATEWAY: &str = pplx_space_net_common::guest_link::GATEWA
 pub(super) fn create_response_for_existing_sandbox(
     existing: &crate::db::SandboxRow,
     effective_mode: BootMode,
+    receipt_guard: Option<super::write_gate::ArtifactReadGuard>,
 ) -> CreateResponse {
     let has_process = existing.pid.is_some();
     CreateResponse {
@@ -632,9 +633,9 @@ pub(super) fn create_response_for_existing_sandbox(
         route_identity: has_process
             .then(|| space_api_route_identity_to_wire(&existing.space_api_route_identity))
             .flatten(),
-        effective_shape: has_process
-            .then(|| super::tail_support::recorded_effective_shape(&existing.id))
-            .flatten(),
+        effective_shape: receipt_guard
+            .filter(|_| has_process)
+            .and_then(|_guard| super::tail_support::recorded_effective_shape(&existing.id)),
     }
 }
 
@@ -681,7 +682,9 @@ pub(super) fn checkpoint_start_response_for_live_runtime(
         log_path: format!("{RUN_DIR}/{}/fc.log", existing.id),
         vsock_uds_path,
         route_identity: space_api_route_identity_to_wire(&existing.space_api_route_identity),
-        effective_shape: super::tail_support::recorded_effective_shape(&existing.id),
+        // A retry can reattach from a row read before the activation lock.
+        // Its sandbox ID alone cannot identify the current cgroup owner.
+        effective_shape: None,
     })
 }
 

@@ -607,11 +607,22 @@ impl SandboxManagerService {
         &self,
         sandbox_id: &str,
         until: tokio::time::Instant,
-    ) -> Result<crate::db::SandboxRow, Status> {
+    ) -> Result<
+        (
+            crate::db::SandboxRow,
+            Option<super::write_gate::ArtifactReadGuard>,
+        ),
+        Status,
+    > {
         loop {
             // Created before the read, so a start that commits after it
             // still ends the wait.
             let committed = super::activation_support::start_succeeded_notify().notified();
+            // Fence the existing row read and the caller's sample together.
+            // An activation in progress must never delay a readiness probe.
+            let guard = self
+                .write_gate
+                .try_lock_for_read(sandbox_id, super::write_gate::Reader::ActivationReceipt);
             let sandbox = self.lookup_sandbox(sandbox_id)?;
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
             if !matches!(
@@ -619,8 +630,9 @@ impl SandboxManagerService {
                 Some(SandboxState::Creating | SandboxState::Starting)
             ) || remaining.is_zero()
             {
-                return require_started(sandbox);
+                return Ok((require_started(sandbox)?, guard));
             }
+            drop(guard);
             tokio::select! {
                 () = tokio::time::sleep(remaining.min(STARTED_WAIT_POLL_INTERVAL)) => {}
                 () = committed => {}

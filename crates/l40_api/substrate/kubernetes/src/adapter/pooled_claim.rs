@@ -1280,7 +1280,8 @@ impl KubernetesSubstrate {
                     )
                     .await;
             }
-            wake_and_ready?;
+            let (_, ready_shape) = wake_and_ready?;
+            effective_shape = ready_shape.or(effective_shape);
         }
 
         Ok(effective_shape)

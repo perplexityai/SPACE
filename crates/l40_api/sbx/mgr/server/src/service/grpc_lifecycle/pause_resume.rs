@@ -819,7 +819,7 @@ impl SandboxManagerService {
             SandboxEventSource::SbxManager,
             SandboxEventDetails::default()
                 .target_state(target_state.to_string())
-                .effective_shape(shape.vcpu, shape.memory_mib),
+                .effective_shape(shape.applied_vcpu, shape.memory_mib),
         );
         if publish_node_state {
             mark_sandbox_dirty(&self.db, &sandbox_id);

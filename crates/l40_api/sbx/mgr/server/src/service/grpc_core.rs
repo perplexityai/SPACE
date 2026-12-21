@@ -408,10 +408,15 @@ impl SandboxManagerService {
                         ready_timeout_secs: None,
                     }))
                     .await?;
+                    let receipt_guard = self.write_gate.try_lock_for_read(
+                        &sbx_id, super::write_gate::Reader::ActivationReceipt,
+                    );
                     let sandbox = self.lookup_sandbox(&sbx_id)?;
                     let log_path = format!("{RUN_DIR}/{}/fc.log", sbx_id);
                     let namespace = format!("sns-{}", sandbox.uuid8);
-                    let effective_shape = super::tail_support::recorded_effective_shape(&sbx_id);
+                    let effective_shape = receipt_guard
+                        .filter(|_| sandbox.pid.is_some() && sandbox.state.unowned() == Some(SandboxState::Started))
+                        .and_then(|_guard| super::tail_support::recorded_effective_shape(&sbx_id));
                     return Ok(Response::new(CreateResponse {
                         environment: None,
                         sandbox_id: sbx_id,
@@ -443,6 +448,9 @@ impl SandboxManagerService {
                     &resolved_template.template_dir,
                     resolved_template.content_hash.as_deref(),
                 )?;
+                let mut receipt_guard = self.write_gate.try_lock_for_read(
+                    &requested_id.to_string(), super::write_gate::Reader::ActivationReceipt,
+                );
                 if let Some(mut existing) = self.lookup_requested_sandbox(requested_id)? {
                     let identity = super::activation_support::space_api_route_identity_from_create_request(req)?;
                     super::activation_support::validate_route_identity_sandbox(&identity, &existing.id)?;
@@ -483,9 +491,13 @@ impl SandboxManagerService {
                     }
 
                     if auto_lifecycle_changed {
+                        drop(receipt_guard);
                         let sandbox_id = existing.id.clone();
                         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id);
                         let _guard = wake_lock.lock().await;
+                        receipt_guard = self.write_gate.try_lock_for_read(
+                            &sandbox_id, super::write_gate::Reader::ActivationReceipt,
+                        );
                         {
                             let db = self.db_conn()?;
                             existing = crate::db::read::sandbox(&db, &sandbox_id)
@@ -560,6 +572,7 @@ impl SandboxManagerService {
                     return Ok(Response::new(create_response_for_existing_sandbox(
                         &existing,
                         effective_mode,
+                        receipt_guard,
                     )));
                 }
             }

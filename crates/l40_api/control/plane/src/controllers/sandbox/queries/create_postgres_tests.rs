@@ -38,7 +38,8 @@ fn capture_applied_receipt(
     state
         .activation_shape
         .set(pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape {
-            vcpu: Some(2),
+            vcpu: Some(8),
+            applied_vcpu: Some(2),
             memory_mib: Some(1024),
             applied_limits: true,
         })

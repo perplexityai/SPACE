@@ -215,16 +215,10 @@ impl EffectiveSandboxShape {
     pub fn from_proto(
         shape: Option<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>,
     ) -> Option<Self> {
-        let mut shape = shape.filter(|s| s.applied_limits)?;
-        shape.vcpu = shape.vcpu.filter(|v| *v > 0);
-        shape.memory_mib = shape.memory_mib.filter(|v| *v > 0);
-        if shape.vcpu.is_none() && shape.memory_mib.is_none() {
-            return None;
-        }
-        Some(Self {
-            vcpu: shape.vcpu,
-            memory_mib: shape.memory_mib,
-        })
+        let shape = shape.filter(|s| s.applied_limits)?;
+        let vcpu = shape.applied_vcpu.filter(|v| *v > 0);
+        let memory_mib = shape.memory_mib.filter(|v| *v > 0);
+        (vcpu.is_some() || memory_mib.is_some()).then_some(Self { vcpu, memory_mib })
     }
 }
 

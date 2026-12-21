@@ -141,7 +141,7 @@ const SNAPSHOT_VERSION: u32 = 1;
 /// directory used to simulate suspend/restore across sim nodes.
 #[derive(Clone)]
 pub struct SimState {
-    /// Optional worker receipt for Start and SpacedWaitReady. Unset models an older node.
+    /// Optional receipt for Start, Resume and SpacedWaitReady. Unset models an older node.
     pub activation_shape:
         Arc<std::sync::OnceLock<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>>,
     inner: Arc<Mutex<HashMap<String, SandboxRecord>>>,

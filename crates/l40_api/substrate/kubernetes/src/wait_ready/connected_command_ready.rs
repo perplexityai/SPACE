@@ -18,7 +18,7 @@ pub(crate) enum CommandReadyPod<'a> {
 /// How [`KubernetesSubstrate::probe_connected_client_until_command_ready`]
 /// ended.
 pub(crate) enum ConnectedCommandReadiness {
-    Ready,
+    Ready(Option<pplx_space_substrate::EffectiveSandboxShape>),
     /// The readiness deadline passed first.
     TimedOut(SwallowedCommandProbes),
 }
@@ -384,7 +384,13 @@ impl KubernetesSubstrate {
         ready_timeout: Duration,
         binding: ExecutionBinding,
         template: Option<&str>,
-    ) -> Result<ExecutionBinding, SubstrateError> {
+    ) -> Result<
+        (
+            ExecutionBinding,
+            Option<pplx_space_substrate::EffectiveSandboxShape>,
+        ),
+        SubstrateError,
+    > {
         let probes = match Self::probe_connected_client_until_command_ready(
             client,
             sandbox_id,
@@ -393,7 +399,7 @@ impl KubernetesSubstrate {
         )
         .await?
         {
-            ConnectedCommandReadiness::Ready => return Ok(binding),
+            ConnectedCommandReadiness::Ready(shape) => return Ok((binding, shape)),
             ConnectedCommandReadiness::TimedOut(probes) => probes,
         };
         if metric_identity.op == "create" {
@@ -469,7 +475,7 @@ impl KubernetesSubstrate {
                 probe_timeout,
             );
             match timeout(probe_timeout, probe).await {
-                Ok(Ok(_)) => {
+                Ok(Ok(response)) => {
                     record_api_wait_ready_latency(
                         sandbox_id,
                         metric_identity,
@@ -494,7 +500,11 @@ impl KubernetesSubstrate {
                         node_api_connected_at,
                         Some("placement"),
                     );
-                    return Ok(ConnectedCommandReadiness::Ready);
+                    return Ok(ConnectedCommandReadiness::Ready(
+                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                            response.into_inner().effective_shape,
+                        ),
+                    ));
                 }
                 Ok(Err(err))
                     if err.code() == Code::FailedPrecondition

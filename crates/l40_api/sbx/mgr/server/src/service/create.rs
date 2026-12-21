@@ -1556,6 +1556,7 @@ impl SandboxManagerService {
         // which is not evidence of its guest allocation.
         let effective_shape = super::tail_support::live_shape(
             id,
+            captured_vcpu.map(|count| count.get().get()),
             snapshot_memory_mib.map(|guest_mib| {
                 pplx_space_node_runtime_core::cgroup::MemoryAllocation {
                     guest_mib,
@@ -1579,7 +1580,7 @@ impl SandboxManagerService {
             namespace: &alloc.namespace,
             vcpu: cpu_budget.map(|count| count.get().get()),
             memory_mib: u32::try_from(cgroup_memory_mib).unwrap_or(u32::MAX),
-            guest_vcpu: effective_shape.and_then(|s| s.vcpu),
+            guest_vcpu: effective_shape.and_then(|s| s.applied_vcpu),
             guest_memory_mib: effective_shape.and_then(|s| s.memory_mib),
             has_netns_path,
             execution: &resolved_execution_metadata,

@@ -707,7 +707,7 @@ impl super::lifecycle_controller::LifecycleController {
         db: &Db,
         sandbox: &Sandbox,
         options: crate::controllers::substrate::ActivationOptions,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
         use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
         let id = sandbox.id;
         let mut client = self.reachable_runtime_client_or_unavailable(id).await?;
@@ -720,8 +720,13 @@ impl super::lifecycle_controller::LifecycleController {
                 "resident generation changed",
             ));
         }
-        let Err(error) = client.resume_sandbox(request).await else {
-            return Ok(());
+        let error = match client.resume_sandbox(request).await {
+            Ok(response) => {
+                return Ok(pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                    response.into_inner().effective_shape,
+                ));
+            }
+            Err(error) => error,
         };
         if error.code() == tonic::Code::FailedPrecondition {
             // A peer may have resumed this execution under the worker's wake lock.
@@ -733,7 +738,8 @@ impl super::lifecycle_controller::LifecycleController {
                 && vm.execution_generation == generation && vm.runtime_alive && !vm.state_degraded
                 && vm.cleanup.is_none() && vm.lifecycle() == SandboxLifecycleState::Started)
             {
-                return Ok(());
+                // State proves a peer resumed the VM, not its applied limits.
+                return Ok(None);
             }
         }
         Err(error.into())
@@ -1967,7 +1973,10 @@ impl super::lifecycle_controller::LifecycleController {
                         SandboxAction::Resume if connect_start.is_some() => {
                             Box::pin(self.resume_resident(db, sandbox, activation_options))
                                 .await
-                                .map(|_| (Some(SandboxLifecycleStatus::Started), body))
+                                .map(|shape| {
+                                    effective_shape = shape;
+                                    (Some(SandboxLifecycleStatus::Started), body)
+                                })
                         }
                         SandboxAction::Resume => {
                             let activation = activation_options;

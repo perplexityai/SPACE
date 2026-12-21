@@ -2403,11 +2403,12 @@ message PromoteSuspendUpload {
 // template, pool or snapshot can supply the shape. A field is absent when the
 // node did not record it.
 message SandboxEffectiveShape {
-  optional uint32 vcpu = 1; // Live CPU quota, not the launch reservation
+  optional uint32 vcpu = 1; // Guest topology, including captured vCPUs on restore
   optional uint32 memory_mib = 2; // Guest RAM in MiB, not the VM cgroup limit
   // A prior shape used this varint for disk MiB. Nonzero sizes decode as true.
   reserved 3;
   reserved "disk_mib";
-  // Older senders reported snapshot topology and launch-time metadata.
+  // Certifies only applied_vcpu and memory_mib, never the guest topology.
   bool applied_limits = 4;
+  optional uint32 applied_vcpu = 5; // Live CPU quota, not the launch reservation
 }

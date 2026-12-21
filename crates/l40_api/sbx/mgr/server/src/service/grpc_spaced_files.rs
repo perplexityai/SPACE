@@ -564,12 +564,17 @@ impl SandboxManagerService {
         // half the timeout: the caller learns it is ready when it is, rather
         // than on its next poll, and a start that takes longer is still
         // refused in time for the caller to try again.
-        let sandbox = self
+        let (sandbox, receipt_guard) = self
             .lookup_started_sandbox_after_start(&req.sandbox_id, started_at + timeout / 2)
             .await?;
         if let Some(route_auth) = &route_auth {
             route_auth.authorize_sandbox(&sandbox)?;
         }
+        // Sample the row's execution before waiting on the guest. A later
+        // lookup by sandbox ID could instead observe its replacement. Never
+        // hold the activation lock across network I/O.
+        let effective_shape =
+            receipt_guard.and_then(|_guard| recorded_effective_shape(&sandbox.id));
         let endpoint_proof_policy = if route_auth.is_none() {
             SpacedEndpointProofPolicy::AllowIdentityFreePoolDonor
         } else {
@@ -582,7 +587,7 @@ impl SandboxManagerService {
             .wait_ready(timeout.saturating_sub(started_at.elapsed()))
             .await?;
         Ok(Response::new(SpacedWaitReadyResponse {
-            effective_shape: super::tail_support::recorded_effective_shape(&sandbox.id),
+            effective_shape,
             guest_uptime: response.guest_uptime,
         }))
     }

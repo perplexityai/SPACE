@@ -109,6 +109,8 @@ fn pool_slot_claimed_event_details_preserve_federated_owner() {
 #[test]
 fn applied_shape_is_independent_of_inherited_defaults_pool_claims_and_forks() {
     for source in [
+        Some(CreateShapeSource::Request),
+        Some(CreateShapeSource::Policy),
         Some(CreateShapeSource::Default),
         Some(CreateShapeSource::Build),
         Some(CreateShapeSource::PoolConfig),

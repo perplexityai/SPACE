@@ -459,6 +459,47 @@ async fn insert_started_sandbox(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn connect_resume_reports_applied_receipt() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let worker = DirectWorker::start(&db.pool).await?;
+    let id = SandboxId::new();
+    insert_started_sandbox(&db.pool, id, worker.node_id, Some(8)).await?;
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, id)
+        .await?
+        .unwrap();
+    let mut record = SandboxRecord::new_creating(
+        id.to_string(),
+        "seed".into(),
+        "fc".into(),
+        "root".into(),
+        None,
+        false,
+    );
+    record.status = "paused".into();
+    record.execution_generation = sandbox.active_execution_generation;
+    worker.state.insert_new(record).await?;
+    let controller = SandboxController::new(Substrate::from_direct(DirectSubstrate::new(
+        db.pool.clone(),
+    )));
+    let (_guard, events) = capture_applied_receipt(&worker.state, "resume_completed");
+    controller
+        .connect_wake(
+            &Db::from(db.pool.clone()),
+            &sandbox,
+            SandboxApiMetricIdentity::native("connect"),
+            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
+            ActivationClient::Native,
+            std::time::Instant::now(),
+        )
+        .await?;
+    assert_applied_receipt(events);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn direct_restore_reports_applied_receipt_not_snapshot_topology() -> TestResult {
     use pplx_space_sandbox_store::ingest::{SuspendedFinalizationCandidate, finalize_suspended};
     use pplx_space_snapshot_model::{SnapshotId, SnapshotKind, SnapshotState};
