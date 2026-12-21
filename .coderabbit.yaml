@@ -99,11 +99,14 @@ reviews:
           - "**/action.yaml"
           # What workflows run with publishing, deployment, or notification
           # credentials, so a defect is published or applied before a revert:
-          # the scripts that publish the CI image, mirrored images, bundles
+          # the scripts that publish the Kind node, mirrored images, bundles
           # and the guest kernel, or apply the reference deployment, and the
-          # CI image and third-party image list they publish. CI cache jobs
+          # node inputs and third-party image list they publish. CI cache jobs
           # are left out: a revert and a rebuild replace what they write.
-          - "ci/scripts/ci-image.sh"
+          - "ci/scripts/infra-images.sh"
+          - "ci/scripts/BUILD.bazel"
+          - "infra/space/kind/scripts/kind-node-image.sh"
+          - "infra/space/kind/node/**"
           - "ci/scripts/mirror-images.sh"
           - "ci/scripts/lib/test-deps.sh"
           - "ci/scripts/run-space-bundle-builds.py"

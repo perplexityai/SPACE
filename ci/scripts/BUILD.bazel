@@ -1,6 +1,8 @@
 # gazelle:ignore
 
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("//bazel:sh_test.bzl", "assert_sh_test_parity", "space_sh_test")
+load(":crane.bzl", "crane")
 
 exports_files(
     [
@@ -17,10 +19,36 @@ exports_files(
         "run-python-tests.sh",
         "run-rust-checks.sh",
         "run-space-bundle-builds.py",
-        "sccache-snapshot.py",
         "tfswitch-lite.sh",
     ],
     visibility = ["//scripts/tests:__pkg__"],
+)
+
+crane(name = "crane")
+
+_PUBLISHER_ARGS = [
+    "$(rlocationpath //:infra/space/kind/scripts/kind-node-image.sh)",
+    "$(rlocationpath :mirror-images.sh)",
+    "$(rlocationpath :crane)",
+]
+
+# Only the launcher is built. Registry and host Docker operations happen at
+# bazel run time, outside cacheable actions.
+sh_binary(
+    name = "infra_images",
+    srcs = ["infra-images.sh"],
+    args = _PUBLISHER_ARGS,
+    data = [
+        "lib/test-deps.sh",
+        "mirror-images.sh",
+        ":crane",
+        "//:infra/space/kind/scripts/kind-node-image.sh",
+        "//:kind_node_files",
+        "//ci:mirrored-images.txt",
+        "//infra/space/identity:node-identities.sh",
+        "//scripts:lib/space-loop-devices.sh",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
 )
 
 # Run by bazel-host-tests-ci.yml around `bazel test`, so no test depends on
@@ -89,6 +117,13 @@ _SH_TEST_DATA = {
     "test-guest-kernel-publish.sh": [
         "run-guest-kernel-publish.sh",
         "//:firecracker_kernel",
+    ],
+    "test-infra-images.sh": [
+        ":crane",
+        ":infra_images",
+        "mirror-images.sh",
+        "//:infra/space/kind/scripts/kind-node-image.sh",
+        "//ci:mirrored-images.txt",
     ],
     "test-mirror-images.sh": [
         "lib/test-deps.sh",
@@ -189,6 +224,10 @@ assert_sh_test_parity(
         name = src.removesuffix(".sh").replace("-", "_"),
         timeout = "moderate" if src in _MODERATE_SH_TESTS else "short",
         src = src,
+        args = [
+            "$(rlocationpath :infra_images)",
+            "$(rlocationpath //ci:mirrored-images.txt)",
+        ] + _PUBLISHER_ARGS if src == "test-infra-images.sh" else [],
         data = _SH_TEST_DATA[src],
         system_tools = (
             ["//bazel/system_tools:rust"] if src in _RUST_SH_TESTS else []
@@ -204,6 +243,7 @@ assert_sh_test_parity(
             "local",
             "no-remote",
         ] if src in _EXTERNAL_SH_TESTS else [],
+        deps = ["@rules_shell//shell/runfiles"] if src == "test-infra-images.sh" else [],
     )
     for src in _SH_TEST_SRCS
 ]

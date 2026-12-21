@@ -17,78 +17,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The only job that writes the CI image. Pull requests, the merge queue, and
-  # the other main jobs read it; each builds it locally until this job has
-  # published a new tag. It is not required by space-ci: a failed publish
-  # leaves every check correct, only slower.
-  ci_image:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Publish the CI image
+  # The host Docker daemon publishes only on main. Readers can use the
+  # upstream images or build the node locally, so this is not a space-ci gate.
+  infra_images:
+    if: github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main'
+    name: Publish CI mirror and Kind node images
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Reserve both publish budgets even if checkout, setup and analysis
+    # take their full time, with five minutes for runner overhead.
+    timeout-minutes: 75
     permissions:
       contents: read
       packages: write
     steps:
       - name: Check out SPACE
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Publish the CI image if its tag is new
+      - name: Set up Bazel
+        timeout-minutes: 5
+        uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Prepare the runfiles and launcher once without registry credentials.
+      - name: Prepare the infrastructure image publisher
+        id: launcher
+        timeout-minutes: 10
+        run: >-
+          bazel run --output_groups=-clippy_checks,-rustfmt_checks
+          --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
+
+      - name: Copy missing digests to the CI mirror
+        timeout-minutes: 20
         env:
           GHCR_TOKEN: ${{ github.token }}
-        run: bash ci/scripts/ci-image.sh publish
+        run: '"$RUNNER_TEMP/infra-images" publish-mirror'
 
-  # The only job that writes the SPACE Kind node image,
-  # ghcr.io/perplexityai/space-kind-node. Its tag is content-addressed, so this
-  # publishes once per change to the image's inputs. Kind CI jobs and developer
-  # bring-ups pull the tag and build it locally until it exists, so space-ci
-  # does not require this job.
-  kind_node_image:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Publish the Kind node image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
+      # Keep the two publishes independent as when they ran in separate
+      # jobs. Even if mirroring fails, the node can pull its pinned base
+      # directly. Do not run on cancellation or without a ready launcher.
       - name: Publish the Kind node image if its tag is new
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
+        timeout-minutes: 30
         env:
           GHCR_TOKEN: ${{ github.token }}
-          # Take the kindest/node base from the third-party image mirror.
           SPACE_CI_IMAGE_MIRROR: ghcr
-        run: bash infra/space/kind/scripts/kind-node-image.sh publish
-
-  # The only job that writes the third-party image mirror,
-  # ghcr.io/perplexityai/space-ci-mirror. It copies each digest in
-  # ci/mirrored-images.txt that the mirror lacks. Jobs fall back to the source
-  # until it has, so space-ci does not require this job, and the next main push
-  # retries a failed copy.
-  mirror_images:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Mirror third-party CI images
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Copy every image the mirror lacks
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: bash ci/scripts/mirror-images.sh publish
+        run: '"$RUNNER_TEMP/infra-images" publish-node'
 
   bazel_rust_static:
     if: github.repository == 'perplexityai/SPACE'
@@ -239,84 +216,10 @@ jobs:
     secrets:
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
-  # The only job that writes the Kind runtime images' and the seed builder's
-  # tags in ghcr.io/perplexityai/space-kind-build-cache, which every Kind
-  # shard's bring-up imports (infra/space/kind/scripts/runtime-image-cache.sh).
-  # It exports only after every shard of this commit passed, so a layer
-  # that broke the smoke is not published. It rebuilds a changed stage from
-  # upstream at its own time, though: a layer broken then stays in use until
-  # SPACE_KIND_LAYER_CACHE_EPOCH (infra/space/kind/lib/build-cache.sh) is
-  # bumped. Runs of successive commits are not ordered, so an older one that
-  # finishes last can put its layers back until the next push exports again.
-  # Kind CI builds whatever its tags lack cold, so space-ci does not require
-  # this job, and a failed export leaves the previous layers.
-  kind_runtime_image_cache:
-    if: github.repository == 'perplexityai/SPACE' && needs.bazel_kind_matrix.result == 'success'
-    name: Export the Kind runtime image cache
-    needs: bazel_kind_matrix
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    continue-on-error: true
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The default Docker build driver exports a registry
-      # cache only with the containerd image store.
-      - name: Enable the containerd image store for cache export
-        run: |
-          set -euo pipefail
-          sudo install -d -m 0755 /etc/docker
-          if [[ -s /etc/docker/daemon.json ]]; then
-            sudo jq '.features["containerd-snapshotter"] = true' /etc/docker/daemon.json \
-              | sudo tee /etc/docker/daemon.json.new >/dev/null
-            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-          else
-            echo '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json >/dev/null
-          fi
-          sudo systemctl restart docker
-          if ! docker info --format '{{json .DriverStatus}}' | grep -q 'io.containerd.snapshotter'; then
-            echo "::error::The containerd image store did not activate; BuildKit cache export requires it"
-            exit 1
-          fi
-
-      # Reads the third-party image mirror and writes the cache.
-      - name: Log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-
-      - name: Export the runtime images' and the seed builder's cached stages
-        env:
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
-          SPACE_KIND_BUILD_CACHE_WRITE: '1'
-        run: bash infra/space/kind/scripts/runtime-image-cache.sh publish
-
-      # Only this dedicated cache package is pruned, never release images.
-      # Fixed tagged heads stay intact; retain ten untagged versions for readers
-      # already pulling an older manifest. This never runs on a PR.
-      # A failed prune leaves extra untagged versions, not an invalid test
-      # result. The next successful main export can prune them.
-      - name: Retain ten superseded cache versions
-        continue-on-error: true
-        uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5
-        with:
-          owner: perplexityai
-          package-name: space-kind-build-cache
-          package-type: container
-          delete-only-untagged-versions: 'true'
-          min-versions-to-keep: 10
-
   # Prune superseded Cargo registry entries after the static checks save them.
   rust_cache_cleanup:
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
-    name: Delete superseded Rust and package caches
+    name: Delete superseded package caches
     # After the Cargo registry's only writer, so it prunes what that saved.
     needs:
       - bazel_rust_static
@@ -330,11 +233,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Delete superseded Rust compiler caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 ci/scripts/sccache-snapshot.py prune --repository "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}"
 
       # It keeps the copies for main's newest inputs, not this run's: main runs
       # of several commits overlap and save out of order, and an older
