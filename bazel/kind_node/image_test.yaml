@@ -1,0 +1,39 @@
+schemaVersion: "2.0.0"
+metadataTest:
+  labels:
+    - key: org.opencontainers.image.title
+      value: space-kind-node
+
+fileExistenceTests:
+  - path: /usr/local/sbin/btrfs
+    permissions: "-rwxr-xr-x"
+  - path: /usr/local/sbin/mkfs.btrfs
+    permissions: "-rwxr-xr-x"
+  - path: /usr/local/lib/space/kind-node/space-kind-node.sh
+    permissions: "-rwxr-xr-x"
+  - path: /usr/local/lib/space/kind-node/space-loop-devices.sh
+  - path: /usr/local/lib/space/kind-node/node-identities.sh
+  - path: /etc/systemd/system/multi-user.target.wants/space-cache.service
+  - path: /etc/systemd/system/multi-user.target.wants/space-cgroup.service
+  - path: /etc/systemd/system/multi-user.target.wants/space-kind-devices.service
+  - path: /etc/systemd/system/multi-user.target.wants/space-kind-vsock-jails.service
+  - path: /etc/systemd/system/multi-user.target.wants/space-layout.service
+  - path: /etc/systemd/system/multi-user.target.wants/space-loop-nodes.service
+
+fileContentTests:
+  - path: /etc/default/kubelet
+    expectedContents: ['(?m)^KUBELET_EXTRA_ARGS=--config-dir=/etc/kubernetes/kubelet\.conf\.d ']
+  - path: /etc/kubernetes/kubelet.conf.d/50-space.conf
+    expectedContents: ['eventRecordQPS: 0', 'failSwapOn: false']
+  - path: /etc/containerd/config.toml
+    expectedContents:
+      - '(?m)^version = 2$'
+      - 'imports = \["/etc/containerd/conf\.d/\*\.toml"\]'
+      - 'SystemdCgroup\s*=\s*true'
+      - 'discard_unpacked_layers\s*=\s*true'
+  - path: /etc/containerd/conf.d/space-runtime.toml
+    expectedContents:
+      - '(?m)^version = 2$'
+      - 'runtime_type = "io\.containerd\.space\.v2"'
+      - 'pod_annotations = \["space\.pplx\.net/\*"\]'
+      - 'CniConfDir = "/etc/cni/net\.d"'
