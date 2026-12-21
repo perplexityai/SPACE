@@ -331,8 +331,8 @@ API_MAX_SURGE = os.getenv("SPACE_KIND_API_MAX_SURGE", "")
 
 def prebuilt_import_cmd(name, rust_build = ""):
     # Weakened Safeguards Are Justified: `rust_build` is omitted only for
-    # pure-Go Kind helper images (`space-kind-sts-bridge`, `space-kind-fake-ec2`),
-    # which contain no Rust binaries and carry no `kind-rust-build` label.
+    # images without Rust binaries, such as the UI and Go helpers, which
+    # carry no `kind-rust-build` label.
     rust_flag = " --rust-build {}".format(rust_build) if rust_build else ""
     if LOCAL_BAZEL or PREBUILT_TARBALLS_MANIFEST:
         return (
@@ -584,16 +584,14 @@ space_image(
     prebuilt_tarball = FAKE_EC2_PREBUILT,
 )
 
-# UI: no rust, single Dockerfile. NEXT_PUBLIC_API_URL and
-# NEXT_PUBLIC_DATA_PLANE_URL must be passed at BUILD time — Next.js evaluates
-# rewrites in next.config.js once at build and freezes the result in
-# .next/required-server-files.json. Runtime env overrides are ignored. Both
-# name the in-cluster Services: the Dockerfile's localhost defaults would point
-# the UI pod's session proxy at itself.
+# The local chart sets server.js's proxy origins at runtime. Use the same
+# manifest as the other services so a missing Bazel UI fails the import
+# instead of silently rebuilding it on the host.
 if not SKIP_UI:
+    ui_prebuilt = PREBUILT_SERVICE_IMAGES and bool(PREBUILT_TARBALLS_MANIFEST)
     space_image(
         ref = "space-ui:local",
-        command = " && ".join([
+        command = prebuilt_import_cmd("space-ui") if ui_prebuilt else " && ".join([
             BUILD_INPUTS_SNAPSHOT,
             pull_base_images("docker/Dockerfile.ui"),
             (image_build("space-ui", revision_label = True) + " -t $SPACE_BUILD_REF " +
@@ -603,6 +601,7 @@ if not SKIP_UI:
         deps = ["docker/Dockerfile.ui", "ui"] + (
             ["pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json"] if LOCAL_BAZEL else []
         ),
+        prebuilt_tarball = ui_prebuilt,
     )
 
 # Every manifest goes to Tilt through deploy_yaml, which also records where

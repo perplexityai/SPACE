@@ -1,3 +1,4 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_config")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("//bazel:ts.bzl", "space_ts_bundler_config", "space_vite_build")
@@ -70,4 +71,16 @@ copy_to_directory(
         "legacy/dist": "_legacy",
     },
     visibility = ["//visibility:public"],
+)
+
+js_test(
+    name = "server_test",
+    timeout = "short",
+    data = [
+        "package.json",
+        "server.js",
+        ":dist",
+    ],
+    entry_point = "server_test.mjs",
+    node_options = ["--test"],
 )
