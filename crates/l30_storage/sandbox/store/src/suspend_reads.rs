@@ -24,8 +24,9 @@ use pplx_space_state_reconciliation::{FACET_SANDBOX_DESIRED_STATE, SANDBOX_LOCAL
 use uuid::Uuid;
 
 /// Whether `sandbox_id` is `suspending` with an active execution at
-/// `generation` tracking `pod_uid` that is `running` or `suspended`: a
-/// suspend claim already held by that execution.
+/// `generation` tracking `pod_uid` that is `running` or `suspended` and not
+/// owned by an active migration claim: a suspend claim already held by that
+/// execution.
 pub async fn claim_held(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -43,6 +44,11 @@ pub async fn claim_held(
                     AND e.active
                     AND e.pod_uid = $3
                     AND e.state IN ('running', 'suspended')
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM sandbox_migration_claims mc
+                         WHERE mc.active_sandbox_id = s.id
+                    )
              )"
     ))
     .bind(sandbox_id)

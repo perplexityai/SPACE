@@ -58,12 +58,12 @@ where
 
 /// **Operation step.** Claim the suspend of the execution at `generation`
 /// tracking `pod_uid`: flip the row from `previous` to `suspending` while
-/// that execution is still the active `running` one. Returns whether the row
-/// flipped.
+/// that execution is still the active `running` one and no active migration
+/// claim owns the sandbox. Returns whether the row flipped.
 ///
 /// The caller tries each lifecycle a suspend may start from (`started`,
-/// `paused`) in turn; a zero-row match means another writer won or the
-/// execution moved on.
+/// `paused`) in turn; a zero-row match means another writer won, a migration
+/// claim owns the sandbox, or the execution moved on.
 pub async fn claim(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -81,7 +81,12 @@ pub async fn claim(
                     AND e.generation = $2
                     AND e.active
                     AND e.pod_uid = $3
-                    AND e.state = 'running'"
+                    AND e.state = 'running'
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM sandbox_migration_claims mc
+                         WHERE mc.active_sandbox_id = s.id
+                    )"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
