@@ -86,7 +86,9 @@ fileContentTests:
   - name: "smoke venv python resolves to the launcher for the smoke runner's venv interpreter"
     path: "/space/smoke/venv/bin/python"
     expectedContents:
-      - '^#!/bin/sh\nexec /space/smoke/bin/space_cluster_smoke\.runfiles/_main/\S+\.venv/bin/python3 "\$@"\n$'
+      - '^#!/bin/sh\n'
+      - '(?m)^RUNFILES_DIR=\$\(CDPATH="" cd -P "\$\{0%/\*\}/\.\./\.\./bin/space_cluster_smoke\.runfiles" && pwd -P\)$'
+      - '(?m)^export RUNFILES_DIR\nexec "\$RUNFILES_DIR/_main/\S+\.venv/bin/python3" "\$@"$'
   - name: "space-api resolves by name with HOME=/space"
     path: "/etc/passwd"
     expectedContents:
