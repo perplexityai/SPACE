@@ -1048,8 +1048,10 @@ pub(super) enum CancelCause {
     NodeMgrUnreachable,
     /// Caller dropped while Kueue admission-timeout cleanup was in progress or
     /// awaiting a transient-delete retry. Do not retire pod tracking before a
-    /// pod delete is confirmed; leave the active `creating` execution row for
-    /// the orphan reconciler to reap once stale.
+    /// pod delete is confirmed; leave the active `creating` execution row as a
+    /// durable cleanup anchor (reaped by `orphaned_sandboxes` when the pod is
+    /// missing/unready, or by `transient_lifecycle_sweeper` once the `creating`
+    /// activation lease ages out if the pod was admitted and stays `Present`).
     KueueCleanupPreserveTracking,
 }
 

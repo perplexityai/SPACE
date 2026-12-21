@@ -1043,14 +1043,17 @@ impl KubernetesSubstrate {
                     // issue an unbounded or RV-unfenced UID-only DELETE here:
                     // the pod may have been admitted concurrently, or the API
                     // server may still be stalling DELETEs. Preserve active
-                    // execution tracking so the orphan reconciler can inspect
-                    // and reap any abandoned creating pod safely.
+                    // execution tracking as the durable cleanup anchor:
+                    // `orphaned_sandboxes` reaps it if the pod is missing or
+                    // unready, and `transient_lifecycle_sweeper` reaps aged
+                    // `creating` rows (including live `Present` pods) once the
+                    // activation lease expires.
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
                         pod_name = %pod_name,
                         generation = execution.generation,
                         "unconfirmed Kueue timeout delete outcome after create failure; \
-                         preserving active execution tracking for orphan reconciler"
+                         preserving active execution tracking for reconcilers"
                     );
                     cancel_guard.defuse();
                     return Err(err.demoted_after_side_effect());
