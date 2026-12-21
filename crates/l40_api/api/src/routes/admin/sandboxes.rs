@@ -720,6 +720,7 @@ async fn enqueue_admin_update_operation(
     let payload_json = UpdateSandboxOperationPayload {
         sandbox_id: target.public_id,
         request,
+        legacy_guest_config: None,
     }
     .into_json();
     let store = PublicOperationStore::new(db.clone());

@@ -145,7 +145,7 @@ impl SandboxController {
         }
 
         if let Some(patch) = req.guest_config {
-            self.set_guest_config(db, sandbox, patch).await?;
+            self.set_guest_config(db, sandbox.id, patch).await?;
         }
 
         Ok(network_policy_generation)
@@ -154,7 +154,7 @@ impl SandboxController {
     pub async fn set_guest_config(
         &self,
         db: &Db,
-        sandbox: &Sandbox,
+        sandbox_id: SandboxId,
         patch: pplx_space_guest_config::GuestConfigPatch,
     ) -> Result<(), ControllerError> {
         use pplx_space_guest_config::{ObservedGuestCapabilities, admit_privilege_elevation};
@@ -164,14 +164,14 @@ impl SandboxController {
             .await
             .map_err(|err| db_contention_error("begin guest_config tx", &err))?;
 
-        let locked = sandbox_store::row_locks::lock_lifecycle(&mut tx, sandbox.id)
+        let locked = sandbox_store::row_locks::lock_lifecycle(&mut tx, sandbox_id)
             .await
             .map_err(|err| db_contention_error("lock sandbox row", &err))?;
         if locked.is_none() {
             return Err(ControllerError::not_found("sandbox not found"));
         }
 
-        let existing = pplx_space_sandbox_store::guest_config::get(&mut tx, sandbox.id)
+        let existing = pplx_space_sandbox_store::guest_config::get(&mut tx, sandbox_id)
             .await
             .map_err(
                 |pplx_space_sandbox_store::SandboxStoreError::Database(err)| {
@@ -195,7 +195,7 @@ impl SandboxController {
         }
 
         let persisted = (!next_override.is_empty()).then_some(&next_override);
-        pplx_space_sandbox_store::guest_config::set_override(&mut tx, sandbox.id, persisted)
+        pplx_space_sandbox_store::guest_config::set_override(&mut tx, sandbox_id, persisted)
             .await
             .map_err(
                 |pplx_space_sandbox_store::SandboxStoreError::Database(err)| {
@@ -206,16 +206,16 @@ impl SandboxController {
 
         crate::reconcile_queue::enqueue_sandbox_reconcile_and_trigger_tx(
             &mut tx,
-            sandbox.id,
+            sandbox_id,
             &[crate::reconcile_queue::ReconcileRef::sandbox_desired_state(
-                sandbox.id,
+                sandbox_id,
             )],
             crate::reconcile_queue::ReconcileReason::SandboxDesiredStateUpdated,
         )
         .await
         .map_err(|err| {
             tracing::warn!(
-                sandbox_id = %sandbox.id,
+                sandbox_id = %sandbox_id,
                 error = %err,
                 "failed to enqueue sandbox desired-state reconcile after guest_config update"
             );

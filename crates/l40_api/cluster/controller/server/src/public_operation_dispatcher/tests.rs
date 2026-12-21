@@ -1007,7 +1007,6 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
                     }
                 }),
                 auto_lifecycle: None,
-                guest_config: None,
             };
             let operation = ClaimedPublicOperation {
                 id: OperationId::new(),
@@ -1020,6 +1019,7 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
                 payload: UpdateSandboxOperationPayload {
                     sandbox_id,
                     request,
+                    legacy_guest_config: None,
                 }
                 .into_json(),
                 attempts: 1,

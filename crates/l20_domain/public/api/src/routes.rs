@@ -188,7 +188,7 @@ macro_rules! native_operations {
     };
 }
 
-use NativeHttpMethod::{Delete, Get, Patch, Post};
+use NativeHttpMethod::{Delete, Get, Patch, Post, Put};
 use NativeOperationStatus::{Incubating, IncubatingHidden, Stable};
 
 native_operations! {
@@ -218,6 +218,7 @@ native_operations! {
     STREAM_SANDBOX_LIFECYCLE_EVENTS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/lifecycle-events", Get, "streamSandboxLifecycleEvents", IncubatingHidden);
     STREAM_SANDBOX_METRICS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/metrics-stream", Get, "streamSandboxMetrics", IncubatingHidden);
     GET_SANDBOX_GUEST_CONFIG = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config", Get, "getSandboxGuestConfig", Incubating);
+    SET_SANDBOX_PRIVILEGE_ELEVATION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config/privilege-elevation", Put, "setSandboxPrivilegeElevation", Incubating);
     GET_SANDBOX_NETWORK_POLICY = NativeOperation::new("/v1/sandboxes/{sandbox_id}/network-policy", Get, "getSandboxNetworkPolicy", Incubating);
     CREATE_PORT_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/port-sessions", Post, "createPortSession", Incubating);
     LIST_PORTS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ports", Get, "listPorts", Incubating);

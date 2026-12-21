@@ -22,7 +22,6 @@ fn update_request() -> UpdateSandboxRequest {
         resources: None,
         network_policy: None,
         auto_lifecycle: None,
-        guest_config: None,
     }
 }
 

@@ -941,6 +941,7 @@ pub async fn update_sandbox(
     let payload_json = UpdateSandboxOperationPayload {
         sandbox_id,
         request,
+        legacy_guest_config: None,
     }
     .into_json();
 

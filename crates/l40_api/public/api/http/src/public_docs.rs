@@ -513,6 +513,19 @@ fn insert_sandbox_extra_paths(paths: &mut Map<String, Value>) {
         }),
     );
     paths.insert(
+        "/sandboxes/{sandbox_id}/guest-config/privilege-elevation".to_string(),
+        json!({
+            "put": {
+                "summary": "Enable, disable, or clear the sandbox privilege elevation override",
+                "responses": {
+                    "200": { "description": "Updated effective guest configuration and apply status" },
+                    "400": { "description": "Invalid privilege elevation request or unsupported guest environment" },
+                    "404": { "description": "Sandbox not found" }
+                }
+            }
+        }),
+    );
+    paths.insert(
         "/sandboxes/{sandbox_id}/network-policy".to_string(),
         json!({
             "get": {

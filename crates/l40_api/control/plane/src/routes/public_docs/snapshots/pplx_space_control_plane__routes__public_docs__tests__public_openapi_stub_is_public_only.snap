@@ -1,5 +1,6 @@
 ---
 source: crates/l40_api/control/plane/src/routes/public_docs/tests.rs
+assertion_line: 44
 expression: paths_by_method
 ---
 {
@@ -65,6 +66,9 @@ expression: paths_by_method
   ],
   "/sandboxes/{sandbox_id}/guest-config": [
     "get"
+  ],
+  "/sandboxes/{sandbox_id}/guest-config/privilege-elevation": [
+    "put"
   ],
   "/sandboxes/{sandbox_id}/lifecycle-events": [
     "get"
