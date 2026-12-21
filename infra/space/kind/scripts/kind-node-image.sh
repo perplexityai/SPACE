@@ -185,17 +185,20 @@ bazel_images() (
     # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
     source bazel/systemtest/load-kind-nodes.sh >&2
   else
-    bazel build --config=kind-test-hooks --remote_download_outputs=toplevel \
-      //bazel/kind_node:node_tags //docker:kind_node_tarball //docker:kind_node_base_tarball >&2
+    # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
+    source bazel/systemtest/load-kind-nodes.sh --no-load >&2
   fi
 
   # Docker's classic and containerd stores need not use the same ID scheme.
   # As in the systemtest plugin, compare layers by immutable ID, not by tag.
   python3 - <<'PY'
 import json
+import os
 import subprocess
 import tarfile
 from pathlib import Path
+
+bazel_bin = Path(os.environ["SPACE_KIND_BAZEL_BIN"])
 
 
 def inspect(ref, template):
@@ -205,13 +208,15 @@ def inspect(ref, template):
 
 
 def verified(name, archive):
-    ref = Path(f"bazel-bin/bazel/kind_node/{name}.tag.txt").read_text().strip()
-    with tarfile.open(f"bazel-bin/docker/{archive}/tarball.tar") as tar:
-        files = {m.name.lstrip("./"): m for m in tar if m.isfile()}
+    ref = (bazel_bin / "bazel/kind_node" / f"{name}.tag.txt").read_text().strip()
+    with tarfile.open(bazel_bin / "docker" / archive / "tarball.tar") as tar:
+        files = {m.name.removeprefix("./").lstrip("/"): m for m in tar if m.isfile()}
         (manifest,) = json.load(tar.extractfile(files["manifest.json"]))
         if manifest["RepoTags"] != [ref]:
             raise SystemExit(f"{archive} does not declare {ref}")
-        config = json.load(tar.extractfile(files[manifest["Config"].lstrip("./")]))
+        config = json.load(
+            tar.extractfile(files[manifest["Config"].removeprefix("./").lstrip("/")])
+        )
     image_id = inspect(ref, "{{.Id}}")
     layers = json.loads(inspect(image_id, "{{json .RootFS.Layers}}"))
     if not layers or layers != config["rootfs"]["diff_ids"]:
