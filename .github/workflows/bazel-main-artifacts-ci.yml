@@ -3,7 +3,14 @@ name: Bazel Main Artifacts CI
 on:
   push:
     branches: [main]
-  pull_request:
+  workflow_call:
+    inputs:
+      skip_artifacts:
+        type: boolean
+        default: false
+      skip_probe:
+        type: boolean
+        default: false
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -21,6 +28,8 @@ env:
 jobs:
   main-artifacts:
     name: Bazel shadow Main CI artifacts
+    # The probe consumes these images. An unknown probe decision also needs the lane.
+    if: github.event_name != 'pull_request' || !inputs.skip_artifacts || !inputs.skip_probe
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
     env:
@@ -63,6 +72,7 @@ jobs:
             //bazel:release_features_test \
             //bazel:main_ci_artifact_parity_test
       - name: Execute packaged Rust binaries in their runtime filesystems
+        if: github.event_name != 'pull_request' || !inputs.skip_probe
         shell: bash
         env:
           BB_READ_ONLY: "1"
