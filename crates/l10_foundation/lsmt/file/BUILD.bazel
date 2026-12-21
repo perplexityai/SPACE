@@ -3,6 +3,8 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "pplx_space_lsmt_file",
     srcs = [
+        "src/aligned_buffer.rs",
+        "src/error.rs",
         "src/lib.rs",
         "src/sys.rs",
         "src/sys/file_sync.rs",
@@ -25,6 +27,11 @@ space_rust_library(
 space_rust_test(
     name = "pplx_space_lsmt_file_test",
     srcs = [
+        "src/aligned_buffer.rs",
+        "src/aligned_buffer/port_tests.rs",
+        "src/aligned_buffer/tests.rs",
+        "src/error.rs",
+        "src/error/tests.rs",
         "src/lib.rs",
         "src/sys.rs",
         "src/sys/file_sync.rs",
