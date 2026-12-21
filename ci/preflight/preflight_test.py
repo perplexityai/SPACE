@@ -248,3 +248,12 @@ def test_exclusion_queries_go_through_ci_wrapper(tmp_path, monkeypatch):
     assert preflight.exclude_tests(tmp_path, {"t": "why"}, env, "/bin-ci/bazel") == [("t", 1, "why")]
     assert calls and all(call == ("/bin-ci/bazel", env) for call in calls)
     assert (tmp_path / ".bazelrc.user").read_text() == "test:ci --test_tag_filters=-external,-t\n"
+
+
+def test_bazelisk_pointing_at_a_directory_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setattr(preflight.shutil, "which", lambda tool: "/opt/bazel/bazel")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/bazel").write_text("")
+    environ = {"BAZELISK": str(tmp_path), "PATH": f"{tmp_path / 'bin'}:/usr/bin"}
+    assert preflight.find_bazel(environ) == "/opt/bazel/bazel"
+    assert environ["PATH"] == f"{tmp_path / 'bin'}:/usr/bin"

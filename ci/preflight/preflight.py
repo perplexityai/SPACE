@@ -197,7 +197,7 @@ def find_bazel(environ) -> str:
     would be the outer checkout's Bazel, not the one the merge pins in
     .bazelversion, so that directory is removed again and bazelisk is used."""
     bazelisk, entries = environ.get("BAZELISK", ""), environ.get("PATH", "").split(os.pathsep)
-    if bazelisk and os.access(bazelisk, os.X_OK) and Path(entries[0], "bazel").exists():
+    if bazelisk and os.path.isfile(bazelisk) and os.access(bazelisk, os.X_OK) and Path(entries[0], "bazel").exists():
         environ["PATH"] = os.pathsep.join(entries[1:])
         return bazelisk
     return shutil.which("bazel") or ""
