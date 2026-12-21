@@ -1,6 +1,63 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_python//python:defs.bzl", "py_binary")
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("@space_dev_test_rules//:defs.bzl", "sh_test")
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+py_library(
+    name = "sysroot_lib",
+    srcs = ["sysroot.py"],
+    imports = ["."],
+)
+
+py_binary(
+    name = "build_kernel_action_tool",
+    srcs = ["build_kernel_action.py"],
+    main = "build_kernel_action.py",
+    deps = [":sysroot_lib"],
+)
+
+# Native hermetic Firecracker guest kernel builds (Linux 6.1.155, x86_64 and
+# aarch64). Invokes templates/firecracker/kernel/build-kernel.sh inside an
+# extracted Ubuntu 22.04 (jammy) rules_distroless toolchain sysroot with a
+# strict sysroot-only PATH so the action executes and caches cleanly on RBE
+# without Docker or host tools.
+[
+    run_binary(
+        name = "vmlinux_" + arch,
+        srcs = [
+            "//:templates/firecracker/kernel/build-kernel.sh",
+            "@guest_kernel_base_config_" + arch + "//file",
+            "@guest_kernel_source//file",
+        ],
+        outs = [
+            arch + "/vmlinux.bin",
+            arch + "/vmlinux.bin.sha256",
+            arch + "/config",
+        ],
+        args = [
+            "--arch=" + arch,
+            "--toolchain-tar=$(execpath @guest_kernel_toolchain_apt//:flat)",
+            "--kernel-source-tar=$(execpath @guest_kernel_source//file)",
+            "--base-config=$(execpath @guest_kernel_base_config_" + arch + "//file)",
+            "--build-script=$(execpath //:templates/firecracker/kernel/build-kernel.sh)",
+            "--out-vmlinux=$(execpath " + arch + "/vmlinux.bin)",
+            "--out-sha256=$(execpath " + arch + "/vmlinux.bin.sha256)",
+            "--out-config=$(execpath " + arch + "/config)",
+        ],
+        exec_compatible_with = _LINUX_AMD64_ONLY,
+        tool = ":build_kernel_action_tool",
+        tools = ["@guest_kernel_toolchain_apt//:flat"],
+        visibility = ["//visibility:public"],
+    )
+    for arch in (
+        "x86_64",
+        "aarch64",
+    )
+]
 
 py_binary(
     name = "input_hash_tool",
