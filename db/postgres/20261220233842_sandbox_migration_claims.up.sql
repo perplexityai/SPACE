@@ -47,6 +47,7 @@ CREATE TABLE sandbox_migration_claims (
     source_node_id UUID NOT NULL,
     source_execution_id UUID NOT NULL,
     source_execution_generation BIGINT NOT NULL,
+    source_pod_uid TEXT NOT NULL,
     source_lifecycle TEXT NOT NULL,
     source_suspend_claimed_at TIMESTAMPTZ,
     bound_snapshot_id UUID,
@@ -93,6 +94,9 @@ CREATE TABLE sandbox_migration_claims (
     ),
     CONSTRAINT sandbox_migration_claims_source_execution_generation_check CHECK (
         source_execution_generation > 0
+    ),
+    CONSTRAINT sandbox_migration_claims_source_pod_uid_check CHECK (
+        btrim(source_pod_uid, E' \t\r\n') <> ''
     ),
     CONSTRAINT sandbox_migration_claims_source_lifecycle_check CHECK (
         source_lifecycle IN ('started', 'paused')
@@ -204,6 +208,8 @@ COMMENT ON COLUMN sandbox_migration_claims.source_execution_id IS
     'Source sandbox_k8s_executions.id pinned at pre-drain enrollment; no foreign key so execution retirement never cascades or blocks.';
 COMMENT ON COLUMN sandbox_migration_claims.source_execution_generation IS
     'Exact source execution generation (> 0) pinned at pre-drain enrollment and required when binding the durable capture artifact.';
+COMMENT ON COLUMN sandbox_migration_claims.source_pod_uid IS
+    'Exact Kubernetes pod UID (sandbox_k8s_executions.pod_uid) pinned at pre-drain enrollment so an in-place pod replacement on the same execution generation cannot inherit this claim; no foreign key.';
 COMMENT ON COLUMN sandbox_migration_claims.source_lifecycle IS
     'Sandbox lifecycle before suspension (started or paused), stored here without touching sandboxes.evacuation_restore_target.';
 COMMENT ON COLUMN sandbox_migration_claims.source_suspend_claimed_at IS

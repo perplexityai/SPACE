@@ -45,6 +45,7 @@ def claim(sandbox_id: uuid.UUID, **overrides: object) -> dict[str, object]:
         "source_node_id": uuid.uuid4(),
         "source_execution_id": uuid.uuid4(),
         "source_execution_generation": 3,
+        "source_pod_uid": "pod-uid-source-1",
         "source_lifecycle": "started",
         "source_suspend_claimed_at": None,
         "bound_snapshot_id": None,
@@ -149,6 +150,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                 ("source_node_id", "uuid", "NO"),
                 ("source_execution_id", "uuid", "NO"),
                 ("source_execution_generation", "bigint", "NO"),
+                ("source_pod_uid", "text", "NO"),
                 ("source_lifecycle", "text", "NO"),
                 ("source_suspend_claimed_at", "timestamp with time zone", "YES"),
                 ("bound_snapshot_id", "uuid", "YES"),
@@ -593,11 +595,12 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             settled_at=None,
         )
 
-        # Non-empty campaign, wave, owner identifiers.
-        for blank in ("", "   ", "\t\n"):
+        # Non-empty campaign, wave, owner, and source_pod_uid identifiers.
+        for blank in ("", "   ", "\t\r\n"):
             self.assert_refused(f"{TABLE}_campaign_id_check", campaign_id=blank)
             self.assert_refused(f"{TABLE}_wave_id_check", wave_id=blank)
             self.assert_refused(f"{TABLE}_owner_id_check", owner_id=blank)
+            self.assert_refused(f"{TABLE}_source_pod_uid_check", source_pod_uid=blank)
 
         # Source lifecycle domain (must use SPACE sandboxes.lifecycle values).
         for bad_lc in ("running", "suspended", "stopped", "deleted"):
