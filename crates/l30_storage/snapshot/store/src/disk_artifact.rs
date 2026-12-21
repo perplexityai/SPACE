@@ -81,6 +81,36 @@ pub async fn ready_at_location(
     Ok(row.map(ReadyDiskArtifact::from))
 }
 
+/// Suspended source snapshot `snapshot_id` owned by `source_sandbox_id` at live
+/// storage location `storage_location_id`. Used when a fork restores disk-only
+/// directly from the frozen published suspend artifact without copying it.
+pub async fn ready_suspended_source_at_location(
+    executor: impl Executor<'_>,
+    source_sandbox_id: SandboxId,
+    snapshot_id: SnapshotId,
+    storage_location_id: Uuid,
+) -> Result<Option<ReadyDiskArtifact>, DbError> {
+    let row = sqlx::query_as::<_, (SnapshotId, Uuid, String)>(sql!(
+        "SELECT sn.id, ssl.id, ssl.storage_connection_string
+             FROM snapshots sn
+             JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
+             WHERE sn.id = $1
+               AND sn.sandbox_id = $2
+               AND ssl.id = $3
+               AND sn.type = 'full'
+               AND sn.artifact_kind = 'full'
+               AND (sn.artifact_origin IS NULL OR sn.artifact_origin = 'suspend')
+               AND sn.state = 'ready'
+               AND ssl.orphaned_at IS NULL"
+    ))
+    .bind(snapshot_id)
+    .bind(source_sandbox_id.as_uuid())
+    .bind(storage_location_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(row.map(ReadyDiskArtifact::from))
+}
+
 /// Register `snapshot_id` as a `creating` fork copy of a disk artifact owned
 /// by `owner_sandbox_id`. A row already registered under that id is left as
 /// it is, so a retried copy reuses it.
@@ -212,6 +242,35 @@ pub async fn orphan_fork_copy_location(
         "UPDATE snapshot_storage_locations
              SET snapshot_id = NULL, orphaned_at = NOW()
              WHERE id = $1 AND snapshot_id = $2 AND orphaned_at IS NULL"
+    ))
+    .bind(storage_location_id)
+    .bind(snapshot_id)
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Detach live storage location `storage_location_id` from fork-origin copy
+/// `snapshot_id` and stamp it orphaned at the database clock, leaving its
+/// bytes to the storage sweeper. Refuses non-fork snapshots so a borrowed
+/// suspended source artifact can never be orphaned through copy retirement.
+/// `false` when the location no longer belongs to a fork copy or is already
+/// orphaned.
+pub async fn orphan_owned_fork_copy_location(
+    executor: impl Executor<'_>,
+    snapshot_id: SnapshotId,
+    storage_location_id: Uuid,
+) -> Result<bool, DbError> {
+    let updated = sqlx::query(sql!(
+        "UPDATE snapshot_storage_locations ssl
+             SET snapshot_id = NULL, orphaned_at = NOW()
+             FROM snapshots s
+             WHERE ssl.id = $1
+               AND ssl.snapshot_id = $2
+               AND ssl.orphaned_at IS NULL
+               AND s.id = ssl.snapshot_id
+               AND s.artifact_origin = 'fork'"
     ))
     .bind(storage_location_id)
     .bind(snapshot_id)

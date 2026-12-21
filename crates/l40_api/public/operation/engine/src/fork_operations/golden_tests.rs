@@ -77,6 +77,7 @@ fn restoring() -> TestResult<ForkRestoringTarget> {
         source: frozen(ForkSourceLifecycle::Paused)?,
         fork_snapshot_id: FORK_SNAPSHOT,
         fork_snapshot_storage_location_id: FORK_SNAPSHOT_LOCATION,
+        borrowed_source_artifact: None,
     })
 }
 

@@ -989,6 +989,69 @@ fn projected_fork_metadata_is_validated_against_the_target_identity() {
 }
 
 #[test]
+fn restore_artifact_as_new_projects_suspended_full_source_to_disk_only() {
+    let (mut meta, _) = disk_artifact_meta();
+    let source_sandbox_id: SandboxId = meta.sandbox_id.parse().unwrap();
+    let target_sandbox_id = SandboxId::new();
+    let mut context = restore_artifact_as_new_context(
+        SnapshotId::new(),
+        pplx_space_snapshot_model::ArtifactKind::Disk,
+    );
+    context.source_sandbox_id = source_sandbox_id;
+
+    meta.artifact_kind = Some(pplx_space_snapshot_model::ArtifactKind::Full);
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend);
+    meta.size_bytes = 512 * 1024 * 1024;
+    meta.rootfs_size_bytes = Some(48 * 1024 * 1024);
+
+    validate_artifact_restore_as_new(&meta, &context, &target_sandbox_id)
+        .expect("published suspended full artifact is accepted for disk-only restore-as-new");
+
+    // Legacy suspend snapshots without explicit artifact_origin also work.
+    meta.artifact_origin = None;
+    validate_artifact_restore_as_new(&meta, &context, &target_sandbox_id)
+        .expect("legacy suspend full artifact without origin is accepted for disk-only restore");
+
+    // Identity mismatch is still refused.
+    meta.sandbox_id = SandboxId::new().to_string();
+    validate_artifact_restore_as_new(&meta, &context, &target_sandbox_id)
+        .expect_err("wrong source sandbox identity must be rejected");
+    meta.sandbox_id = source_sandbox_id.to_string();
+    meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Suspend);
+
+    // Encryption mismatch is still refused.
+    context.volume_encryption = true;
+    validate_artifact_restore_as_new(&meta, &context, &target_sandbox_id)
+        .expect_err("plaintext suspend artifact must not satisfy encrypted target");
+    meta.encrypted = true;
+    validate_artifact_restore_as_new(&meta, &context, &target_sandbox_id)
+        .expect("encrypted suspend artifact matches encrypted target");
+
+    let target_owner = "user:019f8000-0000-7000-8000-000000000005".parse().unwrap();
+    rebind_artifact_snapshot_identity(&mut meta, &target_sandbox_id.to_string(), &target_owner)
+        .unwrap();
+
+    assert_eq!(meta.sandbox_id, target_sandbox_id.to_string());
+    assert_eq!(
+        meta.artifact_kind,
+        Some(pplx_space_snapshot_model::ArtifactKind::Disk)
+    );
+    assert_eq!(
+        meta.artifact_origin,
+        Some(pplx_space_snapshot_model::ArtifactOrigin::Fork)
+    );
+    assert_eq!(meta.size_bytes, 48 * 1024 * 1024);
+    assert_eq!(meta.local_artifact_id, None);
+    assert_eq!(meta.artifact_snapshot_name, None);
+    assert_eq!(meta.rootfs_send_source_id, None);
+    assert_eq!(meta.rootfs_encryption_source, Some(source_sandbox_id));
+    assert_eq!(
+        meta.sandbox.as_ref().map(|sandbox| sandbox.owner.as_str()),
+        Some("user:019f8000-0000-7000-8000-000000000005")
+    );
+}
+
+#[test]
 fn restore_artifact_as_new_keeps_unnamed_fork_metadata_for_child_publication() {
     let (mut meta, _) = disk_artifact_meta();
     meta.artifact_origin = Some(pplx_space_snapshot_model::ArtifactOrigin::Fork);
