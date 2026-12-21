@@ -266,7 +266,8 @@ where
                 status.running_jobs
             );
         }
-        tokio::time::sleep(poll_interval).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(poll_interval.min(remaining)).await;
     }
 }
 

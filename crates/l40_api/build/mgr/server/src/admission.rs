@@ -86,6 +86,7 @@ impl Admission {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn state(&self) -> AdmissionState {
         *self.read_gate()
     }
@@ -149,11 +150,11 @@ fn remove_marker(marker: &Path) -> io::Result<()> {
     }
 }
 
+/// A relative marker with no directory part lives in the current directory,
+/// so that directory is the one whose entry has to reach disk.
 fn sync_parent(path: &Path) -> io::Result<()> {
-    match path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => std::fs::File::open(".")?.sync_all(),
         Some(parent) => std::fs::File::open(parent)?.sync_all(),
         None => Ok(()),
     }

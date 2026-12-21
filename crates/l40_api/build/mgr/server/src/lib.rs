@@ -221,12 +221,16 @@ impl BuildManagerDaemonService {
 
     /// Drain progress from one read of the node's job store. A failed read is
     /// an error, never a zero count, so automation cannot mistake it for drained.
+    /// The admission read guard is held across the count, so `drained` never
+    /// pairs a closed gate with counts read after an undrain reopened it.
     pub fn drain_status(&self) -> Result<DrainStatus, database::Error> {
-        let state = self.admission.state();
+        let gate = self.admission.read_gate();
+        let state = *gate;
         let counts = {
             let conn = jobs::db_lock(&self.db)?;
             build_job_queue_counts(&conn)?
         };
+        drop(gate);
         let draining = state.closed();
         Ok(DrainStatus {
             draining,

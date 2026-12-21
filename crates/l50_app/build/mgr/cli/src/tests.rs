@@ -149,3 +149,20 @@ async fn drain_wait_fails_on_read_errors_undrain_and_timeout() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn drain_wait_times_out_at_the_deadline_not_after_a_full_poll_interval() {
+    let wait = wait_until_drained(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(600),
+        || async { Ok(draining(1, 0)) },
+    );
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .expect("the wait should end at its own deadline")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("did not drain"),
+        "unexpected error: {error}"
+    );
+}
