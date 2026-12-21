@@ -1036,6 +1036,37 @@ async fn delete_volume_leaves_the_other_volumes_of_the_organization() -> TestRes
     Ok(())
 }
 
+/// The words of `source` in lowercase, with one space between them. A line
+/// that starts with `//` is left out.
+fn code_words(source: &str) -> String {
+    let words: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    words.join(" ").to_ascii_lowercase()
+}
+
+/// Whether `rest`, the text after `update` and a space, starts with the
+/// table `volumes`: `only` or not, and then a word whose part after its last
+/// `.` is `volumes`, when the characters that are not of a name are cut from
+/// its two ends.
+fn names_volumes(rest: &str) -> bool {
+    let rest = rest.strip_prefix("only ").unwrap_or(rest);
+    let table = rest.split(' ').next().unwrap_or_default();
+    let name = table.rsplit('.').next().unwrap_or_default();
+    name.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_') == "volumes"
+}
+
+/// How many times `code`, the output of [`code_words`], has an `UPDATE` of
+/// the table `volumes`.
+fn updates_of_volumes(code: &str) -> usize {
+    code.split("update ")
+        .skip(1)
+        .filter(|rest| names_volumes(rest))
+        .count()
+}
+
 /// [`delete_volume`] does not check the owner of the row it deletes. That
 /// rests on one fact: no statement of this crate, which owns the table,
 /// changes a row after its insert, so the owner that a caller read is the
@@ -1044,18 +1075,51 @@ async fn delete_volume_leaves_the_other_volumes_of_the_organization() -> TestRes
 /// `org_id` must then lock the row, and the delete must check the owner
 /// under that lock.
 ///
-/// The test does not see a statement in another crate, a statement built
-/// at run time, or a second production file of this crate.
+/// The test reads one file as text: it is a guard, not a proof. What it
+/// does, and what it does not see:
+/// - It reads `lib.rs` of this crate, as the file is at the build. It does
+///   not see a statement in another crate, in a migration or in a second
+///   production file of this crate. It does not see a verb or a table name
+///   that is not in the text of the file, as one that a variable holds.
+/// - [`code_words`] leaves out a line that starts with `//`. A comment
+///   after code on the same line stays, and so does a `/* */` comment: an
+///   `UPDATE` of the table that is only named there fails the test.
+/// - The count of `delete from volumes` must be 2, the table's two deletes.
+///   That shows that the scan sees the statements. A third one fails the
+///   test until the count changes. A delete in another spelling, as with a
+///   schema, is not counted. A delete from a table whose name starts with
+///   `volumes` is counted.
+/// - [`updates_of_volumes`] finds `update` and white space, then `only` and
+///   white space or not, then the table name. The name is alone or after a
+///   schema and a `.`, in quotes or in parentheses or not, in upper or
+///   lower case, on one line or on more.
+/// - It does not find the table when `update` or `only` has no white space
+///   after it, as in `UPDATE"volumes"` and `ONLY(volumes)`. It does not find
+///   it when the name is not the next word: after a comment, after `(` and
+///   a space, or with a space beside the `.`. It does not find a `MERGE`.
+/// - The count of `do update` must be 0: an upsert, of any table.
 #[test]
 fn the_store_changes_no_volume_after_its_insert() {
-    let words: Vec<&str> = include_str!("lib.rs")
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(str::split_whitespace)
-        .collect();
-    let code = words.join(" ").to_ascii_lowercase();
-    // The scan sees the statements: the table's two deletes are in it.
+    let code = code_words(include_str!("lib.rs"));
     assert_eq!(code.matches("delete from volumes").count(), 2);
-    assert_eq!(code.matches("update volumes").count(), 0);
+    assert_eq!(updates_of_volumes(&code), 0);
     assert_eq!(code.matches("do update").count(), 0);
+
+    // The scan itself: it finds one update of the table in each of the
+    // first six statements, and none in the other four.
+    for (statement, updates) in [
+        ("UPDATE volumes SET user_id = $1", 1),
+        ("UPDATE public.volumes SET user_id = $1", 1),
+        ("UPDATE ONLY volumes SET user_id = $1", 1),
+        ("update only\n  public.volumes v\n set org_id = $1", 1),
+        ("UPDATE \"public\".\"volumes\" SET user_id = $1", 1),
+        ("UPDATE ONLY (volumes) SET user_id = $1", 1),
+        ("UPDATE users SET display_name = $1", 0),
+        ("UPDATE volumes_copy SET user_id = $1", 0),
+        ("SELECT id FROM volumes WHERE id = $1 FOR UPDATE", 0),
+        ("DELETE FROM volumes WHERE id = $1", 0),
+    ] {
+        let found = updates_of_volumes(&code_words(statement));
+        assert_eq!(found, updates, "{statement}");
+    }
 }
