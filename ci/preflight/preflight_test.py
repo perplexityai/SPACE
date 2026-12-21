@@ -119,3 +119,17 @@ def test_interrupted_cold_run_is_not_warm():
     assert not preflight.reached_last_step(local, ["a"], None)  # stopped by an error or Ctrl-C
     assert preflight.reached_last_step(local, ["a", "b"], "build and test")
     assert preflight.reached_last_step(local, ["a", "b", "build and test"], None)
+
+
+def test_version_check_runs_without_ci_keys(tmp_path, monkeypatch):
+    (tmp_path / ".bazelversion").write_text("9.4.0\n")
+    monkeypatch.setenv("BB_RO_KEY", "x")
+    seen = {}
+
+    def fake_run(cmd, env, **_):
+        seen.update(env)
+        return collections.namedtuple("done", "stdout")("bazel 9.4.0\n")
+
+    monkeypatch.setattr(preflight.subprocess, "run", fake_run)
+    preflight.check_tools(tmp_path, {"BB_RO_KEY", "BB_RW_KEY"})
+    assert seen and "BB_RO_KEY" not in seen

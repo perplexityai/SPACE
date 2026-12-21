@@ -163,7 +163,9 @@ def check_disk(paths, need_gb: int):
         free = shutil.disk_usage(path).free / 2**30
         if free < need_gb:
             sys.exit(f"preflight: {path} has {free:.1f} GiB free; this run needs about {need_gb} GiB "
-                     "for its worktree, runner temp and Bazel output base. Free space and rerun.")
+                     "for its worktree, runner temp and Bazel output base (~/.cache/space-preflight, ~/.cache/bazel). "
+                     "Free space there, for example with `bazel clean --expunge` in checkouts you no longer build, or "
+                     "run from a machine whose home disk has room, then rerun.")
 
 
 def check_tools(tree: Path, drop):
