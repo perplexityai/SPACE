@@ -20,17 +20,21 @@ f=
 set -e
 # --- end runfiles.bash initialization v3 ---
 
-cargo_toml="$(rlocation _main/Cargo.toml)"
-if [[ -z "${cargo_toml}" || ! -f "${cargo_toml}" ]]; then
-  echo >&2 "ERROR: failed to locate workspace Cargo.toml in runfiles"
-  exit 1
-fi
+PROTOC="$(rlocation "${FUZZ_PROTOC:?}")"
+[[ -x "$PROTOC" ]] || { echo "Missing protoc runfile" >&2; exit 1; }
+export PROTOC
 
-src_root="$(dirname "${cargo_toml}")"
 work_dir="${TEST_TMPDIR}/workspace"
-mkdir -p "${work_dir}"
-cp -RL "${src_root}/." "${work_dir}/"
-chmod -R u+w "${work_dir}"
+# A manifest entry can point straight into a checkout. Only stage the
+# declared files, retaining Cargo's relative path dependencies.
+read -r -a inputs <<< "${FUZZ_INPUTS:?}"
+for key in "${inputs[@]}"; do
+  src="$(rlocation "${key}")"
+  dest="${work_dir}/${key#*/}"
+  mkdir -p "${dest%/*}"
+  cp -L "${src}" "${dest}"
+done
+chmod u+w "${work_dir}/fuzz/Cargo.lock"
 
 export HOME="${TEST_TMPDIR}/home"
 export RUSTUP_HOME="${TEST_TMPDIR}/rustup-home"
@@ -49,7 +53,10 @@ trap save_artifacts EXIT
 
 cd "${work_dir}/fuzz"
 
-rustup show active-toolchain
+rustup_bin="${1:-rustup}"
+"${rustup_bin}" show active-toolchain
+cargo_bin="$("${rustup_bin}" which cargo)"
+export PATH="${cargo_bin%/*}:${PATH}"
 cargo install cargo-fuzz --locked --version "$(cat cargo-fuzz.version)" --root "${fuzz_tools}"
 export PATH="${fuzz_tools}/bin:${PATH}"
 
