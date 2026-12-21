@@ -41,14 +41,19 @@ if [[ "${GITHUB_REPOSITORY:-}" != perplexityai/SPACE ||
     exit 1
 fi
 : "${GHCR_TOKEN:?missing GHCR token}"
-if [[ "$publisher" == "$mirror" ]]; then
-    : "${CRANE:?run the publisher with Bazel}"
-    echo "::add-mask::$GHCR_TOKEN"
-    auth="$(printf '%s:%s' "${GITHUB_ACTOR:?}" "$GHCR_TOKEN" | base64 -w0)"
-    echo "::add-mask::$auth"
-    export DOCKER_CONFIG="${RUNNER_TEMP:?}/mirror-config"
-    install -d -m 700 "$DOCKER_CONFIG"
-    (umask 077; printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" >"$DOCKER_CONFIG/config.json")
-    unset GHCR_TOKEN
+: "${CRANE:?run the publisher with Bazel}"
+echo "::add-mask::$GHCR_TOKEN"
+auth="$(printf '%s:%s' "${GITHUB_ACTOR:?}" "$GHCR_TOKEN" | base64 -w0)"
+echo "::add-mask::$auth"
+DOCKER_CONFIG="$(mktemp -d "${RUNNER_TEMP:?}/$1-config.XXXXXX")"
+export DOCKER_CONFIG
+trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+(umask 077; printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" >"$DOCKER_CONFIG/config.json")
+unset GHCR_TOKEN
+if [[ "$publisher" == "$node" ]]; then
+    # The separately prepared oci_push launcher owns its own runfiles.
+    unset RUNFILES_DIR RUNFILES_MANIFEST_FILE JAVA_RUNFILES
+    bash "$node" publish "${2:?missing Kind node push launcher}"
+else
+    bash "$mirror" publish
 fi
-exec bash "$publisher" publish
