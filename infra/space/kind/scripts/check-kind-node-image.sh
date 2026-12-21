@@ -14,9 +14,10 @@
 # Published images carry org.opencontainers.image.version. A local Bazel
 # fallback uses manifest-derived references and verified Docker IDs instead.
 #
-# Read-only. Exits 0 when the cluster does not exist or every SPACE node runs
-# this tree's image, 1 (with the remedy on stderr) otherwise or when the
-# cluster cannot be read.
+# Does not modify the cluster or Docker images; verifying a Bazel-fallback
+# cluster invokes `bazel build` to check tarball diff_ids. Exits 0 when the
+# cluster does not exist or every SPACE node runs this tree's image, 1 (with
+# the remedy on stderr) otherwise or when the cluster cannot be read.
 #
 # Usage: check-kind-node-image.sh [cluster] [--fresh]   (default: $SPACE_KIND_CLUSTER or space-local)
 set -euo pipefail
