@@ -222,22 +222,28 @@ impl BuildManagerDaemonService {
     /// Drain progress from one read of the node's job store. A failed read is
     /// an error, never a zero count, so automation cannot mistake it for drained.
     /// The admission read guard is held across the count, so `drained` never
-    /// pairs a closed gate with counts read after an undrain reopened it.
+    /// pairs a closed gate with counts read after an undrain reopened it; the
+    /// marker is confirmed afterwards, outside the guard.
     pub fn drain_status(&self) -> Result<DrainStatus, database::Error> {
         let gate = self.admission.read_gate();
         let state = *gate;
-        // A peer sharing the store may have undrained, or left an unsynced
-        // replacement marker, so the fence is reconfirmed on disk. A marker
-        // that can't be confirmed never counts as present.
-        let marker_present = self.admission.marker_present().unwrap_or_else(|error| {
-            tracing::warn!(%error, "failed to check the build-manager drain marker");
-            false
-        });
         let counts = {
             let conn = jobs::db_lock(&self.db)?;
             build_job_queue_counts(&conn)?
         };
         drop(gate);
+        // Marker I/O runs after the gate is released, so a stalled disk can't
+        // hold drain or shutdown behind a status read. Racing a change only
+        // makes the verdict more conservative: the marker is confirmed after
+        // the state that claimed it.
+        // A peer sharing the store may have undrained, or left an unsynced
+        // replacement marker, so the fence is reconfirmed on disk. A marker
+        // that can't be confirmed never counts as present.
+        let marker_present = state.retirement_fenced()
+            && self.admission.marker_present().unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to check the build-manager drain marker");
+                false
+            });
         let draining = state.closed();
         Ok(DrainStatus {
             draining,
