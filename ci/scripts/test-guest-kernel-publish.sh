@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Exercise the publisher's defaults unless a case explicitly selects a profile.
+unset ARCH KERNEL_VERSION CONFIG_FRAGMENT
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 publish_script="${script_dir}/run-guest-kernel-publish.sh"
 tmp_dir="$(mktemp -d)"
