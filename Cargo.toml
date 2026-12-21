@@ -315,6 +315,7 @@ members = [
     "crates/tools/archcheck",
     "crates/tools/metrics/workload",
     "crates/l10_foundation/ublk/uapi",
+    "crates/l10_foundation/disk/engine",
 ]
 
 [workspace.package]
@@ -485,6 +486,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 x509-parser = "0.18"
+zerocopy = "0.8"
 zeroize = "1"
 zstd = { version = "0.14.3", features = ["zstdmt"] }
 
