@@ -113,6 +113,13 @@ impl Admission {
         *self.read_gate()
     }
 
+    /// Whether the persisted drain marker is still on disk. Processes that
+    /// share a store share one marker, so a peer's undrain removes this
+    /// process's fence too; a gate with no marker answers `true`.
+    pub(crate) fn marker_present(&self) -> io::Result<bool> {
+        self.marker.as_deref().map_or(Ok(true), Path::try_exists)
+    }
+
     pub(crate) fn read_gate(&self) -> RwLockReadGuard<'_, AdmissionState> {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -177,8 +184,10 @@ fn confirm_marker(marker: &Path) -> io::Result<()> {
 
 fn remove_marker(marker: &Path) -> io::Result<()> {
     match std::fs::remove_file(marker) {
+        // An earlier removal may have unlinked the marker and then failed to
+        // sync, so a retry syncs the directory before it reports success.
         Ok(()) => sync_parent(marker),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => sync_parent(marker),
         Err(error) => Err(error),
     }
 }

@@ -226,6 +226,13 @@ impl BuildManagerDaemonService {
     pub fn drain_status(&self) -> Result<DrainStatus, database::Error> {
         let gate = self.admission.read_gate();
         let state = *gate;
+        // A peer sharing the store may have undrained and removed the marker
+        // this process confirmed, so the fence is rechecked on disk. An
+        // unreadable marker never counts as present.
+        let marker_present = self.admission.marker_present().unwrap_or_else(|error| {
+            tracing::warn!(%error, "failed to check the build-manager drain marker");
+            false
+        });
         let counts = {
             let conn = jobs::db_lock(&self.db)?;
             build_job_queue_counts(&conn)?
@@ -240,7 +247,10 @@ impl BuildManagerDaemonService {
             // drain, or a drain whose marker write failed, ends with this
             // process, and the next one on the node would open admission
             // without anyone undraining it.
-            drained: state.retirement_fenced() && counts.pending == 0 && counts.running == 0,
+            drained: state.retirement_fenced()
+                && marker_present
+                && counts.pending == 0
+                && counts.running == 0,
             shutting_down: state.shutting_down,
         })
     }

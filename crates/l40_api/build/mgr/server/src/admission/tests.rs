@@ -98,3 +98,32 @@ fn failed_marker_removal_keeps_admission_closed() {
         "a failed undrain may already have removed the marker"
     );
 }
+
+#[test]
+fn a_peer_undrain_on_a_shared_store_removes_the_marker_for_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = drain_marker_path(&dir.path().join("build-manager.db"));
+    let first = Admission::persisted(marker.clone()).unwrap();
+    let second = Admission::persisted(marker).unwrap();
+    first.set_operator_draining(true).unwrap();
+    second.set_operator_draining(true).unwrap();
+    assert!(second.marker_present().unwrap());
+
+    first.set_operator_draining(false).unwrap();
+    assert!(second.state().retirement_fenced());
+    assert!(
+        !second.marker_present().unwrap(),
+        "the cached fence alone must not stand in for the shared marker"
+    );
+}
+
+#[test]
+fn undrain_retry_after_the_marker_is_gone_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = drain_marker_path(&dir.path().join("build-manager.db"));
+    let admission = Admission::persisted(marker.clone()).unwrap();
+    admission.set_operator_draining(true).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    admission.set_operator_draining(false).unwrap();
+    assert!(!admission.state().closed());
+}
