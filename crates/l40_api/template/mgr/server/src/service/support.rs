@@ -1,6 +1,8 @@
 use super::*;
 
 use pplx_space_page_cache as page_cache;
+use pplx_space_sandbox_model::sandbox_storage::MAX_SANDBOX_ROOTFS_BYTES;
+use rustix::fs::OFlags;
 
 /// RAII guard that removes a key from the importing_templates set on drop.
 pub(super) struct ImportGuard {
@@ -226,7 +228,7 @@ impl RootfsVersion {
     // A plain directory or a failed probe permits sharing an in-flight read
     // only. File timestamps alone cannot establish immutability.
     fn readonly_subvolume(path: &Path, device: u64) -> Option<Uuid> {
-        let directory = std::fs::File::open(path.parent()?).ok()?;
+        let directory = open_without_blocking(path.parent()?, OFlags::DIRECTORY).ok()?;
         if directory.metadata().ok()?.dev() != device
             || !pplx_space_btrfs::fd::is_readonly(&directory).ok()?
         {
@@ -239,6 +241,12 @@ impl RootfsVersion {
         if !metadata.is_file() {
             return Err(Status::failed_precondition(
                 "template rootfs is not a regular file",
+            ));
+        }
+        // No sandbox can use a larger rootfs, so never queue a read of one.
+        if metadata.len() > MAX_SANDBOX_ROOTFS_BYTES {
+            return Err(Status::failed_precondition(
+                "template rootfs exceeds the sandbox rootfs size limit",
             ));
         }
         Ok(Self {
@@ -265,9 +273,23 @@ impl RootfsVersion {
 
 type RootfsCheck = Arc<tokio::sync::Mutex<Option<bool>>>;
 
+/// Lets a test count lookups and reads, and hold a read before its open.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RootfsReadProbe {
+    /// Lookups that reached the check of their file version.
+    pub(super) joined: tokio::sync::watch::Sender<usize>,
+    /// Reads that hold a permit and are about to open the file.
+    pub(super) started: tokio::sync::watch::Sender<usize>,
+    /// Held for writing, keeps started reads from opening the file.
+    pub(super) gate: tokio::sync::RwLock<()>,
+}
+
 pub(super) struct RootfsVerifier {
     checks: Mutex<HashMap<RootfsVersion, RootfsCheck>>,
     reads: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(super) probe: RootfsReadProbe,
 }
 
 impl RootfsVerifier {
@@ -276,6 +298,8 @@ impl RootfsVerifier {
             checks: Mutex::new(HashMap::new()),
             // Bound cold reads separately from GC so recovery can still progress.
             reads: Arc::new(Semaphore::new(2)),
+            #[cfg(test)]
+            probe: RootfsReadProbe::default(),
         }
     }
 
@@ -308,6 +332,8 @@ impl RootfsVerifier {
         read_mode: TemplateReadMode,
     ) -> Result<(), Status> {
         let check = self.check_for(&version)?;
+        #[cfg(test)]
+        self.probe.joined.send_modify(|lookups| *lookups += 1);
         let mut result = check.lock_owned().await;
         let matches = if let Some(matches) = *result {
             drop(result);
@@ -328,7 +354,13 @@ impl RootfsVerifier {
             tokio::task::spawn_blocking(move || {
                 // The read owns both guards even if the initiating RPC is cancelled.
                 let _permit = permit;
-                let file = std::fs::File::open(&version.path).map_err(rootfs_io_error)?;
+                #[cfg(test)]
+                {
+                    verifier.probe.started.send_modify(|reads| *reads += 1);
+                    drop(verifier.probe.gate.blocking_read());
+                }
+                let file = open_without_blocking(&version.path, OFlags::empty())
+                    .map_err(rootfs_io_error)?;
                 version.check(&file.metadata().map_err(rootfs_io_error)?)?;
                 let digest = hash_open_file(
                     &version.path,
@@ -361,6 +393,14 @@ impl RootfsVerifier {
         }
         Ok(())
     }
+}
+
+// The path can change between a check and an open. Never wait on what it
+// names by then, such as a FIFO with no writer, and never follow a link
+// there. The caller checks the opened file.
+fn open_without_blocking(path: &Path, kind: OFlags) -> io::Result<std::fs::File> {
+    let flags = kind | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, rustix::fs::Mode::empty())?.into())
 }
 
 fn rootfs_io_error(_: io::Error) -> Status {

@@ -3385,7 +3385,12 @@ with a row, startup still checks recorded sizes without hashing the cache.
 Before returning a build, `GetTemplate` hashes its local `rootfs.ext4` against
 the resolved release or exact request digest. An offline name-only lookup
 checks the selected catalog digest, not an independently resolved release.
-A mismatch returns `DATA_LOSS` without deleting the build.
+A mismatch returns `DATA_LOSS` without deleting the build. A `rootfs.ext4`
+that isn't a regular file, or is larger than the 128 GiB sandbox rootfs limit,
+returns `FAILED_PRECONDITION` and is not read. The read opens the file
+without blocking and without following a link, then checks the file it
+opened, so a FIFO or link put in its place fails the lookup instead of
+holding a read.
 
 Concurrent lookups share a read of the same file version. Up to two reads
 run at once, and each processes at most the observed file size. Only a
