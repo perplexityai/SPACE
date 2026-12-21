@@ -57,7 +57,9 @@ and Bazel CI workflows in SPACE.
   `glob(["**"])`), and unnecessary configuration transitions (`transition`,
   `cfg`, `--platforms` splits). Never pass `--stamp` into non-release build or
   test targets; reserve `--config=release` (`--stamp` +
-  `bazel/workspace_status.sh`) for deployable release builds.
+  `bazel/workspace_status.sh`) for deployable release builds, and add
+  `--config=release-opt` (opt, ThinLTO, stripped symbols) when building the
+  artifacts that ship.
 - **Do not mask hermeticity bugs with escape tags**: Avoid `local`,
   `no-sandbox`, `no-remote`, `no-remote-exec`, `no-cache`, and
   `requires-network`. Opt out only when a host boundary is unavoidable (host

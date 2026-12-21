@@ -76,6 +76,17 @@ build:release --stamp
 build:release --//bazel/core:release_features=true
 build:release --workspace_status_command=bazel/workspace_status.sh
 
+# Optimized deployable artifacts matching the Cargo release profile that
+# `docker/Dockerfile.rust-build-common` builds service images with
+# (`[profile.release]` in Cargo.toml: opt-level 3, ThinLTO, stripped symbols).
+# Combine with `--config=release`. Kept separate so pull-request and
+# merge-queue runs of the artifact lane keep sharing fastbuild Rust actions
+# with the primary Bazel CI job; only main and manual dispatches pay for
+# ThinLTO links.
+build:release-opt --compilation_mode=opt
+build:release-opt --@rules_rust//rust/settings:lto=thin
+build:release-opt --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+
 # Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
 # (`ARG SPACE_CARGO_RELEASE_LTO=false`, stripped symbols). Keeps Rust service
 # binaries compact enough for Kind's container memory limits (e.g. 256Mi on

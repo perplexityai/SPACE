@@ -1,7 +1,7 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_distroless//distroless:defs.bzl", "group", "home", "passwd")
-load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
@@ -705,6 +705,17 @@ filegroup(
     srcs = [":" + name for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())],
     visibility = ["//visibility:public"],
 )
+
+# `bazel run //docker:push_<feature> -- --repository <registry>/space/<feature>
+# --tag <commit>` pushes the feature's image by digest, then tags it. The
+# publish job in bazel-main-artifacts-ci.yml runs one per feature on main.
+[
+    oci_push(
+        name = "push_" + feature,
+        image = ":" + image,
+    )
+    for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+]
 
 [
     (

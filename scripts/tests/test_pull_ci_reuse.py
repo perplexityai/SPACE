@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ci/scripts/pull-ci-reuse.py"
@@ -103,6 +104,62 @@ def test_a_passing_pull_ci_run_of_the_same_trees_is_reused(lookup):
     result = lookup(answers())
     assert (result.returncode, result.stdout) == (0, "true\n")
     assert f"https://github.example/runs/{RUN}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "replacement_base", [BASE, HEAD], ids=["matching", "wrong-base"]
+)
+def test_cancelled_run_checks_replacements_on_later_pages(replacement_base):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pull-ci.yml").read_text())
+    step = workflow["jobs"]["space-pull-ci"]["steps"][0]
+    # All checks were cancelled before a merge record could be computed.
+    env = {key: "cancelled" if key.endswith("_RESULT") else "" for key in step["env"]}
+    env.update(
+        PATH=os.environ["PATH"],
+        HOME=os.environ.get("HOME", ""),
+        REPO=REPOSITORY,
+        BAZEL_GUEST_KERNEL_RESULT="cancelled",
+        BASE_SHA=BASE,
+        HEAD_SHA=HEAD,
+        RUN_ID=str(RUN),
+        PR_NUMBER="1",
+    )
+
+    def page(run_id, base):
+        run = {
+            "id": run_id,
+            "path": ".github/workflows/pull-ci.yml",
+            "pull_requests": [{"number": 1, "base": {"sha": base}}],
+        }
+        return json.dumps({"workflow_runs": [run]})
+
+    # Apply gh's --jq expression separately to each page. Only the older
+    # replacement on page two passed; it must also match this PR's base.
+    env.update(FIRST=page(RUN + 2, BASE), SECOND=page(RUN + 1, replacement_base))
+    fake_gh = r"""
+    gh() {
+      case "$*" in
+        *actions/runs\?*)
+          jq -r "${!#}" <<< "$FIRST"
+          if [[ " $* " == *" --paginate "* ]]; then
+            jq -r "${!#}" <<< "$SECOND"
+          fi ;;
+        *"/runs/$((RUN_ID + 2))/jobs?"*) echo '[{"jobs":[]}]' ;;
+        *"/runs/$((RUN_ID + 1))/jobs?"*)
+          echo '[{"jobs":[{"name":"space-pull-ci","conclusion":"success"}]}]' ;;
+        *) return 1 ;;
+      esac
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-c", fake_gh + step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert not result.stderr
+    assert result.returncode == (0 if replacement_base == BASE else 1), result.stderr
 
 
 def run_from(**fields):
