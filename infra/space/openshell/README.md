@@ -76,14 +76,78 @@ and pass their names; values never go in a values file.
 
 | Setting | Chart value | Reaches the driver as | Notes |
 | --- | --- | --- | --- |
-| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Base URL of the SPACE native API. |
-| SPACE API token | `driver.extraEnv` with `valueFrom.secretKeyRef` | not read yet | The driver makes no authenticated SPACE call yet. The change that adds the calls defines the variable; deliver it from a Secret. |
+| SPACE API endpoint | `driver.spaceApiEndpoint` (required) | `SPACE_API_ENDPOINT` | Use HTTPS, including inside a cluster. URLs containing credentials are rejected. |
+| Local HTTP exception | `driver.allowInsecureHttp` | `SPACE_ALLOW_INSECURE_HTTP` | Off by default. Only literal loopback IPs may use HTTP without this opt-in. The isolated Kind example enables it for the local Service. |
+| SPACE API token | `driver.spaceApiToken.existingSecret.name` (required) and `.key` | `SPACE_API_TOKEN` | Bearer token for the SPACE native API, read from a Secret. The driver creates, lists and deletes sandboxes as this token's organization. It has no flag, so the token never appears in a process listing. |
 | Default sandbox template | `driver.defaultImage` | `SPACE_DEFAULT_IMAGE` | |
 | Gateway-managed lifecycle | `driver.gatewayManagesLifecycle` | `OPENSHELL_GATEWAY_MANAGES_LIFECYCLE` | Off until the driver implements `StartSandbox` and `StopSandbox`. |
 | Socket path | `socket.directory`, `socket.name` | `OPENSHELL_DRIVER_SOCKET_PATH` | Also written to `gateway.toml`. |
 | Log filter | `driver.logLevel` | `RUST_LOG` | |
 
+The driver keeps no state of its own. It records which OpenShell sandbox a
+SPACE sandbox serves in that sandbox's metadata (`openshell.sandbox_id`,
+`openshell.sandbox_name`, `openshell.workspace` and
+`openshell.template`) and treats every sandbox in the token's organization
+that carries those keys as its own. Give the driver an organization of its
+own: anyone who can create sandboxes there can write that metadata.
+
+Caller driver configuration stays disabled. Do not send an owner: the driver
+ignores legacy `openshell.owner` metadata. Validation and create accept a
+reference to the configured `driver.defaultImage` or use it when omitted.
+Other templates are rejected even if the shared token can access them. Validation
+does not provision a sandbox. Custom commands, environment, resources and
+template labels are unsupported. The driver reports the SPACE sandbox ID as
+`instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
+denied and the driver does not report policy readiness.
+
+### Recovering interrupted creates and deletes
+
+Upgrade the SPACE control plane before the driver. If a create response is
+lost and inventory is empty, cleanup can query `POST /v1/sandbox-create-lookups`
+with the original key and body. This read-only lookup requires an untagged
+local organization. A retained operation identifies the target even before
+it is listed. Only a successful null response clears an unresolved submission
+without a target. An older server's 404 is an error, not evidence of absence.
+
+The first delete key names the OpenShell ID. SPACE checks the physical ID in
+the request fingerprint, so a retry against a different claimant conflicts
+while the original key is retained. Do not reuse IDs: the gateway delete RPC
+does not identify a physical instance. Drain pending deletes before upgrading
+from a driver that used physical IDs in its keys.
+
+Native DELETE returns
+`Idempotency-Replayed: true` when it returns a retained operation. After a
+restart the driver follows the same keys and checks the binding before each
+retry. Replayed failures count against the RPC deadline but not the budget
+of five new attempts. Older servers or proxies that omit the header make
+every response count toward that budget, so repeated restarts can stall cleanup.
+
+### Operator safeguards
+
+Keep native sandbox writes exclusive to the driver in its organization.
+Metadata is not proof of origin. Before rotating the token, verify that its
+replacement sees the same organization and existing bindings. A valid token
+for a different organization can return an empty inventory.
+
+Do not use a metadata edit to cancel an in-flight delete. The driver checks
+the binding before sending a delete, but SPACE does not compare the binding
+atomically at admission. Before detaching a sandbox, stop gateway mutations,
+drain outstanding operations and verify no delete is pending.
+
+Before rolling back to a driver without lifecycle support, stop new creates.
+Delete the managed sandboxes through the current gateway, wait for each
+delete to finish and verify the recorded IDs are absent in the native SPACE
+API. Only then roll back: the earlier driver returns an empty list and
+cannot release leftover VMs.
+
 ### Gateway
+
+Provide a PVC for the default SQLite database, or point the gateway at an
+external PostgreSQL database. When using a Secret, verify that its URL names
+durable storage: Helm cannot inspect the Secret. Rebuilding driver bindings
+does not restore gateway identity or caller records. Back up existing SQLite
+state before replacing a pod; attaching a blank PVC does not migrate it.
+Only disposable Kind tests opt into `gateway.state.allowEphemeral`.
 
 | Material | Chart value | Contents | Notes |
 | --- | --- | --- | --- |
@@ -91,7 +155,7 @@ and pass their names; values never go in a values file.
 | Client CA | `gateway.tls.clientCaSecretName` (optional) | Secret: `ca.crt` | Verifies client certificates for mTLS user authentication. |
 | Sandbox signing bundle | `gateway.jwt.secretName` (required unless `gateway.localPki.generate`) | Secret: `signing.pem`, `public.pem`, `kid` | Signs the credentials the gateway mints for sandboxes. Separate from listener TLS. |
 | Database URL | `gateway.database.existingSecret.name` and `.key` (optional) | Secret key holding the URL, for example a Postgres URL with its credentials | Without it the gateway uses SQLite at `gateway.database.url`. |
-| State volume | `gateway.state.existingClaim` (optional) | PersistentVolumeClaim mounted at `/var/openshell` | Holds the SQLite database. Without a claim the volume is an `emptyDir`, and sandbox records are lost when the pod is replaced. |
+| State volume | `gateway.state.existingClaim` (required for default SQLite) | PersistentVolumeClaim mounted at `/var/openshell` | Stores the SQLite database across pod replacement. |
 
 User authentication is the operator's choice and has no default that admits
 callers: the gateway needs mTLS (a client CA), OIDC, or another mechanism
@@ -121,6 +185,14 @@ docker build --platform linux/amd64 -f docker/Dockerfile.openshell-driver \
   -t space-openshell-driver:local .
 
 kind load docker-image space-openshell-driver:local --name space-local
+
+# The driver calls the SPACE API as the Kind stack's local account. A session
+# token expires; recreate the Secret and restart the pod when it does.
+kubectl --context kind-space-local -n space create secret generic space-openshell-driver \
+  --from-literal=token="$(curl -fsS -X POST http://localhost:8080/auth/v1/sessions \
+    -H 'content-type: application/json' \
+    -d '{"email":"root@local","password":"password"}' | jq -r .token)"
+
 helm upgrade --install space-openshell-gateway infra/space/openshell/chart \
   --kube-context kind-space-local --namespace space \
   -f infra/space/openshell/chart/values-kind.yaml
@@ -140,3 +212,22 @@ openshell gateway info --gateway-endpoint http://127.0.0.1:18080
 
 The output names `space` as the compute driver and lists the capabilities it
 negotiated.
+
+With that port-forward running, the stock Kind chart defaults and a
+`SPACE_API_TOKEN` for the same local organization, run a manual SDK scenario
+from the repository root:
+
+```bash
+SPACE_SMOKE_API_SURFACE=native KIND_CLUSTER=space-local SKIP_BOOTSTRAP=1 \
+  uv run --frozen --with openshell==0.1.13 --exclude-newer-package openshell=2026-12-18 \
+  python -m space_smoke run native.openshell_lifecycle
+```
+
+Replace the scenario name in the command to run each check independently:
+
+| Scenario | What it verifies |
+| --- | --- |
+| `native.openshell_lifecycle` | Default and explicit creates, get/list, native bindings, and removal from both APIs. Native `running` does not imply policy readiness. |
+| `native.openshell_admission` | Invalid or unapproved templates and caller driver configuration leave no binding in either inventory. |
+| `native.openshell_name_reuse` | A duplicate live name fails without replacing the original. After deletion, a repeated delete with `allow_missing` succeeds and the name gets fresh IDs on reuse. |
+| `native.openshell_isolation` | Two live sandboxes appear exactly once across one-item pages. Deleting one preserves the other's running VM and binding. Requires two free slots. |

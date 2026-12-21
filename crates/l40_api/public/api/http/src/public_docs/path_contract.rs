@@ -156,6 +156,27 @@ pub(super) fn insert_sandbox_operation_paths(
     insert_credential_reference_paths(paths);
     insert_public_route(
         paths,
+        pplx_space_public_api::routes::LOOKUP_SANDBOX_CREATE,
+        json!({
+            "summary": "Look up a retained sandbox create without provisioning",
+            "description": "For untagged local organizations, supply the original create key and request. A matching operation is returned even before the sandbox becomes readable. Null means no matching key is retained, not that a sandbox never existed.",
+            "parameters": [idempotency_key_parameter.clone()],
+            "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref":"#/components/schemas/CreateSandboxRequest"}}}},
+            "responses": {
+                "200":{"description":"Retained operation or null","content":{"application/json":{"schema":{"anyOf":[{"$ref":"#/components/schemas/SandboxOperationResponse"},{"type":"null"}]}}}},
+                "400":{"description":"Invalid key or request"},
+                "401":{"description":"Authentication required"},
+                "403":{"description":"Unsupported caller scope"},
+                "409":{"description":"Key used for another request"},
+                "413":{"description":"Request body is too large"},
+                "415":{"description":"Content-Type must be application/json"},
+                "422":{"description":"Invalid create body"},
+                "500":{"description":"Lookup failed"}
+            }
+        }),
+    );
+    insert_public_route(
+        paths,
         CREATE_SANDBOX,
         json!({
             "summary": "Create a sandbox",

@@ -1319,8 +1319,9 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
         )
         .await;
         match result {
-            Ok((status, Json(response))) => {
+            Ok((status, headers, Json(response))) => {
                 assert_eq!(status, expected);
+                assert_eq!(headers["idempotency-replayed"], "true");
                 assert_eq!(response.operation_id, operation.id);
                 assert_eq!(response.sandbox_id, sandbox_id);
             }
@@ -1348,6 +1349,33 @@ async fn queued_native_create(pool: &PgPool) -> TestDbResult<SandboxOperationRes
     )
     .await
     .expect("native create should be admitted"))
+}
+
+#[tokio::test]
+async fn create_lookup_distinguishes_missing_inflight_and_conflicting_requests() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    let pool = Db::from(db.pool.clone());
+    let key = IdempotencyKey::parse("queued-native-create")?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let lookup = |org, request| lookup_native_create(&pool, org, &key, request);
+    let request = create_request_with_auto_lifecycle(None);
+    assert!(lookup(org, request.clone()).await.unwrap().is_none());
+    let created = queued_native_create(&db.pool).await?;
+    let found = lookup(org, request.clone()).await.unwrap().unwrap();
+    assert_eq!(found.operation_id, created.operation_id);
+    assert_eq!(found.sandbox_id, created.sandbox_id);
+    assert!(
+        lookup(OrgId::from_uuid(Uuid::now_v7()), request.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut changed = request;
+    changed.name = Some("different".into());
+    let conflict = lookup(org, changed).await.unwrap_err();
+    assert_eq!(conflict.into_response().status(), StatusCode::CONFLICT);
+    Ok(())
 }
 
 fn delete_headers() -> HeaderMap {
@@ -1383,8 +1411,9 @@ async fn a_delete_admitted_while_its_create_records_the_row_is_not_lost() -> Tes
         },
     )
     .await?;
-    let (status, Json(deleted)) = result
+    let (status, headers, Json(deleted)) = result
         .map_err(|error| format!("the delete was refused: {}", error.into_response().status()))?;
+    assert!(!headers.contains_key("idempotency-replayed"));
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(deleted.sandbox_id, created.sandbox_id);
     assert_ne!(deleted.operation_id, created.operation_id);
@@ -1408,7 +1437,10 @@ async fn a_delete_never_sees_another_orgs_create_in_flight() -> TestDbResult<()>
         None,
     )
     .await;
-    let status = result.map_or_else(|error| error.into_response().status(), |(status, _)| status);
+    let status = result.map_or_else(
+        |error| error.into_response().status(),
+        |(status, _, _)| status,
+    );
     assert_eq!(status, StatusCode::NOT_FOUND);
     let state = operations::fetch_admin(&db.pool, created.operation_id)
         .await?

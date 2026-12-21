@@ -5,11 +5,18 @@
 //! supervisor, one sandbox-wide network policy), and delegates sandbox
 //! lifecycle operations to the SPACE native API.
 
+pub mod binding;
 pub mod capabilities;
 pub mod config;
+pub mod lifecycle;
 pub mod server;
 pub mod service;
+pub mod space_api;
+mod status;
+#[cfg(test)]
+mod test_support;
 
 pub use config::{ConfigError, DriverConfig, SpaceApiEndpoint};
 pub use server::serve;
 pub use service::SpaceComputeDriver;
+pub use space_api::{HttpSpaceApi, SpaceApi, SpaceApiToken};

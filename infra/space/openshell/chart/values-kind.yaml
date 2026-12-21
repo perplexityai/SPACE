@@ -6,7 +6,14 @@ nodeSelector:
   kubernetes.io/arch: null
 driver:
   spaceApiEndpoint: http://space-api:8080
+  allowInsecureHttp: true
+  # Created by hand from a local session token; see the README.
+  spaceApiToken:
+    existingSecret:
+      name: space-openshell-driver
 gateway:
+  state:
+    allowEphemeral: true
   tls:
     disabled: true
   auth:

@@ -50,6 +50,9 @@ fn endpoints_without_an_http_scheme_or_host_are_rejected() {
         "https://#fragment",
         "http://:8080",
         "https://user:secret@",
+        "https://user:secret@space.example",
+        "https://user@space.example",
+        "http://space-api:8080",
         "http://a b",
         "https://\t/path",
         "https://space.example.invalid\n.internal",
@@ -63,8 +66,8 @@ fn endpoints_without_an_http_scheme_or_host_are_rejected() {
 }
 
 #[test]
-fn log_and_debug_forms_omit_userinfo_path_and_query() {
-    let endpoint = endpoint("https://user:secret@space.example.invalid:8443/v1?token=secret");
+fn log_and_debug_forms_omit_path_and_query() {
+    let endpoint = endpoint("https://space.example.invalid:8443/v1?token=secret");
     assert_eq!(
         endpoint.origin_for_log(),
         "https://space.example.invalid:8443"
@@ -84,4 +87,14 @@ fn empty_default_image_is_rejected() {
     );
     cfg.default_image = "   ".to_owned();
     assert_eq!(cfg.validate(), Err(ConfigError::EmptyDefaultImage));
+}
+
+#[test]
+fn default_image_that_is_not_a_template_reference_is_rejected() {
+    let mut cfg = DriverConfig::new(
+        PathBuf::from("/tmp/d.sock"),
+        endpoint("http://127.0.0.1:8080"),
+    );
+    cfg.default_image = "docker.io/library/ubuntu:24.04".to_owned();
+    assert_eq!(cfg.validate(), Err(ConfigError::InvalidDefaultImage));
 }

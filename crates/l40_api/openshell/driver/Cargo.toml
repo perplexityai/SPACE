@@ -11,11 +11,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 futures-util = { workspace = true }
+prost-types = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "sync", "rt"] }
+tokio = { workspace = true, features = ["net", "sync", "rt", "time"] }
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
@@ -23,10 +27,16 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 # internal
+pplx-space-execution-spec = { workspace = true }
+pplx-space-net-common = { workspace = true }
 pplx-space-openshell-protocol = { workspace = true }
+pplx-space-public-api = { workspace = true, features = ["serde"] }
+pplx-space-template-model = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+time = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 tower = { workspace = true }

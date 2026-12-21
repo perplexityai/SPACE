@@ -141,6 +141,61 @@ pub async fn create_sandbox(
     ))
 }
 
+/// Resolve a lost response without ever admitting a new create. A separate
+/// route ensures even an older server cannot treat this as provisioning.
+pub async fn lookup_sandbox_create(
+    State(state): State<AppState>,
+    Extension(AuthOrg(org)): Extension<AuthOrg>,
+    federated: Option<Extension<AuthFederatedOwner>>,
+    Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
+    PublicJson(request): PublicJson<CreateSandboxRequest>,
+) -> Result<Json<Option<SandboxOperationResponse>>, PublicApiError> {
+    if federated.is_some() || !matches!(tenant, Tenant::Unset) {
+        return Err(PublicApiError::forbidden(
+            "create lookup requires an untagged local organization",
+        ));
+    }
+    lookup_native_create(&state.pool, org.id, &idempotency_key(&headers)?, request)
+        .await
+        .map(Json)
+}
+
+async fn lookup_native_create(
+    db: &Db,
+    org_id: OrgId,
+    key: &IdempotencyKey,
+    request: CreateSandboxRequest,
+) -> Result<Option<SandboxOperationResponse>, PublicApiError> {
+    let (_, fingerprint) = prepare_native_create_request(request)?;
+    let store = PublicOperationStore::new(db.clone());
+    let idempotency = CreatePublicOperationIdempotency {
+        method: HttpOperationMethod::Post,
+        path_template: OperationPathTemplate::new(CREATE_SANDBOX_PATH_TEMPLATE),
+        key,
+        request_fingerprint: &fingerprint,
+    };
+    // Serialize with admission so an uncommitted operation is not missed.
+    let admission = store
+        .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+        .await?;
+    let observation = admission.observation().clone();
+    admission.finish().await?;
+    match observation {
+        ObservePublicOperationIdempotency::Missing => Ok(None),
+        ObservePublicOperationIdempotency::Existing(id) => {
+            sandbox_operation_response(&store, org_id, id)
+                .await
+                .map(Some)
+        }
+        ObservePublicOperationIdempotency::Conflict { .. } => {
+            Err(PublicApiError::idempotency_conflict(
+                "create request does not match the retained operation",
+            ))
+        }
+    }
+}
+
 /// Build admission-time warm-pool claim wiring when
 /// `SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED` is truthy (off by default).
 fn native_create_pool_claims_for_env<'a>(
@@ -1046,7 +1101,7 @@ pub async fn delete_sandbox(
     Extension(AuthUser(actor)): Extension<AuthUser>,
     headers: HeaderMap,
     Path(sandbox_id): Path<String>,
-) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
+) -> Result<LifecycleResponse, PublicApiError> {
     enqueue_lifecycle_operation(
         &state.pool,
         None,
@@ -1136,7 +1191,7 @@ async fn enqueue_lifecycle_operation(
     sandbox_id: &str,
     action: SandboxLifecycleAction,
     rollback: Option<RollbackSandboxRequest>,
-) -> Result<(StatusCode, Json<SandboxOperationResponse>), PublicApiError> {
+) -> Result<LifecycleResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     let sandbox_id = parse_public_sandbox_id(sandbox_id)?;
     let fingerprint = lifecycle_request_fingerprint(sandbox_id, action, rollback.as_ref())?;
@@ -1164,7 +1219,7 @@ async fn enqueue_lifecycle_operation(
                 );
             }
             let response = sandbox_operation_response(&store, org_id, operation_id).await?;
-            return Ok((StatusCode::ACCEPTED, Json(response)));
+            return Ok(replayed_lifecycle(action, response));
         }
         ObservePublicOperationIdempotency::Conflict { .. } => {
             return Err(PublicApiError::idempotency_conflict(
@@ -1249,7 +1304,8 @@ async fn enqueue_lifecycle_operation(
             operation: None,
         },
         CreatePublicOperationResult::Existing(operation_id) => {
-            sandbox_operation_response(&store, org_id, operation_id).await?
+            let response = sandbox_operation_response(&store, org_id, operation_id).await?;
+            return Ok(replayed_lifecycle(action, response));
         }
         CreatePublicOperationResult::IdempotencyConflict { .. } => {
             return Err(PublicApiError::idempotency_conflict(
@@ -1261,7 +1317,25 @@ async fn enqueue_lifecycle_operation(
         }
     };
 
-    Ok((StatusCode::ACCEPTED, Json(response)))
+    Ok((StatusCode::ACCEPTED, HeaderMap::new(), Json(response)))
+}
+
+type LifecycleResponse = (StatusCode, HeaderMap, Json<SandboxOperationResponse>);
+
+// A retrying client can distinguish an old delete from a new attempt even
+// after losing its local state. The operation body and status stay unchanged.
+fn replayed_lifecycle(
+    action: SandboxLifecycleAction,
+    response: SandboxOperationResponse,
+) -> LifecycleResponse {
+    let mut headers = HeaderMap::new();
+    if action == SandboxLifecycleAction::Delete {
+        headers.insert(
+            "idempotency-replayed",
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    (StatusCode::ACCEPTED, headers, Json(response))
 }
 
 /// `visible` decides whether the caller may use an action's operation; a

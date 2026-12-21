@@ -29,8 +29,20 @@ driver:
     repository: space-openshell-driver
     tag: local
     pullPolicy: IfNotPresent
-  # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required.
+  # Base URL of the SPACE native API (SPACE_API_ENDPOINT). Required. The
+  # driver sends the token on every request. Use HTTPS even inside a cluster.
   spaceApiEndpoint: ""
+  # Local development only. Never enable on a shared network.
+  allowInsecureHttp: false
+  # Secret key holding the SPACE API bearer token (SPACE_API_TOKEN). Required.
+  # The driver creates, lists and deletes sandboxes as this token's
+  # organization, and recognizes its own sandboxes by their metadata. Give
+  # the driver an organization of its own: anyone who can create sandboxes
+  # there can write that metadata.
+  spaceApiToken:
+    existingSecret:
+      name: ""
+      key: token
   # SPACE template advertised as the default sandbox image
   # (SPACE_DEFAULT_IMAGE).
   defaultImage: seed:latest
@@ -109,10 +121,11 @@ gateway:
       name: ""
       key: url
 
-  # /var/openshell, where the SQLite database lives. Without existingClaim
-  # the volume is an emptyDir and the state is lost with the pod.
+  # SQLite needs persistent storage at /var/openshell across pod replacements.
   state:
     existingClaim: ""
+    # Disposable local tests only. Loses gateway records on pod replacement.
+    allowEphemeral: false
 
   # TOML appended to the rendered gateway.toml, for tables this chart does
   # not render (for example [openshell.gateway.oidc]).

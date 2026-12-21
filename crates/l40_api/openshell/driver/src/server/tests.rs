@@ -16,6 +16,7 @@ use tower::service_fn;
 
 use super::*;
 use crate::capabilities::{CAP_NO_GUEST_SUPERVISOR, CAP_SANDBOX_WIDE_NETWORK_POLICY, DRIVER_NAME};
+use crate::test_support::FakeSpace;
 
 async fn connect_uds(socket_path: PathBuf) -> ComputeDriverClient<tonic::transport::Channel> {
     let channel = Endpoint::try_from("http://[::]:50051")
@@ -65,9 +66,16 @@ fn test_config(socket_path: &Path, default_image: &str) -> DriverConfig {
 async fn start_driver(
     cfg: DriverConfig,
 ) -> (CancellationToken, JoinHandle<Result<(), ServeError>>) {
+    start_driver_on(cfg, &FakeSpace::new()).await
+}
+
+async fn start_driver_on(
+    cfg: DriverConfig,
+    space: &FakeSpace,
+) -> (CancellationToken, JoinHandle<Result<(), ServeError>>) {
     let socket_path = cfg.socket_path.clone();
     let shutdown_token = CancellationToken::new();
-    let server_task = tokio::spawn(serve(cfg, shutdown_token.clone()));
+    let server_task = tokio::spawn(serve(cfg, space.api(), shutdown_token.clone()));
     tokio::time::timeout(WAIT, async {
         while UnixStream::connect(&socket_path).await.is_err() {
             assert!(!server_task.is_finished(), "driver exited before serving");
@@ -107,10 +115,13 @@ async fn advertised_image(socket_path: &Path) -> String {
 }
 
 async fn serve_expecting_failure(cfg: DriverConfig) -> ServeError {
-    tokio::time::timeout(WAIT, serve(cfg, CancellationToken::new()))
-        .await
-        .expect("rejected start should return promptly")
-        .expect_err("start should be rejected")
+    tokio::time::timeout(
+        WAIT,
+        serve(cfg, FakeSpace::new().api(), CancellationToken::new()),
+    )
+    .await
+    .expect("rejected start should return promptly")
+    .expect_err("start should be rejected")
 }
 
 #[tokio::test]
@@ -189,6 +200,52 @@ async fn unix_socket_handshake_and_unsupported_rpcs() {
         .await
         .expect_err("suspend_sandbox must be unimplemented");
     assert_eq!(suspend_err.code(), Code::Unimplemented);
+
+    stop_driver(shutdown_token, server_task).await;
+    assert!(!sock.exists(), "socket file should be removed on shutdown");
+}
+
+#[tokio::test]
+async fn driver_starts_while_space_is_unreachable_and_recovers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("space-driver.sock");
+    let space = FakeSpace::new();
+    let sandbox_id = space.insert(crate::test_support::binding("sb-1").to_metadata());
+    space.set_unavailable(true);
+    let (shutdown_token, server_task) =
+        start_driver_on(test_config(&sock, "seed:latest"), &space).await;
+    let mut client = connect_uds(sock.clone()).await;
+
+    assert_eq!(advertised_image(&sock).await, "seed:latest");
+    let unavailable = client.list_sandboxes(ListSandboxesRequest {}).await;
+    assert_eq!(unavailable.unwrap_err().code(), Code::Unavailable);
+
+    space.set_unavailable(false);
+    let listed = client
+        .list_sandboxes(ListSandboxesRequest {})
+        .await
+        .expect("list_sandboxes should succeed once SPACE answers")
+        .into_inner()
+        .sandboxes;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].status.as_ref().unwrap().instance_id,
+        sandbox_id.to_string()
+    );
+
+    stop_driver(shutdown_token, server_task).await;
+}
+
+#[tokio::test]
+async fn driver_serves_and_stops_while_the_startup_listing_never_answers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("space-driver.sock");
+    let space = FakeSpace::new();
+    space.stall_reads();
+    let (shutdown_token, server_task) =
+        start_driver_on(test_config(&sock, "seed:latest"), &space).await;
+
+    assert_eq!(advertised_image(&sock).await, "seed:latest");
 
     stop_driver(shutdown_token, server_task).await;
     assert!(!sock.exists(), "socket file should be removed on shutdown");
