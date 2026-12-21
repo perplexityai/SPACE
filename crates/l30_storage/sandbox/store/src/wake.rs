@@ -132,7 +132,12 @@ fn fenced_completion_cas() -> String {
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )"
     )
 }
 

@@ -463,10 +463,12 @@ pub async fn claim_migration_restore_checked(
           AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = sandboxes.id \
                AND e.active AND e.state IN ('creating','created','recovering','running') \
                AND e.updated_at > NOW() - make_interval(secs => $4)) \
-          AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') \
           AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d WHERE d.sandbox_id = sandboxes.id AND d.settled_at IS NULL) IS NULL \
           AND EXISTS (SELECT 1 FROM sandbox_migration_claims mc WHERE mc.active_sandbox_id = sandboxes.id \
-               AND mc.claim_nonce = $5 AND mc.claim_generation = $6 AND mc.owner_id = $7 AND mc.status = 'artifact_bound') \
+               AND mc.claim_nonce = $5 AND mc.claim_generation = $6 AND mc.owner_id = $7 AND mc.status = 'artifact_bound' \
+               AND sandboxes.current_local_artifact_id = mc.bound_local_artifact_id \
+               AND sandboxes.current_local_artifact_kind = 'full' \
+               AND sandboxes.current_local_artifact_origin = 'suspend') \
           FOR UPDATE), \
          updated AS (UPDATE sandboxes s SET lifecycle = 'restoring', evacuation_restore_target = NULL, \
           restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'), restore_lease_token = $3 \
