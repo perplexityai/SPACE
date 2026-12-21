@@ -1,6 +1,8 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: ["bash"]
   workdir: "/space"
   user: "953:953"
   labels:
@@ -14,9 +16,14 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "Readiness command"
+    path: "/usr/bin/test"
+    shouldExist: true
+    isExecutableBy: other
   - name: "space-cluster-controller"
     path: "/space/bin/space-cluster-controller"
     shouldExist: true
+    isExecutableBy: other
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true

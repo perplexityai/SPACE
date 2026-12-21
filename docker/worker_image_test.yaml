@@ -1,6 +1,9 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  entrypoint: []
+  cmd: ["/bin/bash"]
+  user: ""
   envVars:
     - key: "PATH"
       value: "^/opt/space/bin:"
@@ -19,87 +22,115 @@ fileExistenceTests:
   - name: "grpc_health_probe"
     path: "/opt/space/bin/grpc_health_probe"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-runtime-supervisor-svc"
     path: "/opt/space/bin/space-runtime-supervisor-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-rtmgr-svc"
     path: "/opt/space/bin/space-rtmgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-rtmgr"
     path: "/opt/space/bin/space-rtmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-nodemgr-svc"
     path: "/opt/space/bin/space-nodemgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-sbxmgr"
     path: "/opt/space/bin/space-sbxmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-nodectl"
     path: "/opt/space/bin/space-nodectl"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-sbxmgr-svc"
     path: "/opt/space/bin/space-sbxmgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-spaced-host-svc"
     path: "/opt/space/bin/space-spaced-host-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-netgtw-svc"
     path: "/opt/space/bin/space-netgtw-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-tmplmgr-svc"
     path: "/opt/space/bin/space-tmplmgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-volmgr"
     path: "/opt/space/bin/space-volmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-credmgr-svc"
     path: "/opt/space/bin/space-credmgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-volmgr-svc"
     path: "/opt/space/bin/space-volmgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-nodectl-svc"
     path: "/opt/space/bin/space-nodectl-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-node-api-svc"
     path: "/opt/space/bin/space-node-api-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-internal-api-svc"
     path: "/opt/space/bin/space-internal-api-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-buildmgr"
     path: "/opt/space/bin/space-buildmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-buildmgr-svc"
     path: "/opt/space/bin/space-buildmgr-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-tmplmgr"
     path: "/opt/space/bin/space-tmplmgr"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-db-migrator"
     path: "/opt/space/bin/space-db-migrator"
     shouldExist: true
+    isExecutableBy: any
   - name: "spaced"
     path: "/opt/space/data/spaced/spaced"
     shouldExist: true
+    isExecutableBy: any
   - name: "spaced-svc"
     path: "/opt/space/data/spaced/spaced-svc"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-sbx-db-migrate.sh"
     path: "/opt/space/bin/space-sbx-db-migrate.sh"
     shouldExist: true
+    isExecutableBy: any
   - name: "node-manager-init.sh"
     path: "/opt/space/bin/node-manager-init.sh"
     shouldExist: true
+    isExecutableBy: any
   - name: "node-manager-runtime-supervisor.sh"
     path: "/opt/space/bin/node-manager-runtime-supervisor.sh"
     shouldExist: true
+    isExecutableBy: any
   - name: "stage-guest-kernel.sh"
     path: "/opt/space/bin/stage-guest-kernel.sh"
     shouldExist: true
+    isExecutableBy: any
   - name: "sandbox-manager-start.sh"
     path: "/opt/space/bin/sandbox-manager-start.sh"
     shouldExist: true
+    isExecutableBy: any
   - name: "space-runtime-supervisor-compatibility"
     path: "/opt/space/etc/space-runtime-supervisor-compatibility"
     shouldExist: true

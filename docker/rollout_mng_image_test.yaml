@@ -1,6 +1,7 @@
 schemaVersion: "2.0.0"
 
 metadataTest:
+  cmd: []
   workdir: "/space"
   user: "955:955"
   entrypoint: ["/opt/space/bin/space_rollout_mng"]
@@ -15,9 +16,11 @@ fileExistenceTests:
   - name: "space_rollout_mng"
     path: "/opt/space/bin/space_rollout_mng"
     shouldExist: true
+    isExecutableBy: other
   - name: "kubectl"
     path: "/usr/local/bin/kubectl"
     shouldExist: true
+    isExecutableBy: other
   - name: "ca-certificates"
     path: "/etc/ssl/certs/ca-certificates.crt"
     shouldExist: true
