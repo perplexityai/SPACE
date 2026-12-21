@@ -115,6 +115,21 @@ class DebScriptOutputsTest(unittest.TestCase):
             "plain: has no maintainer scripts", CONFIG + "  plain: {left_open: x}\n"
         )
 
+    def test_every_entry_says_what_it_covers(self):
+        self._fails(
+            "plain: needs outputs",
+            CONFIG.replace("  unused:", "  plain: {outputs: []}\n  unused:"),
+        )
+        self._fails(
+            "plain: needs outputs",
+            CONFIG.replace("  unused:", '  plain: {left_open: " "}\n  unused:'),
+        )
+
+    def test_modes_must_be_quoted_octal(self):
+        self._fails(
+            "mode 448 must be a quoted", CONFIG.replace('mode: "0700"', "mode: 0700")
+        )
+
     def test_heredoc_without_expansion(self):
         self._fails(
             "needs shell expansion", CONFIG.replace("/etc/raw", "/etc/expanded")

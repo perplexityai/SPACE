@@ -143,7 +143,10 @@ def run_outputs(image: Image, package: str, scripts: dict[str, str], outputs) ->
     for item in outputs:
         ((mechanism, args),) = item.items()
         args = args or {}
-        mode = int(str(args.get("mode", "0644")), 8)
+        mode = args.get("mode", "0644")
+        if not isinstance(mode, str) or not re.fullmatch(r"[0-7]{3,4}", mode):
+            fail(f'{package}: mode {mode!r} must be a quoted octal string like "0644"')
+        mode = int(mode, 8)
         if mechanism == "make-dir":  # mkdir -m MODE PATH
             image.write(args["path"], "dir", mode)
         elif mechanism == "write-file":  # literal content
@@ -170,6 +173,14 @@ def build(base_oci_dir: Path, layers: list[Path], config_path: Path, out: Path) 
     )
     keys = {"outputs", "no_image_effect", "left_open"}
     errors = [f"{p}: unknown keys" for p, e in packages.items() if set(e) - keys]
+    errors += [
+        f"{p}: needs outputs or a no_image_effect/left_open reason"
+        for p, e in packages.items()
+        if not e.get("outputs")
+        and not any(
+            str(e.get(k) or "").strip() for k in ("no_image_effect", "left_open")
+        )
+    ]
     added = sorted(
         p.removesuffix(".list")
         for p, e in image.entries.items()
