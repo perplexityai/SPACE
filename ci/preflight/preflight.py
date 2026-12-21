@@ -4,9 +4,9 @@
 with its base, as Pull CI does, in a separate worktree, and runs there each
 step that steps.toml marks `local`, with the step's own `run:` script read
 from that merge's workflow files. Nothing here restates a CI command, so a
-change to a workflow changes this run too. Steps that need what a uid-1000
-machine does not have are `ci_only`, and every run prints them with their
-reasons. preflight_test.py fails when a step in a required job has no entry.
+change to a workflow changes this run too. Every other step is `ci_only`
+with a reason, and every run prints them. preflight_test.py fails when a
+step in a required job has no entry.
 """
 
 from __future__ import annotations
@@ -63,6 +63,8 @@ def steps_of(repo: Path):
             if job.get("uses", "").startswith("./"):
                 yield from walk(job["uses"][2:])
                 continue
+            if "uses" in job:
+                raise Unsupported(f"{name}/{job_id}: reusable workflow from another repository")
             if "defaults" in job or "container" in job:
                 raise Unsupported(f"{name}/{job_id}: job defaults or container")
             for step in job.get("steps", []):
@@ -362,7 +364,7 @@ def main() -> int:
         print(line)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
-          f"preflight: to clean: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
+          f"preflight: to clean, when no run is using it: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
     cache.mkdir(parents=True, exist_ok=True)
     lock = (cache / "lock").open("w")
     try:

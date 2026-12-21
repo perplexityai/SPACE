@@ -103,6 +103,15 @@ def test_unnamed_step_is_named_by_its_id(fixture_repo):
     assert any(p.startswith("pull-ci.yml/lint/echo no id: no entry") for p in found)
 
 
+def test_reusable_workflow_from_another_repository_fails_closed(fixture_repo):
+    write_plan(fixture_repo, "")
+    (fixture_repo / ".github/workflows/pull-ci.yml").write_text(
+        "jobs:\n  remote:\n    uses: other/repo/.github/workflows/check.yml@v1\n"
+    )
+    with pytest.raises(preflight.Unsupported, match="pull-ci.yml/remote"):
+        problems(fixture_repo)
+
+
 def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=2**30))
     with pytest.raises(SystemExit) as stop:

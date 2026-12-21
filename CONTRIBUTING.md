@@ -98,8 +98,10 @@ which this does not turn on; see "Privileged tests and the CI host" in
 
 ## Submit a pull request
 
-Before every push, run `bazel run //ci/preflight`; it runs the required pull
-request CI steps that can run without root on the merge with `main`.
+Before every push, run `bazel run //ci/preflight`. On the merge with `main`,
+it runs the required pull request CI steps that `ci/preflight/steps.toml`
+marks local, and prints the ones left to CI with the reason. It runs that
+merge's own scripts with your permissions, as CI runs them on its runners.
 
 Keep the change focused and link the relevant issue when there is one. Start
 the pull request description from the
