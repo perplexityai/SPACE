@@ -295,6 +295,15 @@ test_suite(
     tests = PRIVILEGED_RUST_TESTS,
 )
 
+sh_test(
+    name = "run_privileged_test_test",
+    size = "small",
+    srcs = ["run_privileged_test_test.sh"],
+    args = ["$(location :run_privileged_test.sh)"],
+    data = [":run_privileged_test.sh"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
 sh_binary(
     name = "run_privileged_test",
     srcs = ["run_privileged_test.sh"],
@@ -313,6 +322,17 @@ py_binary(
     name = "nonroot_runner",
     srcs = ["nonroot_runner.py"],
     visibility = ["//crates:__subpackages__"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "nonroot_runner_test",
+    size = "small",
+    srcs = [
+        "nonroot_runner.py",
+        "nonroot_runner_test.py",
+        "verify_suite_parity.py",
+    ],
     deps = ["@rules_python//python/runfiles"],
 )
 

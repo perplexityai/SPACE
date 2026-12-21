@@ -5,10 +5,9 @@ import os
 import pwd
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
-
-from python.runfiles import runfiles
 
 
 def privileged_patterns(
@@ -40,6 +39,35 @@ def privileged_patterns(
     return patterns
 
 
+def check_inventory(package, patterns, tests, filters=None):
+    """Validate package selectors on the whole unit binary, not a filtered run."""
+    for pattern in patterns:
+        if not any(pattern.search(test) for test in tests):
+            raise ValueError(
+                f".config/nextest.toml: privileged selector {pattern.pattern!r} "
+                f"matches no compiled unit test in {package}"
+            )
+    if filters:
+        expected = {t for t in tests if any(p.search(t) for p in patterns)}
+        actual = {t for t in tests if any(f in t for f in filters)}
+        if actual != expected:
+            raise ValueError(
+                f"{package}: privileged Bazel filters differ from nextest: "
+                f"missing {sorted(expected - actual)}, extra {sorted(actual - expected)}"
+            )
+
+
+def list_tests(exe, args):
+    inventory = subprocess.check_output(
+        [exe, "--list", "--format=terse", *args], text=True
+    )
+    return [
+        line.removesuffix(": test")
+        for line in inventory.splitlines()
+        if line.endswith(": test")
+    ]
+
+
 def prepare_node_fixture() -> None:
     # trusted_paths requires a root-owned installation root even when the
     # sandbox beneath it is absent. Never create it on a developer's host.
@@ -58,6 +86,8 @@ def prepare_node_fixture() -> None:
 
 
 def main() -> None:
+    from python.runfiles import runfiles
+
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--manifest", required=True)
@@ -65,14 +95,18 @@ def main() -> None:
     parser.add_argument("--target", required=True)
     parser.add_argument("--node-fixture", action="store_true")
     parser.add_argument("--tool", action="append", default=[])
+    parser.add_argument("--check-filter", action="append")
     # The inventory always needs terse output, regardless of the format
     # requested for the actual test run.
     parser.add_argument("--format")
     args, forwarded = parser.parse_known_args()
     if args.node_fixture:
         prepare_node_fixture()
-    if os.geteuid() == 0 or os.environ.get("SPACE_CI_REQUIRE_TEST_PRIVILEGE"):
-        raise SystemExit("the unprivileged Rust partition requires a non-root user")
+    if not args.check_filter:
+        if os.geteuid() == 0:
+            raise SystemExit("the unprivileged Rust partition requires a non-root user")
+        if os.environ.get("SPACE_CI_REQUIRE_TEST_PRIVILEGE") != "unprivileged":
+            raise SystemExit("missing unprivileged Rust partition policy")
     files = runfiles.Create()
 
     def resolve(label: str) -> Path:
@@ -97,14 +131,26 @@ def main() -> None:
             [*(str(resolve(t).parent) for t in args.tool), os.environ["PATH"]]
         )
     exe = str(resolve(args.binary))
-    inventory = subprocess.check_output(
-        [exe, "--list", "--format=terse", *forwarded], text=True
-    )
-    tests = [
-        line.removesuffix(": test")
-        for line in inventory.splitlines()
-        if line.endswith(": test")
-    ]
+    tests = list_tests(exe, forwarded)
+    # The privileged CI inventory includes Linux-only cases. Do not require
+    # those names on other development platforms.
+    if args.check_filter or (args.target == "unit_test" and sys.platform == "linux"):
+        # Companions normally pass only these execution options. A developer's
+        # positional filter or --skip must not make a live selector look stale.
+        full = tests
+        if any(
+            a != "--include-ignored" and not a.startswith("--test-threads=")
+            for a in forwarded
+        ):
+            full = list_tests(exe, ["--include-ignored"])
+        check_inventory(package, patterns, full, args.check_filter)
+        if args.check_filter:
+            privileged = set(list_tests(exe, ["--include-ignored", *args.check_filter]))
+            ordinary = set(list_tests(exe, [f"--skip={f}" for f in args.check_filter]))
+            if not privileged or ordinary != set(full) - privileged:
+                raise SystemExit(f"{package}: invalid libtest partition")
+            print(f"{package}: {len(ordinary)} ordinary, {len(privileged)} privileged")
+            return
     if not tests:
         raise SystemExit(f"no libtest inventory for {binary}")
     selected = [

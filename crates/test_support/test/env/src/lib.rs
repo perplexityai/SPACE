@@ -79,23 +79,34 @@ fn run_test(name: &str, vars: &[(&str, Option<&OsStr>)]) {
     );
 }
 
-/// Set by GitHub CI: a test that needs root then fails without it instead of
-/// skipping, so a privileged test that drifts out of the `privileged` nextest
-/// group fails the unprivileged step. An empty value or `0` leaves it off.
+/// Policy for `root_or_skip`. Unset, empty or `0` permits local skips without
+/// root. `1` requires root. `unprivileged` forbids reaching a root-only test,
+/// even as uid 0 in an ordinary container without the required capabilities.
 pub const REQUIRE_TEST_PRIVILEGE: &str = "SPACE_CI_REQUIRE_TEST_PRIVILEGE";
 
-/// Whether a test that needs root can run its root path. Returns true as root.
-/// Without root it fails the test when [`REQUIRE_TEST_PRIVILEGE`] has any value
-/// other than empty or `0`, and otherwise reports the skip on stderr and
-/// returns false. Return from the test when this returns false.
+/// Check [`REQUIRE_TEST_PRIVILEGE`] before trusting the effective uid.
+/// Return from the test when this reports a local skip and returns false.
 #[cfg(unix)]
 #[must_use = "return from the test when this returns false"]
 pub fn root_or_skip(requirement: &str) -> bool {
-    if nix::unistd::geteuid().is_root() {
+    check_root(
+        requirement,
+        nix::unistd::geteuid().is_root(),
+        std::env::var_os(REQUIRE_TEST_PRIVILEGE).as_deref(),
+    )
+}
+
+#[cfg(unix)]
+fn check_root(requirement: &str, root: bool, policy: Option<&OsStr>) -> bool {
+    assert!(
+        policy != Some(OsStr::new("unprivileged")),
+        "requires root to {requirement} in the unprivileged partition: \
+         list this test in .config/nextest.toml's privileged group and its Bazel privileged suite"
+    );
+    if root {
         return true;
     }
-    let required = std::env::var_os(REQUIRE_TEST_PRIVILEGE)
-        .is_some_and(|value| !value.is_empty() && value != "0");
+    let required = policy.is_some_and(|value| !value.is_empty() && value != "0");
     assert!(
         !required,
         "requires root to {requirement}, and {REQUIRE_TEST_PRIVILEGE} is set to require it: \

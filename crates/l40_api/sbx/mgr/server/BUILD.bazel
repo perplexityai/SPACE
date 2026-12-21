@@ -388,6 +388,15 @@ space_rust_library(
     ],
 )
 
+# The ordinary and privileged targets run the same libtest binary. The
+# wrapper's inventory check compares these substrings to the nextest group.
+_PRIVILEGED_FILTERS = [
+    "transfer_directory::tests::distinct_service_uids_can_exchange_downloads",
+    "snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group",
+    "snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group",
+    "service::guest_update::tests::driver::",
+]
+
 space_rust_test(
     name = "unit_test",
     srcs = [
@@ -795,6 +804,7 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",
     },
+    privileged_filters = _PRIVILEGED_FILTERS,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",
@@ -944,12 +954,7 @@ space_rust_test(
 space_privileged_rbe_test_wrapper(
     name = "privileged_unit_test",
     args = ["--test-threads=1"],
-    default_filters = [
-        "transfer_directory::tests::distinct_service_uids_can_exchange_downloads",
-        "snapshot_upload::tests::volume_manager_reads_deferred_metadata_through_the_shared_cache_group",
-        "snapshot_restore::tests::volume_manager_downloads_into_scoped_restore_staging_through_the_shared_cache_group",
-        "service::guest_update::tests::driver::",
-    ],
+    default_filters = _PRIVILEGED_FILTERS,
     env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/sbx/mgr/server",
     },
