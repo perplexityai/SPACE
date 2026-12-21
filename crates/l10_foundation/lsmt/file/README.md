@@ -28,6 +28,8 @@ One difference is not in a ported file, so the compare command does not print it
 
 The tests in `src/tests` are new, and `lib.rs` declares them; no ported file is changed for them. The tests of the source are those of `release_space.rs` (item 8).
 
+A note on `sparse_extents_are_reliable` (`sys/sparse.rs`), which is carried as it is: `true` means that a block with no extent is reported as a hole; bytes that were never written inside a block that has an extent are reported as data.
+
 The arms for macOS and for other platforms are carried as they are. The tests run on Linux only, and the CI of this repository does not build for macOS. The macOS arms were compiled only by a check that is run by hand and is not part of the CI, `cargo check` and `cargo clippy` for the target `aarch64-apple-darwin`; the arms for other platforms were not compiled.
 
 Fetch the source at the pin:

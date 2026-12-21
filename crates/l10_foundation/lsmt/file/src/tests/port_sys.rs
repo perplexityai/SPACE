@@ -108,7 +108,7 @@ fn evict_page_cache_refuses_a_range_past_the_signed_offset_type() {
 }
 
 #[test]
-fn unwritten_ranges_are_reported_as_holes_on_linux() {
+fn sparse_extents_are_called_reliable_on_linux() {
     assert!(sparse_extents_are_reliable());
 }
 
