@@ -2,10 +2,9 @@
 # Provide the Kind node image for SPACE sandbox workers and builders
 # (infra/space/kind/node/Dockerfile) without rebuilding it on every bring-up.
 #
-# The image is content-addressed.
-# Its tag is the first 16 characters of the SHA-256 over the files it is built
-# from in the checkout build (INPUTS below, each hashed with its path). Bazel
-# preserves this lookup key for published images, not for its local OCI tags.
+# The immutable publication tag is a checkout key, not a manifest digest.
+# Hash the Docker context and Bazel build inputs (paths and contents), then
+# the format salt. Local Bazel tarballs use separate manifest-derived tags.
 #
 #   ref      print the image reference for the current tree
 #   base     print the pinned kindest/node base (the Dockerfile's FROM)
@@ -26,7 +25,7 @@
 #   build    build the reference locally, whatever is present
 #   publish  push the reference to GHCR unless it is already there (main CI)
 #
-# GHCR_TOKEN, when set, logs in to the registry first. The login and manifest
+# For pulls, GHCR_TOKEN logs in to the registry when set. The login and manifest
 # reads end after SPACE_REGISTRY_READ_TIMEOUT_SECONDS (default 60), the pull
 # after SPACE_DOCKER_PULL_TIMEOUT_SECONDS (default 300), so a stalled registry
 # costs a local build rather than the job.
@@ -60,6 +59,17 @@ INPUTS=(
   infra/space/identity/node-identities.sh
   scripts/lib/space-loop-devices.sh
 )
+# These affect the Bazel image but must not enter the Docker build context.
+# Keep this order in sync with bazel/kind_node/BUILD.bazel.
+KEY_ONLY_INPUTS=(
+  MODULE.bazel
+  bazel/kind_node/BUILD.bazel
+  bazel/kind_node/configure.py
+  bazel/kind_node/publish_metadata.py
+  bazel/worker/BUILD.bazel
+  bazel/worker/btrfs_progs.BUILD.bazel
+  bazel/worker/util_linux.BUILD.bazel
+)
 # Historical format salt. Keep in sync with bazel/kind_node/publish_metadata.py.
 PUBLISH_FORMAT="zstd"
 
@@ -74,11 +84,16 @@ sha256() {
 }
 
 image_tag() {
-  (cd "${REPO_ROOT}" && { sha256 "${INPUTS[@]}"; echo "format: ${PUBLISH_FORMAT}"; } | sha256 | cut -c1-16)
+  (
+    cd "${REPO_ROOT}" || exit 1
+    sha256 "${INPUTS[@]}" "${KEY_ONLY_INPUTS[@]}" && echo "format: ${PUBLISH_FORMAT}"
+  ) | sha256 | cut -c1-16
 }
 
 image_ref() {
-  printf '%s:%s\n' "${REPOSITORY}" "$(image_tag)"
+  local tag
+  tag="$(image_tag)" || return 1
+  printf '%s:%s\n' "${REPOSITORY}" "${tag}"
 }
 
 base_ref() {
@@ -142,7 +157,7 @@ registry_login() {
       --password-stdin >/dev/null
 }
 
-# A build context of exactly the inputs, at their repository paths.
+# Stage the Dockerfile and its COPY sources only, at their repository paths.
 stage_context() {
   local dir="$1" input
   for input in "${INPUTS[@]}"; do
@@ -224,7 +239,7 @@ case "${1:-}" in
   ref) image_ref ;;
   base) base_ref ;;
   cluster-base) cluster_base_ref ;;
-  inputs) printf '%s\n' "${INPUTS[@]}" ;;
+  inputs) printf '%s\n' "${INPUTS[@]}" "${KEY_ONLY_INPUTS[@]}" ;;
   ensure) ensure ;;
   build) build_local && image_ref ;;
   publish) shift; publish "$@" ;;
