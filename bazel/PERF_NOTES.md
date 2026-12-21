@@ -170,8 +170,10 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    PR-triggered `no-remote-exec` workflows invokes
    [`.github/actions/bazel-diff-gate/action.yml`](../.github/actions/bazel-diff-gate/action.yml)
    before provisioning heavy 16-core or host-privileged runners:
-   - [`.github/workflows/bazel-kind-direct-ci.yml`](../.github/workflows/bazel-kind-direct-ci.yml):
-     `//bazel/systemtest:kind_direct_smoke_test`
+   - [Pull CI](../.github/workflows/pull-ci.yml): one gate with separate groups for
+     `//bazel/systemtest:kind_direct_smoke_test`, `kind_smoke_shard_*_test`
+     and source-only `//*:kind_firewall_inputs`. The `kind-smoke` label forces smoke
+     and lifts draft deferral for affected lanes.
    - [`.github/workflows/bazel-guest-kernel-ci.yml`](../.github/workflows/bazel-guest-kernel-ci.yml):
      `//bazel/guest_kernel:guest_kernel_smoke_test`,
      `//scripts/tests:test_firecracker_kernel_build`, and
@@ -182,8 +184,6 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    - [`.github/workflows/bazel-gateway-traffic-ci.yml`](../.github/workflows/bazel-gateway-traffic-ci.yml):
      `//bazel:gateway_traffic_bins` + `//bazel:gateway_traffic_test` +
      `//ci/scripts:ensure-uv.sh`
-   - [`.github/workflows/bazel-kind-matrix-ci.yml`](../.github/workflows/bazel-kind-matrix-ci.yml):
-     the 14 `//bazel/systemtest:kind_smoke_shard_<n>_test` targets
 3. **Why RBE-cached lanes are intentionally NOT gated.** Standard Bazel lanes
    (`bazel-ci.yml` `bazel test --config=ci //...` and `lint`) already rely on
    BuildBuddy RBE action and test caching (~98–99% cache hit rate on warm PRs)
@@ -203,7 +203,7 @@ skip a required test:
   `workflow_dispatch` emit `should_run=true` immediately without downloading or
   invoking `bazel-diff`.
 - **CI configuration is a target, not a path list.** `//:bazel_ci_config`
-  holds `.github/workflows/bazel-*.yml`, `.github/actions/bazel-diff-gate/**`,
+  holds the Pull and Main CI callers, `.github/workflows/bazel-*.yml`, `.github/actions/bazel-diff-gate/**`,
   `.github/actions/setup-buildbuddy/**`, `tools/ci/bazel.sh`, and
   `bazel/workspace_status.sh`. `run-gate.sh` adds that target to every group,
   so a change to how the lanes run opens all of them through the same target

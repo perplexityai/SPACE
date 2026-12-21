@@ -446,15 +446,6 @@ run_clippy_checks() {
     local workspace_clippy=(cargo clippy --workspace --locked --all-targets --all-features)
     CARGO_TARGET_DIR="${target_dir}" "${workspace_clippy[@]}" -- -D warnings
 
-    # The Kind path lists exclude test-only files on the convention that only
-    # tests compile them. The same pass, now fresh, names each unit it built;
-    # their dep-info shows whether a non-test one compiled an excluded file.
-    echo "--- :rust: Checking that no non-test target compiles a file the Kind path lists exclude"
-    CARGO_TARGET_DIR="${target_dir}" "${workspace_clippy[@]}" --message-format=json \
-        -- -D warnings >"${target_dir}/workspace-clippy.json"
-    python3 -I "${SCRIPT_DIR}/check-kind-exclusions.py" "${target_dir}/workspace-clippy.json" \
-        "${REPO_ROOT}"/ci/kind-*-paths.txt
-
     echo "--- :rust: Checking neutral observability without native Datadog"
     CARGO_TARGET_DIR="${target_dir}" cargo clippy \
         --locked -p pplx-space-observability --no-default-features \
