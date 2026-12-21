@@ -3,6 +3,11 @@
 load("//bazel:sh_test.bzl", "assert_sh_test_parity", "space_sh_test")
 
 exports_files(
+    ["release-feature-policy.txt"],
+    visibility = ["//bazel:__pkg__"],
+)
+
+exports_files(
     [
         "check-kind-exclusions.py",
         "check-sqlite-migrations-rollback-per-commit.sh",
@@ -73,6 +78,7 @@ _SH_TEST_DATA = {
     ],
     "test-check-release-build-features.sh": [
         "check-release-build-features.sh",
+        "release-feature-policy.txt",
         "//:rust-toolchain.toml",
     ],
     "test-ensure-uv.sh": [

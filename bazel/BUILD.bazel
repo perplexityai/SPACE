@@ -21,7 +21,8 @@ load(
     "MAIN_CI_NON_BAZEL_FEATURES",
 )
 load("//bazel:pytest.bzl", "space_py_test")
-load("//bazel:rust.bzl", "archcheck_workspace_test")
+load("//bazel:rust.bzl", "archcheck_workspace_test", "kind_test_hooks_filegroup")
+load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_graph_test", "rust_image_graph", "rust_shipped_graph")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -638,6 +639,127 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
+_SBX_GRAPHS = [
+    "//crates/l50_app/sbx/mgr/svc:service_graph",
+    "//crates/l50_app/sbx/mgr/svc:migration_graph",
+]
+
+kind_test_hooks_filegroup(
+    name = "kind_image_provider_graph",
+    testonly = True,
+    srcs = ["//crates/l10_foundation/feature/flags:image_provider_graph"],
+)
+
+rust_graph_test(
+    name = "kind_image_provider_test",
+    graph = ":kind_image_provider_graph",
+)
+
+kind_test_hooks_filegroup(
+    name = "kind_sbxmgr_graphs",
+    testonly = True,
+    srcs = _SBX_GRAPHS,
+)
+
+py_test(
+    name = "kind_sbxmgr_graph_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = ["$(rlocationpaths :kind_sbxmgr_graphs)"],
+    data = [":kind_sbxmgr_graphs"],
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "sbxmgr_graph_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = ["$(rlocationpath %s)" % graph for graph in _SBX_GRAPHS],
+    data = _SBX_GRAPHS,
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
+exports_files(
+    ["rust_graph_test.py"],
+    visibility = [
+        "//bazel:__subpackages__",
+        "//crates:__subpackages__",
+    ],
+)
+
+# The artifact lane requests this test explicitly. If --config=release stops
+# setting release_features, Bazel must reject that invocation as incompatible.
+# Wildcard test invocations in the default test configuration skip it.
+_RELEASE_ONLY = select({
+    "//bazel/core:release_features_enabled": [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+rust_image_graph(
+    name = "release_graph",
+    # A sentinel per Rust image / layer: a change to the packaging rules
+    # cannot silently cut off the walk at a filegroup or tar boundary.
+    required = [
+        "space_api_svc",
+        "space_buildmgr",
+        "space_cluster_controller",
+        "space_data_plane_svc",
+        "space_openshell_driver_svc",
+        "space_sbxmgr_svc",
+        "spaced_svc",
+        "pplx_space_observability",
+        "rusqlite",
+    ],
+    roots = ["//docker:bundle_images"],
+    target_compatible_with = _RELEASE_ONLY,
+)
+
+py_test(
+    name = "release_features_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = [
+        "$(rlocationpath :release_graph)",
+        "--policy",
+        "$(rlocationpath //ci/scripts:release-feature-policy.txt)",
+    ],
+    data = [
+        ":release_graph",
+        "//ci/scripts:release-feature-policy.txt",
+    ],
+    main = "rust_graph_test.py",
+    target_compatible_with = _RELEASE_ONLY,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+release_features_filegroup(
+    name = "lint_release_graph",
+    testonly = True,
+    srcs = [":release_graph"],
+)
+
+py_test(
+    name = "lint_release_features_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = [
+        "$(rlocationpath :lint_release_graph)",
+        "--policy",
+        "$(rlocationpath //ci/scripts:release-feature-policy.txt)",
+    ],
+    data = [
+        ":lint_release_graph",
+        "//ci/scripts:release-feature-policy.txt",
+    ],
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
 archcheck_workspace_test(
     name = "repo_structure_test",
     size = "small",
@@ -685,13 +807,58 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+rust_shipped_graph(
+    name = "non_data_plane_graph",
+    forbidden = {"pplx_space_node_api_client": [
+        "kubernetes",
+        "pplx-space-grpc-lb",
+    ]},
+    forbidden_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required = ["space_buildmgr"],
+    roots = [
+        "//docker:" + image
+        for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+        if feature != "data-plane"
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "non_data_plane_discovery_test",
+    graph = ":non_data_plane_graph",
+)
+
+rust_shipped_graph(
+    name = "data_plane_graph",
+    required = ["space_data_plane_svc"],
+    required_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required_features = {"pplx_space_node_api_client": ["kubernetes"]},
+    roots = ["//docker:data_plane_image"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "data_plane_discovery_test",
+    graph = ":data_plane_graph",
+)
+
 test_suite(
     name = "main_ci_artifact_tests",
     tests = [
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
+        ":data_plane_discovery_test",
+        ":non_data_plane_discovery_test",
+        "//bazel/guest:guest_graph_test",
         "//bazel/seed:seed_rootfs_image_test",
+        "//crates/l10_foundation/feature/flags:image_provider_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
     ],

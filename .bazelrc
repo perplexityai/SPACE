@@ -73,6 +73,7 @@ build:clippy --output_groups=clippy_checks,-rustfmt_checks
 # go_binary x_defs (such as //shim:containerd-shim-space-v2's main.Version) and
 # OCI image metadata without busting normal or shadow CI caches.
 build:release --stamp
+build:release --//bazel/core:release_features=true
 build:release --workspace_status_command=bazel/workspace_status.sh
 
 # Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
@@ -81,6 +82,7 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 # space-cluster-controller) and the Firecracker guest rootfs while avoiding
 # multi-minute ThinLTO link bottlenecks and redundant opt-mode Clippy/rustfmt
 # passes (already enforced by the primary Bazel CI job).
+build:kind-release --//bazel/core:release_features=true
 build:kind-release --compilation_mode=opt
 build:kind-release --@rules_rust//rust/settings:lto=off
 build:kind-release --@rules_rust//rust/settings:codegen_units=64
@@ -110,6 +112,7 @@ build:kind-direct --config=kind
 # (matching `kind-ci.yml` and `kind-firewall-rules-ci.yml`) without altering
 # default `--config=release` or `--config=kind` builds.
 build:kind-test-hooks --config=kind
+build:kind-test-hooks --//bazel/core:release_features=false
 build:kind-test-hooks --//bazel/core:kind_test_hooks=true
 
 # Local (non-sandboxed) privileged Rust test suites matching

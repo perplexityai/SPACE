@@ -22,6 +22,18 @@ space_rust_library(
         "src/traces/status_messages.rs",
         "src/warning_tap.rs",
     ],
+    context_crate_features = {"//bazel/core:guest_context": []},
+    context_excluded_dep_prefixes = {
+        "//bazel/core:guest_context": [
+            "@crates//:datadog-opentelemetry-",
+            "@crates//:http-",
+            "@crates//:opentelemetry-",
+            "@crates//:opentelemetry_sdk-",
+            "@crates//:tokio-",
+            "@crates//:tonic-",
+            "@crates//:tracing-opentelemetry-",
+        ],
+    },
     crate_features = [
         "datadog",
         "datadog-otel",

@@ -55,6 +55,7 @@ space_rust_library(
         "//crates/l40_api/spaced/guest/port/forward:lib": "pplx_space_spaced_guest_port_forward",
         "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
     },
+    context_crate_features = {"//bazel/core:guest_context": ["service-entrypoint"]},
     crate_features = [
         "datadog",
         "datadog-otel",

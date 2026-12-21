@@ -330,17 +330,36 @@ _KIND_TEST_HOOKS_EXTRA_DEPS = {
     ("crates/l40_api/node/ctl/server", "lib"): ["@crates//:libc"],
 }
 
-def _with_kind_test_hooks(name, kwargs):
-    key = (native.package_name(), name)
-    if key == ("crates/l10_foundation/test/hooks", "lib"):
-        updated = dict(kwargs)
-        base_features = [f for f in list(kwargs.get("crate_features") or []) if f != "test-hooks"]
-        updated["crate_features"] = base_features + select({
-            "//bazel/core:kind_test_hooks_enabled": ["test-hooks"],
-            "//conditions:default": [],
+def _with_release_features(kwargs, hooks_library, context_crate_features):
+    # Gazelle's per-package feature lists include features requested by dev
+    # dependencies. Keep those for tests, but not in deployable artifacts.
+    # Do this before adding the independent Kind select below.
+    features = kwargs.get("crate_features", [])
+    if features == None:
+        return kwargs
+    if type(features) != "list":
+        fail("release filtering requires a plain crate_features list")
+    if hooks_library:
+        features = [f for f in features if f != "test-hooks"]
+    production = [f for f in features if not f.startswith("test-")]
+    if context_crate_features:
+        choices = dict(context_crate_features)
+        if production != features:
+            choices["//bazel/core:workspace_test_features"] = features
+        choices["//conditions:default"] = production
+        features = select(choices)
+    elif production != features:
+        features = select({
+            "//bazel/core:release_features_enabled": production,
+            "//conditions:default": features,
         })
-        return updated
-    extra_features = _KIND_TEST_HOOKS_EXTRA_FEATURES.get(key)
+    return dict(kwargs, crate_features = features)
+
+def _with_kind_test_hooks(name, kwargs, context_crate_features = None):
+    key = (native.package_name(), name)
+    hooks_library = key == ("crates/l10_foundation/test/hooks", "lib")
+    kwargs = _with_release_features(kwargs, hooks_library, context_crate_features)
+    extra_features = ["test-hooks"] if hooks_library else _KIND_TEST_HOOKS_EXTRA_FEATURES.get(key)
     extra_deps = _KIND_TEST_HOOKS_EXTRA_DEPS.get(key)
     if not extra_features and not extra_deps:
         return kwargs
@@ -615,17 +634,44 @@ def _space_rust_doc_tests(unit_test_kwargs, doc_test_flags, variant_doc_test_vis
             deps = _doc_test_deps(variant.get("deps") or []),
         )
 
-def space_rust_library(name, **kwargs):
+def space_rust_library(name, context_crate_features = None, context_excluded_dep_prefixes = None, optional_variant = None, **kwargs):
     """Declares a Rust library target with workspace lint, isolated-feature, and Kind test-hook variants.
 
     Args:
       name: Name of the library target.
+      context_crate_features: Config settings to replacement feature lists for the main library.
+      context_excluded_dep_prefixes: Config settings to optional dependency
+        prefixes to omit on the main library only. Keep Gazelle's full list
+        available to the isolated feature and test variants.
+      optional_variant: Suffix, extra features, dependency labels and visibility for an
+        opt-in sibling. Gazelle keeps the full dependency and alias lists.
       **kwargs: Additional attributes forwarded to `rust_library`.
     """
     _register_crate_sources()
     linted = _with_lint_config(kwargs)
     lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
-    _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs))
+    if optional_variant:
+        suffix, extra_features, extra_deps, visibility = optional_variant
+        features = lib_kwargs.get("crate_features", [])
+        sibling = name + "_" + suffix
+        variant = dict(lib_kwargs, crate_features = features + extra_features, visibility = visibility)
+        _space_rust_library(
+            name = sibling,
+            **_with_kind_test_hooks(sibling, variant)
+        )
+        lib_kwargs = _with_isolated_feature_variant(lib_kwargs, features, extra_deps)
+    if context_excluded_dep_prefixes:
+        lib_kwargs = dict(lib_kwargs)
+        for key in ["deps", "aliases"]:
+            if not lib_kwargs.get(key):
+                continue
+            if type(lib_kwargs[key]) != ("list" if key == "deps" else "dict"):
+                fail("context exclusions require non-configurable " + key)
+            choices = {"//conditions:default": lib_kwargs[key]}
+            for config, prefixes in context_excluded_dep_prefixes.items():
+                choices[config] = _with_isolated_feature_variant(lib_kwargs, [], prefixes)[key]
+            lib_kwargs[key] = select(choices)
+    _space_rust_library(name = name, **_with_kind_test_hooks(name, lib_kwargs, context_crate_features))
     for suffix, features, excluded_dep_prefixes in _ISOLATED_FEATURE_VARIANTS.get((native.package_name(), name), ()):
         _space_rust_library(
             name = name + "_" + suffix,
@@ -642,7 +688,7 @@ def space_rust_library(name, **kwargs):
 
 # A copy of a service binary built as `--config=kind-test-hooks` builds it.
 # buildifier: disable=unused-variable
-_test_hooks_filegroup, _test_hooks_filegroup_internal = (
+kind_test_hooks_filegroup, _test_hooks_filegroup_internal = (
     with_cfg(native.filegroup)
         .set(Label("//bazel/core:kind_test_hooks"), True)
         .build()
@@ -660,7 +706,7 @@ def _with_test_hooks_binary(name, kwargs):
         return kwargs
     plain = ":" + binary
     hooked = plain + "_test_hooks"
-    _test_hooks_filegroup(
+    kind_test_hooks_filegroup(
         name = binary + "_test_hooks",
         testonly = True,
         srcs = [plain],
@@ -677,9 +723,9 @@ def _with_test_hooks_binary(name, kwargs):
     }
     return updated
 
-def space_rust_binary(name, **kwargs):
+def space_rust_binary(name, context_crate_features = None, **kwargs):
     _register_crate_sources()
-    _space_rust_binary(name = name, **_with_kind_test_hooks(name, _with_lint_config(kwargs)))
+    _space_rust_binary(name = name, **_with_kind_test_hooks(name, _with_lint_config(kwargs), context_crate_features))
 
 _FIRECRACKER_EXEC_PROPERTIES = {
     "test.workload-isolation-type": "firecracker",
