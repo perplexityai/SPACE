@@ -53,11 +53,12 @@ enforcing only a minimum count for `POSTGRES_BACKED_RUST_TESTS` (check
 Postgres-backed membership separately); `//bazel:nonroot_runner` runs the
 unprivileged complement of a privileged binary as a non-root user. Add a test
 to the `privileged` group when it needs root, kernel capabilities, devices or
-its own containers, or when its root path differs from its unprivileged one.
-Have such tests call `pplx_space_test_env::root_or_skip`: ordinary Rust test
-targets and `nonroot_<name>` companions run with
-`SPACE_CI_REQUIRE_TEST_PRIVILEGE=unprivileged`, so one missing from the group
-fails there.
+its own containers, and have it call `pplx_space_test_env::root_or_skip`:
+ordinary Rust test targets and `nonroot_<name>` companions run with
+`SPACE_CI_REQUIRE_TEST_PRIVILEGE=unprivileged`, so a root-only test missing
+from the group fails there. When a test has distinct root and non-root
+assertions, split it into separate tests so only the root case is in the
+`privileged` group and calls `root_or_skip`.
 
 Preserve the complete test inventory. `test:ci` in `.bazelrc` excludes only
 the tags that need a host lane (each has its own workflow), `main-only`
