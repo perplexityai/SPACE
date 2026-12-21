@@ -91,7 +91,7 @@ jobs:
       - uses: ./.github/actions/setup-buildbuddy
         with:
           repo-cache: "true"
-          repo-cache-prefix: "bazel-repo-contents-kind-v1"
+          repo-cache-prefix: "bazel-repo-contents-kind-v1-${{ hashFiles('MODULE.bazel') }}"
           runner-fingerprint-pin: "bazel/systemtest/kind_host_salt.txt"
 
       - name: Start background Kind cluster preparation
@@ -105,8 +105,7 @@ jobs:
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
-          # Load the host images first. Cluster creation can then overlap
-          # the service builds without competing for the Bazel server lock.
+          # Load first so cluster creation can overlap service builds.
           source bazel/systemtest/load-kind-nodes.sh
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
