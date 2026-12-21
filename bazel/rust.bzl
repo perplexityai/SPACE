@@ -1068,7 +1068,37 @@ def archcheck_workspace_test(name, binary, repository_test = False, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), **kwargs):
+def space_rust_path_test(name, test, path_tools, args, env = None, **kwargs):
+    """Run a selection of a same-package path_tools test without rebuilding it.
+
+    Args:
+      name: Name of the new test.
+      test: Name of the space_rust_test declaring the shared binary.
+      path_tools: Executable labels whose directories are prepended to PATH.
+      args: Arguments for this invocation of the test binary.
+      env: Runtime environment for this invocation.
+      **kwargs: Additional sh_test attributes, except shard_count. A
+        `--test_filter` is passed to the binary as a libtest filter.
+    """
+    if not _DEV_TEST_RULES_ENABLED:
+        return
+    if kwargs.get("shard_count"):
+        fail("space_rust_path_test runs every selected case in one process and cannot shard; remove shard_count from " + name)
+    binary = ":_" + test + "_raw"
+    test_env = dict(_prefix_manifest_dir(env or {}))
+    test_env["SPACE_BAZEL_FORWARD_TEST_FILTER"] = "1"
+    test_env["SPACE_BAZEL_SYSTEM_TOOLS_RLOCATIONS"] = " ".join(["$(rlocationpaths %s)" % tool for tool in path_tools])
+    _sh_test(
+        name = name,
+        srcs = ["//bazel/system_tools:system_tools.sh"],
+        args = ["$(rlocationpath %s)" % binary] + list(args),
+        data = [binary] + list(path_tools),
+        env = test_env,
+        deps = ["@rules_shell//shell/runfiles"],
+        **kwargs
+    )
+
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, privileged_filters = (), path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
@@ -1084,6 +1114,8 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         to a visibility list for its otherwise private doctest.
       privileged_filters: Libtest substrings reserved for a separate privileged
         wrapper and restored by the local privileged runner.
+      path_tools: Executable labels whose runfile directories are prepended
+        to PATH for a standalone test, including after changing directory.
       **kwargs: Additional attributes forwarded to `rust_test` and, for
         `service-postgres` / `service-redis` / `service-redis-cluster` /
         `private-cgroup-ns` targets,
@@ -1105,6 +1137,33 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
     if privileged_filters:
         kwargs["args"] = list(kwargs.get("args") or []) + ["--skip=" + f for f in privileged_filters]
         kwargs["env"] = dict(kwargs.get("env") or {}, SPACE_PRIVILEGED_TEST_FILTERS = "\n".join(privileged_filters))
+    if path_tools:
+        if not _DEV_TEST_RULES_ENABLED:
+            return
+        if any([tag.startswith("service-") or tag.startswith("privileged-") for tag in tags]):
+            fail("path_tools is only supported on standalone Rust tests")
+        if kwargs.get("shard_count"):
+            fail("path_tools tests run every selected case in one process and cannot shard; remove shard_count from " + name)
+        raw_name = "_" + name + "_raw"
+        _space_rust_test(
+            name = raw_name,
+            **dict(kwargs, tags = _raw_test_binary_tags(tags), visibility = ["//visibility:private"])
+        )
+        space_rust_path_test(
+            name = name,
+            test = name,
+            path_tools = path_tools,
+            args = kwargs.get("args") or [],
+            env = kwargs.get("env"),
+            flaky = kwargs.get("flaky"),
+            size = kwargs.get("size"),
+            tags = tags,
+            timeout = kwargs.get("timeout"),
+            visibility = kwargs.get("visibility"),
+            exec_properties = kwargs.get("exec_properties"),
+            env_inherit = kwargs.get("env_inherit"),
+        )
+        return
     companion = struct(
         firecracker = nonroot_firecracker,
         install_root = nonroot_install_root,
