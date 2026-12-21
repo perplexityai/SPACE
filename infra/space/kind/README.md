@@ -340,6 +340,46 @@ consume fourteen concurrent runners; queue time remains a separate constraint.
 At fourteen, the longest scenario by hint (`space_smoke/sharding.py`) bounds
 the slowest shard, so more shards would not shorten the run below it.
 
+### Local smoke profiles
+
+To run the actual Kubernetes CI fixture, use the
+[systemtest prerequisites](../../../bazel/systemtest/README.md) on an
+isolated Linux/KVM host. From the checkout root:
+
+```bash
+# Pull-request profile. Substitute kind-release-thinlto for release smoke.
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind-test-hooks --test_output=streamed \
+  //bazel/systemtest:kind_smoke_shard_1_test
+```
+
+For local shell runners, match the **typed scenario selection** instead.
+Use a clean shell without scenario overrides. Export the common settings
+and one build profile **before** creating the bench and keep them for
+every shard. A test-hooks bench cannot reproduce release smoke by changing
+the tier alone.
+
+```bash
+export SPACE_KIND_SUBSTRATE=kubernetes SPACE_KIND_STORAGE_CREDENTIALS=exchange
+export SPACE_KIND_TELEMETRY_MODE=otel SPACE_KIND_OBSERVABILITY_LAYOUT=ci
+export SPACE_KIND_SKIP_UI=0 SPACE_SMOKE_BROWSER_SCENARIOS=withhold
+export SPACE_KIND_API_MAX_SURGE=100% SPACE_KIND_NODECTL_POLL_INTERVAL_SECS=5
+```
+
+```bash
+# Pull-request smoke
+export SPACE_KIND_RUST_BUILD=test-hooks SPACE_SMOKE_TIERS=routine,main
+```
+
+```bash
+# Release smoke instead
+export SPACE_KIND_RUST_BUILD=release SPACE_SMOKE_TIERS=routine
+```
+
+The shell runners manage their own image builds and bootstrap. Do not
+copy fixture verification flags or CI cache and mirror settings. The
+Bazel fixture also runs the baseline and a separate UI check on its first
+shard; neither is part of the typed partition.
+
 ## The whole suite on one host
 
 `scripts/tests/smoke-kind-parallel.sh` runs the selected smoke suite on one
@@ -352,9 +392,11 @@ on two host shapes so far, 32 CPUs with 123 GiB of memory and 48 CPUs with
 bring up one stack and run `scripts/tests/smoke-kind-typed.sh all` (see
 [CI smoke partitions](#ci-smoke-partitions)).
 
+Select a [local smoke profile](#local-smoke-profiles) before starting the
+benches. In particular, release smoke needs `SPACE_KIND_RUST_BUILD=release`
+and `SPACE_SMOKE_TIERS=routine`.
+
 ```bash
-# Match pull-request CI. For release smoke use SPACE_SMOKE_TIERS=routine.
-export SPACE_SMOKE_TIERS=routine,main SPACE_SMOKE_BROWSER_SCENARIOS=withhold
 scripts/tests/smoke-kind-parallel.sh --benches 4            # one command, one summary
 scripts/tests/smoke-kind-parallel.sh --benches 4 --keep     # leave the benches up
 scripts/tests/smoke-kind-parallel.sh teardown               # remove what a run left
@@ -2629,19 +2671,20 @@ subchart; pure policy checks do not need that dependency.
 
 The local Docker handoff and incremental Cargo helpers remain available.
 Bazel CI builds its own images; it does not publish Docker Rust handoffs or
-save incremental Cargo build state. To reproduce a pull-request shard, set
-both filters before partitioning. For release smoke, change only the tier
-selection to `routine`.
+save incremental Cargo build state. To run the typed part of a shard, select
+a [local smoke profile](#local-smoke-profiles) before bringing up the bench.
+Keep its build and filter settings exported, including
+`SPACE_KIND_RUST_BUILD=release` for release smoke.
 
 ```bash
-export SPACE_SMOKE_TIERS=routine,main SPACE_SMOKE_BROWSER_SCENARIOS=withhold
-scripts/tests/smoke-kind-typed.sh all 1/14
+SKIP_BOOTSTRAP=1 scripts/tests/smoke-kind-typed.sh all 1/14
 ```
 
 For each shard through `14/14`, use the same admin-token setup as a full
 `all` run, on a bench brought up with `SPACE_KIND_TELEMETRY_MODE=otel` and
-that variable still set, as CI does. With the variable set, a bench in another mode fails any shard holding a
-scenario that declares a telemetry mode, the brownout's included; without it,
+that variable still set, as CI does. With the variable set, a bench in another
+mode fails any shard holding a scenario that declares a telemetry mode,
+the brownout's included; without it,
 each such shard skips those scenarios and can pass. The direct CLI equivalent
 is `python -m space_smoke run --all --shard 1/14` for the selected API surface.
 Shards partition the eligible scenarios by duration hint, as described above;
