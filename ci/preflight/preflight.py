@@ -165,9 +165,9 @@ def check_disk(paths, need_gb: int):
                      "for its worktree, runner temp and Bazel output base. Free space and rerun.")
 
 
-def check_tools(tree: Path):
+def check_tools(tree: Path, drop):
     want = (tree / ".bazelversion").read_text().strip()
-    env = clean_env()
+    env = clean_env(drop)
     got = subprocess.run(["bazel", "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
     if got != [want]:
         sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `{shutil.which('bazel')} --version` in {tree} "
@@ -297,7 +297,7 @@ def main() -> int:
     merge = make_merge(repo, base, head)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
-    check_tools(tree)
+    check_tools(tree, set(runner["drop_env"]))
     # A merge that predates this tool has no steps.toml; use the running copy's.
     plan = load_plan(tree if (tree / "ci/preflight/steps.toml").exists() else OWN)
     local, ci_only, problems = classify(tree, plan)
