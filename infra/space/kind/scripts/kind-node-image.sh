@@ -2,10 +2,9 @@
 # Provide the Kind node image for SPACE sandbox workers and builders
 # (infra/space/kind/node/Dockerfile) without rebuilding it on every bring-up.
 #
-# The image is content-addressed, like the CI image (ci/scripts/ci-image.sh).
-# Its tag is the first 16 characters of the SHA-256 over the files it is built
-# from (INPUTS below, each hashed with its path). The build context holds those
-# files and nothing else, so the tag names everything that can reach the image.
+# The immutable publication tag is a checkout key, not a manifest digest.
+# Hash the Docker context and Bazel build inputs (paths and contents), then
+# the format salt. Local Bazel tarballs use separate manifest-derived tags.
 #
 #   ref      print the image reference for the current tree
 #   base     print the pinned kindest/node base (the Dockerfile's FROM)
@@ -23,16 +22,20 @@
 #            SPACE_CI_IMAGE_MIRROR is set, also take cluster-base from the
 #            mirror, or else from its source, so `kind create` does not pull it
 #            from Docker Hub; if both fail, `kind create` pulls it as before.
+#   ensure --bootstrap
+#            local Linux amd64 bring-up can also consume the Bazel pair:
+#            on a miss print "bazel <node-ref> <node-id> <base-ref> <base-id>"
+#   bazel-images  verify that pair without loading or retagging either image
 #   build    build the reference locally, whatever is present
 #   publish  push the reference to GHCR unless it is already there (main CI)
 #
-# GHCR_TOKEN, when set, logs in to the registry first. The login and manifest
+# For pulls, GHCR_TOKEN logs in to the registry when set. The login and manifest
 # reads end after SPACE_REGISTRY_READ_TIMEOUT_SECONDS (default 60), the pull
 # after SPACE_DOCKER_PULL_TIMEOUT_SECONDS (default 300), so a stalled registry
 # costs a local build rather than the job.
 # SPACE_KIND_NODE_IMAGE_REPOSITORY overrides the repository. Builds take the
 # base from the repository's third-party image mirror when SPACE_CI_IMAGE_MIRROR
-# is set and the mirror has it (ci/mirrored-images.txt), as the CI image does;
+# is set and the mirror has it (ci/mirrored-images.txt);
 # otherwise from the Dockerfile's own FROM.
 set -euo pipefail
 
@@ -60,10 +63,19 @@ INPUTS=(
   infra/space/identity/node-identities.sh
   scripts/lib/space-loop-devices.sh
 )
-# Part of the tag, so that publishing the same inputs in a new form produces a
-# new tag instead of reusing the old one.
+# These affect the Bazel image but must not enter the Docker build context.
+# Keep this order in sync with bazel/kind_node/BUILD.bazel.
+KEY_ONLY_INPUTS=(
+  MODULE.bazel
+  bazel/kind_node/BUILD.bazel
+  bazel/kind_node/configure.py
+  bazel/kind_node/publish_metadata.py
+  bazel/worker/BUILD.bazel
+  bazel/worker/btrfs_progs.BUILD.bazel
+  bazel/worker/util_linux.BUILD.bazel
+)
+# Historical format salt. Keep in sync with bazel/kind_node/publish_metadata.py.
 PUBLISH_FORMAT="zstd"
-BUILDER="space-kind-node-image"
 
 log() { printf '[kind-node-image] %s\n' "$*" >&2; }
 
@@ -76,11 +88,16 @@ sha256() {
 }
 
 image_tag() {
-  (cd "${REPO_ROOT}" && { sha256 "${INPUTS[@]}"; echo "format: ${PUBLISH_FORMAT}"; } | sha256 | cut -c1-16)
+  (
+    cd "${REPO_ROOT}" || exit 1
+    sha256 "${INPUTS[@]}" "${KEY_ONLY_INPUTS[@]}" && echo "format: ${PUBLISH_FORMAT}"
+  ) | sha256 | cut -c1-16
 }
 
 image_ref() {
-  printf '%s:%s\n' "${REPOSITORY}" "$(image_tag)"
+  local tag
+  tag="$(image_tag)" || return 1
+  printf '%s:%s\n' "${REPOSITORY}" "${tag}"
 }
 
 base_ref() {
@@ -144,7 +161,7 @@ registry_login() {
       --password-stdin >/dev/null
 }
 
-# A build context of exactly the inputs, at their repository paths.
+# Stage the Dockerfile and its COPY sources only, at their repository paths.
 stage_context() {
   local dir="$1" input
   for input in "${INPUTS[@]}"; do
@@ -172,6 +189,58 @@ build_local() {
   return "${status}"
 }
 
+# Keep the published tag and the two Bazel manifest-derived tags separate.
+# In particular, do not tag a Bazel build as a hit for the Dockerfile inputs.
+bazel_images() (
+  cd "$REPO_ROOT"
+  unset GHCR_TOKEN
+  if [[ "${1:-}" == load ]]; then
+    # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
+    source bazel/systemtest/load-kind-nodes.sh --config=kind-test-hooks >&2
+  else
+    # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
+    source bazel/systemtest/load-kind-nodes.sh --no-load --config=kind-test-hooks >&2
+  fi
+
+  # Docker's classic and containerd stores need not use the same ID scheme.
+  # As in the systemtest plugin, compare layers by immutable ID, not by tag.
+  python3 - <<'PY'
+import json
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+
+bazel_bin = Path(os.environ["SPACE_KIND_BAZEL_BIN"])
+
+
+def inspect(ref, template):
+    return subprocess.check_output(
+        ["docker", "image", "inspect", "--format", template, ref], text=True
+    ).strip()
+
+
+def verified(name, archive):
+    ref = (bazel_bin / "bazel/kind_node" / f"{name}.tag.txt").read_text().strip()
+    with tarfile.open(bazel_bin / "docker" / archive / "tarball.tar") as tar:
+        files = {m.name.removeprefix("./").lstrip("/"): m for m in tar if m.isfile()}
+        (manifest,) = json.load(tar.extractfile(files["manifest.json"]))
+        if manifest["RepoTags"] != [ref]:
+            raise SystemExit(f"{archive} does not declare {ref}")
+        config = json.load(
+            tar.extractfile(files[manifest["Config"].removeprefix("./").lstrip("/")])
+        )
+    image_id = inspect(ref, "{{.Id}}")
+    layers = json.loads(inspect(image_id, "{{json .RootFS.Layers}}"))
+    if not layers or layers != config["rootfs"]["diff_ids"]:
+        raise SystemExit(f"{ref}: unexpected Docker layers; recreate the cluster")
+    return ref, image_id
+
+
+print("bazel", *verified("node", "kind_node_load"), *verified("base", "kind_node_base_load"))
+PY
+)
+
 ensure() {
   local ref error status=0
   ensure_cluster_base
@@ -190,7 +259,15 @@ ensure() {
       # 124 and 137: the deadline ended the pull (space_deadline_expired).
       [[ "${status}" -ne 124 && "${status}" -ne 137 ]] \
         || error="no answer within ${SPACE_DOCKER_PULL_TIMEOUT_SECONDS:-300} s"
-      log "building ${ref} locally; it is not published or not reachable: ${error%%$'\n'*}"
+      log "${ref} is not published or not reachable: ${error%%$'\n'*}"
+      # Only this caller can re-render the cluster with both new references.
+      # Keep explicit overrides, CI, other platforms and manual ensure intact.
+      if [[ "${1:-}" == --bootstrap && -z "${GITHUB_ACTIONS:-}" &&
+            -z "${SPACE_KIND_NODE_IMAGE:-}${SPACE_KIND_BASE_NODE_IMAGE:-}" &&
+            -z "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
+        bazel_images load
+        return
+      fi
       build_local
     fi
   fi
@@ -198,41 +275,41 @@ ensure() {
 }
 
 publish() {
-  local ref context status=0
+  # Direct main-CI invocation prepares the same launcher as the workflow.
+  if [[ $# == 0 ]]; then
+    (
+      cd "${REPO_ROOT}"
+      local push
+      push="$(mktemp "${RUNNER_TEMP:?}/kind-node-push.XXXXXX")"
+      trap 'rm -f "$push"' EXIT
+      env -u GHCR_TOKEN bazel run --output_groups=-clippy_checks,-rustfmt_checks \
+        --script_path="$push" //bazel/kind_node:push
+      bazel run --output_groups=-clippy_checks,-rustfmt_checks \
+        //ci/scripts:infra_images -- publish-node "$push"
+    )
+    return
+  fi
+  local ref
   ref="$(image_ref)"
-  registry_login
-  if with_deadline "${SPACE_REGISTRY_READ_TIMEOUT_SECONDS:-60}" docker manifest inspect "${ref}" >/dev/null 2>&1; then
+  if with_deadline "${SPACE_REGISTRY_READ_TIMEOUT_SECONDS:-60}" "${CRANE:?}" digest "${ref}" >/dev/null 2>&1; then
     echo "${ref} is already published"
     return 0
   fi
-  if ! docker buildx inspect "${BUILDER}" >/dev/null 2>&1; then
-    docker buildx create --name "${BUILDER}" --driver docker-container >/dev/null
-  fi
-  context="$(mktemp -d)"
-  stage_context "${context}"
-  # zstd layers unpack faster than gzip; the docker driver cannot choose layer
-  # compression, so build on a container builder and push from it.
-  # shellcheck disable=SC2046 # one option per line, none containing spaces
-  docker buildx build --builder "${BUILDER}" \
-    --file "${context}/${DOCKERFILE}" $(mirrored_base) \
-    --build-arg "SPACE_KIND_NODE_IMAGE_TAG=${ref##*:}" \
-    --label "org.opencontainers.image.source=${SOURCE_URL}" \
-    --output "type=registry,name=${ref},oci-mediatypes=true,compression=${PUBLISH_FORMAT},force-compression=true" \
-    "${context}" || status=$?
-  rm -rf "${context}"
-  return "${status}"
+  "$1" --repository "${REPOSITORY}"
+  with_deadline "${SPACE_REGISTRY_READ_TIMEOUT_SECONDS:-60}" "$CRANE" digest "${ref}"
 }
 
 case "${1:-}" in
   ref) image_ref ;;
   base) base_ref ;;
   cluster-base) cluster_base_ref ;;
-  inputs) printf '%s\n' "${INPUTS[@]}" ;;
-  ensure) ensure ;;
+  inputs) printf '%s\n' "${INPUTS[@]}" "${KEY_ONLY_INPUTS[@]}" ;;
+  ensure) ensure "${2:-}" ;;
+  bazel-images) bazel_images ;;
   build) build_local && image_ref ;;
-  publish) publish ;;
+  publish) shift; publish "$@" ;;
   *)
-    echo "usage: $0 ref|base|cluster-base|inputs|ensure|build|publish" >&2
+    echo "usage: $0 ref|base|cluster-base|inputs|ensure [--bootstrap]|bazel-images|build|publish" >&2
     exit 2
     ;;
 esac

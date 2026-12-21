@@ -1,7 +1,7 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_distroless//distroless:defs.bzl", "group", "home", "passwd")
-load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
@@ -29,6 +29,7 @@ exports_files(
         "Dockerfile.space-rollout-mng",
         "Dockerfile.ui",
         "Dockerfile.worker",
+        "image_exec.yaml",
         "run-cargo-with-sccache.sh",
     ],
     visibility = ["//visibility:public"],
@@ -251,7 +252,7 @@ pkg_tar(
 venv_python_launcher(
     name = "api_smoke_venv_python",
     binary = ":space_cluster_smoke",
-    install_dir = "/space/smoke/bin",
+    relative_bin_dir = "../../bin",
 )
 
 pkg_files(
@@ -490,8 +491,8 @@ py_binary(
 pkg_tar(
     name = "worker_guest_bins_layer",
     srcs = [
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
     ],
     mode = "0755",
     package_dir = "/opt/space/data/spaced",
@@ -514,8 +515,8 @@ guest_update_catalog_dir(
     }),
     install_agent_bundle_tool = ":install_agent_bundle_tool",
     required_since = "//ci:guest-update-required-since",
-    spaced = "//crates/l50_app/spaced/guest/cli:spaced",
-    spaced_svc = "//crates/l50_app/spaced/guest/svc:spaced-svc",
+    spaced = "//bazel/guest:spaced",
+    spaced_svc = "//bazel/guest:spaced-svc",
     version = "0.8.2",
 )
 
@@ -705,6 +706,17 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# `bazel run //docker:push_<feature> -- --repository <registry>/space/<feature>
+# --tag <commit>` pushes the feature's image by digest, then tags it. The
+# publish job in bazel-main-artifacts-ci.yml runs one per feature on main.
+[
+    oci_push(
+        name = "push_" + feature,
+        image = ":" + image,
+    )
+    for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+]
+
 [
     (
         oci_load(
@@ -751,6 +763,8 @@ space_oci_image_test(
 pkg_tar(
     name = "kind_rust_artifacts_layer",
     srcs = [
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//crates/l50_app/api/svc:space-api-svc",
         "//crates/l50_app/build/mgr/cli:space-buildmgr",
         "//crates/l50_app/build/mgr/svc:space-buildmgr-svc",
@@ -769,8 +783,6 @@ pkg_tar(
         "//crates/l50_app/node/runtime/supervisor/svc:space-runtime-supervisor-svc",
         "//crates/l50_app/sbx/mgr/cli:space-sbxmgr",
         "//crates/l50_app/sbx/mgr/svc:space-sbxmgr-svc",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
         "//crates/l50_app/spaced/host/svc:space-spaced-host-svc",
         "//crates/l50_app/template/mgr/cli:space-tmplmgr",
         "//crates/l50_app/template/mgr/svc:space-tmplmgr-svc",
@@ -1089,8 +1101,14 @@ alias(
     (
         oci_load(
             name = "kind_" + svc + "_load",
-            image = ":kind_" + svc + "_image",
-            repo_tags = [repo_tag],
+            image = {
+                "node": "//bazel/kind_node:image",
+                "node_base": "//bazel/kind_node:base",
+            }.get(
+                svc,
+                ":kind_" + svc + "_image",
+            ),
+            repo_tags = repo_tag if repo_tag.startswith("//") else [repo_tag],
             tags = ["manual"],
             target_compatible_with = _LINUX_AMD64_ONLY,
         ),
@@ -1122,6 +1140,8 @@ alias(
         ),
     )
     for svc, repo_tag in [
+        ("node", "//bazel/kind_node:node.tag.txt"),
+        ("node_base", "//bazel/kind_node:base.tag.txt"),
         ("api", "space-api:local"),
         ("cluster_controller", "space-cluster-controller:local"),
         ("data_plane", "space-data-plane:local"),
@@ -1150,15 +1170,17 @@ filegroup(
         ":kind_data_plane_tarball",
         ":kind_fake_ec2_tarball",
         ":kind_key_broker_tarball",
+        ":kind_node_base_tarball",
+        ":kind_node_tarball",
         ":kind_seed_publish_tarball",
         ":kind_sts_bridge_tarball",
         ":kind_ui_tarball",
         ":kind_worker_tarball",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//bazel/seed:debugfs",
         "//bazel/seed:e2fsck",
         "//bazel/seed:rootfs",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
         "//shim:containerd-shim-space-v2",
     ],
     tags = ["manual"],
@@ -1182,8 +1204,8 @@ cat > $@ <<EOF
 {{
   "rust_build": "{rust_build}",
   "guest_bins": {{
-    "spaced": "$(rlocationpath //crates/l50_app/spaced/guest/cli:spaced)",
-    "spaced_svc": "$(rlocationpath //crates/l50_app/spaced/guest/svc:spaced-svc)"
+    "spaced": "$(rlocationpath //bazel/guest:spaced)",
+    "spaced_svc": "$(rlocationpath //bazel/guest:spaced-svc)"
   }},
   "shim": "$(rlocationpath //shim:containerd-shim-space-v2)",
   "seed_rootfs": {{
@@ -1193,6 +1215,8 @@ cat > $@ <<EOF
     "sha256": "$${{rootfs_sha}}"
   }},
   "images": [
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:node.tag.txt))" $(execpath :kind_node_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:base.tag.txt))" $(execpath :kind_node_base_tarball_sha256)),
     $$(img_entry "space-api:local" $(execpath :kind_api_tarball_sha256)),
     $$(img_entry "space-data-plane:local" $(execpath :kind_data_plane_tarball_sha256)),
     $$(img_entry "space-ui:local" $(execpath :kind_ui_tarball_sha256)),
@@ -1210,6 +1234,10 @@ EOF
 genrule(
     name = "kind_service_images_manifest",
     srcs = [
+        "//bazel/kind_node:node.tag.txt",
+        "//bazel/kind_node:base.tag.txt",
+        ":kind_node_tarball_sha256",
+        ":kind_node_base_tarball_sha256",
         ":kind_api_tarball_sha256",
         ":kind_data_plane_tarball_sha256",
         ":kind_ui_tarball_sha256",
@@ -1222,8 +1250,8 @@ genrule(
         "//bazel/seed:debugfs",
         "//bazel/seed:e2fsck",
         "//bazel/seed:rootfs.ext4.sha256",
-        "//crates/l50_app/spaced/guest/cli:spaced",
-        "//crates/l50_app/spaced/guest/svc:spaced-svc",
+        "//bazel/guest:spaced",
+        "//bazel/guest:spaced-svc",
         "//shim:containerd-shim-space-v2",
     ],
     outs = ["kind_service_images.manifest.json"],

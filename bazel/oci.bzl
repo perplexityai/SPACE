@@ -5,6 +5,28 @@ load("@rules_python//python:py_executable_info.bzl", "PyExecutableInfo")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
 
+def _rust_context_impl(_settings, attr):
+    return {"//bazel/core:rust_context": attr.context}
+
+_rust_context = transition(
+    implementation = _rust_context_impl,
+    inputs = [],
+    outputs = ["//bazel/core:rust_context"],
+)
+
+def _image_rust_input_impl(ctx):
+    return [DefaultInfo(files = depset(ctx.files.deps))]
+
+# Like a filegroup, but apply the image's feature context only to these
+# inputs. Use deps so the normal Rust graph guard follows the transitioned edge.
+image_rust_input = rule(
+    implementation = _image_rust_input_impl,
+    attrs = {
+        "context": attr.string(mandatory = True),
+        "deps": attr.label_list(cfg = _rust_context, mandatory = True),
+    },
+)
+
 # Build py_binary targets with rules_python's shell bootstrap so launchers
 # packaged into minimal Debian OCI images exec the bundled hermetic Python
 # runtime directly instead of requiring a system python3 on PATH, without

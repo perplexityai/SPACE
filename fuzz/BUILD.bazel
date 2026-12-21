@@ -59,3 +59,44 @@ sh_test(
     tags = ["rust-format"],
     deps = ["@rules_shell//shell/runfiles"],
 )
+
+filegroup(
+    name = "slot_dhcp_workspace",
+    srcs = [
+        "Cargo.lock",
+        "Cargo.toml",
+        "cargo-fuzz.version",
+        "fuzz_targets/slot_dhcp.rs",
+        "rust-toolchain.toml",
+        "src/lib.rs",
+        ":slot_dhcp_seeds",
+        "//:Cargo.toml",
+        "//:fuzz_crate_sources",
+        "//proto:net/policy/v1/policy.proto",
+    ],
+)
+
+sh_test(
+    name = "slot_dhcp_fuzz_test",
+    timeout = "moderate",
+    srcs = ["slot_dhcp_fuzz_test.sh"],
+    data = [
+        ":slot_dhcp_workspace",
+        "//bazel/core:protoc",
+    ],
+    env = {
+        "FUZZ_INPUTS": "$(rlocationpaths :slot_dhcp_workspace)",
+        "FUZZ_PROTOC": "$(rlocationpath //bazel/core:protoc)",
+    },
+    # Cargo's sanitizer build still needs host clang and rustup (CI passes
+    # the executable path). It downloads the date-pinned nightly, the pinned
+    # cargo-fuzz runner and locked dependencies. Never cache the timed run.
+    tags = [
+        "external",
+        "functional_test",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    deps = ["@rules_shell//shell/runfiles"],
+)

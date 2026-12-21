@@ -3,7 +3,7 @@
 # dev_dependency = True loads.
 # gazelle:ignore
 
-load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "string_flag")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 
 resolved_protoc(
@@ -27,6 +27,49 @@ protoc_vars(
     name = "protoc_vars",
     include_dir = ":protoc_include_dir",
     protoc = ":protoc",
+    visibility = ["//visibility:public"],
+)
+
+# Production features are independent of stamping: Kind Direct exercises
+# the same feature set as the publisher without embedding build metadata.
+bool_flag(
+    name = "release_features",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "release_features_enabled",
+    flag_values = {":release_features": "true"},
+    visibility = ["//visibility:public"],
+)
+
+# Image edges select a feature context independently of optimization and stamping.
+string_flag(
+    name = "rust_context",
+    build_setting_default = "workspace",
+    # Proc macros and build tools are shared across image contexts.
+    scope = "target",
+    values = [
+        "workspace",
+        "guest",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "guest_context",
+    flag_values = {":rust_context": "guest"},
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "workspace_test_features",
+    flag_values = {
+        ":kind_test_hooks": "false",
+        ":release_features": "false",
+        ":rust_context": "workspace",
+    },
     visibility = ["//visibility:public"],
 )
 

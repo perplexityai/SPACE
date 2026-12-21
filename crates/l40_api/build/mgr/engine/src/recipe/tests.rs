@@ -89,7 +89,7 @@ fn oci_python_smoke_recipe() -> TomlRecipe {
 }
 
 // rustfmt resolves out-of-line modules regardless of `cfg`, so it must not look for this file
-// in a checkout that lacks it; run-rust-checks.sh formats the file directly when present.
+// in a checkout that lacks it.
 
 #[test]
 fn build_from_defaults_to_template() {

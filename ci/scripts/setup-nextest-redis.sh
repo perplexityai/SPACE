@@ -48,9 +48,9 @@ fail_open() {
     exit 0
 }
 
-# The caller already runs a server for this nextest run, as GitHub CI's
-# unprivileged Rust job does (ci/scripts/ci-test-services.sh): there is no
-# Docker daemon to start one, and the caller removes it.
+# The caller already runs a server for this nextest run and names it in
+# SPACE_NEXTEST_REDIS_ADDRESS: there is no Docker daemon to start one, and the
+# caller removes it.
 if [ -n "${SPACE_NEXTEST_REDIS_ADDRESS:-}" ]; then
     if ! timeout 5 bash -c "exec 3<>/dev/tcp/${SPACE_NEXTEST_REDIS_ADDRESS%:*}/${SPACE_NEXTEST_REDIS_ADDRESS##*:}" 2>/dev/null; then
         fail_open "Redis at ${SPACE_NEXTEST_REDIS_ADDRESS} is not accepting connections"

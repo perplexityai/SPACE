@@ -54,6 +54,7 @@ space_rust_library(
         "//crates/l40_api/spaced/guest/file/watch:lib": "pplx_space_spaced_guest_file_watch",
         "//crates/l40_api/spaced/guest/rpc/status:lib": "pplx_space_spaced_guest_rpc_status",
     },
+    context_crate_features = {"//bazel/core:guest_context": ["telemetry"]},
     crate_features = [
         "datadog",
         "default",

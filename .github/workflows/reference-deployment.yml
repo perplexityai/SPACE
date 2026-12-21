@@ -32,7 +32,12 @@ on:
       # identity file they bake in.
       - infra/space/packer/**
       - infra/space/identity/**
-      # The tool installers both jobs run.
+      # The Bazel tests and the pinned tools the validate job runs.
+      - infra/space/aws/BUILD.bazel
+      - bazel/iac/**
+      - MODULE.bazel
+      - .github/actions/setup-buildbuddy/**
+      # The Terraform installer the apply jobs run.
       - ci/scripts/tfswitch-lite.sh
       - ci/scripts/ensure-uv.sh
       - .github/workflows/reference-deployment.yml
@@ -55,91 +60,45 @@ jobs:
     name: Validate reference roots
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_READ_ONLY: "1"
     steps:
       - name: Check out SPACE
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Terraform
-        # tfswitch-lite reads the version from the nearest .terraform-version.
-        working-directory: ${{ env.REFERENCE_DIR }}
+      - uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Every reference check runs as a Bazel test with tools pinned in
+      # //bazel/iac:
+      # - static: Terraform and Packer fmt, the add-on charts' helm lint, and
+      #   shellcheck on verify.sh;
+      # - functional (tagged functional_test): init and validate for each
+      #   root, the eks-cluster module's mocked `terraform test`, and packer
+      #   init and validate for the node AMI recipes with the pinned amazon
+      #   plugin. Nothing bakes in CI, so this is where a broken recipe shows
+      #   up before the next bake does.
+      # None needs AWS credentials. --test_tag_filters clears test:ci's
+      # -external filter.
+      - name: Check and validate with Bazel
         run: |
           set -euo pipefail
-          UV_BIN="$(bash "${GITHUB_WORKSPACE}/ci/scripts/ensure-uv.sh")" TFSWITCH_INSTALL_DIR="${RUNNER_TEMP}/bin" \
-            bash "${GITHUB_WORKSPACE}/ci/scripts/tfswitch-lite.sh"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-
-      - name: Check formatting
-        working-directory: ${{ env.REFERENCE_DIR }}
-        run: terraform fmt -check -recursive -diff
-
-      - name: Validate each root
-        working-directory: ${{ env.REFERENCE_DIR }}
-        run: |
-          set -euo pipefail
-          # The roots pin the same AWS provider; download it once.
-          export TF_PLUGIN_CACHE_DIR="${RUNNER_TEMP}/terraform-plugin-cache"
-          mkdir -p "${TF_PLUGIN_CACHE_DIR}"
-          for root in bootstrap cluster addons; do
-            echo "::group::${root}"
-            terraform -chdir="${root}" init -backend=false -input=false -lockfile=readonly
-            terraform -chdir="${root}" validate
-            echo "::endgroup::"
-          done
-
-      # Mocked providers, so no AWS credentials. The module has no lock file of
-      # its own (the roots that call it pin the providers).
-      - name: Test the eks-cluster module
-        working-directory: infra/space/aws/eks/modules/eks-cluster
-        run: |
-          set -euo pipefail
-          export TF_PLUGIN_CACHE_DIR="${RUNNER_TEMP}/terraform-plugin-cache"
-          terraform init -backend=false -input=false
-          terraform test
-
-      # The add-on charts render only at apply time otherwise. The password and
-      # image are stand-ins: both charts refuse to render without them.
-      - name: Lint the add-on charts
-        working-directory: ${{ env.REFERENCE_DIR }}/addons
-        run: |
-          set -euo pipefail
-          helm version --short
-          helm lint --strict charts/postgresql --set credentials.password=lint --set image=lint
-          helm lint --strict charts/valkey --set password=lint --set image=lint
-          shellcheck verify.sh
-
-      - name: Install Packer
-        env:
-          PACKER_VERSION: 1.15.3
-          # From https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_SHA256SUMS.
-          PACKER_SHA256: 9ed712c9a8f223c7985d7d21c6b65744bf1c66b8aca333232b96f5ae3fd9c90d
-        run: |
-          set -euo pipefail
-          zip="${RUNNER_TEMP}/packer.zip"
-          curl -fsSL -o "${zip}" "https://releases.hashicorp.com/packer/${PACKER_VERSION}/packer_${PACKER_VERSION}_linux_amd64.zip"
-          echo "${PACKER_SHA256}  ${zip}" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/bin"
-          unzip -o -q "${zip}" -d "${RUNNER_TEMP}/bin"
-          "${RUNNER_TEMP}/bin/packer" version
-
-      # Nothing bakes in CI, so this is where a broken recipe shows up before
-      # the next bake does. Validation needs no AWS credentials.
-      - name: Validate the node AMI recipes
-        working-directory: infra/space/packer/aws
-        env:
-          # packer init fetches the amazon plugin from GitHub's API, which rate
-          # limits anonymous calls.
-          PACKER_GITHUB_API_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          packer fmt -check -diff .
-          for recipe in space-worker.pkr.hcl space-builder.pkr.hcl; do
-            echo "::group::${recipe}"
-            packer init "${recipe}"
-            packer validate -var kubernetes_version=1.36 "${recipe}"
-            echo "::endgroup::"
-          done
+          # Weakened Safeguards Are Justified: bazel-rust-static-ci.yml enforces Clippy and rustfmt.
+          bazel test --config=ci \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --test_tag_filters= --test_output=errors \
+            //infra/space/aws:terraform_fmt_test \
+            //infra/space/aws:postgresql_chart_lint_test \
+            //infra/space/aws:valkey_chart_lint_test \
+            //infra/space/aws:addons_verify_shellcheck_test \
+            //infra/space/aws:reference_validate_test \
+            //infra/space/aws:eks_cluster_module_test \
+            //infra/space/packer:packer_fmt_test \
+            //infra/space/packer:packer_validate_test
 
   apply:
     name: Plan and apply the reference cluster

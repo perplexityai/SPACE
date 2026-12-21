@@ -8,8 +8,8 @@
 # again. A pass is recorded as a marker image in GHCR: one small file naming
 # the commit that passed, with that commit in its labels. Its tag is the first
 # 16 characters of the SHA-256 over the directory's files (each hashed with its
-# path and executable bit) and a format salt, as ci/scripts/ci-image.sh tags the
-# CI image. A run that finds the marker skips the ~30-minute rebuild and every
+# path and executable bit) and a format salt. A run that finds the marker
+# skips the ~30-minute rebuild and every
 # download it needs.
 #
 #   hash     print the input hash
@@ -431,8 +431,9 @@ run() {
         if [ -f "${artifact_dir}/vmlinux.bin" ] && [ -f "${artifact_dir}/config" ] &&
             (cd "${artifact_dir}" && sha256 --check --strict vmlinux.bin.sha256); then
             # The container builder keeps its images; the boot runs from Docker's.
+            # The default profile again: ARCH selects the emulator.
             attempt "$((BUILD_TIMEOUT_SECONDS / 2))" "${options}"$'\n'--load \
-                "${SCRIPT_DIR}/smoke-boot.sh" "${artifact_dir}/vmlinux.bin" "${kernel_version}" ||
+                env -u ARCH "${SCRIPT_DIR}/smoke-boot.sh" "${artifact_dir}/vmlinux.bin" "${kernel_version}" ||
                 status=$?
         else
             echo "ERROR: the build did not produce a verified vmlinux.bin and config" >&2

@@ -99,6 +99,15 @@ pkg_tar(
 # 3. util-linux (libblkid + libuuid) + btrfs-progs v7.3 (matches build-btrfs-progs.sh)
 # ---------------------------------------------------------------------------
 
+exports_files(
+    [
+        "BUILD.bazel",
+        "btrfs_progs.BUILD.bazel",
+        "util_linux.BUILD.bazel",
+    ],
+    visibility = ["//bazel/kind_node:__pkg__"],
+)
+
 alias(
     name = "btrfs",
     actual = "@btrfs_progs_src//:btrfs",

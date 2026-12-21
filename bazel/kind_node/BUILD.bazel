@@ -1,0 +1,223 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:oci.bzl", "space_oci_image_test")
+
+# @oci_kindest_node and //bazel/worker:btrfs are Linux x86_64-only.
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+_NODE = "//:infra/space/kind/node/"
+
+_UNITS = [
+    "space-cache.service",
+    "space-cgroup.service",
+    "space-kind-devices.service",
+    "space-kind-vsock-jails.service",
+    "space-layout.service",
+    "space-loop-nodes.service",
+]
+
+py_binary(
+    name = "configure",
+    srcs = ["configure.py"],
+    visibility = ["//visibility:private"],
+)
+
+# Preserve Kind's settings, including flags the entrypoint modifies at boot.
+run_binary(
+    name = "node_config",
+    srcs = ["@oci_kindest_node"],
+    outs = [
+        "config.toml",
+        "kubelet",
+    ],
+    args = [
+        "$(execpath @oci_kindest_node)",
+        "$(execpath config.toml)",
+        "$(execpath kubelet)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":configure",
+)
+
+pkg_tar(
+    name = "bootstrap",
+    files = {
+        "//bazel/worker:btrfs": "usr/local/sbin/btrfs",
+        "//bazel/worker:mkfs.btrfs": "usr/local/sbin/mkfs.btrfs",
+        _NODE + "space-kind-node.sh": "usr/local/lib/space/kind-node/space-kind-node.sh",
+    },
+    mode = "0755",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+pkg_tar(
+    name = "settings",
+    files = {
+        ":config.toml": "etc/containerd/config.toml",
+        ":kubelet": "etc/default/kubelet",
+        "//infra/space/identity:node-identities.sh": "usr/local/lib/space/kind-node/node-identities.sh",
+        "//scripts:lib/space-loop-devices.sh": "usr/local/lib/space/kind-node/space-loop-devices.sh",
+        _NODE + "containerd/space-runtime.toml": "etc/containerd/conf.d/space-runtime.toml",
+        _NODE + "kubelet/50-space.conf": "etc/kubernetes/kubelet.conf.d/50-space.conf",
+    } | {
+        _NODE + "systemd/" + unit: "etc/systemd/system/" + unit
+        for unit in _UNITS
+    },
+    mode = "0644",
+    symlinks = {
+        "etc/systemd/system/multi-user.target.wants/" + unit: "../" + unit
+        for unit in _UNITS
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+# Hash the Docker context first, then the Bazel recipes and pins in the
+# same order as kind-node-image.sh inputs. Only the former is staged by Docker.
+_KEY_ONLY_INPUTS = [
+    "//:MODULE.bazel",
+    "//bazel/kind_node:BUILD.bazel",
+    "//bazel/kind_node:configure.py",
+    "//bazel/kind_node:publish_metadata.py",
+    "//bazel/worker:BUILD.bazel",
+    "//bazel/worker:btrfs_progs.BUILD.bazel",
+    "//bazel/worker:util_linux.BUILD.bazel",
+]
+
+filegroup(
+    name = "key_only_inputs",
+    srcs = _KEY_ONLY_INPUTS,
+    visibility = ["//:__pkg__"],
+)
+
+_PUBLISHED_INPUTS = [
+    _NODE + "Dockerfile",
+    _NODE + "space-kind-node.sh",
+    _NODE + "containerd/space-runtime.toml",
+    _NODE + "kubelet/50-space.conf",
+] + [_NODE + "systemd/" + unit for unit in _UNITS] + [
+    "//infra/space/identity:node-identities.sh",
+    "//scripts:lib/space-loop-devices.sh",
+] + _KEY_ONLY_INPUTS
+
+py_binary(
+    name = "publish_metadata",
+    srcs = ["publish_metadata.py"],
+    visibility = ["//visibility:private"],
+)
+
+run_binary(
+    name = "published_identity",
+    srcs = _PUBLISHED_INPUTS,
+    outs = [
+        "labels.txt",
+        "published.tag.txt",
+    ],
+    args = [
+        "$(execpath labels.txt)",
+        "$(execpath published.tag.txt)",
+    ] + ["$(execpath %s)" % src for src in _PUBLISHED_INPUTS],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":publish_metadata",
+)
+
+oci_image(
+    name = "image",
+    base = "@oci_kindest_node",
+    labels = ":labels.txt",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":bootstrap",
+        ":settings",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Every explicit workspace source and each package defining image rules
+# must participate in the key. External archives are pinned by MODULE.bazel;
+# repository overlays are key-only inputs, not visible in deps(:image).
+_KEY_PACKAGES = [src.split(":")[0][2:] for src in _PUBLISHED_INPUTS if src.endswith(":BUILD.bazel")]
+
+genquery(
+    name = "unkeyed_image_deps",
+    expression = (
+        'let local = filter("^@{0,2}//", deps(//bazel/kind_node:image)) in ' +
+        '(kind("source file", $local) except set(%s)) union ' % " ".join(_PUBLISHED_INPUTS) +
+        '(kind("rule$", $local) except filter("^@{0,2}//(%s):", $local))' % "|".join(_KEY_PACKAGES)
+    ),
+    opts = ["--noimplicit_deps"],
+    scope = [":image"],
+)
+
+write_file(
+    name = "no_missing_inputs",
+    out = "no_missing_inputs.txt",
+    content = [],
+)
+
+diff_test(
+    name = "published_inputs_test",
+    failure_message = "Add missing image sources or rule packages' BUILD files to both publication input lists",
+    file1 = ":no_missing_inputs",
+    file2 = ":unkeyed_image_deps",
+)
+
+oci_push(
+    name = "push",
+    image = ":image",
+    remote_tags = ":published.tag.txt",
+    repository = "ghcr.io/perplexityai/space-kind-node",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//ci/scripts:__pkg__"],
+)
+
+space_oci_image_test(
+    name = "image_test",
+    size = "medium",
+    timeout = "moderate",
+    configs = ["image_test.yaml"],
+    image = ":image",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+alias(
+    name = "base",
+    actual = "@oci_kindest_node",
+    visibility = ["//visibility:public"],
+)
+
+# Give each Docker-save archive its own manifest-derived reference. Two
+# concurrent fixtures on one daemon must never load over each other's tags.
+py_binary(
+    name = "tags",
+    srcs = ["tags.py"],
+    visibility = ["//visibility:private"],
+)
+
+run_binary(
+    name = "node_tags",
+    srcs = [
+        ":base",
+        ":image",
+    ],
+    outs = [
+        "base.tag.txt",
+        "node.tag.txt",
+    ],
+    args = [
+        "$(execpath :base)",
+        "$(execpath base.tag.txt)",
+        "$(execpath :image)",
+        "$(execpath node.tag.txt)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":tags",
+    visibility = ["//visibility:public"],
+)

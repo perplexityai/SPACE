@@ -457,27 +457,10 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_check_kind_exclusions_test",
-    srcs = ["test_check_kind_exclusions.py"],
-    data = [
-        "//ci:kind-pull-paths.txt",
-        "//ci/scripts:check-kind-exclusions.py",
-        "//ci/scripts:run-rust-checks.sh",
-    ],
-)
-
-space_py_test(
     name = "test_check_postgres_partial_indexes_test",
     srcs = ["test_check_postgres_partial_indexes.py"],
     data = ["//scripts:check_postgres_partial_indexes.py"] + glob(["fixtures/postgres-partial-index/**"]),
     explicit_deps = ["@pip//pglast"],
-)
-
-space_py_test(
-    name = "test_check_test_durations_test",
-    srcs = ["test_check_test_durations.py"],
-    data = ["//ci/scripts:check-test-durations.py"],
-    deps = ["@pip//pytest"],
 )
 
 space_py_test(
@@ -950,12 +933,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_sccache_snapshot_test",
-    srcs = ["test_sccache_snapshot.py"],
-    data = ["//ci/scripts:sccache-snapshot.py"],
-)
-
-space_py_test(
     name = "test_space_cluster_smoke_test",
     srcs = ["test_space_cluster_smoke.py"],
     data = [
@@ -1046,4 +1023,10 @@ space_py_test(
         ":firewall_rules_postgres",
         "@pip//psycopg",
     ],
+)
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = ["lib/kind-typed-shard.sh"],
 )

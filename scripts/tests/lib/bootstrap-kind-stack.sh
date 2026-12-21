@@ -1450,12 +1450,24 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
         # to read, or it verifies one config and builds another.
         kind_prepare_host_mounts "$kind_stack_config"
         bootstrap_kind_stack__raise_host_limits
-        # The SPACE Kind node image the config names for sandbox workers and
-        # builders: local, else GHCR, else a local build. Tested like the
-        # create below, so the rendered config never leaks.
-        if ! bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure >/dev/null; then
+        local images node_ref node_id="" base_ref base_id
+        # Bazel loads both node images into Docker. Never substitute a pull
+        # or a local rebuild when the declared images are missing.
+        if [[ "${SPACE_KIND_PREBUILT_NODES:-}" == 1 ]]; then
+            if ! docker image inspect "${SPACE_KIND_NODE_IMAGE:?}" "${SPACE_KIND_BASE_NODE_IMAGE:?}" >/dev/null; then
+                rm -f "$kind_stack_config"
+                return 1
+            fi
+        elif ! images="$(bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure --bootstrap)"; then
             rm -f "$kind_stack_config"
             return 1
+        elif [[ "$images" == "bazel "* ]]; then
+            # A publication miss can replace both image references. Keep the
+            # same process-private file and the already checked mount paths.
+            read -r _ node_ref node_id base_ref base_id <<<"$images"
+            SPACE_KIND_NODE_IMAGE="$node_ref" SPACE_KIND_BASE_NODE_IMAGE="${base_ref:?}" \
+                kind_render_cluster_config \
+                "$REPO_ROOT/infra/space/kind/kind-cluster.yaml.tmpl" "$kind_stack_config"
         fi
         # The charts' images, pulled while the nodes are seeded and created.
         local kind_stack_pulls="" kind_stack_pull_pid=""
@@ -1481,6 +1493,11 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
             rm -f "$kind_stack_pulls"
         fi
         (( kind_stack_create_rc == 0 )) || return "$kind_stack_create_rc"
+        if [[ -n "${node_id:-}" ]]; then
+            SPACE_KIND_PREBUILT_NODES=1 SPACE_KIND_NODE_IMAGE_ID="$node_id" \
+                SPACE_KIND_BASE_NODE_IMAGE_ID="${base_id:?}" \
+                bash "$REPO_ROOT/infra/space/kind/scripts/check-kind-node-image.sh" "$KIND_CLUSTER" --fresh || return 1
+        fi
         if [[ "${1:-}" == --defer-chart-images ]]; then
             KIND_STACK_CHART_IMAGES_LOG="$(mktemp "${TMPDIR:-/tmp}/kind-chart-loads.XXXXXX")"
             bootstrap_kind_stack__load_mirrored_chart_images >"$KIND_STACK_CHART_IMAGES_LOG" 2>&1 &

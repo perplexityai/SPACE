@@ -49,8 +49,8 @@ test:ci --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway
 # stay close to what the tests need.
 test:ci --test_verbose_timeout_warnings
 
-# Rerun a failed test once, as the legacy Rust tests job does with nextest's
-# `--retries 1`. A test that passes on the rerun is reported FLAKY, not PASSED.
+# Rerun a failed test once, as the retired Cargo Rust tests job did with
+# nextest's `--retries 1`. A test that passes on the rerun is reported FLAKY, not PASSED.
 # The Kind lanes do not use `ci` and get no rerun. Targets known to need the
 # rerun are listed in `bazel/rust.bzl` (`_FLAKY_TESTS`).
 test:ci --flaky_test_attempts=2
@@ -73,7 +73,19 @@ build:clippy --output_groups=clippy_checks,-rustfmt_checks
 # go_binary x_defs (such as //shim:containerd-shim-space-v2's main.Version) and
 # OCI image metadata without busting normal or shadow CI caches.
 build:release --stamp
+build:release --//bazel/core:release_features=true
 build:release --workspace_status_command=bazel/workspace_status.sh
+
+# Optimized deployable artifacts matching the Cargo release profile that
+# `docker/Dockerfile.rust-build-common` builds service images with
+# (`[profile.release]` in Cargo.toml: opt-level 3, ThinLTO, stripped symbols).
+# Combine with `--config=release`. Kept separate so pull-request and
+# merge-queue runs of the artifact lane keep sharing fastbuild Rust actions
+# with the primary Bazel CI job; only main and manual dispatches pay for
+# ThinLTO links.
+build:release-opt --compilation_mode=opt
+build:release-opt --@rules_rust//rust/settings:lto=thin
+build:release-opt --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 
 # Optimized release-build lane matching `docker/Dockerfile.rust-build-kind`
 # (`ARG SPACE_CARGO_RELEASE_LTO=false`, stripped symbols). Keeps Rust service
@@ -81,12 +93,22 @@ build:release --workspace_status_command=bazel/workspace_status.sh
 # space-cluster-controller) and the Firecracker guest rootfs while avoiding
 # multi-minute ThinLTO link bottlenecks and redundant opt-mode Clippy/rustfmt
 # passes (already enforced by the primary Bazel CI job).
+build:kind-release --//bazel/core:release_features=true
 build:kind-release --compilation_mode=opt
 build:kind-release --@rules_rust//rust/settings:lto=off
 build:kind-release --@rules_rust//rust/settings:codegen_units=64
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=1
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
+
+# Dispatch-only release smoke: use opt defaults and ThinLTO instead of
+# kind-release's reduced optimization and parallel codegen settings.
+build:kind-release-thinlto --nostamp
+build:kind-release-thinlto --compilation_mode=opt
+build:kind-release-thinlto --@rules_rust//rust/settings:lto=thin
+build:kind-release-thinlto --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+build:kind-release-thinlto --output_groups=-clippy_checks,-rustfmt_checks
+test:kind-release-thinlto --strategy=TestRunner=local
 
 # Bazel-native Kind systemtest lanes: build optimized OCI service images and
 # Rust artifacts on RBE, then run the `rules_systemtest` Kind fixture + smoke
@@ -107,9 +129,10 @@ build:kind-direct --config=kind
 
 # Kind test-hooks lane: enables workspace `test-hooks` features in Kind Rust
 # binaries and labels OCI service images with `kind-rust-build=test-hooks`
-# (matching `kind-ci.yml` and `kind-firewall-rules-ci.yml`) without altering
+# (used by the Bazel Kind workflows) without altering
 # default `--config=release` or `--config=kind` builds.
 build:kind-test-hooks --config=kind
+build:kind-test-hooks --//bazel/core:release_features=false
 build:kind-test-hooks --//bazel/core:kind_test_hooks=true
 
 # Local (non-sandboxed) privileged Rust test suites matching

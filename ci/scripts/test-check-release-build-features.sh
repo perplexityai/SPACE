@@ -270,4 +270,18 @@ elif ! grep -qF 'could not resolve the selection' "${tmp_dir}/sort.log"; then
     fail "failing-sort-fails: failed without naming the error" "${tmp_dir}/sort.log"
 fi
 
+# Exercise the policy parser without modifying the checked-in policy. Use a
+# disjoint prefix so a broken global ban cannot hide behind the workspace rule.
+cp "${check}" "${tmp_dir}/check.sh"
+check="${tmp_dir}/check.sh"
+policy="${tmp_dir}/release-feature-policy.txt"
+leak='FROM rust AS build-support
+RUN cargo build --locked --release -p support'
+printf 'workspace-prefix fixture-\nall test-support\n' >"${policy}"
+expect fail policy-lf "${leak}" 'base feature "test-support"'
+printf 'workspace-prefix fixture-\r\nall test-support\r\n' >"${policy}"
+expect fail policy-crlf "${leak}" 'base feature "test-support"'
+printf 'workspace-prefix fixture-\n' >"${policy}"
+expect fail policy-no-bans "${clean}" 'release feature policy has no global bans'
+
 exit "${status}"

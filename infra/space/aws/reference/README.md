@@ -592,10 +592,12 @@ and request an increase if needed.
 
 - **Pull requests** touching this directory, the `eks-cluster` module, the
   `modules/space` templates the cluster root renders, or the node AMI recipes
-  get `fmt` and `validate` on all three roots, `helm lint` on the add-on
-  charts, `shellcheck` on `verify.sh`, and `packer fmt` and `packer validate`
-  on both recipes, with no AWS credentials. A plan executes provider code, and a pull
-  request can come from a fork.
+  get `fmt` and `validate` on all three roots, the `eks-cluster` module's
+  mocked `terraform test`, `helm lint` on the add-on charts, `shellcheck` on
+  `verify.sh`, and `packer fmt` and `packer validate` on both recipes, with
+  no AWS credentials. They are Bazel tests in `//infra/space/aws` and
+  `//infra/space/packer`, with the tools pinned in `//bazel/iac`. A plan
+  executes provider code, and a pull request can come from a fork.
 - **The schedule** plans the cluster root and applies whatever the plan
   contains. A run with nothing to change applies nothing.
 - **After an apply, or a plan with nothing to change**, the job waits up to

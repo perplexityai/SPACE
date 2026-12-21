@@ -34,6 +34,7 @@ bazel_dep(name = "gazelle_ts", version = "0.6.5", dev_dependency = True)
 bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
 bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
+bazel_dep(name = "patchelf", version = "0.19.1", dev_dependency = True)
 bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
 bazel_dep(name = "protobuf", version = "37.0")
@@ -190,6 +191,145 @@ http_file(
     urls = ["https://github.com/evilmartians/lefthook/releases/download/v2.3.2/lefthook_2.3.2_MacOS_x86_64"],
 )
 
+# Pinned infrastructure tools for //infra/space/aws and //infra/space/packer
+# checks (//bazel/iac). Terraform matches infra/space/aws/*/.terraform-version;
+# Packer matches reference-deployment.yml. Checksums are from each release's
+# SHA256SUMS file (ShellCheck: its GitHub release asset digests), for Linux
+# and macOS on x86_64 and arm64.
+http_archive(
+    name = "terraform_1_14_9_linux_x86_64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "2e5cffc20a0b48a67a76268723bd5a10b8666f69b2aa4f04906e206726bedd63",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_linux_aarch64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "863002085b886453795d9ff4b8989b8468784478150b70ba8a1df3e3ad66da99",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_darwin_x86_64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "c15326e1af102d2767d40208a0157d1402057f80192991f56803b66457304cf3",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "terraform_1_14_9_darwin_arm64",
+    build_file_content = 'exports_files(["terraform"])\n',
+    dev_dependency = True,
+    sha256 = "5bc0b11b7a63c8984a41d82523356df46f7833c2e9651a39a7f8919422de5cde",
+    urls = ["https://releases.hashicorp.com/terraform/1.14.9/terraform_1.14.9_darwin_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_linux_x86_64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "9ed712c9a8f223c7985d7d21c6b65744bf1c66b8aca333232b96f5ae3fd9c90d",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_linux_aarch64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "ebf06f8f30a7e3bc69fa33ac8a5dfffefd70187df4541cccc6ef3f325b8ae4f1",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_darwin_x86_64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "7718bee4a580d7c486263f10a28d00db7e8c600af08102ae118592ee30a50892",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_1_15_3_darwin_arm64",
+    build_file_content = 'exports_files(["packer"])\n',
+    dev_dependency = True,
+    sha256 = "cca1601f2d187b084aa875183ae70e85521df0475fc0f61a7380e46df8980289",
+    urls = ["https://releases.hashicorp.com/packer/1.15.3/packer_1.15.3_darwin_arm64.zip"],
+)
+
+# The amazon plugin both node AMI recipes require (version = "= 1.8.2"). The
+# packer validate test installs it from here, so packer init downloads nothing.
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_linux_x86_64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_amd64"])\n',
+    dev_dependency = True,
+    sha256 = "1b0f7af5fec3cfdb843c3dcf2fb9ab70bc634e6e27670893890af42b4a73e8bd",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_linux_aarch64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_linux_arm64"])\n',
+    dev_dependency = True,
+    sha256 = "2887caaabb783ae4e98a6266e34ad7af700924ee9cad9e49b316f85a3fa388f6",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_linux_arm64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_darwin_x86_64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_amd64"])\n',
+    dev_dependency = True,
+    sha256 = "92d6ca4c8e60eab97b514a1d96a7531e52ad5be7cbd295c301efe621aba032e1",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_amd64.zip"],
+)
+
+http_archive(
+    name = "packer_plugin_amazon_1_8_2_darwin_arm64",
+    build_file_content = 'exports_files(["packer-plugin-amazon_v1.8.2_x5.0_darwin_arm64"])\n',
+    dev_dependency = True,
+    sha256 = "f0bfdedf37d840d82f2a9a75445d2878ee6561d5fa2158a4def1d2970d088f34",
+    urls = ["https://releases.hashicorp.com/packer-plugin-amazon/1.8.2/packer-plugin-amazon_1.8.2_darwin_arm64.zip"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_linux_x86_64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_linux_aarch64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.aarch64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_darwin_x86_64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "c2c15e08df0e8fbc374c335b230a7ee958c313fa5714817a59aa59f1aa594f51",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.x86_64.tar.gz"],
+)
+
+http_archive(
+    name = "shellcheck_0_11_0_darwin_arm64",
+    build_file_content = 'exports_files(["shellcheck"])\n',
+    dev_dependency = True,
+    sha256 = "339b930feb1ea764467013cc1f72d09cd6b869ebf1013296ba9055ab2ffbd26f",
+    strip_prefix = "shellcheck-v0.11.0",
+    urls = ["https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.darwin.aarch64.tar.gz"],
+)
+
 # Pinned squawk v2.69.0 binary for Postgres migration linting (matches
 # SQUAWK_CLI_PACKAGE=squawk-cli==2.69.0 in scripts/check-postgres-migrations-squawk.sh).
 http_file(
@@ -294,6 +434,13 @@ oci.pull(
     digest = "sha256:f3034a6ec3c1205360777c4aae76234998866ad18806ae62b63a3f84ccad782b",
     image = "docker.io/library/debian",
 )
+
+# kindest/node:v1.34.0 linux/amd64 manifest (see ci/mirrored-images.txt).
+oci.pull(
+    name = "oci_kindest_node",
+    digest = "sha256:ede5bb6984830375d264e41b7169d03643f586d3e35316bf5229eaeb12bb18e0",
+    image = "docker.io/kindest/node",
+)
 oci.pull(
     name = "oci_node_22_bookworm_slim",
     digest = "sha256:25330af3531fb5e23318554a0aa911125b6e91b1b777edf7655501d207c067a2",
@@ -312,6 +459,7 @@ oci.pull(
 use_repo(
     oci,
     "oci_debian_bookworm_slim",
+    "oci_kindest_node",
     "oci_node_22_bookworm_slim",
     "oci_python_3_14_slim",
     "oci_ubuntu_24_04",
@@ -549,6 +697,9 @@ include("//bazel:crates.MODULE.bazel")
 
 dev_test_rules = use_extension("//bazel:dev_test_rules.bzl", "dev_test_rules")
 use_repo(dev_test_rules, "space_dev_test_rules")
+
+bazel_files = use_extension("//bazel:bazel_files_repo.bzl", "bazel_files", dev_dependency = True)
+use_repo(bazel_files, "space_bazel_files")
 
 go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk", dev_dependency = True)
 go_sdk.download(version = "1.26.0")
@@ -878,3 +1029,99 @@ http_archive(
     strip_prefix = "util-linux-2.40.4",
     urls = ["https://www.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
 )
+
+# Firecracker guest kernel (Linux 6.1.155) source tarball and Firecracker v1.15
+# base configs, matching templates/firecracker/kernel/build.sh. Pinned as single
+# http_file blobs so Bazel/REAPI caches one archive instead of ~80k source files.
+http_file(
+    name = "guest_kernel_source",
+    dev_dependency = True,
+    downloaded_file_path = "linux-6.1.155.tar.gz",
+    sha256 = "ceb46180eff2f733b8e95ac641d3640fca6473cb72dc48064a6fd39d16e696cf",
+    urls = ["https://github.com/amazonlinux/linux/archive/069c93d2b7bddda87c472453c38c450faf86f999.tar.gz"],
+)
+
+http_file(
+    name = "guest_kernel_base_config_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "vmlinux-6.1.155-x86_64.config",
+    sha256 = "024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3",
+    urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config"],
+)
+
+http_file(
+    name = "guest_kernel_base_config_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "vmlinux-6.1.155-aarch64.config",
+    sha256 = "3bf796f6dd0d2449d596d688ea5be1a0996e3ed3f404f0cc1116d3a8fa1bc3a2",
+    urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155.config"],
+)
+
+# Hermetic Firecracker guest kernel build toolchain and QEMU boot-smoke runtime
+# (Ubuntu 22.04 jammy, glibc 2.35, matching the RBE executor image so extracted
+# binaries execute natively on RBE and newer Linux hosts without Docker).
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = [
+        "main",
+        "universe",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+)
+apt.install(
+    dependency_set = "guest_kernel_toolchain_apt",
+    packages = [
+        "bash",
+        "bc",
+        "binutils",
+        "binutils-aarch64-linux-gnu",
+        "bison",
+        "coreutils",
+        "diffutils",
+        "dwarves",
+        "findutils",
+        "flex",
+        "gcc",
+        "gcc-aarch64-linux-gnu",
+        "grep",
+        "gzip",
+        "libc6-dev",
+        "libelf-dev",
+        "libssl-dev",
+        "m4",
+        "make",
+        "mawk",
+        "openssl",
+        "perl",
+        "pkg-config",
+        "python3",
+        "sed",
+        "tar",
+        "xz-utils",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+apt.install(
+    dependency_set = "guest_kernel_qemu_apt",
+    packages = [
+        "qemu-system-arm",
+        "qemu-system-x86",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(apt, "guest_kernel_qemu_apt", "guest_kernel_toolchain_apt")

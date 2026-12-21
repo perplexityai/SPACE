@@ -84,5 +84,5 @@ for image in \
 done
 ```
 
-No CI job runs the variant: it would repeat the whole Rust test job. Run it by
-hand when changing a variant or the code paths it covers.
+No CI job runs the variant: it would repeat every Postgres-backed Bazel suite.
+Run it by hand when changing a variant or the code paths it covers.

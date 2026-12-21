@@ -7,6 +7,7 @@ space_rust_binary(
         "//crates/l40_api/spaced/guest/server:lib": "pplx_space_spaced_guest_server",
         "//crates/l40_api/spaced/guest/update:lib": "pplx_space_spaced_guest_update",
     },
+    context_crate_features = {"//bazel/core:guest_context": ["default"]},
     crate_features = [
         "datadog",
         "datadog-otel",

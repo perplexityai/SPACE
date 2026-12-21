@@ -7,8 +7,8 @@
 //! The three tests that sweep every row state take it as a case. The two
 //! writer sweeps also take `in_transaction`, the lifecycle sweep the cleanup
 //! shape and the from-set sweep the receipt. nextest runs the cases in
-//! parallel: as single tests they took 9-25 s each in CI, past the 2 s test
-//! budget (ci/test-duration-budget.toml).
+//! parallel: as single tests they took 9-25 s each in CI, past the former 2 s
+//! per-test budget.
 
 use super::state_write_fixtures::{assert_diff, assert_unchanged, snapshot, test_start};
 use super::update_state_matrix::{

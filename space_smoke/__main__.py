@@ -1057,11 +1057,10 @@ def _apply_browser(
     """Hold back the scenarios that drive a browser this run cannot launch.
 
     SPACE_SMOKE_BROWSER_SCENARIOS=withhold has already left them out, before
-    the shard partition, as Kind CI does unless Pull CI selected them
-    (ci/kind-console-paths.txt). Otherwise each browser they declare is probed
+    the shard partition, as Kind CI does. Otherwise each browser is probed
     once. Unset or `run`, a scenario whose browser cannot launch, or whose
     Playwright is not installed, is skipped, visibly, with the reason: a skip
-    is not a pass. `require`, as CI sets when it selected them, relies on
+    is not a pass. `require` relies on
     them to run; a browser that cannot launch is then an error, never a
     skip, like a mode the bench does not run. Returns the scenarios to run
     and that error.

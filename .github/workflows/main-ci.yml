@@ -17,78 +17,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The only job that writes the CI image. Pull requests, the merge queue, and
-  # the other main jobs read it; each builds it locally until this job has
-  # published a new tag. It is not required by space-ci: a failed publish
-  # leaves every check correct, only slower.
-  ci_image:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Publish the CI image
+  # Registry writes happen only on main. Readers can use the
+  # upstream images or build the node locally, so this is not a space-ci gate.
+  infra_images:
+    if: github.repository == 'perplexityai/SPACE' && github.ref == 'refs/heads/main'
+    name: Publish CI mirror and Kind node images
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Reserve both publish budgets even if checkout, setup and analysis
+    # take their full time, with five minutes for runner overhead.
+    timeout-minutes: 75
     permissions:
       contents: read
       packages: write
     steps:
       - name: Check out SPACE
+        timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Publish the CI image if its tag is new
+      - name: Set up Bazel
+        timeout-minutes: 5
+        uses: ./.github/actions/setup-buildbuddy
+        with:
+          repo-cache: "false"
+
+      # Prepare the runfiles and launcher once without registry credentials.
+      - name: Prepare the infrastructure image publisher
+        id: launcher
+        timeout-minutes: 10
+        run: >-
+          bazel run --output_groups=-clippy_checks,-rustfmt_checks
+          --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
+
+      - name: Copy missing digests to the CI mirror
+        timeout-minutes: 20
         env:
           GHCR_TOKEN: ${{ github.token }}
-        run: bash ci/scripts/ci-image.sh publish
+        run: '"$RUNNER_TEMP/infra-images" publish-mirror'
 
-  # The only job that writes the SPACE Kind node image,
-  # ghcr.io/perplexityai/space-kind-node. Its tag is content-addressed, so this
-  # publishes once per change to the image's inputs. Kind CI jobs and developer
-  # bring-ups pull the tag and build it locally until it exists, so space-ci
-  # does not require this job.
-  kind_node_image:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Publish the Kind node image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      # Build without write credentials, even if the independent mirror failed.
+      - name: Prepare the Kind node OCI publisher
+        id: node
+        if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
+        timeout-minutes: 15
+        run: >-
+          bazel run --output_groups=-clippy_checks,-rustfmt_checks
+          --script_path="$RUNNER_TEMP/kind-node-push" //bazel/kind_node:push
 
       - name: Publish the Kind node image if its tag is new
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        timeout-minutes: 15
         env:
           GHCR_TOKEN: ${{ github.token }}
-          # Take the kindest/node base from the third-party image mirror.
-          SPACE_CI_IMAGE_MIRROR: ghcr
-        run: bash infra/space/kind/scripts/kind-node-image.sh publish
-
-  # The only job that writes the third-party image mirror,
-  # ghcr.io/perplexityai/space-ci-mirror. It copies each digest in
-  # ci/mirrored-images.txt that the mirror lacks. Jobs fall back to the source
-  # until it has, so space-ci does not require this job, and the next main push
-  # retries a failed copy.
-  mirror_images:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Mirror third-party CI images
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Copy every image the mirror lacks
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: bash ci/scripts/mirror-images.sh publish
+        run: '"$RUNNER_TEMP/infra-images" publish-node "$RUNNER_TEMP/kind-node-push"'
 
   bazel_rust_static:
     if: github.repository == 'perplexityai/SPACE'
@@ -130,280 +112,130 @@ jobs:
   artifacts:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/artifact-ci.yml
-    # Reads the third-party image mirror, writes the bundle builds' layer cache
-    # (ghcr.io/perplexityai/space-bundle-cache), and the bundle build exchanges
-    # this job's OIDC token for the image push role.
+    # Refresh the layer cache without publishing images.
     permissions:
       contents: read
       packages: write
+
+  main-artifacts:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-main-artifacts-ci.yml
+    permissions:
+      contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+
+  # Publishes the images main-artifacts verified to the private ECR
+  # repositories in the OSS account (`space/<feature>`), tagged with the
+  # commit. Main pushes only: pull requests, the merge queue and dispatches
+  # never reach this job, and the push role trusts only `main` (so no
+  # `environment`, which would change the OIDC subject). Commit tags are
+  # immutable: crane leaves a tag that already names this digest alone and
+  # the registry rejects one that names another.
+  publish-images:
+    name: Publish Main CI images
+    needs: main-artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && vars.SPACE_ECR_PUSH_ROLE_ARN != ''
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 45
+    permissions:
+      contents: read
       id-token: write
-    with:
-      publish: true
-
-  # The hash of the guest kernel inputs, for guest_kernel's concurrency group:
-  # hashFiles() is not available in jobs.<id>.concurrency.
-  guest_kernel_inputs:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Hash guest kernel inputs
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      hash: ${{ steps.hash.outputs.hash }}
+    env:
+      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BAZEL_RELEASE_CONFIGS: ${{ needs.main-artifacts.outputs.release_configs }}
     steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Hash the guest kernel inputs
-        id: hash
-        run: |
-          hash="$(bash templates/firecracker/kernel/ci.sh hash)"
-          echo "hash=${hash}" >> "${GITHUB_OUTPUT}"
-
-  # Every kernel input is pinned in templates/firecracker/kernel, so a build
-  # that passed for one hash of it passes again. The script records each
-  # passing hash as a GHCR marker; main commits that change none of it skip the
-  # ~30-minute rebuild and its dependence on snapshot.ubuntu.com. A failing
-  # change never records a marker, so it fails every main run until fixed. A
-  # missing marker costs one rebuild, whose base, toolchain and BuildKit image
-  # come from GHCR (the script's registry cache and the image mirror). When
-  # GHCR is unreachable the rebuild loses those too and takes them from Docker
-  # Hub and snapshot.ubuntu.com, as every rebuild did before.
-  #
-  # Runs for the same inputs queue instead of overlapping, so the later ones
-  # find the earlier one's marker. queue: max keeps every pending run; the
-  # default would cancel all but the newest, and space-ci fails a cancelled
-  # job.
-  guest_kernel:
-    if: github.repository == 'perplexityai/SPACE'
-    name: Build and QEMU-smoke guest kernel
-    needs: guest_kernel_inputs
-    runs-on: ubuntu-24.04
-    # A marker hit takes a minute and a cold build about 30. The worst case
-    # with Docker Hub and snapshot.ubuntu.com working, GHCR answering manifests
-    # but stalling every download, costs about 156 minutes: each deadline in
-    # ci.sh runs out once, then the kernel and smoke images build cold. The
-    # budget is itemized in templates/firecracker/kernel/ci.sh.
-    timeout-minutes: 180
-    concurrency:
-      group: guest-kernel-${{ needs.guest_kernel_inputs.outputs.hash }}
-      cancel-in-progress: false
-      queue: max
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-buildbuddy
         with:
-          persist-credentials: false
-
-      - name: Build and smoke-boot the guest kernel unless these inputs passed
+          repo-cache: "false"
+      # Prepare scripts before exchanging credentials. OIDC permission is
+      # job-wide; the generated scripts run after role assumption.
+      - name: Build the push scripts
+        shell: bash
         env:
-          GHCR_TOKEN: ${{ github.token }}
-          # Take the Ubuntu base from the third-party image mirror.
-          SPACE_CI_IMAGE_MIRROR: ghcr
-        run: bash templates/firecracker/kernel/ci.sh publish
+          # This job has no BuildBuddy writer key; main-artifacts already
+          # built and uploaded these outputs, so read them from the cache.
+          BB_READ_ONLY: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/push"
+          read -ra RELEASE_FLAGS <<<"${BAZEL_RELEASE_CONFIGS}"
+          [[ -n "${BAZEL_RELEASE_CONFIGS}" ]]
+          mapfile -t targets < <(bazel query --output=label 'filter("^//docker:push_", //docker:all)')
+          (( ${#targets[@]} > 0 ))
+          for target in "${targets[@]}"; do
+            bazel run --config=ci "${RELEASE_FLAGS[@]}" \
+              --output_groups=-clippy_checks,-rustfmt_checks \
+              --script_path="${RUNNER_TEMP}/push/${target#//docker:push_}" "${target}"
+          done
+      - name: Assume the ECR push role
+        uses: ./.github/actions/assume-aws-role
+        with:
+          role-arn: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN }}
+          session-name: space-bazel-image-push-${{ github.run_id }}
+          duration-seconds: "3600"
+      - name: Push the images
+        shell: bash
+        env:
+          ROLE_ARN: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN }}
+          REGION: ${{ vars.SPACE_ECR_REGION || 'us-east-1' }}
+        run: |
+          set -euo pipefail
+          registry="$(cut -d: -f5 <<<"${ROLE_ARN}").dkr.ecr.${REGION}.amazonaws.com"
+          # crane reads registry credentials from $DOCKER_CONFIG/config.json;
+          # keep the token in a job-scoped file without the Docker CLI.
+          token="$(aws ecr get-login-password --region "${REGION}")"
+          echo "::add-mask::${token}"
+          auth="$(printf 'AWS:%s' "${token}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          export DOCKER_CONFIG="${RUNNER_TEMP}/docker-config"
+          install -d -m 700 "${DOCKER_CONFIG}"
+          (
+            umask 077
+            printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${registry}" "${auth}" >"${DOCKER_CONFIG}/config.json"
+          )
+          for script in "${RUNNER_TEMP}"/push/*; do
+            feature="$(basename "${script}")"
+            "${script}" --repository "${registry}/space/${feature}" --tag "${GITHUB_SHA}"
+          done
 
-  # Runs after guest_kernel publishes any new GHCR pass marker so a kernel
-  # change does not trigger two parallel ~30-minute cold builds while still
-  # verifying Bazel input-hash parity, unit tests, and warming BuildBuddy cache.
+  # Builds the Firecracker guest kernel (x86_64 and aarch64) and runs hermetic
+  # QEMU TCG boot smoke tests on RBE alongside the shell unit tests.
   bazel_guest_kernel:
-    needs: guest_kernel
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-guest-kernel-ci.yml
+    permissions:
+      contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+
+  bazel_kind_matrix:
+    if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-kind-matrix-ci.yml
+    with:
+      run_kind_smoke: true
     permissions:
       contents: read
       packages: read
     secrets:
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
-  kind_smoke:
+  bazel_kind_direct:
     if: github.repository == 'perplexityai/SPACE'
+    uses: ./.github/workflows/bazel-kind-direct-ci.yml
     permissions:
-      actions: read
-      contents: read
-      packages: write
-    uses: ./.github/workflows/kind-ci.yml
-    with:
-      smoke_tiers: routine,main
-
-  # The only job that writes the Kind runtime images' and the seed builder's
-  # tags in ghcr.io/perplexityai/space-kind-build-cache, which every Kind
-  # shard's bring-up imports (infra/space/kind/scripts/runtime-image-cache.sh).
-  # It exports only after every shard of this commit passed, so a layer
-  # that broke the smoke is not published. It rebuilds a changed stage from
-  # upstream at its own time, though: a layer broken then stays in use until
-  # SPACE_KIND_LAYER_CACHE_EPOCH (infra/space/kind/lib/build-cache.sh) is
-  # bumped. Runs of successive commits are not ordered, so an older one that
-  # finishes last can put its layers back until the next push exports again.
-  # Kind CI builds whatever its tags lack cold, so space-ci does not require
-  # this job, and a failed export leaves the previous layers.
-  kind_runtime_image_cache:
-    if: github.repository == 'perplexityai/SPACE' && needs.kind_smoke.result == 'success'
-    name: Export the Kind runtime image cache
-    needs: kind_smoke
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    continue-on-error: true
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # As in kind-ci.yml: the default Docker build driver exports a registry
-      # cache only with the containerd image store.
-      - name: Enable the containerd image store for cache export
-        run: |
-          set -euo pipefail
-          sudo install -d -m 0755 /etc/docker
-          if [[ -s /etc/docker/daemon.json ]]; then
-            sudo jq '.features["containerd-snapshotter"] = true' /etc/docker/daemon.json \
-              | sudo tee /etc/docker/daemon.json.new >/dev/null
-            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-          else
-            echo '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json >/dev/null
-          fi
-          sudo systemctl restart docker
-          if ! docker info --format '{{json .DriverStatus}}' | grep -q 'io.containerd.snapshotter'; then
-            echo "::error::The containerd image store did not activate; BuildKit cache export requires it"
-            exit 1
-          fi
-
-      # Reads the third-party image mirror and writes the cache.
-      - name: Log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-
-      - name: Export the runtime images' and the seed builder's cached stages
-        env:
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
-          SPACE_KIND_BUILD_CACHE_WRITE: '1'
-        run: bash infra/space/kind/scripts/runtime-image-cache.sh publish
-
-  # kind_rust_state saves each Kind Rust build state under a new key, and
-  # restores take only the newest state of a build's inputs. The Cargo
-  # registry that bazel_rust_static's Cargo graph checks restore is saved
-  # under a new key when its inputs change or a copy was incomplete; see
-  # ci/scripts/package-cache.py. Delete the older ones so they do not fill
-  # the repository's cache quota; copies of families nothing saves any more
-  # (the legacy compiler caches, Go modules, uv, npm) are kept per the same
-  # rules until GitHub evicts them unused. It is not required by space-ci: a
-  # failed deletion leaves every check correct, and the next main run retries
-  # it.
-  # The incremental build state that pull requests' Kind producers restore
-  # (kind-ci.yml's rust_artifacts): a cold incremental build of this commit,
-  # beside the Kind shards and off their critical path. Building it cold keeps
-  # a saved state from inheriting a stale output of an earlier build. It does
-  # not catch a build input Cargo does not track: a pull request that restores
-  # a state reuses main's compiled crate for it, and main's Docker-mode producer
-  # is the first clean build after merge. Each run saves under a key of its own
-  # (infra/space/kind/scripts/rust-state-cache.sh key), and rust_cache_cleanup
-  # keeps the newest state for each of the last few build inputs. space-ci does
-  # not require it: without a saved state, pull requests build in Docker mode.
-  # Setting the repository variable SPACE_KIND_RUST_STATE to `off` skips it.
-  kind_rust_state:
-    if: github.repository == 'perplexityai/SPACE' && vars.SPACE_KIND_RUST_STATE != 'off'
-    name: Save the Kind Rust build state
-    runs-on: ubuntu-24.04-16core
-    timeout-minutes: 45
-    permissions:
-      # actions: write for the prune after the save.
-      actions: write
       contents: read
       packages: read
-    # The state keeps rustc's incremental data. The key and the build both
-    # read this, here and in kind-ci.yml's rust_artifacts, so they cannot
-    # disagree; rust-state-cache.sh key refuses anything but 0 or 1.
-    env:
-      SPACE_KIND_RUST_INCREMENTAL_CODEGEN: "1"
-    steps:
-      - name: Check out SPACE
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
-      - name: Enable the containerd image store for the builder image cache
-        run: |
-          set -euo pipefail
-          sudo install -d -m 0755 /etc/docker
-          if [[ -s /etc/docker/daemon.json ]]; then
-            sudo jq '.features["containerd-snapshotter"] = true' /etc/docker/daemon.json \
-              | sudo tee /etc/docker/daemon.json.new >/dev/null
-            sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
-          else
-            echo '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json >/dev/null
-          fi
-          sudo systemctl restart docker
-          if ! docker info --format '{{json .DriverStatus}}' | grep -q 'io.containerd.snapshotter'; then
-            echo "::error::The containerd image store did not activate; the builder image's cache import requires it"
-            exit 1
-          fi
-
-      - name: Expose the existing Actions cache for read-only imports
-        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
-
-      - name: Log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: |
-          if ! printf '%s' "$GHCR_TOKEN" |
-            timeout --kill-after=10 60 docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin; then
-            echo "::warning::Could not log in to GHCR; its reads fall back to their sources"
-          fi
-
-      - name: Name the Kind Rust build state
-        id: state-key
-        run: bash infra/space/kind/scripts/rust-state-cache.sh key
-
-      - name: Build the Rust artifacts cold in incremental mode
-        id: build
-        timeout-minutes: 30
-        env:
-          SPACE_CI_IMAGE_MIRROR: ghcr
-          SPACE_KIND_RUST_ARTIFACTS: incremental
-          SPACE_KIND_BUILD_CACHE_REPOSITORY: ghcr.io/perplexityai/space-kind-build-cache
-          SPACE_KIND_RUST_TARGET_DIR: ${{ runner.temp }}/kind-rust-state/target
-          SPACE_KIND_RUST_SRC_DIR: ${{ runner.temp }}/kind-rust-state/src
-          SPACE_KIND_CARGO_HOME: ${{ runner.temp }}/kind-rust-state/cargo-home
-        run: bash infra/space/kind/scripts/build-rust-artifacts.sh
-
-      # Only a complete build is packed and saved, so no state is partial.
-      - name: Pack the Kind Rust build state for upload
-        id: pack
-        if: steps.build.outcome == 'success'
-        run: >-
-          bash infra/space/kind/scripts/rust-state-cache.sh pack
-          "${RUNNER_TEMP}/kind-rust-state" "${RUNNER_TEMP}/kind-rust-state-parts"
-
-      - name: Save the Kind Rust build state
-        id: save
-        if: steps.pack.outcome == 'success'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/kind-rust-state-parts
-          key: ${{ steps.state-key.outputs.key }}
-
-      # rust_cache_cleanup runs before this job saves, so without this the
-      # state this save replaces, several gigabytes, stays until the next
-      # push. The prune keeps the newest state of the newest build inputs.
-      - name: Delete the Kind Rust build states this one supersedes
-        if: steps.save.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 ci/scripts/sccache-snapshot.py prune --repository "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}"
-
+  # Prune superseded Cargo registry entries after the static checks save them.
   rust_cache_cleanup:
     if: ${{ !cancelled() && github.repository == 'perplexityai/SPACE' }}
-    name: Delete superseded Rust and package caches
+    name: Delete superseded package caches
     # After the Cargo registry's only writer, so it prunes what that saved.
     needs:
       - bazel_rust_static
@@ -417,11 +249,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Delete superseded Rust compiler caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 ci/scripts/sccache-snapshot.py prune --repository "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}"
 
       # It keeps the copies for main's newest inputs, not this run's: main runs
       # of several commits overlap and save out of order, and an older
@@ -445,9 +272,11 @@ jobs:
       - bazel_dependency_vetting
       - bazel_gateway_traffic
       - artifacts
-      - guest_kernel
+      - main-artifacts
+      - publish-images
       - bazel_guest_kernel
-      - kind_smoke
+      - bazel_kind_matrix
+      - bazel_kind_direct
     steps:
       - name: Require every applicable main check
         env:
@@ -457,9 +286,12 @@ jobs:
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
           ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
-          GUEST_KERNEL_RESULT: ${{ needs.guest_kernel.result }}
+          VERIFIED_RESULT: ${{ needs.main-artifacts.result }}
+          PUBLISH_RESULT: ${{ needs.publish-images.result }}
+          PUBLISH_ENABLED: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN != '' }}
           BAZEL_GUEST_KERNEL_RESULT: ${{ needs.bazel_guest_kernel.result }}
-          KIND_SMOKE_RESULT: ${{ needs.kind_smoke.result }}
+          KIND_DIRECT_RESULT: ${{ needs.bazel_kind_direct.result }}
+          KIND_MATRIX_RESULT: ${{ needs.bazel_kind_matrix.result }}
         run: |
           set -euo pipefail
           for result in \
@@ -469,11 +301,17 @@ jobs:
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
             "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
             "${ARTIFACTS_RESULT}" \
-            "${GUEST_KERNEL_RESULT}" \
+            "${VERIFIED_RESULT}" \
             "${BAZEL_GUEST_KERNEL_RESULT}" \
-            "${KIND_SMOKE_RESULT}"; do
+            "${KIND_DIRECT_RESULT}" \
+            "${KIND_MATRIX_RESULT}"; do
             [[ "${result}" == success ]]
           done
+          if [[ "${PUBLISH_ENABLED}" == true ]]; then
+            [[ "${PUBLISH_RESULT}" == success ]]
+          else
+            [[ "${PUBLISH_RESULT}" == skipped ]]
+          fi
 
   notify-main-ci-failure:
     if: >-

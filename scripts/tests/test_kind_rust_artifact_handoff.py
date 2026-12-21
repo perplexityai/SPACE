@@ -477,7 +477,7 @@ def test_wait_fails_at_once_on_a_failure_that_cannot_heal(gh, answer, message):
 
 
 def producer_status(status):
-    job = {"name": "kind_smoke / " + handoff.PRODUCER, "status": status, "conclusion": None}
+    job = {"name": "fixture / " + handoff.PRODUCER, "status": status, "conclusion": None}
     return (0, "", json.dumps([{"jobs": [job]}]))
 
 
@@ -518,4 +518,3 @@ def test_started_does_not_fail_when_actions_read_is_refused(gh, capsys):
 
     assert "Could not read the Rust producer's status" in capsys.readouterr().out
     assert clock.sleeps == []
-

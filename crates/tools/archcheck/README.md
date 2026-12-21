@@ -1229,7 +1229,7 @@ counted too: check `git status` before `--write-baseline`.
 On pull requests and in the merge queue, the Rust clippy job in
 [`bazel-rust-static-ci.yml`](../../../.github/workflows/bazel-rust-static-ci.yml)
 runs archcheck (`//bazel:archcheck_runner`) with the arguments
-[`run-archcheck.sh`](../../../ci/scripts/run-archcheck.sh) passes to `cargo
+[`archcheck_base.sh`](../../../bazel/archcheck_base.sh) passes to `cargo
 arch --base-baseline <file> --renames <file> --base-architecture <file>`. The
 files are the baseline and `ARCHITECTURE.toml` of a base commit, or an empty
 file for one the base lacks, and the renames git detects from that base to
@@ -1246,10 +1246,10 @@ file for one the base lacks, and the renames git detects from that base to
   pull request run already checked reuses that run (see
   [`merge-queue-ci.yml`](../../../.github/workflows/merge-queue-ci.yml)).
 
-To run it locally, as the merge queue does, commit your changes and run `bash
-ci/scripts/run-archcheck.sh "$(git merge-base main HEAD)" ""` from the
-repository root, passing the commit your branch is based on: it takes the
-renames from that commit to `HEAD`, so uncommitted ones are not seen. A base
+To run it locally, commit your changes and run `bash bazel/archcheck_base.sh`
+from the repository root. It compares with `git merge-base HEAD origin/main`
+and takes the renames from that commit to `HEAD`, so uncommitted ones are not
+seen. A base
 that is not an ancestor of `HEAD` skips the base comparisons, with a warning.
 The recipe in [Renamed files](#renamed-files) compares the tip of `main` with
 the working tree instead.
@@ -1293,27 +1293,6 @@ advisory ones `WARNING`.
   deleted file's stale entry, would be dropped and the job would pass. A
   required finding already on the base branch fails it too, as
   `tests/repository.rs` fails every pull request's tests then.
-- GitHub shows a step's first 10 warning annotations, and the report lists
-  findings rule by rule, not by pull request. So
-  [`order-archcheck-findings.sh`](../../../ci/scripts/order-archcheck-findings.sh)
-  hands the advisory run the pull request's own findings first, then the rest.
-  First come all `no_new_entries` and `no_raised_caps` findings: they compare
-  with the base's copy by table and key, so they include the entries of a
-  renamed or split pattern table even though those lines are unchanged.
-  `crate_names.policy_changed` and `layers.policy_changed` findings, which
-  compare with the base's `ARCHITECTURE.toml`, come with them, although the
-  report lists them last.
-  Then come findings in the files the pull request changes (old or new name),
-  and stale entries in the baseline for files it changes, such as files it
-  deletes, or, in `[crate_names]`, for a crate whose `Cargo.toml` it changes,
-  at the entry's member path. Each group keeps report order. With `file`, this
-  changes nothing that is shown. Required findings are annotated from the
-  report as it is, in their own run, in every file. The step logs how many own
-  advisory findings reviewdog will show under the step's filter mode (with
-  `file`, none in a file renamed without edits); with more than 10, it says in
-  the step summary that at most 10 are annotated. Annotations are not the full
-  inventory: every finding is in the step's log and its rdjson output, or run
-  `cargo arch`.
 
 A required finding, such as a new catch-all crate's on its own `Cargo.toml`,
 is annotated wherever it is, and its `ERROR` fails the job, including for a

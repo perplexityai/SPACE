@@ -838,3 +838,12 @@ space_rust_binary(
     visibility = ["//visibility:public"],
     deps = [":lib"],
 )
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = glob([
+        "**/*firewall*.rs",
+        "**/*firewall*/**/*.rs",
+    ]),
+)

@@ -1,4 +1,25 @@
 load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+load("//bazel:rust_graph.bzl", "rust_graph_test", "rust_normal_graph")
+
+# Kind Direct uses release features. The matrix turns those off to enable
+# test hooks. Neither image build requests the opt-in reference backend.
+# Both keys yield identical values even when explicitly enabled together.
+_IMAGE_SETTINGS = [
+    "//bazel/core:release_features_enabled",
+    "//bazel/core:kind_test_hooks_enabled",
+]
+
+_IMAGE_ONLY = select({
+    "//bazel/core:release_features_enabled": [],
+    "//bazel/core:kind_test_hooks_enabled": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_FLAGD_ONLY = select({
+    "//bazel/core:release_features_enabled": ["@platforms//:incompatible"],
+    "//bazel/core:kind_test_hooks_enabled": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
 
 exports_files(
     ["Cargo.toml"],
@@ -24,6 +45,14 @@ space_rust_library(
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
     },
     compile_data = ["reference/flagd-space-flags.json"],
+    context_crate_features = {setting: [
+        "default",
+        "openfeature",
+    ] for setting in _IMAGE_SETTINGS},
+    context_excluded_dep_prefixes = {setting: [
+        "//crates/l10_foundation/env/vars:lib",
+        "@crates//:open-feature-flagd-",
+    ] for setting in _IMAGE_SETTINGS},
     crate_features = [
         "default",
         "flagd",
@@ -43,6 +72,23 @@ space_rust_library(
         "@crates//:tokio-1.53.3",
         "@crates//:tracing-0.1.44",
     ],
+)
+
+rust_normal_graph(
+    name = "image_provider_graph",
+    forbidden = {"pplx_space_feature_flags": ["flagd"]},
+    forbidden_crates = ["open_feature_flagd"],
+    required_features = {"pplx_space_feature_flags": ["openfeature"]},
+    roots = [":lib"],
+    target_compatible_with = _IMAGE_ONLY,
+    visibility = ["//bazel:__pkg__"],
+)
+
+rust_graph_test(
+    name = "image_provider_test",
+    graph = ":image_provider_graph",
+    target_compatible_with = _IMAGE_ONLY,
+    visibility = ["//bazel:__pkg__"],
 )
 
 space_rust_test(
@@ -124,6 +170,7 @@ space_rust_test(
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/feature/flags",
     },
+    target_compatible_with = _FLAGD_ONLY,
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
@@ -155,6 +202,7 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l10_foundation/feature/flags",
     },
+    target_compatible_with = _FLAGD_ONLY,
     visibility = ["//visibility:public"],
     deps = [
         ":lib",
