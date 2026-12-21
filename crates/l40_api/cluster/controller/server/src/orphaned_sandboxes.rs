@@ -716,6 +716,13 @@ impl ClassifyGuard {
             Self::Forgotten => None,
         }
     }
+
+    fn observed_pod_uid(&self) -> Option<&PodUid> {
+        match self {
+            Self::PodName { uid, .. } => uid.as_ref(),
+            Self::LegacyDeleting { .. } | Self::Forgotten => None,
+        }
+    }
 }
 
 fn non_empty_string(value: String) -> Option<String> {
@@ -2016,7 +2023,7 @@ impl OrphanActionSink for SubstrateActionSink {
             let from_lifecycle = plan.from_lifecycle;
             tx.rollback().await?;
             if !self
-                .delete_observed_pod(sandbox_id, &guard, guard_reason, None)
+                .delete_observed_pod(sandbox_id, &guard, guard_reason, guard.observed_pod_uid())
                 .await
             {
                 return Ok(ClassifyOutcome::Deferred {
