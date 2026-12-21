@@ -52,6 +52,9 @@ struct State {
     create_capacity: bool,
     held_creates: Vec<(OperationId, PublicSandbox)>,
     hold_creates: bool,
+    strand_creates: bool,
+    /// Creates the driver sent that have not reached SPACE.
+    stranded_creates: Vec<(IdempotencyKey, CreateSandboxRequest)>,
     lost_create_responses: usize,
     refuse_creates: bool,
     failing_deletes: usize,
@@ -97,6 +100,8 @@ impl FakeSpace {
             create_capacity: true,
             held_creates: Vec::new(),
             hold_creates: false,
+            strand_creates: false,
+            stranded_creates: Vec::new(),
             lost_create_responses: 0,
             refuse_creates: false,
             failing_deletes: 0,
@@ -214,6 +219,22 @@ impl FakeSpace {
     /// [`Self::finish_creates`].
     pub(crate) fn hold_creates(&self) {
         self.state().hold_creates = true;
+    }
+
+    /// Keeps creates in transit: the driver gets no answer, and SPACE sees
+    /// nothing until [`Self::deliver_stranded_creates`].
+    pub(crate) fn strand_creates(&self) {
+        self.state().strand_creates = true;
+    }
+
+    /// Lets the creates kept in transit reach SPACE, whose answers nobody is
+    /// left to read.
+    pub(crate) fn deliver_stranded_creates(&self) {
+        let mut state = self.state();
+        state.strand_creates = false;
+        for (key, request) in std::mem::take(&mut state.stranded_creates) {
+            let _unread = state.admit_create(&key, &request);
+        }
     }
 
     pub(crate) fn finish_creates(&self) {
@@ -359,6 +380,50 @@ impl State {
         Ok(())
     }
 
+    /// What SPACE does with a create that reaches it.
+    fn admit_create(
+        &mut self,
+        key: &IdempotencyKey,
+        request: &CreateSandboxRequest,
+    ) -> Result<SandboxOperationResponse, SpaceApiError> {
+        let fingerprint = create_fingerprint(request);
+        if let Some(replayed) = self.replay(key, &fingerprint) {
+            return replayed;
+        }
+        if self.refuse_creates {
+            return Err(refused(503, PublicErrorCode::ServiceUnavailable, true));
+        }
+        let sandbox = self.new_sandbox(request.metadata.clone());
+        let sandbox_id = sandbox.id;
+        let operation_id = if !self.create_capacity {
+            self.new_operation(
+                OperationKind::CreateSandbox,
+                OperationState::Failed,
+                Some(PublicErrorCode::CapacityUnavailable),
+            )
+        } else if self.hold_creates {
+            let id =
+                self.new_operation(OperationKind::CreateSandbox, OperationState::Running, None);
+            self.held_creates.push((id, sandbox));
+            id
+        } else {
+            self.sandboxes.push(sandbox);
+            self.new_operation(
+                OperationKind::CreateSandbox,
+                OperationState::Succeeded,
+                None,
+            )
+        };
+        let response = SandboxOperationResponse {
+            operation_id,
+            sandbox_id,
+            operation: None,
+        };
+        self.replays
+            .insert(key.as_str().to_owned(), (fingerprint, response.clone()));
+        Ok(response)
+    }
+
     /// Answers a repeated key the way SPACE does: the first response for the
     /// same request, a conflict for a different one.
     fn replay(
@@ -373,6 +438,10 @@ impl State {
             Err(refused(409, PublicErrorCode::IdempotencyConflict, false))
         })
     }
+}
+
+fn create_fingerprint(request: &CreateSandboxRequest) -> String {
+    format!("create {}", serde_json::to_string(request).unwrap())
 }
 
 fn refused(status: u16, code: PublicErrorCode, retryable: bool) -> SpaceApiError {
@@ -391,62 +460,32 @@ impl SpaceApi for FakeSpace {
         key: &IdempotencyKey,
         request: &CreateSandboxRequest,
     ) -> Result<SandboxOperationResponse, SpaceApiError> {
+        let stranded = {
+            let mut state = self.state();
+            state.check_available()?;
+            state.mutations.push(Mutation::Create {
+                key: key.as_str().to_owned(),
+                request: Box::new(request.clone()),
+            });
+            if state.strand_creates {
+                state.stranded_creates.push((key.clone(), request.clone()));
+            }
+            state.strand_creates
+        };
+        if stranded {
+            return std::future::pending().await;
+        }
         let mut state = self.state();
-        state.check_available()?;
-        state.mutations.push(Mutation::Create {
-            key: key.as_str().to_owned(),
-            request: Box::new(request.clone()),
-        });
-        let fingerprint = format!("create {}", serde_json::to_string(request).unwrap());
         let lose_response = state.lost_create_responses > 0;
         state.lost_create_responses = state.lost_create_responses.saturating_sub(1);
-        let lost = || SpaceApiError::UnreadableResponse {
-            status: 202,
-            source: None,
-        };
-        if let Some(replayed) = state.replay(key, &fingerprint) {
-            return if lose_response { Err(lost()) } else { replayed };
-        }
-        if state.refuse_creates {
-            return Err(if lose_response {
-                lost()
-            } else {
-                refused(503, PublicErrorCode::ServiceUnavailable, true)
-            });
-        }
-        let sandbox = state.new_sandbox(request.metadata.clone());
-        let sandbox_id = sandbox.id;
-        let operation_id = if !state.create_capacity {
-            state.new_operation(
-                OperationKind::CreateSandbox,
-                OperationState::Failed,
-                Some(PublicErrorCode::CapacityUnavailable),
-            )
-        } else if state.hold_creates {
-            let id =
-                state.new_operation(OperationKind::CreateSandbox, OperationState::Running, None);
-            state.held_creates.push((id, sandbox));
-            id
-        } else {
-            state.sandboxes.push(sandbox);
-            state.new_operation(
-                OperationKind::CreateSandbox,
-                OperationState::Succeeded,
-                None,
-            )
-        };
-        let response = SandboxOperationResponse {
-            operation_id,
-            sandbox_id,
-            operation: None,
-        };
-        state
-            .replays
-            .insert(key.as_str().to_owned(), (fingerprint, response.clone()));
+        let answer = state.admit_create(key, request);
         if lose_response {
-            Err(lost())
+            Err(SpaceApiError::UnreadableResponse {
+                status: 202,
+                source: None,
+            })
         } else {
-            Ok(response)
+            answer
         }
     }
 
@@ -457,7 +496,7 @@ impl SpaceApi for FakeSpace {
     ) -> Result<Option<SandboxOperationResponse>, SpaceApiError> {
         let state = self.state();
         state.check_available()?;
-        let fingerprint = format!("create {}", serde_json::to_string(request).unwrap());
+        let fingerprint = create_fingerprint(request);
         state.replay(key, &fingerprint).transpose()
     }
 

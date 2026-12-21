@@ -723,3 +723,38 @@ async fn a_failed_binding_read_cannot_authorize_a_delete_retry() {
     assert!(matches!(delete.await, Err(DeleteError::Space(_))));
     assert_eq!(space.delete_keys().len(), 1);
 }
+
+// Neither create needs a listing of its own: one read of SPACE answers both,
+// and the later answer of two would otherwise fail the create that waited
+// for the earlier.
+#[tokio::test]
+async fn creates_that_start_before_space_was_listed_share_one_listing() {
+    let space = FakeSpace::new();
+    let lifecycle = Arc::new(driver(&space));
+    let late = space.delay_next_listing();
+    let create = |sandbox_id: &'static str| {
+        let lifecycle = lifecycle.clone();
+        tokio::spawn(async move { lifecycle.create(binding(sandbox_id)).await })
+    };
+    let waiting = create("sb-1");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while space.listings() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("listing did not start");
+    let other = create("sb-2");
+    // Long enough for the second create to list SPACE itself and finish.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    late.release();
+
+    let waiting = waiting.await.unwrap();
+    assert!(waiting.is_ok(), "{waiting:?}");
+    let other = other.await.unwrap();
+    assert!(other.is_ok(), "{other:?}");
+    assert_eq!(space.listings(), 1);
+}
