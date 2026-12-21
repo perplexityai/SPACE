@@ -97,12 +97,17 @@ class Image:
 
 
 def heredoc(script: str, path: str) -> bytes:
-    """The body of the script's one `cat > PATH <<EOF` that needs no expansion."""
-    found = list(
-        re.finditer(
-            rf"cat\s*>\s*{re.escape(path)}\s*<<(-?)\s*(['\"]?)(\w+)\2[ \t]*\n", script
-        )
-    )
+    """The body of the script's one `cat > PATH <<EOF` that needs no expansion.
+
+    The redirect may also follow the heredoc operator, as in `cat <<EOF > PATH`.
+    """
+    to = rf">\s*{re.escape(path)}"
+    op = r"<<(-?)\s*(['\"]?)(\w+)\2"
+    found = [
+        m
+        for form in (rf"cat\s*{to}\s*{op}", rf"cat\s*{op}\s*{to}")
+        for m in re.finditer(form + r"[ \t]*\n", script)
+    ]
     if len(found) != 1:
         fail(f"expected one heredoc for {path} in the postinst, found {len(found)}")
     strip, quote, delim = found[0].groups()

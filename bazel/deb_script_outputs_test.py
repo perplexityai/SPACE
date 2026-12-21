@@ -27,12 +27,16 @@ END
 cat > /etc/expanded <<EOF
 $HOME
 EOF
+  cat <<END > /etc/modules
+# modules
+END
 """
 CONFIG = """packages:
   foo:
     outputs:
       - extract-postinst-heredoc: {path: /etc/foo.conf}
       - extract-postinst-heredoc: {path: /etc/raw, mode: "0600"}
+      - extract-postinst-heredoc: {path: /etc/modules}
       - make-dir: {path: /etc/foo.d, mode: "0700"}
       - write-file: {path: /etc/foo.d/empty, content: ""}
       - symlink: {path: /etc/foo.d/link, target: ../foo.conf}
@@ -94,6 +98,7 @@ class DebScriptOutputsTest(unittest.TestCase):
         out = self._build()
         self.assertEqual(out["etc/foo.conf"], b"[foo]\n")
         self.assertEqual(out["etc/raw"], b"$HOME `x`\n")
+        self.assertEqual(out["etc/modules"], b"# modules\n")
         self.assertEqual(out["etc/foo.d"].mode, 0o700)
         self.assertEqual(out["etc/foo.d/empty"], b"")
         self.assertEqual(out["etc/foo.d/link"].linkname, "../foo.conf")
