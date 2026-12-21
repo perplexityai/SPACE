@@ -985,6 +985,7 @@ async fn direct_create_rejects_node_pool_placement() -> TestResult {
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: Some(&node_pool),
+            gpu: None,
             client_id: None,
             memory_declared: false,
         })
@@ -3172,6 +3173,7 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
             memory_declared: false,
         })
@@ -3253,6 +3255,7 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
             memory_declared: false,
         })
@@ -3330,6 +3333,7 @@ async fn two_step_direct_create_initializes_identity_for_initial_start() -> Test
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
             memory_declared: false,
         })
@@ -4889,6 +4893,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
             memory_declared: false,
         };

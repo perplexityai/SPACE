@@ -855,6 +855,9 @@ fn pooled_create_request(
         network_policy,
         guest_config: None,
         node_pool: None,
+        gpu_count: None,
+        gpu_queue_name: None,
+        gpu_priority_class: None,
     }
 }
 

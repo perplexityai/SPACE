@@ -7,6 +7,27 @@ impl KubernetesSubstrate {
         &'a self,
         request: CreateExecutionRequest<'a>,
     ) -> Result<CreateExecutionOutcome, SubstrateError> {
+        let gpu_requested = request
+            .gpu
+            .is_some_and(pplx_space_substrate::GpuExecutionSpec::is_enabled);
+        let result = self.execute_create_execution_inner(request).await;
+        if gpu_requested {
+            let outcome = match &result {
+                Ok(_) => crate::metrics::gpu::GpuAdmissionOutcome::Admitted,
+                Err(SubstrateError::Unavailable { .. }) => {
+                    crate::metrics::gpu::GpuAdmissionOutcome::CapacityUnavailable
+                }
+                Err(_) => crate::metrics::gpu::GpuAdmissionOutcome::Error,
+            };
+            crate::metrics::gpu::admission(outcome);
+        }
+        result
+    }
+
+    async fn execute_create_execution_inner<'a>(
+        &'a self,
+        request: CreateExecutionRequest<'a>,
+    ) -> Result<CreateExecutionOutcome, SubstrateError> {
         let sandbox_id = request.sandbox_id;
         let sandbox_uuid = sandbox_id;
 
@@ -313,7 +334,18 @@ impl KubernetesSubstrate {
             traceparent: pplx_space_observability::trace_propagation::current_traceparent(),
             environment,
         };
-        let runtime = cold_metadata.runtime_metadata(request.resources, request.memory_declared);
+        let runtime_kind =
+            pplx_space_execution_spec::RuntimeKind::parse(request.template_ref.runtime).ok();
+        let gvisor = (runtime_kind == Some(pplx_space_execution_spec::RuntimeKind::Gvisor))
+            .then_some(&self.k8s.gvisor_pod_config);
+        let gpu_pod_spec = build_gpu_pod_spec(&self.k8s, request.gpu);
+        let runtime = cold_metadata.runtime_metadata(
+            request.resources,
+            request.memory_declared,
+            runtime_kind,
+            gvisor,
+            gpu_pod_spec.as_ref(),
+        );
         let restore_source_sandbox_id: String;
         let pod_request = match fork_restore {
             Some((restore, storage_uri)) => {
@@ -804,4 +836,33 @@ pub(super) fn create_ready_timeout_error(create_ready: Duration) -> SubstrateErr
         message: format!("sandbox create did not reach readiness within {create_ready:?}"),
         phase: None,
     }
+}
+
+pub(super) fn build_gpu_pod_spec(
+    k8s: &crate::KubernetesState,
+    gpu: Option<&pplx_space_substrate::GpuExecutionSpec>,
+) -> Option<pplx_space_sandbox_pod::SandboxGpuPodSpec> {
+    let gpu = gpu.filter(|spec| spec.is_enabled())?;
+    let mut pod_spec = pplx_space_sandbox_pod::SandboxGpuPodSpec::new(gpu.gpu_count);
+    if let Some(queue_name) = gpu
+        .queue_name
+        .as_deref()
+        .or(k8s.default_gpu_queue_name.as_deref())
+    {
+        pod_spec = pod_spec.with_kueue_queue_name(queue_name);
+    }
+    if let Some(priority_class) = gpu
+        .priority_class_name
+        .as_deref()
+        .or(k8s.default_gpu_priority_class_name.as_deref())
+    {
+        pod_spec = pod_spec.with_kueue_priority_class(priority_class);
+    }
+    if let Some(deadline_secs) = gpu
+        .active_deadline_seconds
+        .or(k8s.default_gpu_active_deadline_seconds)
+    {
+        pod_spec = pod_spec.with_active_deadline_seconds(deadline_secs);
+    }
+    Some(pod_spec)
 }

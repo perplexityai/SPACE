@@ -257,6 +257,9 @@ impl ColdPodMetadata {
         &'a self,
         resources: &SandboxResources,
         memory_declared: bool,
+        runtime_kind: Option<pplx_space_execution_spec::RuntimeKind>,
+        gvisor: Option<&'a pplx_space_sandbox_pod::SandboxGvisorPodConfig>,
+        gpu: Option<&'a pplx_space_sandbox_pod::SandboxGpuPodSpec>,
     ) -> SandboxRuntimePodMetadata<'a> {
         SandboxRuntimePodMetadata {
             sandbox_owner: &self.sandbox_owner,
@@ -274,9 +277,9 @@ impl ColdPodMetadata {
             disk_mib: resources.disk_mib,
             disk_io_limits: self.disk_io_limits,
             volume_encryption: self.volume_encryption,
-            runtime_kind: None,
-            gvisor: None,
-            gpu: None,
+            runtime_kind,
+            gvisor,
+            gpu,
         }
     }
 }

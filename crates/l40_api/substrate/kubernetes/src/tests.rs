@@ -11364,6 +11364,7 @@ mod kubernetes_tests {
             command_ready_wait: None,
             volume_encryption: false,
             node_pool: None,
+            gpu: None,
             client_id: None,
             memory_declared: false,
         };
@@ -17778,6 +17779,38 @@ mod kubernetes_tests {
         }
         for code in [408, 500, 503, 504] {
             assert!(!create_rejected_by_api_server(&api_error(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn parse_optional_positive_i64_rejects_non_positive_and_malformed_values() {
+        assert_eq!(
+            parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", None).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some("   ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(" 14400 "))
+                .unwrap(),
+            Some(14_400)
+        );
+        for bad in ["0", "-1", "abc", "14.5"] {
+            let err =
+                parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    KubernetesStateInitError::InvalidPositiveI64Env {
+                        name: "SPACE_GPU_ACTIVE_DEADLINE_SECONDS",
+                        ..
+                    }
+                ),
+                "expected InvalidPositiveI64Env for {bad:?}, got {err:?}"
+            );
         }
     }
 }
