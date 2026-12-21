@@ -221,29 +221,31 @@ impl BuildManagerDaemonService {
 
     /// Drain progress from one read of the node's job store. A failed read is
     /// an error, never a zero count, so automation cannot mistake it for drained.
-    /// The admission read guard is held across the count, so `drained` never
-    /// pairs a closed gate with counts read after an undrain reopened it; the
-    /// marker is confirmed afterwards, outside the guard.
+    /// No admission guard is held across marker I/O or the store read, so a
+    /// stalled disk or store can't hold a drain or shutdown behind a status
+    /// read. The state is snapshotted before and after instead: `drained`
+    /// needs both snapshots to be the same fenced drain (equal epochs), so the
+    /// counts never pair with a drain that an undrain and redrain replaced.
     pub fn drain_status(&self) -> Result<DrainStatus, database::Error> {
-        let gate = self.admission.read_gate();
-        let state = *gate;
-        let counts = {
-            let conn = jobs::db_lock(&self.db)?;
-            build_job_queue_counts(&conn)?
-        };
-        drop(gate);
-        // Marker I/O runs after the gate is released, so a stalled disk can't
-        // hold drain or shutdown behind a status read. Racing a change only
-        // makes the verdict more conservative: the marker is confirmed after
-        // the state that claimed it.
+        let before = self.admission.snapshot();
         // A peer sharing the store may have undrained, or left an unsynced
         // replacement marker, so the fence is reconfirmed on disk. A marker
-        // that can't be confirmed never counts as present.
-        let marker_present = state.retirement_fenced()
+        // that can't be confirmed never counts as present. It is checked
+        // before the count, so a peer that reopens after the check has to
+        // empty its queue again before the counts read zero.
+        let marker_present = before.retirement_fenced()
             && self.admission.marker_present().unwrap_or_else(|error| {
                 tracing::warn!(%error, "failed to check the build-manager drain marker");
                 false
             });
+        // Every StartBuild admitted before the drain finished its enqueue
+        // before the drain's write lock was granted, so these counts include it.
+        let counts = {
+            let conn = jobs::db_lock(&self.db)?;
+            build_job_queue_counts(&conn)?
+        };
+        let state = self.admission.snapshot();
+        let same_drain = state.epoch == before.epoch;
         let draining = state.closed();
         Ok(DrainStatus {
             draining,
@@ -254,6 +256,7 @@ impl BuildManagerDaemonService {
             // process, and the next one on the node would open admission
             // without anyone undraining it.
             drained: state.retirement_fenced()
+                && same_drain
                 && marker_present
                 && counts.pending == 0
                 && counts.running == 0,

@@ -45,6 +45,9 @@ pub(crate) struct AdmissionState {
     /// admission but is not durable, since a restart would reopen it.
     pub(crate) drain_persisted: bool,
     pub(crate) shutting_down: bool,
+    /// Bumped by every change, so a reader that snapshots the state twice can
+    /// tell whether a drain, undrain or shutdown happened in between.
+    pub(crate) epoch: u64,
 }
 
 impl AdmissionState {
@@ -103,14 +106,10 @@ impl Admission {
                 operator_draining,
                 drain_persisted,
                 shutting_down: false,
+                epoch: 0,
             }),
             marker: Some(marker),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn state(&self) -> AdmissionState {
-        *self.read_gate()
     }
 
     /// Whether the drain marker is durably on disk now. Processes that share
@@ -133,11 +132,15 @@ impl Admission {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A copy of the current state; the read guard is released on return.
+    pub(crate) fn snapshot(&self) -> AdmissionState {
+        *self.read_gate()
+    }
+
     pub(crate) fn begin_shutdown(&self) {
-        self.state
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .shutting_down = true;
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.epoch += 1;
+        state.shutting_down = true;
     }
 
     /// Closing takes effect in memory before the marker is written, and
@@ -145,6 +148,7 @@ impl Admission {
     /// failure always leaves admission closed.
     pub(crate) fn set_operator_draining(&self, draining: bool) -> Result<(), SetDrainingError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.epoch += 1;
         if draining {
             state.operator_draining = true;
             let result = self.persist(true);
