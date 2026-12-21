@@ -1,11 +1,13 @@
 """Extract configured Rust dependency and feature facts, without compiling the roots."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
-load("@rules_python//python:py_test.bzl", "py_test")
+load("@space_dev_test_rules//:defs.bzl", "py_test", _DEV_TEST_RULES_ENABLED = "ENABLED")
 load("@with_cfg.bzl", "with_cfg")
 
 def rust_graph_test(name, graph, visibility = None):
     """Checks a configured Rust graph using its embedded constraints."""
+    if not _DEV_TEST_RULES_ENABLED:
+        return
     py_test(
         name = name,
         size = "small",
