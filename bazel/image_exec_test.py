@@ -265,14 +265,20 @@ def launch(layouts, plan, commands, seed, debugfs, tmp, cleanup):
             f"Probe {image} {runtime}:{path}: {time.monotonic() - start:.3f}s",
             flush=True,
         )
+    failures = []
     for item in commands:
         options = item.copy()
         image = options.pop("image")
         ref = image_ref(image)
         start = time.monotonic()
         print(f"Command {image}: {options}", flush=True)
-        probe(ref, env, **options)
+        try:
+            probe(ref, env, **options)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            failures.append(f"{image}: {exc}")
         print(f"Command elapsed: {time.monotonic() - start:.3f}s")
+    if failures:
+        raise RuntimeError("Command probes failed:\n" + "\n".join(failures))
 
 
 def main(policy, seed, debugfs, *images):

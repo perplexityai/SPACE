@@ -65,7 +65,7 @@ placements:
 # argv follows the image entrypoint unless entrypoint overrides it. Omit user
 # and workdir to keep the image defaults. Match combined stdout and stderr.
 command_probes:
-  - {image: worker, entrypoint: /opt/space/bin/grpc_health_probe, argv: [-version], exit_code: 0, output_regex: '^v?[0-9]+\.[0-9]+\.[0-9]+'}
+  - {image: worker, entrypoint: /opt/space/bin/grpc_health_probe, argv: [-version], exit_code: 0, output_regex: '(?m)^v?[0-9]+\.[0-9]+\.[0-9]+\b'}
   - {image: worker, entrypoint: /usr/local/bin/aws, argv: [--version], exit_code: 0, output_regex: 'aws-cli/[0-9]'}
   - {image: worker, entrypoint: /usr/local/sbin/btrfs, argv: [--version], exit_code: 0, output_regex: 'btrfs-progs v[0-9]'}
   - {image: worker, entrypoint: /usr/local/sbin/dumpe2fs, argv: [-V], exit_code: 0, output_regex: 'dumpe2fs [0-9]'}
