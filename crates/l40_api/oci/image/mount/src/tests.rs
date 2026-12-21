@@ -1296,3 +1296,228 @@ async fn real_containerd_exposes_a_flattened_read_only_rootfs(
 
     rootfs.unmount().await.expect("unmount real OCI image");
 }
+
+mod pull_retry_api_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use rstest::rstest;
+
+    use crate::{
+        OciBuildError, OciCommandFailure, OciFileOperation, OciOperation, PullFailureKind,
+        PullRetryPolicy,
+    };
+
+    fn pull_error(stderr: &str) -> OciBuildError {
+        OciBuildError::Command {
+            operation: OciOperation::PullImage,
+            source: OciCommandFailure::redacted_pull_exit(Some(1), stderr),
+        }
+    }
+
+    #[rstest]
+    #[case(
+        "unexpected status from HEAD request to https://registry-1.docker.io/v2/library/python/manifests/3.12: 429 Too Many Requests",
+        PullFailureKind::RateLimited
+    )]
+    #[case(
+        "toomanyrequests: You have reached your unauthenticated pull rate limit",
+        PullFailureKind::RateLimited
+    )]
+    #[case(
+        "unexpected status from GET request to https://registry-1.docker.io/v2/library/python/blobs/sha256:abc: 503 Service Unavailable",
+        PullFailureKind::ServerError
+    )]
+    #[case(
+        "failed to resolve reference \"docker.io/acme/unauthorized-agent@sha256:abc\": unexpected status from HEAD request to https://registry-1.docker.io/v2/acme/unauthorized-agent/manifests/sha256:abc: 503 Service Unavailable",
+        PullFailureKind::ServerError
+    )]
+    #[case(
+        "failed to authorize: unexpected status from GET request to https://auth.docker.io/token: 502 Bad Gateway",
+        PullFailureKind::ServerError
+    )]
+    #[case(
+        "failed to do request: Head https://registry-1.docker.io/v2/: dial tcp 1.2.3.4:443: i/o timeout",
+        PullFailureKind::Timeout
+    )]
+    #[case(
+        "failed to do request: net/http: TLS handshake timeout",
+        PullFailureKind::Timeout
+    )]
+    #[case(
+        "failed to copy: read tcp 10.0.0.2:41234->1.2.3.4:443: connection reset by peer",
+        PullFailureKind::Network
+    )]
+    #[case("failed to copy: unexpected EOF", PullFailureKind::Network)]
+    #[tokio::test(start_paused = true)]
+    async fn transient_pull_failures_retry_with_backoff_until_success(
+        #[case] stderr: &str,
+        #[case] expected_kind: PullFailureKind,
+    ) {
+        let policy = PullRetryPolicy::default();
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+
+        let value = policy
+            .execute(|attempt| {
+                let seen = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(attempt, seen);
+                async move {
+                    if attempt < 3 {
+                        let error = pull_error(stderr);
+                        assert_eq!(error.pull_failure_kind(), Some(expected_kind));
+                        assert!(expected_kind.is_retryable());
+                        Err(error)
+                    } else {
+                        Ok("mounted")
+                    }
+                }
+            })
+            .await
+            .expect("transient failures should recover within retry budget");
+
+        assert_eq!(value, "mounted");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(2 + 6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_transient_failure_stops_at_max_attempts_and_redacts_stderr() {
+        let policy = PullRetryPolicy::default();
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let reference = "docker.io/library/python@sha256:2ed6491b503a429f4040000000000000";
+        let stderr = format!(
+            "failed to resolve reference {reference}: unexpected status: 503 Service Unavailable"
+        );
+
+        let error = policy
+            .execute(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let stderr = stderr.clone();
+                async move { Err::<(), _>(pull_error(&stderr)) }
+            })
+            .await
+            .expect_err("persistent transient failures should fail after max attempts");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), policy.max_attempts());
+        assert_eq!(started.elapsed(), Duration::from_secs(2 + 6 + 15));
+        assert_eq!(
+            error.pull_failure_kind(),
+            Some(PullFailureKind::ServerError)
+        );
+        let message = error.to_string();
+        assert!(!message.contains(reference));
+        assert!(message.contains("redacted"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_when_next_backoff_would_exceed_total_deadline() {
+        let policy = PullRetryPolicy::new(
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(6),
+                Duration::from_secs(15),
+            ],
+            Duration::from_secs(10),
+        );
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+
+        let error = policy
+            .execute(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    Err::<(), _>(pull_error("dial tcp 1.2.3.4:443: i/o timeout"))
+                }
+            })
+            .await
+            .expect_err("retry loop should stop once backoff would exceed deadline");
+
+        // Attempt 1 takes 3s, sleeps 2s (t=5s); attempt 2 takes 3s (t=8s),
+        // remaining is 2s <= next backoff 6s, so no 3rd attempt is scheduled.
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        assert_eq!(error.pull_failure_kind(), Some(PullFailureKind::Timeout));
+    }
+
+    #[rstest]
+    #[case(
+        "failed to resolve reference docker.io/library/missing:latest: not found",
+        PullFailureKind::NotFound
+    )]
+    #[case(
+        "unexpected status from HEAD request: 404 Not Found",
+        PullFailureKind::NotFound
+    )]
+    #[case(
+        "failed to resolve reference: manifest unknown",
+        PullFailureKind::NotFound
+    )]
+    #[case(
+        "failed to authorize: unexpected status from GET request: 401 Unauthorized",
+        PullFailureKind::Unauthorized
+    )]
+    #[case(
+        "unexpected status from HEAD request: 403 Forbidden",
+        PullFailureKind::Unauthorized
+    )]
+    #[case(
+        "pull access denied, repository does not exist or may require authorization",
+        PullFailureKind::Unauthorized
+    )]
+    #[case("failed to verify digest: digest mismatch", PullFailureKind::BadDigest)]
+    #[case("invalid digest format for layer", PullFailureKind::BadDigest)]
+    #[case(
+        "failed to unpack image sha256:aa503bb429cc404dd: unknown archive error",
+        PullFailureKind::Other
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn permanent_and_unclassified_pull_failures_do_not_retry(
+        #[case] stderr: &str,
+        #[case] expected_kind: PullFailureKind,
+    ) {
+        let policy = PullRetryPolicy::default();
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+
+        let error = policy
+            .execute(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move { Err::<(), _>(pull_error(stderr)) }
+            })
+            .await
+            .expect_err("permanent failures should not retry");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(error.pull_failure_kind(), Some(expected_kind));
+        assert!(!expected_kind.is_retryable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_pull_errors_do_not_retry() {
+        let policy = PullRetryPolicy::default();
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+
+        let error = policy
+            .execute(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err::<(), _>(OciBuildError::File {
+                        operation: OciFileOperation::CreateMountDirectory,
+                        path: std::path::PathBuf::from("/tmp/oci"),
+                        source: std::io::Error::other("disk error"),
+                    })
+                }
+            })
+            .await
+            .expect_err("non-pull errors should not retry");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(error.pull_failure_kind(), None);
+    }
+}
