@@ -132,6 +132,11 @@ case "${mode}" in
     cp "${work}/${lock}" "${work}/${dir}/.terraform.lock.hcl"
     "${terraform}" -chdir="${work}/${dir}" init -backend=false -input=false -lockfile=readonly
     "${terraform}" -chdir="${work}/${dir}" test
+    # -lockfile=readonly must have left the tracked lock byte-for-byte as is.
+    if ! cmp "${work}/${lock}" "${work}/${dir}/.terraform.lock.hcl"; then
+      echo "static_check: terraform changed the lock copied from ${lock}" >&2
+      exit 1
+    fi
     ;;
   packer-validate)
     packer="$(tool "$1")"
