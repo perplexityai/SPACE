@@ -438,6 +438,7 @@ fn local_sandbox_policy(
         applied_source: applied_source as i32,
         authority: PolicyAuthority::Cluster.as_proto_i32(),
         applied_policy_ref: String::new(),
+        orphaned: false,
     }
 }
 
@@ -2174,6 +2175,10 @@ struct FakeManagers {
     expected_template_generations: Vec<(String, Option<u64>)>,
     /// The expected policy reference each sandbox was sent with.
     expected_policy_refs: Vec<(String, String)>,
+    /// The local policies Sandbox Manager reports.
+    local_policies: BTreeMap<SandboxId, NetworkPolicyDetail>,
+    /// Sandboxes sent an update to write only while they are orphaned.
+    only_if_orphaned: Vec<String>,
 }
 
 impl network_policy::PolicyManagers for FakeManagers {
@@ -2203,6 +2208,7 @@ impl network_policy::PolicyManagers for FakeManagers {
         self.progress_at_local_read = self.progress.as_ref().map(|progress| progress.last());
         tokio::time::sleep(self.local_read_delay).await;
         Ok(network_policy::LocalSandboxNetworkPolicies {
+            policies: self.local_policies.clone(),
             failed: self.unreadable.clone(),
             ..Default::default()
         })
@@ -2216,9 +2222,13 @@ impl network_policy::PolicyManagers for FakeManagers {
         expected_template_default: Option<&network_policy::AppliedTemplateDefault>,
         _generation: u64,
         expected_policy_ref: &str,
+        only_if_orphaned: bool,
     ) -> Result<NetworkPolicyApplyDecision, tonic::Status> {
         self.applied_sandboxes
             .push((sandbox_id.to_owned(), inherit_template));
+        if only_if_orphaned {
+            self.only_if_orphaned.push(sandbox_id.to_owned());
+        }
         self.expected_policy_refs
             .push((sandbox_id.to_owned(), expected_policy_ref.to_owned()));
         self.expected_template_generations.push((
@@ -2877,6 +2887,125 @@ async fn an_inheritor_without_a_template_keeps_its_override() {
         element_errors.keys().collect::<Vec<_>>(),
         [&format!("sandbox:{}", unnamed.sandbox_id)]
     );
+}
+
+/// With the switch on, an orphaned sandbox whose record names no template has
+/// its override cleared, without a template default: an orphan inherits
+/// deny-all, whatever its template. Off, or for a sandbox Sandbox Manager
+/// doesn't report orphaned, the sandbox keeps its override and is an item
+/// error.
+#[tokio::test]
+async fn an_orphan_whose_record_names_no_template_is_cleared_only_when_switched_on() {
+    use network_policy::ForwardRuleReaders;
+    let unnamed = || SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: String::new(),
+        expected_policy_ref: String::new(),
+    };
+    let orphan = unnamed();
+    let named_locally = unnamed();
+    // Each holds a cluster override.
+    let local = |sandbox: &SandboxNetworkPolicyState, orphaned| {
+        let mut detail = local_sandbox_policy(
+            NetworkPolicySource::Override,
+            false,
+            ProtoNetworkPolicyV1::default(),
+            1,
+        );
+        detail.sandbox_id.clone_from(&sandbox.sandbox_id);
+        detail.orphaned = orphaned;
+        (sandbox.sandbox_id.parse::<SandboxId>().unwrap(), detail)
+    };
+    for clears in [false, true] {
+        let mut managers = FakeManagers {
+            local_policies: BTreeMap::from([local(&orphan, true), local(&named_locally, false)]),
+            ..FakeManagers::default()
+        };
+        let mut pass = network_policy::PassRecord {
+            clears_orphaned_overrides: clears,
+            ..network_policy::PassRecord::default()
+        };
+        let mut element_errors = BTreeMap::new();
+        network_policy::apply_network_policy_state(
+            GetNodeNetworkPolicyStateResponse {
+                templates: Vec::new(),
+                sandboxes: vec![orphan.clone(), named_locally.clone()],
+            },
+            &mut ReconcileStats::default(),
+            "node-1",
+            &mut managers,
+            &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+            &mut pass,
+            &mut element_errors,
+        )
+        .await
+        .expect("an inheritor without a template doesn't fail the pass");
+
+        let mut held = vec![format!("sandbox:{}", named_locally.sandbox_id)];
+        if clears {
+            assert_eq!(
+                managers.applied_sandboxes,
+                [(orphan.sandbox_id.clone(), true)]
+            );
+            assert_eq!(
+                managers.expected_template_generations,
+                [(orphan.sandbox_id.clone(), None)]
+            );
+            // Written only if the sandbox is still orphaned then.
+            assert_eq!(
+                managers.only_if_orphaned,
+                std::slice::from_ref(&orphan.sandbox_id)
+            );
+        } else {
+            assert!(managers.applied_sandboxes.is_empty());
+            held.push(format!("sandbox:{}", orphan.sandbox_id));
+        }
+        held.sort();
+        assert_eq!(element_errors.into_keys().collect::<Vec<_>>(), held);
+    }
+}
+
+/// An orphan whose record names no template and that holds no cluster
+/// override already has the policy the cluster gives it: Sandbox Manager
+/// reports deny-all under local authority.
+#[test]
+fn an_orphan_without_a_cluster_override_needs_no_clear() {
+    let desired = SandboxNetworkPolicyState {
+        sandbox_id: TEST_SANDBOX_ID.to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: String::new(),
+        expected_policy_ref: String::new(),
+    };
+    let mut local = local_sandbox_policy(
+        NetworkPolicySource::Unspecified,
+        false,
+        ProtoNetworkPolicyV1::default(),
+        0,
+    );
+    local.authority = PolicyAuthority::Local.as_proto_i32();
+    local.orphaned = true;
+    assert!(!network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+
+    local.authority = PolicyAuthority::Cluster.as_proto_i32();
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    // Nor does a sandbox Sandbox Manager doesn't report orphaned skip it.
+    local.authority = PolicyAuthority::Local.as_proto_i32();
+    local.orphaned = false;
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
 }
 
 /// A sandbox whose own wait for its template's default timed out, or whose

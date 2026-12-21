@@ -1984,6 +1984,16 @@ message SetNetworkPolicyRequest {
   // Empty means unguarded: such an update is refused when the sandbox's
   // current or proposed policy has forward rules, unless it changes nothing.
   string expected_policy_ref = 10;
+  // Write the update only while the sandbox is orphaned, deciding it with the
+  // write. node-controller sets it on the clear of an orphaned sandbox whose
+  // record names no template, which carries no template default to check: a
+  // sandbox that stopped being orphaned since node-controller read it keeps
+  // its override, and the update is refused as ABORTED with the
+  // template-policy dependency marker. A Sandbox Manager that predates this
+  // field ignores it. It reports no sandbox as orphaned either, so
+  // node-controller sends it such a clear only if it replaced a newer one
+  // between node-controller's read and the clear.
+  bool only_if_orphaned = 11;
 }
 
 message SetNetworkPolicyResponse {
@@ -2115,6 +2125,11 @@ message NetworkPolicyDetail {
   space.net.policy.v1.PolicyAuthority authority = 8;
   // As SetNetworkPolicyResponse.applied_policy_ref.
   string applied_policy_ref = 9;
+  // The sandbox is orphaned: without an override its effective policy is
+  // deny-all, whatever its template's default, so clearing its override
+  // needs no template default to check against. A Sandbox Manager that
+  // predates this field leaves it false.
+  bool orphaned = 10;
 }
 
 enum TeardownSuspendAction {
