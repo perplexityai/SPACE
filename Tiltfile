@@ -600,7 +600,9 @@ if not SKIP_UI:
              "--build-arg NEXT_PUBLIC_API_URL=http://space-api:8080 " +
              "--build-arg NEXT_PUBLIC_DATA_PLANE_URL=http://space-data-plane:8090 ."),
         ]),
-        deps = ["docker/Dockerfile.ui", "ui"],
+        deps = ["docker/Dockerfile.ui", "ui"] + (
+            ["pnpm-lock.yaml", "pnpm-workspace.yaml", "package.json"] if LOCAL_BAZEL else []
+        ),
     )
 
 # Every manifest goes to Tilt through deploy_yaml, which also records where

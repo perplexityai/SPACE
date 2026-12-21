@@ -20,6 +20,12 @@ if [[ "${1:-}" != "--under-lock" ]]; then
     bash "${SCRIPT_DIR}/stage-seed-on-infra.sh" --under-lock
 fi
 
+# The shared build lock protects the source, not the destination. Serialize
+# staging from the prewarm and image builds through the generation check,
+# directory replacement and tag-salt update, so the second copy can skip.
+exec 8>>"${SEED_DIR}/.stage.lock"
+flock -x 8
+
 for f in rootfs.ext4 metadata.json manifest.json; do
   if [[ ! -f "${SEED_DIR}/${f}" ]]; then
     echo "stage-seed-on-infra.sh: missing ${SEED_DIR}/${f}" >&2
