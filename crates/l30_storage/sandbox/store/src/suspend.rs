@@ -79,7 +79,8 @@ pub async fn claim(
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
     crate::migration_claims::ensure_read_committed(tx.as_sqlx(), "suspend::claim").await?;
-    let prelock_q = sql!("SELECT 1 FROM sandboxes WHERE id = $1 AND lifecycle = $2 FOR UPDATE");
+    let prelock_q =
+        sql!("SELECT 1 FROM sandboxes WHERE id = $1 AND lifecycle = $2 FOR NO KEY UPDATE");
     let locked: Option<i32> = sqlx::query_scalar(prelock_q)
         .bind(sandbox_id.as_uuid())
         .bind(previous.as_str())

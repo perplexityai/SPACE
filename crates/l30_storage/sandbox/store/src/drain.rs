@@ -97,7 +97,7 @@ pub async fn claim_evacuation_suspend(
     let prelock_q = sql!(
         "SELECT 1 FROM sandboxes WHERE id = $1 AND active_node_id = $3 \
          AND (lifecycle = $2 OR (lifecycle = 'suspending' AND evacuation_restore_target = $2)) \
-         FOR UPDATE"
+         FOR NO KEY UPDATE"
     );
     let locked: Option<i32> = sqlx::query_scalar(prelock_q)
         .bind(sandbox_id)

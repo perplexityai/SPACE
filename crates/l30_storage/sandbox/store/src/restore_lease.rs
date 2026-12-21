@@ -186,13 +186,13 @@ async fn prelock_sandbox(
 }
 
 const PRELOCK_EVACUATION_SQL: &str = sql!(
-    "SELECT 1 FROM sandboxes WHERE id = $1 AND (LOWER(TRIM(lifecycle)) IN ('suspended','restoring') OR (LOWER(TRIM(lifecycle)) = 'stopped' AND evacuation_restore_target = 'stopped' AND active_node_id IS NULL AND $2::text = 'stopped')) AND evacuation_restore_target IS NOT NULL AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) FOR UPDATE"
+    "WITH candidate AS (SELECT 1 FROM sandboxes WHERE id = $1 AND (LOWER(TRIM(lifecycle)) IN ('suspended','restoring') OR (LOWER(TRIM(lifecycle)) = 'stopped' AND evacuation_restore_target = 'stopped' AND active_node_id IS NULL AND $2::text = 'stopped')) AND evacuation_restore_target IS NOT NULL AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) FOR UPDATE) SELECT 1 FROM candidate"
 );
 const PRELOCK_USER_SQL: &str = sql!(
-    "SELECT 1 FROM sandboxes WHERE id = $1 AND (LOWER(TRIM(lifecycle)) = 'suspended' OR (LOWER(TRIM(lifecycle)) = 'restoring' AND evacuation_restore_target IS NULL)) AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') FOR UPDATE"
+    "WITH candidate AS (SELECT 1 FROM sandboxes WHERE id = $1 AND (LOWER(TRIM(lifecycle)) = 'suspended' OR (LOWER(TRIM(lifecycle)) = 'restoring' AND evacuation_restore_target IS NULL)) AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') FOR UPDATE) SELECT 1 FROM candidate"
 );
 const PRELOCK_MIGRATION_SQL: &str = sql!(
-    "SELECT 1 FROM sandboxes WHERE id = $1 AND (LOWER(TRIM(lifecycle)) = 'suspended' OR (LOWER(TRIM(lifecycle)) = 'restoring' AND evacuation_restore_target IS NULL)) AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= GREATEST(NOW(), clock_timestamp())) AND current_local_artifact_id IS NOT NULL AND current_local_artifact_kind = 'full' AND current_local_artifact_origin = 'suspend' FOR UPDATE"
+    "WITH candidate AS (SELECT 1 FROM sandboxes WHERE id = $1 AND (LOWER(TRIM(lifecycle)) = 'suspended' OR (LOWER(TRIM(lifecycle)) = 'restoring' AND evacuation_restore_target IS NULL)) AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= GREATEST(NOW(), clock_timestamp())) AND current_local_artifact_id IS NOT NULL AND current_local_artifact_kind = 'full' AND current_local_artifact_origin = 'suspend' FOR UPDATE) SELECT 1 FROM candidate"
 );
 
 /// The evacuation restore claim: flip a row that carries the node-drain
