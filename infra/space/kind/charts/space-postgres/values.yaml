@@ -72,37 +72,6 @@ nodeSelector:
 storage:
   size: 1Gi
 
-# pg_isready budgets. The probes run as execs inside this container, so on a
-# loaded host they get slow along with the server. Left at the Kubernetes
-# defaults (a 1 s timeout, 3 failures), a liveness probe that runs slow, not
-# one that finds the server dead, restarts a working database. Each restart
-# drops every service's pool connections.
-probes:
-  # pg_isready's own wait (its default is 3 s), long enough for a loaded host
-  # to accept and answer. A stopped server is refused at once; a wedged one
-  # times out here and fails the probe.
-  connectTimeoutSeconds: 4
-  # First boot runs initdb and the init script, then restarts the server. The
-  # bring-up waits for this pod, so 5 minutes (60 x 5 s) bounds a hung start
-  # without killing a slow one. A server that exits is restarted regardless.
-  startup:
-    periodSeconds: 5
-    timeoutSeconds: 5
-    failureThreshold: 60
-  # Readiness only removes the Service endpoint, which is itself an outage for
-  # clients, so it allows the full connect timeout too. Three missed answers
-  # (about 15 s) mark it unready.
-  readiness:
-    periodSeconds: 5
-    timeoutSeconds: 5
-    failureThreshold: 3
-  # A restart is the costly action, so it needs six missed answers in a row,
-  # about a minute with no response, which a hung server still produces.
-  liveness:
-    periodSeconds: 10
-    timeoutSeconds: 5
-    failureThreshold: 6
-
 resources:
   requests:
     cpu: 50m

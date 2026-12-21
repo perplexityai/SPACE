@@ -107,25 +107,24 @@ spec:
             - name: postgres
               containerPort: 5432
               protocol: TCP
-          # Every probe asks the same question over TCP. The image's first-boot
-          # initdb server listens on the Unix socket only, so the startup probe
-          # also covers initialization. pg_isready gives up after
-          # probes.connectTimeoutSeconds; each probe's timeoutSeconds is longer,
-          # so a slow answer is reported by pg_isready rather than cut off by
-          # kubelet. Liveness and readiness start once the startup probe passes.
-          {{- $probe := printf "pg_isready -t %d -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1" (int .Values.probes.connectTimeoutSeconds) }}
+          # During initdb only the Unix socket is available. Gate both probes
+          # on the final TCP server. Thirteen checks spaced five seconds apart
+          # span the old first liveness restart window (30 s + 2 x 15 s).
+          {{- $probe := "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB -h 127.0.0.1" }}
           startupProbe:
             exec:
               command: ["sh", "-c", {{ $probe | quote }}]
-            {{- toYaml .Values.probes.startup | nindent 12 }}
+            periodSeconds: 5
+            failureThreshold: 13
           readinessProbe:
             exec:
               command: ["sh", "-c", {{ $probe | quote }}]
-            {{- toYaml .Values.probes.readiness | nindent 12 }}
+            periodSeconds: 5
           livenessProbe:
             exec:
               command: ["sh", "-c", {{ $probe | quote }}]
-            {{- toYaml .Values.probes.liveness | nindent 12 }}
+            periodSeconds: 15
+            failureThreshold: 3
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
