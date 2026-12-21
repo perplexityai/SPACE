@@ -86,3 +86,23 @@ config_setting(
     flag_values = {":kind_test_hooks": "true"},
     visibility = ["//visibility:public"],
 )
+
+# Platform settings for downstream-consumable packages (//bazel/seed); the
+# //bazel package loads dev-only rules, so its settings are aliases of these.
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+    visibility = ["//visibility:public"],
+)

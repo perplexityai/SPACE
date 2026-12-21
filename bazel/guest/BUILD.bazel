@@ -1,11 +1,11 @@
 load("//bazel:oci.bzl", "image_rust_input")
-load("//bazel:rust_graph.bzl", "rust_graph_test", "rust_normal_graph")
 
 # Feed the installed binaries, update catalog and seed from the same pair.
 image_rust_input(
     name = "spaced",
     context = "guest",
     visibility = [
+        "//bazel/guest/graph:__pkg__",
         "//bazel/seed:__pkg__",
         "//docker:__pkg__",
     ],
@@ -16,52 +16,9 @@ image_rust_input(
     name = "spaced-svc",
     context = "guest",
     visibility = [
+        "//bazel/guest/graph:__pkg__",
         "//bazel/seed:__pkg__",
         "//docker:__pkg__",
     ],
     deps = ["//crates/l50_app/spaced/guest/svc:spaced-svc"],
-)
-
-rust_normal_graph(
-    name = "guest_graph",
-    forbidden = {
-        "pplx_space_observability": [
-            "datadog",
-            "otel",
-            "otlp-metrics",
-        ],
-        "pplx_space_service_host": [
-            "datadog",
-            "otel",
-        ],
-        "pplx_space_spaced_guest_server": [
-            "datadog",
-            "otel",
-        ],
-        "spaced_svc": [
-            "datadog",
-            "otel",
-        ],
-    },
-    forbidden_crates = [
-        "datadog_opentelemetry",
-        "opentelemetry_otlp",
-    ],
-    required = [
-        "pplx_space_observability",
-        "pplx_space_service_host",
-        "pplx_space_spaced_guest_server",
-        "spaced",
-        "spaced_svc",
-    ],
-    roots = [
-        ":spaced",
-        ":spaced-svc",
-    ],
-)
-
-rust_graph_test(
-    name = "guest_graph_test",
-    graph = ":guest_graph",
-    visibility = ["//bazel:__pkg__"],
 )

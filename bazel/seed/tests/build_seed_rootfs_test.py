@@ -5,18 +5,23 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 import build_seed_rootfs
-import extract_spaced_version
 try:
     import usrmerge_lib
 except ImportError:  # pragma: no cover - allows standalone pytest invocation from repo root
-    from bazel.worker import usrmerge_lib
+    from bazel.usrmerge import usrmerge_lib
 import write_seed_manifest
+
+try:
+    from python.runfiles import Runfiles
+except ImportError:  # pragma: no cover
+    Runfiles = None
 
 
 class BuildSeedRootfsTest(unittest.TestCase):
@@ -68,14 +73,18 @@ version = "0.8.2"
         self.assertEqual(build_seed_rootfs.spaced_compatibility_family("0.0.7"), "0.0.7")
         self.assertEqual(build_seed_rootfs.spaced_compatibility_family("1.4.2-rc.1"), "1")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            cargo_path = tmp_path / "Cargo.toml"
-            version_out = tmp_path / "spaced_version.txt"
-            cargo_path.write_text(cargo_toml, encoding="utf-8")
-            extracted = extract_spaced_version.extract_version_file(cargo_path, version_out)
-            self.assertEqual(extracted, "0.8.2")
-            self.assertEqual(version_out.read_text(encoding="utf-8"), "0.8.2\n")
+    def test_generated_spaced_version_matches_cargo_toml(self) -> None:
+        # The seed's /etc/spaced/version comes from //bazel/core:version.bzl so
+        # downstream modules can build it; it must track the Cargo workspace.
+        if Runfiles is None or "SPACED_VERSION_FILE" not in os.environ:
+            self.skipTest("requires Bazel runfiles")
+        runfiles = Runfiles.Create()
+        cargo_toml = Path(runfiles.Rlocation(os.environ["CARGO_TOML"]))
+        version_file = Path(runfiles.Rlocation(os.environ["SPACED_VERSION_FILE"]))
+        self.assertEqual(
+            version_file.read_text(encoding="utf-8"),
+            build_seed_rootfs.parse_workspace_version(cargo_toml.read_text(encoding="utf-8")) + "\n",
+        )
 
     def test_extract_overlay_and_debugfs_fixups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

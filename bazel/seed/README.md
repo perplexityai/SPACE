@@ -2,6 +2,10 @@
 
 This package builds the SPACE Firecracker guest seed rootfs (`//bazel/seed:rootfs`) as a pure-Bazel, unprivileged, reproducible action. It requires no root privileges, no kernel loop-mounts, no Docker daemon, and no live network access at build time.
 
+## Downstream Consumption
+
+Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR).
+
 ## Two-Stage Seed Architecture
 
 Seed creation is split into a cacheable build-time stage and an unprivileged runtime finalization stage so the base ext4 image contains zero per-cluster secrets and can be built once and shared across environments.
@@ -26,13 +30,13 @@ Cluster-specific secrets and metadata are injected at runtime using `debugfs -w`
 For deployments that eliminate Stage 2 `debugfs` mutation altogether, `//bazel/seed` packages the secret-free ext4 rootfs into a standalone, base-less (`FROM scratch`) OCI artifact bundle without touching the legacy `build-seed.sh`, Docker, or Makefile pipelines:
 
 - `bazel build //bazel/seed:rootfs` builds the reproducible ext4 image (`bazel-bin/bazel/seed/rootfs.ext4`).
-- `bazel build //bazel/seed:seed_rootfs_image` packages `/rootfs.ext4` (gzip-compressed in `:seed_rootfs_layer`), `/rootfs.ext4.sha256`, and a deterministic, timestamp-free `/seed-manifest.json` (`{"schema_version": 1, "immutable": true, "arch": "amd64", "rootfs_file": "rootfs.ext4", "rootfs_sha256": "<64-char hex>"}`, uncompressed in `:seed_manifest_layer`) into a base-less `oci_image` (`:seed_rootfs_layer` + `:seed_manifest_layer` -> `:seed_rootfs_image`).
-- `bazel test //bazel/seed:seed_rootfs_image_test` verifies the OCI image layout, labels, permissions, checksum format, and manifest schema hermetically without Docker (also wired into `//bazel:main_ci_artifact_tests`).
-- `bazel run //bazel/seed:seed_rootfs_image_push -- --repository <registry>/<repo> --tag <tag>` pushes the OCI artifact directly to a container registry via `rules_oci`.
+- `bazel build //bazel/seed/image:seed_rootfs_image` packages `/rootfs.ext4` (gzip-compressed in `:seed_rootfs_layer`), `/rootfs.ext4.sha256`, and a deterministic, timestamp-free `/seed-manifest.json` (`{"schema_version": 1, "immutable": true, "arch": "amd64", "rootfs_file": "rootfs.ext4", "rootfs_sha256": "<64-char hex>"}`, uncompressed in `:seed_manifest_layer`) into a base-less `oci_image` (`:seed_rootfs_layer` + `:seed_manifest_layer` -> `:seed_rootfs_image`).
+- `bazel test //bazel/seed/tests:seed_rootfs_image_test` verifies the OCI image layout, labels, permissions, checksum format, and manifest schema hermetically without Docker (also wired into `//bazel:main_ci_artifact_tests`).
+- `bazel run //bazel/seed/image:seed_rootfs_image_push -- --repository <registry>/<repo> --tag <tag>` pushes the OCI artifact directly to a container registry via `rules_oci`.
 
 To consume the immutable seed rootfs in `build-manager` with zero Stage 2 `debugfs` mutation:
 
-1. Extract `rootfs.ext4` (and verify against `rootfs.ext4.sha256` / `seed-manifest.json`) from `//bazel/seed:seed_rootfs_image` or `:rootfs`.
+1. Extract `rootfs.ext4` (and verify against `rootfs.ext4.sha256` / `seed-manifest.json`) from `//bazel/seed/image:seed_rootfs_image` or `:rootfs`.
 2. Run `build-manager` with `SPACE_SEED_PREBUILT_IMMUTABLE=1`, `SPACE_BUILDER_TRANSPORT=spaced`, and (when live MITM CA injection is desired) `SPACE_BUILDER_INJECT_MITM_CA=1`, setting `SPACE_SEED_PREBUILT_ROOTFS` to the immutable image path and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` to its 64-character lowercase hexadecimal SHA-256 digest (not an image path, checksum-file path, or checksum-file contents). When `SPACE_BUILDER_INJECT_MITM_CA=1` is enabled, a PEM CA bundle must be mounted at `/space/etc/space-mitm/root-ca.pem` (overrideable via `SPACE_SEED_MITM_ROOT_CA_MOUNT`); missing bundles fail `ConfigureGuest` with a configuration error.
 3. These prebuilt-seed settings apply to `FromScratch` builds: submit a `FromScratch` build, register its resulting template, and then select that registered template as the base for subsequent `FromTemplate` builds.
 4. In this mode, immutable `FromScratch` staging performs no `debugfs` writes; read-only admission (`inspect_immutable_prebuilt_seed`) still requires `debugfs` to be installed or selected through `SPACE_SEED_DEBUGFS`. On a subsequent `FromTemplate` build using that registered template as its base, `build-manager` boots the immutable seed directly over the `spaced` vsock transport and, when `SPACE_BUILDER_INJECT_MITM_CA=1` is set, injects the MITM root CA live into the running guest during `ConfigureGuest`.

@@ -138,7 +138,8 @@ serialized publication. Release owners must coordinate subsequent version
 allocations against main and advance both workspace version and guest marker
 for every guest-relevant change before publishing it to existing guests.
 When advancing the workspace version in `Cargo.toml`, also update `version` in
-`MODULE.bazel`, `_WORKSPACE_VERSION` in `bazel/rust.bzl`, and any explicit
+`MODULE.bazel`, `WORKSPACE_VERSION` in `bazel/core/version.bzl` (also the
+seed rootfs `/etc/spaced/version`), and any explicit
 `version` or `CARGO_PKG_VERSION` values in `crates/**/BUILD.bazel` (and refresh
 generated files via `bazel run //bazel/gazelle:gazelle`) so Bazel-built binaries report the
 same version.

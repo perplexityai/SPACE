@@ -666,7 +666,7 @@
     "@@rules_distroless+//apt:extensions.bzl%apt": {
       "general": {
         "bzlTransitiveDigest": "ydHt0kTwuKEn1Iy55lS4vqt93Kn93DbmIWcAx6mmt2o=",
-        "usagesDigest": "Xp/pTeF+0JOyUYqbFjX4olY7uUE7PEU3lwayn/SaRJk=",
+        "usagesDigest": "1OnF+yILMck+oDo35MQonttVVfFyFeC0hIwpLR0e7dM=",
         "recordedInputs": [
           "REPO_MAPPING:rules_distroless+,bazel_lib bazel_lib+",
           "REPO_MAPPING:rules_distroless+,bazel_tools bazel_tools"
@@ -27122,7 +27122,7 @@
     "@@yq.bzl+//yq:extensions.bzl%yq": {
       "general": {
         "bzlTransitiveDigest": "tDqk+ntWTdxNAWPDjRY1uITgHbti2jcXR5ZdinltBs0=",
-        "usagesDigest": "CQg+n4fkBWK4pGK4JGTsH8nJR5koR98vlm1lioMLJXo=",
+        "usagesDigest": "12OGiCyno0uVBxj6nVp2LkUgk/t+86k8usj8W9tNjt4=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "yq_darwin_amd64": {

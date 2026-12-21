@@ -1,0 +1,13 @@
+load("@rules_python//python:defs.bzl", "py_library")
+
+# Shared by the worker image layers and the downstream-consumable seed rootfs
+# builder, so it lives outside //bazel/worker (which loads dev-only rules).
+py_library(
+    name = "usrmerge_lib",
+    srcs = ["usrmerge_lib.py"],
+    imports = ["."],
+    visibility = [
+        "//bazel/seed:__subpackages__",
+        "//bazel/worker:__pkg__",
+    ],
+)
