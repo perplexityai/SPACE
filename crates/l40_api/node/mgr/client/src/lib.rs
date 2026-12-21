@@ -336,6 +336,14 @@ fn validate_resource_status_response(
     Ok(response)
 }
 
+/// The longest node-manager waits for cleanup, reset or other exclusive work to
+/// release a sandbox before it refuses a call that needs the sandbox. A caller
+/// that must see node-manager's answer, rather than give up first, waits at
+/// least this long: sandbox-manager sets no shorter deadline on
+/// `ResumeSandbox`, or its refused-before-start mark is lost
+/// (`resume_refused_before_start_returns_to_paused_without_a_state_read`).
+pub const SANDBOX_CLAIM_WAIT_LIMIT: Duration = Duration::from_secs(30);
+
 /// Unix socket path for the node-manager gRPC service.
 pub const SOCKET_PATH: &str = pplx_space_host_layout::paths::NODE_MANAGER_SOCKET;
 const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";

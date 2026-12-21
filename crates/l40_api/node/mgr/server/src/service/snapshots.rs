@@ -397,9 +397,13 @@ impl NodeManagerService {
         balloon_hint_timeout: Option<std::time::Duration>,
     ) -> Result<(), Status> {
         validate_sandbox_id(&sandbox_id)?;
-        let owner = sandbox_id.clone();
+        let claim = if paused {
+            self.wait_for_sandbox_work(&sandbox_id).await?
+        } else {
+            self.wait_for_resume_work(&sandbox_id).await?
+        };
         let service = self.clone();
-        self.run_owned_sandbox_work(&owner, async move {
+        self.run_claimed_sandbox_work(claim, async move {
             let _gate = service.lock_sandbox_vm_cgroup_launch(&sandbox_id).await;
             service.check_execution(&sandbox_id, fence.as_ref(), false)?;
             let execution = service.recorded_execution(sandbox_id.clone()).await?;

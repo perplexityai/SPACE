@@ -14,7 +14,8 @@ use tracing::Instrument as _;
 
 type CleanupOperationResult = Result<CleanupSandboxResponse, Status>;
 const CLEANUP_OPERATION_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const CLEANUP_PHASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLEANUP_PHASE_ACQUIRE_TIMEOUT: Duration =
+    pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT;
 const CLEANUP_CLAIM_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) async fn wait_for_cleanup_phase<T>(
@@ -22,13 +23,26 @@ pub(super) async fn wait_for_cleanup_phase<T>(
     phase: impl Future<Output = T>,
     timeout_message: &'static str,
 ) -> Result<T, Status> {
+    wait_for_cleanup_phase_or(shutdown_token, phase, || {
+        Status::unavailable(timeout_message)
+    })
+    .await
+}
+
+/// [`wait_for_cleanup_phase`], answering a wait that runs out with
+/// `timed_out()`. A shutdown keeps its own refusal.
+pub(super) async fn wait_for_cleanup_phase_or<T>(
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    phase: impl Future<Output = T>,
+    timed_out: impl FnOnce() -> Status,
+) -> Result<T, Status> {
     tokio::select! {
         biased;
         _ = shutdown_token.cancelled() => {
             Err(Status::unavailable("node manager is shutting down"))
         }
         result = tokio::time::timeout(CLEANUP_PHASE_ACQUIRE_TIMEOUT, phase) => {
-            result.map_err(|_| Status::unavailable(timeout_message))
+            result.map_err(|_| timed_out())
         }
     }
 }
