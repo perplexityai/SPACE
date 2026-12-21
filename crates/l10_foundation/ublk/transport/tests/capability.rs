@@ -159,7 +159,7 @@ fn drop_takes_the_capability_from_the_effective_set_of_the_calling_thread_only()
     let before = held();
     let (dropped, wait_for_drop) = mpsc::channel();
     let (release, wait_for_release) = mpsc::channel::<()>();
-    thread::scope(|scope| {
+    thread::scope(move |scope| {
         scope.spawn(move || {
             assert_eq!(thread_caps().unwrap(), before);
             drop_effective_capability_for_current_thread(CAP_SYS_ADMIN).unwrap();
