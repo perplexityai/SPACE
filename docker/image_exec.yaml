@@ -1,3 +1,6 @@
+# Builder is a scratch transfer bundle; rollout and UI have no Rust entrypoint.
+payload_only: [builder, rollout-mng, ui]
+
 # Match every product CLI in these directories, excluding helper scripts.
 # Explicit lists fail on both missing and newly untested binaries.
 placements:
