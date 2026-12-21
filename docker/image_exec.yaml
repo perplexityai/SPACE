@@ -80,7 +80,7 @@ command_probes:
   - {image: worker, entrypoint: /usr/sbin/cryptsetup, argv: [--version], exit_code: 0, output_regex: 'cryptsetup [0-9]'}
   - {image: worker, entrypoint: /usr/sbin/dmsetup, argv: [help], exit_code: 0, output_regex: 'Usage:'}
   - {image: worker, entrypoint: /usr/sbin/modprobe, argv: [--version], exit_code: 0, output_regex: 'kmod version'}
-  - {image: worker, entrypoint: /usr/bin/sudo, argv: [-V], exit_code: 0, output_regex: 'Sudo version'}
+  - {image: worker, entrypoint: /usr/bin/sudo, argv: [-h], exit_code: 0, output_regex: '(?m)^usage: sudo '}
   - image: worker
     entrypoint: /usr/local/bin/aws
     argv: [s3, cp, /etc/os-release, 's3://example.invalid/kernel', --dryrun, --no-sign-request, --region, us-east-1]
