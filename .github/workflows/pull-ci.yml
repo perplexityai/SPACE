@@ -55,7 +55,6 @@ jobs:
     uses: ./.github/workflows/bazel-guest-kernel-ci.yml
     permissions:
       contents: read
-      packages: read
 
   # The gateway's traffic suites run via Bazel, on a host runner.
   bazel_gateway_traffic:

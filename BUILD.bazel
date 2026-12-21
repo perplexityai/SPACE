@@ -109,6 +109,7 @@ exports_files(
         "pnpm-workspace.yaml",
         "pyproject.toml",
         "rust-toolchain.toml",
+        "templates/firecracker/kernel/build-kernel.sh",
         "uv.lock",
     ],
     visibility = ["//visibility:public"],
