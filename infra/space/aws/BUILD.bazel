@@ -109,6 +109,8 @@ iac_test(
 # Terraform registry, so these run on the CI host in the infrastructure
 # workflows (--test_tag_filters=functional_test), never in the default
 # `test:ci` set, which excludes `external`.
+# Note: these roots contain HCL `*.tf` files only (`*.tf.json` is not staged;
+# add `*.tf.json` to the globs below if JSON-syntax Terraform files are added).
 _FUNCTIONAL_TAGS = [
     "external",
     "functional_test",
