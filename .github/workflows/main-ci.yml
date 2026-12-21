@@ -130,15 +130,14 @@ jobs:
   artifacts:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/artifact-ci.yml
-    # Reads the third-party image mirror, writes the bundle builds' layer cache
-    # (ghcr.io/perplexityai/space-bundle-cache), and the bundle build exchanges
-    # this job's OIDC token for the image push role.
+    # Reads the third-party image mirror and writes the bundle builds' layer
+    # cache (ghcr.io/perplexityai/space-bundle-cache). It builds without
+    # publishing: bazel-main-artifacts-ci.yml publishes the images. The called
+    # bundle job declares id-token: write, so this caller must still grant it.
     permissions:
       contents: read
       packages: write
       id-token: write
-    with:
-      publish: true
 
   # Builds the Firecracker guest kernel (x86_64 and aarch64) and runs hermetic
   # QEMU TCG boot smoke tests on RBE alongside the shell unit tests.

@@ -233,6 +233,7 @@ class OidcTokenTests(unittest.TestCase):
     PUBLISHING = {
         ("main-ci.yml", "artifacts"),
         ("artifact-ci.yml", "bundle_images"),
+        ("bazel-main-artifacts-ci.yml", "publish-images"),
     }
     ENVIRONMENT_SCOPED = {
         ("reference-deployment.yml", "apply"): "reference-deployment",
