@@ -342,8 +342,8 @@ the slowest shard, so more shards would not shorten the run below it.
 
 ## The whole suite on one host
 
-`scripts/tests/smoke-kind-parallel.sh` runs every CI smoke shard's work on one
-Linux/KVM host at once, as N isolated benches side by side. It is the default
+`scripts/tests/smoke-kind-parallel.sh` runs the selected smoke suite on one
+Linux/KVM host as N isolated benches side by side. It is the default
 way to run the whole typed suite **on a dedicated Linux KVM development host
 whose owner has agreed to the host-wide changes listed below**. It has been run
 on two host shapes so far, 32 CPUs with 123 GiB of memory and 48 CPUs with
@@ -353,6 +353,8 @@ bring up one stack and run `scripts/tests/smoke-kind-typed.sh all` (see
 [CI smoke partitions](#ci-smoke-partitions)).
 
 ```bash
+# Match pull-request CI. For release smoke use SPACE_SMOKE_TIERS=routine.
+export SPACE_SMOKE_TIERS=routine,main SPACE_SMOKE_BROWSER_SCENARIOS=withhold
 scripts/tests/smoke-kind-parallel.sh --benches 4            # one command, one summary
 scripts/tests/smoke-kind-parallel.sh --benches 4 --keep     # leave the benches up
 scripts/tests/smoke-kind-parallel.sh teardown               # remove what a run left
@@ -2627,10 +2629,18 @@ subchart; pure policy checks do not need that dependency.
 
 The local Docker handoff and incremental Cargo helpers remain available.
 Bazel CI builds its own images; it does not publish Docker Rust handoffs or
-save incremental Cargo build state. To reproduce a shard, use `scripts/tests/smoke-kind-typed.sh all 1/14` (through
-`14/14`) with the same admin-token setup as a full `all` run, on a bench brought
-up with `SPACE_KIND_TELEMETRY_MODE=otel` and that variable still set, as CI
-does. With the variable set, a bench in another mode fails any shard holding a
+save incremental Cargo build state. To reproduce a pull-request shard, set
+both filters before partitioning. For release smoke, change only the tier
+selection to `routine`.
+
+```bash
+export SPACE_SMOKE_TIERS=routine,main SPACE_SMOKE_BROWSER_SCENARIOS=withhold
+scripts/tests/smoke-kind-typed.sh all 1/14
+```
+
+For each shard through `14/14`, use the same admin-token setup as a full
+`all` run, on a bench brought up with `SPACE_KIND_TELEMETRY_MODE=otel` and
+that variable still set, as CI does. With the variable set, a bench in another mode fails any shard holding a
 scenario that declares a telemetry mode, the brownout's included; without it,
 each such shard skips those scenarios and can pass. The direct CLI equivalent
 is `python -m space_smoke run --all --shard 1/14` for the selected API surface.
