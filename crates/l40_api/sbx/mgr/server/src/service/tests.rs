@@ -662,6 +662,37 @@ pub(crate) mod service_tests {
     }
 
     #[test]
+    fn pool_create_preserves_the_resume_receipt_and_route() {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+        for shape in [
+            None,
+            Some(SandboxEffectiveShape {
+                vcpu: Some(8),
+                applied_vcpu: Some(2),
+                ..Default::default()
+            }),
+        ] {
+            let resumed = ResumeResponse {
+                effective_shape: shape,
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    route_generation: Some(4),
+                    ..Default::default()
+                }),
+            };
+            let created = super::grpc_core::resumed_pool_create_response(
+                (row.clone(), resumed.clone()),
+                BootMode::BaseSnapshot,
+            );
+            assert_eq!(created.sandbox_id, id);
+            assert_eq!(created.route_identity, resumed.route_identity);
+            assert_eq!(created.effective_shape, shape);
+        }
+    }
+
+    #[test]
     fn pool_create_forwards_route_identity_to_adoption() {
         let route_identity = crate::proto::SpaceApiRouteIdentity {
             route_generation: Some(1),

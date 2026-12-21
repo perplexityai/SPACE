@@ -121,6 +121,9 @@ context. Keep event names domain-level: prefer `pause_requested` or
   When Kubernetes receives both Wake and readiness observations, it uses
   the latest nonempty observation as a unit. A resize can intervene, so
   missing dimensions are not backfilled from an earlier sample.
+  Legacy readiness without execution identity supplies no applied limits.
+  A checkpoint reattach or a busy Wake guard can also omit guest shape
+  when metadata cannot be tied to the completed execution.
 - For runtime and guest readiness events, include boot type, runtime PID,
   guest CID/IP/gateway, network slot, readiness elapsed time, guest uptime,
   guest `spaced_version`, and timeout/error details when available. For

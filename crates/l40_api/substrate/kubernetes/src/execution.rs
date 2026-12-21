@@ -2546,13 +2546,10 @@ impl KubernetesSubstrate {
                 }
             };
 
-            let emit_wake_completed = |readiness_fallback: bool| {
-                let mut details = SandboxEventDetails::default()
+            let emit_wake_completed = |readiness| {
+                let details = SandboxEventDetails::default()
                     .operation("wake_execution")
                     .target_state(target_state.to_string());
-                if readiness_fallback {
-                    details = details.reason("resident_route_unchanged_readiness_fallback");
-                }
                 SandboxEvent::new(
                     sandbox_id,
                     SandboxEventType::WakeCompleted,
@@ -2561,11 +2558,11 @@ impl KubernetesSubstrate {
                 .emit_with(sandbox_template_event_details(
                     &sandbox,
                     restore_storage_uri,
-                    wake_outcome.record(details),
+                    wake_outcome.record(details, readiness),
                 ));
             };
             if wake_outcome.dispatch.was_dispatched() && wake_outcome.landed {
-                emit_wake_completed(false);
+                emit_wake_completed(None);
             }
 
             applied = wake_outcome.applied_shape();
@@ -2641,7 +2638,7 @@ impl KubernetesSubstrate {
             }?;
 
             if wake_outcome.dispatch.was_dispatched() && !wake_outcome.landed {
-                emit_wake_completed(true);
+                emit_wake_completed(applied);
             }
 
             Ok((binding, owned_attempt))

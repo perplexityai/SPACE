@@ -187,16 +187,17 @@ impl KubernetesSubstrate {
                     )
                     .await?;
                 let execution = fence.execution;
+                let target = PodProxyWaitTarget {
+                    pod_name: &execution.pod_name,
+                    pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
+                    generation: execution.generation,
+                };
                 let (_, phase_deadline) = self.budgets.ready_wait_bounds(self.budgets.create_ready);
                 let (pod_ip, binding) = self
                     .wait_for_pod_proxy_reachable(
                         request.metric_identity,
                         sandbox_id,
-                        PodProxyWaitTarget {
-                            pod_name: &execution.pod_name,
-                            pod_uid: execution.pod_uid.as_ref().map(PodUid::as_str),
-                            generation: execution.generation,
-                        },
+                        target,
                         "create_join",
                         phase_deadline,
                     )
@@ -216,7 +217,7 @@ impl KubernetesSubstrate {
                                 request.command_ready_wait,
                             )
                             .min(remaining_ready_window(phase_deadline)),
-                            CommandReadyPod::PreResolved(pod_ip),
+                            CommandReadyPod::PreResolved(pod_ip, Some(target)),
                             Some(request.template_ref.template.as_str()),
                         )
                         .await
@@ -501,6 +502,11 @@ impl KubernetesSubstrate {
         );
 
         let pod_uid = pod.uid().map(str::to_owned);
+        let target = PodProxyWaitTarget {
+            pod_name: &pod_name,
+            pod_uid: pod_uid.as_deref(),
+            generation: execution.generation,
+        };
         let pod_ip = assigned_pod_ip(&pod)?;
         let phase = normalize_pod_phase(pod.phase().map(str::to_owned), "pending");
 
@@ -581,11 +587,7 @@ impl KubernetesSubstrate {
                     self.wait_for_owned_create_pod_proxy_reachable(
                         request.metric_identity,
                         sandbox_id,
-                        PodProxyWaitTarget {
-                            pod_name: &pod_name,
-                            pod_uid: pod_uid.as_deref(),
-                            generation: execution.generation,
-                        },
+                        target,
                         "create",
                         data_plane_deadline,
                         (!kueue_cleanup_exhausted).then(|| {
@@ -791,7 +793,7 @@ impl KubernetesSubstrate {
                                 request.command_ready_wait,
                             )
                             .min(remaining_ready_window(phase_deadline)),
-                            CommandReadyPod::PreResolved(pod_ip),
+                            CommandReadyPod::PreResolved(pod_ip, Some(target)),
                             Some(request.template_ref.template.as_str()),
                         )
                         .await?

@@ -18,7 +18,17 @@ impl SelectedWakeOutcome {
         pplx_space_substrate::AppliedSandboxResources::from_proto(self.effective_shape)
     }
 
-    pub(crate) fn record(self, details: SandboxEventDetails) -> SandboxEventDetails {
+    pub(crate) fn record(
+        self,
+        details: SandboxEventDetails,
+        readiness: Option<pplx_space_substrate::AppliedSandboxResources>,
+    ) -> SandboxEventDetails {
+        if !self.landed {
+            let applied = readiness.unwrap_or_default();
+            return details
+                .reason("resident_route_unchanged_readiness_fallback")
+                .applied_shape(applied.vcpu, applied.memory_mib);
+        }
         let shape = self.effective_shape.unwrap_or_default();
         let applied = self.applied_shape().unwrap_or_default();
         details

@@ -33,7 +33,7 @@ fn wake_receipt_keeps_legacy_guest_shape_separate_from_verified_dimensions() {
                 applied_memory_mib: memory_verified.then_some(4096),
             }),
         };
-        let event = outcome.record(SandboxEventDetails::default());
+        let event = outcome.record(SandboxEventDetails::default(), None);
         assert_eq!(event.effective_vcpu.as_deref(), Some("8"));
         assert_eq!(event.effective_memory_mib.as_deref(), Some("4096"));
         assert_eq!(event.applied_vcpu.as_deref(), verified.then_some("2"));
@@ -42,6 +42,31 @@ fn wake_receipt_keeps_legacy_guest_shape_separate_from_verified_dimensions() {
             memory_verified.then_some("4096")
         );
     }
+}
+
+#[test]
+fn wake_receipt_fallback_records_only_verified_readiness_dimensions() {
+    let outcome = wake::SelectedWakeOutcome {
+        dispatch: WakeDispatchStatus::MayHaveLanded,
+        landed: false,
+        pod_ip: None,
+        effective_shape: None,
+    };
+    for memory_mib in [Some(512), None] {
+        let ready = pplx_space_substrate::AppliedSandboxResources {
+            vcpu: Some(1),
+            memory_mib,
+        };
+        let event = outcome.record(SandboxEventDetails::default(), Some(ready));
+        assert_eq!(event.applied_vcpu.as_deref(), Some("1"));
+        assert_eq!(
+            event.applied_memory_mib.as_deref(),
+            memory_mib.map(|_| "512")
+        );
+        assert!(event.effective_vcpu.is_none());
+    }
+    let unknown = outcome.record(SandboxEventDetails::default(), None);
+    assert!(unknown.applied_vcpu.is_none() && unknown.applied_memory_mib.is_none());
 }
 
 #[test]

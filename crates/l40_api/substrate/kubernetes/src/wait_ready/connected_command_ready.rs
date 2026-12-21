@@ -5,7 +5,7 @@ use super::super::*;
 
 #[derive(Clone, Copy)]
 pub(crate) enum CommandReadyPod<'a> {
-    PreResolved(PodIp),
+    PreResolved(PodIp, Option<super::PodProxyWaitTarget<'a>>),
     /// Preserve the pre-route legacy behavior: resolve the active execution on
     /// each retry without claiming that guest readiness proves route identity.
     ResolveLegacy,
@@ -83,7 +83,7 @@ impl KubernetesSubstrate {
             pre_resolved_pod_ip,
             resolve_legacy,
         ) = match pod {
-            CommandReadyPod::PreResolved(pod_ip) => (None, None, Some(pod_ip), false),
+            CommandReadyPod::PreResolved(pod_ip, _) => (None, None, Some(pod_ip), false),
             CommandReadyPod::ResolveLegacy => (None, None, None, true),
             CommandReadyPod::SelectedRoute {
                 route_identity,
@@ -263,6 +263,13 @@ impl KubernetesSubstrate {
                                 .ok_or_else(|| SubstrateError::Unavailable {
                                 message: "sandbox has no active Kubernetes execution".to_string(),
                             })?;
+                            // The active row can change while probing a resolved IP.
+                            // Legacy probes have no target to compare against.
+                            let verified = matches!(pod, CommandReadyPod::PreResolved(_, Some(target))
+                                if target.generation == execution.generation
+                                    && target.pod_name == execution.pod_name
+                                    && target.pod_uid.is_some()
+                                    && target.pod_uid == execution.pod_uid.as_ref().map(PodUid::as_str));
                             return Ok((
                                 ExecutionBinding {
                                     execution_object_id: execution.pod_name,
@@ -274,7 +281,7 @@ impl KubernetesSubstrate {
                                         execution.generation,
                                     )?,
                                 },
-                                shape,
+                                shape.filter(|_| verified),
                             ));
                         }
                         Ok(Err(err))

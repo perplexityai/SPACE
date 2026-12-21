@@ -401,6 +401,15 @@ impl SandboxManagerService {
         &self,
         request: Request<ResumeRequest>,
     ) -> Result<Response<ResumeResponse>, Status> {
+        let (_, response) = self.resume_with_row(request).await?;
+        Ok(Response::new(response))
+    }
+
+    // Pool adoption needs both the row and the receipt from the same execution.
+    pub(in crate::service) async fn resume_with_row(
+        &self,
+        request: Request<ResumeRequest>,
+    ) -> Result<(crate::db::SandboxRow, ResumeResponse), Status> {
         let peer = self.authorize_peer(&request, "Resume", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
         let req = request.get_ref();
         let policy = req
@@ -457,10 +466,11 @@ impl SandboxManagerService {
         }
         let sandbox = self.lookup_sandbox(&sandbox_id)?;
         // Keep both guards until the receipt is sampled from this execution.
-        Ok(Response::new(ResumeResponse {
+        let response = ResumeResponse {
             effective_shape: super::super::tail_support::recorded_effective_shape(&sandbox_id),
             route_identity: space_api_route_identity_to_wire(&sandbox.space_api_route_identity),
-        }))
+        };
+        Ok((sandbox, response))
     }
 
     pub(in crate::service) async fn wake(
