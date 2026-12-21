@@ -122,6 +122,25 @@ space_py_test(
     ],
 )
 
+space_py_test(
+    name = "downstream_load_guard_test",
+    size = "small",
+    srcs = [
+        "downstream_load_guard.py",
+        "downstream_load_guard_test.py",
+    ],
+    data = [
+        "@space_bazel_files//:all",
+        "@space_bazel_files//:manifest.txt",
+    ],
+    env = {
+        "SPACE_BAZEL_FILES_MANIFEST": "$(rlocationpath @space_bazel_files//:manifest.txt)",
+        "SPACE_DOWNSTREAM_EXCLUDE_PREFIXES": "shim/tests",
+        "SPACE_DOWNSTREAM_SEED_PREFIXES": "crates/,shim",
+    },
+    deps = ["@rules_python//python/runfiles"],
+)
+
 _WINDOWS_GUEST_TARGETS = [
     "//crates/l10_foundation/windows/vsock:lib",
     "//crates/l10_foundation/windows/vsock:unit_test",
