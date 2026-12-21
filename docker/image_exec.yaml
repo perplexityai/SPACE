@@ -88,16 +88,34 @@ command_probes:
     output_regex: 'dryrun.*upload:'
   - {image: rollout-mng, argv: [--help], exit_code: 0, output_regex: 'usage:'}
   - {image: rollout-mng, entrypoint: /usr/local/bin/kubectl, argv: [version, --client], exit_code: 0, output_regex: 'Client Version: v[0-9]'}
-  # The runner rejects arguments before contacting a cluster.
+  # The documented runner invokes the suite with sys.executable. Selecting
+  # manual tests by category is rejected after loading the adapters but
+  # before any cluster work. Use only offline fixture settings.
   - image: api
-    entrypoint: /space/smoke/venv/bin/python
-    argv: [/space/smoke/suites/scripts/space-cluster-smoke.py, --help]
+    entrypoint: /usr/bin/env
+    argv:
+      - -i
+      - E2B_DOMAIN=example.invalid
+      - E2B_API_KEY=fixture
+      - SPACE_METRICS_SINK=off
+      - SPACE_SMOKE_SUITES=network-policy
+      - SPACE_SMOKE_TIERS=manual
+      - /space/smoke/venv/bin/python
+      - /space/smoke/suites/scripts/space-cluster-smoke.py
     exit_code: 1
-    output_regex: 'takes no arguments'
+    output_regex: 'manual scenarios run only by name'
   - image: api
-    entrypoint: /space/smoke/venv/bin/python
+    entrypoint: /usr/bin/env
     workdir: /space/smoke/suites
-    argv: [-c, 'import space_smoke, e2b, e2b_code_interpreter, pydantic, boto3; print("suite imports OK")']
+    argv:
+      - -i
+      - /space/smoke/venv/bin/python
+      - -c
+      - |
+        import subprocess, sys
+        import space_smoke, e2b, e2b_code_interpreter, pydantic, boto3
+        subprocess.run([sys.executable, "-c", "import e2b, space_smoke.adapters"], check=True)
+        print("suite imports OK")
     exit_code: 0
     output_regex: 'suite imports OK'
   # Keep the image's default user, working directory and origins. Wait for
