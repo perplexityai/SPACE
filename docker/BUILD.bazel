@@ -29,6 +29,7 @@ exports_files(
         "Dockerfile.space-rollout-mng",
         "Dockerfile.ui",
         "Dockerfile.worker",
+        "image_exec.yaml",
         "run-cargo-with-sccache.sh",
     ],
     visibility = ["//visibility:public"],
