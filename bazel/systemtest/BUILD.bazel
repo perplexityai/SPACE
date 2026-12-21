@@ -259,14 +259,21 @@ _KIND_SMOKE_SHARD_COUNT = 14
     systemtest(
         name = "kind_smoke_shard_{}_test".format(shard),
         timeout = "eternal",
-        env = with_kind_rust_build_env(dict(
-            _KIND_KUBERNETES_SMOKE_BASE_ENV,
-            SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
-            # Same tiers as Main CI (`smoke_tiers: routine,main` in main-ci.yml),
-            # which this matrix shadows on the same events. Set here rather than
-            # with `--test_env` so the label selects the same scenarios everywhere.
-            SPACE_SMOKE_TIERS = "routine,main",
-        )),
+        # Hook-enabled runs include main-tier placement coverage even on
+        # PRs. The on-demand release smoke uses only the routine tier.
+        env = select({
+            "//bazel/core:kind_test_hooks_enabled": dict(
+                _KIND_KUBERNETES_SMOKE_BASE_ENV,
+                SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+                SPACE_KIND_RUST_BUILD = "test-hooks",
+                SPACE_SMOKE_TIERS = "routine,main",
+            ),
+            "//conditions:default": dict(
+                _KIND_KUBERNETES_SMOKE_BASE_ENV,
+                SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+                SPACE_KIND_RUST_BUILD = "release",
+            ),
+        }),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_cluster"],
         tags = [
@@ -320,3 +327,13 @@ _KIND_FIREWALL_RULES_SCENARIOS = {
     )
     for short_name, scenario in _KIND_FIREWALL_RULES_SCENARIOS.items()
 ]
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = [
+        "BUILD.bazel",
+        "kind_host_salt.txt",
+        "kind_kubernetes_smoke_test.sh",
+    ],
+)
