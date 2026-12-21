@@ -273,19 +273,30 @@ class NativeSandboxFactory:
             expected_status=200,
         )
 
-    def patch_guest_config(
-        self, sandbox_id: str, patch: Mapping[str, object]
-    ) -> None:
-        """Patch a sandbox guest_config through PATCH and await the operation."""
+    def set_privilege_elevation(
+        self,
+        sandbox_id: str,
+        *,
+        enabled: bool | None = None,
+        timeout: int | str | None = None,
+        inherit_template_default: bool = False,
+    ) -> dict[str, object]:
+        """Update sandbox privilege_elevation via PUT guest-config/privilege-elevation."""
 
-        response = self._json_request(
-            "PATCH",
-            f"/v1/sandboxes/{quote(sandbox_id, safe='')}",
-            body={"guest_config": dict(patch)},
-            mutation="patch-guest-config",
-            expected_status=202,
+        body: dict[str, object] = {}
+        if inherit_template_default:
+            body["inherit_template_default"] = True
+        elif enabled is not None:
+            body["enabled"] = enabled
+        if timeout is not None:
+            body["timeout"] = timeout
+        return self._json_request(
+            "PUT",
+            f"/v1/sandboxes/{quote(sandbox_id, safe='')}/guest-config/privilege-elevation",
+            body=body,
+            mutation="set-privilege-elevation",
+            expected_status=200,
         )
-        self._wait_operation(_required_string(response, "operation_id"))
 
     def get_guest_config(self, sandbox_id: str) -> dict[str, object]:
         """Read the sandbox's effective guest configuration and apply status."""
@@ -817,8 +828,19 @@ class _NativeSandbox:
     def get_network_policy(self) -> dict[str, object]:
         return self._factory.get_network_policy(self.sandbox_id)
 
-    def patch_guest_config(self, patch: Mapping[str, object]) -> None:
-        self._factory.patch_guest_config(self.sandbox_id, patch)
+    def set_privilege_elevation(
+        self,
+        *,
+        enabled: bool | None = None,
+        timeout: int | str | None = None,
+        inherit_template_default: bool = False,
+    ) -> dict[str, object]:
+        return self._factory.set_privilege_elevation(
+            self.sandbox_id,
+            enabled=enabled,
+            timeout=timeout,
+            inherit_template_default=inherit_template_default,
+        )
 
     def get_guest_config(self) -> dict[str, object]:
         return self._factory.get_guest_config(self.sandbox_id)

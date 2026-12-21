@@ -310,6 +310,10 @@ impl SandboxLifecycleOperationPayload {
 pub struct UpdateSandboxOperationPayload {
     pub sandbox_id: PublicSandboxId,
     pub request: PublicUpdateSandboxRequest,
+    /// Legacy `guest_config` patch decoded from in-flight operations enqueued
+    /// before live guest-config updates moved to `PUT .../guest-config/*`.
+    /// Never populated on newly submitted operations.
+    pub legacy_guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 }
 
 /// Wire representation of [`UpdateSandboxOperationPayload`].
@@ -327,24 +331,21 @@ struct UpdateSandboxOperationPayloadWire {
 }
 
 impl From<UpdateSandboxOperationPayload> for UpdateSandboxOperationPayloadWire {
-    fn from(mut payload: UpdateSandboxOperationPayload) -> Self {
-        let guest_config = payload.request.guest_config.take();
+    fn from(payload: UpdateSandboxOperationPayload) -> Self {
         Self {
             sandbox_id: payload.sandbox_id,
             request: payload.request,
-            guest_config,
+            guest_config: payload.legacy_guest_config,
         }
     }
 }
 
 impl From<UpdateSandboxOperationPayloadWire> for UpdateSandboxOperationPayload {
-    fn from(mut wire: UpdateSandboxOperationPayloadWire) -> Self {
-        if wire.guest_config.is_some() {
-            wire.request.guest_config = wire.guest_config;
-        }
+    fn from(wire: UpdateSandboxOperationPayloadWire) -> Self {
         Self {
             sandbox_id: wire.sandbox_id,
             request: wire.request,
+            legacy_guest_config: wire.guest_config,
         }
     }
 }
@@ -419,7 +420,7 @@ impl UpdateSandboxOperationExecutor {
                 &self.pool,
                 &sandbox,
                 sandbox_uuid.into(),
-                controller_update_request(payload.request),
+                controller_update_request(payload.request, payload.legacy_guest_config),
                 None,
             )
             .await?;
@@ -1026,6 +1027,7 @@ pub(crate) fn controller_create_request(
 
 fn controller_update_request(
     request: PublicUpdateSandboxRequest,
+    legacy_guest_config: Option<pplx_space_guest_config::GuestConfigPatch>,
 ) -> ControllerUpdateSandboxRequest {
     let resources = request
         .resources
@@ -1048,7 +1050,7 @@ fn controller_update_request(
                 ControllerSandboxNetworkPolicyPatch::InheritTemplateDefault
             }
         }),
-        guest_config: request.guest_config,
+        guest_config: legacy_guest_config,
     }
 }
 

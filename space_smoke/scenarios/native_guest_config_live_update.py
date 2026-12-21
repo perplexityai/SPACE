@@ -11,7 +11,13 @@ from space_smoke.capabilities import CommandSandbox
 
 
 class _GuestConfigSandbox(CommandSandbox, Protocol):
-    def patch_guest_config(self, patch: Mapping[str, object]) -> None: ...
+    def set_privilege_elevation(
+        self,
+        *,
+        enabled: bool | None = None,
+        timeout: int | str | None = None,
+        inherit_template_default: bool = False,
+    ) -> dict[str, object]: ...
 
     def get_guest_config(self) -> dict[str, object]: ...
 
@@ -37,12 +43,6 @@ def _effective_privilege_elevation(document: Mapping[str, object]) -> str | None
     elevation = access.get("privilege_elevation") if isinstance(access, dict) else None
     value = elevation.get("value") if isinstance(elevation, dict) else None
     return value if isinstance(value, str) else None
-
-
-def _setting_patch(privilege_elevation: str | None) -> dict[str, object]:
-    if privilege_elevation is None:
-        return {"mode": "inherit_template_default"}
-    return {"mode": "set", "value": privilege_elevation}
 
 
 def _wait_for_guest_config_converged(
@@ -82,7 +82,7 @@ def _wait_for_guest_config_converged(
     return last_document
 
 
-def _patch_and_verify(
+def _set_and_verify(
     test: smoke.CommandSandboxFixture,
     sandbox: _GuestConfigSandbox,
     *,
@@ -90,16 +90,17 @@ def _patch_and_verify(
     expected_probe: str,
     expected_effective: str,
 ) -> None:
-    sandbox.patch_guest_config(
-        {"access": {"privilege_elevation": _setting_patch(privilege_elevation)}}
-    )
+    if privilege_elevation is None:
+        sandbox.set_privilege_elevation(inherit_template_default=True)
+    else:
+        sandbox.set_privilege_elevation(enabled=(privilege_elevation == "enabled"))
     test.wait_until_command_matches(
         _SUDO_PROBE_COMMAND,
         stdout=expected_probe,
         timeout=int(_CONVERGENCE_TIMEOUT_SECONDS),
         failure_message=(
             f"sudo probe did not converge to {expected_probe} after "
-            f"guest_config patch ({privilege_elevation!r})"
+            f"privilege_elevation update ({privilege_elevation!r})"
         ),
     )
     _wait_for_guest_config_converged(
@@ -112,9 +113,10 @@ def _patch_and_verify(
 
 @smoke.scenario("native.guest_config_live_update", api_surfaces=("native",))
 def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
-    """PATCHing a running sandbox's guest_config toggles sudo in place without
-    rebooting, reflects applied state on GET guest-config, persists across
-    suspend/restore, and supports clearing the override back to template default.
+    """Updating privilege_elevation via PUT guest-config/privilege-elevation
+    toggles sudo in place without rebooting, reflects applied state on GET
+    guest-config, persists across suspend/restore, and supports clearing the
+    override back to template default.
     """
 
     sandbox = cast(_GuestConfigSandbox, test.sandbox)
@@ -142,7 +144,7 @@ def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
         test.record("initial_privilege_elevation", initial_effective)
 
     with test.phase("live update disables privilege_elevation"):
-        _patch_and_verify(
+        _set_and_verify(
             test,
             sandbox,
             privilege_elevation="disabled",
@@ -151,7 +153,7 @@ def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
         )
 
     with test.phase("live update enables privilege_elevation"):
-        _patch_and_verify(
+        _set_and_verify(
             test,
             sandbox,
             privilege_elevation="enabled",
@@ -160,7 +162,7 @@ def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
         )
 
     with test.phase("live update disables privilege_elevation without rebooting"):
-        _patch_and_verify(
+        _set_and_verify(
             test,
             sandbox,
             privilege_elevation="disabled",
@@ -193,7 +195,7 @@ def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
         )
 
     with test.phase("clear override to inherit template default"):
-        _patch_and_verify(
+        _set_and_verify(
             test,
             sandbox,
             privilege_elevation=None,
@@ -202,32 +204,21 @@ def guest_config_live_update(test: smoke.CommandSandboxFixture) -> None:
         )
 
     with test.phase("time-bound privilege_elevation automatically revokes on expiry"):
-        _patch_and_verify(
+        _set_and_verify(
             test,
             sandbox,
             privilege_elevation="disabled",
             expected_probe=DENIED,
             expected_effective="disabled",
         )
-        sandbox.patch_guest_config(
-            {
-                "access": {
-                    "privilege_elevation": {
-                        "mode": "set",
-                        "value": "enabled",
-                        "timeout": 8,
-                    }
-                }
-            }
-        )
-        timed_doc = sandbox.get_guest_config()
+        timed_doc = sandbox.set_privilege_elevation(enabled=True, timeout=8)
         effective = timed_doc.get("effective")
         access = effective.get("access") if isinstance(effective, dict) else None
         setting = access.get("privilege_elevation") if isinstance(access, dict) else None
         expires_at = setting.get("expires_at") if isinstance(setting, dict) else None
         test.verify(
             isinstance(expires_at, str) and bool(expires_at),
-            "time-bound privilege_elevation grant did not expose expires_at on GET guest-config",
+            "time-bound privilege_elevation grant did not expose expires_at",
             guest_config=timed_doc,
         )
         test.wait_until_command_matches(
