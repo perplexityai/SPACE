@@ -759,8 +759,8 @@ impl K8sStore {
             // can re-drive. A suspended evacuation's marker keeps the
             // preexisting bounded takeover behavior, with the marker owner
             // still in control; a stopped re-placement's refuses the wake.
-            let restore_claim = match preclaimed_restore_claim {
-                Some(restore_claim) => Some(restore_claim),
+            let (restore_claim, acquired_locally) = match preclaimed_restore_claim {
+                Some(restore_claim) => (Some(restore_claim), false),
                 None => {
                     let restore_claim = self
                         .claim_markerless_restoring_restore_lease(sandbox_id)
@@ -769,11 +769,30 @@ impl K8sStore {
                         self.refuse_user_wake_of_stopped_re_placement(sandbox_id)
                             .await?;
                     }
-                    restore_claim
+                    (restore_claim, true)
+                }
+            };
+            let sandbox = match self.require_sandbox(sandbox_id).await {
+                Ok(sandbox) => sandbox,
+                Err(error) => {
+                    if acquired_locally
+                        && let Some(RestoreClaim::RedroveRestoring {
+                            restore_lease_token: Some(token),
+                        }) = restore_claim
+                        && let Err(release_error) =
+                            self.release_user_restore_lease(sandbox_id, token).await
+                    {
+                        tracing::warn!(
+                            sandbox_id = %sandbox_id,
+                            error = %release_error,
+                            "failed to release restoring lease after sandbox reload failure"
+                        );
+                    }
+                    return Err(error);
                 }
             };
             return Ok(PreparedWakeSandbox {
-                sandbox: self.require_sandbox(sandbox_id).await?,
+                sandbox,
                 restore_started: false,
                 restore_claim,
             });
