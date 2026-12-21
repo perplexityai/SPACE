@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regression test for ci/scripts/mirror-images.sh against a fake docker: jobs
+# Regression test for ci/scripts/mirror-images.sh against fake Docker and crane: jobs
 # take the mirror by digest, or a name pinned by digest only through the tag
 # that records its verified pairing, and only while it names the listed
 # digest; they fall back to the source's digest, or to the index a name pins,
@@ -47,6 +47,10 @@ cat >"${WORK_DIR}/bin/docker" <<'SH'
 # digest each upstream name serves, as an index for a name pinned by digest
 # and as a single manifest otherwise.
 printf '%s\n' "$*" >>"${FAKE_CALLS}"
+if [[ "${0##*/}" == docker && "${PUBLISH_TEST:-}" == publish ]]; then
+    echo "unexpected Docker call in publish" >&2
+    exit 99
+fi
 ref="${*: -1}"
 [[ " ${FAKE_HANG:-} " != *" ${ref} "* ]] || exec sleep 60
 case "$1 ${2:-} ${3:-}" in
@@ -91,10 +95,27 @@ case "$1 ${2:-} ${3:-}" in
         fi
         grep -qxF -- "${ref}" "${FAKE_REGISTRY}" || grep -qF -- "${ref}=" "${FAKE_REGISTRY}"
         ;;
-    "buildx imagetools create")
+    "digest "*)
+        for pair in ${FAKE_SERVES:-}; do
+            [[ "${pair%=*}" == "$ref" && "$2 $3" == "--platform linux/amd64" ]] || continue
+            echo "${pair##*=}"
+            exit 0
+        done
+        named="$(grep -F -- "${ref}=" "${FAKE_REGISTRY}" | tail -n 1)"
+        if [[ -n "$named" ]]; then
+            echo "${named#*=}"
+        elif grep -qxF -- "$ref" "$FAKE_REGISTRY"; then
+            echo "${ref#*@}"
+        else
+            echo "manifest unknown: $ref" >&2
+            exit 1
+        fi
+        ;;
+    "copy "*)
+        ref="$2"
         [ -z "${FAKE_CREATE_FAILS:-}" ] || exit 1
         [[ " ${FAKE_UNREACHABLE:-} " != *" ${ref} "* ]] || exit 1
-        destination="${*: -2:1}"
+        destination="$3"
         digest="${FAKE_CREATE_DIGEST:-${ref}}"
         printf '%s@%s\n%s=%s\n' "${destination%:*}" "${digest#*@}" "${destination}" "${digest#*@}" >>"${FAKE_REGISTRY}"
         ;;
@@ -102,6 +123,7 @@ case "$1 ${2:-} ${3:-}" in
 esac
 SH
 chmod +x "${WORK_DIR}/bin/docker"
+ln -s docker "${WORK_DIR}/bin/crane"
 printf '# comment\n\n%s %s %s %s\n%s %s %s\n' \
     "${NAME}" "${DIGEST}" "${DESTINATION}" "${OTHER%@*}" \
     "${PINNED_NAME}" "${PINNED_DIGEST}" "${PINNED_DESTINATION}" >"${WORK_DIR}/list"
@@ -126,6 +148,7 @@ run() {
     # shellcheck disable=SC2086 # one manifest or tag per word
     printf '%s\n' ${registry} >"${WORK_DIR}/registry"
     PATH="${WORK_DIR}/bin:${PATH}" \
+        CRANE="${WORK_DIR}/bin/crane" PUBLISH_TEST="$1" \
         FAKE_CALLS="${WORK_DIR}/calls" FAKE_REGISTRY="${WORK_DIR}/registry" FAKE_LOCAL="${WORK_DIR}/local" \
         FAKE_PULLABLE="${pullable}" \
         SPACE_MIRRORED_IMAGES="${SPACE_MIRRORED_IMAGES:-${WORK_DIR}/list}" \
@@ -244,8 +267,8 @@ run "" "" verified "${NAME%:*}:17" && fail "verified accepted an unlisted name"
 
 # ── publish ──────────────────────────────────────────────────────────────────
 run "" "${MIRROR} ${PINNED_MIRROR} ${PINNED_RECORD}=${PINNED_DIGEST}" publish || fail "publish of mirrored digests exited nonzero"
-grep -q "imagetools create" "${WORK_DIR}/calls" && fail "publish copied a digest already mirrored"
-grep -qF -- "--format {{json .Manifest}} ${PINNED_NAME}" "${WORK_DIR}/calls" &&
+grep -q "copy " "${WORK_DIR}/calls" && fail "publish copied a digest already mirrored"
+grep -qF -- "digest --platform linux/amd64 ${PINNED_NAME}" "${WORK_DIR}/calls" &&
     fail "publish read an upstream name it had already verified"
 
 # A record that names another digest is a miss, which publish repairs.
@@ -253,42 +276,42 @@ FAKE_SERVES="${PINNED_NAME}=${PINNED_DIGEST}" run "" "${MIRROR} ${PINNED_MIRROR}
     fail "publish could not repair a record that names another digest: $(cat "${WORK_DIR}/out")"
 grep -q "::warning::${PINNED_RECORD} does not name ${PINNED_DIGEST}" "${WORK_DIR}/out" ||
     fail "publish did not say the record named another digest"
-called "buildx imagetools create --prefer-index=false --tag ${PINNED_RECORD} ${PINNED_MIRROR}" ||
+called "copy ${PINNED_MIRROR} ${PINNED_RECORD}" ||
     fail "publish did not rewrite the record"
 grep -q "Mirrored ${PINNED_NAME} as ${PINNED_MIRROR}, verified" "${WORK_DIR}/out" || fail "publish did not verify the repaired record"
 
 run "" "${PINNED_MIRROR} ${PINNED_RECORD}=${PINNED_DIGEST}" publish || fail "publish of a missing digest exited nonzero"
-called "buildx imagetools create --prefer-index=false --tag ${DESTINATION} ${ORIGIN}" ||
+called "copy ${ORIGIN} ${DESTINATION}" ||
     fail "publish did not copy the pinned digest to the destination"
 
 FAKE_UNREACHABLE="${ORIGIN}" run "" "${PINNED_MIRROR} ${PINNED_RECORD}=${PINNED_DIGEST}" publish ||
     fail "publish failed although another repository had the digest"
-called "buildx imagetools create --prefer-index=false --tag ${DESTINATION} ${OTHER}" ||
+called "copy ${OTHER} ${DESTINATION}" ||
     fail "publish did not copy from the other repository when the first failed"
 
 FAKE_SERVES="${NAME}=${STALE}" run "" "${PINNED_MIRROR} ${PINNED_RECORD}=${PINNED_DIGEST}" publish ||
     fail "publish refused a digest whose tag has since moved"
 grep -q "::warning::${NAME} now serves ${STALE}" "${WORK_DIR}/out" || fail "publish did not warn that the tag moved"
-called "buildx imagetools create --prefer-index=false --tag ${DESTINATION} ${ORIGIN}" ||
+called "copy ${ORIGIN} ${DESTINATION}" ||
     fail "publish did not copy a pinned digest whose tag has since moved"
 
 # A pairing publish has not recorded, whose digest is already mirrored.
 FAKE_SERVES="${PINNED_NAME}=${PINNED_DIGEST}" run "" "${MIRROR} ${PINNED_MIRROR}" publish ||
     fail "publish refused an index that serves the listed digest: $(cat "${WORK_DIR}/out")"
-called "buildx imagetools create --prefer-index=false --tag ${PINNED_RECORD} ${PINNED_MIRROR}" ||
+called "copy ${PINNED_MIRROR} ${PINNED_RECORD}" ||
     fail "publish did not record a pairing it verified"
-[ "$(calls_matching "imagetools create")" -eq 1 ] || fail "publish copied a digest already mirrored to record its pairing"
+[ "$(calls_matching "copy ")" -eq 1 ] || fail "publish copied a digest already mirrored to record its pairing"
 
 FAKE_SERVES="${PINNED_NAME}=${STALE}" run "" "${MIRROR} ${PINNED_MIRROR}" publish &&
     fail "publish accepted a name pinned to an index that does not serve the listed digest"
 grep -q "::error::${PINNED_NAME} serves ${STALE}" "${WORK_DIR}/out" ||
     fail "publish did not name the digest the bumped index serves: $(cat "${WORK_DIR}/out")"
-grep -q "imagetools create" "${WORK_DIR}/calls" && fail "publish recorded or copied a pairing the index refutes"
+grep -q "copy " "${WORK_DIR}/calls" && fail "publish recorded or copied a pairing the index refutes"
 
 run "" "${MIRROR}" publish || fail "publish failed because an index could not be read"
 grep -q "::warning::Could not check that ${PINNED_NAME} serves ${PINNED_DIGEST} for linux/amd64: manifest unknown" \
     "${WORK_DIR}/out" || fail "publish did not say why it could not check a pairing: $(cat "${WORK_DIR}/out")"
-grep -q "imagetools create" "${WORK_DIR}/calls" && fail "publish copied or recorded a pairing it could not verify"
+grep -q "copy " "${WORK_DIR}/calls" && fail "publish copied or recorded a pairing it could not verify"
 
 if can_time_out; then
     started="${SECONDS}"
@@ -296,24 +319,24 @@ if can_time_out; then
         fail "publish failed because an index never answered"
     [ $((SECONDS - started)) -lt 15 ] || fail "an index that never answers held publish for $((SECONDS - started)) s"
     grep -q "no answer within 1 s" "${WORK_DIR}/out" || fail "publish did not say the index timed out"
-    grep -q "imagetools create" "${WORK_DIR}/calls" && fail "publish copied a pairing whose index never answered"
+    grep -q "copy " "${WORK_DIR}/calls" && fail "publish copied a pairing whose index never answered"
 fi
 
 FAKE_SERVES="${PINNED_NAME}=${PINNED_DIGEST}" run "" "${MIRROR}" publish ||
     fail "publish of a new verified pairing exited nonzero: $(cat "${WORK_DIR}/out")"
-called "buildx imagetools create --prefer-index=false --tag ${PINNED_DESTINATION} ${PINNED_ORIGIN}" ||
+called "copy ${PINNED_ORIGIN} ${PINNED_DESTINATION}" ||
     fail "publish did not copy a new verified pairing's digest"
-called "buildx imagetools create --prefer-index=false --tag ${PINNED_RECORD} ${PINNED_MIRROR}" ||
+called "copy ${PINNED_MIRROR} ${PINNED_RECORD}" ||
     fail "publish did not record a new verified pairing"
 
 FAKE_CREATE_DIGEST="sha256:$(printf 'b%.0s' {1..64})" run "" "${PINNED_MIRROR} ${PINNED_RECORD}=${PINNED_DIGEST}" publish &&
     fail "publish accepted a copy that changed the digest"
 FAKE_CREATE_FAILS=1 run "" "${PINNED_MIRROR} ${PINNED_RECORD}=${PINNED_DIGEST}" publish && fail "publish succeeded although every copy failed"
-[ "$(calls_matching "imagetools create")" -eq 4 ] || fail "publish did not retry both repositories"
+[ "$(calls_matching "copy ")" -eq 4 ] || fail "publish did not retry both repositories"
 
 # ── without jq ───────────────────────────────────────────────────────────────
 # Every tool on PATH but jq: records cannot be read, so digest-pinned images
-# come from their sources, and the run says so once; publish refuses.
+# come from their sources, and the run says so once; crane publication does not need jq.
 mkdir -p "${WORK_DIR}/no-jq"
 IFS=: read -ra path_dirs <<<"${PATH}"
 for dir in "${path_dirs[@]}"; do
@@ -348,9 +371,7 @@ grep -q "jq is not installed" "${WORK_DIR}/err" || fail "verified without jq did
 without_jq run "${PINNED_RECORD}=${PINNED_MIRROR}" "" pull "${PINNED_NAME}" || fail "pull without jq exited nonzero"
 called "tag ${PINNED_MIRROR} ${PINNED_NAME%%@*}" || fail "pull, which needs no jq, stopped taking the mirror without it"
 
-without_jq run "" "${MIRROR}" publish && fail "publish ran without jq"
-grep -q "::error::publish needs jq" "${WORK_DIR}/out" || fail "publish without jq did not say why"
-grep -q "imagetools create" "${WORK_DIR}/calls" && fail "publish without jq copied or recorded something"
+without_jq run "" "${MIRROR}" publish || fail "crane publication unexpectedly required jq"
 
 printf '%s %s %s\n' "${NAME}" "${DIGEST#sha256:}" "${DESTINATION}" >"${WORK_DIR}/unpinned"
 SPACE_MIRRORED_IMAGES="${WORK_DIR}/unpinned" run "" "" pull "${NAME}" &&

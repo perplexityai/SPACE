@@ -30,7 +30,7 @@
 #   digest. Only then does `pull` leave the listed digest, so only then should
 #   a tool be given `pinned`'s reference; otherwise give it the name itself.
 #
-# Usage: ci/scripts/mirror-images.sh publish
+# Usage: bazel run //ci/scripts:infra_images -- publish-mirror
 #        ci/scripts/mirror-images.sh entries  # print the publication plan offline
 #        ci/scripts/mirror-images.sh pull <name>...
 #        ci/scripts/mirror-images.sh build-contexts <dockerfile>...
@@ -38,8 +38,8 @@
 #        ci/scripts/mirror-images.sh pinned <name>
 #        ci/scripts/mirror-images.sh verified <name>
 #
-# GHCR_TOKEN, when set, logs in to ghcr.io first; the package is private while
-# the repository is. SPACE_MIRRORED_IMAGES overrides the list. Logins and
+# Consumers may log in with GHCR_TOKEN. Publication uses crane with the
+# launcher's DOCKER_CONFIG. SPACE_MIRRORED_IMAGES overrides the list. Logins and
 # manifest reads end after SPACE_REGISTRY_READ_TIMEOUT_SECONDS (default 60), and
 # each pull or copy after SPACE_DOCKER_PULL_TIMEOUT_SECONDS (default 300), so a
 # stalled registry falls back to the source instead of holding the job.
@@ -115,6 +115,10 @@ registry_login() {
 }
 
 mirrored() {
+    if [[ "$publishing" == true ]]; then
+        space_with_deadline "${READ_TIMEOUT_SECONDS}" "$CRANE" digest "$1" >/dev/null 2>&1
+        return
+    fi
     space_with_deadline "${READ_TIMEOUT_SECONDS}" docker buildx imagetools inspect --raw "$1" >/dev/null 2>&1
 }
 
@@ -133,6 +137,11 @@ have_jq() {
 # Whether a pairing's record exists and names the given digest.
 record_names() {
     local named
+    if [[ "$publishing" == true ]]; then
+        named="$(space_with_deadline "${READ_TIMEOUT_SECONDS}" "$CRANE" digest "$1" 2>/dev/null)" || return 1
+        [[ "$named" == "$2" ]]
+        return
+    fi
     have_jq || return 1
     named="$(space_with_deadline "${READ_TIMEOUT_SECONDS}" \
         docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" 2>/dev/null | jq -r '.digest // empty')" ||
@@ -226,10 +235,9 @@ copy_with_retries() {
     shift
     for ((attempt = 1; ; attempt++)); do
         for source in "$@"; do
-            # With one source and --prefer-index=false, imagetools pushes the
-            # pinned manifest byte for byte, so the mirror keeps its digest.
+            # Copy the manifest by digest, never the possibly moved tag.
             if space_with_deadline "${PULL_TIMEOUT_SECONDS}" \
-                docker buildx imagetools create --prefer-index=false --tag "${destination}" "${source}"; then
+                "$CRANE" copy "${source}" "${destination}"; then
                 echo "Copied ${source}"
                 return 0
             fi
@@ -247,11 +255,7 @@ copy_with_retries() {
 # The digest a name serves for linux/amd64: its entry for that platform when
 # the name is an index, else the name's own manifest.
 platform_digest() {
-    space_with_deadline "${READ_TIMEOUT_SECONDS}" docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" |
-        jq -r 'if .manifests then
-                ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")
-                  | .digest][0] // empty)
-            else .digest end'
+    space_with_deadline "${READ_TIMEOUT_SECONDS}" "$CRANE" digest --platform linux/amd64 "$1"
 }
 
 # Whether a name serves the listed digest for linux/amd64: 0 when it does, 1
@@ -281,12 +285,9 @@ check_listed_digest() {
 
 publish() {
     local listed name mirror destination use sources digest failures=0
-    if ! command -v jq >/dev/null 2>&1; then
-        echo "::error::publish needs jq to verify and record the pairings of images pinned by digest"
-        return 1
-    fi
+    local publishing=true
+    : "${CRANE:?publish requires the Bazel crane toolchain}"
     listed="$(entries)"
-    registry_login
     while read -r name mirror destination use sources; do
         [ -n "${name}" ] || continue
         digest="${mirror#*@}"
@@ -331,7 +332,7 @@ publish() {
         fi
         if [[ "${name}" == *@* ]]; then
             if ! space_with_deadline "${READ_TIMEOUT_SECONDS}" \
-                docker buildx imagetools create --prefer-index=false --tag "${use}" "${mirror}" ||
+                "$CRANE" copy "${mirror}" "${use}" ||
                 ! record_names "${use}" "${digest}"; then
                 echo "::error::Could not record ${name}'s verified pairing as ${use}"
                 failures=$((failures + 1))
@@ -345,6 +346,7 @@ publish() {
     [ "${failures}" -eq 0 ]
 }
 
+publishing=false
 case "${1:-}" in
     entries)
         [ $# -eq 1 ] || { echo "usage: $0 entries" >&2; exit 2; }
