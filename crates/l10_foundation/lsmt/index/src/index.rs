@@ -2,8 +2,9 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-714 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source by one check: `SegmentMapping::check_physical_range` is not in
+// Differs from the ported source by two checks. `SegmentMapping::check_physical_range` is not in
 // it, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that fails it.
+// `ReadOnlyIndex::new` also refuses a list of mappings that `lookup` cannot search.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -214,6 +215,9 @@ pub enum IndexError {
     PhysicalRangePastMarker { moffset: u64, length: u32 },
     #[error("lower index tag {tag} has no room under a new top layer")]
     LowerTagFull { tag: u8 },
+    /// The list given to [`ReadOnlyIndex::new`] is not one that `lookup` can search.
+    #[error("mapping {position} is empty, starts before the previous ends, or ends past u64::MAX")]
+    InvalidMappingList { position: usize },
 }
 
 pub trait LogIndex: Send + Sync {
@@ -226,26 +230,27 @@ pub struct ReadOnlyIndex {
 }
 
 impl ReadOnlyIndex {
-    /// Known quirk, kept from upstream: `mappings` is not sorted or checked for
-    /// overlaps here, and `lookup` gives wrong results unless it is sorted and free
-    /// of overlaps. A zero-length mapping is not dropped either: one that lies
-    /// inside another mapping breaks the order of ends that `lookup` searches. With
-    /// the mappings (offset, length) `(0, 10)`, `(5, 0)`, `(10, 10)` a one-sector
-    /// lookup of each of the sectors 5 to 9 returns nothing.
-    ///
     /// Not in the ported source: refuses a mapping that fails
     /// [`SegmentMapping::check_physical_range`] once the zeroed ones are normalized.
+    /// It also refuses a list that `lookup` cannot search: every mapping must be at
+    /// least one sector long, start at or after the end of the mapping before it,
+    /// and end at or below `u64::MAX`. The list is not sorted here.
     pub fn new(mut mappings: Vec<SegmentMapping>) -> Result<Self, IndexError> {
         // Lower layers never lend physical space to a writable upper. Legacy
         // zero offsets are arbitrary placeholders; normalize before lookup or
         // merge can interpret them as backed zeros. This constructor is also
         // used when loading a premerged index artifact. RW replay must not do
         // this, since it must preserve backed-zero offsets across reopen.
-        for mapping in &mut mappings {
+        let mut floor = 0;
+        for (position, mapping) in mappings.iter_mut().enumerate() {
             if mapping.zeroed {
                 mapping.moffset = NO_PHYSICAL_OFFSET;
             }
             mapping.check_physical_range()?;
+            match mapping.offset().checked_add(u64::from(mapping.length())) {
+                Some(end) if mapping.length() > 0 && mapping.offset() >= floor => floor = end,
+                _ => return Err(IndexError::InvalidMappingList { position }),
+            }
         }
         Ok(Self { mappings })
     }

@@ -2,18 +2,21 @@
 //! and the lookup paths the upstream tests do not reach.
 
 use super::carried_index_rw::{sm, sm_tag};
-use crate::format::NO_PHYSICAL_OFFSET;
+use crate::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::index::{
     ComboIndex, IndexError, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping,
 };
 use std::sync::Arc;
 
-/// Known quirk: `new` keeps its input order; it does not sort.
+fn bad(position: usize) -> IndexError {
+    IndexError::InvalidMappingList { position }
+}
+
+/// `new` does not sort: it refuses a list that is out of order.
 #[test]
-fn read_only_index_new_keeps_the_input_order() {
-    let idx = ReadOnlyIndex::new(vec![sm(100, 10, 0), sm(0, 10, 0)]).unwrap();
-    let offsets: Vec<u64> = idx.mappings().iter().map(|m| m.offset()).collect();
-    assert_eq!(offsets, [100, 0]);
+fn read_only_index_new_refuses_a_list_out_of_order() {
+    let list = vec![sm(0, 10, 0), sm(100, 10, 0), sm(50, 10, 0)];
+    assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(2));
 }
 
 /// Known quirk: `merge` tags a mapping with its layer number cut to 8 bits, so
@@ -64,30 +67,88 @@ fn mutable_lookup_clips_the_mappings_at_both_ends_of_the_query() {
     assert!(out.is_empty());
 }
 
-/// `new` does not refuse a zero-length mapping, so one can be in the list. In
-/// this list it starts where the mapping before it ends, so the ends stay in
-/// order (4, 4, 8) and `lookup` skips it. The count is of the mappings added.
+/// `new` refuses a zero-length mapping: first, last, or between two that touch.
 #[test]
-fn read_only_lookup_skips_a_zero_length_mapping() {
-    let idx = ReadOnlyIndex::new(vec![sm(0, 4, 0), sm(4, 0, 9), sm(4, 4, 4)]).unwrap();
-    let mut out = vec![sm(999, 1, 0)];
-    assert_eq!(idx.lookup(Segment::new(0, 8), &mut out), 2);
-    assert_eq!(out, [sm(999, 1, 0), sm(0, 4, 0), sm(4, 4, 4)]);
+fn read_only_index_new_refuses_a_zero_length_mapping() {
+    for position in 0..3 {
+        let mut list = vec![sm(0, 4, 0), sm(4, 4, 4), sm(8, 4, 8)];
+        list[position].segment.length = 0;
+        assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(position));
+    }
 }
 
-/// Pins today's behaviour; it changes when `new` refuses or drops such a list.
+/// `new` refuses a zero-length mapping that lies inside another: with it in the
+/// list, `lookup` would miss the sectors 5 to 9. Without it they are found.
 #[test]
-fn read_only_lookup_misses_sectors_under_a_zero_length_mapping_inside_another() {
-    let idx = ReadOnlyIndex::new(vec![sm(0, 10, 0), sm(5, 0, 0), sm(10, 10, 10)]).unwrap();
+fn read_only_index_new_refuses_a_zero_length_mapping_inside_another() {
+    let list = vec![sm(0, 10, 0), sm(5, 0, 0), sm(10, 10, 10)];
+    assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(1));
+    let idx = ReadOnlyIndex::new(vec![sm(0, 10, 0), sm(10, 10, 10)]).unwrap();
     let mut out = Vec::new();
     for sector in 5..10 {
-        assert_eq!(idx.lookup(Segment::new(sector, 1), &mut out), 0);
-    }
-    assert!(out.is_empty());
-    for sector in [4, 10] {
         assert_eq!(idx.lookup(Segment::new(sector, 1), &mut out), 1);
     }
-    assert_eq!(out, [sm(4, 1, 4), sm(10, 1, 10)]);
+    let found: Vec<SegmentMapping> = (5..10).map(|sector| sm(sector, 1, sector)).collect();
+    assert_eq!(out, found);
+}
+
+/// A mapping may start where the one before it ends; one sector lower is refused.
+#[test]
+fn read_only_index_new_refuses_an_overlap_of_one_sector() {
+    let list = vec![sm(0, 10, 0), sm(9, 10, 9)];
+    assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(1));
+}
+
+/// `new` accepts an end at `u64::MAX` and refuses one past it, with overflow checks on or off.
+#[test]
+fn read_only_index_new_refuses_an_end_past_u64_max() {
+    ReadOnlyIndex::new(vec![sm(0, 4, 0), sm(u64::MAX - 2, 2, 4)]).unwrap();
+    let list = vec![sm(0, 4, 0), sm(u64::MAX - 1, 2, 4)];
+    assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(1));
+}
+
+/// The padding record of an index block (every bit of the 50-bit offset set,
+/// length 0) is refused where it stands, so a loader must drop it before `new`.
+#[test]
+fn read_only_index_new_refuses_a_padding_record() {
+    let padding = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
+    let stored = DiskSegmentMapping::from_memory(&padding).to_memory();
+    let list = vec![sm(0, 4, 0), stored.unwrap()];
+    assert_eq!(ReadOnlyIndex::new(list).unwrap_err(), bad(1));
+}
+
+/// `new` accepts every list the indexes of this crate give, as it is and read back
+/// from its stored records: 150 rounds from a fixed seed, 10 lists in each.
+#[test]
+fn read_only_index_new_accepts_the_lists_the_indexes_give() {
+    let mut state = 1_u64;
+    let mut next = |below: u64| {
+        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        (state >> 33) % below
+    };
+    let disk = |m: &SegmentMapping| DiskSegmentMapping::from_memory(m).to_memory().unwrap();
+    let (mut lower, mut lists, mut mappings) = (ReadOnlyIndex::default(), 0, 0);
+    for _ in 0..150 {
+        let mut mi = MutableIndex::new();
+        for _ in 0..next(40) {
+            let (offset, length) = (next(500), u32::try_from(next(30)).unwrap());
+            let m = SegmentMapping::new(offset, length, next(900), next(4) == 0, 0);
+            mi.insert(m).unwrap();
+        }
+        let top = ReadOnlyIndex::new(mi.dump()).unwrap();
+        let (mut hits, mut packed) = (Vec::new(), mi.dump());
+        mi.lookup(Segment::new(0, 600), &mut hits);
+        crate::index::compress_raw_index(&mut packed);
+        let merged = ReadOnlyIndex::merge(&[&top, &lower]);
+        let stack = top.stack_onto(&lower).unwrap().mappings().to_vec();
+        for list in [mi.dump(), hits, packed, merged.mappings().to_vec(), stack] {
+            (lists, mappings) = (lists + 2, mappings + 2 * list.len());
+            ReadOnlyIndex::new(list.iter().map(disk).collect()).unwrap();
+            ReadOnlyIndex::new(list).unwrap();
+        }
+        lower = merged;
+    }
+    assert_eq!((lists, mappings), (1500, 56226));
 }
 
 /// A physical offset this near `u64::MAX` makes `forward_offset_to` overflow, a
