@@ -185,3 +185,31 @@ async fn drain_wait_drops_a_status_read_still_running_at_the_deadline() {
     );
     assert_eq!(start.elapsed(), std::time::Duration::from_millis(50));
 }
+
+#[tokio::test(start_paused = true)]
+async fn drain_wait_does_not_accept_a_drained_read_after_the_deadline() {
+    let start = tokio::time::Instant::now();
+    // The poll after the first read wakes exactly at the deadline; a read
+    // there would answer drained at once, but the wait must not issue it.
+    let error = wait_until_drained(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(600),
+        {
+            let reads = std::sync::Mutex::new(std::collections::VecDeque::from([
+                draining(1, 0),
+                draining(0, 0),
+            ]));
+            move || {
+                let next = reads.lock().unwrap().pop_front().unwrap();
+                async move { Ok(next) }
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("1 pending, 0 running"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(50));
+}

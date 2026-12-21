@@ -239,8 +239,10 @@ fn format_drain_status(status: &DrainStatus) -> String {
 }
 
 /// Polls `read` until the node reports drained. A failed read ends the wait
-/// with that error rather than being treated as progress, and a read still
-/// running at the deadline is dropped, so nothing after it can report success.
+/// with that error rather than being treated as progress. Only the first read
+/// may start at or after the deadline; a later poll that wakes there fails
+/// with the last counts instead of reading, and a read still running at the
+/// deadline is dropped, so nothing after the deadline can report success.
 async fn wait_until_drained<F, Fut>(
     timeout: std::time::Duration,
     poll_interval: std::time::Duration,
@@ -266,6 +268,8 @@ where
         if !status.draining {
             anyhow::bail!("build-manager stopped draining before it drained");
         }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(poll_interval.min(remaining)).await;
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!(
                 "build-manager did not drain within {}s: {} pending, {} running",
@@ -274,8 +278,6 @@ where
                 status.running_jobs
             );
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::sleep(poll_interval.min(remaining)).await;
     }
 }
 
