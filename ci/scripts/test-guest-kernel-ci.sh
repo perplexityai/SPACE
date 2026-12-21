@@ -287,9 +287,12 @@ said "::warning::Building on Docker's own builder" || fail "the fallback to Dock
 [ "$(calls 'cache-to')" = 0 ] || fail "Docker's own builder tried to export the cache"
 recorded || fail "a build on Docker's own builder was not recorded"
 
-KERNEL_VERSION=9.9.9 CONFIG_FRAGMENT=custom.config run "${MIRRORS}" check ||
+ARCH=aarch64 KERNEL_VERSION=9.9.9 CONFIG_FRAGMENT=custom.config run "${MIRRORS}" check ||
     fail "check failed a passing build: $(cat "${WORK_DIR}/out")"
 [ "$(calls 'KERNEL_VERSION=6.1.155')" = 1 ] || fail "check built a kernel profile the hash does not cover"
+[ "$(calls 'ARCH=x86_64')$(calls 'ARCH=aarch64')" = 10 ] || fail "check built an architecture the hash does not cover"
+[ "$(calls '^create .*qemu-system-x86_64 ')$(calls 'qemu-system-aarch64')" = 10 ] ||
+    fail "check did not smoke-boot the x86_64 kernel under the x86_64 emulator: $(grep '^create ' "${WORK_DIR}/calls")"
 [ "$(calls 'cache-to')$(calls '^push ')" = 00 ] || fail "check wrote to the registry"
 
 FAKE_BUILD_FAILS=1 run "${MIRRORS}"$'\n'"${CACHES}" publish && fail "a failing build passed the check"
