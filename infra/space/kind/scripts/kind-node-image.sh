@@ -23,7 +23,7 @@
 #            mirror, or else from its source, so `kind create` does not pull it
 #            from Docker Hub; if both fail, `kind create` pulls it as before.
 #   ensure --bootstrap
-#            local Linux amd64 bring-up can also consume the Bazel pair:
+#            local Linux amd64 bring-up with the Bazel builder can use the pair:
 #            on a miss print "bazel <node-ref> <node-id> <base-ref> <base-id>"
 #   bazel-images  verify that pair without loading or retagging either image
 #   build    build the reference locally, whatever is present
@@ -260,13 +260,17 @@ ensure() {
       [[ "${status}" -ne 124 && "${status}" -ne 137 ]] \
         || error="no answer within ${SPACE_DOCKER_PULL_TIMEOUT_SECONDS:-300} s"
       log "${ref} is not published or not reachable: ${error%%$'\n'*}"
-      # Only this caller can re-render the cluster with both new references.
-      # Keep explicit overrides, CI, other platforms and manual ensure intact.
+      # Only bootstrap can re-render both references. Honor the builder
+      # selected by up.sh before requiring Bazel on a cold checkout.
       if [[ "${1:-}" == --bootstrap && -z "${GITHUB_ACTIONS:-}" &&
             -z "${SPACE_KIND_NODE_IMAGE:-}${SPACE_KIND_BASE_NODE_IMAGE:-}" &&
             -z "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
-        bazel_images load
-        return
+        local builder
+        builder="$(bash "$SCRIPT_DIR/../lib/rust-build.sh" --image-builder)" || return 1
+        if [[ "$builder" == bazel ]]; then
+          bazel_images load
+          return
+        fi
       fi
       build_local
     fi

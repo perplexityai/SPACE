@@ -87,6 +87,7 @@ cat >"$work/stub-bin/docker" <<'EOF'
 printf '%s\n' "$*" >>"$FAKE_CALLS"
 case "$1 $2" in
   "image inspect") [[ "$3" == "$FAKE_NODE_REF" ]] || grep -qxF -- "$3" "$FAKE_LOCAL" ;;
+  "build "*) exit 0 ;;
   "pull "*)
     for entry in ${FAKE_PULLABLE:-}; do
       [[ "${entry%%=*}" == "${*: -1}" ]] || continue
@@ -200,6 +201,14 @@ run_ensure SPACE_CI_IMAGE_MIRROR= FAKE_RECORDS="$pin_ref=$mirror_digest" FAKE_PU
   || fail "ensure outside GitHub CI failed"
 grep -q "^pull " "$work/calls" && fail "ensure pulled the base outside GitHub CI"
 unset SPACE_MIRRORED_IMAGES
+
+# A cold bootstrap must honor the same Docker selection as up.sh's preflight.
+with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
+  SPACE_KIND_NODE_IMAGE_REPOSITORY= SPACE_KIND_PREBUILT_SERVICE_IMAGES=0 \
+  SPACE_KIND_IMAGE_BUILDER=docker bash "$image_script" ensure --bootstrap >"$work/out" 2>"$work/err" \
+  || fail "Docker bootstrap required Bazel on a miss: $(cat "$work/err")"
+grep -qF -- "--tag $ref " "$work/calls" || fail "Docker bootstrap did not build the requested node image"
+[[ "$(cat "$work/out")" == "$ref" ]] || fail "Docker bootstrap changed the node reference"
 
 # ── check-kind-node-image.sh ─────────────────────────────────────────────────
 # Stubs: one cluster with two SPACE nodes whose image labels come from

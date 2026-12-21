@@ -172,6 +172,7 @@ _SH_TEST_DATA = {
     ] + _BOOTSTRAP_KIND_STACK_DATA + glob(["smoke-kind-*.sh"]),
     "test-kind-node-image.sh": [
         "//:infra/space/kind/kind-cluster.yaml.tmpl",
+        "//:infra/space/kind/lib/rust-build.sh",
         "//:infra/space/kind/scripts/check-kind-node-image.sh",
         "//:infra/space/kind/scripts/kind-node-image.sh",
         "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
