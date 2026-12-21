@@ -29,4 +29,4 @@ pplx-space-root-command = { workspace = true }
 [dev-dependencies]
 pplx-space-host-linux = { workspace = true }
 rstest = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

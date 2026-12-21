@@ -22,8 +22,10 @@ use tracing::Instrument as _;
 
 use storage::{OciPullBudget, OciStorageConfig};
 
+mod retry;
 mod storage;
 
+pub use retry::{PullFailureKind, PullRetryPolicy};
 pub use storage::OciStorageError;
 
 /// The environment variable holding the JSON list of ECR repositories [`mount`] may pull from.
@@ -328,6 +330,20 @@ pub enum OciBuildError {
     },
 }
 
+impl OciBuildError {
+    /// Return the classified pull failure kind when this error came from a
+    /// failed [`OciOperation::PullImage`] command.
+    pub fn pull_failure_kind(&self) -> Option<PullFailureKind> {
+        match self {
+            Self::Command {
+                operation: OciOperation::PullImage,
+                source,
+            } => source.pull_failure_kind(),
+            _ => None,
+        }
+    }
+}
+
 impl From<registry::RegistryError> for OciBuildError {
     fn from(source: registry::RegistryError) -> Self {
         Self::Registry {
@@ -344,6 +360,11 @@ enum CommandRunError {
     Exit { code: Option<i32>, stderr: String },
     #[error("exited unsuccessfully with code {code:?}; stderr redacted")]
     RedactedExit { code: Option<i32> },
+    #[error("exited unsuccessfully with code {code:?} ({kind}); stderr redacted")]
+    RedactedPullExit {
+        code: Option<i32>,
+        kind: PullFailureKind,
+    },
     #[error("snapshot view no longer exists: {snapshot_key}")]
     SnapshotViewNotFound { snapshot_key: ContainerdSnapshotKey },
     #[error("image record no longer exists")]
@@ -355,6 +376,24 @@ enum CommandRunError {
 pub struct OciCommandFailure(CommandRunError);
 
 impl OciCommandFailure {
+    /// Build a redacted OCI pull failure from a process exit code and raw
+    /// `ctr` stderr, retaining only the bounded [`PullFailureKind`].
+    pub fn redacted_pull_exit(code: Option<i32>, stderr: &str) -> Self {
+        Self(CommandRunError::RedactedPullExit {
+            code,
+            kind: PullFailureKind::classify_stderr(stderr),
+        })
+    }
+
+    /// Return the classified pull failure kind when this failure came from an
+    /// OCI image pull exit.
+    pub fn pull_failure_kind(&self) -> Option<PullFailureKind> {
+        match &self.0 {
+            CommandRunError::RedactedPullExit { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
     fn is_snapshot_view_not_found(&self) -> bool {
         matches!(self.0, CommandRunError::SnapshotViewNotFound { .. })
     }
@@ -502,11 +541,15 @@ fn record_command_output(
                 OciCommand::RemoveImage { .. } if stderr.contains("not found") => {
                     CommandRunError::ImageNotFound
                 }
-                OciCommand::PullImage { .. }
-                | OciCommand::TagImage { .. }
-                | OciCommand::RemoveImage { .. } => CommandRunError::RedactedExit {
+                OciCommand::PullImage { .. } => CommandRunError::RedactedPullExit {
                     code: output.status.code(),
+                    kind: PullFailureKind::classify_stderr(&stderr),
                 },
+                OciCommand::TagImage { .. } | OciCommand::RemoveImage { .. } => {
+                    CommandRunError::RedactedExit {
+                        code: output.status.code(),
+                    }
+                }
                 _ => CommandRunError::Exit {
                     code: output.status.code(),
                     stderr,
@@ -969,19 +1012,23 @@ async fn mount_with_registry_dependencies(
         runner: runner.clone(),
         pull_guard: Some(pull_guard),
     };
-    let pull_output = run_pull_with_budget(
-        runner.as_ref(),
-        OciCommand::PullImage {
-            reference: request.reference.clone(),
-            arch,
-            hosts_dir: ecr_auth_directory
-                .as_ref()
-                .map(|directory| directory.path().to_path_buf()),
-        },
-        &pull_budget,
-        storage_probe.as_ref(),
-    )
-    .await;
+    let pull_command = OciCommand::PullImage {
+        reference: request.reference.clone(),
+        arch,
+        hosts_dir: ecr_auth_directory
+            .as_ref()
+            .map(|directory| directory.path().to_path_buf()),
+    };
+    let pull_output = PullRetryPolicy::default()
+        .execute(|_attempt| {
+            run_pull_with_budget(
+                runner.as_ref(),
+                pull_command.clone(),
+                &pull_budget,
+                storage_probe.as_ref(),
+            )
+        })
+        .await;
     drop(ecr_auth_directory);
     let pull_output = match pull_output {
         Ok(output) => output,
