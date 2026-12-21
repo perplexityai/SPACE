@@ -1252,9 +1252,11 @@ pub(super) fn sandbox_policy_needs_apply(
     let inherit_template = source == NetworkPolicySource::Template;
     // An orphan whose record names no template has the cluster's policy,
     // deny-all, once it holds no cluster override: Sandbox Manager then
-    // reports deny-all under local authority.
+    // reports deny-all under local authority. A local override that differs
+    // still needs the send, which Sandbox Manager skips: local authority keeps it.
     if inherit_template && desired.template.is_empty() && local.orphaned {
-        return local.authority == PolicyAuthority::Cluster.as_proto_i32();
+        return local.authority == PolicyAuthority::Cluster.as_proto_i32()
+            || desired.policy != local.effective_policy;
     }
     // Sandbox Manager delivers its stored copy next, so it must match
     // whatever the gateway holds now.

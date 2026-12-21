@@ -3038,7 +3038,8 @@ async fn a_deleted_orphans_clear_fails_only_its_item() {
 
 /// An orphan whose record names no template and that holds no cluster
 /// override already has the policy the cluster gives it: Sandbox Manager
-/// reports deny-all under local authority.
+/// reports deny-all under local authority. A local override that differs
+/// still needs the send, which Sandbox Manager skips: local authority keeps it.
 #[test]
 fn an_orphan_without_a_cluster_override_needs_no_clear() {
     let desired = SandboxNetworkPolicyState {
@@ -3061,6 +3062,14 @@ fn an_orphan_without_a_cluster_override_needs_no_clear() {
         &desired,
         Some(&local)
     ));
+
+    // A local override other than deny-all isn't the cluster's policy.
+    local.effective_policy = Some(test_network_policy(EgressDefaultAction::Allow));
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    local.effective_policy = desired.policy.clone();
 
     local.authority = PolicyAuthority::Cluster.as_proto_i32();
     assert!(network_policy::sandbox_policy_needs_apply(
