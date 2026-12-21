@@ -22,6 +22,10 @@
 #            SPACE_CI_IMAGE_MIRROR is set, also take cluster-base from the
 #            mirror, or else from its source, so `kind create` does not pull it
 #            from Docker Hub; if both fail, `kind create` pulls it as before.
+#   ensure --bootstrap
+#            local Linux amd64 bring-up can also consume the Bazel pair:
+#            on a miss print "bazel <node-ref> <node-id> <base-ref> <base-id>"
+#   bazel-images  verify that pair without loading or retagging either image
 #   build    build the reference locally, whatever is present
 #   publish  push the reference to GHCR unless it is already there (main CI)
 #
@@ -185,6 +189,53 @@ build_local() {
   return "${status}"
 }
 
+# Keep the published tag and the two Bazel manifest-derived tags separate.
+# In particular, do not tag a Bazel build as a hit for the Dockerfile inputs.
+bazel_images() (
+  cd "$REPO_ROOT"
+  unset GHCR_TOKEN
+  if [[ "${1:-}" == load ]]; then
+    # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
+    source bazel/systemtest/load-kind-nodes.sh >&2
+  else
+    bazel build --config=kind-test-hooks --remote_download_outputs=toplevel \
+      //bazel/kind_node:node_tags //docker:kind_node_tarball //docker:kind_node_base_tarball >&2
+  fi
+
+  # Docker's classic and containerd stores need not use the same ID scheme.
+  # As in the systemtest plugin, compare layers by immutable ID, not by tag.
+  python3 - <<'PY'
+import json
+import subprocess
+import tarfile
+from pathlib import Path
+
+
+def inspect(ref, template):
+    return subprocess.check_output(
+        ["docker", "image", "inspect", "--format", template, ref], text=True
+    ).strip()
+
+
+def verified(name, archive):
+    ref = Path(f"bazel-bin/bazel/kind_node/{name}.tag.txt").read_text().strip()
+    with tarfile.open(f"bazel-bin/docker/{archive}/tarball.tar") as tar:
+        files = {m.name.lstrip("./"): m for m in tar if m.isfile()}
+        (manifest,) = json.load(tar.extractfile(files["manifest.json"]))
+        if manifest["RepoTags"] != [ref]:
+            raise SystemExit(f"{archive} does not declare {ref}")
+        config = json.load(tar.extractfile(files[manifest["Config"].lstrip("./")]))
+    image_id = inspect(ref, "{{.Id}}")
+    layers = json.loads(inspect(image_id, "{{json .RootFS.Layers}}"))
+    if not layers or layers != config["rootfs"]["diff_ids"]:
+        raise SystemExit(f"{ref}: unexpected Docker layers; recreate the cluster")
+    return ref, image_id
+
+
+print("bazel", *verified("node", "kind_node_load"), *verified("base", "kind_node_base_load"))
+PY
+)
+
 ensure() {
   local ref error status=0
   ensure_cluster_base
@@ -203,7 +254,15 @@ ensure() {
       # 124 and 137: the deadline ended the pull (space_deadline_expired).
       [[ "${status}" -ne 124 && "${status}" -ne 137 ]] \
         || error="no answer within ${SPACE_DOCKER_PULL_TIMEOUT_SECONDS:-300} s"
-      log "building ${ref} locally; it is not published or not reachable: ${error%%$'\n'*}"
+      log "${ref} is not published or not reachable: ${error%%$'\n'*}"
+      # Only this caller can re-render the cluster with both new references.
+      # Keep explicit overrides, CI, other platforms and manual ensure intact.
+      if [[ "${1:-}" == --bootstrap && -z "${GITHUB_ACTIONS:-}" &&
+            -z "${SPACE_KIND_NODE_IMAGE:-}${SPACE_KIND_BASE_NODE_IMAGE:-}" &&
+            -z "${SPACE_KIND_NODE_IMAGE_REPOSITORY:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
+        bazel_images load
+        return
+      fi
       build_local
     fi
   fi
@@ -240,11 +299,12 @@ case "${1:-}" in
   base) base_ref ;;
   cluster-base) cluster_base_ref ;;
   inputs) printf '%s\n' "${INPUTS[@]}" "${KEY_ONLY_INPUTS[@]}" ;;
-  ensure) ensure ;;
+  ensure) ensure "${2:-}" ;;
+  bazel-images) bazel_images ;;
   build) build_local && image_ref ;;
   publish) shift; publish "$@" ;;
   *)
-    echo "usage: $0 ref|base|cluster-base|inputs|ensure|build|publish" >&2
+    echo "usage: $0 ref|base|cluster-base|inputs|ensure [--bootstrap]|bazel-images|build|publish" >&2
     exit 2
     ;;
 esac
