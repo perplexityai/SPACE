@@ -57,6 +57,7 @@ mod tests;
 mod tombstone_retention;
 mod transient_lifecycle_census;
 mod transient_lifecycle_sweeper;
+mod volume_expiry;
 mod warm_pool;
 mod warm_pool_orphan_sweep;
 mod warn_pacer;
