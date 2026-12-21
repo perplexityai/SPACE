@@ -100,3 +100,38 @@ test('Back from a sandbox rereads the filtered page at its old scroll position a
   await page.getByRole('button', { name: 'Previous', exact: true }).click();
   await page.getByRole('row').filter({ hasText: 'first-page' }).waitFor();
 });
+
+test('Back restores the lower search results after the supplemental read finishes', async t => {
+  const page = await openSandboxes(t, { json: { sandboxes: [], next_cursor: null } });
+  const matches = Array.from({ length: 25 }, (_, i) => ({
+    id: `0193a000-0000-7000-8000-000000${String(i).padStart(2, '0')}cafe`,
+    name: `example-${i}`, resource_type: 'sandbox', status: 'started',
+  }));
+  await page.route('**/admin/api/v1/sandboxes?*', async route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('prefix') === 'cafe') return route.fulfill({ json: { sandboxes: [], next_cursor: null } });
+    if (params.get('search') !== 'cafe') return route.fallback();
+    return route.fulfill({ json: { sandboxes: matches, next_cursor: null } });
+  });
+
+  await page.getByRole('textbox', { name: 'Search sandboxes' }).fill('cafe');
+  const row = page.getByRole('row').filter({ hasText: 'example-0' });
+  await row.scrollIntoViewIfNeeded();
+  const top = await page.evaluate(() => window.scrollY);
+  assert.ok(top > 0);
+  await row.getByRole('link').first().click();
+  await page.waitForURL('**/dashboard/sandboxes/*');
+  const delayed = Promise.withResolvers();
+  await page.route('**/admin/api/v1/sandboxes?*', async route => {
+    if (new URL(route.request().url()).searchParams.get('search') === 'cafe') await delayed.promise;
+    return route.fallback();
+  });
+  const searching = page.waitForRequest(req => new URL(req.url()).searchParams.get('search') === 'cafe');
+  await page.goBack();
+  await searching;
+  await page.getByText('More matches beyond this page', { exact: true }).waitFor();
+  await page.waitForFunction(y => document.documentElement.scrollHeight - innerHeight < y, top);
+  delayed.resolve();
+  await row.waitFor();
+  await page.waitForFunction(y => window.scrollY === y, top);
+});

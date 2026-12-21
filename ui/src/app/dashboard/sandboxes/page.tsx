@@ -1060,14 +1060,6 @@ function SandboxesPage() {
     olderThan, listLimit, pageSize, orgFilter, pathname, selectedScope.key, position, sampledPage, moreFiltersOpen,
   ]);
 
-  // Native scroll restoration runs before the asynchronous table has height.
-  const pendingScroll = useRef(visit?.scrollY);
-  useLayoutEffect(() => {
-    if (!loadedScope || pendingScroll.current === undefined) return;
-    if (loadedScope.key === visit?.scopeKey) window.scrollTo(0, pendingScroll.current);
-    pendingScroll.current = undefined;
-  }, [loadedScope, visit]);
-
   const startRefreshCooldown = () => {
     refreshCooldownRef.current = true;
     setRefreshCooldown(true);
@@ -1710,6 +1702,24 @@ function SandboxesPage() {
     [fragmentAnswer, idAnswer, shownRows.sandboxes],
   );
   const fragmentMatched = supplementalMatches(beyondPage?.answers ?? [], []).length;
+
+  // A fragment can change without changing the main list's request scope.
+  // Restore immediately when possible, but don't let the browser clamp a
+  // lower match's offset to the height of the main page while searches run.
+  const pendingScroll = useRef({ top: visit?.scrollY, query: idFilter });
+  const searching = paged && !listStopped && beyondPage?.answered === false;
+  useLayoutEffect(() => {
+    const pending = pendingScroll.current;
+    if (pending.top === undefined) return;
+    if (idFilter !== pending.query || selectedScope.key !== visit?.scopeKey) {
+      pending.top = undefined;
+      return;
+    }
+    if (!hasCurrentList) return;
+    if (searching && pending.top > document.documentElement.scrollHeight - window.innerHeight) return;
+    window.scrollTo(0, pending.top);
+    pending.top = undefined;
+  }, [hasCurrentList, idFilter, searching, selectedScope.key, visit]);
 
   const changeAgeWindow = (value: AgeWindow) => {
     setAgeWindow(value);
