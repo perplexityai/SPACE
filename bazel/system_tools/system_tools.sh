@@ -48,12 +48,19 @@ if [[ -n "${SPACE_BAZEL_EXACT_RUST_TEST:-}" ]]; then
     echo "Expected exactly ${SPACE_BAZEL_EXACT_RUST_TEST}, got: ${selected}" >&2
     exit 1
   fi
+  exact_case="${SPACE_BAZEL_EXACT_RUST_TEST}"
   unset SPACE_BAZEL_EXACT_RUST_TEST
 fi
 # Rust path_tools tests opt in: Bazel passes --test_filter only as
 # TESTBRIDGE_TEST_ONLY, which libtest takes as a positional filter.
 if [[ -n "${SPACE_BAZEL_FORWARD_TEST_FILTER:-}" && -n "${TESTBRIDGE_TEST_ONLY:-}" ]]; then
-  set -- "$@" "${TESTBRIDGE_TEST_ONLY}"
+  # libtest unions positive filters, so an exact case is filtered here instead.
+  if [[ -n "${exact_case:-}" && "${exact_case}" != *"${TESTBRIDGE_TEST_ONLY}"* ]]; then
+    echo "system_tools.sh: no case matches ${TESTBRIDGE_TEST_ONLY}; ${exact_case} skipped" >&2
+    exit 0
+  elif [[ -z "${exact_case:-}" ]]; then
+    set -- "$@" "${TESTBRIDGE_TEST_ONLY}"
+  fi
 fi
 unset SPACE_BAZEL_FORWARD_TEST_FILTER
 exec "${script_path}" "$@"
