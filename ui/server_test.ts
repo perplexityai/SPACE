@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import http from 'node:http';
-import test from 'node:test';
+import { test, type TestContext } from 'node:test';
 
 const host = '127.0.0.1';
 
-async function origin(t, server) {
-  t.after(() => server.close());
+async function origin(t: TestContext, server: http.Server): Promise<string> {
+  t.after(() => { server.close(); });
   if (!server.listening) await once(server, 'listening');
-  return `http://${host}:${server.address().port}`;
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return `http://${host}:${address.port}`;
 }
 
-function upstream(t, name) {
+function upstream(t: TestContext, name: string): Promise<string> {
   const stub = http.createServer((req, res) => {
     res.writeHead(202);
     res.end(`${name} ${req.method} ${req.url}`);
@@ -43,7 +45,7 @@ test('built console assets and runtime service routing', async (t) => {
     assert.ok(script, `missing built ${variant} script`);
     const asset = await fetch(ui + script[1], { headers });
     assert.equal(asset.status, 200);
-    assert.match(asset.headers.get('content-type'), /javascript/);
+    assert.match(asset.headers.get('content-type') ?? '', /javascript/);
     assert.ok((await asset.arrayBuffer()).byteLength > 0);
   }
 
