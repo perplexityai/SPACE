@@ -183,10 +183,10 @@ bazel_images() (
   unset GHCR_TOKEN
   if [[ "${1:-}" == load ]]; then
     # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
-    source bazel/systemtest/load-kind-nodes.sh >&2
+    source bazel/systemtest/load-kind-nodes.sh --config=kind-test-hooks >&2
   else
     # shellcheck source=../../../../bazel/systemtest/load-kind-nodes.sh
-    source bazel/systemtest/load-kind-nodes.sh --no-load >&2
+    source bazel/systemtest/load-kind-nodes.sh --no-load --config=kind-test-hooks >&2
   fi
 
   # Docker's classic and containerd stores need not use the same ID scheme.
