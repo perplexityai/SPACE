@@ -3005,12 +3005,20 @@ mod kubernetes_tests {
         let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
         let pool = db.pool.clone();
 
-        for initial_lifecycle in ["suspended", "restoring"] {
+        for (initial_lifecycle, marked_evacuation) in [
+            ("suspended", false),
+            ("restoring", false),
+            ("suspended", true),
+        ] {
+            let label = if marked_evacuation {
+                "suspended_marked_evacuation"
+            } else {
+                initial_lifecycle
+            };
             let sandbox_id = SandboxId::new();
             let artifact_id = Uuid::now_v7();
-            let storage_uri = format!(
-                "s3://space-test/suspend-snapshots/policy-race-{initial_lifecycle}?region=us-east-1"
-            );
+            let storage_uri =
+                format!("s3://space-test/suspend-snapshots/policy-race-{label}?region=us-east-1");
             insert_unplaced_k8s_sandbox(&pool, sandbox_id, initial_lifecycle).await?;
             insert_ready_full_snapshot_relative_to_lifecycle(
                 &pool,
@@ -3020,6 +3028,18 @@ mod kubernetes_tests {
                 artifact_id,
             )
             .await?;
+            if marked_evacuation {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes
+                        SET evacuation_restore_target = 'started',
+                            restore_attempt_count = 2,
+                            next_restore_attempt_at = NOW() - INTERVAL '1 second'
+                      WHERE id = $1"
+                ))
+                .bind(sandbox_id)
+                .execute(&pool)
+                .await?;
+            }
             let command_wake: pplx_space_auto_lifecycle::AutoLifecyclePolicy =
                 serde_json::from_value(serde_json::json!({"wake": {"on": ["command"]}}))?;
             if !pplx_space_sandbox_store::set_auto_lifecycle_policy(
@@ -3103,7 +3123,7 @@ mod kubernetes_tests {
             .await??;
             assert!(
                 claim_waiting,
-                "{initial_lifecycle}: restore claim must block on the sandbox row lock before policy commit"
+                "{label}: restore claim must block on the sandbox row lock before policy commit"
             );
 
             policy_update.commit().await?;
@@ -3112,19 +3132,19 @@ mod kubernetes_tests {
             let error = result.expect_err("the newly disabled wake policy must refuse the restore");
             assert!(
                 matches!(error, SubstrateError::FailedPrecondition { .. }),
-                "{initial_lifecycle}: {error:?}"
+                "{label}: {error:?}"
             );
             assert!(
                 pod_creates
                     .lock()
                     .expect("capture mutex poisoned")
                     .is_empty(),
-                "{initial_lifecycle}: zero pods must be created when the policy disables wake before the claim"
+                "{label}: zero pods must be created when the policy disables wake before the claim"
             );
             let after = fetch_sandbox(&pool, sandbox_id)
                 .await?
                 .ok_or("sandbox row must exist")?;
-            assert_eq!(after.lifecycle, initial_lifecycle, "{initial_lifecycle}");
+            assert_eq!(after.lifecycle, initial_lifecycle, "{label}");
             let lease_released = sqlx::query_scalar::<_, bool>(sql!(
                 "SELECT restore_lease_token IS NULL OR restore_lease_expires_at <= NOW()
                    FROM sandboxes
@@ -3135,9 +3155,200 @@ mod kubernetes_tests {
             .await?;
             assert!(
                 lease_released,
-                "{initial_lifecycle}: the refused restore claim must release its lease"
+                "{label}: the refused restore claim must release its lease"
             );
+            if marked_evacuation {
+                let (marker, attempt_count, has_next_attempt): (Option<String>, i32, bool) =
+                    sqlx::query_as(sql!(
+                        "SELECT evacuation_restore_target,
+                                restore_attempt_count,
+                                next_restore_attempt_at IS NOT NULL
+                           FROM sandboxes
+                          WHERE id = $1"
+                    ))
+                    .bind(sandbox_id)
+                    .fetch_one(&pool)
+                    .await?;
+                assert_eq!(
+                    marker.as_deref(),
+                    Some("started"),
+                    "{label}: refused implicit wake must preserve evacuation_restore_target"
+                );
+                assert_eq!(
+                    attempt_count, 2,
+                    "{label}: refused implicit wake must preserve restore_attempt_count"
+                );
+                assert!(
+                    has_next_attempt,
+                    "{label}: refused implicit wake must preserve next_restore_attempt_at"
+                );
+                let pending =
+                    pplx_space_sandbox_store::evacuation_restores::pending(&pool, true).await?;
+                assert!(
+                    pending
+                        .iter()
+                        .any(|row| row.id == sandbox_id
+                            && row.evacuation_restore_target == "started"),
+                    "{label}: drain sweep must still select the marked evacuation for retry: {pending:?}"
+                );
+            }
         }
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_restore_owner_leaves_winning_execution_running_after_takeover_completes()
+    -> Result<(), BoxError> {
+        let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+        let pool = db.pool.clone();
+        let sandbox_id = SandboxId::new();
+        let artifact_id = Uuid::now_v7();
+        let storage_uri = "s3://space-test/suspend-snapshots/stale-owner-takeover?region=us-east-1";
+        insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
+        insert_ready_full_snapshot_relative_to_lifecycle(
+            &pool,
+            sandbox_id,
+            storage_uri,
+            -10,
+            artifact_id,
+        )
+        .await?;
+
+        let pod_creates = Arc::new(Mutex::new(Vec::new()));
+        let substrate = substrate_with_store_and_client(
+            pool.clone(),
+            existing_then_created_running_pod_kubernetes_client(
+                Arc::clone(&pod_creates),
+                "space-sbx-stale-owner-unused",
+            ),
+        );
+
+        // Owner A claims the restore and observes `restoring`.
+        let old_claim = substrate
+            .store
+            .begin_restore_lifecycle(sandbox_id, false)
+            .await?;
+        let stale_restoring = fetch_sandbox(&pool, sandbox_id)
+            .await?
+            .expect("restoring sandbox must be visible");
+        assert_eq!(stale_restoring.lifecycle, "restoring");
+
+        // Owner A's lease expires; owner B takes over and completes the restore
+        // with a routable running execution.
+        aged::restore_lease_lapsed(&pool, sandbox_id).await?;
+        let new_claim = substrate
+            .store
+            .begin_restore_lifecycle(sandbox_id, false)
+            .await?;
+        let new_token = new_claim
+            .restore_lease_token()
+            .expect("owner B restore must carry a lease token");
+        let mut tx = pool.begin().await?;
+        pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+            &mut *tx,
+            sandbox_id,
+            2,
+            "space-sbx-winner",
+            "space",
+        )
+        .await?
+        .ok_or("owner B must take its creating claim")?;
+        let recorded = pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
+            &mut *tx,
+            sandbox_id,
+            2,
+            Some("space-sbx-winner-uid"),
+            Some("10.244.0.42"),
+        )
+        .await?;
+        assert!(recorded, "owner B pod metadata must be recorded");
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET state = 'running'
+              WHERE sandbox_id = $1
+                AND generation = 2"
+        ))
+        .bind(sandbox_id)
+        .execute(&mut *tx)
+        .await?;
+        let completed = pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
+            &mut *tx, sandbox_id, new_token,
+        )
+        .await?;
+        assert!(completed, "owner B must complete the restore");
+        tx.commit().await?;
+
+        // Stale owner A resumes with its preclaimed restore token (joining user
+        // intent): it must join owner B's completed binding without moving B's
+        // execution to `recovering`.
+        let joined = substrate
+            .wake_execution_uncoalesced(
+                &stale_restoring,
+                Duration::from_secs(5),
+                SandboxApiMetricIdentity::native("wake"),
+                &crate::restore_intent::RestoreIntent::user(
+                    pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
+                    crate::WakeTarget::Explicit(SandboxLifecycle::Started),
+                ),
+                crate::execution::RestoreClaimHandling::preclaimed_with_cleanup(old_claim),
+            )
+            .await?;
+        assert_eq!(joined.binding.execution_object_id, "space-sbx-winner");
+
+        let exec_state: String = sqlx::query_scalar(sql!(
+            "SELECT state
+               FROM sandbox_k8s_executions
+              WHERE sandbox_id = $1
+                AND generation = 2
+                AND active"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            exec_state, "running",
+            "stale user restore owner must leave the winning execution running"
+        );
+
+        // Stale non-joining owner (evacuation intent) must exit with
+        // RestoreInFlight and also leave the winning execution running.
+        let non_joining = substrate
+            .wake_execution_uncoalesced(
+                &stale_restoring,
+                Duration::from_secs(5),
+                SandboxApiMetricIdentity::native("evacuation"),
+                &crate::restore_intent::RestoreIntent::drain(None, SandboxLifecycle::Started),
+                crate::execution::RestoreClaimHandling::preclaimed_with_cleanup(old_claim),
+            )
+            .await
+            .expect_err("stale non-joining restore owner must fail with RestoreInFlight");
+        assert!(
+            matches!(non_joining, SubstrateError::RestoreInFlight { .. }),
+            "unexpected error for stale non-joining owner: {non_joining:?}"
+        );
+
+        let exec_state_after: String = sqlx::query_scalar(sql!(
+            "SELECT state
+               FROM sandbox_k8s_executions
+              WHERE sandbox_id = $1
+                AND generation = 2
+                AND active"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            exec_state_after, "running",
+            "stale non-joining restore owner must leave the winning execution running"
+        );
+        assert!(
+            pod_creates
+                .lock()
+                .expect("capture mutex poisoned")
+                .is_empty(),
+            "stale restore owner must not create any pod"
+        );
 
         Ok(())
     }

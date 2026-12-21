@@ -188,6 +188,7 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
         unsent: UnsentRestore,
+        policy_check: Option<pplx_space_sandbox_store::restore_lease::ImplicitWakePolicyCheck>,
     ) -> Result<Option<pplx_space_sandbox_store::restore_lease::RestoreClaimRow>, SubstrateError>
     {
         if !self.restore_dispatch_fence.is_enabled() {
@@ -200,6 +201,17 @@ impl K8sStore {
             .db_context("failed to start restore takeover transaction")?;
         if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
             return Ok(None);
+        }
+        if let Some(policy_check) = policy_check {
+            pplx_space_sandbox_store::restore_lease::check_implicit_wake_policy_in(
+                &mut tx,
+                sandbox_id,
+                policy_check,
+            )
+            .await
+            .map_err(|error| {
+                restore_claim_error("failed to check implicit wake policy for takeover", error)
+            })?;
         }
         let mut claim = restore_dispatch_fence::take_over_unsent_user_restore(
             &mut tx,

@@ -412,7 +412,7 @@ impl K8sStore {
         sandbox_id: SandboxId,
         require_evacuation_marker: bool,
     ) -> Result<RestoreClaim, SubstrateError> {
-        self.begin_restore_lifecycle_for(sandbox_id, require_evacuation_marker, None)
+        self.begin_restore_lifecycle_for(sandbox_id, require_evacuation_marker, None, None)
             .await
     }
 
@@ -427,7 +427,7 @@ impl K8sStore {
         sandbox_id: SandboxId,
         target: SandboxLifecycle,
     ) -> Result<RestoreClaim, SubstrateError> {
-        self.begin_restore_lifecycle_for(sandbox_id, true, Some(target))
+        self.begin_restore_lifecycle_for(sandbox_id, true, Some(target), None)
             .await
     }
 
@@ -436,6 +436,7 @@ impl K8sStore {
         sandbox_id: SandboxId,
         require_evacuation_marker: bool,
         evacuation_target: Option<SandboxLifecycle>,
+        policy_check: Option<restore_lease::ImplicitWakePolicyCheck>,
     ) -> Result<RestoreClaim, SubstrateError> {
         // `require_evacuation_marker` makes the restore claim atomic on the
         // node-drain `evacuation_restore_target` marker. The cluster-
@@ -476,13 +477,14 @@ impl K8sStore {
             )
             .await
         } else {
-            restore_lease::claim_user_restore_checked(
+            restore_lease::claim_user_restore_checked_with_policy(
                 &self.pool,
                 sandbox_id,
                 recovery_lease_ttl_secs(),
                 Uuid::now_v7(),
                 super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
                 evacuation_target,
+                policy_check,
             )
             .await
         }
@@ -493,8 +495,12 @@ impl K8sStore {
         // the restore over.
         let restore_claim = match restore_claim {
             None if !require_evacuation_marker => {
-                self.take_over_unsent_user_restore(sandbox_id, UnsentRestore::RestoringOrReverted)
-                    .await?
+                self.take_over_unsent_user_restore(
+                    sandbox_id,
+                    UnsentRestore::RestoringOrReverted,
+                    policy_check,
+                )
+                .await?
             }
             restore_claim => restore_claim,
         };
@@ -604,19 +610,35 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<RestoreClaim>, SubstrateError> {
-        let restore_claim = restore_lease::claim_markerless_restoring_lease(
+        self.claim_markerless_restoring_restore_lease_with_policy(sandbox_id, None)
+            .await
+    }
+
+    pub(crate) async fn claim_markerless_restoring_restore_lease_with_policy(
+        &self,
+        sandbox_id: SandboxId,
+        policy_check: Option<restore_lease::ImplicitWakePolicyCheck>,
+    ) -> Result<Option<RestoreClaim>, SubstrateError> {
+        let restore_claim = restore_lease::claim_markerless_restoring_lease_with_policy(
             &self.pool,
             sandbox_id,
             recovery_lease_ttl_secs(),
             Uuid::now_v7(),
             super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+            policy_check,
         )
         .await
-        .db_context("failed to claim restoring sandbox restore lease")?;
+        .map_err(|error| {
+            restore_claim_error("failed to claim restoring sandbox restore lease", error)
+        })?;
         let restore_claim = match restore_claim {
             None => {
-                self.take_over_unsent_user_restore(sandbox_id, UnsentRestore::Restoring)
-                    .await?
+                self.take_over_unsent_user_restore(
+                    sandbox_id,
+                    UnsentRestore::Restoring,
+                    policy_check,
+                )
+                .await?
             }
             restore_claim => restore_claim,
         };
@@ -733,24 +755,48 @@ impl K8sStore {
             .db_context("failed to release sandbox restore lease")
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn prepare_wake_sandbox(
         &self,
         sandbox: &Sandbox,
         sandbox_id: SandboxId,
         preclaimed_restore_claim: Option<RestoreClaim>,
     ) -> Result<PreparedWakeSandbox, SubstrateError> {
+        self.prepare_wake_sandbox_with_policy(sandbox, sandbox_id, preclaimed_restore_claim, None)
+            .await
+    }
+
+    pub(crate) async fn prepare_wake_sandbox_with_policy(
+        &self,
+        sandbox: &Sandbox,
+        sandbox_id: SandboxId,
+        preclaimed_restore_claim: Option<RestoreClaim>,
+        implicit_wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
+    ) -> Result<PreparedWakeSandbox, SubstrateError> {
+        let policy_check = implicit_wake_activity.map(|activity| match activity {
+            pplx_space_substrate::ExecutionActivityKind::Access => {
+                restore_lease::ImplicitWakePolicyCheck::Access
+            }
+            pplx_space_substrate::ExecutionActivityKind::Command => {
+                restore_lease::ImplicitWakePolicyCheck::Command
+            }
+        });
         if super::super::is_suspended_lifecycle(&sandbox.lifecycle) {
             // Reached only by the user wake entry (the evacuation restore
             // already flipped the row to `restoring` before this point), so
             // the marker is not required for this claim.
             let restore_claim = match preclaimed_restore_claim {
                 Some(restore_claim) => restore_claim,
-                None => self.begin_restore_lifecycle(sandbox_id, false).await?,
+                None => {
+                    self.begin_restore_lifecycle_for(sandbox_id, false, None, policy_check)
+                        .await?
+                }
             };
             return Ok(PreparedWakeSandbox {
                 sandbox: self.require_sandbox(sandbox_id).await?,
                 restore_started: true,
                 restore_claim: Some(restore_claim),
+                from_restore_lifecycle: true,
             });
         }
 
@@ -763,7 +809,10 @@ impl K8sStore {
                 Some(restore_claim) => (Some(restore_claim), false),
                 None => {
                     let restore_claim = self
-                        .claim_markerless_restoring_restore_lease(sandbox_id)
+                        .claim_markerless_restoring_restore_lease_with_policy(
+                            sandbox_id,
+                            policy_check,
+                        )
                         .await?;
                     if restore_claim.is_none() {
                         self.refuse_user_wake_of_stopped_re_placement(sandbox_id)
@@ -795,6 +844,7 @@ impl K8sStore {
                 sandbox,
                 restore_started: false,
                 restore_claim,
+                from_restore_lifecycle: true,
             });
         }
 
@@ -802,6 +852,7 @@ impl K8sStore {
             sandbox: sandbox.clone(),
             restore_started: false,
             restore_claim: None,
+            from_restore_lifecycle: false,
         })
     }
 

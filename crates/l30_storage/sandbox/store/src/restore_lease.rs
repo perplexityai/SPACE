@@ -78,11 +78,70 @@ pub(crate) mod claim_handle {
 /// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for atomic restore claims.
 pub trait RestoreClaimHandle<'a>: claim_handle::Sealed<'a> {}
 impl<'a, T: claim_handle::Sealed<'a>> RestoreClaimHandle<'a> for T {}
+/// Activity kind whose implicit-wake policy must be checked atomically under
+/// the sandbox row lock before taking over restore ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplicitWakePolicyCheck {
+    Access,
+    Command,
+}
+
+impl ImplicitWakePolicyCheck {
+    pub fn allows(self, policy: &pplx_space_auto_lifecycle::AutoLifecyclePolicy) -> bool {
+        match self {
+            Self::Access => policy.wake_on_access(),
+            Self::Command => policy.wake_on_access() || policy.wake_on_command(),
+        }
+    }
+}
+
+/// Check the sandbox's committed `auto_lifecycle_json` under a `FOR UPDATE` row
+/// lock before any restore-claim `UPDATE` runs, so a policy denial never clears
+/// `evacuation_restore_target` or resets drain retry state.
+pub async fn check_implicit_wake_policy_in(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    policy_check: ImplicitWakePolicyCheck,
+) -> Result<(), RestoreClaimError> {
+    check_implicit_wake_policy_sqlx(executor.into_sqlx(), sandbox_id, policy_check).await
+}
+
+async fn check_implicit_wake_policy_sqlx(
+    executor: impl sqlx::PgExecutor<'_>,
+    sandbox_id: SandboxId,
+    policy_check: ImplicitWakePolicyCheck,
+) -> Result<(), RestoreClaimError> {
+    let row: Option<(
+        String,
+        sqlx::types::Json<pplx_space_auto_lifecycle::AutoLifecyclePolicy>,
+    )> = sqlx::query_as(sql!(
+        "SELECT lifecycle, auto_lifecycle_json
+           FROM sandboxes
+          WHERE id = $1
+            FOR UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(DbError::from)?;
+    if let Some((lifecycle, policy)) = row {
+        let lc = lifecycle.trim();
+        if (lc.eq_ignore_ascii_case("suspended") || lc.eq_ignore_ascii_case("restoring"))
+            && !policy_check.allows(&policy.0)
+        {
+            return Err(RestoreClaimError::ImplicitWakePolicyDenied { sandbox_id });
+        }
+    }
+    Ok(())
+}
+
 /// Why a restore claim returned no outcome.
 #[derive(Debug, thiserror::Error)]
 pub enum RestoreClaimError {
     #[error("restore claim refused for sandbox {sandbox_id}: capture ahead of database clock")]
     CaptureAheadOfClock { sandbox_id: SandboxId },
+    #[error("restore claim refused for sandbox {sandbox_id}: automatic wake is disabled")]
+    ImplicitWakePolicyDenied { sandbox_id: SandboxId },
     #[error(transparent)]
     Database(#[from] DbError),
 }
@@ -326,7 +385,38 @@ pub async fn claim_user_restore_checked(
     execution_ownership_ttl_secs: i64,
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
+    claim_user_restore_checked_with_policy(
+        executor,
+        sandbox_id,
+        lease_ttl_secs,
+        restore_lease_token,
+        execution_ownership_ttl_secs,
+        evacuation_target,
+        None,
+    )
+    .await
+}
+
+/// Like [`claim_user_restore_checked`], optionally enforcing an implicit-wake
+/// policy check atomically under the same `FOR UPDATE` row lock before mutating
+/// the sandbox row.
+pub async fn claim_user_restore_checked_with_policy(
+    executor: impl RestoreClaimHandle<'_>,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+    execution_ownership_ttl_secs: i64,
+    evacuation_target: Option<SandboxLifecycle>,
+    policy_check: Option<ImplicitWakePolicyCheck>,
+) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    if let Some(policy_check) = policy_check
+        && let Err(err) =
+            check_implicit_wake_policy_sqlx(tx.as_sqlx(), sandbox_id, policy_check).await
+    {
+        tx.end(false).await?;
+        return Err(err);
+    }
     let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
@@ -422,6 +512,23 @@ pub async fn claim_markerless_restoring_lease(
     restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
+    claim_markerless_restoring_lease_sqlx(
+        executor.into_sqlx(),
+        sandbox_id,
+        lease_ttl_secs,
+        restore_lease_token,
+        execution_ownership_ttl_secs,
+    )
+    .await
+}
+
+async fn claim_markerless_restoring_lease_sqlx(
+    executor: impl sqlx::PgExecutor<'_>,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+    execution_ownership_ttl_secs: i64,
+) -> Result<Option<RestoreClaimRow>, DbError> {
     Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                  SELECT id, lifecycle
@@ -463,8 +570,39 @@ pub async fn claim_markerless_restoring_lease(
     .bind(lease_ttl_secs)
     .bind(restore_lease_token)
     .bind(execution_ownership_ttl_secs)
-    .fetch_optional(executor.into_sqlx())
+    .fetch_optional(executor)
     .await?)
+}
+
+/// Like [`claim_markerless_restoring_lease`], optionally enforcing an
+/// implicit-wake policy check atomically under the same `FOR UPDATE` row lock
+/// before taking over the restore lease.
+pub async fn claim_markerless_restoring_lease_with_policy(
+    executor: impl RestoreClaimHandle<'_>,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+    execution_ownership_ttl_secs: i64,
+    policy_check: Option<ImplicitWakePolicyCheck>,
+) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
+    let mut tx = executor.begin_claim().await?;
+    if let Some(policy_check) = policy_check
+        && let Err(err) =
+            check_implicit_wake_policy_sqlx(tx.as_sqlx(), sandbox_id, policy_check).await
+    {
+        tx.end(false).await?;
+        return Err(err);
+    }
+    let claimed = claim_markerless_restoring_lease_sqlx(
+        tx.as_sqlx(),
+        sandbox_id,
+        lease_ttl_secs,
+        restore_lease_token,
+        execution_ownership_ttl_secs,
+    )
+    .await?;
+    tx.end(true).await?;
+    Ok(claimed)
 }
 
 /// Commit `restoring -> started` (and `on_node`) for the restore whose lease

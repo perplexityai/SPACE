@@ -834,6 +834,9 @@ pub fn restore_claim_error(
                 message: error.to_string(),
             }
         }
+        RestoreClaimError::ImplicitWakePolicyDenied { .. } => SubstrateError::FailedPrecondition {
+            message: "automatic wake is disabled for the suspended sandbox".to_owned(),
+        },
         RestoreClaimError::Database(error) => substrate_db_error(what, &error),
     }
 }

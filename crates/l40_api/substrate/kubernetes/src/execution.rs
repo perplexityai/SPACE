@@ -139,7 +139,7 @@ enum LapsedRestoreReclaim {
 const MIN_RESTORE_RECLAIM_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
-struct RestoreClaimHandling {
+pub(super) struct RestoreClaimHandling {
     preclaimed: Option<RestoreClaim>,
     cleanup_on_failure: bool,
 }
@@ -197,7 +197,7 @@ struct PreparedWakeDrive {
 
 impl RestoreClaimHandling {
     /// The caller charged `claim` itself; the wake drops its intent's charge.
-    fn preclaimed_with_cleanup(claim: RestoreClaim) -> Self {
+    pub(super) fn preclaimed_with_cleanup(claim: RestoreClaim) -> Self {
         Self {
             preclaimed: Some(claim),
             cleanup_on_failure: true,
@@ -1655,7 +1655,7 @@ impl KubernetesSubstrate {
         }
     }
 
-    async fn wake_execution_uncoalesced(
+    pub(super) async fn wake_execution_uncoalesced(
         &self,
         sandbox: &Sandbox,
         timeout: Duration,
@@ -1687,10 +1687,11 @@ impl KubernetesSubstrate {
             let current_sandbox = refreshed_sandbox.as_ref().unwrap_or(sandbox);
             let lap = match self
                 .store
-                .prepare_wake_sandbox(
+                .prepare_wake_sandbox_with_policy(
                     current_sandbox,
                     sandbox_id,
                     restore_claim_handling.preclaimed,
+                    intent.target.redrive_policy_activity(),
                 )
                 .await
             {
@@ -1793,46 +1794,6 @@ impl KubernetesSubstrate {
         };
         let mut intent = intent.clone();
         let mut live = intent.charge.take_live();
-        // Judge an implicit redrive's activity against the sandbox policy
-        // current when the restore claim was won (fresh suspended claim,
-        // restoring retry, or takeover), releasing the claim before charging,
-        // dropping saved memory, or creating a pod if the policy now disallows
-        // it.
-        if let Some(activity) = intent.target.redrive_policy_activity() {
-            let prepared_lifecycle = match parse_sandbox_lifecycle(&prepared.sandbox.lifecycle) {
-                Ok(lifecycle) => lifecycle,
-                Err(err) => {
-                    if let Some(mut live) = live {
-                        live.no_pod_yet();
-                    }
-                    if restore_claim_handling.preclaimed.is_none()
-                        && let Some(won_claim) = prepared.restore_claim
-                    {
-                        self.release_rejected_restore_claim(sandbox_id, won_claim)
-                            .await;
-                    }
-                    return Err(err);
-                }
-            };
-            if matches!(
-                prepared_lifecycle,
-                SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
-            ) && !activity.allows_implicit_wake(&prepared.sandbox.auto_lifecycle)
-            {
-                if let Some(mut live) = live {
-                    live.no_pod_yet();
-                }
-                if restore_claim_handling.preclaimed.is_none()
-                    && let Some(won_claim) = prepared.restore_claim
-                {
-                    self.release_rejected_restore_claim(sandbox_id, won_claim)
-                        .await;
-                }
-                return Err(SubstrateError::FailedPrecondition {
-                    message: "automatic wake is disabled for the suspended sandbox".to_owned(),
-                });
-            }
-        }
         // The claim-winner decides its live cap, then pays the deferred
         // activation charge; a refusal or rejection releases the claim it just
         // won so another caller can take over.
@@ -1966,7 +1927,19 @@ impl KubernetesSubstrate {
         let timeout = remaining_ready_window(join_deadline).min(timeout);
         let sandbox = prepared.sandbox;
         let lifecycle = parse_sandbox_lifecycle(&sandbox.lifecycle)?;
-        let started_recovery = if should_join_started_recovery(lifecycle, target_state) {
+        if prepared.from_restore_lifecycle && lifecycle == SandboxLifecycle::Started {
+            if intent.claim.joins_in_flight()
+                && let Some(binding) = self.completed_user_restore_binding(sandbox_id).await?
+            {
+                return Ok(ExecutionActivation::joined(binding));
+            }
+            return Err(SubstrateError::restore_in_flight(format!(
+                "sandbox {sandbox_id} restore already completed under another owner"
+            )));
+        }
+        let started_recovery = if !prepared.from_restore_lifecycle
+            && should_join_started_recovery(lifecycle, target_state)
+        {
             match self
                 .claim_or_join_started_recovery(sandbox_id, timeout)
                 .await?

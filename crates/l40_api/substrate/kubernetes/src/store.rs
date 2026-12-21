@@ -849,6 +849,12 @@ pub(super) struct PreparedWakeSandbox {
     pub(super) sandbox: Sandbox,
     pub(super) restore_started: bool,
     pub(super) restore_claim: Option<RestoreClaim>,
+    /// Whether `prepare_wake_sandbox` entered on a `suspended`/`restoring`
+    /// row (as opposed to an already-`started` row). Preserved across the
+    /// post-claim reload so a stale restore owner whose reload observes
+    /// `started` never pivots into `started_recovery` and never mutates the
+    /// winning execution back to `recovering`.
+    pub(super) from_restore_lifecycle: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
