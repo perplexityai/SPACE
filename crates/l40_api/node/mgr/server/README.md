@@ -41,7 +41,7 @@ Retire it when the worker and CI distributions offer supported packages with
 that fix, either a fixed upstream release or a verified backport. Check package
 source/changelog evidence and run the receive regression tests with the actual
 packaged binary. Then remove the `space-btrfs-progs` build stages and binary
-copies from both Dockerfiles, this build script, and its entry in
-`ci/scripts/ci-image.sh`'s cache inputs; retain the existing package installs.
+copies from both Dockerfiles and remove this build script. Retain the existing
+package installs.
 Confirm runtime PATH resolves the packaged binary and record its version/hash
 and image identity. A direct-node package must meet the same fix requirement.

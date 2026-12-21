@@ -57,7 +57,7 @@ kind_cluster(
     # local.leader_election_brownout_keeps_one_leader, and
     # local.telemetry_reaches_local_backends) are kubernetes-only and do not run
     # on substrate="direct"; they remain covered in
-    # .github/workflows/kind-ci.yml with SPACE_KIND_TELEMETRY_MODE=otel.
+    # .github/workflows/bazel-kind-matrix-ci.yml with SPACE_KIND_TELEMETRY_MODE=otel.
     telemetry_mode = "off",
     visibility = ["//visibility:private"],
 )
@@ -108,7 +108,6 @@ systemtest(
         "SKIP_BOOTSTRAP": "1",
         "SPACE_CI_IMAGE_MIRROR": "ghcr",
         "SPACE_KIND_API_MAX_SURGE": "100%",
-        "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
         "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
         "SPACE_KIND_SKIP_UI": "0",
         "SPACE_KIND_STORAGE_CREDENTIALS": "static",
@@ -182,7 +181,7 @@ kind_cluster(
     # pods. Zero firewall-rules scenarios require telemetry_mode="otel"; all
     # otel scenarios remain covered by the 14-shard kind_smoke_shard_*_test
     # matrix (which uses :kind_kubernetes_cluster with telemetry_mode="otel")
-    # and .github/workflows/kind-ci.yml.
+    # and .github/workflows/bazel-kind-matrix-ci.yml.
     telemetry_mode = "off",
     visibility = ["//visibility:private"],
 )
@@ -230,7 +229,6 @@ _KIND_KUBERNETES_SMOKE_BASE_ENV = {
     "SKIP_BOOTSTRAP": "1",
     "SPACE_CI_IMAGE_MIRROR": "ghcr",
     "SPACE_KIND_API_MAX_SURGE": "100%",
-    "SPACE_KIND_BUILD_CACHE_REPOSITORY": "ghcr.io/perplexityai/space-kind-build-cache",
     "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
     "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
     "SPACE_KIND_SKIP_UI": "0",
@@ -259,14 +257,21 @@ _KIND_SMOKE_SHARD_COUNT = 14
     systemtest(
         name = "kind_smoke_shard_{}_test".format(shard),
         timeout = "eternal",
-        env = with_kind_rust_build_env(dict(
-            _KIND_KUBERNETES_SMOKE_BASE_ENV,
-            SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
-            # Same tiers as Main CI (`smoke_tiers: routine,main` in main-ci.yml),
-            # which this matrix shadows on the same events. Set here rather than
-            # with `--test_env` so the label selects the same scenarios everywhere.
-            SPACE_SMOKE_TIERS = "routine,main",
-        )),
+        # Hook-enabled runs include main-tier placement coverage even on
+        # PRs. The on-demand release smoke uses only the routine tier.
+        env = select({
+            "//bazel/core:kind_test_hooks_enabled": dict(
+                _KIND_KUBERNETES_SMOKE_BASE_ENV,
+                SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+                SPACE_KIND_RUST_BUILD = "test-hooks",
+                SPACE_SMOKE_TIERS = "routine,main",
+            ),
+            "//conditions:default": dict(
+                _KIND_KUBERNETES_SMOKE_BASE_ENV,
+                SMOKE_SHARD = "{}/{}".format(shard, _KIND_SMOKE_SHARD_COUNT),
+                SPACE_KIND_RUST_BUILD = "release",
+            ),
+        }),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_cluster"],
         tags = [
@@ -286,7 +291,7 @@ _KIND_SMOKE_SHARD_COUNT = 14
     )
 ]
 
-# Full 4-scenario firewall-rules Kind matrix matching `kind-firewall-rules-ci.yml`.
+# Full 4-scenario firewall-rules Kind matrix.
 # `local.firewall_rules_rollout_proves_and_adopts` requires `--config=kind-test-hooks`
 # (`SPACE_NODECTL_TEST_FIREWALL_RULES_WITHHOLD_REPORT`).
 _KIND_FIREWALL_RULES_SCENARIOS = {
@@ -320,3 +325,13 @@ _KIND_FIREWALL_RULES_SCENARIOS = {
     )
     for short_name, scenario in _KIND_FIREWALL_RULES_SCENARIOS.items()
 ]
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = [
+        "BUILD.bazel",
+        "kind_host_salt.txt",
+        "kind_kubernetes_smoke_test.sh",
+    ],
+)

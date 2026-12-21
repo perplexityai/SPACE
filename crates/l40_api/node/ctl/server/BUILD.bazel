@@ -434,3 +434,12 @@ space_rust_test(
         "@crates//:tracing-0.1.44",
     ],
 )
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = glob([
+        "**/*firewall*.rs",
+        "**/*firewall*/**/*.rs",
+    ]),
+)

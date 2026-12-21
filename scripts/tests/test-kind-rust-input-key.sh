@@ -70,7 +70,7 @@ replace() {
 case_key same "a smoke scenario" append "$(first_file 'space_smoke/scenarios/*.py')"
 case_key same "a Kind chart" append "$(first_file 'infra/space/kind/charts/*/values.yaml')"
 case_key same "the Tiltfile" append Tiltfile
-case_key same "the Kind workflow" append .github/workflows/kind-ci.yml
+case_key same "the Kind workflow" append .github/workflows/bazel-kind-matrix-ci.yml
 case_key same "a runtime Dockerfile" append docker/Dockerfile.api
 case_key same "the artifact handoff" append infra/space/kind/scripts/rust-artifact-handoff.py
 case_key same "a test-only image pin" replace 's/postgres-16-alpine/postgres-16-alpine-moved/' ci/mirrored-images.txt

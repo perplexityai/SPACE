@@ -201,3 +201,12 @@ exports_files(
     ],
     visibility = ["//:__pkg__"],
 )
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = glob([
+        "**/*firewall*.rs",
+        "**/*firewall*/**/*.rs",
+    ]),
+)

@@ -54,7 +54,7 @@ def answers(**changes):
         },
         f"repos/{REPOSITORY}/actions/runs/{RUN}/jobs?filter=latest&per_page=100": {
             "jobs": [
-                {"name": "Select Kind smoke", "conclusion": "success"},
+                {"name": "Select Bazel Kind tests", "conclusion": "success"},
                 {"name": "space-pull-ci", "conclusion": "success"},
             ]
         },
@@ -211,7 +211,7 @@ def run_from(**fields):
             {
                 "jobs": {
                     "jobs": [
-                        {"name": "Select Kind smoke", "conclusion": "success"},
+                        {"name": "Select Bazel Kind tests", "conclusion": "success"},
                         {"name": "space-pull-ci", "conclusion": "failure"},
                     ]
                 }

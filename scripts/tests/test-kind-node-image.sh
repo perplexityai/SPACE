@@ -87,6 +87,7 @@ cat >"$work/stub-bin/docker" <<'EOF'
 printf '%s\n' "$*" >>"$FAKE_CALLS"
 case "$1 $2" in
   "image inspect") [[ "$3" == "$FAKE_NODE_REF" ]] || grep -qxF -- "$3" "$FAKE_LOCAL" ;;
+  "build "*) exit 0 ;;
   "pull "*)
     for entry in ${FAKE_PULLABLE:-}; do
       [[ "${entry%%=*}" == "${*: -1}" ]] || continue
@@ -201,6 +202,14 @@ run_ensure SPACE_CI_IMAGE_MIRROR= FAKE_RECORDS="$pin_ref=$mirror_digest" FAKE_PU
 grep -q "^pull " "$work/calls" && fail "ensure pulled the base outside GitHub CI"
 unset SPACE_MIRRORED_IMAGES
 
+# A cold bootstrap must honor the same Docker selection as up.sh's preflight.
+with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
+  SPACE_KIND_NODE_IMAGE_REPOSITORY= SPACE_KIND_PREBUILT_SERVICE_IMAGES=0 \
+  SPACE_KIND_IMAGE_BUILDER=docker bash "$image_script" ensure --bootstrap >"$work/out" 2>"$work/err" \
+  || fail "Docker bootstrap required Bazel on a miss: $(cat "$work/err")"
+grep -qF -- "--tag $ref " "$work/calls" || fail "Docker bootstrap did not build the requested node image"
+[[ "$(cat "$work/out")" == "$ref" ]] || fail "Docker bootstrap changed the node reference"
+
 # ── check-kind-node-image.sh ─────────────────────────────────────────────────
 # Stubs: one cluster with two SPACE nodes whose image labels come from
 # TEST_TITLE / TEST_TAG.
@@ -208,17 +217,24 @@ mkdir -p "$work/bin"
 cat >"$work/bin/kind" <<'EOF'
 #!/usr/bin/env bash
 [[ "$*" == "get clusters" ]] && [[ -n "${TEST_CLUSTER:-}" ]] && echo "$TEST_CLUSTER"
+[[ "$*" == "get nodes --name space-local" ]] && printf 'space-local-worker\nspace-local-worker4\n'
 exit 0
 EOF
 cat >"$work/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
-printf 'space-local-worker\nspace-local-worker4\n'
+case "$*" in
+  *"get node space-local-worker4 "*) echo infra ;;
+  *"get node space-local-worker "*) echo sandbox ;;
+  *) printf 'space-local-worker\nspace-local-worker4\n' ;;
+esac
 EOF
 cat >"$work/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
   *org.opencontainers.image.title*) echo "${TEST_TITLE} ${TEST_TAG}" ;;
-  *Config.Image*) echo "kindest/node:v0.0.0" ;;
+  *Config.Image*) echo "${TEST_IMAGE:-kindest/node:v0.0.0}" ;;
+  "container inspect space-local-worker "*) echo node-id ;;
+  "container inspect space-local-worker4 "*) echo "${TEST_BASE_ID:-base-id}" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -238,5 +254,36 @@ if run_check TEST_CLUSTER=space-local TEST_TITLE=space-kind-node TEST_TAG=012345
 fi
 grep -q "runs SPACE Kind node image 0123456789abcdef; this tree builds ${ref##*:}" "$work/out" \
   || fail "the stale-image refusal does not name both tags: $(cat "$work/out")"
+
+# The local Bazel and published images share a version label. Stub only the
+# archive lookup beside a copy of the real checker, including its re-exec.
+cp "$check_script" "$work/check-kind-node-image.sh"
+check_script="$work/check-kind-node-image.sh"
+cat >"$work/kind-node-image.sh" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  ref) echo "$TEST_REF" ;;
+  bazel-images)
+    [[ ! -e "$TEST_VERIFIED" ]] || exit 1
+    touch "$TEST_VERIFIED"
+    echo "bazel node-ref node-id base-ref base-id"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+restart() {
+  run_check TEST_CLUSTER=space-local TEST_TITLE=space-kind-node TEST_TAG="${ref##*:}" \
+    TEST_REF="$ref" TEST_VERIFIED="$work/verified" TEST_IMAGE="$1" TEST_BASE_ID="$2"
+}
+restart "$ref" base-id || fail "legacy restart failed: $(cat "$work/out")"
+[[ ! -e "$work/verified" ]] || fail "legacy restart invoked Bazel"
+bazel_ref="space-kind-node:$(printf 'a%.0s' {1..64})"
+restart "$bazel_ref" base-id || fail "Bazel restart failed: $(cat "$work/out")"
+[[ -e "$work/verified" ]] || fail "matching version bypassed Bazel verification"
+rm "$work/verified"
+if restart "$bazel_ref" stale-id; then
+  fail "Bazel restart accepted a stale infra node"
+fi
+grep -q "runs stale-id, expected base-id" "$work/out" || fail "restart did not check the infra ID"
 
 echo "ok: the Kind node image tag covers exactly its inputs, every config names it or its base, CI takes the base from the mirror, and clusters on another node image are refused with the remedy"

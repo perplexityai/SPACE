@@ -172,6 +172,7 @@ _SH_TEST_DATA = {
     ] + _BOOTSTRAP_KIND_STACK_DATA + glob(["smoke-kind-*.sh"]),
     "test-kind-node-image.sh": [
         "//:infra/space/kind/kind-cluster.yaml.tmpl",
+        "//:infra/space/kind/lib/rust-build.sh",
         "//:infra/space/kind/scripts/check-kind-node-image.sh",
         "//:infra/space/kind/scripts/kind-node-image.sh",
         "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
@@ -454,15 +455,6 @@ space_py_test(
         "//scripts:build-runtime-supervisor.sh",
     ],
     deps = ["@pip//pyyaml"],
-)
-
-space_py_test(
-    name = "test_check_kind_exclusions_test",
-    srcs = ["test_check_kind_exclusions.py"],
-    data = [
-        "//ci:kind-pull-paths.txt",
-        "//ci/scripts:check-kind-exclusions.py",
-    ],
 )
 
 space_py_test(
@@ -946,12 +938,6 @@ space_py_test(
 )
 
 space_py_test(
-    name = "test_sccache_snapshot_test",
-    srcs = ["test_sccache_snapshot.py"],
-    data = ["//ci/scripts:sccache-snapshot.py"],
-)
-
-space_py_test(
     name = "test_space_cluster_smoke_test",
     srcs = ["test_space_cluster_smoke.py"],
     data = [
@@ -1042,4 +1028,10 @@ space_py_test(
         ":firewall_rules_postgres",
         "@pip//psycopg",
     ],
+)
+
+# Source-only Kind firewall PR gate; do not pull in service dependencies.
+filegroup(
+    name = "kind_firewall_inputs",
+    srcs = ["lib/kind-typed-shard.sh"],
 )

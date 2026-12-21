@@ -128,22 +128,17 @@ can see only this repository:
 - Before you mark the pull request ready for review, check each claim, commit,
   and result in the description against the current head.
 
-Without the `kind-smoke` label, Pull CI runs the Kind/Firecracker smoke only
-when a pull request changes a path in
-[ci/kind-pull-paths.txt](ci/kind-pull-paths.txt) or
-[ci/kind-placement-paths.txt](ci/kind-placement-paths.txt). Test-only Rust
-files under `crates/` do not select it: `tests.rs`, `*_tests.rs`, `.rs` files
-under a `tests/` or `benches/` directory, insta `.snap` snapshots, and the test
-helpers `*_test_fixture.rs`, `*_test_fixtures.rs`, `*_test_support.rs` and the
-`#[cfg(test)]` `test_fixtures.rs` modules the lists name. A change to
-`#[cfg(test)]` code inside any other file those lists select still selects it.
-On a draft it is deferred, and the required `space-pull-ci` check fails until
+Pull CI uses Bazel target impact
+to select the Kind smoke, firewall scenarios and Direct independently. The
+smoke includes main-tier placement scenarios. On a draft selected Kind work
+is deferred, and the required `space-pull-ci` check fails until
 it runs. It runs when you mark the pull request ready for review, and on every
 push while it stays ready; converting it back to a draft defers it again. To
-run it on a draft, or on a pull request whose paths do not select it, someone
+run it on a draft, or on a pull request whose changes do not select it, someone
 with triage access adds the `kind-smoke` label, and it runs from the next push.
-A run that starts with the label requires the smoke to pass, and a re-run keeps
-the labels its run started with: after removing the label, push again.
+The label forces the smoke and allows other affected Kind lanes on drafts.
+A run that starts with the label requires the smoke to pass.
+A rerun keeps the labels its run started with: after removing the label, push again.
 
 The other checks run through Bazel, which reuses BuildBuddy's cached results
 for every target the change cannot reach. Pull CI also skips the lanes that

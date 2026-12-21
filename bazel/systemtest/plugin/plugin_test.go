@@ -36,7 +36,6 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	wantSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
 		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"},
 		{"bash", "infra/space/kind/scripts/up.sh"},
 	}
@@ -59,7 +58,6 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("buildProvisionPlan(TelemetryMode=off) failed: %v", err)
 	}
 	wantOffSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
 		{"bash", "infra/space/kind/scripts/prepare-cluster.sh"},
 		{"bash", "infra/space/kind/scripts/up.sh"},
 	}
@@ -521,9 +519,6 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		t.Fatalf("expected private kubeconfig dir %s to be cleaned up on pre-cluster failure", observedKubeconfigDir)
 	}
 
-	if isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"}) {
-		t.Fatal("kind-node-image.sh ensure must not be treated as a cluster-creating step")
-	}
 	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"}) {
 		t.Fatal("prepare-cluster.sh must be treated as a cluster-creating step")
 	}
@@ -698,7 +693,7 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	// Verify concurrent execution and rust image ID propagation.
 	var inFlight atomic.Int32
 	allStarted := make(chan struct{})
-	id, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
+	ids, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
 		if inFlight.Add(1) == int32(len(images)) {
 			close(allStarted)
 		}
@@ -711,7 +706,7 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadOCIImagesParallel failed: %v", err)
 	}
-	if id != "sha256:rust-id" {
+	if id := ids[rustBuildKindTag]; id != "sha256:rust-id" {
 		t.Fatalf("got rust image ID %q, want sha256:rust-id", id)
 	}
 
