@@ -1166,7 +1166,11 @@ export default function DashboardOverviewPage() {
                   : 'neutral'
           }
           icon={<IconBox size={16} stroke={1.75} />}
-          href={`/dashboard/sandboxes?node=assigned&status=${ACTIVE_FLEET_STATUSES}`}
+          href={
+            fleetCounts.loaded && !fleetCountsHasSuccess
+              ? '/dashboard/nodes'
+              : `/dashboard/sandboxes?node=assigned&status=${ACTIVE_FLEET_STATUSES}`
+          }
         />
 
         <MetricCard
@@ -1690,7 +1694,7 @@ export default function DashboardOverviewPage() {
                             <div style={{ fontWeight: 600, color: 'var(--warning-fg)' }}>
                               {pool.ready_slots} / {pool.target_ready_slots}
                             </div>
-                            <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>-{deficit} ready</div>
+                            <div style={{ fontSize: 'var(--type-caption)', color: 'var(--fg-tertiary)' }}>{deficit} short</div>
                           </div>
                         </div>
                       ))}

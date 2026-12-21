@@ -77,6 +77,37 @@
   container-name: short-records;
 }
 
+/* Activity tables fit in a 960px panel, including the state icon and label. */
+.space-admin-collection[data-compact-at="activity"] {
+  container-name: activity-records;
+}
+
+@container activity-records (width < 960px) {
+  .space-admin-collection > .space-desktop-only { display: none; }
+  .space-admin-collection > .space-mobile-only { display: block; }
+}
+
+.space-panel .space-record-pager {
+  justify-content: flex-end;
+  align-items: center;
+  padding: var(--space-2-5) var(--space-3);
+  border-top: 1px solid var(--border-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.space-panel nav.space-record-pager {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--type-compact);
+  color: var(--fg-secondary);
+}
+
+.space-panel nav.space-record-pager .ant-btn {
+  min-width: var(--touch-size);
+  min-height: var(--touch-size);
+}
+
 @container records (width < 988px) {
   .space-admin-collection > .space-desktop-only { display: none; }
   .space-admin-collection > .space-mobile-only { display: block; }

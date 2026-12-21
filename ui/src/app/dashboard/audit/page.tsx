@@ -5,9 +5,9 @@ import { IconRefresh, IconSearch } from '@tabler/icons-react';
 import type { ColumnsType } from 'antd/es/table';
 
 import { PageHeader, SectionPanel, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { useRecordPage } from '@/components/responsive-records';
 import { adminApi } from '@/lib/api';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
-import { tablePagination } from '@/lib/table-pagination';
 
 const { Text } = Typography;
 
@@ -211,6 +211,7 @@ export default function AuditPage() {
       ].some((v) => v?.toLowerCase().includes(needle));
     });
   }, [events, failuresOnly, methodFilter, needle]);
+  const page = useRecordPage(rows, 'events');
 
   const columns: ColumnsType<AuditEvent> = [
     {
@@ -301,12 +302,12 @@ export default function AuditPage() {
           placeholder="Search actor, target, method, path, or status"
           aria-label="Search audit events"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { setQuery(e.target.value); page.resetPage(); }}
           style={{ width: 340, maxWidth: '100%' }}
         />
         <Select<MethodFilter>
           value={methodFilter}
-          onChange={setMethodFilter}
+          onChange={(value) => { setMethodFilter(value); page.resetPage(); }}
           style={{ width: 130 }}
           aria-label="HTTP method"
           options={HTTP_METHODS.map((m) => ({
@@ -316,7 +317,7 @@ export default function AuditPage() {
         />
         <Checkbox
           checked={failuresOnly}
-          onChange={(e) => setFailuresOnly(e.target.checked)}
+          onChange={(e) => { setFailuresOnly(e.target.checked); page.resetPage(); }}
         >
           Failures only{failedCount > 0 ? ` (${failedCount})` : ''}
         </Checkbox>
@@ -348,17 +349,23 @@ export default function AuditPage() {
         {(() => {
           const emptyMsg = error && events.length === 0 ? 'Not loaded' : hasFilter ? 'No events match' : 'No audit events';
           return (
-            <div className="space-admin-collection">
+            <section
+              ref={page.results}
+              tabIndex={-1}
+              className="space-admin-collection"
+              data-compact-at="activity"
+              aria-label="Audit results"
+            >
               <div className="space-desktop-only">
                 <Table
                   className="compact-table"
                   columns={columns}
-                  dataSource={rows}
+                  dataSource={page.rows}
                   rowKey="id"
                   size="small"
                   loading={loading}
                   scroll={{ x: 960 }}
-                  pagination={tablePagination('events')}
+                  pagination={false}
                   locale={{ emptyText: loading ? null : emptyMsg }}
                 />
               </div>
@@ -369,7 +376,7 @@ export default function AuditPage() {
                   <div className="space-table-empty">{emptyMsg}</div>
                 ) : (
                   <div className="space-mobile-list">
-                    {rows.map((e) => (
+                    {page.rows.map((e) => (
                       <div key={e.id} className="space-mobile-row">
                         <div className="space-mobile-row-head">
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
@@ -403,7 +410,8 @@ export default function AuditPage() {
                   </div>
                 )}
               </div>
-            </div>
+              {page.pager}
+            </section>
           );
         })()}
       </SectionPanel>

@@ -1156,11 +1156,12 @@ samp,
 
 .ant-table-wrapper .ant-table-tbody > tr.ant-table-placeholder > td {
   padding: 0 !important;
+  color: var(--fg-secondary);
 }
 
 .ant-table-wrapper .ant-table-tbody > tr.ant-table-placeholder .ant-table-expanded-row-fixed {
   margin: 0 !important;
-  padding: 0 !important;
+  padding: var(--space-4) var(--space-3) !important;
 }
 
 .ant-table-wrapper .ant-table-small .ant-table-thead > tr > th {

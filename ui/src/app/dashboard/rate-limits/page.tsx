@@ -7,6 +7,7 @@ import {
 } from '@tabler/icons-react';
 
 import { PageHeader, SectionPanel, StatusPill, stackColumns } from '@/components/ui-primitives';
+import { useRecordPage } from '@/components/responsive-records';
 import { ApiError, adminApi } from '@/lib/api';
 import { useAuth } from '@/lib/auth';
 import {
@@ -87,7 +88,6 @@ export default function RateLimitsPage() {
   const [draft, setDraft] = useState<Limits>(new Map());
   const [catalog, setCatalog] = useState<string[] | null>(null);
   const [query, setQuery] = useState('');
-  const [page, setPage] = useState(1);
   const [filter, setFilter] = useState('All routes');
   const [dialog, setDialog] = useState<'review' | 'json' | 'custom' | null>(null);
   const [custom, setCustom] = useState('');
@@ -184,10 +184,12 @@ export default function RateLimitsPage() {
     .filter(key => filter === 'All routes' || (filter === 'Pending'
       ? changed.has(key) : filter === 'Overrides' ? draft.has(key) || saved.has(key) : !draft.has(key)));
 
+  const page = useRecordPage(rows, 'routes', { fixedSize: true });
+
   function showRoutes(view: string, search: string) {
     setQuery(search);
     setFilter(view);
-    setPage(1);
+    page.resetPage();
   }
 
   function edit(key: string, value?: string) {
@@ -387,23 +389,22 @@ export default function RateLimitsPage() {
                 )}
               </div>
 
-              <section className={`space-panel ${styles.routes}`} aria-label="Route limits" onFocus={event => revealRoute(event.target)}>
+              <section
+                ref={page.results}
+                tabIndex={-1}
+                className={`space-panel ${styles.routes}`}
+                aria-label="Route limits"
+                onFocus={event => revealRoute(event.target)}
+              >
                 <div className={styles.table}>
                   <Table<string>
                     className="compact-table"
                     rowKey={key => key}
-                    dataSource={rows}
+                    dataSource={page.rows}
                     loading={loading || catalog === null}
                     size="small"
                     scroll={{ x: 820 }}
-                    pagination={{
-                      current: page,
-                      onChange: setPage,
-                      pageSize: 25,
-                      showSizeChanger: false,
-                      hideOnSinglePage: true,
-                      showTotal: total => `${total} routes`,
-                    }}
+                    pagination={false}
                     locale={{ emptyText: loading || catalog === null ? null : search ? 'No matching routes' : 'No routes in this view' }}
                     columns={[
                       routeColumn,
@@ -448,7 +449,7 @@ export default function RateLimitsPage() {
                     </div>
                   ) : (
                     <div className="space-mobile-list">
-                      {rows.map(key => (
+                      {page.rows.map(key => (
                         <div key={key} className="space-mobile-row">
                           <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
                             <div style={{ minWidth: 0, flex: 1 }}>
@@ -486,6 +487,7 @@ export default function RateLimitsPage() {
                     </div>
                   )}
                 </div>
+                {page.pager}
               </section>
             </div>
 
