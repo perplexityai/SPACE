@@ -233,6 +233,10 @@ pub struct AttemptOwner {
     pub activation_attempt_id: Option<Uuid>,
     /// Raw `activation_attempt_target_state`, as stored.
     pub activation_attempt_target_state: Option<String>,
+    /// Whether `activation_attempt_expires_at` is non-NULL; distinguishes a
+    /// disarmed attempt (`id` + `expires_at` set, `target_state` NULL) from a
+    /// legacy unleased row (`expires_at` NULL, `target_state` NULL).
+    pub activation_attempt_has_expiry: bool,
     /// Seconds left on the attempt's lease by the database clock, never
     /// negative: `0` once the lease expired, or when there is none.
     pub lease_remaining_secs: f64,
@@ -293,19 +297,21 @@ where
             Some((
                 id,
                 t,
+                true,
                 sqlx::query_scalar(q).bind(e).fetch_one(c).await?,
                 r,
                 op,
                 env,
             ))
         }
-        Some((id, t, None, r, op, env)) => Some((id, t, 0.0, r, op, env)),
+        Some((id, t, None, r, op, env)) => Some((id, t, false, 0.0, r, op, env)),
         None => None,
     };
     Ok(row.map(
         |(
             activation_attempt_id,
             activation_attempt_target_state,
+            activation_attempt_has_expiry,
             lease_remaining_secs,
             route_activation_id,
             runtime_upgrade_operation_id,
@@ -313,6 +319,7 @@ where
         )| AttemptOwner {
             activation_attempt_id,
             activation_attempt_target_state,
+            activation_attempt_has_expiry,
             lease_remaining_secs,
             route_activation_id,
             runtime_upgrade_operation_id,

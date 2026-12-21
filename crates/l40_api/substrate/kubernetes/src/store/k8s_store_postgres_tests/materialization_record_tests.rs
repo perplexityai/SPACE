@@ -886,10 +886,37 @@ async fn assign_activation_attempt_rejects_disarmed_row_before_and_after_lease_e
         tx.rollback().await?;
     }
 
-    // Normal expired attempt (target_state IS NOT NULL) -> succeeds.
+    // Legacy unleased attempt (target_state IS NULL, expires_at IS NULL) -> takeover succeeds.
     sqlx::query(sql!(
         "UPDATE sandbox_k8s_executions
-            SET activation_attempt_target_state = 'started'
+            SET activation_attempt_expires_at = NULL
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(su)
+    .bind(g)
+    .execute(pl)
+    .await?;
+    {
+        let mut tx = st.pool.begin().await?;
+        let assigned = K8sStore::assign_activation_attempt_in(
+            &mut tx,
+            sid,
+            g,
+            contender,
+            SandboxTransitionTargetState::Started,
+            ActivationRoutePublication::PreserveExisting,
+            None,
+        )
+        .await?;
+        assert_eq!(assigned, contender);
+        tx.rollback().await?;
+    }
+
+    // Normal expired attempt (target_state IS NOT NULL, expires_at in past) -> succeeds.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                activation_attempt_target_state = 'started'
           WHERE sandbox_id = $1 AND generation = $2"
     ))
     .bind(su)
