@@ -17,6 +17,8 @@ if (( $# )); then
     list="$(rlocation "$2")"
     shift 2
     node="$(rlocation "$1")"
+    mirror="$(rlocation "$2")"
+    CRANE="$(rlocation "$3")"
 else
     root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     launcher="$root/ci/scripts/infra-images.sh"
@@ -48,3 +50,29 @@ done <"$list"
 
 actual="$("$launcher" "$@" refs)"
 diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
+
+# Exercise real registry transfers on loopback using only the declared crane.
+# The checkout-only regression suite runs the reference checks above.
+(( $# )) || exit 0
+export CRANE
+export DOCKER_CONFIG="${TEST_TMPDIR:?}/config"
+mkdir "$DOCKER_CONFIG"
+coproc REGISTRY { exec "$CRANE" registry serve --address 127.0.0.1:0 2>&1; }
+pid=$REGISTRY_PID
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+read -r -t 10 line <&"${REGISTRY[0]}"
+[[ "$line" == *"serving on port "* ]]
+host="127.0.0.1:${line##* }"
+src="$host/source"
+dst="$host/mirror"
+tar -cf "$TEST_TMPDIR/layer.tar" -T /dev/null
+"$CRANE" append -f "$TEST_TMPDIR/layer.tar" -t "$src:linux"
+digest="$("$CRANE" digest "$src:linux")"
+"$CRANE" index append -m "$src:linux" -t "$src:latest"
+name="$src:latest@$("$CRANE" digest "$src:latest")"
+export SPACE_MIRRORED_IMAGES="$TEST_TMPDIR/list"
+printf '%s %s %s\n' "$name" "$digest" "$dst:latest" >"$SPACE_MIRRORED_IMAGES"
+bash "$mirror" publish
+pin="$(printf '%s %s' "$name" "$digest" | sha256sum | cut -c1-40)"
+[[ "$("$CRANE" digest "$dst:latest")" == "$digest" ]]
+[[ "$("$CRANE" digest "$dst:pin-$pin")" == "$digest" ]]

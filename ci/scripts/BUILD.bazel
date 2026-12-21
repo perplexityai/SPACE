@@ -2,6 +2,7 @@
 
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("//bazel:sh_test.bzl", "assert_sh_test_parity", "space_sh_test")
+load(":crane.bzl", "crane")
 
 exports_files(
     [
@@ -23,9 +24,12 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+crane(name = "crane")
+
 _PUBLISHER_ARGS = [
     "$(rlocationpath //:infra/space/kind/scripts/kind-node-image.sh)",
     "$(rlocationpath :mirror-images.sh)",
+    "$(rlocationpath :crane)",
 ]
 
 # Only the launcher is built. Registry and host Docker operations happen at
@@ -37,6 +41,7 @@ sh_binary(
     data = [
         "lib/test-deps.sh",
         "mirror-images.sh",
+        ":crane",
         "//:infra/space/kind/scripts/kind-node-image.sh",
         "//:kind_node_files",
         "//ci:mirrored-images.txt",
@@ -114,6 +119,7 @@ _SH_TEST_DATA = {
         "//:firecracker_kernel",
     ],
     "test-infra-images.sh": [
+        ":crane",
         ":infra_images",
         "mirror-images.sh",
         "//:infra/space/kind/scripts/kind-node-image.sh",

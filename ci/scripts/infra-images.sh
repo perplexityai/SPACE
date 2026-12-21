@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# >= 2 )); then
+if (( $# >= 3 )); then
     # --- begin runfiles.bash initialization v3 ---
     set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
     # shellcheck disable=SC1090
@@ -14,7 +14,9 @@ if (( $# >= 2 )); then
     # --- end runfiles.bash initialization v3 ---
     node="$(rlocation "$1")"
     mirror="$(rlocation "$2")"
-    shift 2
+    CRANE="$(rlocation "$3")"
+    export CRANE
+    shift 3
 else
     # Direct checkout invocation by the shell regression suite.
     root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -39,4 +41,14 @@ if [[ "${GITHUB_REPOSITORY:-}" != perplexityai/SPACE ||
     exit 1
 fi
 : "${GHCR_TOKEN:?missing GHCR token}"
+if [[ "$publisher" == "$mirror" ]]; then
+    : "${CRANE:?run the publisher with Bazel}"
+    echo "::add-mask::$GHCR_TOKEN"
+    auth="$(printf '%s:%s' "${GITHUB_ACTOR:?}" "$GHCR_TOKEN" | base64 -w0)"
+    echo "::add-mask::$auth"
+    export DOCKER_CONFIG="${RUNNER_TEMP:?}/mirror-config"
+    install -d -m 700 "$DOCKER_CONFIG"
+    (umask 077; printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" >"$DOCKER_CONFIG/config.json")
+    unset GHCR_TOKEN
+fi
 exec bash "$publisher" publish
