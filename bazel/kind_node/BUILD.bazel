@@ -1,0 +1,103 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_oci//oci:defs.bzl", "oci_image")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
+load("@rules_python//python:defs.bzl", "py_binary")
+load("//bazel:oci.bzl", "space_oci_image_test")
+
+_LINUX_AMD64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+_NODE = "//:infra/space/kind/node/"
+
+_UNITS = [
+    "space-cache.service",
+    "space-cgroup.service",
+    "space-kind-devices.service",
+    "space-kind-vsock-jails.service",
+    "space-layout.service",
+    "space-loop-nodes.service",
+]
+
+py_binary(
+    name = "configure",
+    srcs = ["configure.py"],
+)
+
+# Preserve Kind's settings, including flags the entrypoint modifies at boot.
+run_binary(
+    name = "node_config",
+    srcs = ["@oci_kindest_node"],
+    outs = [
+        "config.toml",
+        "kubelet",
+    ],
+    args = [
+        "$(execpath @oci_kindest_node)",
+        "$(execpath config.toml)",
+        "$(execpath kubelet)",
+    ],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":configure",
+)
+
+pkg_tar(
+    name = "bootstrap",
+    files = {
+        "//bazel/worker:btrfs": "usr/local/sbin/btrfs",
+        "//bazel/worker:mkfs.btrfs": "usr/local/sbin/mkfs.btrfs",
+        _NODE + "space-kind-node.sh": "usr/local/lib/space/kind-node/space-kind-node.sh",
+    },
+    mode = "0755",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+pkg_tar(
+    name = "settings",
+    files = {
+        ":config.toml": "etc/containerd/config.toml",
+        ":kubelet": "etc/default/kubelet",
+        "//infra/space/identity:node-identities.sh": "usr/local/lib/space/kind-node/node-identities.sh",
+        "//scripts:lib/space-loop-devices.sh": "usr/local/lib/space/kind-node/space-loop-devices.sh",
+        _NODE + "containerd/space-runtime.toml": "etc/containerd/conf.d/space-runtime.toml",
+        _NODE + "kubelet/50-space.conf": "etc/kubernetes/kubelet.conf.d/50-space.conf",
+    } | {
+        _NODE + "systemd/" + unit: "etc/systemd/system/" + unit
+        for unit in _UNITS
+    },
+    mode = "0644",
+    symlinks = {
+        "etc/systemd/system/multi-user.target.wants/" + unit: "../" + unit
+        for unit in _UNITS
+    },
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+oci_image(
+    name = "image",
+    base = "@oci_kindest_node",
+    labels = {"org.opencontainers.image.title": "space-kind-node"},
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tars = [
+        ":bootstrap",
+        ":settings",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+space_oci_image_test(
+    name = "image_test",
+    size = "medium",
+    timeout = "moderate",
+    configs = ["image_test.yaml"],
+    image = ":image",
+    platform = "linux/amd64",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+)
+
+alias(
+    name = "base",
+    actual = "@oci_kindest_node",
+    visibility = ["//visibility:public"],
+)
