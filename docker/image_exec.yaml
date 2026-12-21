@@ -61,3 +61,28 @@ placements:
     pattern: *cli
     runtime: payload
     binaries: [space-buildmgr, space-db-migrator, space-tmplmgr]
+
+# argv follows the image entrypoint unless entrypoint overrides it. Omit user
+# and workdir to keep the image defaults. Match combined stdout and stderr.
+command_probes:
+  - {image: worker, entrypoint: /opt/space/bin/grpc_health_probe, argv: [-version], exit_code: 0, output_regex: '^v?[0-9]+\.[0-9]+\.[0-9]+'}
+  - {image: worker, entrypoint: /usr/local/bin/aws, argv: [--version], exit_code: 0, output_regex: 'aws-cli/[0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/btrfs, argv: [--version], exit_code: 0, output_regex: 'btrfs-progs v[0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/dumpe2fs, argv: [-V], exit_code: 0, output_regex: 'dumpe2fs [0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/e2fsck, argv: [-V], exit_code: 0, output_regex: 'e2fsck [0-9]'}
+  - {image: worker, entrypoint: /usr/local/sbin/resize2fs, argv: [-h], exit_code: 1, output_regex: 'Usage: .*resize2fs '}
+  - {image: openshell-driver, argv: [--help], exit_code: 0, output_regex: '(?i)usage:'}
+  - {image: openshell-driver, entrypoint: /usr/bin/perl, argv: ['-MIO::Socket::UNIX', -e, 'print "socket loaded"'], exit_code: 0, output_regex: 'socket loaded'}
+  - {image: worker, entrypoint: /usr/bin/ip, argv: [-Version], exit_code: 0, output_regex: 'iproute2'}
+  - {image: worker, entrypoint: /usr/sbin/nft, argv: [--version], exit_code: 0, output_regex: 'nftables v'}
+  - {image: worker, entrypoint: /usr/bin/ctr, argv: [--version], exit_code: 0, output_regex: 'ctr .+'}
+  - {image: worker, entrypoint: /usr/bin/ssh, argv: [-V], exit_code: 0, output_regex: 'OpenSSH_'}
+  - {image: worker, entrypoint: /usr/sbin/cryptsetup, argv: [--version], exit_code: 0, output_regex: 'cryptsetup [0-9]'}
+  - {image: worker, entrypoint: /usr/sbin/dmsetup, argv: [help], exit_code: 0, output_regex: 'Usage:'}
+  - {image: worker, entrypoint: /usr/sbin/modprobe, argv: [--version], exit_code: 0, output_regex: 'kmod version'}
+  - {image: worker, entrypoint: /usr/bin/sudo, argv: [-V], exit_code: 0, output_regex: 'Sudo version'}
+  - image: worker
+    entrypoint: /usr/local/bin/aws
+    argv: [s3, cp, /etc/os-release, 's3://example.invalid/kernel', --dryrun, --no-sign-request, --region, us-east-1]
+    exit_code: 0
+    output_regex: 'dryrun.*upload:'

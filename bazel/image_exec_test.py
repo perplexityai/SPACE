@@ -1,4 +1,4 @@
-"""Probe packaged Rust entry points in their own runtime filesystems."""
+"""Probe packaged binaries and commands in their own runtime filesystems."""
 
 from __future__ import annotations
 
@@ -19,9 +19,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_oci_image as oci
 
 
-def check_coverage(raw, layouts):
+def check_coverage(raw, layouts, commands):
     """Every image must run a probe or be explicitly exempted."""
     probed = {p["image"] for p in raw["placements"] if p["runtime"] == "image"}
+    probed.update(item["image"] for item in commands)
     payload = set(raw["payload_only"])
     missing = layouts.keys() - probed - payload
     unknown = (probed | payload) - layouts.keys()
@@ -82,7 +83,43 @@ def seed_path(root: Path, directory: str, staged: str, digest: str) -> str:
     return path
 
 
-def probe(runtime: str, path: str, env: dict[str, str], *, seed=False):
+def command_probes(raw, layouts):
+    items = raw["command_probes"]
+    if not isinstance(items, list) or not items:
+        raise ValueError("expected a nonempty command_probes list")
+    required = {"image", "argv", "exit_code", "output_regex"}
+    overrides = {"entrypoint", "workdir", "user"}
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or not required <= item.keys() <= required | overrides
+            or item["image"] not in layouts
+            or not isinstance(item["argv"], list)
+            or not all(isinstance(arg, str) for arg in item["argv"])
+            or type(item["exit_code"]) is not int
+            or not 0 <= item["exit_code"] < 125
+            or not all(
+                isinstance(item[key], str) and item[key].strip()
+                for key in {"output_regex"} | (overrides & item.keys())
+            )
+        ):
+            raise ValueError(f"invalid command probe: {item}")
+        re.compile(item["output_regex"])
+    return items
+
+
+def probe(
+    runtime,
+    env,
+    *,
+    argv,
+    exit_code,
+    output_regex,
+    entrypoint=None,
+    workdir=None,
+    user=None,
+    seed=False,
+):
     # Podman honors the image's configured user/workdir. The seed runs as
     # container root. Never mount host libraries.
     command = [
@@ -98,11 +135,15 @@ def probe(runtime: str, path: str, env: dict[str, str], *, seed=False):
         "--security-opt=no-new-privileges",
         "--http-proxy=false",
         "--env=LD_BIND_NOW=1",
-        "--entrypoint=" + path,
-        "--rootfs" if seed else "--pull=never",
-        runtime,
-        "--help",
     ]
+    for flag, value in (
+        ("entrypoint", entrypoint),
+        ("workdir", workdir),
+        ("user", user),
+    ):
+        if value is not None:
+            command.append(f"--{flag}={value}")
+    command.extend(["--rootfs" if seed else "--pull=never", runtime, *argv])
     run = subprocess.run(
         command,
         env=env,
@@ -113,9 +154,10 @@ def probe(runtime: str, path: str, env: dict[str, str], *, seed=False):
         timeout=45,
         check=False,
     )
-    if run.returncode or not re.search(r"(?im)^\s*usage:\s+\S", run.stdout):
+    if run.returncode != exit_code or not re.search(output_regex, run.stdout):
         raise RuntimeError(
-            f"{path} --help failed ({run.returncode}): {run.stdout[:1000]}"
+            f"{entrypoint or runtime} {argv}: expected {exit_code} and {output_regex!r}, "
+            f"got {run.returncode}: {run.stdout[:1000]}"
         )
 
 
@@ -151,7 +193,7 @@ def extract_seed(root, seed, debugfs, env):
         )
 
 
-def launch(layouts, plan, seed, debugfs, tmp, cleanup):
+def launch(layouts, plan, commands, seed, debugfs, tmp, cleanup):
     # The host container runtime needs user namespaces, not runner credentials.
     # Use a fresh rootless store. No cloud variables or registry auth inherited.
     home = tmp / "home"
@@ -171,12 +213,9 @@ def launch(layouts, plan, seed, debugfs, tmp, cleanup):
     extract_seed(root, seed, debugfs, env)
     print(f"Seed extraction: {time.monotonic() - start:.3f}s")
     loaded = {}
-    for (image, path), (scope, entry) in sorted(plan.items()):
-        runtime = scope["runtime"]
-        if runtime == "payload":
-            print(f"Payload only (not launched): {image}:{path}")
-            continue
-        if runtime == "image" and image not in loaded:
+
+    def image_ref(image):
+        if image not in loaded:
             # Read the OCI layout directly, without building an OCITarball,
             # consulting a registry or mutating the host Docker daemon.
             start = time.monotonic()
@@ -199,18 +238,41 @@ def launch(layouts, plan, seed, debugfs, tmp, cleanup):
                 timeout=60,
                 check=True,
             )
+        return loaded[image]
+
+    for (image, path), (scope, entry) in sorted(plan.items()):
+        runtime = scope["runtime"]
+        if runtime == "payload":
+            print(f"Payload only (not launched): {image}:{path}")
+            continue
         if runtime == "seed":
             digest = hashlib.sha256(oci.read_entry_bytes(entry)).hexdigest()
             path = seed_path(root, scope["destination"], path, digest)
             ref = str(root)
         else:
-            ref = loaded[image]
+            ref = image_ref(image)
         start = time.monotonic()
-        probe(ref, path, env, seed=runtime == "seed")
+        probe(
+            ref,
+            env,
+            entrypoint=path,
+            argv=["--help"],
+            seed=runtime == "seed",
+            exit_code=0,
+            output_regex=r"(?im)^\s*usage:\s+\S",
+        )
         print(
             f"Probe {image} {runtime}:{path}: {time.monotonic() - start:.3f}s",
             flush=True,
         )
+    for item in commands:
+        options = item.copy()
+        image = options.pop("image")
+        ref = image_ref(image)
+        start = time.monotonic()
+        print(f"Command {image}: {options}", flush=True)
+        probe(ref, env, **options)
+        print(f"Command elapsed: {time.monotonic() - start:.3f}s")
 
 
 def main(policy, seed, debugfs, *images):
@@ -219,7 +281,8 @@ def main(policy, seed, debugfs, *images):
         name: oci.resolve_runfile(location, expect_dir=True).absolute()
         for name, location in (arg.split("=", 1) for arg in images)
     }
-    check_coverage(raw, layouts)
+    commands = command_probes(raw, layouts)
+    check_coverage(raw, layouts, commands)
     plan = placements(raw, layouts)
     if os.geteuid() == 0:
         raise RuntimeError("the host runtime must run rootless")
@@ -230,6 +293,7 @@ def main(policy, seed, debugfs, *images):
         launch(
             layouts,
             plan,
+            commands,
             oci.resolve_runfile(seed).absolute(),
             oci.resolve_runfile(debugfs).absolute(),
             Path(tmp).resolve(),
