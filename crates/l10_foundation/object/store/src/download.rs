@@ -213,8 +213,7 @@ impl Drop for ScratchGuard {
 pub(crate) struct SequentialWriter {
     sink: Box<dyn FinishingWrite>,
     written: u64,
-    guard: ScratchGuard,
-    dst: PathBuf,
+    file_target: Option<(ScratchGuard, PathBuf)>,
     /// Opaque admission guard for the sink's CPU work. The writer moves in
     /// and out of every blocking write call, so the guard lives until the
     /// sealed download is consumed or dropped — including a detached
@@ -227,8 +226,7 @@ impl std::fmt::Debug for SequentialWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SequentialWriter")
             .field("written", &self.written)
-            .field("guard", &self.guard)
-            .field("dst", &self.dst)
+            .field("file_target", &self.file_target)
             .finish_non_exhaustive()
     }
 }
@@ -259,8 +257,21 @@ impl SequentialWriter {
         Self {
             sink,
             written: 0,
-            guard: scratch,
-            dst,
+            file_target: Some((scratch, dst)),
+            admission,
+        }
+    }
+
+    /// Assembles a writer over an arbitrary streaming sink with no scratch
+    /// file on disk.
+    pub(crate) fn from_sink(
+        sink: Box<dyn FinishingWrite>,
+        admission: Option<Box<dyn std::any::Any + Send>>,
+    ) -> Self {
+        Self {
+            sink,
+            written: 0,
+            file_target: None,
             admission,
         }
     }
@@ -291,8 +302,7 @@ impl SequentialWriter {
         }
         let transformed = self.sink.finish()?;
         Ok(SealedDownload {
-            guard: self.guard,
-            dst: self.dst,
+            file_target: self.file_target,
             transformed,
             _admission: self.admission,
         })
@@ -304,8 +314,7 @@ impl SequentialWriter {
 /// atomic [`Self::commit`]. Dropping it uncommitted reclaims the scratch
 /// file.
 pub(crate) struct SealedDownload {
-    guard: ScratchGuard,
-    dst: PathBuf,
+    file_target: Option<(ScratchGuard, PathBuf)>,
     transformed: bool,
     _admission: Option<Box<dyn std::any::Any + Send>>,
 }
@@ -313,8 +322,7 @@ pub(crate) struct SealedDownload {
 impl std::fmt::Debug for SealedDownload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SealedDownload")
-            .field("guard", &self.guard)
-            .field("dst", &self.dst)
+            .field("file_target", &self.file_target)
             .field("transformed", &self.transformed)
             .finish_non_exhaustive()
     }
@@ -326,7 +334,8 @@ impl SealedDownload {
         self.transformed
     }
 
-    /// Atomically renames the scratch file over the destination.
+    /// Atomically renames the scratch file over the destination, or no-ops
+    /// for a fileless streaming sink.
     ///
     /// Deliberately NOT run on the blocking pool: a dropped `spawn_blocking`
     /// join handle does not cancel its closure, so a timed-out attempt's
@@ -337,8 +346,10 @@ impl SealedDownload {
     /// file. A rename is one metadata syscall; the sub-millisecond stall is
     /// acceptable once per download.
     pub(crate) fn commit(mut self) -> std::io::Result<()> {
-        std::fs::rename(&self.guard.scratch, &self.dst)?;
-        self.guard.installed = true;
+        if let Some((ref mut guard, ref dst)) = self.file_target {
+            std::fs::rename(&guard.scratch, dst)?;
+            guard.installed = true;
+        }
         Ok(())
     }
 }
