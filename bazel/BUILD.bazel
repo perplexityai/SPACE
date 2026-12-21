@@ -22,7 +22,7 @@ load(
 )
 load("//bazel:pytest.bzl", "space_py_test")
 load("//bazel:rust.bzl", "archcheck_workspace_test", "kind_test_hooks_filegroup")
-load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_image_graph")
+load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_graph_test", "rust_image_graph", "rust_shipped_graph")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -840,16 +840,57 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+rust_shipped_graph(
+    name = "non_data_plane_graph",
+    forbidden = {"pplx_space_node_api_client": [
+        "kubernetes",
+        "pplx-space-grpc-lb",
+    ]},
+    forbidden_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required = ["space_buildmgr"],
+    roots = [
+        "//docker:" + image
+        for feature, image in MAIN_CI_BUNDLE_IMAGES.items()
+        if feature != "data-plane"
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "non_data_plane_discovery_test",
+    graph = ":non_data_plane_graph",
+)
+
+rust_shipped_graph(
+    name = "data_plane_graph",
+    required = ["space_data_plane_svc"],
+    required_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
+    required_features = {"pplx_space_node_api_client": ["kubernetes"]},
+    roots = ["//docker:data_plane_image"],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+rust_graph_test(
+    name = "data_plane_discovery_test",
+    graph = ":data_plane_graph",
+)
+
 test_suite(
     name = "main_ci_artifact_tests",
     tests = [
         "//docker:{}_test".format(name)
         for name in sorted(MAIN_CI_BUNDLE_IMAGES.values())
     ] + [
+        ":data_plane_discovery_test",
+        ":non_data_plane_discovery_test",
         "//bazel/guest:guest_graph_test",
         "//bazel/seed:seed_rootfs_image_test",
-        "//crates/l40_api/node/api/client:non_data_plane_discovery_test",
-        "//crates/l50_app/data/plane/svc:data_plane_discovery_test",
         "//docker:worker_runtime_base_test",
         "//shim/tests:shim_elf_test",
     ],

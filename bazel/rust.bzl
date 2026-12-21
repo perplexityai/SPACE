@@ -643,7 +643,7 @@ def space_rust_library(name, context_crate_features = None, context_excluded_dep
       context_excluded_dep_prefixes: Config settings to optional dependency
         prefixes to omit on the main library only. Keep Gazelle's full list
         available to the isolated feature and test variants.
-      optional_variant: Suffix, extra features and dependency labels for an
+      optional_variant: Suffix, extra features, dependency labels and visibility for an
         opt-in sibling. Gazelle keeps the full dependency and alias lists.
       **kwargs: Additional attributes forwarded to `rust_library`.
     """
@@ -651,11 +651,13 @@ def space_rust_library(name, context_crate_features = None, context_excluded_dep
     linted = _with_lint_config(kwargs)
     lib_kwargs = _without_test_support_feature(linted) if (name == "lib" and native.package_name() in _TEST_SUPPORT_STRIPPED_PACKAGES) else linted
     if optional_variant:
-        suffix, extra_features, extra_deps = optional_variant
+        suffix, extra_features, extra_deps, visibility = optional_variant
         features = lib_kwargs.get("crate_features", [])
+        sibling = name + "_" + suffix
+        variant = dict(lib_kwargs, crate_features = features + extra_features, visibility = visibility)
         _space_rust_library(
-            name = name + "_" + suffix,
-            **dict(lib_kwargs, crate_features = features + extra_features)
+            name = sibling,
+            **_with_kind_test_hooks(sibling, variant)
         )
         lib_kwargs = _with_isolated_feature_variant(lib_kwargs, features, extra_deps)
     if context_excluded_dep_prefixes:

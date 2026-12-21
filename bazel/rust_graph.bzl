@@ -101,7 +101,7 @@ rust_normal_graph = rule(
     },
 )
 
-_rust_shipped_graph = rule(
+rust_shipped_graph = rule(
     implementation = _graph_impl,
     attrs = {
         "forbidden": attr.string_list_dict(),
@@ -112,12 +112,6 @@ _rust_shipped_graph = rule(
         "roots": attr.label_list(aspects = [_image], mandatory = True),
     },
 )
-
-def rust_shipped_graph(name, **kwargs):
-    """Declare image roots only where the image packages can be loaded."""
-    if not _DEV_TEST_RULES_ENABLED:
-        return
-    _rust_shipped_graph(name = name, **kwargs)
 
 rust_image_graph = rule(
     implementation = _graph_impl,

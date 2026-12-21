@@ -1,5 +1,4 @@
 load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
-load("//bazel:rust_graph.bzl", "rust_graph_test", "rust_shipped_graph")
 
 space_rust_binary(
     name = "space-data-plane-svc",
@@ -31,24 +30,6 @@ space_rust_binary(
         "@platforms//os:linux": ["@crates//:tikv-jemallocator-0.7.0"],
         "//conditions:default": [],
     }),
-)
-
-rust_shipped_graph(
-    name = "data_plane_graph",
-    required = ["space_data_plane_svc"],
-    required_deps = {"pplx_space_node_api_client": ["pplx_space_grpc_lb"]},
-    required_features = {"pplx_space_node_api_client": ["kubernetes"]},
-    roots = ["//docker:data_plane_image"],
-    target_compatible_with = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
-)
-
-rust_graph_test(
-    name = "data_plane_discovery_test",
-    graph = ":data_plane_graph",
-    visibility = ["//bazel:__pkg__"],
 )
 
 space_rust_test(
