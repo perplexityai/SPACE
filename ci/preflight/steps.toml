@@ -29,7 +29,7 @@ drop_env = ["BB_RO_KEY", "BB_RW_KEY"]
 # Runner-temp entries kept between runs; everything else is deleted first.
 keep = ["bazel-repository-cache", "cargo-home"]
 # Free GiB the run needs before it starts, or it stops: a first (cold) run
-# used 66 GiB on a DevBox (5 worktree and runner temp, 49 Bazel output base,
+# used 66 GiB on an 8-core Linux machine (5 worktree and runner temp, 49 Bazel output base,
 # 12 repository cache); a later run reuses them.
 cold_free_gb = 70
 warm_free_gb = 10
