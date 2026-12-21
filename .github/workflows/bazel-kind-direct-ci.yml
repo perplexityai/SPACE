@@ -32,6 +32,7 @@ jobs:
         shard: [1, 2, 3, 4, 5]
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
+      KIND_BAZEL_CONFIG: kind-test-hooks
       BB_READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
       BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
       BAZEL_REMOTE_EXEC: "1"
@@ -106,7 +107,7 @@ jobs:
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
           # Load first so cluster creation can overlap service builds.
-          source bazel/systemtest/load-kind-nodes.sh
+          source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
@@ -116,7 +117,6 @@ jobs:
             bash infra/space/kind/scripts/prepare-cluster.sh
             echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
           ' _ "${precreate_done}"
-
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
@@ -142,7 +142,7 @@ jobs:
           SPACE_KIND_PRECREATED_CLUSTER=1 \
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
-              --config=kind-test-hooks \
+              --config="$KIND_BAZEL_CONFIG" \
               --remote_download_outputs=toplevel \
               --test_output=streamed \
               --profile=bazel-profiles/kind-direct.profile.gz \

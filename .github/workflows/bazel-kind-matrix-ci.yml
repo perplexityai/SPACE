@@ -106,6 +106,7 @@ jobs:
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 180
     env:
+      KIND_BAZEL_CONFIG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_smoke && 'kind-release-thinlto' || 'kind-test-hooks' }}
       BB_READ_ONLY: "1"
     strategy:
       fail-fast: false
@@ -189,7 +190,7 @@ jobs:
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
           # Load first so cluster creation can overlap service builds.
-          source bazel/systemtest/load-kind-nodes.sh
+          source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
@@ -199,7 +200,6 @@ jobs:
             bash infra/space/kind/scripts/prepare-cluster.sh --observability
             echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
           ' _ "${precreate_done}"
-
 
       - name: Run Bazel-native Kind smoke shard (${{ format('{0}/14', matrix.shard) }})
         env:
@@ -217,15 +217,11 @@ jobs:
           mkdir -p bazel-profiles bazel-kind-diagnostics
           precreate_done="${PWD}/bazel-kind-diagnostics/precreate-cluster.done"
 
-          kind_config=kind-test-hooks
-          if [[ "${{ github.event_name == 'workflow_dispatch' && inputs.release_smoke }}" == true ]]; then
-            kind_config=kind-release-thinlto
-          fi
           test_rc=0
           SPACE_KIND_PRECREATED_CLUSTER=1 \
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
-              --config="$kind_config" \
+              --config="$KIND_BAZEL_CONFIG" \
               --remote_download_outputs=toplevel \
               --test_timeout=60,300,900,7200 \
               --test_output=streamed \
@@ -285,6 +281,7 @@ jobs:
       github.repository == 'perplexityai/SPACE' &&
       (github.event_name == 'schedule' || inputs.run_kind_firewall_rules)
     env:
+      KIND_BAZEL_CONFIG: kind-test-hooks
       BB_READ_ONLY: "1"
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 240
@@ -316,7 +313,7 @@ jobs:
           rm -f "${precreate_done}" "${precreate_done}.tmp"
 
           # Load first so cluster creation can overlap service builds.
-          source bazel/systemtest/load-kind-nodes.sh
+          source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
@@ -326,7 +323,6 @@ jobs:
             bash infra/space/kind/scripts/prepare-cluster.sh
             echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
           ' _ "${precreate_done}"
-
 
       - name: Run Bazel-native Kind firewall rules scenario (${{ matrix.scenario }})
         env:
@@ -349,7 +345,7 @@ jobs:
           SPACE_KIND_PRECREATED_CLUSTER=1 \
           SPACE_KIND_PRECREATE_DONE_FILE="${precreate_done}" \
             bazel test \
-              --config=kind-test-hooks \
+              --config="$KIND_BAZEL_CONFIG" \
               --remote_download_outputs=toplevel \
               --test_timeout=60,300,900,10800 \
               --test_output=streamed \
