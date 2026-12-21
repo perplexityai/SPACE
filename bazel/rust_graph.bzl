@@ -30,9 +30,10 @@ release_features_filegroup, _release_features_internal = (
 
 _GraphInfo = provider("Configured Rust crate and transitive graph rows.", fields = ["crate", "rows"])
 
+# with_cfg wraps its target in a transitioning alias with an `exports` edge.
 # filegroup -> oci_image -> pkg_tar -> rust_binary, then normal, proc macro
 # and build-script deps. Scope the normal graph separately (no image edges).
-_IMAGE_EDGES = ["srcs", "tars", "base", "deps", "proc_macro_deps", "build_script", "crate"]
+_IMAGE_EDGES = ["exports", "srcs", "tars", "base", "deps", "proc_macro_deps", "build_script", "crate"]
 
 def _collect(target, ctx, edges):
     attrs = ctx.rule.attr
@@ -66,12 +67,16 @@ def _normal_impl(target, ctx):
     # rules_rust also carries the output of cargo_build_script in deps.
     if "build_script" in ctx.rule.kind or "proc_macro" in ctx.rule.kind:
         return [_GraphInfo(crate = "", rows = depset())]
-    return _collect(target, ctx, ["deps"])
+
+    # A filegroup or with_cfg root forwards to its crates; every other rule
+    # contributes only normal deps, never generated srcs.
+    edges = ["srcs"] if ctx.rule.kind == "filegroup" else ["deps", "exports"]
+    return _collect(target, ctx, edges)
 
 def _image_impl(target, ctx):
     return _collect(target, ctx, _IMAGE_EDGES)
 
-_normal = aspect(implementation = _normal_impl, attr_aspects = ["deps"])
+_normal = aspect(implementation = _normal_impl, attr_aspects = ["deps", "exports", "srcs"])
 _image = aspect(implementation = _image_impl, attr_aspects = _IMAGE_EDGES)
 
 def _graph_impl(ctx):

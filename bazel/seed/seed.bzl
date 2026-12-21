@@ -3,7 +3,7 @@
 LINUX_SEED_COMPATIBLE = select({
     Label("//bazel/core:linux_x86_64"): [],
     Label("//bazel/core:linux_aarch64"): [],
-    "//conditions:default": ["@platforms//:incompatible"],
+    "//conditions:default": [Label("@platforms//:incompatible")],
 })
 
 SEED_ARCH = select({

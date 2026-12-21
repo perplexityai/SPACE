@@ -76,7 +76,7 @@ version = "0.8.2"
     def test_generated_spaced_version_matches_cargo_toml(self) -> None:
         # The seed's /etc/spaced/version comes from //bazel/core:version.bzl so
         # downstream modules can build it; it must track the Cargo workspace.
-        if Runfiles is None or "SPACED_VERSION_FILE" not in os.environ:
+        if "SPACED_VERSION_FILE" not in os.environ:
             self.skipTest("requires Bazel runfiles")
         runfiles = Runfiles.Create()
         cargo_toml = Path(runfiles.Rlocation(os.environ["CARGO_TOML"]))

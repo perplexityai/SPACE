@@ -79,15 +79,20 @@ exports_files(["e2fsck.conf"])
 
 py_library(
     name = "build_seed_rootfs_lib",
-    srcs = [
-        "build_seed_rootfs.py",
-        "write_seed_manifest.py",
-    ],
+    srcs = ["build_seed_rootfs.py"],
     imports = ["."],
     deps = [
         "//bazel/usrmerge:usrmerge_lib",
         "@rules_python//python/runfiles",
     ],
+)
+
+# Separate from build_seed_rootfs_lib so manifest edits do not rebuild the
+# rootfs images.
+py_library(
+    name = "write_seed_manifest_lib",
+    srcs = ["write_seed_manifest.py"],
+    imports = ["."],
 )
 
 py_binary(

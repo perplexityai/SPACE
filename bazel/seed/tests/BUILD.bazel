@@ -18,6 +18,7 @@ space_py_test(
     },
     deps = [
         "//bazel/seed:build_seed_rootfs_lib",
+        "//bazel/seed:write_seed_manifest_lib",
         "//bazel/usrmerge:usrmerge_lib",
         "@rules_python//python/runfiles",
     ],

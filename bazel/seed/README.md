@@ -6,6 +6,40 @@ This package builds the SPACE Firecracker guest seed rootfs (`//bazel/seed:rootf
 
 Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR).
 
+`:rootfs` and `:seed_manifest` also compile the guest Rust binaries. SPACE registers its toolchains as dev dependencies, and Bazel honors `inject_repo` only in the root module, so the consumer must provide both. `:base_rootfs` and the e2fsprogs aliases do not need this:
+
+```starlark
+bazel_dep(name = "rules_rs", version = "0.1.0")
+bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "llvm", version = "0.8.26")
+
+rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+rust.toolchain(
+    name = "rs",
+    edition = "2024",
+    version = "1.100.0",
+)
+use_repo(rust, "rs")
+
+register_toolchains(
+    "@rs//...",
+    "@llvm//toolchain:all",
+)
+
+# rules_rs requires a root module that uses this extension to declare its own
+# Cargo workspace with crate.from_cargo(...).
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+inject_repo(crate, "aws-lc")
+```
+
+Keep these versions in step with SPACE's `MODULE.bazel`. Without `llvm`, the build falls back to the consumer's own C++ toolchain.
+
+SPACE's `.bazelrc` does not apply to consumers either, so a plain build compiles unoptimized guest binaries with workspace features. For a deployable image, pass the release settings explicitly (or set them in the consumer's `.bazelrc`):
+
+```bash
+bazel build -c opt --@space//bazel/core:release_features=true @space//bazel/seed:rootfs
+```
+
 ## Two-Stage Seed Architecture
 
 Seed creation is split into a cacheable build-time stage and an unprivileged runtime finalization stage so the base ext4 image contains zero per-cluster secrets and can be built once and shared across environments.
