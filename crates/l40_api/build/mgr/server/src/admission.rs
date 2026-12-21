@@ -128,9 +128,12 @@ impl Admission {
             if state.shutting_down {
                 return Err(SetDrainingError::ShuttingDown);
             }
+            // The fence is dropped before the marker is touched: a removal
+            // that fails partway (unlinked, directory not synced) leaves
+            // admission closed but never a stale retirement verdict.
+            state.drain_persisted = false;
             self.persist(false)?;
             state.operator_draining = false;
-            state.drain_persisted = false;
             Ok(())
         }
     }

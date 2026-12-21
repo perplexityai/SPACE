@@ -86,10 +86,15 @@ fn failed_marker_removal_keeps_admission_closed() {
     std::fs::create_dir(&marker).unwrap();
     let admission = Admission::persisted(marker).unwrap();
     assert!(admission.state().closed());
+    assert!(admission.state().retirement_fenced());
 
     assert!(matches!(
         admission.set_operator_draining(false),
         Err(SetDrainingError::Persist { .. })
     ));
     assert!(admission.state().closed());
+    assert!(
+        !admission.state().retirement_fenced(),
+        "a failed undrain may already have removed the marker"
+    );
 }

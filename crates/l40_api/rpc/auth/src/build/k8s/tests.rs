@@ -716,6 +716,16 @@ async fn a_lifecycle_only_account_reaches_only_the_drain_rpcs() {
                 Some(&format!("Bearer {TOKEN}")),
             )
             .await;
-        assert_eq!(result.err().map(|error| error.code()), expected, "{method}");
+        match expected {
+            None => assert!(
+                matches!(result, Ok(Some(_))),
+                "{method} must authenticate the caller"
+            ),
+            Some(code) => assert_eq!(
+                result.err().map(|error| error.code()),
+                Some(code),
+                "{method}"
+            ),
+        }
     }
 }
