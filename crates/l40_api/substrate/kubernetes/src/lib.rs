@@ -837,7 +837,7 @@ fn classify_fenced_pod_delete_error(err: &KubeError) -> Option<FencedPodDeleteOu
     if is_not_found_error(err) {
         return Some(FencedPodDeleteOutcome::NotFound);
     }
-    matches!(err, KubeError::Api(response) if response.code == 409)
+    matches!(err, KubeError::Api(response) if matches!(response.code, 409 | 412))
         .then_some(FencedPodDeleteOutcome::PreconditionFailed)
 }
 
