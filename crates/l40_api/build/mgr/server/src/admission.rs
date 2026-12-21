@@ -88,10 +88,20 @@ impl Admission {
                 "build-manager starting in operator drain; new builds are refused"
             );
         }
+        // A marker left by a drain whose sync failed may exist without being
+        // durable, so the successor confirms it before it reports drained. A
+        // failed confirmation still keeps admission closed.
+        let drain_persisted = operator_draining && confirm_marker(&marker).is_ok();
+        if operator_draining && !drain_persisted {
+            tracing::warn!(
+                marker = %marker.display(),
+                "could not confirm the drain marker is durable; reissue drain before retiring the node"
+            );
+        }
         Ok(Self {
             state: RwLock::new(AdmissionState {
                 operator_draining,
-                drain_persisted: operator_draining,
+                drain_persisted,
                 shutting_down: false,
             }),
             marker: Some(marker),
@@ -157,6 +167,11 @@ impl Admission {
 fn write_marker(marker: &Path) -> io::Result<()> {
     let file = std::fs::File::create(marker)?;
     file.sync_all()?;
+    sync_parent(marker)
+}
+
+fn confirm_marker(marker: &Path) -> io::Result<()> {
+    std::fs::File::open(marker)?.sync_all()?;
     sync_parent(marker)
 }
 

@@ -506,9 +506,10 @@ For that release to succeed, the running teardown must still own the staged capt
 
 Cordoning a builder node doesn't stop its build-manager from taking work: the job queue lives in a SQLite store on the node, and the queue driver keeps claiming from it. Before you terminate a builder, drain its build-manager from inside the build-manager pod, where `space-buildmgr` reaches the local daemon.
 
-With Kubernetes auth on, changing the drain needs a token for an account listed in `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, with audience `space-build-manager`; the identities that submit builds can't drain. The list is empty by default, which refuses every drain change. Put the token in a file in the pod and point `SPACE_BUILD_MANAGER_TOKEN_PATH` at it. The command dials the loopback address, so when the listener's certificate doesn't name it, set `SPACE_BUILD_MANAGER_TLS_SERVER_NAME` to a name it does; on Kind that's `space-builder-build-manager`:
+With Kubernetes auth on, changing the drain needs a token for an account listed in `SPACE_BUILD_MANAGER_LIFECYCLE_SERVICE_ACCOUNTS`, with audience `space-build-manager`; the identities that submit builds can't drain. The list is empty by default, which refuses every drain change. Put the token in a file in the pod and point `SPACE_BUILD_MANAGER_TOKEN_PATH` at it. Pin the endpoint to loopback so the commands reach this pod's build-manager and not another builder behind a configured `SPACE_BUILD_MANAGER_ENDPOINT`; the response doesn't name the node. When the listener's certificate doesn't name the loopback address, set `SPACE_BUILD_MANAGER_TLS_SERVER_NAME` to a name it does; on Kind that's `space-builder-build-manager`:
 
 ```sh
+export SPACE_BUILD_MANAGER_ENDPOINT=127.0.0.1:9900
 export SPACE_BUILD_MANAGER_TOKEN_PATH=/tmp/retirement-token
 export SPACE_BUILD_MANAGER_TLS_SERVER_NAME=space-builder-build-manager
 space-buildmgr drain --wait --timeout-seconds 7200
