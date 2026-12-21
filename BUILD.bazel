@@ -462,7 +462,7 @@ filegroup(
 )
 
 exports_files(
-    ["MODULE.bazel"] + glob(["infra/space/kind/node/**"]),
+    glob(["infra/space/kind/node/**"]),
     visibility = ["//bazel/kind_node:__pkg__"],
 )
 
