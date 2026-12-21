@@ -13,6 +13,12 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "/space belongs to space-rollout-mng"
+    path: "/space"
+    shouldExist: true
+    permissions: "drwxr-xr-x"
+    uid: 955
+    gid: 955
   - name: "space_rollout_mng"
     path: "/opt/space/bin/space_rollout_mng"
     shouldExist: true
@@ -26,6 +32,14 @@ fileExistenceTests:
     shouldExist: true
 
 fileContentTests:
+  - name: "space-rollout-mng resolves by name with HOME=/space"
+    path: "/etc/passwd"
+    expectedContents:
+      - "(?m)^space-rollout-mng:[^:]*:955:955:[^:]*:/space:[^:]*$"
+  - name: "group space-rollout-mng resolves by name"
+    path: "/etc/group"
+    expectedContents:
+      - "(?m)^space-rollout-mng:[^:]*:955:"
   - name: "space_rollout_mng uses shell bootstrap without system python3"
     path: "/opt/space/bin/space_rollout_mng"
     expectedContents:

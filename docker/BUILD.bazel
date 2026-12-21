@@ -1,5 +1,6 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_distroless//distroless:defs.bzl", "group", "home", "passwd")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
@@ -36,6 +37,76 @@ exports_files(
 _LINUX_AMD64_ONLY = [
     "@platforms//os:linux",
     "@platforms//cpu:x86_64",
+]
+
+# The account each service image runs as: its user and group resolve by name,
+# HOME is /space, and /space belongs to the account (the image's workdir).
+# These files replace the base image's /etc/passwd and /etc/group, so root
+# and nobody are listed too.
+_SERVICE_ACCOUNTS = {
+    "api": ("space-api", 952),
+    "cluster_controller": ("space-cluster-controller", 953),
+    "data_plane": ("space-data-plane", 954),
+    "openshell_driver": ("space-openshell-driver", 1000),
+    "rollout_mng": ("space-rollout-mng", 955),
+}
+
+[
+    (
+        passwd(
+            name = image + "_passwd_layer",
+            entries = [
+                dict(
+                    gid = 0,
+                    home = "/root",
+                    shell = "/bin/sh",
+                    uid = 0,
+                    username = "root",
+                ),
+                dict(
+                    gid = 65534,
+                    home = "/nonexistent",
+                    shell = "/usr/sbin/nologin",
+                    uid = 65534,
+                    username = "nobody",
+                ),
+                dict(
+                    gid = uid,
+                    home = "/space",
+                    shell = "/usr/sbin/nologin",
+                    uid = uid,
+                    username = user,
+                ),
+            ],
+        ),
+        group(
+            name = image + "_group_layer",
+            entries = [
+                dict(
+                    name = "root",
+                    gid = 0,
+                ),
+                dict(
+                    name = "nogroup",
+                    gid = 65534,
+                ),
+                dict(
+                    name = user,
+                    gid = uid,
+                ),
+            ],
+        ),
+        home(
+            name = image + "_home_layer",
+            dirs = [dict(
+                gid = uid,
+                home = "/space",
+                mode = "755",
+                uid = uid,
+            )],
+        ),
+    )
+    for image, (user, uid) in _SERVICE_ACCOUNTS.items()
 ]
 
 config_setting(
@@ -221,6 +292,9 @@ oci_image(
         ":api_smoke_venv_layer",
         ":ca_certificates_layer",
         ":etc_build_git_sha_layer",
+        ":api_passwd_layer",
+        ":api_group_layer",
+        ":api_home_layer",
     ],
     user = "952:952",
     visibility = ["//visibility:public"],
@@ -248,6 +322,9 @@ oci_image(
         ":ca_certificates_layer",
         ":data_plane_bins_layer",
         ":etc_build_git_sha_layer",
+        ":data_plane_passwd_layer",
+        ":data_plane_group_layer",
+        ":data_plane_home_layer",
     ],
     user = "954:954",
     visibility = ["//visibility:public"],
@@ -274,6 +351,9 @@ oci_image(
         ":ca_certificates_layer",
         ":cluster_controller_bins_layer",
         ":etc_build_git_sha_layer",
+        ":cluster_controller_passwd_layer",
+        ":cluster_controller_group_layer",
+        ":cluster_controller_home_layer",
     ],
     user = "953:953",
     visibility = ["//visibility:public"],
@@ -303,6 +383,9 @@ oci_image(
         ":ca_certificates_layer",
         ":openshell_driver_bins_layer",
         ":etc_build_git_sha_layer",
+        ":openshell_driver_passwd_layer",
+        ":openshell_driver_group_layer",
+        ":openshell_driver_home_layer",
     ],
     user = "1000:1000",
     visibility = ["//visibility:public"],
@@ -555,6 +638,9 @@ oci_image(
         ":ca_certificates_layer",
         ":rollout_mng_py_layer",
         ":rollout_mng_kubectl_layer",
+        ":rollout_mng_passwd_layer",
+        ":rollout_mng_group_layer",
+        ":rollout_mng_home_layer",
     ],
     user = "955:955",
     visibility = ["//visibility:public"],
