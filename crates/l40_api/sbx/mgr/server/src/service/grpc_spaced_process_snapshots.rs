@@ -1383,11 +1383,22 @@ impl SandboxManagerService {
 
         // Validate snapshot exists — check btrfs subvolumes for d-*, directories for f-*
         if is_full {
-            let snap_path = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
-            if !std::path::Path::new(&snap_path).is_dir() {
+            let snap_path =
+                std::path::PathBuf::from(format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}"));
+            if !snap_path.is_dir() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_name}"
                 )));
+            }
+            if auto_restart {
+                super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_client(
+                    &mut node_client,
+                    &sandbox,
+                    &snap_path,
+                    super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local,
+                    true,
+                )
+                .await?;
             }
         } else {
             let sandbox_id = id

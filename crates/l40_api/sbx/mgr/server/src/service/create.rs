@@ -791,19 +791,30 @@ impl SandboxManagerService {
         .await?;
         let snapshot_dir_path = cache_root.join(id).join("snapshot");
         let snapshot_dir = snapshot_dir_path.to_string_lossy().into_owned();
-        let snapshot_execution =
+        let sidecar_source = if restored_snapshot.remote_snapshot_staged {
+            super::runtime_upgrade::node_effects::CheckpointSidecarSource::RemoteStaged
+        } else {
+            super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local
+        };
+        let snapshot_execution = tokio::task::spawn_blocking(move || {
             super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution(
                 &snapshot_dir_path,
+                sidecar_source,
             )
-            .map_err(Status::failed_precondition)?;
+        })
+        .await
+        .map_err(|e| Status::internal(format!("checkpoint sidecar read task failed: {e}")))?
+        .map_err(Status::failed_precondition)?;
         let captured_vcpu = snapshot_execution.cpu_budget();
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let captured_memory = snapshot_execution.guest_memory();
         let producer_execution = snapshot_execution.into_execution();
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.runtime().kind != producer_execution.runtime().kind
-                || saved.guest() != producer_execution.guest()
-        }) {
+        if !restored_snapshot.remote_replaces_residual_binding
+            && sandbox.execution_metadata.as_ref().is_some_and(|saved| {
+                saved.runtime().kind != producer_execution.runtime().kind
+                    || saved.guest() != producer_execution.guest()
+            })
+        {
             return Err(Status::failed_precondition(
                 "checkpoint runtime or guest differs from the sandbox binding",
             ));
@@ -819,7 +830,9 @@ impl SandboxManagerService {
             ),
         )
         .await?;
-        if sandbox.execution_metadata.is_some() {
+        if sandbox.execution_metadata.is_some()
+            && !restored_snapshot.remote_replaces_residual_binding
+        {
             start_stage_timeout(
                 "restore.check_checkpoint_supersession",
                 START_NODE_METADATA_TIMEOUT,
@@ -828,6 +841,7 @@ impl SandboxManagerService {
                     &mut node_client,
                     sandbox,
                     &producer_execution,
+                    Some(&requested_execution),
                 ),
             )
             .await?;

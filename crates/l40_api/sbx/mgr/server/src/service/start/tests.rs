@@ -447,6 +447,7 @@ async fn run_selected_remote_stage_for_test(
                         preparation: None,
                         storage_uri: Some(storage_uri),
                         local_artifact_id: stage_local_artifact_id.map(|id| id.to_string()),
+                        ..Default::default()
                     })
                 }
             }
@@ -625,6 +626,7 @@ async fn selected_remote_stage_skips_when_cross_node_encrypted_snapshot_already_
         preparation: None,
         storage_uri: Some(storage_uri.clone()),
         local_artifact_id: Some(local_artifact_id.to_string()),
+        ..Default::default()
     };
 
     let (stage_calls, restored_snapshot) = run_selected_remote_stage_for_test(
@@ -768,6 +770,7 @@ async fn selected_remote_stage_runs_when_selected_uri_differs_from_staged_uri() 
         preparation: None,
         storage_uri: Some(staged_uri),
         local_artifact_id: None,
+        ..Default::default()
     };
 
     let (stage_calls, restored_snapshot) = run_selected_remote_stage_for_test(
@@ -803,6 +806,7 @@ async fn selected_remote_stage_runs_when_already_staged_snapshot_is_partial() {
         preparation: None,
         storage_uri: Some(storage_uri.clone()),
         local_artifact_id: None,
+        ..Default::default()
     };
 
     let (stage_calls, restored_snapshot) = run_selected_remote_stage_for_test(

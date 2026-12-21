@@ -241,6 +241,7 @@ pub(in crate::service) async fn finish_in_place_restore(
         preparation,
         storage_uri: Some(prepared.storage_uri),
         local_artifact_id: prepared.local_artifact_id.map(|id| id.to_string()),
+        ..Default::default()
     })
 }
 

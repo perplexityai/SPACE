@@ -241,6 +241,13 @@ pub(super) struct RestoredSnapshotProvenance {
     pub(super) preparation: Option<super::restore_preparation::Preparation>,
     pub(super) storage_uri: Option<String>,
     pub(super) local_artifact_id: Option<String>,
+    /// True only when remote staging actually pulled a snapshot into `snapshot/`
+    /// for this restore (S3 never ships `runtime.json`, so `snapshot.json` is
+    /// the sole authoritative sidecar).
+    pub(super) remote_snapshot_staged: bool,
+    /// True when the planner selected a remote checkpoint for an `OtherNode` or
+    /// `RemoteOnly` restore, replacing any stale residual local binding on this node.
+    pub(super) remote_replaces_residual_binding: bool,
 }
 
 pub(super) fn mark_restore_storage_uri_present(

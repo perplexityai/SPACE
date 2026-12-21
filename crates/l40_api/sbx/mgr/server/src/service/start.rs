@@ -993,6 +993,7 @@ impl SandboxManagerService {
                         preparation: provenance.preparation,
                         storage_uri: Some(provenance.storage_uri),
                         local_artifact_id: provenance.local_artifact_id,
+                        ..Default::default()
                     },
                     None => RestoredSnapshotProvenance::default(),
                 };
@@ -1594,20 +1595,32 @@ impl SandboxManagerService {
             drop(staging_guard);
         }
 
+        restored_snapshot.remote_snapshot_staged = restored_snapshot.storage_uri.is_some();
+        restored_snapshot.remote_replaces_residual_binding = restored_snapshot
+            .remote_snapshot_staged
+            && matches!(
+                ctx.restore_placement,
+                SuspendRestorePlacement::OtherNode | SuspendRestorePlacement::RemoteOnly
+            );
+
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
         if restored_snapshot.preparation.is_none() {
-            if !remote_stage_completed
-                && restored_snapshot.storage_uri.is_none()
-                && sandbox.current_local_artifact_id.is_none()
-            {
+            if sandbox.current_local_artifact_id.is_none() {
                 let sandbox_dir = self.cache_root().join(&sandbox.id);
                 let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
                 if local_snapshot_dir.join("vmstate").exists() {
+                    let sidecar_source = if restored_snapshot.remote_snapshot_staged {
+                        super::runtime_upgrade::node_effects::CheckpointSidecarSource::RemoteStaged
+                    } else {
+                        super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local
+                    };
                     super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
                         &self.node_manager,
                         &sandbox,
                         &local_snapshot_dir,
+                        sidecar_source,
+                        !restored_snapshot.remote_replaces_residual_binding,
                     )
                     .await?;
                     let local_artifact_id = LocalArtifactId::new();
@@ -1851,6 +1864,15 @@ impl SandboxManagerService {
                 &memory_path,
             )
             .map_err(|e| Status::internal(format!("reflink snapshot.base: {e}")))?;
+        } else {
+            super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                &self.node_manager,
+                sandbox,
+                &snapshot_dir,
+                super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local,
+                true,
+            )
+            .await?;
         }
 
         if !sandbox.state.is_unowned(SandboxState::Suspended) {
@@ -1879,6 +1901,8 @@ impl SandboxManagerService {
                     preparation: None,
                     storage_uri: ctx.suspend_restore_storage_uri.clone(),
                     local_artifact_id: None,
+                    remote_snapshot_staged: false,
+                    remote_replaces_residual_binding: false,
                 },
                 expected_node_execution: ctx.expected_node_execution,
             })
