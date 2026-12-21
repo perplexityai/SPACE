@@ -92,15 +92,8 @@ pub async fn claim_evacuation_suspend(
     pre_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
-    let iso_q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
-    if !sqlx::query_scalar::<_, bool>(iso_q)
-        .fetch_one(tx.as_sqlx())
-        .await?
-    {
-        let msg =
-            "drain::claim_evacuation_suspend requires a READ COMMITTED transaction".to_owned();
-        return Err(DbError::from(sqlx::Error::InvalidArgument(msg)));
-    }
+    crate::migration_claims::ensure_read_committed(tx.as_sqlx(), "drain::claim_evacuation_suspend")
+        .await?;
     let prelock_q = sql!(
         "SELECT 1 FROM sandboxes WHERE id = $1 AND active_node_id = $3 \
          AND (lifecycle = $2 OR (lifecycle = 'suspending' AND evacuation_restore_target = $2)) \
@@ -1292,7 +1285,9 @@ fn abandon_stale_resident_where(with_dispatch_guard: bool) -> String {
     let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
     let dispatch = if with_dispatch_guard {
         " AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d \
-               WHERE d.sandbox_id = sandboxes.id AND d.settled_at IS NULL) IS NULL"
+               WHERE d.sandbox_id = sandboxes.id AND d.settled_at IS NULL) IS NULL \
+          AND NOT EXISTS (SELECT 1 FROM sandbox_migration_claims mc \
+                          WHERE mc.active_sandbox_id = sandboxes.id)"
     } else {
         ""
     };
@@ -1369,6 +1364,11 @@ pub async fn abandon_stale_resident_sandboxes(
         return Ok(Vec::new());
     }
     let mut tx = executor.begin_guard_tx().await?;
+    crate::migration_claims::ensure_read_committed(
+        tx.as_sqlx(),
+        "drain::abandon_stale_resident_sandboxes",
+    )
+    .await?;
     let locked: Vec<SandboxId> = sqlx::query_scalar(sqlx::AssertSqlSafe(LOCK_QUERY.as_str()))
         .bind(node_id)
         .bind(secs_bind(age))

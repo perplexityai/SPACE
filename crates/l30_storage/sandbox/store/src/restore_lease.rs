@@ -173,15 +173,7 @@ async fn prelock_sandbox(
     sandbox_id: SandboxId,
     evacuation_target: Option<Option<SandboxLifecycle>>,
 ) -> Result<bool, RestoreClaimError> {
-    let iso_q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
-    if !sqlx::query_scalar::<_, bool>(iso_q)
-        .fetch_one(tx.as_sqlx())
-        .await
-        .map_err(DbError::from)?
-    {
-        let msg = "restore claim requires a READ COMMITTED transaction".to_owned();
-        return Err(DbError::from(sqlx::Error::InvalidArgument(msg)).into());
-    }
+    crate::migration_claims::ensure_read_committed(tx.as_sqlx(), "restore claim").await?;
     let mut query = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(q)).bind(sandbox_id);
     if let Some(target) = evacuation_target {
         query = query.bind(target.map(SandboxLifecycle::as_str));

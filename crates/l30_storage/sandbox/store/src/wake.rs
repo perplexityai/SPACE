@@ -44,6 +44,7 @@ pub async fn complete_wake(
     enforce_published_suspend_fence: bool,
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
+    crate::migration_claims::ensure_read_committed(tx.as_sqlx(), "wake::complete_wake").await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
            FROM sandboxes

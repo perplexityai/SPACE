@@ -415,7 +415,8 @@ async fn claim_suspend_of_running_execution<C>(
     sandbox_id: pplx_space_sandbox_model::SandboxId,
 ) -> pplx_space_db_test_fixtures::TestDbResult<()>
 where
-    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>,
+    for<'a> &'a mut C: pplx_space_postgres_pool::Executor<'a>
+        + pplx_space_sandbox_store::runtime_upgrade_dispatches::GuardedWriteHandle,
 {
     let (_, pod_uid) = record_running_execution(connection, sandbox_id).await?;
     if !pplx_space_sandbox_store::suspend::claim(
