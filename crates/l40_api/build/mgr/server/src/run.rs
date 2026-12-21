@@ -146,13 +146,16 @@ pub async fn run(
         async move {
             shutdown.cancelled().await;
 
-            service.start_draining();
             // Drain background jobs first: stop the queue driver and reapers
             // from picking up new work, wait for in-flight builds to settle,
             // then join the background tasks. The gRPC surface stays up the
             // whole time, so this future returns (letting tonic drain
             // in-flight RPCs) only after background work is fully drained.
+            // Pickup stops before admission closes, because closing waits
+            // for any StartBuild still enqueueing, which a stalled store can
+            // hold.
             background_token.cancel();
+            service.start_draining();
             health_reporter
                 .set_not_serving::<BuildManagerServer<BuildManagerDaemonService>>()
                 .await;
