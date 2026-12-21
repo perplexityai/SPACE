@@ -133,3 +133,14 @@ def test_version_check_runs_without_ci_keys(tmp_path, monkeypatch):
     monkeypatch.setattr(preflight.subprocess, "run", fake_run)
     preflight.check_tools(tmp_path, {"BB_RO_KEY", "BB_RW_KEY"})
     assert seen and "BB_RO_KEY" not in seen
+
+
+def test_only_a_completed_run_counts_as_warm(tmp_path):
+    cache, output_base = tmp_path / "cache", tmp_path / "output_base"
+    cache.mkdir()
+    output_base.mkdir()  # an interrupted cold run leaves an output base but no marker
+    assert not preflight.is_warm(cache, output_base)
+    (cache / "warm").touch()
+    assert preflight.is_warm(cache, output_base)
+    output_base.rmdir()  # `bazel clean --expunge`
+    assert not preflight.is_warm(cache, output_base)

@@ -238,6 +238,11 @@ def prepare_tree(repo: Path, cache: Path, merge: str) -> Path:
     return tree
 
 
+def is_warm(cache: Path, output_base: Path) -> bool:
+    """Only a run that reached the last local step writes `warm`; an expunged output base undoes it."""
+    return (cache / "warm").exists() and output_base.exists()
+
+
 def reached_last_step(local, ran, failed) -> bool:
     """True once the last local step (Build and test) ran, passed or not."""
     return bool(local) and (len(ran) == len(local) or failed == local[-1][0])
@@ -295,13 +300,9 @@ def main() -> int:
     except BlockingIOError:
         sys.exit(f"preflight: another run is using {cache}; wait for it to finish.")
     runner = load_plan(OWN)["runner"]
-    # `warm` is written once a run reached the last local step. An output base without it is
-    # from an older or interrupted run: use the warm gate, but say the run may need more.
     user_root = Path.home() / ".cache/bazel" / f"_bazel_{getpass.getuser()}"
     output_base = user_root / hashlib.md5(str(cache / "tree").encode()).hexdigest()
-    if not (cache / "warm").exists() and output_base.exists():
-        print(f"preflight: {output_base} has no completed run; if the last run stopped early this one may need up to {runner['cold_free_gb']} GiB.")
-    check_disk([cache, user_root], runner["warm_free_gb" if (cache / "warm").exists() or output_base.exists() else "cold_free_gb"])
+    check_disk([cache, user_root], runner["warm_free_gb" if is_warm(cache, output_base) else "cold_free_gb"])
     merge = make_merge(repo, base, head)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
