@@ -83,14 +83,6 @@ SSL_CERT_DIR = "TLS roots behind a proxy"
 "actions/download-artifact@" = "downloads CI artifacts"
 
 [[step]]
-id = "pull-ci.yml/kind_paths/Decide whether this PR needs the Kind smoke"
-local = true
-
-[[step]]
-id = "pull-ci.yml/kind_paths/Name the trees this run tests"
-ci_only = "names the merge-queue reuse record"
-
-[[step]]
 id = "bazel-ci.yml/lint/Check Gazelle diff and Lefthook lint (Buildifier & shell syntax)"
 local = true
 
@@ -119,7 +111,7 @@ id = "bazel-rust-static-ci.yml/rust-clippy/Prepare the Cargo registry cache"
 ci_only = "GitHub Actions cache"
 
 [[step]]
-id = "bazel-rust-static-ci.yml/rust-clippy/Run sbx-mgr graph guards, release feature check, and Kind exclusion check"
+id = "bazel-rust-static-ci.yml/rust-clippy/Run sbx-mgr graph guards and release feature check"
 local = true
 
 [[step]]
@@ -171,12 +163,8 @@ id = "bazel-host-tests-ci.yml/privileged-btrfs-rust"
 ci_only = "needs root: sudo, btrfs, ext4 loop mounts and dm-crypt targets"
 
 [[job]]
-id = "bazel-guest-kernel-ci.yml/diff-gate"
-ci_only = "selects the guest kernel lane from Actions-cached main hashes"
-
-[[job]]
 id = "bazel-guest-kernel-ci.yml/guest-kernel"
-ci_only = "builds a guest kernel in Docker and boots it; needs Docker, KVM and up to 180 minutes"
+ci_only = "builds two guest kernels and boots them under emulation; CI runs it only when its diff gate selects it, the local run has no diff gate, and its local cost is not measured; can run without root; not part of the local run yet"
 
 [[job]]
 id = "bazel-gateway-traffic-ci.yml/diff-gate"
@@ -187,24 +175,32 @@ id = "bazel-gateway-traffic-ci.yml/gateway-traffic"
 ci_only = "needs root: network namespaces and nftables"
 
 [[job]]
-id = "kind-ci.yml/rust_artifacts"
-ci_only = "Kind smoke: Docker image build and GHCR"
+id = "pull-ci.yml/diff-gate"
+ci_only = "selects the guest kernel, Main CI artifact and image probe lanes from Actions-cached main hashes; those lanes are CI only"
 
 [[job]]
-id = "kind-ci.yml/rust_artifacts_publish"
-ci_only = "Kind smoke: publishes to GHCR"
+id = "pull-ci.yml/kind_gate"
+ci_only = "selects the Kind lanes from Actions-cached main hashes and names the merge-queue reuse record; the Kind lanes are CI only"
 
 [[job]]
-id = "kind-ci.yml/rust_artifacts_started"
-ci_only = "Kind smoke: waits on another CI job"
+id = "bazel-main-artifacts-ci.yml/main-artifacts"
+ci_only = "a release-config build and test of the stamped OCI images and shim, sized for a 16-core runner; CI runs it only when its diff gate selects it, the local run has no diff gate, and its local cost is not measured; can run without root; not part of the local run yet. Its image probe step also needs Podman and user namespaces"
 
 [[job]]
-id = "kind-ci.yml/smoke"
-ci_only = "Kind smoke: needs Docker, KVM and root on a large runner; the run prints whether this PR selects it"
+id = "bazel-kind-matrix-ci.yml/warm-kind-cache"
+ci_only = "warms the BuildBuddy remote cache for the Kind lanes"
 
 [[job]]
-id = "kind-ci.yml/direct_smoke"
-ci_only = "Kind smoke: needs Docker, KVM and root on a large runner"
+id = "bazel-kind-matrix-ci.yml/kind-smoke"
+ci_only = "Kind smoke: needs Docker, KVM and root"
+
+[[job]]
+id = "bazel-kind-matrix-ci.yml/kind-firewall-rules-smoke"
+ci_only = "Kind firewall scenarios: need Docker, KVM and root"
+
+[[job]]
+id = "bazel-kind-direct-ci.yml/kind-direct"
+ci_only = "Kind Direct systemtest: needs Docker, KVM and root"
 
 [[job]]
 id = "pull-ci.yml/space-pull-ci"

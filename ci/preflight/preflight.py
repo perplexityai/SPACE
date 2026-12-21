@@ -47,7 +47,10 @@ class Unsupported(Exception):
 
 
 def steps_of(repo: Path):
-    """Yields (step id, job id, step) for every step reachable from ROOTS, in file order."""
+    """Yields (step id, job id, step) for every step reachable from ROOTS, in file order.
+
+    A step is named by its `name:`, else its `uses:`, else its `id:`, else the
+    first line of its script."""
     seen = set()
 
     def walk(rel):
@@ -63,7 +66,7 @@ def steps_of(repo: Path):
             if "defaults" in job or "container" in job:
                 raise Unsupported(f"{name}/{job_id}: job defaults or container")
             for step in job.get("steps", []):
-                label = step.get("name") or step.get("uses") or step["run"].strip().splitlines()[0]
+                label = step.get("name") or step.get("uses") or step.get("id") or step["run"].strip().splitlines()[0]
                 yield f"{name}/{job_id}/{label}", f"{name}/{job_id}", step, doc.get("env", {}), job.get("env", {})
 
     for root in ROOTS:

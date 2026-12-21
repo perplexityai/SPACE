@@ -95,6 +95,14 @@ def test_known_step_passes(fixture_repo):
     assert problems(fixture_repo) == []
 
 
+def test_unnamed_step_is_named_by_its_id(fixture_repo):
+    write_plan(fixture_repo, "")
+    write_pull_ci(fixture_repo, '[{id: pick, run: "echo first line"}, {run: "echo no id"}]')
+    found = problems(fixture_repo)
+    assert any(p.startswith("pull-ci.yml/lint/pick: no entry") for p in found)
+    assert any(p.startswith("pull-ci.yml/lint/echo no id: no entry") for p in found)
+
+
 def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(preflight.shutil, "disk_usage", lambda _: shutil_usage(free=2**30))
     with pytest.raises(SystemExit) as stop:
