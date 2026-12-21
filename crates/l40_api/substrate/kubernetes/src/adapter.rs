@@ -52,6 +52,8 @@ mod suspend;
 mod teardown;
 #[cfg(test)]
 use create_execution::create_ready_timeout_error;
+#[cfg(test)]
+pub(crate) use create_execution::{KueueTimeoutCleanupTarget, KueueTimeoutResolution};
 pub(super) use node_eligibility::{
     NetworkSlotCapacityPreflight, network_slot_capacity_preflight, network_slot_headroom,
     node_network_slot_available, node_not_placement_blocked, node_schedulable,
