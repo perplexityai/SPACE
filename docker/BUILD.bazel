@@ -1128,8 +1128,8 @@ alias(
         ),
     )
     for svc, repo_tag in [
-        ("node", "//bazel/kind_node:node.tag"),
-        ("node_base", "//bazel/kind_node:base.tag"),
+        ("node", "//bazel/kind_node:node.tag.txt"),
+        ("node_base", "//bazel/kind_node:base.tag.txt"),
         ("api", "space-api:local"),
         ("cluster_controller", "space-cluster-controller:local"),
         ("data_plane", "space-data-plane:local"),
@@ -1203,8 +1203,8 @@ cat > $@ <<EOF
     "sha256": "$${{rootfs_sha}}"
   }},
   "images": [
-    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:node.tag))" $(execpath :kind_node_tarball_sha256)),
-    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:base.tag))" $(execpath :kind_node_base_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:node.tag.txt))" $(execpath :kind_node_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:base.tag.txt))" $(execpath :kind_node_base_tarball_sha256)),
     $$(img_entry "space-api:local" $(execpath :kind_api_tarball_sha256)),
     $$(img_entry "space-data-plane:local" $(execpath :kind_data_plane_tarball_sha256)),
     $$(img_entry "space-ui:local" $(execpath :kind_ui_tarball_sha256)),
@@ -1222,8 +1222,8 @@ EOF
 genrule(
     name = "kind_service_images_manifest",
     srcs = [
-        "//bazel/kind_node:node.tag",
-        "//bazel/kind_node:base.tag",
+        "//bazel/kind_node:node.tag.txt",
+        "//bazel/kind_node:base.tag.txt",
         ":kind_node_tarball_sha256",
         ":kind_node_base_tarball_sha256",
         ":kind_api_tarball_sha256",

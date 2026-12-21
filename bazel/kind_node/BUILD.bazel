@@ -116,14 +116,14 @@ run_binary(
         ":image",
     ],
     outs = [
-        "base.tag",
-        "node.tag",
+        "base.tag.txt",
+        "node.tag.txt",
     ],
     args = [
         "$(execpath :base)",
-        "$(execpath base.tag)",
+        "$(execpath base.tag.txt)",
         "$(execpath :image)",
-        "$(execpath node.tag)",
+        "$(execpath node.tag.txt)",
     ],
     target_compatible_with = _LINUX_AMD64_ONLY,
     tool = ":tags",
