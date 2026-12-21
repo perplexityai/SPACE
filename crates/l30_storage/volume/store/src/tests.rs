@@ -639,10 +639,17 @@ async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_i
     Ok(())
 }
 
+/// The issuer of every federated user of these tests.
 const ISSUER: &str = "test-issuer";
 
-/// Insert the organization of the upstream organization `upstream_org`, and
-/// in it the user of the upstream subject `subject`, both of [`ISSUER`].
+/// The issuer of every federated organization of these tests. It is not
+/// [`ISSUER`], so a read that takes the owner's issuer from the organization
+/// row shows. No constraint of the schema makes the two columns equal.
+const ORG_ISSUER: &str = "test-org-issuer";
+
+/// Insert the organization of the upstream organization `upstream_org`, with
+/// the issuer [`ORG_ISSUER`], and in it the user of the upstream subject
+/// `subject`, with the issuer [`ISSUER`].
 async fn insert_federated_org_with_user(
     pool: &sqlx::PgPool,
     (org_id, upstream_org): (Uuid, &str),
@@ -654,7 +661,7 @@ async fn insert_federated_org_with_user(
     ))
     .bind(org_id)
     .bind(format!("federated-test-{org_id}"))
-    .bind(ISSUER)
+    .bind(ORG_ISSUER)
     .bind(upstream_org)
     .execute(pool)
     .await?;
@@ -708,7 +715,9 @@ fn some(text: &str) -> Option<String> {
 /// subject are the user's, and the upstream organization is the
 /// organization's. Two owners share one organization and a third is in
 /// another, so a volume that read another user's subject, or another
-/// organization's id, shows. The first volume has every field set.
+/// organization's id, shows. Each organization has an issuer that its users
+/// do not have, so a volume that read the organization's issuer shows too.
+/// The first volume has every field set.
 #[tokio::test]
 async fn volume_by_id_joins_a_federated_owner_from_its_user_and_its_organization() -> TestResult {
     let db = pg_test_db().await?;
