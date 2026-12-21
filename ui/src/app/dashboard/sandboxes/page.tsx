@@ -1,5 +1,5 @@
 import { ConfirmAction } from '@/components/confirm-action';
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'wouter';
 import styles from './inventory.module.css';
 import { actionConfirmation, actionTargetKey, sandboxActions, type SandboxAction } from '@/lib/sandbox-actions';
@@ -846,6 +846,14 @@ export default function SandboxesPageRoute() {
   );
 }
 
+type InventoryVisit = {
+  scopeKey: string;
+  position: PagePosition;
+  sampledPage: TablePage;
+  moreFiltersOpen: boolean;
+  scrollY?: number;
+};
+
 function SandboxesPage() {
   const { message } = App.useApp();
   const [sandboxes, setSandboxes] = useState<Sandbox[]>([]);
@@ -878,6 +886,7 @@ function SandboxesPage() {
 
   const [searchParams] = useSearchParams();
   const [pathname] = useLocation();
+  const [visit] = useState<InventoryVisit | undefined>(() => window.history.state?.sandboxList);
 
   type CreateModalDraft = { template: string | undefined; customAutoLifecycle: AutoLifecyclePolicy | null };
   const createSessionRef = useRef<CreateDraftSession<CreateModalDraft> | null>(null);
@@ -939,13 +948,12 @@ function SandboxesPage() {
   const [olderThan, setOlderThan] = useState<OlderThan>(initialOlderThan);
   const [listLimit, setListLimit] = useState(() => parseListLimit(searchParams.get('limit')));
   const [pageSize, setPageSize] = useState(link.pageSize);
-  const [sampledPage, setSampledPage] = useState<TablePage>({ current: 1, pageSize: 25 });
+  const [sampledPage, setSampledPage] = useState<TablePage>(visit?.sampledPage ?? { current: 1, pageSize: 25 });
   const [loadedScope, setLoadedScope] = useState<ListScope | null>(null);
   const [listMode, setListMode] = useState<ListMode>('paged');
-  const [position, setPosition] = useState<PagePosition>(FIRST_PAGE);
   const [listGeneration, setListGeneration] = useState(0);
   const [orgFilter, setOrgFilter] = useState<string | null>(() => parseOrgParam(searchParams.get('org')));
-  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => (
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => visit?.moreFiltersOpen ?? (
     link.age !== DEFAULT_AGE_WINDOW || link.older !== 'any' || link.statuses.length > 0
   ));
 
@@ -967,7 +975,17 @@ function SandboxesPage() {
   };
   const filterInputsKey = JSON.stringify(filterInputs);
   const appliedInputsRef = useRef({ key: filterInputsKey, prefix: filterInputs.prefix });
-  const [selection] = useState(() => new ListSelection({ filters: serverFilters(filterInputs), pageSize, sampleSize: listLimit }));
+  const [selection] = useState(() => {
+    const initial = new ListSelection({ filters: serverFilters(filterInputs), pageSize, sampleSize: listLimit });
+    // The URL can change before a debounced filter takes effect. Never reuse
+    // a cursor unless the URL's filters and page size still match its scope.
+    if (visit && Array.isArray(visit.position?.cursors)) {
+      initial.goTo(visit.position);
+      if (initial.selected.key !== visit.scopeKey) initial.goTo(FIRST_PAGE);
+    }
+    return initial;
+  });
+  const [position, setPosition] = useState(selection.position);
   const [selectedScope, setSelectedScope] = useState<ListScope>(() => selection.selected);
   const [shapeDecided, setShapeDecided] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -1033,8 +1051,14 @@ function SandboxesPage() {
     if (orgFilter) params.set('org', orgFilter);
     const qs = params.toString();
     const next = qs ? `${pathname}?${qs}` : pathname;
-    window.history.replaceState(null, '', next);
-  }, [idFilter, templateFilter, statusFilter, activeTriage, userFilter, nodeFilter, nodeIdFilter, ageWindow, olderThan, listLimit, pageSize, orgFilter, pathname]);
+    // The cursor chain belongs to this history entry, not the shareable URL.
+    // Consume the previous scroll offset on mount; only a new detail visit sets it.
+    const sandboxList: InventoryVisit = { scopeKey: selectedScope.key, position, sampledPage, moreFiltersOpen };
+    window.history.replaceState({ ...window.history.state, sandboxList }, '', next);
+  }, [
+    idFilter, templateFilter, statusFilter, activeTriage, userFilter, nodeFilter, nodeIdFilter, ageWindow,
+    olderThan, listLimit, pageSize, orgFilter, pathname, selectedScope.key, position, sampledPage, moreFiltersOpen,
+  ]);
 
   const startRefreshCooldown = () => {
     refreshCooldownRef.current = true;
@@ -1679,6 +1703,24 @@ function SandboxesPage() {
   );
   const fragmentMatched = supplementalMatches(beyondPage?.answers ?? [], []).length;
 
+  // A fragment can change without changing the main list's request scope.
+  // Restore immediately when possible, but don't let the browser clamp a
+  // lower match's offset to the height of the main page while searches run.
+  const pendingScroll = useRef({ top: visit?.scrollY, query: idFilter });
+  const searching = paged && !listStopped && beyondPage?.answered === false;
+  useLayoutEffect(() => {
+    const pending = pendingScroll.current;
+    if (pending.top === undefined) return;
+    if (idFilter !== pending.query || selectedScope.key !== visit?.scopeKey) {
+      pending.top = undefined;
+      return;
+    }
+    if (!hasCurrentList) return;
+    if (searching && pending.top > document.documentElement.scrollHeight - window.innerHeight) return;
+    window.scrollTo(0, pending.top);
+    pending.top = undefined;
+  }, [hasCurrentList, idFilter, searching, selectedScope.key, visit]);
+
   const changeAgeWindow = (value: AgeWindow) => {
     setAgeWindow(value);
     const within = ageWindowMs(value);
@@ -2011,7 +2053,16 @@ function SandboxesPage() {
   ];
 
   return (
-    <div className={styles.inventory}>
+    <div
+      className={styles.inventory}
+      onClickCapture={(event) => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (!(event.target instanceof Element) || !event.target.closest('a[href^="/dashboard/sandboxes/"]:not([target])')) return;
+        const state = window.history.state;
+        if (!state?.sandboxList) return;
+        window.history.replaceState({ ...state, sandboxList: { ...state.sandboxList, scrollY: window.scrollY } }, '');
+      }}
+    >
       <PageHeader
         title="Sandboxes"
         subtitle="Inspect active workloads, quarantine queues, and sandbox lifecycle controls"

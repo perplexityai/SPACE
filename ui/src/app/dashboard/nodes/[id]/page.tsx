@@ -1299,9 +1299,9 @@ export default function NodeDetailPage() {
         />
         <MetricCard
           label="Drain State"
-          value={node.drain_phase ? node.drain_phase : 'Active'}
+          value={node.drain_phase || 'Not draining'}
           tone={node.drain_phase === 'terminating' ? 'negative' : node.drain_phase ? 'warning' : 'positive'}
-          meta={node.drain_phase ? (v2Drain ? 'v2 engine' : otherEngine ?? `${node.drain_mode ?? 'gentle'} mode`) : 'Not draining'}
+          meta={node.drain_phase ? (v2Drain ? 'v2 engine' : otherEngine ?? `${node.drain_mode ?? 'gentle'} mode`) : 'View drain details'}
           icon={<IconActivity size={16} stroke={1.75} />}
           onClick={() => setTab('drain')}
         />

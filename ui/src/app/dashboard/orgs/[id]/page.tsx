@@ -701,7 +701,7 @@ export default function OrgDetailPage() {
                     />
                   ) : null}
                   <Form form={form} layout="vertical" onFinish={handleSave}>
-                    <Form.Item label="Primary Color">
+                    <Form.Item label="Primary Color" htmlFor="theme_primary">
                       <Space.Compact block>
                         <Space.Addon>
                           <input
@@ -713,11 +713,11 @@ export default function OrgDetailPage() {
                           />
                         </Space.Addon>
                         <Form.Item name="theme_primary" noStyle>
-                          <Input placeholder={defaultPrimaryColor} className="space-mono" />
+                          <Input id="theme_primary" aria-label="Primary color hex code" placeholder={defaultPrimaryColor} className="space-mono" />
                         </Form.Item>
                       </Space.Compact>
                     </Form.Item>
-                    <Form.Item label="Secondary Color">
+                    <Form.Item label="Secondary Color" htmlFor="theme_secondary">
                       <Space.Compact block>
                         <Space.Addon>
                           <input
@@ -729,7 +729,7 @@ export default function OrgDetailPage() {
                           />
                         </Space.Addon>
                         <Form.Item name="theme_secondary" noStyle>
-                          <Input placeholder="#F0F0F0" className="space-mono" />
+                          <Input id="theme_secondary" aria-label="Secondary color hex code" placeholder="#F0F0F0" className="space-mono" />
                         </Form.Item>
                       </Space.Compact>
                     </Form.Item>

@@ -17,10 +17,10 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 
 import { MetricCard, PageHeader, StatusPill, type SemanticTone } from '@/components/ui-primitives';
+import { useRecordPage } from '@/components/responsive-records';
 import { adminApi } from '@/lib/api';
 import { actorsToLookUp, mergeNewest, sandboxTargetForms } from '@/lib/operation-list';
 import { publicSandboxIdFromAny } from '@/lib/sandbox-id';
-import { tablePagination } from '@/lib/table-pagination';
 import type { Organization, PublicOperationRecord, User } from '@/lib/types';
 
 const { Text } = Typography;
@@ -269,6 +269,7 @@ export default function OperationsPage() {
   const initial = useMemo(() => readUrlFilters(searchParams), []);
 
   const [operations, setOperations] = useState<AdminOperation[]>([]);
+  const page = useRecordPage(operations, 'operations');
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [orgsError, setOrgsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -590,7 +591,7 @@ export default function OperationsPage() {
     {
       title: 'State',
       dataIndex: 'state',
-      width: 112,
+      width: 136,
       render: (v: string) => (
         <StatusPill tone={stateTone(v)} icon={stateIcon(v)}>
           {v}
@@ -724,7 +725,7 @@ export default function OperationsPage() {
       <div className="space-filter-bar space-operation-filters">
         <Input
           allowClear
-          placeholder="Operation ID (op_...)"
+          placeholder="Operation ID"
           prefix={<IconSearch size={14} stroke={1.75} style={{ color: 'var(--fg-tertiary)' }} />}
           value={opInput}
           onChange={(e) => {
@@ -797,7 +798,7 @@ export default function OperationsPage() {
         <Select
           value={limit}
           onChange={withTypedFilters(setLimit)}
-          style={{ width: 120, flexShrink: 0 }}
+          style={{ width: 144, flexShrink: 0 }}
           options={[50, 100, API_MAX_LIMIT].map((n) => ({ value: n, label: `Newest ${n}` }))}
           aria-label="Row limit"
         />
@@ -846,17 +847,23 @@ export default function OperationsPage() {
         />
       ) : null}
 
-      <section className="space-panel space-admin-collection" aria-label="Operations results">
+      <section
+        ref={page.results}
+        tabIndex={-1}
+        className="space-panel space-admin-collection"
+        data-compact-at="activity"
+        aria-label="Operations results"
+      >
         <div className="space-desktop-only">
           <Table
             className="compact-table"
             columns={columns}
-            dataSource={operations}
+            dataSource={page.rows}
             rowKey="id"
             size="small"
             loading={loading}
             scroll={{ x: 960 }}
-            pagination={tablePagination('operations')}
+            pagination={false}
             locale={{ emptyText: loading ? null : error ? 'Not loaded' : 'No operations match these filters' }}
           />
         </div>
@@ -868,7 +875,7 @@ export default function OperationsPage() {
             </div>
           ) : (
             <div className="space-mobile-list">
-              {operations.map((op) => {
+              {page.rows.map((op) => {
                 const actor = op.actor_user_id
                   ? (op.actor_email ?? actorEmails[op.actor_user_id] ?? op.actor_user_id)
                   : null;
@@ -967,6 +974,7 @@ export default function OperationsPage() {
             </div>
           )}
         </div>
+        {page.pager}
       </section>
     </div>
   );
