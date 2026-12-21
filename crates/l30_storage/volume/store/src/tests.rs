@@ -1048,14 +1048,15 @@ fn code_words(source: &str) -> String {
 }
 
 /// Whether `rest`, the text after `update` and a space, starts with the
-/// table `volumes`: `only` or not, and then a word whose part after its last
-/// `.` is `volumes`, when the characters that are not of a name are cut from
-/// its two ends.
+/// table `volumes`: `only` and a space or not, and then a word, up to the
+/// next space, that has `volumes` as a whole name in it. A name is a run of
+/// ASCII letters, digits and `_`. Every other character ends a name.
 fn names_volumes(rest: &str) -> bool {
     let rest = rest.strip_prefix("only ").unwrap_or(rest);
     let table = rest.split(' ').next().unwrap_or_default();
-    let name = table.rsplit('.').next().unwrap_or_default();
-    name.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_') == "volumes"
+    table
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|name| name == "volumes")
 }
 
 /// How many times `code`, the output of [`code_words`], has an `UPDATE` of
@@ -1081,6 +1082,10 @@ fn updates_of_volumes(code: &str) -> usize {
 ///   not see a statement in another crate, in a migration or in a second
 ///   production file of this crate. It does not see a verb or a table name
 ///   that is not in the text of the file, as one that a variable holds.
+/// - It reads the text of the file and not the value of a string. An escape
+///   in a string, such as `\n`, is a `\` and a letter for the test, and it
+///   is not white space. A name that the file writes in parts or with an
+///   escape in it, as `vol\u{75}mes`, is not seen.
 /// - [`code_words`] leaves out a line that starts with `//`. A comment
 ///   after code on the same line stays, and so does a `/* */` comment: an
 ///   `UPDATE` of the table that is only named there fails the test.
@@ -1090,14 +1095,31 @@ fn updates_of_volumes(code: &str) -> usize {
 ///   schema, is not counted. A delete from a table whose name starts with
 ///   `volumes` is counted.
 /// - [`updates_of_volumes`] finds `update` and white space, then `only` and
-///   white space or not, then the table name. The name is alone or after a
-///   schema and a `.`, in quotes or in parentheses or not, in upper or
-///   lower case, on one line or on more.
-/// - It does not find the table when `update` or `only` has no white space
-///   after it, as in `UPDATE"volumes"` and `ONLY(volumes)`. It does not find
-///   it when the name is not the next word: after a comment, after `(` and
-///   a space, or with a space beside the `.`. It does not find a `MERGE`.
-/// - The count of `do update` must be 0: an upsert, of any table.
+///   white space or not, and takes the next word, up to the next white
+///   space. It counts the word when `volumes` is a whole name in it. A name
+///   is a run of ASCII letters, digits and `_`. Every other character ends
+///   a name, also `$` and a letter that is not ASCII. So the name is alone
+///   or after a schema and a `.`, in quotes or in parentheses or not, in
+///   upper or lower case, on one line or on more. The text after the name
+///   can start with no white space: with `;`, with `,`, with a comment or
+///   with an escape, as in `volumes;`, `volumes/*` and `volumes\n`.
+/// - It also counts a word with the name in it when the table of the
+///   update is another one, as in `volumes.old`, `old,volumes` and
+///   `volumes$old`. It does not count a longer name, as `volumes_copy` and
+///   `my_volumes`.
+/// - It does not find the table when `update` has no white space after it,
+///   as in `UPDATE"volumes"` and `UPDATE\nvolumes`. It does not find it
+///   when the name is not in the next word, as after a comment with white
+///   space in it or after it, after `(` and a space, with a space beside
+///   the `.`, after a `\` at the end of a line of a string, or in a second
+///   string, as in `"UPDATE ", "volumes"`. It does not find it when an
+///   escape that ends in a letter or a digit, as `\n`, `\t` or `\r`, is
+///   right before the name, as in `ONLY\nvolumes`: the name there is
+///   `nvolumes`. It does not find a `MERGE`.
+/// - The count of `do update` must be 0: an upsert, of any table. It does
+///   not see an upsert where the text between `do` and `update` is more
+///   than white space: an escape, a comment, or a `\` at the end of a line
+///   of a string.
 #[test]
 fn the_store_changes_no_volume_after_its_insert() {
     let code = code_words(include_str!("lib.rs"));
@@ -1121,5 +1143,27 @@ fn the_store_changes_no_volume_after_its_insert() {
     ] {
         let found = updates_of_volumes(&code_words(statement));
         assert_eq!(found, updates, "{statement}");
+    }
+
+    // The same scan on text as a source file has it. In the raw strings an
+    // escape is a `\` and a letter, as `include_str!` gives it, and it is
+    // not white space. The name ends at the `\`, and at every other
+    // character that is not of a name: nine statements with an update of
+    // the table, and two without one.
+    for (source, updates) in [
+        (r"UPDATE volumes\nSET user_id = $1 WHERE id = $2", 1),
+        (r"UPDATE volumes\tSET user_id = $1", 1),
+        (r"UPDATE volumes\r\nSET user_id = $1", 1),
+        (r"UPDATE ONLY public.volumes\nSET user_id = $1", 1),
+        (r#"UPDATE \"public\".\"volumes\"\nSET user_id = $1"#, 1),
+        (r"UPDATE volumes--owner\nSET user_id = $1", 1),
+        ("UPDATE volumes/*owner*/SET user_id = $1", 1),
+        ("UPDATE volumes;SELECT 1", 1),
+        ("UPDATE volumes,users SET user_id = $1", 1),
+        (r"UPDATE volumes_copy\nSET user_id = $1", 0),
+        (r"UPDATE users\nSET display_name = $1", 0),
+    ] {
+        let found = updates_of_volumes(&code_words(source));
+        assert_eq!(found, updates, "{source}");
     }
 }
