@@ -21,6 +21,7 @@ use pplx_space_uds_peer_auth::PeerIdentity;
 const WORK_REFUSED: &str = "sandbox cleanup or reset is in progress; retry";
 const MUTATION_REFUSED: &str = "sandbox host mutation or reset is in progress; retry";
 const WORK_WAIT_TIMED_OUT: &str = "timed out waiting for sandbox cleanup or reset; retry";
+const ARTIFACT_WAIT_TIMED_OUT: &str = "timed out waiting for sandbox artifact work; retry";
 const NO_EXECUTION: &str = "sandbox execution identity is missing or superseded";
 const NOT_ALLOCATED: &str = "sandbox not allocated";
 /// Prepare and LaunchSandbox parse the runtime only under their claim. A
@@ -35,11 +36,13 @@ fn root<T>(message: T) -> Request<T> {
     request
 }
 
-/// The two claim kinds an in-flight RPC can hold on a sandbox.
+/// The claim kinds an in-flight RPC can hold on a sandbox.
 #[derive(Clone, Copy, Debug)]
 enum Holder {
     StartupWork,
     CleanupOrReset,
+    /// Exclusive, like cleanup, but never changes the VM or its slot.
+    ArtifactWork,
 }
 
 impl Holder {
@@ -51,6 +54,10 @@ impl Holder {
         match self {
             Self::StartupWork => service.pool.try_claim_sandbox_work(sandbox_id),
             Self::CleanupOrReset => service.pool.try_claim_sandbox_mutation(sandbox_id),
+            Self::ArtifactWork => service.pool.try_claim_exclusive(
+                sandbox_id,
+                crate::slot_pool::ExclusiveClaimKind::ArtifactWork,
+            ),
         }
         .expect("fixture claim on an unowned sandbox")
     }
@@ -101,13 +108,18 @@ fn assert_refused(result: Result<(), Status>, message: &str, context: &str) {
     }
 }
 
-/// The RPC returned; neither a refused nor an admitted call may keep a share.
+/// The RPC returned; neither a refused nor an admitted call may keep a share,
+/// nor a watch on the sandbox's claims.
 fn assert_unowned(service: &NodeManagerService, sandbox_id: &str, context: &str) {
     drop(
         service
             .pool
             .try_claim_sandbox_mutation(sandbox_id)
             .unwrap_or_else(|| panic!("{context}: RPC retained a sandbox claim")),
+    );
+    assert!(
+        !service.pool.sandbox_claims_watched(sandbox_id),
+        "{context}: RPC retained a watch on the sandbox's claims"
     );
 }
 
@@ -244,7 +256,9 @@ fn immediate_work_rpcs() -> [Case; 8] {
 }
 
 /// Startup RPCs that wait, bounded, for cleanup or reset to release the sandbox.
-fn waiting_work_rpcs() -> [Case; 9] {
+/// Every RPC that waits for a shared claim through `run_owned_sandbox_work`,
+/// `wait_for_sandbox_work` or `wait_for_resume_work`.
+fn waiting_work_rpcs() -> [Case; 10] {
     [
         Case {
             rpc: "Allocate",
@@ -381,6 +395,24 @@ fn waiting_work_rpcs() -> [Case; 9] {
                         .resume_sandbox(root(ResumeSandboxRequest {
                             sandbox_id,
                             ..Default::default()
+                        }))
+                        .await
+                        .map(drop)
+                })
+            },
+            admitted: Admitted(tonic::Code::FailedPrecondition, NO_EXECUTION),
+        },
+        Case {
+            rpc: "RequestGuestShutdown",
+            call: |service, sandbox_id| {
+                Box::pin(async move {
+                    service
+                        .request_guest_shutdown(root(crate::proto::RequestGuestShutdownRequest {
+                            sandbox_id,
+                            execution_fence: Some(crate::proto::ExecutionFence {
+                                execution_id: "018e390d-4dd8-7000-8000-000000000002".into(),
+                                ..Default::default()
+                            }),
                         }))
                         .await
                         .map(drop)
@@ -610,12 +642,172 @@ async fn startup_rpcs_time_out_behind_cleanup_without_taking_ownership() {
         let sandbox_id = SandboxId::new().to_string();
         let owner = Holder::CleanupOrReset.claim(&service, &sandbox_id);
         let context = format!("{} behind cleanup or reset", case.rpc);
-        assert_refused(
-            case.run(&service, &sandbox_id).await,
-            WORK_WAIT_TIMED_OUT,
-            &context,
+        let result = case.run(&service, &sandbox_id).await;
+        // Cleanup or reset may have changed the VM, so the waiter's caller
+        // must not keep the state it had before asking.
+        assert!(
+            !result
+                .as_ref()
+                .is_err_and(pplx_space_common_grpc::is_refused_before_start),
+            "{context}: {result:?}"
         );
+        assert_refused(result, WORK_WAIT_TIMED_OUT, &context);
         drop(owner);
+        assert_unowned(&service, &sandbox_id, &context);
+    }
+}
+
+/// Behind artifact work for the whole wait, ResumeSandbox is refused before
+/// start, with the refused-work retry hint: it never reached the VM, and
+/// nothing else changed it. Every other RPC sharing the wait keeps the plain
+/// refusal, since its callers retry differently on the mark.
+#[tokio::test(start_paused = true)]
+async fn only_resume_is_refused_before_start_behind_artifact_work() {
+    for case in waiting_work_rpcs() {
+        let service = service_for_unit_tests().await;
+        let sandbox_id = SandboxId::new().to_string();
+        let (release, artifact_work) = park_artifact_work(&service, &sandbox_id).await;
+        let context = format!("{} behind artifact work", case.rpc);
+        let result = case.run(&service, &sandbox_id).await;
+        let marked = result
+            .as_ref()
+            .is_err_and(pplx_space_common_grpc::is_refused_before_start);
+        assert_eq!(marked, case.rpc == "ResumeSandbox", "{context}: {result:?}");
+        if marked {
+            assert_eq!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(pplx_space_common_grpc::retry_after),
+                Some(SANDBOX_WORK_REFUSED_RETRY_AFTER),
+                "{context}"
+            );
+            assert_refused(result, ARTIFACT_WAIT_TIMED_OUT, &context);
+        } else {
+            assert_refused(result, WORK_WAIT_TIMED_OUT, &context);
+        }
+        release.send(()).unwrap();
+        artifact_work.await.unwrap().unwrap();
+        assert_unowned(&service, &sandbox_id, &context);
+    }
+}
+
+/// Two resumes wait on one sandbox behind artifact work. Each is refused
+/// before start, and so is one left waiting after the other is dropped: the
+/// watch lasts until the last waiter's ends, not the first's.
+#[tokio::test(start_paused = true)]
+async fn every_resume_waiting_behind_artifact_work_is_refused_before_start() {
+    for drop_one in [false, true] {
+        let case = case("ResumeSandbox");
+        let context = format!("two resumes, one dropped: {drop_one}");
+        let service = service_for_unit_tests().await;
+        let sandbox_id = SandboxId::new().to_string();
+        let (release, artifact_work) = park_artifact_work(&service, &sandbox_id).await;
+        let mut first = Box::pin(case.run(&service, &sandbox_id));
+        let mut second = Box::pin(case.run(&service, &sandbox_id));
+        assert!(futures_util::poll!(&mut first).is_pending(), "{context}");
+        assert!(futures_util::poll!(&mut second).is_pending(), "{context}");
+        let results = if drop_one {
+            drop(first);
+            vec![second.await]
+        } else {
+            let (first, second) = tokio::join!(first, second);
+            vec![first, second]
+        };
+        for result in results {
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(pplx_space_common_grpc::is_refused_before_start),
+                "{context}: {result:?}"
+            );
+            assert_refused(result, ARTIFACT_WAIT_TIMED_OUT, &context);
+        }
+        release.send(()).unwrap();
+        artifact_work.await.unwrap().unwrap();
+        assert_unowned(&service, &sandbox_id, &context);
+    }
+}
+
+/// Node-manager shuts down while a resume waits behind artifact work: the
+/// answer is the shutdown refusal, unmarked, since the resume's caller will
+/// not find this node-manager to retry against.
+#[tokio::test(start_paused = true)]
+async fn a_resume_waiting_behind_artifact_work_at_shutdown_is_not_marked() {
+    let case = case("ResumeSandbox");
+    let service = service_for_unit_tests().await;
+    let sandbox_id = SandboxId::new().to_string();
+    let (release, artifact_work) = park_artifact_work(&service, &sandbox_id).await;
+    let mut call = Box::pin(case.run(&service, &sandbox_id));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    service.pool.shutdown_token.cancel();
+    let result = call.await;
+    assert!(
+        !result
+            .as_ref()
+            .is_err_and(pplx_space_common_grpc::is_refused_before_start),
+        "{result:?}"
+    );
+    assert_refused(result, "node manager is shutting down", "ResumeSandbox");
+    release.send(()).unwrap();
+    artifact_work.await.unwrap().unwrap();
+    assert_unowned(&service, &sandbox_id, "ResumeSandbox");
+}
+
+/// Artifact work admitted through [`NodeManagerService::run_artifact_mutation`]
+/// and parked holding its claim until the returned sender sends.
+async fn park_artifact_work(
+    service: &NodeManagerService,
+    sandbox_id: &str,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), Status>>,
+) {
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let work = tokio::spawn({
+        let service = service.clone();
+        let sandbox_id = sandbox_id.to_owned();
+        async move {
+            service
+                .run_artifact_mutation(&sandbox_id, |_| async move {
+                    started.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok(())
+                })
+                .await
+        }
+    });
+    running.await.unwrap();
+    (release, work)
+}
+
+/// Another holder, exclusive or shared, takes and releases the claim between
+/// two of the resume's attempts, with artifact work on either side: the
+/// resume never saw it hold the claim, but it held it during the wait and
+/// may have changed the VM, so the refusal is not marked.
+#[tokio::test(start_paused = true)]
+async fn resume_behind_artifact_work_is_not_marked_after_another_holder_came_and_went() {
+    for between in [Holder::CleanupOrReset, Holder::StartupWork] {
+        let case = case("ResumeSandbox");
+        let context = format!("ResumeSandbox with {between:?} between artifact work");
+        let service = service_for_unit_tests().await;
+        let sandbox_id = SandboxId::new().to_string();
+        let first = Holder::ArtifactWork.claim(&service, &sandbox_id);
+        let mut call = Box::pin(case.run(&service, &sandbox_id));
+        assert!(futures_util::poll!(&mut call).is_pending(), "{context}");
+        drop(first);
+        drop(between.claim(&service, &sandbox_id));
+        let second = Holder::ArtifactWork.claim(&service, &sandbox_id);
+        let result = call.await;
+        assert!(
+            !result
+                .as_ref()
+                .is_err_and(pplx_space_common_grpc::is_refused_before_start),
+            "{context}: {result:?}"
+        );
+        assert_refused(result, WORK_WAIT_TIMED_OUT, &context);
+        drop(second);
         assert_unowned(&service, &sandbox_id, &context);
     }
 }
