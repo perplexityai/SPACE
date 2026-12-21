@@ -8,8 +8,8 @@
 //! may use.
 //!
 //! archcheck takes syn 2 with only its `full` and `parsing` features. A
-//! `cargo build --workspace` compiles that syn already, but `cargo arch` and
-//! `run-archcheck.sh`, which build only archcheck's graph, compile a
+//! `cargo build --workspace` compiles that syn already, but `cargo arch`,
+//! which builds only archcheck's graph, compile a
 //! target-side syn and proc-macro2 of their own. proc-macro2's
 //! `span-locations` would also, in a workspace build, build proc-macro2 a
 //! second time and rebuild every proc macro once, so syn reads no line

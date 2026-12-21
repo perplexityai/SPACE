@@ -1229,7 +1229,7 @@ counted too: check `git status` before `--write-baseline`.
 On pull requests and in the merge queue, the Rust clippy job in
 [`bazel-rust-static-ci.yml`](../../../.github/workflows/bazel-rust-static-ci.yml)
 runs archcheck (`//bazel:archcheck_runner`) with the arguments
-[`run-archcheck.sh`](../../../ci/scripts/run-archcheck.sh) passes to `cargo
+[`archcheck_base.sh`](../../../bazel/archcheck_base.sh) passes to `cargo
 arch --base-baseline <file> --renames <file> --base-architecture <file>`. The
 files are the baseline and `ARCHITECTURE.toml` of a base commit, or an empty
 file for one the base lacks, and the renames git detects from that base to
@@ -1246,10 +1246,10 @@ file for one the base lacks, and the renames git detects from that base to
   pull request run already checked reuses that run (see
   [`merge-queue-ci.yml`](../../../.github/workflows/merge-queue-ci.yml)).
 
-To run it locally, as the merge queue does, commit your changes and run `bash
-ci/scripts/run-archcheck.sh "$(git merge-base main HEAD)" ""` from the
-repository root, passing the commit your branch is based on: it takes the
-renames from that commit to `HEAD`, so uncommitted ones are not seen. A base
+To run it locally, commit your changes and run `bash bazel/archcheck_base.sh`
+from the repository root. It compares with `git merge-base HEAD origin/main`
+and takes the renames from that commit to `HEAD`, so uncommitted ones are not
+seen. A base
 that is not an ancestor of `HEAD` skips the base comparisons, with a warning.
 The recipe in [Renamed files](#renamed-files) compares the tip of `main` with
 the working tree instead.

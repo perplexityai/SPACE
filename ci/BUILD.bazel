@@ -1,8 +1,6 @@
 exports_files(
     [
         "Dockerfile.ci",
-        "check-scopes/README.md",
-        "check-scopes/rust.skip",
         "guest-update-required-since",
         "kind-console-paths.txt",
         "kind-direct-known-failures.txt",
@@ -13,10 +11,4 @@ exports_files(
         "space-helm-release-images.json",
     ],
     visibility = ["//visibility:public"],
-)
-
-filegroup(
-    name = "check_scopes",
-    srcs = glob(["check-scopes/**"]),
-    visibility = ["//ci/scripts:__pkg__"],
 )

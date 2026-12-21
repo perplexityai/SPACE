@@ -156,7 +156,6 @@ filegroup(
         "infra/space/kind/scripts/install-prereqs.sh",
         "infra/space/kind/scripts/up.sh",
         "templates/cloud-hypervisor/windows/README.md",
-        "//ci:check-scopes/README.md",
         "//ci:guest-update-required-since",
         "//ci:kind-placement-paths.txt",
         "//ci:kind-pull-paths.txt",
