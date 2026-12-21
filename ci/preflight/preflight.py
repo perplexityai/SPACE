@@ -253,6 +253,35 @@ def exclude_tests(tree: Path, tags: dict, env: dict, bazel: str) -> list:
     return [(tag, len(counts[tag]), tags[tag]) for tag in tags]
 
 
+def usable_cores(cpu_max=Path("/sys/fs/cgroup/cpu.max")) -> int:
+    """Cores this process may use: its CPU affinity, lowered by a cgroup v2 quota if one is set."""
+    cores = len(os.sched_getaffinity(0))
+    quota, period = (cpu_max.read_text().split() + ["", ""])[:2] if cpu_max.exists() else ("max", "")
+    if quota != "max" and quota.isdigit() and period.isdigit() and int(period):
+        cores = min(cores, max(1, -(-int(quota) // int(period))))
+    return cores
+
+
+def test_cpu_reservation(requested, cores: int, home_rc: Path):
+    """The `.bazelrc.user` line for how many cores each test action reserves, and the line to print.
+
+    CI runs each test on its own remote executor. Here every test shares one
+    machine with the other tests and with compile actions, and load-sensitive
+    tests time out or lose races. Reserving cores for each test lowers how
+    many actions run beside it; every test still runs, with CI's attempts.
+    `--test-cpus N` sets it, 0 leaves Bazel's default (1), and a
+    default_test_resources or local_test_jobs in ~/.bazelrc wins."""
+    if requested is None and home_rc.exists() and re.search(r"default_test_resources|local_test_jobs", home_rc.read_text()):
+        return "", f"preflight: test concurrency: as set in {home_rc} (nothing added)"
+    cpus = max(1, cores // 2) if requested is None else min(requested, cores)
+    if cpus == 0:
+        return "", "preflight: test concurrency: Bazel's default, 1 core per test (--test-cpus 0)"
+    return (f"test:ci --default_test_resources=cpu={cpus}\n",
+            f"preflight: test concurrency: each test reserves {cpus} of {cores} cores, so fewer actions run beside it "
+            "(CI gives each test its own executor); every test still runs, with CI's attempts. "
+            "Change it with --test-cpus N, or 0 for Bazel's default.")
+
+
 def make_merge(repo: Path, base: str, head: str) -> str:
     result = subprocess.run(["git", "merge-tree", "--write-tree", base, head], cwd=repo, text=True, capture_output=True)
     if result.returncode != 0:
@@ -322,7 +351,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base", default="origin/main", help="branch or commit the PR targets (default origin/main); an origin/<branch> is fetched first, a commit SHA is used as is")
     parser.add_argument("--head", default="HEAD", help="commit to test (default HEAD); uncommitted changes are not tested, as in CI")
+    parser.add_argument("--test-cpus", type=int, default=None, metavar="N", help="cores each test reserves (default: half the cores, at least 1; 0 for Bazel's default of 1)")
     args = parser.parse_args()
+    if args.test_cpus is not None and args.test_cpus < 0:
+        sys.exit("preflight: --test-cpus must be 0 or more.")
     if not (bazel := find_bazel(os.environ)):
         sys.exit("preflight: CI steps call `bazel`, which is not on PATH.")
     need_tools("git", "jq", "python3")
@@ -374,6 +406,10 @@ def main() -> int:
     (ci_bin / "bazel").symlink_to(tree / "tools/ci/bazel.sh")
     runner_env["BAZEL_REAL"] = bazel
     excluded = exclude_tests(tree, plan["exclude_test_tags"], {**clean_env(allow), **runner_env}, str(ci_bin / "bazel"))
+    cap, cap_note = test_cpu_reservation(args.test_cpus, usable_cores(), Path.home() / ".bazelrc")
+    with (tree / ".bazelrc.user").open("a") as rc:
+        rc.write(cap)
+    print(cap_note)
     failed, ran, envs = None, [], {}
     try:
         for sid, job, step, wenv, jenv in local:

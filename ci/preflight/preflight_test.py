@@ -257,3 +257,37 @@ def test_bazelisk_pointing_at_a_directory_is_ignored(tmp_path, monkeypatch):
     environ = {"BAZELISK": str(tmp_path), "PATH": f"{tmp_path / 'bin'}:/usr/bin"}
     assert preflight.find_bazel(environ) == "/opt/bazel/bazel"
     assert environ["PATH"] == f"{tmp_path / 'bin'}:/usr/bin"
+
+
+def test_tests_reserve_half_the_cores_by_default(tmp_path):
+    line, note = preflight.test_cpu_reservation(None, 8, tmp_path / "none")
+    assert line == "test:ci --default_test_resources=cpu=4\n"
+    assert "each test reserves 4 of 8 cores" in note and "every test still runs" in note
+    assert preflight.test_cpu_reservation(None, 1, tmp_path / "none")[0] == "test:ci --default_test_resources=cpu=1\n"
+
+
+def test_explicit_test_concurrency_settings_win(tmp_path):
+    assert preflight.test_cpu_reservation(2, 8, tmp_path / "none")[0] == "test:ci --default_test_resources=cpu=2\n"
+    assert preflight.test_cpu_reservation(99, 8, tmp_path / "none")[0] == "test:ci --default_test_resources=cpu=8\n"
+    assert preflight.test_cpu_reservation(0, 8, tmp_path / "none")[0] == ""
+    home_rc = tmp_path / ".bazelrc"
+    for setting in ("test --local_test_jobs=6\n", "test --default_test_resources=cpu=2\n"):
+        home_rc.write_text(setting)
+        line, note = preflight.test_cpu_reservation(None, 8, home_rc)
+        assert line == "" and str(home_rc) in note
+    assert preflight.test_cpu_reservation(3, 8, home_rc)[0] == "test:ci --default_test_resources=cpu=3\n"
+
+
+def test_usable_cores_honours_a_cgroup_quota(tmp_path):
+    affinity = len(os.sched_getaffinity(0))
+    cpu_max = tmp_path / "cpu.max"
+    assert preflight.usable_cores(tmp_path / "none") == affinity
+    cpu_max.write_text("max 100000\n")
+    assert preflight.usable_cores(cpu_max) == affinity
+    cpu_max.write_text("150000 100000\n")
+    assert preflight.usable_cores(cpu_max) == min(affinity, 2)
+
+
+@pytest.mark.parametrize("cores,line", [(4, "each test reserves 2 of 4 cores"), (6, "each test reserves 3 of 6 cores"), (8, "each test reserves 4 of 8 cores")])
+def test_reservation_line_for_small_machines(tmp_path, cores, line):
+    assert line in preflight.test_cpu_reservation(None, cores, tmp_path / "none")[1]
