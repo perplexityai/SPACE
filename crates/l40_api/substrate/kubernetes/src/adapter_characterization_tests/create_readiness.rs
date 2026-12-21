@@ -1909,6 +1909,19 @@ async fn kueue_transient_503_delete_retries_same_rv_and_returns_gpu_capacity_una
                 if attempt == 0 {
                     kube_status(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
                 } else {
+                    let gated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "42",
+                    );
+                    reply_writer
+                        .lock()
+                        .unwrap()
+                        .apply_watcher_event(&kube::runtime::watcher::Event::Delete(gated.into()));
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        pod_name.clone(),
+                    ));
                     kube_status(StatusCode::OK, "Success")
                 }
             }
