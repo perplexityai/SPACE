@@ -189,19 +189,33 @@ def check_disk(paths, need_gb: int):
                      "run from a machine whose home disk has room, then rerun.")
 
 
+def find_bazel(environ) -> str:
+    """The Bazel the run and its steps call, or "" when there is none.
+
+    Bazelisk runs the real Bazel with that Bazel's directory put first on
+    PATH and its own path in BAZELISK. Left alone, every `bazel` the run calls
+    would be the outer checkout's Bazel, not the one the merge pins in
+    .bazelversion, so that directory is removed again and bazelisk is used."""
+    bazelisk, entries = environ.get("BAZELISK", ""), environ.get("PATH", "").split(os.pathsep)
+    if bazelisk and os.access(bazelisk, os.X_OK) and Path(entries[0], "bazel").exists():
+        environ["PATH"] = os.pathsep.join(entries[1:])
+        return bazelisk
+    return shutil.which("bazel") or ""
+
+
 def need_tools(*tools):
     for tool in tools:
         if not shutil.which(tool):
             sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
 
 
-def check_tools(tree: Path, allow):
-    need_tools("bazel", "git", "jq", "python3")
+def check_tools(tree: Path, allow, bazel: str):
+    need_tools("git", "jq", "python3")
     want = (tree / ".bazelversion").read_text().strip()
     env = clean_env(allow)
-    got = subprocess.run(["bazel", "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
+    got = subprocess.run([bazel, "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
     if got != [want]:
-        sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `{shutil.which('bazel')} --version` in {tree} "
+        sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `{bazel} --version` in {tree} "
                  f"prints {got}. Put bazelisk first on PATH as `bazel`.")
 
 
@@ -309,7 +323,9 @@ def main() -> int:
     parser.add_argument("--base", default="origin/main", help="branch or commit the PR targets (default origin/main); an origin/<branch> is fetched first, a commit SHA is used as is")
     parser.add_argument("--head", default="HEAD", help="commit to test (default HEAD); uncommitted changes are not tested, as in CI")
     args = parser.parse_args()
-    need_tools("bazel", "git", "jq", "python3")
+    if not (bazel := find_bazel(os.environ)):
+        sys.exit("preflight: CI steps call `bazel`, which is not on PATH.")
+    need_tools("git", "jq", "python3")
     repo = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY") or git("rev-parse", "--show-toplevel"))
     if args.base.startswith("origin/"):
         branch = args.base.removeprefix("origin/")
@@ -338,7 +354,7 @@ def main() -> int:
     allow = plan["runner"]["allow_env"]
     if dropped := sorted(k for k in os.environ if not matches(k, allow) and matches(k, plan["runner"]["notable_env"])):
         print(f"preflight: not passed to CI steps, as on a CI runner (they change what checks do): {', '.join(dropped)}")
-    check_tools(tree, allow)
+    check_tools(tree, allow, bazel)
     local, ci_only, problems = classify(tree, plan)
     problems += check_expressions(local, plan)
     if problems:
@@ -356,7 +372,7 @@ def main() -> int:
     ci_bin = temp / "space-ci-bin"
     ci_bin.mkdir(exist_ok=True)
     (ci_bin / "bazel").symlink_to(tree / "tools/ci/bazel.sh")
-    runner_env["BAZEL_REAL"] = shutil.which("bazel")
+    runner_env["BAZEL_REAL"] = bazel
     excluded = exclude_tests(tree, plan["exclude_test_tags"], {**clean_env(allow), **runner_env}, str(ci_bin / "bazel"))
     failed, ran, envs = None, [], {}
     try:

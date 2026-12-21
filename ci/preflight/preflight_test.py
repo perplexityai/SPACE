@@ -141,7 +141,7 @@ def test_version_check_runs_without_ci_keys(tmp_path, monkeypatch):
 
     monkeypatch.setattr(preflight.subprocess, "run", fake_run)
     monkeypatch.setattr(preflight.shutil, "which", lambda tool: "/usr/bin/" + tool)
-    preflight.check_tools(tmp_path, preflight.load_plan(REPO)["runner"]["allow_env"])
+    preflight.check_tools(tmp_path, preflight.load_plan(REPO)["runner"]["allow_env"], "bazel")
     assert seen and "BB_RO_KEY" not in seen
 
 
@@ -173,11 +173,31 @@ def test_duplicate_entries_and_step_names_fail(fixture_repo):
     assert any("same name" in p for p in found)
 
 
-def test_missing_bazel_fails_cleanly(tmp_path, monkeypatch):
+def test_missing_bazel_fails_cleanly(monkeypatch):
+    monkeypatch.delenv("BAZELISK", raising=False)
     monkeypatch.setattr(preflight.shutil, "which", lambda tool: None if tool == "bazel" else "/usr/bin/" + tool)
+    monkeypatch.setattr(preflight.sys, "argv", ["preflight"])
     with pytest.raises(SystemExit) as stop:
-        preflight.check_tools(tmp_path, set())
-    assert "`bazel`, which is not on PATH" in str(stop.value)
+        preflight.main()
+    assert str(stop.value) == "preflight: CI steps call `bazel`, which is not on PATH."
+
+
+def test_bazelisk_parent_is_used_not_the_bazel_it_started(tmp_path):
+    real, tools = tmp_path / "downloads/bin", tmp_path / "tools"
+    for path in (real / "bazel", tools / "bazelisk"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+        path.chmod(0o755)
+    environ = {"BAZELISK": str(tools / "bazelisk"), "PATH": f"{real}:/usr/bin"}
+    assert preflight.find_bazel(environ) == str(tools / "bazelisk")
+    assert environ["PATH"] == "/usr/bin"
+
+
+def test_without_bazelisk_path_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(preflight.shutil, "which", lambda tool: "/opt/bazel/bazel")
+    environ = {"PATH": f"{tmp_path}:/usr/bin"}
+    assert preflight.find_bazel(environ) == "/opt/bazel/bazel"
+    assert environ["PATH"] == f"{tmp_path}:/usr/bin"
 
 
 def test_uncommitted_and_untracked_files_are_named(monkeypatch):
