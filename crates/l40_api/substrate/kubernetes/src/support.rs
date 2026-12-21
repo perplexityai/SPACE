@@ -1046,6 +1046,13 @@ pub(super) enum CancelCause {
     /// fires for `lifecycle='creating'` rows whose pod is missing past
     /// `CREATE_AGE_THRESHOLD_SECS`.
     NodeMgrUnreachable,
+    /// Caller dropped while Kueue admission-timeout cleanup was in progress or
+    /// awaiting a transient-delete retry. Do not retire pod tracking before a
+    /// pod delete is confirmed; leave the active `creating` execution row as a
+    /// durable cleanup anchor (reaped by `orphaned_sandboxes` when the pod is
+    /// missing/unready, or by `transient_lifecycle_sweeper` once the `creating`
+    /// activation lease ages out if the pod was admitted and stays `Present`).
+    KueueCleanupPreserveTracking,
 }
 
 /// Guard that gives back what a `create_execution` call claimed when the call
@@ -1250,6 +1257,14 @@ impl Drop for CancelGuard {
                 "create_execution cancelled (node-mgr unreachable) — deferring pod cleanup to reconciler"
             );
             crate::metrics::sandbox::api::create_cancel_cleanup_deferred();
+            return;
+        }
+        if matches!(self.cause, CancelCause::KueueCleanupPreserveTracking) {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %pod_name,
+                "create_execution cancelled during Kueue admission-timeout cleanup — preserving active execution for reconciler"
+            );
             return;
         }
 

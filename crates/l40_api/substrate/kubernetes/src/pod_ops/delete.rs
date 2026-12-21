@@ -430,7 +430,7 @@ impl KubernetesSubstrate {
         result
     }
 
-    fn initial_pod_delete_state(
+    pub(crate) fn initial_pod_delete_state(
         &self,
         pod_name: &str,
         expected_pod_uid: Option<&str>,
@@ -675,6 +675,32 @@ impl KubernetesSubstrate {
                 Ok(Public(K8sBlockingDeleteOutcome::ObserveError))
             }
         }
+    }
+
+    /// Observe whether an already-accepted pod DELETE removed `expected_pod_uid`
+    /// (or a replacement UID superseded it) before `deadline`, without issuing a
+    /// second DELETE.
+    pub(crate) async fn confirm_accepted_pod_delete_absent(
+        &self,
+        pod_name: &str,
+        expected_pod_uid: Option<&str>,
+        stale_uid_before_delete: Option<String>,
+        deadline: Instant,
+        initial_state: pod_reflector::InitialPodCacheState,
+    ) -> bool {
+        let mut confirmation_budget = ConfirmationGetBudget::default();
+        matches!(
+            self.confirm_accepted_pod_delete(
+                pod_name,
+                expected_pod_uid,
+                stale_uid_before_delete,
+                ConfirmationDeadline::internal(deadline),
+                initial_state,
+                &mut confirmation_budget,
+            )
+            .await,
+            Ok(outcome) if outcome.into_public() == K8sBlockingDeleteOutcome::Deleted
+        )
     }
 
     /// Delete a terminal pod verified during resolution using its UID as the delete

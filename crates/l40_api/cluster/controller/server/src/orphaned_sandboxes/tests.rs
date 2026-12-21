@@ -2021,6 +2021,46 @@ async fn abandoned_initial_create_is_finalized_instead_of_quarantined() -> TestR
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn abandoned_create_superseded_pod_uid_completes_without_deleting_replacement() -> TestResult
+{
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    let sandbox_id = SandboxId::new();
+    insert_node(&db.pool, node_id).await?;
+    insert_abandoned_create(&db.pool, sandbox_id, node_id).await?;
+
+    let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
+    let recorded_uid = PodUid::parse(format!("{}-uid", sandbox_id.as_uuid().simple()))?;
+    let cleaner = Arc::new(FakePodCleaner::new(
+        K8sBlockingDeleteOutcome::PreconditionFailed,
+    ));
+    let sink = SubstrateActionSink::new_with_pod_cleaner(db.pool.clone(), cleaner.clone());
+    let outcome = sink
+        .classify_orphan(
+            sandbox_id,
+            ClassifyGuard::PodName {
+                name: pod_name.clone(),
+                uid: Some(recorded_uid.clone()),
+                gone: PodGone::Unconfirmed,
+            },
+        )
+        .await?;
+
+    assert_eq!(cleaner.calls(), vec![pod_name]);
+    assert_eq!(cleaner.expected_uids(), vec![Some(recorded_uid)]);
+    assert_eq!(
+        outcome,
+        ClassifyOutcome::Deleted {
+            from_lifecycle: SandboxLifecycle::Creating,
+            reason: OrphanDeleteReason::AbandonedCreate,
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn advisory_plan_does_not_wait_for_sandbox_row_lock() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());

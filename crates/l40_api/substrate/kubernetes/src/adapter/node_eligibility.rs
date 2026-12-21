@@ -182,6 +182,16 @@ impl KubernetesSubstrate {
         sandbox_uuid: SandboxId,
         pod_name: &str,
     ) -> Option<NodeId> {
+        self.preservable_create_node_with_pod(sandbox_uuid, pod_name, None)
+            .await
+    }
+
+    pub(crate) async fn preservable_create_node_with_pod(
+        &self,
+        sandbox_uuid: SandboxId,
+        pod_name: &str,
+        observed_pod: Option<Arc<SandboxPodView>>,
+    ) -> Option<NodeId> {
         let row = self
             .store
             .active_execution_status(sandbox_uuid)
@@ -194,27 +204,18 @@ impl KubernetesSubstrate {
         {
             return None;
         }
-        let pod = match self.lookup_sandbox_pod(pod_name) {
-            // Trust the cached pod only when it shows a node assignment and a
-            // published IP. The reflector can observe the scheduling update
-            // (`nodeName`) before the later `podIP`, and a published IP the
-            // cache has not seen supersedes the row's node-reported one; fall
-            // through to the authoritative GET in that window.
-            Some(pod)
-                if assigned_pod_node_name(&pod).is_some()
-                    && assigned_pod_ip(&pod).ok().flatten().is_some()
-                    && row
-                        .pod_uid
-                        .as_ref()
-                        .is_none_or(|u| Some(u.as_str()) == pod.uid()) =>
-            {
-                pod
-            }
-            _ => fetch_sandbox_pod_uncached(&self.k8s, pod_name)
-                .await
-                .ok()
-                .flatten()?,
-        };
+        let pod = resolve_preservable_pod(
+            observed_pod,
+            self.lookup_sandbox_pod(pod_name),
+            row.pod_uid.as_ref(),
+            || async {
+                fetch_sandbox_pod_uncached(&self.k8s, pod_name)
+                    .await
+                    .ok()
+                    .flatten()
+            },
+        )
+        .await?;
         assigned_pod_node_name(&pod)?;
         if pod.is_deleting() || terminal_pod_phase(&pod).is_some() {
             return None;
@@ -296,3 +297,44 @@ impl KubernetesSubstrate {
         Ok(SocketAddr::new(ip, port).to_string())
     }
 }
+
+async fn resolve_preservable_pod<F, Fut>(
+    observed_pod: Option<Arc<SandboxPodView>>,
+    cached_pod: Option<Arc<SandboxPodView>>,
+    row_pod_uid: Option<&PodUid>,
+    fetch_uncached: F,
+) -> Option<Arc<SandboxPodView>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Arc<SandboxPodView>>>,
+{
+    if let Some(pod) = observed_pod
+        && row_pod_uid.is_none_or(|u| Some(u.as_str()) == pod.uid())
+    {
+        if let Some(cached) = cached_pod
+            && cached.uid() == pod.uid()
+            && (cached.is_deleting() || terminal_pod_phase(&cached).is_some())
+        {
+            return Some(cached);
+        }
+        return Some(pod);
+    }
+    match cached_pod {
+        // Trust the cached pod only when it shows a node assignment and a
+        // published IP. The reflector can observe the scheduling update
+        // (`nodeName`) before the later `podIP`, and a published IP the
+        // cache has not seen supersedes the row's node-reported one; fall
+        // through to the authoritative GET in that window.
+        Some(pod)
+            if assigned_pod_node_name(&pod).is_some()
+                && assigned_pod_ip(&pod).ok().flatten().is_some()
+                && row_pod_uid.is_none_or(|u| Some(u.as_str()) == pod.uid()) =>
+        {
+            Some(pod)
+        }
+        _ => fetch_uncached().await,
+    }
+}
+
+#[cfg(test)]
+mod tests;
