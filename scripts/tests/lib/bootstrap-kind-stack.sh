@@ -1450,10 +1450,14 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
         # to read, or it verifies one config and builds another.
         kind_prepare_host_mounts "$kind_stack_config"
         bootstrap_kind_stack__raise_host_limits
-        # The SPACE Kind node image the config names for sandbox workers and
-        # builders: local, else GHCR, else a local build. Tested like the
-        # create below, so the rendered config never leaks.
-        if ! bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure >/dev/null; then
+        # Bazel loads both node images into Docker. Never substitute a pull
+        # or a local rebuild when the declared images are missing.
+        if [[ "${SPACE_KIND_PREBUILT_NODES:-}" == 1 ]]; then
+            if ! docker image inspect "${SPACE_KIND_NODE_IMAGE:?}" "${SPACE_KIND_BASE_NODE_IMAGE:?}" >/dev/null; then
+                rm -f "$kind_stack_config"
+                return 1
+            fi
+        elif ! bash "$REPO_ROOT/infra/space/kind/scripts/kind-node-image.sh" ensure >/dev/null; then
             rm -f "$kind_stack_config"
             return 1
         fi

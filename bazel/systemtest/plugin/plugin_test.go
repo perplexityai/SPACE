@@ -36,7 +36,6 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	wantSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
 		{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"},
 		{"bash", "infra/space/kind/scripts/up.sh"},
 	}
@@ -59,7 +58,6 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("buildProvisionPlan(TelemetryMode=off) failed: %v", err)
 	}
 	wantOffSteps := [][]string{
-		{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"},
 		{"bash", "infra/space/kind/scripts/prepare-cluster.sh"},
 		{"bash", "infra/space/kind/scripts/up.sh"},
 	}
@@ -94,6 +92,9 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	wantEnv := map[string]string{
+		"SPACE_KIND_NODE_IMAGE":              "space-kind-node:bazel",
+		"SPACE_KIND_PREBUILT_NODES":          "1",
+		"SPACE_KIND_BASE_NODE_IMAGE":         "space-kind-base:v1.34.0",
 		"SPACE_KIND_CLUSTER":                 "space-local",
 		"SPACE_KIND_SUBSTRATE":               "direct",
 		"SPACE_KIND_RUST_BUILD":              "release",
@@ -521,9 +522,6 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		t.Fatalf("expected private kubeconfig dir %s to be cleaned up on pre-cluster failure", observedKubeconfigDir)
 	}
 
-	if isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/kind-node-image.sh", "ensure"}) {
-		t.Fatal("kind-node-image.sh ensure must not be treated as a cluster-creating step")
-	}
 	if !isClusterCreatingStep([]string{"bash", "infra/space/kind/scripts/prepare-cluster.sh", "--observability"}) {
 		t.Fatal("prepare-cluster.sh must be treated as a cluster-creating step")
 	}
