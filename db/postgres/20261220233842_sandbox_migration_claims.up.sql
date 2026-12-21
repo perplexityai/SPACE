@@ -21,7 +21,10 @@ SET LOCAL statement_timeout = '5s';
 -- deleting a sandbox row cannot silently cascade away an active claim. Once a
 -- claim settles, active_sandbox_id becomes NULL so ordinary sandbox deletion
 -- and tombstone retention proceed without touching settled claim history, and
--- settled rows can be pruned independently by settled_at.
+-- settled rows can be pruned independently by settled_at (retaining the latest
+-- settled row per live sandbox so pplx-space-sandbox-store's
+-- MAX(claim_generation) + 1 allocation stays monotonic without adding a
+-- counter column to sandboxes).
 --
 -- source_node_id, source_execution_id, bound_snapshot_id,
 -- bound_local_artifact_id, destination_node_id, and destination_execution_id
@@ -184,7 +187,7 @@ COMMENT ON TABLE sandbox_migration_claims IS
 COMMENT ON COLUMN sandbox_migration_claims.claim_nonce IS
     'Globally unique claim token identifying one migration claim attempt.';
 COMMENT ON COLUMN sandbox_migration_claims.claim_generation IS
-    'Monotonically increasing per-sandbox fencing generation (> 0); unique with sandbox_id so stale generations cannot collide or replay.';
+    'Per-sandbox fencing generation (> 0) allocated monotonically by pplx-space-sandbox-store; UNIQUE (sandbox_id, claim_generation) prevents collision or replay across retained rows while pruning retains the latest row per live sandbox.';
 COMMENT ON COLUMN sandbox_migration_claims.active_sandbox_id IS
     'Equals sandbox_id while status is claimed, suspending, or artifact_bound, and NULL once completed or cancelled; unique and ON DELETE RESTRICT to sandboxes(id) so at most one active claim exists per sandbox and active claims cannot be cascaded away.';
 COMMENT ON COLUMN sandbox_migration_claims.status IS

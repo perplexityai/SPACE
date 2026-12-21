@@ -165,9 +165,17 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             ],
         )
 
-        # No partial indexes anywhere on the table.
+        # Plain B-tree indexes only (no partial indexes anywhere on the table)
+        # with exact ordered key columns for every access path.
         indexes = self.conn.execute(
-            "SELECT c.relname, am.amname, i.indpred IS NOT NULL"
+            "SELECT"
+            "  c.relname,"
+            "  am.amname,"
+            "  i.indpred IS NOT NULL,"
+            "  (SELECT array_agg(a.attname ORDER BY k.ord)"
+            "   FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)"
+            "   JOIN pg_attribute a"
+            "     ON a.attrelid = i.indrelid AND a.attnum = k.attnum)"
             " FROM pg_index i"
             " JOIN pg_class c ON c.oid = i.indexrelid"
             " JOIN pg_am am ON am.oid = c.relam"
@@ -178,13 +186,38 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         self.assertEqual(
             indexes,
             [
-                (f"{TABLE}_active_sandbox_id_key", "btree", False),
-                (f"{TABLE}_campaign_wave_status_idx", "btree", False),
-                (f"{TABLE}_pkey", "btree", False),
-                (f"{TABLE}_sandbox_generation_key", "btree", False),
-                (f"{TABLE}_settled_at_idx", "btree", False),
-                (f"{TABLE}_source_node_status_idx", "btree", False),
-                (f"{TABLE}_status_claimed_idx", "btree", False),
+                (
+                    f"{TABLE}_active_sandbox_id_key",
+                    "btree",
+                    False,
+                    ["active_sandbox_id"],
+                ),
+                (
+                    f"{TABLE}_campaign_wave_status_idx",
+                    "btree",
+                    False,
+                    ["campaign_id", "wave_id", "status"],
+                ),
+                (f"{TABLE}_pkey", "btree", False, ["claim_nonce"]),
+                (
+                    f"{TABLE}_sandbox_generation_key",
+                    "btree",
+                    False,
+                    ["sandbox_id", "claim_generation"],
+                ),
+                (f"{TABLE}_settled_at_idx", "btree", False, ["settled_at"]),
+                (
+                    f"{TABLE}_source_node_status_idx",
+                    "btree",
+                    False,
+                    ["source_node_id", "status"],
+                ),
+                (
+                    f"{TABLE}_status_claimed_idx",
+                    "btree",
+                    False,
+                    ["status", "claimed_at"],
+                ),
             ],
         )
 
