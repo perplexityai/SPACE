@@ -30,12 +30,14 @@ END;
 $$;
 
 -- DROP TABLE removes the foreign key's internal triggers on sandboxes under
--- ACCESS EXCLUSIVE. Acquire ACCESS EXCLUSIVE on sandboxes before
--- sandbox_migration_claims so concurrent DELETE FROM sandboxes checking the
--- ON DELETE RESTRICT foreign key cannot deadlock on lock order. Re-check under
--- READ COMMITTED after locking so an active claim committed while waiting on
--- the lock is still refused.
-LOCK TABLE sandboxes, sandbox_migration_claims IN ACCESS EXCLUSIVE MODE;
+-- ACCESS EXCLUSIVE, and ALTER TABLE snapshots DROP COLUMN requires ACCESS
+-- EXCLUSIVE on snapshots. Lock in FK-safe order (sandboxes -> snapshots ->
+-- sandbox_migration_claims) so concurrent transactions touching sandboxes and
+-- snapshots or deleting sandboxes cannot deadlock on lock order. Re-check
+-- under READ COMMITTED after locking so an active claim committed while
+-- waiting on the lock is still refused before dropping either the table or
+-- snapshots.migration_claim_nonce.
+LOCK TABLE sandboxes, snapshots, sandbox_migration_claims IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 DECLARE
@@ -60,3 +62,6 @@ END;
 $$;
 
 DROP TABLE sandbox_migration_claims;
+
+ALTER TABLE snapshots
+    DROP COLUMN migration_claim_nonce;

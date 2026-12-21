@@ -27,6 +27,7 @@ TABLE = "sandbox_migration_claims"
 LOCAL_ORG = uuid.UUID("00000000-0000-0000-0000-000000000001")
 SEED_USER = uuid.UUID(int=0x10)
 CLAIMED_AT = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+SUSPEND_CLAIMED_AT = CLAIMED_AT + timedelta(seconds=5)
 BOUND_AT = CLAIMED_AT + timedelta(seconds=15)
 SETTLED_AT = CLAIMED_AT + timedelta(seconds=45)
 
@@ -45,6 +46,7 @@ def claim(sandbox_id: uuid.UUID, **overrides: object) -> dict[str, object]:
         "source_execution_id": uuid.uuid4(),
         "source_execution_generation": 3,
         "source_lifecycle": "started",
+        "source_suspend_claimed_at": None,
         "bound_snapshot_id": None,
         "bound_local_artifact_id": None,
         "artifact_bound_at": None,
@@ -94,7 +96,15 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             "  FROM pg_constraint WHERE confrelid = 'sandboxes'::regclass),"
             " (SELECT jsonb_agg(column_name ORDER BY ordinal_position)"
             "  FROM information_schema.columns"
-            "  WHERE table_schema = 'public' AND table_name = 'sandboxes')",
+            "  WHERE table_schema = 'public' AND table_name = 'sandboxes'),"
+            " (SELECT jsonb_agg(column_name ORDER BY ordinal_position)"
+            "  FROM information_schema.columns"
+            "  WHERE table_schema = 'public' AND table_name = 'snapshots'),"
+            " (SELECT jsonb_object_agg(conname, pg_get_constraintdef(oid))"
+            "  FROM pg_constraint WHERE conrelid = 'snapshots'::regclass),"
+            " (SELECT jsonb_object_agg(c.relname, pg_get_indexdef(i.indexrelid))"
+            "  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid"
+            "  WHERE i.indrelid = 'snapshots'::regclass)",
             (TABLE, TABLE, TABLE, TABLE),
         ).fetchone()
 
@@ -140,6 +150,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                 ("source_execution_id", "uuid", "NO"),
                 ("source_execution_generation", "bigint", "NO"),
                 ("source_lifecycle", "text", "NO"),
+                ("source_suspend_claimed_at", "timestamp with time zone", "YES"),
                 ("bound_snapshot_id", "uuid", "YES"),
                 ("bound_local_artifact_id", "uuid", "YES"),
                 ("artifact_bound_at", "timestamp with time zone", "YES"),
@@ -177,9 +188,55 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             ],
         )
 
-        # sandboxes columns (including v1 evacuation_restore_target) are unchanged.
+        # sandboxes columns (including v1 evacuation_restore_target) are unchanged,
+        # snapshots gains only nullable migration_claim_nonce (no FK, no index).
         _, *after = self.catalog()
-        self.assertEqual(after[-1], self.before[-1])
+        self.assertEqual(after[4], self.before[4])  # sandboxes columns
+        self.assertEqual(
+            after[5], [*self.before[5], "migration_claim_nonce"]
+        )  # snapshots columns
+        self.assertEqual(after[6], self.before[6])  # snapshots constraints unchanged
+        self.assertEqual(after[7], self.before[7])  # snapshots indexes unchanged
+
+        snap_col = self.conn.execute(
+            "SELECT data_type, is_nullable, column_default"
+            " FROM information_schema.columns"
+            " WHERE table_schema = 'public'"
+            "   AND table_name = 'snapshots'"
+            "   AND column_name = 'migration_claim_nonce'"
+        ).fetchone()
+        self.assertEqual(snap_col, ("uuid", "YES", None))
+
+        # Ordinary snapshot inserts leave migration_claim_nonce NULL; migration
+        # captures can stamp a claim_nonce UUID.
+        ordinary_snap = uuid.uuid4()
+        self.conn.execute(
+            "INSERT INTO snapshots (id, sandbox_id, org_id, type, state)"
+            " VALUES (%s, %s, %s, 'full', 'ready')",
+            (ordinary_snap, self.sandbox, LOCAL_ORG),
+        )
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT migration_claim_nonce FROM snapshots WHERE id = %s",
+                (ordinary_snap,),
+            ).fetchone()[0]
+        )
+        migration_snap = uuid.uuid4()
+        stamped_nonce = uuid.uuid4()
+        self.conn.execute(
+            "INSERT INTO snapshots"
+            " (id, sandbox_id, org_id, type, state, migration_claim_nonce)"
+            " VALUES (%s, %s, %s, 'full', 'ready', %s)",
+            (migration_snap, self.sandbox, LOCAL_ORG, stamped_nonce),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT migration_claim_nonce FROM snapshots WHERE id = %s",
+                (migration_snap,),
+            ).fetchone()[0],
+            stamped_nonce,
+        )
+
         self.conn.execute(
             "UPDATE sandboxes SET evacuation_restore_target = 'started' WHERE id = %s",
             (self.sandbox,),
@@ -209,6 +266,20 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(initial_updated, seeded_updated_at)
 
+        # Claim migration-owned source suspension -> suspending.
+        self.conn.execute(
+            f"UPDATE {TABLE}"
+            " SET status = 'suspending',"
+            "     source_suspend_claimed_at = %s"
+            " WHERE claim_nonce = %s",
+            (SUSPEND_CLAIMED_AT, no_cohort["claim_nonce"]),
+        )
+        after_suspend_claim_updated = self.conn.execute(
+            f"SELECT updated_at FROM {TABLE} WHERE claim_nonce = %s",
+            (no_cohort["claim_nonce"],),
+        ).fetchone()[0]
+        self.assertGreater(after_suspend_claim_updated, initial_updated)
+
         # Bind exact durable artifact -> artifact_bound.
         snap_id = uuid.uuid4()
         art_id = uuid.uuid4()
@@ -225,7 +296,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             f"SELECT updated_at FROM {TABLE} WHERE claim_nonce = %s",
             (no_cohort["claim_nonce"],),
         ).fetchone()[0]
-        self.assertGreater(after_bind_updated, initial_updated)
+        self.assertGreaterEqual(after_bind_updated, after_suspend_claim_updated)
 
         # Explicit completion clears active_sandbox_id, records non-source
         # destination + fallback outcome, and sets settled_at. With no
@@ -252,6 +323,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                     claim_generation=gen,
                     status="completed",
                     active_sandbox_id=None,
+                    source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
                     bound_snapshot_id=uuid.uuid4(),
                     bound_local_artifact_id=uuid.uuid4(),
                     artifact_bound_at=BOUND_AT,
@@ -262,10 +334,10 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                 ),
             )
 
-        # Safe cancellation before artifact bind (all bound_* remain NULL) on gen 4,
-        # reusing the same source execution identity after a pre-drain cancel.
+        # Safe cancellation from 'claimed' (before suspend claim, all suspend/bound
+        # columns remain NULL) on gen 4, reusing the same source execution identity.
         src_exec_id = uuid.uuid4()
-        pre_bind_cancel = claim(
+        pre_suspend_cancel = claim(
             self.sandbox,
             claim_generation=4,
             source_execution_id=src_exec_id,
@@ -274,27 +346,43 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             active_sandbox_id=None,
             settled_at=SETTLED_AT,
         )
-        insert_claim(self.conn, pre_bind_cancel)
+        insert_claim(self.conn, pre_suspend_cancel)
 
-        # Re-enrolling the same still-running execution at generation 5 succeeds.
-        re_enrolled = claim(
+        # Safe cancellation from 'suspending' (source_suspend_claimed_at set,
+        # bound_* remain NULL) on gen 5.
+        suspending_cancel = claim(
             self.sandbox,
             claim_generation=5,
             source_execution_id=src_exec_id,
             source_execution_generation=4,
             status="cancelled",
             active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+            settled_at=SETTLED_AT,
+        )
+        insert_claim(self.conn, suspending_cancel)
+
+        # Re-enrolling and cancelling after artifact_bound (both suspend claim
+        # and bound_* set) on gen 6 succeeds.
+        post_bind_cancel = claim(
+            self.sandbox,
+            claim_generation=6,
+            source_execution_id=src_exec_id,
+            source_execution_generation=4,
+            status="cancelled",
+            active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
             settled_at=SETTLED_AT,
         )
-        insert_claim(self.conn, re_enrolled)
+        insert_claim(self.conn, post_bind_cancel)
 
         count = self.conn.execute(
             f"SELECT COUNT(*) FROM {TABLE} WHERE sandbox_id = %s", (self.sandbox,)
         ).fetchone()[0]
-        self.assertEqual(count, 5)
+        self.assertEqual(count, 6)
 
     def test_uniqueness_idempotency_and_generation_fencing(self) -> None:
         first = claim(self.sandbox, claim_generation=1)
@@ -408,8 +496,27 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         )
         self.assert_refused(
             f"{TABLE}_active_slot_check",
+            status="suspending",
+            active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_active_slot_check",
+            status="suspending",
+            active_sandbox_id=other,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_active_slot_check",
+            status="suspending",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+            settled_at=SETTLED_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_active_slot_check",
             status="artifact_bound",
             active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
@@ -418,6 +525,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             f"{TABLE}_active_slot_check",
             status="completed",
             active_sandbox_id=self.sandbox,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
@@ -430,6 +538,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             f"{TABLE}_active_slot_check",
             status="completed",
             active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
@@ -463,10 +572,29 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
                 f"{TABLE}_source_lifecycle_check", source_lifecycle=bad_lc
             )
 
-        # Artifact binding triple and status alignment.
+        # Suspend-claim timestamp, artifact binding triple, and status alignment.
         self.assert_refused(
             f"{TABLE}_artifact_binding_check",
             status="claimed",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_artifact_binding_check",
+            status="claimed",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+            bound_snapshot_id=uuid.uuid4(),
+            bound_local_artifact_id=uuid.uuid4(),
+            artifact_bound_at=BOUND_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_artifact_binding_check",
+            status="suspending",
+            source_suspend_claimed_at=None,
+        )
+        self.assert_refused(
+            f"{TABLE}_artifact_binding_check",
+            status="suspending",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
@@ -474,6 +602,15 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         self.assert_refused(
             f"{TABLE}_artifact_binding_check",
             status="artifact_bound",
+            source_suspend_claimed_at=None,
+            bound_snapshot_id=uuid.uuid4(),
+            bound_local_artifact_id=uuid.uuid4(),
+            artifact_bound_at=BOUND_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_artifact_binding_check",
+            status="artifact_bound",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=None,
             bound_local_artifact_id=None,
             artifact_bound_at=None,
@@ -481,6 +618,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         self.assert_refused(
             f"{TABLE}_artifact_binding_check",
             status="artifact_bound",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=None,
             artifact_bound_at=BOUND_AT,
@@ -489,6 +627,20 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             f"{TABLE}_artifact_binding_check",
             status="completed",
             active_sandbox_id=None,
+            source_suspend_claimed_at=None,
+            bound_snapshot_id=uuid.uuid4(),
+            bound_local_artifact_id=uuid.uuid4(),
+            artifact_bound_at=BOUND_AT,
+            destination_node_id=uuid.uuid4(),
+            destination_execution_id=uuid.uuid4(),
+            used_fallback=False,
+            settled_at=SETTLED_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_artifact_binding_check",
+            status="completed",
+            active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=None,
             bound_local_artifact_id=None,
             artifact_bound_at=None,
@@ -501,6 +653,17 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             f"{TABLE}_artifact_binding_check",
             status="cancelled",
             active_sandbox_id=None,
+            source_suspend_claimed_at=None,
+            bound_snapshot_id=uuid.uuid4(),
+            bound_local_artifact_id=uuid.uuid4(),
+            artifact_bound_at=BOUND_AT,
+            settled_at=SETTLED_AT,
+        )
+        self.assert_refused(
+            f"{TABLE}_artifact_binding_check",
+            status="cancelled",
+            active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=None,
             artifact_bound_at=None,
@@ -536,7 +699,23 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             {"status": "claimed", "destination_execution_id": uuid.uuid4()},
             {"status": "claimed", "used_fallback": False},
             {
+                "status": "suspending",
+                "source_suspend_claimed_at": SUSPEND_CLAIMED_AT,
+                "destination_node_id": uuid.uuid4(),
+            },
+            {
+                "status": "suspending",
+                "source_suspend_claimed_at": SUSPEND_CLAIMED_AT,
+                "destination_execution_id": uuid.uuid4(),
+            },
+            {
+                "status": "suspending",
+                "source_suspend_claimed_at": SUSPEND_CLAIMED_AT,
+                "used_fallback": False,
+            },
+            {
                 "status": "artifact_bound",
+                "source_suspend_claimed_at": SUSPEND_CLAIMED_AT,
                 "bound_snapshot_id": uuid.uuid4(),
                 "bound_local_artifact_id": uuid.uuid4(),
                 "artifact_bound_at": BOUND_AT,
@@ -562,6 +741,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             "active_sandbox_id": None,
             "source_node_id": src_node,
             "source_execution_id": src_exec,
+            "source_suspend_claimed_at": SUSPEND_CLAIMED_AT,
             "bound_snapshot_id": uuid.uuid4(),
             "bound_local_artifact_id": uuid.uuid4(),
             "artifact_bound_at": BOUND_AT,
@@ -588,10 +768,16 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         # Monotonic timestamps.
         self.assert_refused(
             f"{TABLE}_timestamps_check",
+            status="suspending",
+            source_suspend_claimed_at=CLAIMED_AT - timedelta(seconds=1),
+        )
+        self.assert_refused(
+            f"{TABLE}_timestamps_check",
             status="artifact_bound",
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
-            artifact_bound_at=CLAIMED_AT - timedelta(seconds=1),
+            artifact_bound_at=SUSPEND_CLAIMED_AT - timedelta(seconds=1),
         )
         self.assert_refused(
             f"{TABLE}_timestamps_check",
@@ -601,8 +787,16 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         )
         self.assert_refused(
             f"{TABLE}_timestamps_check",
+            status="cancelled",
+            active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+            settled_at=SUSPEND_CLAIMED_AT - timedelta(seconds=1),
+        )
+        self.assert_refused(
+            f"{TABLE}_timestamps_check",
             status="completed",
             active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=uuid.uuid4(),
             bound_local_artifact_id=uuid.uuid4(),
             artifact_bound_at=BOUND_AT,
@@ -635,6 +829,20 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
             (active["claim_nonce"],),
         ).fetchone()
         self.assertEqual(still_active, ("claimed", self.sandbox))
+
+        # Transition to suspending; sandbox delete is still refused while suspending.
+        self.conn.execute(
+            f"UPDATE {TABLE}"
+            " SET status = 'suspending',"
+            "     source_suspend_claimed_at = %s"
+            " WHERE claim_nonce = %s",
+            (SUSPEND_CLAIMED_AT, active["claim_nonce"]),
+        )
+        with (
+            self.conn.transaction(force_rollback=True),
+            self.assertRaises(errors.ForeignKeyViolation),
+        ):
+            self.conn.execute("DELETE FROM sandboxes WHERE id = %s", (self.sandbox,))
 
         # Bind artifact; sandbox delete is still refused while artifact_bound.
         self.conn.execute(
@@ -680,9 +888,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         self.assertEqual(deleted, [(active["claim_nonce"],)])
 
         # Active claim on another sandbox is untouched by settled-history pruning.
-        remaining = self.conn.execute(
-            f"SELECT claim_nonce FROM {TABLE}"
-        ).fetchall()
+        remaining = self.conn.execute(f"SELECT claim_nonce FROM {TABLE}").fetchall()
         self.assertEqual(remaining, [(other_active["claim_nonce"],)])
 
     def test_source_node_execution_and_snapshot_cleanup_neither_cascades_nor_blocks(
@@ -702,20 +908,24 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         )
         snap_id = uuid.uuid4()
         art_id = uuid.uuid4()
+        claim_nonce = uuid.uuid4()
         self.conn.execute(
             "INSERT INTO snapshots"
             " (id, sandbox_id, org_id, type, state, source_node_id,"
-            "  local_artifact_id, artifact_kind, artifact_origin, generation)"
-            " VALUES (%s, %s, %s, 'full', 'ready', %s, %s, 'full', 'suspend', 3)",
-            (snap_id, self.sandbox, LOCAL_ORG, node_id, art_id),
+            "  local_artifact_id, artifact_kind, artifact_origin, generation,"
+            "  migration_claim_nonce)"
+            " VALUES (%s, %s, %s, 'full', 'ready', %s, %s, 'full', 'suspend', 3, %s)",
+            (snap_id, self.sandbox, LOCAL_ORG, node_id, art_id, claim_nonce),
         )
 
         row = claim(
             self.sandbox,
+            claim_nonce=claim_nonce,
             status="artifact_bound",
             source_node_id=node_id,
             source_execution_id=exec_id,
             source_execution_generation=3,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
             bound_snapshot_id=snap_id,
             bound_local_artifact_id=art_id,
             artifact_bound_at=BOUND_AT,
@@ -725,7 +935,9 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         # Retiring/deleting the source node, execution, and snapshot neither
         # blocks cleanup nor cascades away the active migration claim.
         self.conn.execute("DELETE FROM snapshots WHERE id = %s", (snap_id,))
-        self.conn.execute("DELETE FROM sandbox_k8s_executions WHERE id = %s", (exec_id,))
+        self.conn.execute(
+            "DELETE FROM sandbox_k8s_executions WHERE id = %s", (exec_id,)
+        )
         self.conn.execute("DELETE FROM nodes WHERE id = %s", (node_id,))
 
         surviving = self.conn.execute(
@@ -772,7 +984,7 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         self.assertEqual(completed, ("completed", dst_node_id, dst_exec_id, False))
 
     def test_down_refuses_active_claims_including_concurrent_race(self) -> None:
-        # Active 'claimed' row blocks rollback.
+        # Active 'claimed' row blocks rollback and preserves snapshots.migration_claim_nonce.
         row = claim(self.sandbox, claim_generation=1)
         insert_claim(self.conn, row)
         with self.assertRaises(errors.ObjectInUse):
@@ -780,6 +992,25 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         self.assertIsNotNone(
             self.conn.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0]
         )
+        self.assertIsNotNone(
+            self.conn.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_schema = 'public'"
+                "   AND table_name = 'snapshots'"
+                "   AND column_name = 'migration_claim_nonce'"
+            ).fetchone()
+        )
+
+        # Active 'suspending' row also blocks rollback.
+        self.conn.execute(
+            f"UPDATE {TABLE}"
+            " SET status = 'suspending',"
+            "     source_suspend_claimed_at = %s"
+            " WHERE claim_nonce = %s",
+            (SUSPEND_CLAIMED_AT, row["claim_nonce"]),
+        )
+        with self.assertRaises(errors.ObjectInUse):
+            apply_migrations(self.url, [DOWN])
 
         # Active 'artifact_bound' row also blocks rollback.
         self.conn.execute(
@@ -842,21 +1073,33 @@ class SandboxMigrationClaimsTest(unittest.TestCase):
         )
 
     def test_down_succeeds_when_empty_or_settled_and_restores_catalog(self) -> None:
-        # Insert both settled outcomes (completed and cancelled).
-        insert_claim(
-            self.conn,
-            claim(
+        # Insert settled outcomes (completed and cancelled) plus a snapshot row
+        # with migration_claim_nonce stamped so rollback exercises dropping the
+        # populated column alongside the table.
+        completed_claim = claim(
+            self.sandbox,
+            claim_generation=1,
+            status="completed",
+            active_sandbox_id=None,
+            source_suspend_claimed_at=SUSPEND_CLAIMED_AT,
+            bound_snapshot_id=uuid.uuid4(),
+            bound_local_artifact_id=uuid.uuid4(),
+            artifact_bound_at=BOUND_AT,
+            destination_node_id=uuid.uuid4(),
+            destination_execution_id=uuid.uuid4(),
+            used_fallback=False,
+            settled_at=SETTLED_AT,
+        )
+        insert_claim(self.conn, completed_claim)
+        self.conn.execute(
+            "INSERT INTO snapshots"
+            " (id, sandbox_id, org_id, type, state, migration_claim_nonce)"
+            " VALUES (%s, %s, %s, 'full', 'ready', %s)",
+            (
+                completed_claim["bound_snapshot_id"],
                 self.sandbox,
-                claim_generation=1,
-                status="completed",
-                active_sandbox_id=None,
-                bound_snapshot_id=uuid.uuid4(),
-                bound_local_artifact_id=uuid.uuid4(),
-                artifact_bound_at=BOUND_AT,
-                destination_node_id=uuid.uuid4(),
-                destination_execution_id=uuid.uuid4(),
-                used_fallback=False,
-                settled_at=SETTLED_AT,
+                LOCAL_ORG,
+                completed_claim["claim_nonce"],
             ),
         )
         insert_claim(

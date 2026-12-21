@@ -5,14 +5,16 @@ SET LOCAL statement_timeout = '5s';
 -- before suspension during a worker rollout. pplx-space-sandbox-store owns
 -- this table.
 --
--- Additive: no existing table or v1 evacuation marker changes, and no release
--- writes this table yet.
+-- Additive: creates sandbox_migration_claims and adds one nullable catalog-only
+-- provenance column (snapshots.migration_claim_nonce, no default, no rewrite).
+-- No sandboxes column or v1 evacuation marker changes, and no release writes
+-- this table or stamps snapshots.migration_claim_nonce yet.
 --
 -- Exclusivity without partial indexes (partial indexes are banned repo-wide):
--- active_sandbox_id holds sandbox_id while a claim is active ('claimed' or
--- 'artifact_bound') and NULL once it settles ('completed' or 'cancelled').
--- UNIQUE (active_sandbox_id) admits at most one active claim per sandbox while
--- allowing unlimited settled history rows for the same sandbox.
+-- active_sandbox_id holds sandbox_id while a claim is active ('claimed',
+-- 'suspending', or 'artifact_bound') and NULL once it settles ('completed' or
+-- 'cancelled'). UNIQUE (active_sandbox_id) admits at most one active claim per
+-- sandbox while allowing unlimited settled history rows for the same sandbox.
 --
 -- Non-cascading active-claim protection: active_sandbox_id references
 -- sandboxes(id) with ON DELETE RESTRICT rather than ON DELETE CASCADE, so
@@ -43,6 +45,7 @@ CREATE TABLE sandbox_migration_claims (
     source_execution_id UUID NOT NULL,
     source_execution_generation BIGINT NOT NULL,
     source_lifecycle TEXT NOT NULL,
+    source_suspend_claimed_at TIMESTAMPTZ,
     bound_snapshot_id UUID,
     bound_local_artifact_id UUID,
     artifact_bound_at TIMESTAMPTZ,
@@ -65,11 +68,11 @@ CREATE TABLE sandbox_migration_claims (
         claim_generation > 0
     ),
     CONSTRAINT sandbox_migration_claims_status_check CHECK (
-        status IN ('claimed', 'artifact_bound', 'completed', 'cancelled')
+        status IN ('claimed', 'suspending', 'artifact_bound', 'completed', 'cancelled')
     ),
     CONSTRAINT sandbox_migration_claims_active_slot_check CHECK (
         CASE
-            WHEN status IN ('claimed', 'artifact_bound')
+            WHEN status IN ('claimed', 'suspending', 'artifact_bound')
                 THEN active_sandbox_id IS NOT DISTINCT FROM sandbox_id
                     AND settled_at IS NULL
             ELSE active_sandbox_id IS NULL
@@ -98,10 +101,16 @@ CREATE TABLE sandbox_migration_claims (
         )
         AND CASE
             WHEN status = 'claimed'
-                THEN bound_snapshot_id IS NULL
+                THEN source_suspend_claimed_at IS NULL
+                    AND bound_snapshot_id IS NULL
+            WHEN status = 'suspending'
+                THEN source_suspend_claimed_at IS NOT NULL
+                    AND bound_snapshot_id IS NULL
             WHEN status IN ('artifact_bound', 'completed')
-                THEN bound_snapshot_id IS NOT NULL
-            ELSE TRUE
+                THEN source_suspend_claimed_at IS NOT NULL
+                    AND bound_snapshot_id IS NOT NULL
+            ELSE bound_snapshot_id IS NULL
+                OR source_suspend_claimed_at IS NOT NULL
         END
     ),
     CONSTRAINT sandbox_migration_claims_preferred_cohort_check CHECK (
@@ -128,11 +137,22 @@ CREATE TABLE sandbox_migration_claims (
         END
     ),
     CONSTRAINT sandbox_migration_claims_timestamps_check CHECK (
-        (artifact_bound_at IS NULL OR artifact_bound_at >= claimed_at)
+        (source_suspend_claimed_at IS NULL OR source_suspend_claimed_at >= claimed_at)
+        AND (
+            artifact_bound_at IS NULL
+            OR (
+                source_suspend_claimed_at IS NOT NULL
+                AND artifact_bound_at >= source_suspend_claimed_at
+            )
+        )
         AND (
             settled_at IS NULL
             OR (
                 settled_at >= claimed_at
+                AND (
+                    source_suspend_claimed_at IS NULL
+                    OR settled_at >= source_suspend_claimed_at
+                )
                 AND (artifact_bound_at IS NULL OR settled_at >= artifact_bound_at)
             )
         )
@@ -166,9 +186,9 @@ COMMENT ON COLUMN sandbox_migration_claims.claim_nonce IS
 COMMENT ON COLUMN sandbox_migration_claims.claim_generation IS
     'Monotonically increasing per-sandbox fencing generation (> 0); unique with sandbox_id so stale generations cannot collide or replay.';
 COMMENT ON COLUMN sandbox_migration_claims.active_sandbox_id IS
-    'Equals sandbox_id while status is claimed or artifact_bound, and NULL once completed or cancelled; unique and ON DELETE RESTRICT to sandboxes(id) so at most one active claim exists per sandbox and active claims cannot be cascaded away.';
+    'Equals sandbox_id while status is claimed, suspending, or artifact_bound, and NULL once completed or cancelled; unique and ON DELETE RESTRICT to sandboxes(id) so at most one active claim exists per sandbox and active claims cannot be cascaded away.';
 COMMENT ON COLUMN sandbox_migration_claims.status IS
-    'claimed, artifact_bound, completed, or cancelled; settled_at is set and active_sandbox_id is cleared exactly when completed or cancelled.';
+    'claimed, suspending, artifact_bound, completed, or cancelled; settled_at is set and active_sandbox_id is cleared exactly when completed or cancelled.';
 COMMENT ON COLUMN sandbox_migration_claims.campaign_id IS
     'Rollout campaign identifier owning this migration claim.';
 COMMENT ON COLUMN sandbox_migration_claims.wave_id IS
@@ -183,8 +203,10 @@ COMMENT ON COLUMN sandbox_migration_claims.source_execution_generation IS
     'Exact source execution generation (> 0) pinned at pre-drain enrollment and required when binding the durable capture artifact.';
 COMMENT ON COLUMN sandbox_migration_claims.source_lifecycle IS
     'Sandbox lifecycle before suspension (started or paused), stored here without touching sandboxes.evacuation_restore_target.';
+COMMENT ON COLUMN sandbox_migration_claims.source_suspend_claimed_at IS
+    'Timestamp when migration-owned suspension started on the source execution; NULL while claimed, required for suspending, artifact_bound, and completed, optional on cancelled unless an artifact was bound.';
 COMMENT ON COLUMN sandbox_migration_claims.bound_snapshot_id IS
-    'Exact durable snapshots.id bound after suspension; NULL while claimed, required for artifact_bound and completed, optional on cancelled.';
+    'Exact durable snapshots.id bound after suspension; NULL while claimed or suspending, required for artifact_bound and completed, optional on cancelled.';
 COMMENT ON COLUMN sandbox_migration_claims.bound_local_artifact_id IS
     'Exact snapshots.local_artifact_id matching bound_snapshot_id; paired with bound_snapshot_id and artifact_bound_at.';
 COMMENT ON COLUMN sandbox_migration_claims.artifact_bound_at IS
@@ -201,3 +223,13 @@ COMMENT ON COLUMN sandbox_migration_claims.used_fallback IS
     'Whether restoration fell back off the preferred target cohort; NULL until completed, always FALSE when preferred_cohort_key is NULL.';
 COMMENT ON COLUMN sandbox_migration_claims.settled_at IS
     'NULL while active; set on explicit completion or safe cancellation.';
+
+-- Nullable provenance column on snapshots (catalog-only ALTER, no row rewrite,
+-- no foreign key, and no index). Remains NULL for ordinary, idle, and v2-drain
+-- suspends and is stamped only by migration-initiated suspend captures so
+-- artifact binding rejects snapshots produced by unrelated suspend paths.
+ALTER TABLE snapshots
+    ADD COLUMN migration_claim_nonce UUID;
+
+COMMENT ON COLUMN snapshots.migration_claim_nonce IS
+    'NULL for ordinary, idle, and v2-drain suspends; stamped with sandbox_migration_claims.claim_nonce only by migration-initiated suspend captures.';
