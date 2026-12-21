@@ -2968,6 +2968,74 @@ async fn an_orphan_whose_record_names_no_template_is_cleared_only_when_switched_
     }
 }
 
+/// An orphan deleted after the pass read it is answered NOT_FOUND. That
+/// fails only its own item: the sandboxes after it are still sent.
+#[tokio::test]
+async fn a_deleted_orphans_clear_fails_only_its_item() {
+    use network_policy::ForwardRuleReaders;
+    let orphan = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Template as i32,
+        policy: Some(ProtoNetworkPolicyV1::default()),
+        generation: 2,
+        template: String::new(),
+        expected_policy_ref: String::new(),
+    };
+    let after = SandboxNetworkPolicyState {
+        sandbox_id: SandboxId::new().to_string(),
+        source: NetworkPolicySource::Override as i32,
+        template: "seed".to_owned(),
+        ..orphan.clone()
+    };
+    let mut local = local_sandbox_policy(
+        NetworkPolicySource::Override,
+        false,
+        ProtoNetworkPolicyV1::default(),
+        1,
+    );
+    local.sandbox_id.clone_from(&orphan.sandbox_id);
+    local.orphaned = true;
+    let mut managers = FakeManagers {
+        local_policies: BTreeMap::from([(orphan.sandbox_id.parse::<SandboxId>().unwrap(), local)]),
+        sandbox_refusals: BTreeMap::from([(
+            orphan.sandbox_id.clone(),
+            tonic::Status::not_found("sandbox not found"),
+        )]),
+        ..FakeManagers::default()
+    };
+    let mut pass = network_policy::PassRecord {
+        clears_orphaned_overrides: true,
+        ..network_policy::PassRecord::default()
+    };
+    let mut element_errors = BTreeMap::new();
+    network_policy::apply_network_policy_state(
+        GetNodeNetworkPolicyStateResponse {
+            templates: Vec::new(),
+            sandboxes: vec![orphan.clone(), after.clone()],
+        },
+        &mut ReconcileStats::default(),
+        "node-1",
+        &mut managers,
+        &mut ForwardRuleReaders::new(|_| std::future::ready(true)),
+        &mut pass,
+        &mut element_errors,
+    )
+    .await
+    .expect("a deleted orphan doesn't fail the pass");
+
+    assert_eq!(
+        managers.applied_sandboxes,
+        [
+            (orphan.sandbox_id.clone(), true),
+            (after.sandbox_id.clone(), false)
+        ]
+    );
+    assert_eq!(
+        element_errors.into_keys().collect::<Vec<_>>(),
+        [format!("sandbox:{}", orphan.sandbox_id)]
+    );
+}
+
 /// An orphan whose record names no template and that holds no cluster
 /// override already has the policy the cluster gives it: Sandbox Manager
 /// reports deny-all under local authority.

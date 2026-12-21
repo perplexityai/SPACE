@@ -1124,6 +1124,18 @@ where
                     ),
                 );
             }
+            // The orphan was deleted after the pass read it.
+            Err(status) if clears_orphan && status.code() == tonic::Code::NotFound => {
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!(
+                        "sandbox-manager no longer has the orphaned sandbox: {}",
+                        status.message()
+                    ),
+                );
+            }
             Err(error) => {
                 return Err(format!(
                     "failed to apply sandbox network policy {}: {error}",
