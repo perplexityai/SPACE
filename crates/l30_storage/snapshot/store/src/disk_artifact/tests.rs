@@ -263,3 +263,73 @@ async fn delete_unlocated_fork_copy_needs_no_live_location_and_a_fork_origin() -
     assert!(stored_copy(&db.pool, snapshot_id).await?.is_none());
     Ok(())
 }
+
+/// A borrowed suspended source snapshot is readable through
+/// `ready_suspended_source_at_location` and can never be rebound, orphaned, or
+/// deleted by the fork-copy lifecycle mutations.
+#[tokio::test(flavor = "current_thread")]
+async fn borrowed_suspended_source_is_readable_and_immune_to_fork_copy_mutations() -> TestResult {
+    let db = pg_test_db().await?;
+    let source = insert_sandbox(&db.pool).await?;
+    let child = insert_sandbox(&db.pool).await?;
+    let suspend_id = SnapshotId::new();
+    let location_id = Uuid::now_v7();
+    let route = "s3://snapshots/suspend/source/snap?region=us-east-1";
+
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (id, sandbox_id, type, state, local_artifact_id, artifact_kind, artifact_origin, org_id)
+         VALUES ($1, $2, 'full', 'ready', $3, 'full', 'suspend', $4::UUID)"
+    ))
+    .bind(suspend_id)
+    .bind(source)
+    .bind(Uuid::now_v7())
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, org_id)
+         VALUES ($1, $2, $3, $4::UUID)"
+    ))
+    .bind(location_id)
+    .bind(suspend_id)
+    .bind(route)
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+
+    let ready =
+        super::ready_suspended_source_at_location(&db.pool, source, suspend_id, location_id)
+            .await?
+            .expect("ready suspend snapshot should resolve for its source owner");
+    assert_eq!(ready.snapshot_id, suspend_id);
+    assert_eq!(ready.storage_location_id, location_id);
+    assert_eq!(ready.storage_connection_string, route);
+    assert!(
+        super::ready_suspended_source_at_location(&db.pool, child, suspend_id, location_id)
+            .await?
+            .is_none(),
+        "wrong sandbox owner must not resolve borrowed source snapshot"
+    );
+
+    assert!(!rebind_fork_copy_owner(&db.pool, suspend_id, source, child).await?);
+    assert!(!super::orphan_owned_fork_copy_location(&db.pool, suspend_id, location_id).await?);
+    assert!(!delete_unlocated_fork_copy(&db.pool, suspend_id).await?);
+
+    assert_eq!(
+        stored_copy(&db.pool, suspend_id).await?,
+        Some(StoredCopy {
+            sandbox_id: source,
+            state: "ready".to_owned(),
+            size_bytes: None,
+        })
+    );
+    assert_eq!(
+        stored_location(&db.pool, location_id).await?,
+        StoredLocation {
+            snapshot_id: Some(suspend_id),
+            storage_connection_string: route.to_owned(),
+            orphaned: false,
+        }
+    );
+    Ok(())
+}
