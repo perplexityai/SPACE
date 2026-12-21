@@ -141,14 +141,13 @@ pub(super) fn network_lease_from_record(record: &SlotRecord) -> Option<NetworkLe
     })
 }
 
-/// Waits for `socket_path` to accept a connection. `process_exited` reports
-/// whether the process expected to bind it is gone, so a dead process fails
-/// the wait at once instead of after `timeout`.
+/// Returns time to connect. A known exit fails immediately; a missing or
+/// unreadable process handle (`None`) leaves only the socket deadline.
 pub(super) async fn wait_for_unix_socket_accepting(
     socket_path: &str,
     timeout: std::time::Duration,
-    mut process_exited: impl FnMut() -> bool,
-) -> Result<(), Status> {
+    mut process_exited: impl FnMut() -> Option<bool>,
+) -> Result<Duration, Status> {
     let started_at = tokio::time::Instant::now();
     let deadline = started_at + timeout;
     let mut attempt = 0usize;
@@ -163,17 +162,27 @@ pub(super) async fn wait_for_unix_socket_accepting(
         }
 
         match tokio::net::UnixStream::connect(socket_path).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(started_at.elapsed()),
             Err(error) => {
-                if process_exited() {
+                let exited = process_exited();
+                if exited == Some(true) {
                     return Err(Status::unavailable(format!(
                         "process exited before unix socket {socket_path} accepted connections: {error}"
                     )));
                 }
-                if tokio::time::Instant::now() >= deadline {
+                let elapsed = started_at.elapsed();
+                if elapsed >= timeout {
+                    let state = if exited.is_some() {
+                        "not exited"
+                    } else {
+                        "unknown"
+                    };
                     return Err(Status::deadline_exceeded(format!(
-                        "unix socket {socket_path} did not accept connections within {}ms: {error}",
-                        timeout.as_millis()
+                        "unix socket {socket_path} did not accept connections within {}ms: \
+                         waited {}ms, {} attempts, process state {state}, last connect error: {error}",
+                        timeout.as_millis(),
+                        elapsed.as_millis(),
+                        attempt.saturating_add(1),
                     )));
                 }
             }

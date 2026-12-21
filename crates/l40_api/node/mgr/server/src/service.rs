@@ -68,6 +68,7 @@ const CLEANUP_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLEANUP_QUIESCENCE_POLL: Duration = Duration::from_millis(5);
 const FIRECRACKER_API_SOCKET_POLL: Duration = Duration::from_millis(5);
 const FIRECRACKER_API_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+const SPACED_HOST_SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 const FIRECRACKER_VM_STATE_TIMEOUT: Duration = Duration::from_millis(250);
 const FIRECRACKER_VSOCK_POLL: Duration = Duration::from_millis(50);
 const FIRECRACKER_VSOCK_TIMEOUT: Duration = Duration::from_secs(1);
