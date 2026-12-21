@@ -4214,7 +4214,7 @@ async fn seed_data_plane_session(
 /// `revoke_session` does: under the session's row lock, advancing the
 /// session's and the organization's revocation epochs only on its first
 /// revocation.
-async fn revoke_data_plane_session(
+pub(crate) async fn revoke_data_plane_session(
     pool: &sqlx::PgPool,
     session_id: &str,
     sandbox_id: SandboxId,

@@ -568,6 +568,7 @@ async fn a_restoring_route_stops_waiting_once_nothing_will_restore_it()
         let error = Box::pin(resolve_session_route(
             Duration::from_secs(5),
             Some(&owner),
+            None,
             &Db::from(pool.clone()),
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
@@ -728,6 +729,7 @@ async fn a_restoring_refusal_that_comes_to_rest_mid_judgement_is_answered_at_res
         Box::pin(resolve_session_route(
             Duration::from_secs(5),
             Some(&owner),
+            None,
             &judged,
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
@@ -1128,9 +1130,13 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
     Ok(())
 }
 
-/// An activation owner that queues every wake it is asked for and records it.
+/// An activation owner that records ordinary implicit wakes and explicit
+/// started-recovery requests separately.
 #[derive(Default)]
-struct QueuingOwner(std::sync::Mutex<Vec<ImplicitWakeActivity>>);
+struct QueuingOwner {
+    wakes: std::sync::Mutex<Vec<ImplicitWakeActivity>>,
+    recoveries: std::sync::Mutex<Vec<ImplicitWakeActivity>>,
+}
 
 #[tonic::async_trait]
 impl crate::ingress_activation::IngressActivation for QueuingOwner {
@@ -1143,7 +1149,16 @@ impl crate::ingress_activation::IngressActivation for QueuingOwner {
         activity: ImplicitWakeActivity,
         _: std::time::Duration,
     ) -> Result<bool, Status> {
-        self.0.lock().unwrap().push(activity);
+        self.wakes.lock().unwrap().push(activity);
+        Ok(true)
+    }
+    async fn request_started_recovery(
+        &self,
+        _: SandboxId,
+        activity: ImplicitWakeActivity,
+        _: std::time::Duration,
+    ) -> Result<bool, Status> {
+        self.recoveries.lock().unwrap().push(activity);
         Ok(true)
     }
 }
@@ -1215,9 +1230,14 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
         }
 
         let owner = QueuingOwner::default();
+        let requests = super::started_recovery::StartedRecoveryRequests::with_backoff(
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+        );
         let resolved = Box::pin(resolve_session_route(
             Duration::from_secs(5),
             Some(&owner),
+            Some(&requests),
             &Db::from(pool.clone()),
             Some(&authority),
             Some(DataPlaneSessionRefreshAuthority::Granted),
@@ -1230,7 +1250,11 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
             },
         ))
         .await;
-        let queued = owner.0.lock().unwrap().clone();
+        let queued = owner.wakes.lock().unwrap().clone();
+        assert!(
+            owner.recoveries.lock().unwrap().is_empty(),
+            "{case:?} must not send a started-recovery request"
+        );
         match case {
             Row::DirectSuspended | Row::KubernetesSuspended => {
                 let error = resolved.expect_err(&format!("{case:?} must not be routed"));
@@ -1308,4 +1332,116 @@ async fn route_reset_enqueue_keeps_a_claimed_refs_progress_and_saves_the_trace()
         )
     );
     Ok(())
+}
+
+/// A session route waiting on a `started` sandbox with no node asks the
+/// lifecycle owner, through the implicit-wake request and as the session's
+/// activity, to recover it: only with the switch on, only for an active
+/// session (an internal refresh may resolve a revoked one), and at most once
+/// per backoff step however often the route is polled. The route stays the
+/// retryable refusal it was either way.
+#[tokio::test(flavor = "current_thread")]
+async fn a_route_to_a_started_sandbox_with_no_node_asks_for_recovery_paced()
+-> pplx_space_test_env::TestResult {
+    use super::started_recovery::StartedRecoveryRequests;
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    register_ready_worker(
+        pool,
+        node_id,
+        "10.0.0.49",
+        pplx_space_node_model::SubstrateKind::Kubernetes,
+    )
+    .await?;
+    let seed = |revoked: bool| async move {
+        let sandbox_id = SandboxId::new();
+        let session_id = format!("term_{}", uuid::Uuid::now_v7());
+        insert_started_sandbox(
+            pool,
+            sandbox_id,
+            node_id,
+            pplx_space_node_model::SubstrateKind::Kubernetes,
+        )
+        .await?;
+        crate::tests::insert_data_plane_session(pool, &session_id, sandbox_id).await?;
+        crate::tests::insert_active_execution(pool, sandbox_id, "10.80.0.49", 3).await?;
+        rest_sandbox(pool, sandbox_id, SandboxLifecycle::Started, None).await?;
+        if revoked {
+            crate::tests::revoke_data_plane_session(pool, &session_id, sandbox_id, "test").await?;
+        }
+        pplx_space_test_env::TestResult::Ok((sandbox_id, session_id))
+    };
+    let resolve = |owner, requests, session_id| refused_route(pool, owner, requests, session_id);
+
+    // Switch off: no recovery request.
+    let (_, session_id) = seed(false).await?;
+    let owner = QueuingOwner::default();
+    resolve(&owner, None, &session_id).await;
+    assert!(
+        owner.recoveries.lock().unwrap().is_empty(),
+        "the switch is off"
+    );
+    assert!(owner.wakes.lock().unwrap().is_empty(), "the switch is off");
+
+    // Switch on: one request however often the route is polled, until
+    // its backoff (pinned in `started_recovery`'s tests) ends.
+    let requests =
+        StartedRecoveryRequests::with_backoff(Duration::from_secs(600), Duration::from_secs(600));
+    for _ in 0..3 {
+        resolve(&owner, Some(&requests), &session_id).await;
+    }
+    assert_eq!(
+        *owner.recoveries.lock().unwrap(),
+        vec![ImplicitWakeActivity::Command],
+        "the route asks once, as the session's activity, with explicit started recovery"
+    );
+    assert!(
+        owner.wakes.lock().unwrap().is_empty(),
+        "started recovery must not use the ordinary implicit wake method"
+    );
+
+    // A revoked session the internal refresh still resolves asks for nothing.
+    let (revoked_sandbox, revoked_session) = seed(true).await?;
+    let owner = QueuingOwner::default();
+    resolve(&owner, Some(&requests), &revoked_session).await;
+    assert!(
+        owner.recoveries.lock().unwrap().is_empty(),
+        "{revoked_sandbox}"
+    );
+    assert!(owner.wakes.lock().unwrap().is_empty(), "{revoked_sandbox}");
+    assert_eq!(
+        requests.tracked(),
+        1,
+        "only the active session's sandbox is paced"
+    );
+    Ok(())
+}
+
+/// Resolve `session_id`'s route by internal refresh and check it is refused
+/// as a sandbox with no node.
+async fn refused_route(
+    pool: &sqlx::PgPool,
+    owner: &QueuingOwner,
+    requests: Option<&super::started_recovery::StartedRecoveryRequests>,
+    session_id: &str,
+) {
+    let error = Box::pin(resolve_session_route(
+        Duration::from_secs(5),
+        Some(owner),
+        requests,
+        &Db::from(pool.clone()),
+        None,
+        Some(DataPlaneSessionRefreshAuthority::Granted),
+        ResolveDataPlaneSessionRouteRequest {
+            session_id: session_id.to_owned(),
+            protocol_session_id: None,
+            token_sha256: None,
+            required_scope: None,
+            requested_transport: None,
+        },
+    ))
+    .await
+    .expect_err("a started row with no node does not route");
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error:?}");
 }

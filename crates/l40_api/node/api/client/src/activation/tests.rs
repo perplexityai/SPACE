@@ -27,6 +27,15 @@ async fn unconfigured_activation_preserves_startup_and_refuses_only_delegated_wa
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable);
+    let error = client
+        .request_started_recovery(
+            SandboxId::new(),
+            ImplicitWakeActivity::Command,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
 }
 
 struct PrepareOnly;
@@ -43,6 +52,15 @@ async fn an_owner_that_cannot_queue_a_wake_answers_unknown() {
         .queue_implicit_wake(
             SandboxId::new(),
             ImplicitWakeActivity::Access,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unimplemented);
+    let error = PrepareOnly
+        .request_started_recovery(
+            SandboxId::new(),
+            ImplicitWakeActivity::Command,
             Duration::from_secs(1),
         )
         .await

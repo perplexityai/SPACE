@@ -247,6 +247,12 @@ pub async fn run(
         svc = svc.with_runtime_catalog_pool(runtime_catalog_pool);
     }
     svc.ingress_activation = Some(activation);
+    if crate::data_plane_sessions::started_recovery::session_route_started_recovery_enabled() {
+        tracing::info!("session routes ask the lifecycle owner for started recovery");
+        svc.session_route_started_recovery = Some(std::sync::Arc::new(
+            crate::data_plane_sessions::started_recovery::StartedRecoveryRequests::default(),
+        ));
+    }
     let node_info = ClusterNodeInfoService::new(node_id);
     let publisher_auth =
         auth::build::BuildAuthLayer::for_template_publication(token.clone()).await?;
