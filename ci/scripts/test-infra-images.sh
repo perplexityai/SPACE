@@ -15,7 +15,8 @@ if (( $# )); then
     # --- end runfiles.bash initialization v3 ---
     launcher="$(rlocation "$1")"
     list="$(rlocation "$2")"
-    shift 2
+    push="$(rlocation "$3")"
+    shift 3
     node="$(rlocation "$1")"
     mirror="$(rlocation "$2")"
     CRANE="$(rlocation "$3")"
@@ -56,12 +57,16 @@ diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
 (( $# )) || exit 0
 export CRANE
 export DOCKER_CONFIG="${TEST_TMPDIR:?}/config"
-mkdir "$DOCKER_CONFIG"
-coproc REGISTRY { exec "$CRANE" registry serve --address 127.0.0.1:0 2>&1; }
+mkdir "$DOCKER_CONFIG" "$TEST_TMPDIR/registry"
+coproc REGISTRY { exec "$CRANE" registry serve --address 127.0.0.1:0 --disk "$TEST_TMPDIR/registry" 2>&1; }
 pid=$REGISTRY_PID
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-read -r -t 10 line <&"${REGISTRY[0]}"
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+while read -r -t 10 line <&"${REGISTRY[0]}"; do
+    [[ "$line" != *"serving on port "* ]] || break
+done
 [[ "$line" == *"serving on port "* ]]
+exec {logs}<&"${REGISTRY[0]}"
+cat <&"$logs" >&2 &
 host="127.0.0.1:${line##* }"
 src="$host/source"
 dst="$host/mirror"
@@ -76,3 +81,13 @@ bash "$mirror" publish
 pin="$(printf '%s %s' "$name" "$digest" | sha256sum | cut -c1-40)"
 [[ "$("$CRANE" digest "$dst:latest")" == "$digest" ]]
 [[ "$("$CRANE" digest "$dst:pin-$pin")" == "$digest" ]]
+
+# Push the actual image to the local registry, never to the default repository.
+export SPACE_KIND_NODE_IMAGE_REPOSITORY="$host/node"
+bash "$node" publish "$push"
+"$CRANE" config "$host/node:$tag" | jq -e --arg tag "$tag" '
+    .config.Labels |
+    .["org.opencontainers.image.title"] == "space-kind-node" and
+    .["org.opencontainers.image.version"] == $tag'
+# A hit must not call the push launcher again.
+bash "$node" publish "$TEST_TMPDIR/must-not-run"

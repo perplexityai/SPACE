@@ -1,5 +1,5 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_oci//oci:defs.bzl", "oci_image")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_push")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("//bazel:oci.bzl", "space_oci_image_test")
@@ -76,16 +76,58 @@ pkg_tar(
     target_compatible_with = _LINUX_AMD64_ONLY,
 )
 
+# Preserve the path order used by kind-node-image.sh inputs. The Dockerfile
+# participates in that public cache key, but not in layer construction.
+_PUBLISHED_INPUTS = [
+    _NODE + "Dockerfile",
+    _NODE + "space-kind-node.sh",
+    _NODE + "containerd/space-runtime.toml",
+    _NODE + "kubelet/50-space.conf",
+] + [_NODE + "systemd/" + unit for unit in _UNITS] + [
+    "//infra/space/identity:node-identities.sh",
+    "//scripts:lib/space-loop-devices.sh",
+]
+
+py_binary(
+    name = "publish_metadata",
+    srcs = ["publish_metadata.py"],
+    visibility = ["//visibility:private"],
+)
+
+run_binary(
+    name = "published_identity",
+    srcs = _PUBLISHED_INPUTS,
+    outs = [
+        "labels.txt",
+        "published.tag.txt",
+    ],
+    args = [
+        "$(execpath labels.txt)",
+        "$(execpath published.tag.txt)",
+    ] + ["$(execpath %s)" % src for src in _PUBLISHED_INPUTS],
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    tool = ":publish_metadata",
+)
+
 oci_image(
     name = "image",
     base = "@oci_kindest_node",
-    labels = {"org.opencontainers.image.title": "space-kind-node"},
+    labels = ":labels.txt",
     target_compatible_with = _LINUX_AMD64_ONLY,
     tars = [
         ":bootstrap",
         ":settings",
     ],
     visibility = ["//visibility:public"],
+)
+
+oci_push(
+    name = "push",
+    image = ":image",
+    remote_tags = ":published.tag.txt",
+    repository = "ghcr.io/perplexityai/space-kind-node",
+    target_compatible_with = _LINUX_AMD64_ONLY,
+    visibility = ["//ci/scripts:__pkg__"],
 )
 
 space_oci_image_test(
