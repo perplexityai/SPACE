@@ -1,6 +1,9 @@
 """Thin Bazel-native sh_test macro with optional hermetic system_tools."""
 
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
+# Load sh_test through the root-only shim: rules_shell is a dev_dependency, and
+# production packages (for example //templates/firecracker/seed) load this file,
+# so downstream Bzlmod consumers must see a no-op instead of an unresolvable repo.
+load("@space_dev_test_rules//:defs.bzl", "sh_test")
 load("//bazel/system_tools:defs.bzl", "system_tools_env")
 
 def assert_sh_test_parity(srcs, data_by_src, extra_maps = None):
