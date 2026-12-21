@@ -101,6 +101,15 @@ build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=1
 build:kind-release --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
 build:kind-release --output_groups=-clippy_checks,-rustfmt_checks
 
+# Dispatch-only release smoke: use opt defaults and ThinLTO instead of
+# kind-release's reduced optimization and parallel codegen settings.
+build:kind-release-thinlto --nostamp
+build:kind-release-thinlto --compilation_mode=opt
+build:kind-release-thinlto --@rules_rust//rust/settings:lto=thin
+build:kind-release-thinlto --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+build:kind-release-thinlto --output_groups=-clippy_checks,-rustfmt_checks
+test:kind-release-thinlto --strategy=TestRunner=local
+
 # Bazel-native Kind systemtest lanes: build optimized OCI service images and
 # Rust artifacts on RBE, then run the `rules_systemtest` Kind fixture + smoke
 # suites locally against the host KVM/Docker daemon. CI workflows pass
