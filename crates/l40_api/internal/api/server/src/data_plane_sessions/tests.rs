@@ -1130,9 +1130,13 @@ async fn a_service_route_reset_is_fenced_by_the_current_route_generation()
     Ok(())
 }
 
-/// An activation owner that queues every wake it is asked for and records it.
+/// An activation owner that records ordinary implicit wakes and explicit
+/// started-recovery requests separately.
 #[derive(Default)]
-struct QueuingOwner(std::sync::Mutex<Vec<ImplicitWakeActivity>>);
+struct QueuingOwner {
+    wakes: std::sync::Mutex<Vec<ImplicitWakeActivity>>,
+    recoveries: std::sync::Mutex<Vec<ImplicitWakeActivity>>,
+}
 
 #[tonic::async_trait]
 impl crate::ingress_activation::IngressActivation for QueuingOwner {
@@ -1145,7 +1149,16 @@ impl crate::ingress_activation::IngressActivation for QueuingOwner {
         activity: ImplicitWakeActivity,
         _: std::time::Duration,
     ) -> Result<bool, Status> {
-        self.0.lock().unwrap().push(activity);
+        self.wakes.lock().unwrap().push(activity);
+        Ok(true)
+    }
+    async fn request_started_recovery(
+        &self,
+        _: SandboxId,
+        activity: ImplicitWakeActivity,
+        _: std::time::Duration,
+    ) -> Result<bool, Status> {
+        self.recoveries.lock().unwrap().push(activity);
         Ok(true)
     }
 }
@@ -1233,7 +1246,11 @@ async fn a_reattach_wakes_an_unplaced_sandbox_whatever_its_direct_route_names()
             },
         ))
         .await;
-        let queued = owner.0.lock().unwrap().clone();
+        let queued = owner.wakes.lock().unwrap().clone();
+        assert!(
+            owner.recoveries.lock().unwrap().is_empty(),
+            "{case:?} must not send a started-recovery request"
+        );
         match case {
             Row::DirectSuspended | Row::KubernetesSuspended => {
                 let error = resolved.expect_err(&format!("{case:?} must not be routed"));
@@ -1357,7 +1374,11 @@ async fn a_route_to_a_started_sandbox_with_no_node_asks_for_recovery_paced()
     let (_, session_id) = seed(false).await?;
     let owner = QueuingOwner::default();
     resolve(&owner, None, &session_id).await;
-    assert!(owner.0.lock().unwrap().is_empty(), "the switch is off");
+    assert!(
+        owner.recoveries.lock().unwrap().is_empty(),
+        "the switch is off"
+    );
+    assert!(owner.wakes.lock().unwrap().is_empty(), "the switch is off");
 
     // Switch on: one request however often the route is polled, until
     // its backoff (pinned in `started_recovery`'s tests) ends.
@@ -1367,16 +1388,24 @@ async fn a_route_to_a_started_sandbox_with_no_node_asks_for_recovery_paced()
         resolve(&owner, Some(&requests), &session_id).await;
     }
     assert_eq!(
-        *owner.0.lock().unwrap(),
+        *owner.recoveries.lock().unwrap(),
         vec![ImplicitWakeActivity::Command],
-        "the route asks once, as the session's activity"
+        "the route asks once, as the session's activity, with explicit started recovery"
+    );
+    assert!(
+        owner.wakes.lock().unwrap().is_empty(),
+        "started recovery must not use the ordinary implicit wake method"
     );
 
     // A revoked session the internal refresh still resolves asks for nothing.
     let (revoked_sandbox, revoked_session) = seed(true).await?;
     let owner = QueuingOwner::default();
     resolve(&owner, Some(&requests), &revoked_session).await;
-    assert!(owner.0.lock().unwrap().is_empty(), "{revoked_sandbox}");
+    assert!(
+        owner.recoveries.lock().unwrap().is_empty(),
+        "{revoked_sandbox}"
+    );
+    assert!(owner.wakes.lock().unwrap().is_empty(), "{revoked_sandbox}");
     assert_eq!(
         requests.tracked(),
         1,

@@ -52,6 +52,9 @@ metric_vocabulary!(
         Capacity => "capacity",
         /// The API is shutting down.
         ShuttingDown => "shutting_down",
+        /// This substrate cannot recover a `started` sandbox that has no active
+        /// node (for example Direct, whose wake requires an assigned worker).
+        UnsupportedSubstrate => "unsupported_substrate",
     }
 );
 

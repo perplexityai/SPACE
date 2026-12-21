@@ -61,12 +61,16 @@ pub(super) enum Eligibility {
 pub(super) fn judge(
     lifecycle: &str,
     placed: bool,
+    substrate_supported: bool,
     placement_changed_at: Option<OffsetDateTime>,
     activation_pending: bool,
     now: OffsetDateTime,
 ) -> Eligibility {
     if lifecycle != SandboxLifecycle::Started.as_str() || placed {
         return Eligibility::NotStranded;
+    }
+    if !substrate_supported {
+        return Eligibility::Declined(StartedRecoveryDeclineReason::UnsupportedSubstrate);
     }
     if activation_pending {
         return Eligibility::Declined(StartedRecoveryDeclineReason::ActivationPending);

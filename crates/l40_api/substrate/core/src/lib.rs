@@ -1249,6 +1249,11 @@ pub struct SubstrateCapabilities {
     /// create without a preference resolves, the legacy partition's (a gap
     /// row in `direct.rs`).
     pub boots_required_environment: bool,
+    /// The substrate can recover a `started` sandbox that has no active node
+    /// through its wake path (Kubernetes recreates a pod via its started
+    /// recovery claim; Direct's wake requires an assigned worker for a
+    /// `started` row and returns `Unavailable` without one).
+    pub recovers_unplaced_started_execution: bool,
 }
 
 impl SubstrateCapabilities {
@@ -1262,6 +1267,7 @@ impl SubstrateCapabilities {
         uses_kubernetes_api: false,
         suspend_commits_lifecycle: false,
         boots_required_environment: false,
+        recovers_unplaced_started_execution: false,
     };
 
     pub const KUBERNETES: Self = Self {
@@ -1274,6 +1280,7 @@ impl SubstrateCapabilities {
         uses_kubernetes_api: true,
         suspend_commits_lifecycle: true,
         boots_required_environment: true,
+        recovers_unplaced_started_execution: true,
     };
 }
 

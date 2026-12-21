@@ -773,7 +773,7 @@ impl K8sStore {
                 }
             };
             return Ok(PreparedWakeSandbox {
-                sandbox: sandbox.clone(),
+                sandbox: self.require_sandbox(sandbox_id).await?,
                 restore_started: false,
                 restore_claim,
             });

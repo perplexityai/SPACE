@@ -95,7 +95,7 @@ impl StartedRecoveryRequests {
             return;
         };
         let outcome = match owner
-            .queue_implicit_wake(sandbox_id, activity, budget)
+            .request_started_recovery(sandbox_id, activity, budget)
             .await
         {
             Ok(_) => SessionRouteStartedRecoveryRequest::Sent,
@@ -210,6 +210,16 @@ mod tests {
             Err(tonic::Status::internal("started recovery must not prepare"))
         }
         async fn queue_implicit_wake(
+            &self,
+            _: SandboxId,
+            _: ImplicitWakeActivity,
+            _: Duration,
+        ) -> Result<bool, tonic::Status> {
+            Err(tonic::Status::internal(
+                "started recovery must not send an ordinary implicit wake",
+            ))
+        }
+        async fn request_started_recovery(
             &self,
             _: SandboxId,
             _: ImplicitWakeActivity,

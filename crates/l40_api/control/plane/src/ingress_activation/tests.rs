@@ -168,3 +168,78 @@ async fn remote_activation_authenticates_and_preserves_terminal_status() {
     shutdown.cancel();
     task.await.unwrap().unwrap();
 }
+
+#[derive(Default)]
+struct RecordingActivation {
+    wakes: std::sync::Mutex<Vec<(SandboxId, ImplicitWakeActivity)>>,
+    recoveries: std::sync::Mutex<Vec<(SandboxId, ImplicitWakeActivity)>>,
+}
+
+#[tonic::async_trait]
+impl IngressActivation for RecordingActivation {
+    async fn prepare(&self, _: SandboxId, _: Duration) -> Result<(), Status> {
+        Ok(())
+    }
+
+    async fn queue_implicit_wake(
+        &self,
+        sandbox_id: SandboxId,
+        activity: ImplicitWakeActivity,
+        _: Duration,
+    ) -> Result<bool, Status> {
+        self.wakes.lock().unwrap().push((sandbox_id, activity));
+        Ok(true)
+    }
+
+    async fn request_started_recovery(
+        &self,
+        sandbox_id: SandboxId,
+        activity: ImplicitWakeActivity,
+        _: Duration,
+    ) -> Result<bool, Status> {
+        self.recoveries.lock().unwrap().push((sandbox_id, activity));
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn queue_implicit_wake_rpc_dispatches_started_recovery_only_when_explicitly_requested() {
+    let backend = Arc::new(RecordingActivation::default());
+    let service = ActivationService {
+        activation: backend.clone(),
+        shutdown: CancellationToken::new(),
+    };
+    let ordinary_id = SandboxId::new();
+    let recovery_id = SandboxId::new();
+
+    let ordinary = service
+        .queue_implicit_wake(Request::new(QueueImplicitWakeRequest {
+            sandbox_id: ordinary_id.to_string(),
+            activity: ImplicitWakeActivity::Command as i32,
+            started_recovery: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ordinary.queued);
+
+    let recovery = service
+        .queue_implicit_wake(Request::new(QueueImplicitWakeRequest {
+            sandbox_id: recovery_id.to_string(),
+            activity: ImplicitWakeActivity::Access as i32,
+            started_recovery: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(recovery.queued);
+
+    assert_eq!(
+        *backend.wakes.lock().unwrap(),
+        vec![(ordinary_id, ImplicitWakeActivity::Command)]
+    );
+    assert_eq!(
+        *backend.recoveries.lock().unwrap(),
+        vec![(recovery_id, ImplicitWakeActivity::Access)]
+    );
+}
