@@ -1237,6 +1237,9 @@ async fn cleanup_kueue_admission_timed_out_create_deletes_then_retires_and_retur
                     }
                 };
             }
+            if req.method == Method::GET && req.path == expected_path {
+                return kube_status(StatusCode::NOT_FOUND, "NotFound");
+            }
             kube_status(StatusCode::BAD_REQUEST, "BadRequest")
         }
     });
