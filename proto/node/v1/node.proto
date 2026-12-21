@@ -331,6 +331,13 @@ service NodeManager {
   rpc BtrfsReceiveInstance(BtrfsReceiveInstanceRequest)
       returns (BtrfsReceiveInstanceResponse);
 
+  // Stream a `rootfs.btrfs-send` payload directly over UDS into `btrfs receive`
+  // without staging `rootfs.btrfs-send` on disk. The first message carries the
+  // request header; subsequent messages carry raw send-stream chunks validated
+  // command-by-command before reaching `btrfs receive`.
+  rpc BtrfsReceiveStream(stream BtrfsReceiveStreamRequest)
+      returns (BtrfsReceiveInstanceResponse);
+
   // Subvolume-aware delete for a sandbox's `instance/` (and any stray
   // `instance.ro` from a crashed prior btrfs-send encode). Used by
   // cleanup paths in the suspend / restore handlers. The required target has
@@ -1681,6 +1688,23 @@ message BtrfsReceiveInstanceRequest {
   EnvironmentTemplateBuild environment_build = 5;
 }
 message BtrfsReceiveInstanceResponse {}
+
+message BtrfsReceiveStreamHeader {
+  string sandbox_id = 1;
+  string template_name = 2;
+  string content_hash = 3;
+  InstanceTarget target = 4;
+  EnvironmentTemplateBuild environment_build = 5;
+  // Wire or expected stream size in bytes used for disk-admission reservation.
+  uint64 expected_stream_bytes = 6;
+}
+
+message BtrfsReceiveStreamRequest {
+  oneof payload {
+    BtrfsReceiveStreamHeader header = 1;
+    bytes chunk = 2;
+  }
+}
 
 message PrepareEncryptedRootfsRequest {
   string sandbox_id = 1;

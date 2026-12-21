@@ -39,8 +39,18 @@ use crate::proto::{
     BtrfsEncodeRootfsSendRequest, BtrfsEncodeRootfsSendResponse,
     BtrfsEncodeSnapshotRootfsSendRequest, BtrfsEncodeSnapshotRootfsSendResponse,
     BtrfsFinalizeTemplateSubvolumeRequest, BtrfsFinalizeTemplateSubvolumeResponse,
-    BtrfsReceiveInstanceRequest, BtrfsReceiveInstanceResponse, EnvironmentTemplateBuild,
+    BtrfsReceiveInstanceRequest, BtrfsReceiveInstanceResponse, BtrfsReceiveStreamHeader,
+    BtrfsReceiveStreamRequest, EnvironmentTemplateBuild, btrfs_receive_stream_request,
 };
+use pplx_space_node_mgr_client::execution_fence::InstanceTarget;
+
+/// End-to-end execution budget for a streamed `BtrfsReceiveStream` restore
+/// (object-store stream + inline validation + `btrfs receive`). Exceeds
+/// volmgr's 480s attempt budget so volmgr's client-side deadline tears down
+/// cleanly with a confirmed server response before node-manager's RPC timeout
+/// layer drops the handler.
+pub(crate) const BTRFS_RECEIVE_STREAM_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(540);
 
 use pplx_space_host_layout::paths::TEMPLATE_CACHE_DIR_MODE;
 use pplx_space_host_layout::{identities::gids, identities::users};
@@ -60,6 +70,155 @@ const ALLOW_NODEMGR_ADMIN_OR_SBXMGR: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Role(pplx_space_uds_peer_auth::LocalRole::Admin),
     UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
 ];
+
+const ALLOW_NODEMGR_ADMIN_SBXMGR_OR_VOLMGR: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Role(pplx_space_uds_peer_auth::LocalRole::Admin),
+    UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
+    UdsPeerPrincipal::Service(user_names::SPACE_VOLMGR),
+];
+
+/// Streamed btrfs receives are restricted to isolated restore staging scopes
+/// for every caller so an incomplete or failed stream can never scrub an
+/// existing canonical sandbox disk before the replacement stream finishes.
+fn authorize_stream_receive_target(
+    principal: UdsPeerPrincipal,
+    target: InstanceTarget,
+) -> Result<(), Status> {
+    if matches!(target, InstanceTarget::RestoreScope(_)) {
+        return Ok(());
+    }
+    if matches!(
+        principal,
+        UdsPeerPrincipal::Service(user_names::SPACE_VOLMGR)
+    ) {
+        return Err(Status::permission_denied(
+            "volume-manager may only stream btrfs receive into a restore staging scope",
+        ));
+    }
+    Err(Status::invalid_argument(
+        "BtrfsReceiveStream only supports restore staging scope targets",
+    ))
+}
+
+/// Validate that the first validated command in `initial_validated` names
+/// `instance.ro` (the only subvolume publication and cleanup manage) and that
+/// no secondary `SUBVOL` or `SNAPSHOT` command appears in the preflight buffer.
+fn validate_initial_stream_subvolume(initial_validated: &[u8]) -> Result<(), Status> {
+    const STREAM_HEADER_LEN: usize = 17;
+    const COMMAND_HEADER_LEN: usize = 10;
+    const BTRFS_SEND_C_SUBVOL: u16 = 1;
+    const BTRFS_SEND_C_SNAPSHOT: u16 = 2;
+    const BTRFS_SEND_A_PATH: u16 = 15;
+    const EXPECTED_SUBVOL_NAME: &[u8] = b"instance.ro";
+
+    let mut rest = initial_validated
+        .get(STREAM_HEADER_LEN..)
+        .ok_or_else(|| Status::invalid_argument("btrfs send stream missing header"))?;
+    let mut cmd_index = 0usize;
+
+    while !rest.is_empty() {
+        let Some((hdr, after_hdr)) = rest.split_at_checked(COMMAND_HEADER_LEN) else {
+            return Err(Status::invalid_argument(
+                "btrfs send stream truncated in command header",
+            ));
+        };
+        let Ok([l0, l1, l2, l3, c0, c1, ..]) = <[u8; COMMAND_HEADER_LEN]>::try_from(hdr) else {
+            return Err(Status::invalid_argument(
+                "btrfs send stream truncated in command header",
+            ));
+        };
+        let payload_len = usize::try_from(u32::from_le_bytes([l0, l1, l2, l3]))
+            .map_err(|_| Status::invalid_argument("btrfs send command length overflow"))?;
+        let cmd = u16::from_le_bytes([c0, c1]);
+        let Some((payload, tail)) = after_hdr.split_at_checked(payload_len) else {
+            return Err(Status::invalid_argument(
+                "btrfs send stream truncated in command payload",
+            ));
+        };
+
+        if cmd_index == 0 {
+            if !matches!(cmd, BTRFS_SEND_C_SUBVOL | BTRFS_SEND_C_SNAPSHOT) {
+                return Err(Status::invalid_argument(
+                    "btrfs send stream must begin with SUBVOL or SNAPSHOT",
+                ));
+            }
+            let mut attrs = payload;
+            let mut saw_path = false;
+            while !attrs.is_empty() {
+                let Some((attr_hdr, after_attr_hdr)) = attrs.split_at_checked(4) else {
+                    return Err(Status::invalid_argument(
+                        "btrfs send first command has truncated TLV header",
+                    ));
+                };
+                let Ok([t0, t1, al0, al1]) = <[u8; 4]>::try_from(attr_hdr) else {
+                    return Err(Status::invalid_argument(
+                        "btrfs send first command has truncated TLV header",
+                    ));
+                };
+                let attr_type = u16::from_le_bytes([t0, t1]);
+                let attr_len = usize::from(u16::from_le_bytes([al0, al1]));
+                let Some((val, next_attrs)) = after_attr_hdr.split_at_checked(attr_len) else {
+                    return Err(Status::invalid_argument(
+                        "btrfs send first command has truncated TLV value",
+                    ));
+                };
+                if attr_type == BTRFS_SEND_A_PATH {
+                    if saw_path || val != EXPECTED_SUBVOL_NAME {
+                        return Err(Status::invalid_argument(
+                            "btrfs send stream first subvolume must be named instance.ro",
+                        ));
+                    }
+                    saw_path = true;
+                }
+                attrs = next_attrs;
+            }
+            if !saw_path {
+                return Err(Status::invalid_argument(
+                    "btrfs send stream first command is missing subvolume path",
+                ));
+            }
+        } else if matches!(cmd, BTRFS_SEND_C_SUBVOL | BTRFS_SEND_C_SNAPSHOT) {
+            return Err(Status::invalid_argument(
+                "invalid btrfs send stream: multiple subvolume commands are not permitted",
+            ));
+        }
+
+        cmd_index += 1;
+        rest = tail;
+    }
+
+    if cmd_index == 0 {
+        return Err(Status::invalid_argument(
+            "btrfs send stream ended before first command",
+        ));
+    }
+    Ok(())
+}
+
+async fn wait_for_cancel(cancel: Option<&tokio_util::sync::CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn next_stream_message(
+    inbound: &mut tonic::Streaming<BtrfsReceiveStreamRequest>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<BtrfsReceiveStreamRequest>, Status> {
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel) => Err(Status::cancelled(
+            "btrfs receive cancelled while waiting for stream input",
+        )),
+        () = tokio::time::sleep_until(deadline) => Err(Status::deadline_exceeded(
+            "btrfs receive timed out waiting for stream input",
+        )),
+        msg = inbound.message() => msg,
+    }
+}
 
 fn log_best_effort_cleanup<T, E: std::fmt::Display>(
     operation: &str,
@@ -306,7 +465,8 @@ macro_rules! sandbox_codec_request {
 sandbox_codec_request!(
     BtrfsEncodeRootfsSendRequest,
     BtrfsEncodeSnapshotRootfsSendRequest,
-    BtrfsReceiveInstanceRequest
+    BtrfsReceiveInstanceRequest,
+    BtrfsReceiveStreamHeader
 );
 
 /// The cache partition an [`EnvironmentTemplateBuild`] names, derived from
@@ -1366,6 +1526,326 @@ impl NodeManagerService {
         self.disk_admission
             .release_after_success(disk_reservation)
             .await;
+        Ok(Response::new(BtrfsReceiveInstanceResponse {}))
+    }
+
+    pub(super) async fn btrfs_receive_stream(
+        &self,
+        request: Request<tonic::Streaming<BtrfsReceiveStreamRequest>>,
+    ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
+        let peer = self.authorize_peer_identity(
+            &request,
+            "BtrfsReceiveStream",
+            ALLOW_NODEMGR_ADMIN_SBXMGR_OR_VOLMGR,
+        )?;
+        let receive_deadline = tokio::time::Instant::now() + BTRFS_RECEIVE_STREAM_BUDGET;
+        let mut inbound = request.into_inner();
+        let first = tokio::time::timeout_at(receive_deadline, inbound.message())
+            .await
+            .map_err(|_| {
+                Status::deadline_exceeded("BtrfsReceiveStream timed out waiting for header")
+            })??
+            .ok_or_else(|| Status::invalid_argument("BtrfsReceiveStream requires a header"))?;
+        let header = match first.payload {
+            Some(btrfs_receive_stream_request::Payload::Header(header)) => header,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "first BtrfsReceiveStream message must be header",
+                ));
+            }
+        };
+        let sandbox_id = header.sandbox_id.clone();
+        validate_sandbox_id(&sandbox_id)?;
+        let candidates = header.parent_candidates()?;
+        let target: InstanceTarget = header
+            .target
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("instance target is required"))?
+            .try_into()?;
+        authorize_stream_receive_target(peer.principal(), target)?;
+        let expected_stream_bytes = header.expected_stream_bytes;
+
+        let sandbox_id_key = sandbox_id.clone();
+        self.run_artifact_mutation(&sandbox_id_key, move |service| async move {
+            service
+                .btrfs_receive_stream_inner(
+                    &sandbox_id,
+                    candidates,
+                    target,
+                    expected_stream_bytes,
+                    receive_deadline,
+                    inbound,
+                )
+                .await
+        })
+        .await
+    }
+
+    async fn btrfs_receive_stream_inner(
+        &self,
+        sandbox_id: &str,
+        candidates: Vec<TemplateBuildTarget>,
+        target: InstanceTarget,
+        expected_stream_bytes: u64,
+        receive_deadline: tokio::time::Instant,
+        mut inbound: tonic::Streaming<BtrfsReceiveStreamRequest>,
+    ) -> Result<Response<BtrfsReceiveInstanceResponse>, Status> {
+        let _gate = self.lock_sandbox_cgroups(sandbox_id).await;
+        let sandbox_root = self.instance_target_root(sandbox_id, target).await?;
+        let instance_path = sandbox_root.join("instance");
+        let cancel = self
+            .artifact_work
+            .as_ref()
+            .map(|owner| owner.cancel.clone());
+
+        let mut filter = super::btrfs_send_stream::ValidatingCommandFilter::new();
+        let mut initial_validated = Vec::with_capacity(64 * 1024);
+        let mut preflight_consumed_bytes: u64 = 0;
+        let mut stream_eof = false;
+
+        // Validate the stream header and first command (typically < 256 bytes)
+        // before spawning `btrfs receive` so a missing template partition or
+        // non-v1 stream fails fast with zero disk writes.
+        while filter.parent_uuid().is_none() {
+            match next_stream_message(&mut inbound, cancel.as_ref(), receive_deadline).await? {
+                Some(msg) => {
+                    let chunk = match msg.payload {
+                        Some(btrfs_receive_stream_request::Payload::Chunk(chunk)) => chunk,
+                        _ => {
+                            return Err(Status::invalid_argument(
+                                "BtrfsReceiveStream body messages must be chunks",
+                            ));
+                        }
+                    };
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    preflight_consumed_bytes = preflight_consumed_bytes
+                        .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                    filter
+                        .feed(&chunk, |validated| {
+                            initial_validated.extend_from_slice(validated);
+                            Ok::<(), ()>(())
+                        })
+                        .map_err(|err| match err {
+                            super::btrfs_send_stream::FilterError::Framing(framing_err) => {
+                                Status::invalid_argument(format!(
+                                    "invalid btrfs send stream: {framing_err}"
+                                ))
+                            }
+                            super::btrfs_send_stream::FilterError::Emit(()) => {
+                                Status::internal("unreachable")
+                            }
+                        })?;
+                }
+                None => {
+                    stream_eof = true;
+                    break;
+                }
+            }
+        }
+
+        if stream_eof && filter.parent_uuid().is_none() {
+            return Err(Status::invalid_argument(
+                "btrfs send stream ended before first command",
+            ));
+        }
+
+        validate_initial_stream_subvolume(&initial_validated)?;
+
+        let stream_parent = filter.parent_uuid().flatten();
+        let template = self
+            .off_runtime("validate streamed restore template", move || {
+                let candidates = with_cached_partitions(candidates);
+                let passing = checked_parent_candidates(candidates, |template| {
+                    let template_dir = template.digest_dir();
+                    let template_path = template_dir.as_path();
+                    let template_info = artifact_fs::info(template_path).map_err(|e| {
+                        Status::failed_precondition(format!(
+                            "btrfs-send restore needs template {} as a btrfs subvolume on \
+                                 this node; read_subvolume_info({}) failed: {e}",
+                            template,
+                            template_path.display(),
+                        ))
+                    })?;
+                    let expected_received = template.received_uuid();
+                    if template_info.received_uuid != Some(expected_received) {
+                        return Err(Status::failed_precondition(format!(
+                            "btrfs-send restore needs template {} \
+                                 received_uuid={expected_received} on this node; got {:?}. The \
+                                 template was installed before the stamp landed; force a \
+                                 re-install via tmplmgr to recover.",
+                            template, template_info.received_uuid,
+                        )));
+                    }
+                    Ok(())
+                })?;
+                choose_stream_parent(passing, stream_parent)
+            })
+            .await?;
+
+        let initial_stream_reservation = expected_stream_bytes.max(preflight_consumed_bytes);
+        let restore_reservation_bytes = if initial_stream_reservation > 0 {
+            let total = initial_stream_reservation
+                .checked_add(self.disk_admission.config().allocation_reservation_bytes)
+                .ok_or_else(|| {
+                    Status::invalid_argument("expected_stream_bytes overflows disk reservation")
+                })?;
+            Some(total)
+        } else {
+            None
+        };
+        let mut disk_reservation = self.disk_admission.reserve(
+            crate::disk_admission::DiskAllocationOperation::BtrfsReceiveInstance,
+            restore_reservation_bytes,
+        )?;
+
+        let remaining_budget = receive_deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| Status::deadline_exceeded("btrfs receive timed out before execution"))?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Status>>(8);
+        let owner = self.artifact_work.clone();
+        let receiver_failed = tokio_util::sync::CancellationToken::new();
+        let receiver_failed_worker = receiver_failed.clone();
+        let receive_fut =
+            self.off_runtime("receive and publish streamed btrfs stream", move || {
+                let receive = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?;
+                receive.receive_streamed(
+                    &initial_validated,
+                    rx,
+                    &mut filter,
+                    remaining_budget,
+                    owner.as_ref().map(|owner| &owner.cancel),
+                    &receiver_failed_worker,
+                )
+            });
+
+        let disk_admission = std::sync::Arc::clone(&self.disk_admission);
+        let receiver_failed_pump = receiver_failed.clone();
+        let cancel_pump = cancel.clone();
+        let pump_fut = async move {
+            const STREAM_RESERVATION_GROWTH_QUANTUM: u64 = 16 * 1024 * 1024;
+            let mut streamed_bytes = preflight_consumed_bytes;
+            let mut reserved_stream_bytes = initial_stream_reservation;
+            if !stream_eof {
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        () = receiver_failed_pump.cancelled() => break,
+                        () = wait_for_cancel(cancel_pump.as_ref()) => {
+                            let _ = tx
+                                .send(Err(Status::cancelled(
+                                    "btrfs receive cancelled while waiting for stream",
+                                )))
+                                .await;
+                            break;
+                        }
+                        () = tokio::time::sleep_until(receive_deadline) => {
+                            let _ = tx
+                                .send(Err(Status::deadline_exceeded(
+                                    "btrfs receive timed out waiting for stream",
+                                )))
+                                .await;
+                            break;
+                        }
+                        msg = inbound.message() => msg,
+                    };
+                    match next {
+                        Ok(Some(msg)) => {
+                            let item = match msg.payload {
+                                Some(btrfs_receive_stream_request::Payload::Chunk(chunk)) => {
+                                    streamed_bytes = streamed_bytes.saturating_add(
+                                        u64::try_from(chunk.len()).unwrap_or(u64::MAX),
+                                    );
+                                    if streamed_bytes > reserved_stream_bytes {
+                                        let deficit =
+                                            streamed_bytes.saturating_sub(reserved_stream_bytes);
+                                        let growth = deficit.max(STREAM_RESERVATION_GROWTH_QUANTUM);
+                                        if let Err(status) = disk_admission.grow_reservation(
+                                            &mut disk_reservation,
+                                            crate::disk_admission::DiskAllocationOperation::BtrfsReceiveInstance,
+                                            growth,
+                                        ) {
+                                            Err(status)
+                                        } else {
+                                            reserved_stream_bytes =
+                                                reserved_stream_bytes.saturating_add(growth);
+                                            Ok(chunk)
+                                        }
+                                    } else {
+                                        Ok(chunk)
+                                    }
+                                }
+                                _ => Err(Status::invalid_argument(
+                                    "BtrfsReceiveStream body messages must be chunks",
+                                )),
+                            };
+                            let is_err = item.is_err();
+                            let sent = tokio::select! {
+                                biased;
+                                () = receiver_failed_pump.cancelled() => false,
+                                () = wait_for_cancel(cancel_pump.as_ref()) => false,
+                                () = tokio::time::sleep_until(receive_deadline) => {
+                                    tokio::select! {
+                                        biased;
+                                        () = receiver_failed_pump.cancelled() => {},
+                                        _ = tx.send(Err(Status::deadline_exceeded(
+                                            "btrfs receive timed out waiting for stream",
+                                        ))) => {},
+                                    }
+                                    false
+                                }
+                                res = tx.send(item) => res.is_ok(),
+                            };
+                            if !sent || is_err {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(status) => {
+                            let _ = tx.send(Err(status)).await;
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(tx);
+            disk_reservation
+        };
+
+        let pump_handle = tokio::spawn(pump_fut);
+        let receive_result = receive_fut.await;
+        receiver_failed.cancel();
+        let disk_reservation = pump_handle.await.ok();
+        receive_result.inspect_err(|status| {
+            if status.code() != tonic::Code::Cancelled {
+                crate::metrics::node_manager::btrfs_receive_failed();
+                tracing::warn!(
+                    sandbox_id,
+                    template = %template.name,
+                    content_hash = %template.content_hash,
+                    partition = %template.partition,
+                    code = ?status.code(),
+                    error = status.message(),
+                    "btrfs-send codec: streamed restore receive failed"
+                );
+            }
+        })?;
+
+        tracing::info!(
+            sandbox_id,
+            template = %template.name,
+            content_hash = %template.content_hash,
+            partition = %template.partition,
+            instance = %instance_path.display(),
+            "btrfs-send codec: instance reconstructed from streamed btrfs receive"
+        );
+        if let Some(disk_reservation) = disk_reservation {
+            self.disk_admission
+                .release_after_success(disk_reservation)
+                .await;
+        }
         Ok(Response::new(BtrfsReceiveInstanceResponse {}))
     }
 

@@ -427,3 +427,110 @@ fn receiver_namespace_follows_host_unmounts_and_stays_contained() {
     assert!(child.wait().unwrap().success());
     drop(mounts);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receive_streamed_refuses_to_overwrite_existing_instance_or_exchanged_scope() {
+    use crate::service::btrfs_send_stream::ValidatingCommandFilter;
+
+    // 1. Existing `instance` directory (e.g. a displaced canonical sandbox disk
+    //    after canonical-root exchange) must be rejected without touching it.
+    let temp = tempfile::tempdir().unwrap();
+    let instance_dir = temp.path().join("instance");
+    std::fs::create_dir(&instance_dir).unwrap();
+    std::fs::write(instance_dir.join("marker"), b"keep-prior-canonical").unwrap();
+
+    let root = ReceiveRoot::open(temp.path()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let mut filter = ValidatingCommandFilter::new();
+    let receiver_failed = CancellationToken::new();
+    let err = root
+        .receive_streamed(
+            &[],
+            rx,
+            &mut filter,
+            std::time::Duration::from_secs(5),
+            None,
+            &receiver_failed,
+        )
+        .expect_err("receive_streamed must refuse existing instance");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        receiver_failed.is_cancelled(),
+        "early target rejection must signal receiver_failed so pump stops immediately"
+    );
+    assert_eq!(
+        std::fs::read(instance_dir.join("marker")).unwrap(),
+        b"keep-prior-canonical",
+        "existing instance must remain completely untouched"
+    );
+
+    // 2. Exchanged scope carrying `.canonical-restore-exchange.json` must also
+    //    be rejected without modifying the directory.
+    let exchanged = tempfile::tempdir().unwrap();
+    let receipt = exchanged.path().join(".canonical-restore-exchange.json");
+    std::fs::write(&receipt, b"{}").unwrap();
+    let root = ReceiveRoot::open(exchanged.path()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let mut filter = ValidatingCommandFilter::new();
+    let receiver_failed = CancellationToken::new();
+    let err = root
+        .receive_streamed(
+            &[],
+            rx,
+            &mut filter,
+            std::time::Duration::from_secs(5),
+            None,
+            &receiver_failed,
+        )
+        .expect_err("receive_streamed must refuse exchanged scope");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(receipt.exists());
+
+    // 3. A fresh restore scope with `snapshot/` and `snapshots/` prepared by
+    //    sbx-mgr (without `instance` or exchange receipt) must be accepted.
+    let fresh = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fresh.path().join("snapshot")).unwrap();
+    std::fs::create_dir(fresh.path().join("snapshots")).unwrap();
+    let fresh_root = ReceiveRoot::open(fresh.path()).unwrap();
+    fresh_root
+        .ensure_fresh_restore_target()
+        .expect("sbx-mgr prepared restore scope layout with snapshots/ must be accepted");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_entry_noreplace_rolls_back_only_own_instance_on_sync_failure() {
+    // 1. If renameat2 succeeds and directory sync_all subsequently fails, roll
+    //    back the newly published `instance` so retries are not blocked.
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("instance.ro")).unwrap();
+    std::fs::write(temp.path().join("instance.ro/rootfs.ext4"), b"new").unwrap();
+    let dir = trusted_paths::open_directory(temp.path()).unwrap();
+    let err = publish_entry_noreplace(&dir, |_| Err(std::io::Error::other("sync io error")))
+        .expect_err("sync failure must propagate");
+    assert_ne!(err.code(), tonic::Code::Ok);
+    assert!(
+        !temp.path().join("instance").exists(),
+        "instance created by this rename must be rolled back when sync fails"
+    );
+    assert!(!temp.path().join("instance.ro").exists());
+
+    // 2. If `instance` already existed before publish, RENAME_NOREPLACE fails
+    //    with FailedPrecondition and never removes the pre-existing `instance`.
+    let existing = tempfile::tempdir().unwrap();
+    std::fs::create_dir(existing.path().join("instance")).unwrap();
+    std::fs::write(existing.path().join("instance/marker"), b"pre-existing").unwrap();
+    std::fs::create_dir(existing.path().join("instance.ro")).unwrap();
+    let dir = trusted_paths::open_directory(existing.path()).unwrap();
+    let err = publish_entry_noreplace(&dir, |_| {
+        panic!("sync_dir must not run when RENAME_NOREPLACE fails with EEXIST")
+    })
+    .expect_err("pre-existing instance must fail with FailedPrecondition");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        std::fs::read(existing.path().join("instance/marker")).unwrap(),
+        b"pre-existing",
+        "pre-existing instance must remain untouched"
+    );
+}
