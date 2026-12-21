@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    InsertVolumeError, LiveVolume, NewVolume, VolumeRows, count_expired_volumes, insert_volume,
-    org_volume_rows, prune_expired_volumes, user_volume_rows, volume_by_id,
+    InsertVolumeError, LiveVolume, NewVolume, VolumeRows, count_expired_volumes, delete_volume,
+    insert_volume, org_volume_rows, prune_expired_volumes, user_volume_rows, volume_by_id,
 };
 
 type StoredVolume = (
@@ -882,4 +882,171 @@ async fn volume_by_id_is_a_decode_error_when_the_owner_source_is_not_one_the_enu
         .expect_err("a volume of a user with an owner source the enum does not have was read");
     assert_eq!(error.kind(), DbErrorKind::Decode, "{error}");
     Ok(())
+}
+
+/// A volume id that no organization or user has: a delete with its values mixed up fails.
+fn vol(n: u128) -> Uuid {
+    id(1000 + n)
+}
+
+/// A delete removes the row that has the id and the organization, and
+/// reports that it did.
+#[tokio::test]
+async fn delete_volume_removes_the_row_and_reports_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    insert(&db.pool, vol(1)).await?;
+    assert!(volume_by_id(&db.pool, org, vol(1)).await?.is_some());
+
+    assert!(delete_volume(&db.pool, org, vol(1)).await?);
+    assert!(volume_ids(&db.pool).await?.is_empty());
+    assert_eq!(volume_by_id(&db.pool, org, vol(1)).await?, None);
+    Ok(())
+}
+
+/// A second delete of the same volume reports that it removed nothing, as
+/// does the delete of an id that no row has. Neither removes another row.
+#[tokio::test]
+async fn delete_volume_reports_nothing_removed_on_a_second_call() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    insert(&db.pool, vol(1)).await?;
+    insert(&db.pool, vol(2)).await?;
+
+    assert!(delete_volume(&db.pool, org, vol(1)).await?);
+    assert!(!delete_volume(&db.pool, org, vol(1)).await?);
+    assert!(!delete_volume(&db.pool, org, vol(9)).await?);
+    assert_eq!(volume_ids(&db.pool).await?, [vol(2)]);
+    Ok(())
+}
+
+/// A delete needs the id and the organization of the row. Each of two
+/// organizations has one volume. Neither removes the other's, and both rows
+/// are still there afterwards. Then each removes its own.
+#[tokio::test]
+async fn delete_volume_leaves_the_row_of_another_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let other_org = id(100);
+    insert_org_with_user(&db.pool, other_org, id(201)).await?;
+    insert(&db.pool, vol(1)).await?;
+    insert_for(&db.pool, vol(2), other_org, id(201)).await?;
+
+    for (org, volume) in [(SEED_ORG_ID, vol(2)), (other_org, vol(1))] {
+        let deleted = delete_volume(&db.pool, OrgId::from_uuid(org), volume).await?;
+        assert!(!deleted, "{org} {volume}");
+    }
+    assert_eq!(volume_ids(&db.pool).await?, [vol(1), vol(2)]);
+
+    for (org, volume) in [(SEED_ORG_ID, vol(1)), (other_org, vol(2))] {
+        let deleted = delete_volume(&db.pool, OrgId::from_uuid(org), volume).await?;
+        assert!(deleted, "{org} {volume}");
+    }
+    assert!(volume_ids(&db.pool).await?.is_empty());
+    Ok(())
+}
+
+/// Give `volume` a `created_at` that is `past_expiry_micros` microseconds
+/// before the instant that is 720 hours before the database's `now()`. A
+/// microsecond is the resolution of the column.
+async fn backdate_micros(
+    executor: impl Executor<'_>,
+    volume: Uuid,
+    past_expiry_micros: i64,
+) -> TestResult {
+    sqlx::query(sql!(
+        "UPDATE volumes
+            SET created_at = now() - INTERVAL '720 hours'
+                             - ($2::BIGINT * INTERVAL '1 microsecond')
+          WHERE id = $1"
+    ))
+    .bind(volume)
+    .bind(past_expiry_micros)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// A delete does not remove an expired volume, and it draws the line where
+/// [`volume_by_id`] draws it, to the microsecond. It removes a volume that
+/// is one microsecond short of 720 hours. It leaves one that is exactly 720
+/// hours old and one that is a microsecond older, and the pass deletes those
+/// two.
+///
+/// One transaction seeds the rows and calls the verbs, so they all judge by
+/// one `now()`. The test does not sleep and does not read the wall clock.
+#[tokio::test]
+async fn delete_volume_leaves_a_volume_that_is_exactly_720_hours_old() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    // (volume, microseconds past 720 hours, whether it is live).
+    let cases = [(vol(1), -1, true), (vol(2), 0, false), (vol(3), 1, false)];
+
+    let mut tx = db.pool.begin().await?;
+    for (volume, past_expiry_micros, _) in cases {
+        insert(&mut *tx, volume).await?;
+        backdate_micros(&mut *tx, volume, past_expiry_micros).await?;
+    }
+    for (volume, _, live) in cases {
+        let read = volume_by_id(&mut *tx, org, volume).await?;
+        assert_eq!(read.is_some(), live, "volume {volume}");
+        let deleted = delete_volume(&mut *tx, org, volume).await?;
+        assert_eq!(deleted, live, "volume {volume}");
+    }
+    assert_eq!(volume_ids(&mut *tx).await?, [vol(2), vol(3)]);
+    assert_eq!(count_expired_volumes(&mut *tx).await?, 2);
+    assert_eq!(prune_expired_volumes(&mut *tx, 10).await?, 2);
+    assert!(volume_ids(&mut *tx).await?.is_empty());
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// A delete removes one row. The organization has three volumes, two of one
+/// user and one of another. The delete of one leaves the other two: the
+/// table goes from three rows to two, and every column of the two is as it
+/// was.
+#[tokio::test]
+async fn delete_volume_leaves_the_other_volumes_of_the_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    insert_user(&db.pool, SEED_ORG_ID, id(201)).await?;
+    insert(&db.pool, vol(1)).await?;
+    insert(&db.pool, vol(2)).await?;
+    insert_for(&db.pool, vol(3), SEED_ORG_ID, id(201)).await?;
+    let before = [
+        stored(&db.pool, vol(1)).await?,
+        stored(&db.pool, vol(3)).await?,
+    ];
+    assert_eq!(volume_ids(&db.pool).await?.len(), 3);
+
+    assert!(delete_volume(&db.pool, OrgId::from_uuid(SEED_ORG_ID), vol(2)).await?);
+    assert_eq!(volume_ids(&db.pool).await?, [vol(1), vol(3)]);
+    let after = [
+        stored(&db.pool, vol(1)).await?,
+        stored(&db.pool, vol(3)).await?,
+    ];
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// [`delete_volume`] does not check the owner of the row it deletes. That
+/// rests on one fact: no statement of this crate, which owns the table,
+/// changes a row after its insert, so the owner that a caller read is the
+/// owner at the delete. This test fails when the production file gains an
+/// `UPDATE` of `volumes`, or an upsert. A verb that changes `user_id` or
+/// `org_id` must then lock the row, and the delete must check the owner
+/// under that lock.
+///
+/// The test does not see a statement in another crate, a statement built
+/// at run time, or a second production file of this crate.
+#[test]
+fn the_store_changes_no_volume_after_its_insert() {
+    let words: Vec<&str> = include_str!("lib.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let code = words.join(" ").to_ascii_lowercase();
+    // The scan sees the statements: the table's two deletes are in it.
+    assert_eq!(code.matches("delete from volumes").count(), 2);
+    assert_eq!(code.matches("update volumes").count(), 0);
+    assert_eq!(code.matches("do update").count(), 0);
 }

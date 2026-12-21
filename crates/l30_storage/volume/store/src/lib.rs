@@ -9,8 +9,9 @@
 //! expired. The table has no state column, so the age of a row, by the
 //! database clock, is all that says so. One SQL predicate in this crate
 //! defines the rule, and every verb that asks whether a row is expired
-//! ([`volume_by_id`], [`prune_expired_volumes`], [`count_expired_volumes`],
-//! [`user_volume_rows`], [`org_volume_rows`]) is built from it.
+//! ([`volume_by_id`], [`delete_volume`], [`prune_expired_volumes`],
+//! [`count_expired_volumes`], [`user_volume_rows`], [`org_volume_rows`]) is
+//! built from it.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -188,6 +189,46 @@ pub async fn volume_by_id(
         upstream_subject_id: row.try_get("upstream_subject_id")?,
         upstream_org_id: row.try_get("upstream_org_id")?,
     }))
+}
+
+/// Delete the volume `id` of the organization `org_id`, and return whether
+/// it deleted a row.
+///
+/// `false` when no row has that id, when the row is of another organization,
+/// and when the row is expired. [`volume_by_id`] reads `None` in each of
+/// these cases. An expired row stays until [`prune_expired_volumes`]
+/// deletes it.
+///
+/// One statement applies the three conditions to the row it deletes. It
+/// takes no row lock first and reads no other table.
+///
+/// The statement does not look at `user_id`. A caller that lets only the
+/// owner delete reads the row with [`volume_by_id`] first and checks the
+/// owner there. That check still holds at the delete, because no statement
+/// changes the `user_id` or the `org_id` of a row after its insert: this
+/// crate, which owns the table, has no `UPDATE` of it. A verb that changes
+/// either must lock the row first, and this delete must then check the owner
+/// under that lock.
+pub async fn delete_volume(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    id: Uuid,
+) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!(
+            "DELETE FROM volumes v
+              WHERE v.id = $1
+                AND v.org_id = $2
+                AND NOT ({expired})"
+        ))
+    });
+    let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(id)
+        .bind(org_id)
+        .execute(executor.into_sqlx())
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Delete up to `max_records` expired volumes, oldest first by `created_at`
