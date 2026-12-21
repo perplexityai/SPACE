@@ -213,3 +213,37 @@ async fn drain_wait_does_not_accept_a_drained_read_after_the_deadline() {
     );
     assert_eq!(start.elapsed(), std::time::Duration::from_millis(50));
 }
+
+#[tokio::test(start_paused = true)]
+async fn drain_wait_refuses_a_drained_read_that_finishes_with_the_deadline() {
+    let start = tokio::time::Instant::now();
+    // The read and the deadline become ready together; the read is polled
+    // first, but its answer arrives too late to count.
+    let error = wait_until_drained(
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(1),
+        || async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(draining(0, 0))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("finished at the deadline"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(50));
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_wait_with_a_zero_timeout_still_accepts_its_one_read() {
+    let status = wait_until_drained(
+        std::time::Duration::ZERO,
+        std::time::Duration::from_secs(1),
+        || async { Ok(draining(0, 0)) },
+    )
+    .await
+    .unwrap();
+    assert!(status.drained);
+}
