@@ -85,7 +85,7 @@ for node in $nodes; do
       die "cannot verify the Bazel images for $KIND_CLUSTER; check the build or recreate the cluster"
     read -r _ _ SPACE_KIND_NODE_IMAGE_ID _ SPACE_KIND_BASE_NODE_IMAGE_ID <<<"$images"
     export SPACE_KIND_PREBUILT_NODES=1 SPACE_KIND_NODE_IMAGE_ID SPACE_KIND_BASE_NODE_IMAGE_ID
-    exec bash "$SCRIPT_DIR/check-kind-node-image.sh" "$KIND_CLUSTER"
+    exec bash "$SCRIPT_DIR/check-kind-node-image.sh" "$@"
   elif [[ "$tag" != "$expected_tag" ]]; then
     stale+=("$node runs SPACE Kind node image $tag; this tree builds $expected_tag")
   fi
