@@ -3062,12 +3062,14 @@ impl SandboxManagerService {
                 false
             }
         };
+        if request.completion == CleanupCompletion::DeleteRow {
+            self.watchdog.remove_sandbox(sandbox_id).await;
+            self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
+        }
         self.cancel_route_streams_for_generation(
             parsed_sandbox_id,
             admission.expected_execution_generation(parsed_sandbox_id)?,
         )?;
-        self.watchdog.remove_sandbox(sandbox_id).await;
-        self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
         if row_missing {
             // A late legacy Delete can arrive after durable deletion removed
             // the row: not authority to send an unfenced node cleanup or

@@ -434,6 +434,8 @@ async fn unpersisted_delete_refusal_keeps_monitoring_and_unmarked_disarms_it() {
             .snapshot_scheduler
             .add_sandbox(id.clone(), "seed".to_owned())
             .await;
+        assert!(service.watchdog.sidecar_info_for_test(&id).await.is_some());
+        assert!(service.snapshot_scheduler.is_active(&id).await);
         let err = Rpc::Delete.call(&service, &id, false).await;
         assert_eq!(
             err.code(),
@@ -444,7 +446,12 @@ async fn unpersisted_delete_refusal_keeps_monitoring_and_unmarked_disarms_it() {
             },
             "marked={marked}: {err}"
         );
-        assert_eq!(nm.calls().is_empty(), marked);
+        let cleanup_calls = nm
+            .calls()
+            .into_iter()
+            .filter(|call| call == "CleanupSandbox")
+            .count();
+        assert_eq!(cleanup_calls, usize::from(!marked));
         assert_eq!(
             service.watchdog.sidecar_info_for_test(&id).await.is_some(),
             marked
