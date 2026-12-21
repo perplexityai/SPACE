@@ -93,6 +93,8 @@ command_probes:
   # before any cluster work. Use only offline fixture settings.
   - image: api
     entrypoint: /usr/bin/env
+    # The runner creates a TemporaryDirectory for suite failure details.
+    scratch_tmp: true
     argv:
       - -i
       - E2B_DOMAIN=example.invalid
