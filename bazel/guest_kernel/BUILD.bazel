@@ -1,5 +1,5 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
-load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@space_dev_test_rules//:defs.bzl", "sh_test")
 load("//bazel:pytest.bzl", "space_py_test")
 
@@ -64,6 +64,41 @@ py_binary(
             "@patchelf",
         ],
         visibility = ["//visibility:public"],
+    )
+    for arch in (
+        "x86_64",
+        "aarch64",
+    )
+]
+
+# Hermetic, RBE-cacheable QEMU TCG boot smoke tests for both architectures.
+# Verifies vmlinux.bin.sha256, resolved netfilter Kconfig symbols, and boot to
+# the expected VFS root handoff under pinned QEMU from @guest_kernel_qemu_apt.
+[
+    py_test(
+        name = "guest_kernel_smoke_" + arch + "_test",
+        size = "small",
+        srcs = ["qemu_smoke_test.py"],
+        args = [
+            "--arch=" + arch,
+            "--qemu-tar=$(rlocationpath @guest_kernel_qemu_apt//:flat)",
+            "--vmlinux=$(rlocationpath :" + arch + "/vmlinux.bin)",
+            "--sha256=$(rlocationpath :" + arch + "/vmlinux.bin.sha256)",
+            "--config=$(rlocationpath :" + arch + "/config)",
+        ],
+        data = [
+            ":" + arch + "/config",
+            ":" + arch + "/vmlinux.bin",
+            ":" + arch + "/vmlinux.bin.sha256",
+            "@guest_kernel_qemu_apt//:flat",
+        ],
+        exec_compatible_with = _LINUX_AMD64_ONLY,
+        main = "qemu_smoke_test.py",
+        tags = ["guest-kernel"],
+        deps = [
+            ":sysroot_lib",
+            "@rules_python//python/runfiles",
+        ],
     )
     for arch in (
         "x86_64",
