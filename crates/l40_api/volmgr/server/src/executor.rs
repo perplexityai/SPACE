@@ -1059,6 +1059,37 @@ fn codec_admission_closed(closed: CodecAdmissionClosed) -> JobError {
     JobError::Retriable(closed.to_string())
 }
 
+/// Lightweight handle sharing the executor's object store, credentials config,
+/// and codec admission pool for direct streaming `S3 -> node-manager` pulls.
+#[derive(Clone)]
+pub(crate) struct StreamPullContext {
+    store: Arc<dyn ObjectStore>,
+    static_credentials: Option<pplx_space_object_store::ObjectCredentials>,
+    codec: CodecAdmission,
+    codec_priority_threshold: Option<JobPriority>,
+}
+
+impl StreamPullContext {
+    pub(crate) fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub(crate) fn static_credentials(&self) -> Option<&pplx_space_object_store::ObjectCredentials> {
+        self.static_credentials.as_ref()
+    }
+
+    pub(crate) async fn acquire_codec(
+        &self,
+        priority: JobPriority,
+    ) -> Result<CodecPermit, CodecAdmissionClosed> {
+        let codec_priority = match self.codec_priority_threshold {
+            Some(threshold) if priority >= threshold => CodecPriority::High,
+            _ => CodecPriority::Normal,
+        };
+        self.codec.acquire(codec_priority).await
+    }
+}
+
 /// Executor tuning resolved by the volume-manager binary and passed into the
 /// service. Groups the knobs that the transfer executor needs so the service
 /// constructor stays narrow.
@@ -1172,6 +1203,15 @@ impl TransferExecutor {
 
     pub fn shadow_comparison_controller(&self) -> ShadowComparisonController {
         self.shadow_comparisons.clone()
+    }
+
+    pub(crate) fn stream_pull_context(&self) -> StreamPullContext {
+        StreamPullContext {
+            store: Arc::clone(&self.store),
+            static_credentials: self.config.static_credentials.clone(),
+            codec: self.codec.clone(),
+            codec_priority_threshold: self.codec_priority_threshold,
+        }
     }
 
     #[cfg(test)]

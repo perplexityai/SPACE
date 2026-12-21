@@ -279,6 +279,27 @@ impl VolumeManager for VolumeManagerService {
         self.submit_btrfs_push(req).await.map(Response::new)
     }
 
+    async fn pull_btrfs_receive(
+        &self,
+        request: Request<crate::proto::PullBtrfsReceiveRequest>,
+    ) -> Result<Response<crate::proto::PullBtrfsReceiveResponse>, Status> {
+        let peer = self.peer_authorizer.authorize_request(
+            &request,
+            "pull_btrfs_receive",
+            SANDBOX_MANAGER_PEERS,
+        )?;
+        let admission = self.transfer_admission.enter()?;
+        let req = request.into_inner();
+        let target_subject = parse_request_subject(&format!("sandbox:{}", req.sandbox_id))?;
+        self.authorize_sandbox_subject(&peer, &target_subject, "pull_btrfs_receive")?;
+        let subject = parse_request_subject(&req.subject_id)?;
+        self.authorize_transfer_subject(&peer, &subject, "pull_btrfs_receive")?;
+        let uri = parse_uri(&req.s3_uri)?;
+        self.execute_pull_btrfs_receive(&subject, &uri, req, admission)
+            .await
+            .map(Response::new)
+    }
+
     async fn submit_pull_file(
         &self,
         request: Request<PullFileRequest>,
@@ -440,7 +461,7 @@ impl VolumeManager for VolumeManagerService {
         )?;
         let _admission = self.transfer_admission.enter()?;
         let request = request.into_inner();
-        let job_ids = match request.selector {
+        let (job_ids, cancel_scope) = match request.selector {
             Some(CancelTransferSelector::JobId(job_id)) => {
                 let job_id = parse_job_id(&job_id)?;
                 let job = self.worker.get_job(&job_id)?.ok_or_else(|| {
@@ -452,16 +473,17 @@ impl VolumeManager for VolumeManagerService {
                         "transfer job {job_id} is not a pull"
                     )));
                 }
-                vec![job_id]
+                (vec![job_id], None)
             }
             Some(CancelTransferSelector::TransferScopeId(scope)) => {
                 let scope: TransferScopeId = scope.parse().map_err(|error| {
                     Status::invalid_argument(format!("transfer_scope_id: {error}"))
                 })?;
                 let conn = self.lock_db()?;
-                transfer_scope_job_ids(&conn, scope).map_err(|error| {
+                let job_ids = transfer_scope_job_ids(&conn, scope).map_err(|error| {
                     Status::internal(format!("query transfer scope jobs: {error}"))
-                })?
+                })?;
+                (job_ids, Some(scope))
             }
             None => {
                 return Err(Status::invalid_argument(
@@ -479,16 +501,37 @@ impl VolumeManager for VolumeManagerService {
                 .ok_or_else(|| Status::not_found(format!("transfer job not found: {job_id}")))?;
             self.authorize_job(&peer, &job, "cancel_transfer")?;
         }
+        let stream_wait = if let Some(scope) = cancel_scope {
+            let allow_retire_when_empty = SANDBOX_MANAGER_PEERS.contains(&peer.principal());
+            Some(self.stream_receive_scopes.begin_cancel_scope(
+                scope,
+                allow_retire_when_empty,
+                |subject| self.authorize_transfer_subject(&peer, subject, "cancel_transfer"),
+            )?)
+        } else {
+            None
+        };
 
         // Request every cancellation concurrently so a large restore scope
         // does not keep later transfers writing while the first one drains.
-        let cancelled =
+        let durable_cancel =
             futures_util::future::join_all(job_ids.into_iter().map(|job_id| async move {
                 self.worker
                     .cancel_job_and_wait(&job_id, self.worker.worst_case_runtime())
                     .await
-            }))
-            .await
+            }));
+        let stream_cancel = async move {
+            match stream_wait {
+                Some(wait) => {
+                    crate::btrfs_receive::StreamReceiveScopeRegistry::wait_for_cancelled_scope(wait)
+                        .await
+                }
+                None => Ok(()),
+            }
+        };
+        let (cancelled_results, stream_cancel_result) = tokio::join!(durable_cancel, stream_cancel);
+        stream_cancel_result?;
+        let cancelled = cancelled_results
             .into_iter()
             .collect::<Result<Vec<_>, Status>>()?;
         Ok(Response::new(CancelTransferResponse {

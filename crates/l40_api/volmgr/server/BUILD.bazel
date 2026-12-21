@@ -10,6 +10,7 @@ space_rust_library(
     srcs = [
         "src/artifact.rs",
         "src/btrfs_push.rs",
+        "src/btrfs_receive.rs",
         "src/credentials.rs",
         "src/crypto.rs",
         "src/db.rs",
@@ -136,6 +137,7 @@ space_rust_test(
         "src/artifact.rs",
         "src/artifact/tests.rs",
         "src/btrfs_push.rs",
+        "src/btrfs_receive.rs",
         "src/credentials.rs",
         "src/credentials/tests.rs",
         "src/crypto.rs",

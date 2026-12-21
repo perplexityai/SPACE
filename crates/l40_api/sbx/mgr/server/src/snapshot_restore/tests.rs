@@ -1338,6 +1338,7 @@ async fn btrfs_staging_receives_as_soon_as_its_inputs_are_ready() {
         });
         run_btrfs_staging(
             transfer(template_ms),
+            None,
             vec![transfer(rootfs_ms)],
             memory_ms.into_iter().map(transfer).collect(),
             |()| Box::pin(async { Ok(()) }),
@@ -1383,6 +1384,7 @@ async fn btrfs_staging_joins_failures_before_cleanup_and_preserves_error_order()
         };
         let result = run_btrfs_staging(
             stage(1, "template", 10),
+            None,
             vec![stage(2, "rootfs", 20)],
             vec![stage(4, "runtime", 100)],
             |()| stage(16, "ensure_parent", 15),
@@ -1408,6 +1410,162 @@ async fn btrfs_staging_joins_failures_before_cleanup_and_preserves_error_order()
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn btrfs_staging_streamed_path_skips_staged_pull_and_preserves_fallback_and_precedence() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Streamed success overlaps with runtime pulls (max(10 + 20, 50) == 50ms,
+    // not 80ms) and skips rootfs pull, ensure_parent, and file-staged receive.
+    let started = tokio::time::Instant::now();
+    let staged_ran = AtomicBool::new(false);
+    let runtime_done = AtomicBool::new(false);
+    run_btrfs_staging(
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(())
+        }),
+        Some(Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(StreamReceiveOutcome::Completed)
+        })),
+        vec![Box::pin(async {
+            staged_ran.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            runtime_done.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        |()| {
+            Box::pin(async {
+                staged_ran.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        },
+        Box::pin(async {
+            staged_ran.store(true, Ordering::Relaxed);
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!staged_ran.load(Ordering::Relaxed));
+    assert!(runtime_done.load(Ordering::Relaxed));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(50),
+        "streamed receive must overlap with runtime pulls"
+    );
+
+    // Streamed fallback with succeeding runtime must execute rootfs ->
+    // ensure_parent -> receive in strict order and propagate receive errors.
+    let order = Mutex::new(Vec::<&'static str>::new());
+    let err = run_btrfs_staging(
+        Box::pin(async { Ok(()) }),
+        Some(Box::pin(async { Ok(StreamReceiveOutcome::Fallback) })),
+        vec![Box::pin(async {
+            order.lock().unwrap().push("rootfs");
+            Ok(())
+        })],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        })],
+        |()| {
+            Box::pin(async {
+                order.lock().unwrap().push("ensure_parent");
+                Ok(())
+            })
+        },
+        Box::pin(async {
+            order.lock().unwrap().push("receive");
+            Err(staging_err("receive"))
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["rootfs", "ensure_parent", "receive"],
+        "fallback must run rootfs pull, ensure_parent, and staged receive in order"
+    );
+    assert!(err.to_string().contains("receive"));
+
+    // Streamed fallback with failing runtime joins runtime_pulls before
+    // returning with runtime error precedence over staged receive.
+    let fallback_steps = AtomicBool::new(false);
+    let runtime_finished = AtomicBool::new(false);
+    let err = run_btrfs_staging(
+        Box::pin(async { Ok(()) }),
+        Some(Box::pin(async { Ok(StreamReceiveOutcome::Fallback) })),
+        vec![Box::pin(async {
+            fallback_steps.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            runtime_finished.store(true, Ordering::Relaxed);
+            Err(staging_err("runtime"))
+        })],
+        |()| Box::pin(async { Ok(()) }),
+        Box::pin(async { Err(staging_err("receive")) }),
+    )
+    .await
+    .unwrap_err();
+    assert!(fallback_steps.load(Ordering::Relaxed));
+    assert!(runtime_finished.load(Ordering::Relaxed));
+    assert!(err.to_string().contains("runtime"));
+
+    // Non-fallback stream failure still waits for runtime_pulls before cleanup.
+    let runtime_after_stream_err = AtomicBool::new(false);
+    let err = run_btrfs_staging(
+        Box::pin(async { Ok(()) }),
+        Some(Box::pin(async { Err(staging_err("stream-fatal")) })),
+        vec![],
+        vec![Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            runtime_after_stream_err.store(true, Ordering::Relaxed);
+            Ok(())
+        })],
+        |()| Box::pin(async { Ok(()) }),
+        Box::pin(async { Ok(()) }),
+    )
+    .await
+    .unwrap_err();
+    assert!(runtime_after_stream_err.load(Ordering::Relaxed));
+    assert!(err.to_string().contains("stream-fatal"));
+}
+
+#[test]
+fn should_fallback_to_staged_includes_deadline_exceeded_and_excludes_cancelled() {
+    assert!(should_fallback_to_staged(&tonic::Status::unimplemented(
+        "old server"
+    )));
+    assert!(should_fallback_to_staged(
+        &tonic::Status::failed_precondition("missing parent")
+    ));
+    assert!(should_fallback_to_staged(&tonic::Status::invalid_argument(
+        "bad stream"
+    )));
+    assert!(should_fallback_to_staged(&tonic::Status::unavailable(
+        "transient"
+    )));
+    assert!(should_fallback_to_staged(
+        &tonic::Status::deadline_exceeded("attempt budget")
+    ));
+    assert!(!should_fallback_to_staged(&tonic::Status::cancelled(
+        "scope cancelled"
+    )));
+    assert!(!should_fallback_to_staged(&tonic::Status::aborted(
+        "teardown unconfirmed"
+    )));
+    assert!(!should_fallback_to_staged(
+        &tonic::Status::permission_denied("denied")
+    ));
 }
 
 #[tokio::test]
