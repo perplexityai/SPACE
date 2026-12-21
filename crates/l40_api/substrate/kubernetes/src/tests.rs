@@ -17252,6 +17252,10 @@ mod kubernetes_tests {
             classify_fenced_pod_delete_error(&api_error(409)),
             Some(FencedPodDeleteOutcome::PreconditionFailed)
         );
+        assert_eq!(
+            classify_fenced_pod_delete_error(&api_error(412)),
+            Some(FencedPodDeleteOutcome::PreconditionFailed)
+        );
         assert_eq!(classify_fenced_pod_delete_error(&api_error(500)), None);
     }
 

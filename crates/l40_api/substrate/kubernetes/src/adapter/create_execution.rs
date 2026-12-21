@@ -2,6 +2,45 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KueueTimeoutCleanupTarget<'a> {
+    pub(crate) sandbox_id: SandboxId,
+    pub(crate) pod_name: &'a str,
+    pub(crate) generation: i64,
+    pub(crate) activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+    pub(crate) execution_updated_at: time::OffsetDateTime,
+}
+
+#[derive(Debug)]
+pub(crate) enum KueueTimeoutResolution {
+    /// The UID+`resourceVersion`-fenced delete returned 409/412
+    /// `PreconditionFailed` because Kueue admitted or mutated the pod. The
+    /// execution remains active so the create resumes readiness within its
+    /// remaining budget while suppressing the stale `resourceVersion`.
+    PreconditionConflict,
+    /// The fenced delete failed with a transient error (e.g. HTTP 503). The
+    /// execution remains active without suppressing `resourceVersion` so the
+    /// caller can retry the fenced delete with backoff within its remaining
+    /// budget.
+    TransientDeleteFailure,
+    /// Checking store cleanup authorization before issuing DELETE failed
+    /// transiently. No delete was issued; the caller can retry with backoff
+    /// within its remaining budget or resume waiting for readiness without
+    /// treating the pod as having an unconfirmed delete.
+    TransientAuthCheckFailure,
+    /// Timeout cleanup completed with a terminal create error.
+    Finished(SubstrateError),
+}
+
+const MAX_TRANSIENT_KUEUE_DELETE_RETRIES: u32 = 3;
+const TRANSIENT_KUEUE_DELETE_BASE_BACKOFF: Duration = Duration::from_millis(100);
+const TRANSIENT_KUEUE_DELETE_MAX_BACKOFF: Duration = Duration::from_secs(1);
+/// Time reserved at the tail of `kueue_cleanup` for the final authoritative
+/// absence GET (`K8S_BLOCKING_DELETE_FALLBACK_GET_TIMEOUT`, 2 s) plus a 1 s
+/// allowance for `forget_created_pod_tracking` store retirement so a slow final
+/// GET still finishes before the outer `kueue_cleanup` deadline.
+const KUEUE_CLEANUP_FINALIZE_RESERVE: Duration = Duration::from_secs(3);
+
 impl KubernetesSubstrate {
     pub(super) async fn execute_create_execution<'a>(
         &'a self,
@@ -473,117 +512,314 @@ impl KubernetesSubstrate {
         // stretches between them.
         let (create_budget, phase_deadline) =
             self.budgets.ready_wait_bounds(self.budgets.create_ready);
-        let select_outcome = match tokio::time::timeout(create_budget, async {
-            if let Some(err) = init_place_err {
-                return Err(err);
-            }
-            let (pod_ip, binding) = self
-                .wait_for_pod_proxy_reachable(
-                    request.metric_identity,
-                    sandbox_id,
-                    PodProxyWaitTarget {
-                        pod_name: &pod_name,
-                        pod_uid: pod_uid.as_deref(),
-                        generation: execution.generation,
-                    },
-                    "create",
-                    phase_deadline,
-                )
-                .instrument(tracing::info_span!(
-                    "substrate.k8s.wait_pod_proxy_reachable",
-                    sandbox_id = %sandbox_id,
-                    pod_name = %pod_name,
-                    namespace = %self.k8s.sandbox_namespace,
-                ))
-                .await?;
-            let binding = if wait_until_ready {
-                // Command-ready keeps its own (shorter) bound inside the
-                // outer ALB budget — intentionally distinct from it. The
-                // pod proxy is already reachable here, so the guest agent
-                // normally comes up in seconds; the cap stops a single
-                // create from pinning on a wedged guest. When it does
-                // fire, the outer match preserves the (scheduled,
-                // running) pod and returns the sandbox as
-                // `started`/`command_ready=false` — the client's first
-                // data-plane op then gets the SDK-recoverable
-                // `sandbox_timeout` (the guest is briefly unreachable)
-                // and converges on retry. So a guest that needs longer
-                // than this cap still heals; we don't hold the create
-                // call open for the full budget waiting on it.
-                self.poll_until_command_ready(
-                    sandbox_id,
-                    request.metric_identity,
-                    command_ready_bound(
-                        self.k8s.create_command_ready_timeout,
-                        request.command_ready_wait,
+        let create_deadline = Instant::now() + create_budget;
+        enum OwnedCreateSelectOutcome {
+            Ready(Box<ExecutionBinding>, Option<NodeId>),
+            KueueCleanupFinished(SubstrateError),
+        }
+        let mut unconfirmed_kueue_delete = false;
+        let mut refused_kueue_rvs = std::collections::HashSet::<String>::new();
+        let mut kueue_gate_timer = crate::wait_ready::KueueGateTimer::default();
+        let select_outcome = if let Some(err) = init_place_err {
+            Err(err)
+        } else {
+            let data_plane_deadline = Instant::now()
+                .checked_add(self.k8s.create_data_plane_ready_timeout)
+                .map_or(phase_deadline, |d| d.min(phase_deadline));
+            let mut transient_kueue_delete_retries: u32 = 0;
+            let mut kueue_cleanup_deadline: Option<Instant> = None;
+            let mut kueue_cleanup_exhausted = false;
+            let proxy_outcome = loop {
+                // Bound the readiness wait by `create_deadline` and each
+                // synchronous Kueue cleanup attempt by `self.budgets.kueue_cleanup`.
+                // Normal readiness is never capped by `kueue_cleanup_deadline`:
+                // once Kueue cleanup times out or exhausts transient retries,
+                // stop issuing further deletes (`kueue_cleanup_exhausted = true`)
+                // and resume observing readiness up to `create_deadline` so an
+                // admitted pod can still become Ready or be preserved on
+                // `create_deadline` timeout, while any unconfirmed delete
+                // preserves active execution tracking for the orphan reconciler.
+                match tokio::time::timeout_at(
+                    create_deadline,
+                    self.wait_for_owned_create_pod_proxy_reachable(
+                        request.metric_identity,
+                        sandbox_id,
+                        PodProxyWaitTarget {
+                            pod_name: &pod_name,
+                            pod_uid: pod_uid.as_deref(),
+                            generation: execution.generation,
+                        },
+                        "create",
+                        data_plane_deadline,
+                        (!kueue_cleanup_exhausted).then(|| {
+                            crate::wait_ready::OwnedCreateKueueWait {
+                                refused_rvs: (!refused_kueue_rvs.is_empty())
+                                    .then_some(&refused_kueue_rvs),
+                                gate_timer: &mut kueue_gate_timer,
+                            }
+                        }),
                     )
-                    .min(remaining_ready_window(phase_deadline)),
-                    CommandReadyPod::PreResolved(pod_ip),
-                    Some(request.template_ref.template.as_str()),
+                    .instrument(tracing::info_span!(
+                        "substrate.k8s.wait_pod_proxy_reachable",
+                        sandbox_id = %sandbox_id,
+                        pod_name = %pod_name,
+                        namespace = %self.k8s.sandbox_namespace,
+                    )),
                 )
-                .await?
-            } else {
-                binding
-            };
-            // Verify and persist the created pod's UID-matched node placement inside
-            // `create_budget` before deciding between readiness success and cleanup:
-            // if the pod vanished, its UID was superseded, or the read/write stalls
-            // past the create deadline, enter the timeout/cleanup arm instead of
-            // overrunning the budget or returning an unplaced/foreign pod as ready.
-            let fail = |message: String| SubstrateError::Failed { message };
-            let ctx = "failed to query created sandbox pod placement";
-            let ok_live = |p: &std::sync::Arc<SandboxPodView>| {
-                !p.is_deleting() && !p.is_terminal() && p.uid() == pod_uid.as_deref()
-            };
-            let post = match self
-                .read_sandbox_pod_settled_bounded(&pod_name, pod_uid.as_deref(), ctx)
                 .await
-            {
-                Ok(Some(p)) if assigned_pod_node_name(&p).is_some() => Ok(Some(p)),
-                Ok(Some(_)) => self
-                    .read_sandbox_pod_uncached_bounded(&pod_name)
-                    .await
-                    .map_err(|e| fail(format!("{ctx}: {e}"))),
-                other => other.map_err(|e| fail(e.to_string())),
-            }
-            .map(|p| p.filter(ok_live))?;
-            let Some(p) = post else {
-                return Err(fail(format!("pod {pod_name} vanished/changed")));
+                {
+                    Err(_elapsed) => {
+                        break Err(create_ready_timeout_error(self.budgets.create_ready));
+                    }
+                    Ok(Err(err)) => {
+                        break Err(err);
+                    }
+                    Ok(Ok(OwnedCreatePodProxyOutcome::Ready(pod_ip, binding))) => {
+                        // The pod was admitted and reached Ready, so any earlier
+                        // transient fenced DELETE did not delete it; restore normal
+                        // cleanup ownership for post-ready startup and cancellation.
+                        unconfirmed_kueue_delete = false;
+                        cancel_guard.mark_cause(CancelCause::CallerDropped);
+                        break Ok(Ok((pod_ip, *binding)));
+                    }
+                    Ok(Ok(OwnedCreatePodProxyOutcome::KueueAdmissionTimedOut(kueue_timeout))) => {
+                        cancel_guard.mark_cause(CancelCause::KueueCleanupPreserveTracking);
+                        let cleanup_budget = self.budgets.kueue_cleanup;
+                        let cleanup_deadline = *kueue_cleanup_deadline
+                            .get_or_insert_with(|| Instant::now() + cleanup_budget);
+                        let resolution = match tokio::time::timeout_at(
+                            cleanup_deadline,
+                            self.cleanup_kueue_admission_timed_out_create(
+                                KueueTimeoutCleanupTarget {
+                                    sandbox_id,
+                                    pod_name: &pod_name,
+                                    generation: execution.generation,
+                                    activation_attempt_id,
+                                    execution_updated_at: execution.updated_at,
+                                },
+                                &kueue_timeout,
+                                cleanup_deadline,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(resolution) => resolution,
+                            Err(_elapsed) => {
+                                unconfirmed_kueue_delete = true;
+                                kueue_cleanup_exhausted = true;
+                                tracing::warn!(
+                                    sandbox_id = %sandbox_id,
+                                    pod_name = %pod_name,
+                                    pod_uid = %kueue_timeout.pod_uid,
+                                    resource_version = %kueue_timeout.resource_version,
+                                    cleanup_budget_ms = cleanup_budget.as_millis() as u64,
+                                    "Kueue admission timeout cleanup exceeded budget with unknown delete outcome; resuming readiness observation until create deadline"
+                                );
+                                if Instant::now() >= create_deadline {
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                                continue;
+                            }
+                        };
+                        match resolution {
+                            KueueTimeoutResolution::PreconditionConflict => {
+                                if !unconfirmed_kueue_delete {
+                                    cancel_guard.mark_cause(CancelCause::CallerDropped);
+                                }
+                                transient_kueue_delete_retries = 0;
+                                kueue_cleanup_deadline = None;
+                                refused_kueue_rvs
+                                    .insert(kueue_timeout.resource_version.as_str().to_owned());
+                                if Instant::now() >= create_deadline {
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                            }
+                            KueueTimeoutResolution::TransientDeleteFailure
+                            | KueueTimeoutResolution::TransientAuthCheckFailure => {
+                                let delete_issued = matches!(
+                                    resolution,
+                                    KueueTimeoutResolution::TransientDeleteFailure
+                                );
+                                if delete_issued {
+                                    unconfirmed_kueue_delete = true;
+                                } else if !unconfirmed_kueue_delete {
+                                    cancel_guard.mark_cause(CancelCause::CallerDropped);
+                                }
+                                if Instant::now() >= create_deadline {
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        delete_issued,
+                                        "create deadline elapsed after transient Kueue cleanup failure"
+                                    );
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                                if Instant::now() >= cleanup_deadline {
+                                    kueue_cleanup_exhausted = true;
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        cleanup_budget_ms = cleanup_budget.as_millis() as u64,
+                                        delete_issued,
+                                        "Kueue cleanup deadline elapsed after transient failure; resuming readiness observation until create deadline"
+                                    );
+                                    continue;
+                                }
+                                if transient_kueue_delete_retries
+                                    >= MAX_TRANSIENT_KUEUE_DELETE_RETRIES
+                                {
+                                    kueue_cleanup_exhausted = true;
+                                    tracing::warn!(
+                                        sandbox_id = %sandbox_id,
+                                        pod_name = %pod_name,
+                                        pod_uid = %kueue_timeout.pod_uid,
+                                        resource_version = %kueue_timeout.resource_version,
+                                        retries = transient_kueue_delete_retries,
+                                        delete_issued,
+                                        "exhausted transient retries for Kueue admission timeout cleanup; resuming readiness observation until create deadline"
+                                    );
+                                    continue;
+                                }
+                                let backoff = TRANSIENT_KUEUE_DELETE_BASE_BACKOFF
+                                    .saturating_mul(1u32 << transient_kueue_delete_retries)
+                                    .min(TRANSIENT_KUEUE_DELETE_MAX_BACKOFF);
+                                transient_kueue_delete_retries += 1;
+                                let retry_deadline = create_deadline.min(cleanup_deadline);
+                                let remaining =
+                                    retry_deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    if Instant::now() >= create_deadline {
+                                        break Err(create_ready_timeout_error(
+                                            self.budgets.create_ready,
+                                        ));
+                                    }
+                                    kueue_cleanup_exhausted = true;
+                                    continue;
+                                }
+                                tokio::time::sleep(backoff.min(remaining)).await;
+                                if Instant::now() >= create_deadline {
+                                    break Err(create_ready_timeout_error(
+                                        self.budgets.create_ready,
+                                    ));
+                                }
+                                if Instant::now() >= cleanup_deadline {
+                                    kueue_cleanup_exhausted = true;
+                                }
+                            }
+                            KueueTimeoutResolution::Finished(err) => break Ok(Err(err)),
+                        }
+                    }
+                }
             };
-            let g = execution.generation;
-            let ex = pod_uid
-                .as_deref()
-                .map(|u| crate::store::ExpectedExecutionPod(g, execution.pod_fence(), Some(u)));
-            let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
-            let nid = match self
-                .remember_fenced_pod_node_placement(sandbox_uuid, &p, ex, disp)
-                .await?
-            {
-                Some(nid) => Some(nid),
-                None if assigned_pod_node_name(&p).is_none() => {
-                    if !self
-                        .live_pod_tracked(sandbox_uuid, pod_uid.as_deref())
+            match proxy_outcome {
+                Err(err) => Err(err),
+                Ok(Err(err)) => Ok(OwnedCreateSelectOutcome::KueueCleanupFinished(err)),
+                Ok(Ok((pod_ip, binding))) => match tokio::time::timeout_at(create_deadline, async {
+                    let binding = if wait_until_ready {
+                        // Command-ready keeps its own (shorter) bound inside the
+                        // outer ALB budget — intentionally distinct from it. The
+                        // pod proxy is already reachable here, so the guest agent
+                        // normally comes up in seconds; the cap stops a single
+                        // create from pinning on a wedged guest. When it does
+                        // fire, the outer match preserves the (scheduled,
+                        // running) pod and returns the sandbox as
+                        // `started`/`command_ready=false` — the client's first
+                        // data-plane op then gets the SDK-recoverable
+                        // `sandbox_timeout` (the guest is briefly unreachable)
+                        // and converges on retry. So a guest that needs longer
+                        // than this cap still heals; we don't hold the create
+                        // call open for the full budget waiting on it.
+                        self.poll_until_command_ready(
+                            sandbox_id,
+                            request.metric_identity,
+                            command_ready_bound(
+                                self.k8s.create_command_ready_timeout,
+                                request.command_ready_wait,
+                            )
+                            .min(remaining_ready_window(phase_deadline)),
+                            CommandReadyPod::PreResolved(pod_ip),
+                            Some(request.template_ref.template.as_str()),
+                        )
+                        .await?
+                    } else {
+                        binding
+                    };
+                    // Verify and persist the created pod's UID-matched node placement inside
+                    // `create_deadline` before deciding between readiness success and cleanup:
+                    // if the pod vanished, its UID was superseded, or the read/write stalls
+                    // past the create deadline, enter the timeout/cleanup arm instead of
+                    // overrunning the budget or returning an unplaced/foreign pod as ready.
+                    let fail = |message: String| SubstrateError::Failed { message };
+                    let ctx = "failed to query created sandbox pod placement";
+                    let ok_live = |p: &std::sync::Arc<SandboxPodView>| {
+                        !p.is_deleting() && !p.is_terminal() && p.uid() == pod_uid.as_deref()
+                    };
+                    let post = match self
+                        .read_sandbox_pod_settled_bounded(&pod_name, pod_uid.as_deref(), ctx)
+                        .await
+                    {
+                        Ok(Some(p)) if assigned_pod_node_name(&p).is_some() => Ok(Some(p)),
+                        Ok(Some(_)) => self
+                            .read_sandbox_pod_uncached_bounded(&pod_name)
+                            .await
+                            .map_err(|e| fail(format!("{ctx}: {e}"))),
+                        other => other.map_err(|e| fail(e.to_string())),
+                    }
+                    .map(|p| p.filter(ok_live))?;
+                    let Some(p) = post else {
+                        return Err(fail(format!("pod {pod_name} vanished/changed")));
+                    };
+                    let g = execution.generation;
+                    let ex = pod_uid.as_deref().map(|u| {
+                        crate::store::ExpectedExecutionPod(g, execution.pod_fence(), Some(u))
+                    });
+                    let disp = PlacementRetryDisposition::RetryDuplicatesExecution;
+                    let nid = match self
+                        .remember_fenced_pod_node_placement(sandbox_uuid, &p, ex, disp)
                         .await?
                     {
-                        return Err(fail(format!("pod {pod_name} vanished/changed")));
-                    }
-                    None
-                }
-                None => return Err(fail(format!("unconfirmed node for {pod_name}"))),
-            };
-            Ok((binding, nid))
-        })
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_elapsed) => Err(create_ready_timeout_error(self.budgets.create_ready)),
+                        Some(nid) => Some(nid),
+                        None if assigned_pod_node_name(&p).is_none() => {
+                            if !self
+                                .live_pod_tracked(sandbox_uuid, pod_uid.as_deref())
+                                .await?
+                            {
+                                return Err(fail(format!("pod {pod_name} vanished/changed")));
+                            }
+                            None
+                        }
+                        None => return Err(fail(format!("unconfirmed node for {pod_name}"))),
+                    };
+                    Ok(OwnedCreateSelectOutcome::Ready(Box::new(binding), nid))
+                })
+                .await
+                {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(err)) => Err(err),
+                    Err(_elapsed) => Err(create_ready_timeout_error(self.budgets.create_ready)),
+                },
+            }
         };
         let binding = match select_outcome {
-            Ok((binding, placed_nid)) => {
+            Ok(OwnedCreateSelectOutcome::Ready(binding, placed_nid)) => {
                 if let Some(nid) = placed_nid {
                     active_node_id = Some(nid);
                 }
-                binding
+                *binding
+            }
+            Ok(OwnedCreateSelectOutcome::KueueCleanupFinished(err)) => {
+                cancel_guard.defuse();
+                return Err(err);
             }
             Err(err) => {
                 // Slow-but-healthy create: the pod is still coming up. Only
@@ -603,11 +839,116 @@ impl KubernetesSubstrate {
                 // through) rather than overrunning the margin and re-tripping
                 // the latency cliff.
                 if create_wait_should_preserve_node_work(&err)
-                    && let Ok(Some(node_id)) = tokio::time::timeout(
-                        self.budgets.preserve_decision,
-                        self.preservable_create_node(sandbox_uuid, &pod_name),
-                    )
-                    .await
+                    && let Ok(Some(node_id)) =
+                        tokio::time::timeout(self.budgets.preserve_decision, async {
+                            // Check the execution row first so an already-recorded
+                            // pod IP preserves immediately without risking a stalled
+                            // uncached apiserver GET consuming `preserve_decision`.
+                            if let Some(node_id) =
+                                self.preservable_create_node(sandbox_uuid, &pod_name).await
+                            {
+                                return Some(node_id);
+                            }
+                            if !(unconfirmed_kueue_delete || !refused_kueue_rvs.is_empty()) {
+                                return None;
+                            }
+                            let expected_uid = pod_uid.as_deref()?;
+                            // Capture the active execution row and its `updated_at`
+                            // fence before fetching the live pod so a concurrent
+                            // writer recording a newer pod IP advances the fence and
+                            // causes our older write to be rejected.
+                            let current_row = self
+                                .store
+                                .active_execution_status(sandbox_uuid)
+                                .await
+                                .ok()
+                                .flatten()?;
+                            if current_row.generation != execution.generation
+                                || current_row.pod_name != pod_name
+                                || current_row.activation_attempt_id != Some(activation_attempt_id)
+                            {
+                                return None;
+                            }
+                            let recovery_fence =
+                                match current_row.pod_uid.as_ref().map(PodUid::as_str) {
+                                    Some(uid) if uid == expected_uid => current_row.pod_fence(),
+                                    None => execution.pod_fence(),
+                                    Some(_) => return None,
+                                };
+                            // A 409/412 conflict or unconfirmed fenced Kueue DELETE
+                            // means Kueue may have admitted the pod while DELETE was
+                            // in flight, before the reflector or execution row
+                            // observed its IP (or after an earlier metadata write
+                            // failed). Read the live pod authoritatively, falling
+                            // back to the worker-reported address when kubelet has
+                            // not published `status.podIP` yet, and persist its UID
+                            // and IP through the fenced pod-metadata path before
+                            // re-checking preserve.
+                            let pod = fetch_sandbox_pod_uncached(&self.k8s, &pod_name)
+                                .await
+                                .ok()??;
+                            if pod.uid() != Some(expected_uid)
+                                || crate::wait_ready::is_terminal_or_deleting(&pod)
+                                || pod.has_kueue_scheduling_gate()
+                            {
+                                return None;
+                            }
+                            let node_name = assigned_pod_node_name(&pod)?;
+                            let target = PodProxyWaitTarget {
+                                pod_name: &pod_name,
+                                pod_uid: Some(expected_uid),
+                                generation: execution.generation,
+                            };
+                            let pod_ip = resolve_kueue_recovery_pod_ip(
+                                &pod,
+                                || {
+                                    self.probe_node_reported_pod_ip(
+                                        sandbox_uuid,
+                                        node_name,
+                                        execution.generation,
+                                        expected_uid,
+                                    )
+                                },
+                                |candidate_ip| {
+                                    self.probe_pod_proxy(
+                                        sandbox_uuid,
+                                        candidate_ip,
+                                        PodIpSource::NodeReported,
+                                        &target,
+                                        Instant::now() + START_WAIT_CONNECT_TIMEOUT,
+                                    )
+                                },
+                            )
+                            .await?
+                            .to_string();
+                            let pod_client = pod.client_id();
+                            match self
+                                .store
+                                .persist_fenced_pod_metadata(
+                                    sandbox_uuid,
+                                    (execution.generation, recovery_fence),
+                                    (
+                                        Some(expected_uid),
+                                        Some(pod_ip.as_str()),
+                                        Some(node_name),
+                                        pod_client.as_ref(),
+                                    ),
+                                    (None, PlacementRetryDisposition::RetryConverges),
+                                )
+                                .await
+                            {
+                                Ok(Some((crate::store::ActiveExecutionState::Running, _))) => {
+                                    self.preservable_create_node_with_pod(
+                                        sandbox_uuid,
+                                        &pod_name,
+                                        Some(pod),
+                                    )
+                                    .await
+                                }
+                                Ok(Some(_)) | Ok(None) | Err(_) => None,
+                            }
+                        })
+                        .await
                 {
                     tracing::warn!(
                         sandbox_id = %sandbox_id,
@@ -627,6 +968,24 @@ impl KubernetesSubstrate {
                         active_node_id: Some(node_id),
                         command_ready: false,
                     });
+                }
+                if unconfirmed_kueue_delete {
+                    // An earlier fenced Kueue DELETE failed transiently or
+                    // timed out, and the pod was not preservable above. Do NOT
+                    // issue an unbounded or RV-unfenced UID-only DELETE here:
+                    // the pod may have been admitted concurrently, or the API
+                    // server may still be stalling DELETEs. Preserve active
+                    // execution tracking so the orphan reconciler can inspect
+                    // and reap any abandoned creating pod safely.
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name = %pod_name,
+                        generation = execution.generation,
+                        "unconfirmed Kueue timeout delete outcome after create failure; \
+                         preserving active execution tracking for orphan reconciler"
+                    );
+                    cancel_guard.defuse();
+                    return Err(err.demoted_after_side_effect());
                 }
                 // Cascade-amplifier short-circuit: when the failure looks
                 // like node-mgr is unreachable *and* the pod is
@@ -790,6 +1149,287 @@ impl KubernetesSubstrate {
             command_ready: true,
         })
     }
+
+    /// Handle an elapsed Kueue admission timeout for a GPU-requesting pod while
+    /// preserving durable cleanup ownership across every race and failure mode.
+    ///
+    /// Ordering is load-bearing:
+    /// - Keep the execution row active while issuing the UID +
+    ///   `resourceVersion`-fenced Kubernetes `DELETE`:
+    ///   - On `PreconditionFailed` (409), Kueue admitted (or mutated) the pod,
+    ///     so the execution stays active and `ResumeReadiness` lets the create
+    ///     re-evaluate admission without orphaning a live GPU pod.
+    ///   - On a transient delete error, the execution also stays active and
+    ///     returns `ResumeReadiness` so the create remains alive within its
+    ///     remaining readiness budget (observing admission or falling through
+    ///     to normal deadline teardown if the control plane recovers).
+    /// - Only after the fenced delete confirms `Deleted` or `NotFound` do we
+    ///   retire the execution record in the store, and only a confirmed
+    ///   retirement (`!execution_changed`) returns
+    ///   [`SubstrateError::GpuCapacityUnavailable`]. If retirement fails or
+    ///   sees `ExecutionChanged`, return `Failed` (leaving any unretired
+    ///   `creating` row for the orphan reconciler to finalize once the store
+    ///   recovers).
+    pub(crate) async fn cleanup_kueue_admission_timed_out_create(
+        &self,
+        target: KueueTimeoutCleanupTarget<'_>,
+        kueue_timeout: &KueueAdmissionTimeout,
+        cleanup_deadline: Instant,
+    ) -> KueueTimeoutResolution {
+        let KueueTimeoutCleanupTarget {
+            sandbox_id,
+            pod_name,
+            generation,
+            activation_attempt_id,
+            execution_updated_at,
+        } = target;
+        let Ok(parsed_name) = pod_name.parse::<PodName>() else {
+            return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                message: format!(
+                    "invalid sandbox pod name during Kueue timeout cleanup: {pod_name}"
+                ),
+            });
+        };
+
+        // Verify in Postgres that this attempt is still authorized to tear
+        // down the execution (attempt matches with a live lease, lifecycle is
+        // not protected) BEFORE sending the Kubernetes DELETE so a protected
+        // or successor-owned execution's pod is never removed.
+        let lease_remaining = match self
+            .store
+            .created_pod_cleanup_authorized(
+                sandbox_id,
+                generation,
+                activation_attempt_id,
+                &kueue_timeout.pod_uid,
+                execution_updated_at,
+            )
+            .await
+        {
+            Ok(Some(lease_remaining)) => lease_remaining,
+            Ok(None) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    generation,
+                    "store refused cleanup authorization before Kueue admission timeout DELETE; \
+                     leaving pod and execution untouched"
+                );
+                return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                    message: format!(
+                        "sandbox pod {pod_name} remained Kueue scheduling-gated after {:?}, \
+                         but execution cleanup was no longer authorized",
+                        kueue_timeout.timeout
+                    ),
+                });
+            }
+            Err(auth_err) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    generation,
+                    error = %auth_err,
+                    "failed to verify cleanup authorization before Kueue admission timeout DELETE; \
+                     leaving pod and execution untouched"
+                );
+                return KueueTimeoutResolution::TransientAuthCheckFailure;
+            }
+        };
+
+        let cleanup_deadline = cleanup_deadline.min(Instant::now() + lease_remaining);
+
+        let (initial_state, stale_uid_before_delete) =
+            self.initial_pod_delete_state(pod_name, Some(kueue_timeout.pod_uid.as_str()));
+
+        let delete_outcome = match tokio::time::timeout_at(
+            cleanup_deadline,
+            crate::pod_ops::retry_kube_throttling("kueue_admission_timeout_delete", || {
+                delete_sandbox_pod_fenced(
+                    &self.k8s,
+                    &parsed_name,
+                    &kueue_timeout.pod_uid,
+                    Some(&kueue_timeout.resource_version),
+                )
+            }),
+        )
+        .await
+        {
+            Ok(Ok(
+                outcome @ (FencedPodDeleteOutcome::Deleted | FencedPodDeleteOutcome::NotFound),
+            )) => outcome,
+            Ok(Ok(FencedPodDeleteOutcome::PreconditionFailed)) => {
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    pod_uid = %kueue_timeout.pod_uid,
+                    resource_version = %kueue_timeout.resource_version,
+                    timeout_ms = kueue_timeout.timeout.as_millis() as u64,
+                    "Kueue admission timeout delete rejected by precondition; preserving execution and resuming readiness"
+                );
+                return KueueTimeoutResolution::PreconditionConflict;
+            }
+            Ok(Err(delete_err)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    pod_uid = %kueue_timeout.pod_uid,
+                    resource_version = %kueue_timeout.resource_version,
+                    error = %delete_err,
+                    timeout_ms = kueue_timeout.timeout.as_millis() as u64,
+                    "failed to delete Kueue scheduling-gated GPU pod; preserving execution for retry"
+                );
+                return KueueTimeoutResolution::TransientDeleteFailure;
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    pod_uid = %kueue_timeout.pod_uid,
+                    resource_version = %kueue_timeout.resource_version,
+                    timeout_ms = kueue_timeout.timeout.as_millis() as u64,
+                    "Kueue admission timeout delete exceeded cleanup/lease deadline; preserving execution"
+                );
+                return KueueTimeoutResolution::TransientDeleteFailure;
+            }
+        };
+
+        if matches!(delete_outcome, FencedPodDeleteOutcome::Deleted) {
+            // Keep watching the reflector until only `KUEUE_CLEANUP_FINALIZE_RESERVE`
+            // remains so the final authoritative GET and tracking retirement
+            // always retain their full reserve regardless of how long the
+            // accepted DELETE took.
+            let remaining_cleanup = cleanup_deadline.saturating_duration_since(Instant::now());
+            let absence_deadline =
+                Instant::now() + remaining_cleanup.saturating_sub(KUEUE_CLEANUP_FINALIZE_RESERVE);
+            if !self
+                .confirm_accepted_pod_delete_absent(
+                    pod_name,
+                    Some(kueue_timeout.pod_uid.as_str()),
+                    stale_uid_before_delete,
+                    absence_deadline,
+                    initial_state,
+                )
+                .await
+            {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    pod_uid = %kueue_timeout.pod_uid,
+                    resource_version = %kueue_timeout.resource_version,
+                    timeout_ms = kueue_timeout.timeout.as_millis() as u64,
+                    "fenced Kueue admission timeout DELETE was accepted but pod UID absence was not confirmed before cleanup budget; preserving active execution for reconciler"
+                );
+                return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                    message: format!(
+                        "sandbox pod {pod_name} delete was accepted after {:?} Kueue scheduling-gate \
+                         timeout, but pod absence was not confirmed within {:?}; preserving active execution",
+                        kueue_timeout.timeout, self.budgets.kueue_cleanup
+                    ),
+                });
+            }
+        }
+
+        use crate::store::PodTrackingCleanup as C;
+        let execution_changed = match self
+            .store
+            .forget_created_pod_tracking(
+                sandbox_id,
+                generation,
+                activation_attempt_id,
+                &kueue_timeout.pod_uid,
+                execution_updated_at,
+            )
+            .await
+        {
+            Ok(cleanup @ (C::Retired | C::ExecutionChanged)) => {
+                matches!(cleanup, C::ExecutionChanged)
+            }
+            Ok(C::Deferred(_)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    generation,
+                    "Kueue admission timeout pod deleted, but execution retirement was deferred"
+                );
+                return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                    message: format!(
+                        "sandbox pod {pod_name} remained Kueue scheduling-gated after {:?}, \
+                         but execution retirement was deferred",
+                        kueue_timeout.timeout
+                    ),
+                });
+            }
+            Ok(C::Unmatched) => {
+                let retired = self
+                    .store
+                    .execution_generation_retired(sandbox_id, generation, pod_name)
+                    .await;
+                if !retired.unwrap_or(false) {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_id,
+                        pod_name,
+                        generation,
+                        "Kueue admission timeout pod deleted, but execution retirement could not be confirmed"
+                    );
+                    return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                        message: format!(
+                            "sandbox pod {pod_name} remained Kueue scheduling-gated after {:?}, \
+                             but execution retirement could not be confirmed",
+                            kueue_timeout.timeout
+                        ),
+                    });
+                }
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    pod_name,
+                    generation,
+                    error = %err,
+                    "Kueue admission timeout pod deleted, but retiring execution tracking failed"
+                );
+                return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                    message: format!(
+                        "sandbox pod {pod_name} remained Kueue scheduling-gated after {:?}, \
+                         and retiring execution tracking failed: {err}",
+                        kueue_timeout.timeout
+                    ),
+                });
+            }
+        };
+
+        if execution_changed {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name,
+                pod_uid = %kueue_timeout.pod_uid,
+                resource_version = %kueue_timeout.resource_version,
+                "Kueue admission timeout delete succeeded after execution ownership changed"
+            );
+            return KueueTimeoutResolution::Finished(SubstrateError::Failed {
+                message: format!(
+                    "sandbox pod {pod_name} execution changed during Kueue admission timeout cleanup"
+                ),
+            });
+        }
+
+        tracing::info!(
+            sandbox_id = %sandbox_id,
+            pod_name,
+            pod_uid = %kueue_timeout.pod_uid,
+            resource_version = %kueue_timeout.resource_version,
+            ?delete_outcome,
+            timeout_ms = kueue_timeout.timeout.as_millis() as u64,
+            "deleted Kueue scheduling-gated GPU pod and retired execution after admission timeout"
+        );
+        KueueTimeoutResolution::Finished(SubstrateError::GpuCapacityUnavailable {
+            message: format!(
+                "GPU capacity unavailable: sandbox pod {pod_name} remained Kueue scheduling-gated after {:?}",
+                kueue_timeout.timeout
+            ),
+        })
+    }
 }
 
 /// `create_execution`'s error when its outer readiness budget expires.
@@ -805,3 +1445,32 @@ pub(super) fn create_ready_timeout_error(create_ready: Duration) -> SubstrateErr
         phase: None,
     }
 }
+
+/// Resolve the pod IP for post-conflict Kueue timeout recovery: prefer
+/// kubelet's published `status.podIP`, and fall back to the worker-reported
+/// address lookup only when `status.podIP` is absent. A worker-reported
+/// address must be confirmed via `probe_proxy` before returning so recovery
+/// never persists an unverified IP or advances the execution to `Running`.
+async fn resolve_kueue_recovery_pod_ip<F, Fut, P, PFut>(
+    pod: &SandboxPodView,
+    probe_worker: F,
+    probe_proxy: P,
+) -> Option<PodIp>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<PodIp>>,
+    P: FnOnce(PodIp) -> PFut,
+    PFut: std::future::Future<Output = bool>,
+{
+    match assigned_pod_ip(pod) {
+        Ok(Some(ip)) => Some(ip),
+        Ok(None) => {
+            let ip = probe_worker().await?;
+            probe_proxy(ip).await.then_some(ip)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

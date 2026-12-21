@@ -47,10 +47,6 @@ pub(crate) enum PodGet<T = std::sync::Arc<SandboxPodView>> {
 /// deletes the pod — owned create retires the execution record first and only
 /// then issues the UID + `resourceVersion`-fenced delete.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
-)]
 pub(super) enum KueueAdmissionTimeoutAction {
     #[default]
     ObserveOnly,
@@ -72,29 +68,17 @@ pub(super) enum ReflectPodIpOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
-)]
 pub(super) enum PodIpWaitOutcome {
     Assigned(PodIp, PodIpSource),
     TimedOut,
     KueueAdmissionTimedOut(KueueAdmissionTimeout),
 }
 
-#[allow(
-    dead_code,
-    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
-)]
 pub(super) enum OwnedCreatePodProxyOutcome {
     Ready(PodIp, Box<ExecutionBinding>),
     KueueAdmissionTimedOut(KueueAdmissionTimeout),
 }
 
-#[allow(
-    dead_code,
-    reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
-)]
 pub(super) struct OwnedCreateKueueWait<'a> {
     pub refused_rvs: Option<&'a std::collections::HashSet<String>>,
     pub gate_timer: &'a mut KueueGateTimer,
@@ -1105,6 +1089,41 @@ impl KubernetesSubstrate {
         }
     }
 
+    /// One-shot lookup of the pod IP reported by `node_name`'s worker for
+    /// `(sandbox_id, generation, pod_uid)`, used when recovery observes a
+    /// scheduled pod before kubelet publishes `status.podIP`.
+    pub(crate) async fn probe_node_reported_pod_ip(
+        &self,
+        sandbox_id: SandboxId,
+        node_name: &str,
+        generation: i64,
+        pod_uid: &str,
+    ) -> Option<PodIp> {
+        let target = NodeApiTarget {
+            managed_by: pplx_space_node_model::NodeManagedBy::Kubernetes,
+            role: SpaceNodeRole::Worker,
+            direct_endpoint: None,
+            substrate_node_id: Some(node_name),
+        };
+        let endpoint = self.try_resolve_node_api_endpoint(&target).ok()?;
+        let mut client = Self::worker_client_at(&endpoint, POD_WORKER_CONNECT_TIMEOUT).await?;
+        let response = timeout(
+            POD_WORKER_CONNECT_TIMEOUT,
+            client.sandbox_state(pplx_space_sbx_mgr_client::proto::StateRequest {
+                sandbox_ids: vec![sandbox_id.to_string()],
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        node_reported_address(
+            response.into_inner().sandboxes,
+            sandbox_id,
+            generation,
+            pod_uid,
+        )
+    }
+
     pub(super) async fn wait_for_pod_ip_assignment(
         &self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
@@ -1312,10 +1331,6 @@ impl KubernetesSubstrate {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "wired by stacked Kueue admission-timeout cleanup PR #3385"
-    )]
     pub(super) fn wait_for_owned_create_pod_proxy_reachable<'a>(
         &'a self,
         metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
@@ -1323,20 +1338,29 @@ impl KubernetesSubstrate {
         target: PodProxyWaitTarget<'a>,
         phase: &'static str,
         data_plane_deadline: Instant,
-        kueue_wait: OwnedCreateKueueWait<'a>,
+        kueue_wait: Option<OwnedCreateKueueWait<'a>>,
     ) -> BoxedReadinessFuture<'a, OwnedCreatePodProxyOutcome> {
+        let options = match kueue_wait {
+            Some(kueue_wait) => PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
+                refused_kueue_rvs: kueue_wait.refused_rvs,
+                kueue_gate_timer: Some(kueue_wait.gate_timer),
+            },
+            None => PreIpWaitOptions {
+                handoff: None,
+                kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
+                refused_kueue_rvs: None,
+                kueue_gate_timer: None,
+            },
+        };
         Box::pin(self.wait_for_pod_proxy_reachable_unboxed(
             metric_identity,
             sandbox_id,
             target,
             phase,
             data_plane_deadline,
-            PreIpWaitOptions {
-                handoff: None,
-                kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
-                refused_kueue_rvs: kueue_wait.refused_rvs,
-                kueue_gate_timer: Some(kueue_wait.gate_timer),
-            },
+            options,
         ))
     }
 
