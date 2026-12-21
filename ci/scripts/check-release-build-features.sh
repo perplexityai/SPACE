@@ -136,6 +136,7 @@ check_selection() {
     if ! leaked="$(cd "${workspace}" && cargo tree --locked -e normal,build --prefix none \
         --format $'{p}\t{f}' "$@" </dev/null | awk -F '\t' '
             FILENAME != "-" {
+                sub(/\r$/, "", $0)
                 if (split($0, rule, " ") != 2) exit 3
                 if (rule[1] == "all") { banned[rule[2]] = 1; bans++ }
                 else if (rule[1] == "workspace-prefix" && !prefix) prefix = rule[2]
@@ -154,7 +155,14 @@ check_selection() {
                     if (features[i] in banned || (ours && index(features[i], prefix) == 1))
                         print package[1] " feature \"" features[i] "\""
             }
-            END { if (bad || !prefix || !bans) exit 3; if (!packages) exit 4 }
+            END {
+                if (!bans) {
+                    print "release feature policy has no global bans" > "/dev/stderr"
+                    exit 3
+                }
+                if (bad || !prefix) exit 3
+                if (!packages) exit 4
+            }
         ' "${SCRIPT_DIR}/release-feature-policy.txt" - | sort -u)"; then
         fail "${where}: could not resolve the selection or read its features"
         return
