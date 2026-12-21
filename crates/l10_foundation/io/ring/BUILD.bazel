@@ -42,11 +42,13 @@ space_rust_test(
         "src/sparse_table/tests.rs",
         "src/uring.rs",
         "src/uring/tests.rs",
+        "src/uring/tests/real_ring.rs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_io_ring",
     crate_root = "src/lib.rs",
     edition = "2024",
+    tags = ["privileged-rbe"],
     visibility = ["//visibility:public"],
     deps = [
         "@crates//:rand-0.10.2",
@@ -58,22 +60,4 @@ space_rust_test(
         ],
         "//conditions:default": [],
     }),
-)
-
-space_rust_test(
-    name = "integration_real_ring",
-    srcs = ["tests/real_ring.rs"],
-    aliases = {
-        ":lib": "pplx_space_io_ring",
-    },
-    crate_features = ["default"],
-    crate_name = "real_ring",
-    crate_root = "tests/real_ring.rs",
-    edition = "2024",
-    tags = ["privileged-rbe"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":lib",
-        "@crates//:libc-0.2.189",
-    ],
 )

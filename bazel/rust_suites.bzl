@@ -79,7 +79,7 @@ REDIS_BACKED_RUST_TESTS = [
 # RBE microVMs (`test.workload-isolation-type = "firecracker"`) during
 # `bazel test --config=ci //...`.
 PRIVILEGED_RBE_RUST_TESTS = [
-    "//crates/l10_foundation/io/ring:integration_real_ring",
+    "//crates/l10_foundation/io/ring:unit_test",
     "//crates/l10_foundation/netns:unit_test",
     "//crates/l30_storage/db/migrate:unit_test",
     "//crates/l40_api/build/mgr/engine:integration_oci_public_api",

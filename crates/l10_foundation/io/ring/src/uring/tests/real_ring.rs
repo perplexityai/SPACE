@@ -5,13 +5,12 @@
 // tests of this file are new.
 //! Tests that ask the kernel for a real io_uring. Where the kernel or the
 //! sandbox refuses a ring they fail with the text of `REFUSED`: they do not skip.
-#![cfg(target_os = "linux")]
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 
-use pplx_space_io_ring::{AsyncIoRing, AsyncIoRingBuilder, Error};
+use crate::{AsyncIoRing, AsyncIoRingBuilder, Error};
 
 const REFUSED: &str = "real_ring: the ring was refused. This test needs a kernel and a \
     sandbox that allow io_uring; it does not skip. The refused call and its errno";

@@ -1,5 +1,8 @@
 //! Tests of the builder's limits and of `user_data`. None of them makes a
 //! ring: `build` checks the values before it asks the kernel for anything.
+//! The tests that make one are in `real_ring`.
+
+mod real_ring;
 
 use io_uring::opcode::Nop;
 use io_uring::squeue::{Entry, Entry128};
