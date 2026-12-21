@@ -1,8 +1,9 @@
 """Thin Bazel-native sh_test macro with optional hermetic system_tools."""
 
-# Load sh_test through the root-only shim: rules_shell is a dev_dependency, and
-# production packages (for example //templates/firecracker/seed) load this file,
-# so downstream Bzlmod consumers must see a no-op instead of an unresolvable repo.
+# Load sh_test through the root-only shim: rules_shell is a dev_dependency, so
+# downstream Bzlmod consumers of @space see a no-op instead of an unresolvable
+# repo. Packages that production targets depend on must still not load this
+# file: SPACE crates consumed as Cargo git sources cannot see the shim either.
 load("@space_dev_test_rules//:defs.bzl", "sh_test")
 load("//bazel/system_tools:defs.bzl", "system_tools_env")
 

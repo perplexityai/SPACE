@@ -3,7 +3,7 @@
 # attr, acl and libcap tools. All mounts and images belong to this test.
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 # shellcheck source=templates/firecracker/seed/rootfs-builder.sh
 source "$repo/templates/firecracker/seed/rootfs-builder.sh"
 work="$(mktemp -d)"

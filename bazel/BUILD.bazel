@@ -300,7 +300,7 @@ sh_binary(
     srcs = ["run_privileged_test.sh"],
     visibility = [
         "//crates:__subpackages__",
-        "//templates/firecracker/seed:__pkg__",
+        "//templates/firecracker/seed/tests:__pkg__",
     ],
 )
 
