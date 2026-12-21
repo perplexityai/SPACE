@@ -1,6 +1,7 @@
 """Hermetic Bazel rules for SPACE OCI images and release artifacts."""
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_executable_info.bzl", "PyExecutableInfo")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@with_cfg.bzl", "with_cfg")
 
@@ -9,7 +10,7 @@ load("@with_cfg.bzl", "with_cfg")
 # runtime directly instead of requiring a system python3 on PATH, without
 # altering the top-level build configuration for the rest of the workspace.
 oci_py_binary, _oci_py_binary_internal = (
-    with_cfg(py_binary)
+    with_cfg(py_binary, extra_providers = [PyExecutableInfo])
         .set(
         Label("@rules_python//python/config_settings:bootstrap_impl"),
         "script",

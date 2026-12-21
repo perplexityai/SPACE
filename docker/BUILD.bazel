@@ -1,12 +1,13 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_mkdirs")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", _py_test = "py_test")
 load("//bazel:main_ci_artifacts.bzl", "MAIN_CI_BUNDLE_IMAGES")
 load("//bazel:oci.bzl", "guest_update_catalog_dir", "oci_py_binary", "space_oci_image_test")
+load(":venv_python_launcher.bzl", "venv_python_launcher")
 
 exports_files(
     [
@@ -173,6 +174,36 @@ pkg_tar(
     package_dir = "/space/smoke/bin",
 )
 
+# The documented smoke command runs `/space/smoke/venv/bin/python`, and the
+# runner starts each suite with that same interpreter, so it has to import
+# the suites' dependencies: run the smoke runner's own venv interpreter.
+venv_python_launcher(
+    name = "api_smoke_venv_python",
+    binary = ":space_cluster_smoke",
+    install_dir = "/space/smoke/bin",
+)
+
+pkg_files(
+    name = "api_smoke_venv_python_files",
+    srcs = [":api_smoke_venv_python"],
+    attributes = pkg_attributes(mode = "0755"),
+    prefix = "space/smoke/venv/bin",
+)
+
+pkg_mklink(
+    name = "api_smoke_venv_python_link",
+    link_name = "space/smoke/venv/bin/python",
+    target = "python3",
+)
+
+pkg_tar(
+    name = "api_smoke_venv_layer",
+    srcs = [
+        ":api_smoke_venv_python_files",
+        ":api_smoke_venv_python_link",
+    ],
+)
+
 oci_image(
     name = "api_image",
     base = "@oci_debian_bookworm_slim",
@@ -187,6 +218,7 @@ oci_image(
         ":api_scripts_layer",
         ":api_smoke_runner_layer",
         ":api_smoke_suites_layer",
+        ":api_smoke_venv_layer",
         ":ca_certificates_layer",
         ":etc_build_git_sha_layer",
     ],

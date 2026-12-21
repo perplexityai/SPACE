@@ -21,6 +21,14 @@ metadataTest:
       isRegex: true
 
 fileExistenceTests:
+  - name: "smoke venv python3 launcher"
+    path: "/space/smoke/venv/bin/python3"
+    shouldExist: true
+    isExecutableBy: "any"
+  - name: "smoke venv python is python3"
+    path: "/space/smoke/venv/bin/python"
+    shouldExist: true
+    permissions: "Lrwxrwxrwx"
   - name: "space-api-svc"
     path: "/space/bin/space-api-svc"
     shouldExist: true
@@ -69,6 +77,10 @@ fileExistenceTests:
     shouldExist: true
 
 fileContentTests:
+  - name: "smoke venv python resolves to the launcher for the smoke runner's venv interpreter"
+    path: "/space/smoke/venv/bin/python"
+    expectedContents:
+      - '^#!/bin/sh\nexec /space/smoke/bin/space_cluster_smoke\.runfiles/_main/\S+\.venv/bin/python3 "\$@"\n$'
   - name: "space_cluster_smoke uses shell bootstrap without system python3"
     path: "/space/smoke/bin/space_cluster_smoke"
     expectedContents:
