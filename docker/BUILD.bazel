@@ -705,16 +705,6 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-alias(
-    name = "kind_node_image",
-    actual = "//bazel/kind_node:image",
-)
-
-alias(
-    name = "kind_node_base_image",
-    actual = "//bazel/kind_node:base",
-)
-
 [
     (
         oci_load(
@@ -1099,8 +1089,14 @@ alias(
     (
         oci_load(
             name = "kind_" + svc + "_load",
-            image = ":kind_" + svc + "_image",
-            repo_tags = [repo_tag],
+            image = {
+                "node": "//bazel/kind_node:image",
+                "node_base": "//bazel/kind_node:base",
+            }.get(
+                svc,
+                ":kind_" + svc + "_image",
+            ),
+            repo_tags = repo_tag if repo_tag.startswith("//") else [repo_tag],
             tags = ["manual"],
             target_compatible_with = _LINUX_AMD64_ONLY,
         ),
@@ -1132,8 +1128,8 @@ alias(
         ),
     )
     for svc, repo_tag in [
-        ("node", "space-kind-node:bazel"),
-        ("node_base", "space-kind-base:v1.34.0"),
+        ("node", "//bazel/kind_node:node.tag"),
+        ("node_base", "//bazel/kind_node:base.tag"),
         ("api", "space-api:local"),
         ("cluster_controller", "space-cluster-controller:local"),
         ("data_plane", "space-data-plane:local"),
@@ -1207,8 +1203,8 @@ cat > $@ <<EOF
     "sha256": "$${{rootfs_sha}}"
   }},
   "images": [
-    $$(img_entry "space-kind-node:bazel" $(execpath :kind_node_tarball_sha256)),
-    $$(img_entry "space-kind-base:v1.34.0" $(execpath :kind_node_base_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:node.tag))" $(execpath :kind_node_tarball_sha256)),
+    $$(img_entry "$$($(COREUTILS_BIN) cat $(execpath //bazel/kind_node:base.tag))" $(execpath :kind_node_base_tarball_sha256)),
     $$(img_entry "space-api:local" $(execpath :kind_api_tarball_sha256)),
     $$(img_entry "space-data-plane:local" $(execpath :kind_data_plane_tarball_sha256)),
     $$(img_entry "space-ui:local" $(execpath :kind_ui_tarball_sha256)),
@@ -1226,6 +1222,8 @@ EOF
 genrule(
     name = "kind_service_images_manifest",
     srcs = [
+        "//bazel/kind_node:node.tag",
+        "//bazel/kind_node:base.tag",
         ":kind_node_tarball_sha256",
         ":kind_node_base_tarball_sha256",
         ":kind_api_tarball_sha256",

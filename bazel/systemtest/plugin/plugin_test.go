@@ -92,9 +92,6 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 
 	wantEnv := map[string]string{
-		"SPACE_KIND_NODE_IMAGE":              "space-kind-node:bazel",
-		"SPACE_KIND_PREBUILT_NODES":          "1",
-		"SPACE_KIND_BASE_NODE_IMAGE":         "space-kind-base:v1.34.0",
 		"SPACE_KIND_CLUSTER":                 "space-local",
 		"SPACE_KIND_SUBSTRATE":               "direct",
 		"SPACE_KIND_RUST_BUILD":              "release",
@@ -696,7 +693,7 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	// Verify concurrent execution and rust image ID propagation.
 	var inFlight atomic.Int32
 	allStarted := make(chan struct{})
-	id, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
+	ids, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
 		if inFlight.Add(1) == int32(len(images)) {
 			close(allStarted)
 		}
@@ -709,7 +706,7 @@ func TestLoadOCIImagesParallel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadOCIImagesParallel failed: %v", err)
 	}
-	if id != "sha256:rust-id" {
+	if id := ids[rustBuildKindTag]; id != "sha256:rust-id" {
 		t.Fatalf("got rust image ID %q, want sha256:rust-id", id)
 	}
 

@@ -176,9 +176,6 @@ jobs:
 
       - name: Start background Kind cluster preparation
         env:
-          SPACE_KIND_PREBUILT_NODES: "1"
-          SPACE_KIND_NODE_IMAGE: space-kind-node:bazel
-          SPACE_KIND_BASE_NODE_IMAGE: space-kind-base:v1.34.0
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_OBSERVABILITY_LAYOUT: ci
           SPACE_KIND_PREPULL_OBSERVABILITY: "1"
@@ -193,7 +190,7 @@ jobs:
 
           # Load the host images first. Cluster creation can then overlap
           # the service builds without competing for the Bazel server lock.
-          bash bazel/systemtest/load-kind-nodes.sh
+          source bazel/systemtest/load-kind-nodes.sh
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
@@ -309,9 +306,6 @@ jobs:
 
       - name: Start background Kind cluster preparation
         env:
-          SPACE_KIND_PREBUILT_NODES: "1"
-          SPACE_KIND_NODE_IMAGE: space-kind-node:bazel
-          SPACE_KIND_BASE_NODE_IMAGE: space-kind-base:v1.34.0
           SPACE_KIND_CLUSTER: space-local
           SPACE_KIND_OBSERVABILITY_LAYOUT: ci
           SPACE_CI_IMAGE_MIRROR: ghcr
@@ -324,7 +318,7 @@ jobs:
 
           # Load the host images first. Cluster creation can then overlap
           # the service builds without competing for the Bazel server lock.
-          bash bazel/systemtest/load-kind-nodes.sh
+          source bazel/systemtest/load-kind-nodes.sh
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
