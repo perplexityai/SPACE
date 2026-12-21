@@ -127,7 +127,8 @@ pub struct CommittedSuspendMarker {
 /// The marker of the suspend the execution of `sandbox_id` at `generation`
 /// tracking `pod_uid` owns: while the row is `suspending` and the execution
 /// active, or once it is `suspended` and that execution is retired
-/// `suspended` with no successor. `None` otherwise.
+/// `suspended` with no successor, provided no active migration claim owns the
+/// sandbox. `None` otherwise.
 pub async fn committed_marker(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -145,6 +146,11 @@ pub async fn committed_marker(
                 AND e.generation = $2
                 AND e.pod_uid = $3
               WHERE s.id = $1
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = s.id
+                )
                 AND (
                     (s.lifecycle = 'suspending' AND e.active)
                     OR (

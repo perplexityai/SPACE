@@ -769,24 +769,81 @@ async fn race_claim_source_suspend_locks_out_post_t1_idle_projection_and_bind() 
     Ok(())
 }
 
-/// RACE PROOF 4: Ordinary suspend (`suspend::claim`, `suspend_reads::claim_held`) is fenced
-/// by active migration claims; mixed-version pre-fence `lifecycle = 'suspending'` is neither
-/// adopted nor reverted.
+/// RACE PROOF 4: Ordinary suspend (`suspend::claim`, `suspend_reads::claim_held`,
+/// `suspend_reads::committed_marker`) serializes with concurrent `enroll` under
+/// `READ COMMITTED` and is fenced across `claimed`, `suspending`, and `artifact_bound`;
+/// mixed-version pre-fence `lifecycle = 'suspending'` is neither adopted nor reverted.
 #[tokio::test]
 async fn race_ordinary_suspend_claim_after_enroll_is_not_adopted_or_reverted() -> TestResult {
-    let fx = fx_or_skip!();
+    let fx = fx_or_skip!(6);
     let na = fx.node().await?;
     let (p, g1) = (fx.pool(), ExecutionGeneration::new(1)?);
 
-    // Current-version fences: `suspend::claim` and `suspend_reads::claim_held` both return false.
+    // Concurrent MVCC race: `enroll` holds `sandboxes` lock before `suspend::claim` starts.
+    let (sbx_mvcc, exec_mvcc) = fx.sbx(&na, Lc::Started).await?;
+    let pod_mvcc = pod_uid(sbx_mvcc, 1);
+    let mut en_tx = fx.db().begin().await?;
+    let en_pid = pg_pid((&mut en_tx).into_sqlx()).await?;
+    assert_ok!(
+        enroll(&mut en_tx, &req(sbx_mvcc, na.id, exec_mvcc, 1, &pod_mvcc)).await?,
+        EnOut::Enrolled(_)
+    );
+    let (p_mvcc, pm) = (p.clone(), pod_mvcc.clone());
+    let ord_task =
+        tokio::spawn(async move { suspend::claim(&p_mvcc, sbx_mvcc, g1, &pm, Lc::Started).await });
+    fx.wait_blocked(en_pid, 1).await?;
+    en_tx.commit().await?;
+    assert!(!ord_task.await.unwrap()?);
+    assert_eq!(fx.lc(sbx_mvcc).await?, "started");
+
+    // Current-version fences across `claimed`, `suspending`, and `artifact_bound`.
     let (sbx_cur, c_cur) = fx.claimed(&na, Lc::Started).await?;
     let (f_cur, pod_cur) = (c_cur.fence(), pod_uid(sbx_cur, 1));
     assert!(!suspend::claim(p, sbx_cur, g1, &pod_cur, Lc::Started).await?);
-    fx.suspend(&f_cur).await?;
+    let cur_ts = fx.suspend(&f_cur).await?.lifecycle_changed_at();
     assert!(!suspend_reads::claim_held(p, sbx_cur, g1, &pod_cur).await?);
-    assert_ok!(fx.release(&f_cur).await?, CancelOut::Cancelled(_));
-    assert!(suspend::claim(p, sbx_cur, g1, &pod_cur, Lc::Started).await?);
-    assert!(suspend_reads::claim_held(p, sbx_cur, g1, &pod_cur).await?);
+    assert!(
+        suspend_reads::committed_marker(p, sbx_cur, g1, &pod_cur)
+            .await?
+            .is_none()
+    );
+    let (cur_snap, cur_art) = fx.snap(Snap::for_claim(&c_cur, cur_ts + ms(10))).await?;
+    assert_ok!(fx.bind(&f_cur, cur_snap, cur_art).await?, BindOut::Bound(_));
+    assert!(!suspend_reads::claim_held(p, sbx_cur, g1, &pod_cur).await?);
+    assert!(
+        suspend_reads::committed_marker(p, sbx_cur, g1, &pod_cur)
+            .await?
+            .is_none()
+    );
+    fx.exec_sbx(
+        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1",
+        sbx_cur,
+    )
+    .await?;
+    fx.exec_sbx(
+        "UPDATE sandbox_k8s_executions SET active = false WHERE sandbox_id = $1",
+        sbx_cur,
+    )
+    .await?;
+    assert!(
+        suspend_reads::committed_marker(p, sbx_cur, g1, &pod_cur)
+            .await?
+            .is_none()
+    );
+    assert_ok!(fx.cancel(&f_cur).await?, CancelOut::Cancelled(_));
+    assert_eq!(
+        suspend_reads::committed_marker(p, sbx_cur, g1, &pod_cur)
+            .await?
+            .and_then(|m| m.artifact_id),
+        Some(cur_art.as_uuid())
+    );
+
+    let (sbx_rel, c_rel) = fx.claimed(&na, Lc::Started).await?;
+    let (f_rel, pod_rel) = (c_rel.fence(), pod_uid(sbx_rel, 1));
+    fx.suspend(&f_rel).await?;
+    assert_ok!(fx.release(&f_rel).await?, CancelOut::Cancelled(_));
+    assert!(suspend::claim(p, sbx_rel, g1, &pod_rel, Lc::Started).await?);
+    assert!(suspend_reads::claim_held(p, sbx_rel, g1, &pod_rel).await?);
 
     // Mixed-version race: older pre-fence writer flips `lifecycle = 'suspending'` while `claimed`.
     let (sbx, c) = fx.claimed(&na, Lc::Started).await?;

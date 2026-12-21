@@ -21,6 +21,8 @@ use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
 /// while it is `suspending` or `suspended` with `artifact_id` of
 /// `artifact_kind` as its current local `suspend` artifact. Returns the
@@ -61,16 +63,36 @@ where
 /// that execution is still the active `running` one and no active migration
 /// claim owns the sandbox. Returns whether the row flipped.
 ///
+/// Locks `sandboxes` in a separate statement before the guarded `UPDATE` so
+/// `READ COMMITTED` takes a fresh snapshot for the active-migration-claim
+/// check when racing with concurrent migration claim enrollment.
+///
 /// The caller tries each lifecycle a suspend may start from (`started`,
 /// `paused`) in turn; a zero-row match means another writer won, a migration
 /// claim owns the sandbox, or the execution moved on.
 pub async fn claim(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
     previous: SandboxLifecycle,
 ) -> Result<bool, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    let locked: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND lifecycle = $2
+            FOR UPDATE"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(previous.as_str())
+    .fetch_optional(tx.as_sqlx())
+    .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let claimed = sqlx::query(sql!(
         "UPDATE sandboxes s
                     SET lifecycle = 'suspending'
@@ -92,8 +114,9 @@ pub async fn claim(
     .bind(generation.get())
     .bind(pod_uid.as_str())
     .bind(previous.as_str())
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(claimed.rows_affected() == 1)
 }
 

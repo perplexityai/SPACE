@@ -18,8 +18,10 @@
 //! 2. [`claim_source_suspend`] atomically transitions `sandboxes.lifecycle` and
 //!    claim `status` to `suspending` (setting `source_suspend_claimed_at`),
 //!    re-verifying `expected_source_pod_uid` under the execution lock. Active
-//!    claims fence `suspend::claim` and `suspend_reads::claim_held` against
-//!    ordinary suspends/retries, lock out `ready_suspend_projection::lock_candidates`
+//!    claims fence `suspend::claim` (serializing under `GuardedWriteHandle` so
+//!    `READ COMMITTED` takes a fresh snapshot after locking `sandboxes`),
+//!    `suspend_reads::claim_held`, and `suspend_reads::committed_marker`
+//!    against ordinary suspends/retries, lock out `ready_suspend_projection::lock_candidates`
 //!    for unowned idle suspends, and prevent adoption of an unrelated pre-fence
 //!    `suspend::claim`.
 //! 3. [`bind_artifact`] requires `claim.status = 'suspending'`,
