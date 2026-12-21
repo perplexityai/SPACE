@@ -96,3 +96,9 @@ def test_low_disk_fails_before_any_work(tmp_path, monkeypatch, capsys):
 
 def shutil_usage(free):
     return collections.namedtuple("usage", "total used free")(0, 0, free)
+
+
+def test_tag_regex_matches_whole_tags_only():
+    pattern = re.compile(preflight.tag_re(["privileged-rbe", "unprivileged-rust"]))
+    assert pattern.search("[privileged-rbe]") and pattern.search("[a, unprivileged-rust, b]")
+    assert not pattern.search("[privileged-rbe-new]") and not pattern.search("[xunprivileged-rust]")

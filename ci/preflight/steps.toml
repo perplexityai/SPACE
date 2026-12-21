@@ -23,8 +23,9 @@
 [runner]
 # What actions/checkout and setup-buildbuddy give a CI step, set locally.
 env = { RUNNER_TEMP = "{temp}", GITHUB_WORKSPACE = "{tree}", GITHUB_EVENT_NAME = "pull_request", GITHUB_SHA = "{merge}", BAZEL_REPOSITORY_CACHE = "{temp}/bazel-repository-cache" }
-# BuildBuddy keys stay in CI. Local Bazel uses the caller's own remote
-# configuration (.bazelrc.user), or none.
+# BuildBuddy keys stay in CI: they are removed from the workflow env and
+# from the caller's environment, so every step runs Bazel without remote
+# execution or cache.
 drop_env = ["BB_RO_KEY", "BB_RW_KEY"]
 # Runner-temp entries kept between runs; everything else is deleted first.
 keep = ["bazel-repository-cache", "cargo-home"]

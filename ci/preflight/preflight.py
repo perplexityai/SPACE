@@ -12,6 +12,7 @@ reasons. preflight_test.py fails when a step in a required job has no entry.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import os
 import re
@@ -32,6 +33,10 @@ SHELLS = {"bash": ["bash", "--noprofile", "--norc", "-eo", "pipefail"], None: ["
 
 # Set by `bazel run` for this binary; CI steps never see them.
 BAZEL_RUN_ENV = ("RUNFILES_", "PYTHON", "BUILD_WORKSPACE_DIRECTORY", "BUILD_WORKING_DIRECTORY", "JAVA_RUNFILES")
+
+
+def clean_env(drop=()) -> dict:
+    return {k: v for k, v in os.environ.items() if not k.startswith(BAZEL_RUN_ENV) and k not in drop}
 
 
 class Unsupported(Exception):
@@ -162,7 +167,7 @@ def check_disk(paths, need_gb: int):
 
 def check_tools(tree: Path):
     want = (tree / ".bazelversion").read_text().strip()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(BAZEL_RUN_ENV)}
+    env = clean_env()
     got = subprocess.run(["bazel", "--version"], cwd=tree, env=env, text=True, capture_output=True).stdout.split()[-1:]
     if got != [want]:
         sys.exit(f"preflight: CI pins Bazel {want} (.bazelversion); `{shutil.which('bazel')} --version` in {tree} "
@@ -172,7 +177,12 @@ def check_tools(tree: Path):
             sys.exit(f"preflight: CI steps call `{tool}`, which is not on PATH.")
 
 
-def exclude_tests(tree: Path, tags: dict) -> list:
+def tag_re(names) -> str:
+    """A `bazel query` attr() regex matching one of `names` as a whole tag in "[a, b]"."""
+    return "[\\[ ](" + "|".join(map(re.escape, names)) + ")[,\\]]"
+
+
+def exclude_tests(tree: Path, tags: dict, drop) -> list:
     """Adds `tags` to the CI test filter in the worktree; returns (tag, count, reason).
 
     Fails closed when a tag matches no test, or when a test asks for a CI
@@ -182,14 +192,13 @@ def exclude_tests(tree: Path, tags: dict) -> list:
     if len(found) != 1:
         sys.exit("preflight: .bazelrc has no single `test:ci --test_tag_filters=` line to extend; failing closed.")
     (tree / ".bazelrc.user").write_text(f"test:ci --test_tag_filters={found[0]},{','.join('-' + t for t in tags)}\n")
-    let = 'let t = kind(".*_test rule", //...) except attr(tags, "\\bmanual\\b", //...) in '
-    any_tag = "|".join(map(re.escape, tags))
-    queries = {tag: f'attr(tags, "\\b{re.escape(tag)}\\b", $t)' for tag in tags}
-    queries[None] = (f'(attr(exec_properties, "test[.]", $t) + attr(tags, "-rbe\\b", $t) + attr(args, "--node-fixture", $t))'
-                     f' except attr(tags, "\\b({any_tag})\\b", $t)')
+    let = f'let t = kind(".*_test rule", //...) except attr(tags, "{tag_re(["manual"])}", //...) in '
+    queries = {tag: f'attr(tags, "{tag_re([tag])}", $t)' for tag in tags}
+    queries[None] = (f'(attr(exec_properties, "test[.]", $t) + attr(tags, "-rbe[,\\]]", $t) + attr(args, "--node-fixture", $t))'
+                     f' except attr(tags, "{tag_re(tags)}", $t)')
     counts = {}
     for tag, query in queries.items():
-        out = subprocess.run(["bazel", "query", "--output=label", let + query], cwd=tree, text=True, capture_output=True)
+        out = subprocess.run(["bazel", "query", "--output=label", let + query], cwd=tree, env=clean_env(drop), text=True, capture_output=True)
         if out.returncode != 0:
             sys.exit(f"preflight: `bazel query '{let + query}'` failed; failing closed.\n{out.stderr[-2000:]}")
         counts[tag] = out.stdout.split()
@@ -228,7 +237,7 @@ def prepare_tree(repo: Path, cache: Path, merge: str) -> Path:
 
 def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     values = ctx["values"]
-    env = {k: v for k, v in os.environ.items() if not k.startswith(BAZEL_RUN_ENV)}
+    env = clean_env(ctx["drop_env"])
     for key, value in {**wenv, **jenv, **step.get("env", {})}.items():
         if key not in ctx["drop_env"]:
             env[key] = expand(value, values, sid)
@@ -269,12 +278,18 @@ def main() -> int:
     if git("status", "--porcelain", "--untracked-files=no", cwd=repo):
         print("preflight: the working tree has uncommitted changes; they are not tested.")
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "space-preflight" / hashlib.sha256(str(repo).encode()).hexdigest()[:12]
-    runner = load_plan(OWN)["runner"]
-    check_disk([cache, Path.home() / ".cache/bazel"], runner["warm_free_gb" if (cache / "tree").exists() else "cold_free_gb"])
     print(f"preflight: cache {cache} (worktree, runner temp); its Bazel output base is `bazel info output_base` in {cache / 'tree'}.\n"
           f"preflight: to clean: (cd {cache / 'tree'} && bazel clean --expunge); git worktree remove --force {cache / 'tree'}; rm -rf {cache}")
-    merge = make_merge(repo, base, head)
     cache.mkdir(parents=True, exist_ok=True)
+    lock = (cache / "lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"preflight: another run is using {cache}; wait for it to finish.")
+    runner = load_plan(OWN)["runner"]
+    # `warm` is written only once a run reached the last local step, so its Bazel outputs exist.
+    check_disk([cache, Path.home() / ".cache/bazel"], runner["warm_free_gb" if (cache / "warm").exists() else "cold_free_gb"])
+    merge = make_merge(repo, base, head)
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
     check_tools(tree)
@@ -285,7 +300,7 @@ def main() -> int:
     if problems:
         print("preflight: ci/preflight/steps.toml does not match the workflows:\n  " + "\n  ".join(problems))
         return 1
-    excluded = exclude_tests(tree, plan["exclude_test_tags"])
+    excluded = exclude_tests(tree, plan["exclude_test_tags"], set(plan["runner"]["drop_env"]))
     temp = cache / "runner-temp"
     for child in temp.glob("*") if temp.exists() else []:
         if child.name not in plan["runner"]["keep"]:
@@ -307,6 +322,8 @@ def main() -> int:
                 failed = sid
                 break
             ran.append(sid)
+        if len(ran) == len(local) or (failed and failed == local[-1][0]):
+            (cache / "warm").touch()
     except Unsupported as err:
         print(f"preflight: {err}; failing closed")
         failed = sid
@@ -316,11 +333,11 @@ def main() -> int:
     for sid, reason in ci_only:
         print(f"  - {sid}: {reason}")
     for tag, count, reason in excluded:
-        print(f"  - {count} tests tagged {tag}: built and linted here, run in CI only: {reason}")
+        print(f"  - {count} tests tagged {tag}: execution excluded locally, included in CI: {reason}")
     for prefix, reason in plan["uses"].items():
         print(f"  - every `uses: {prefix}...` step: {reason}")
     if failed:
-        print(f"preflight: FAILED at {failed}; the CI job {failed.rsplit('/', 1)[0]} would fail.")
+        print(f"preflight: FAILED at local step {failed} (CI job {failed.rsplit('/', 1)[0]} runs this step).")
         print("preflight: steps after it did not run.")
         return 1
     if not ran:
