@@ -91,10 +91,11 @@ lists every case the smoke harness makes.
   container for the harness.
 - The node layer (the btrfs `/space/cache`, cgroup subtree, loop devices,
   device permissions and `/space` skeleton) comes from units baked into the
-  SPACE Kind node image (`node/Dockerfile`), ordered before kubelet. Install nothing
-  new onto nodes at bring-up; change the image. Its tag is the hash of the files
-  listed in `scripts/kind-node-image.sh`, so a file the Dockerfile copies must be
-  listed there. Clusters on another node image are recreated, not patched
+  SPACE Kind node image (`//bazel/kind_node:image`), ordered before kubelet. Install nothing
+  new onto nodes at bring-up; change the image. Bazel is its only builder: do
+  not add a `docker build` path. Its tag is the hash of the files
+  listed in `scripts/kind-node-image.sh`, so a file the image packages must be
+  listed there and in `bazel/kind_node/BUILD.bazel`. Clusters on another node image are recreated, not patched
   (`scripts/check-kind-node-image.sh`). Do not move these duties back into a
   pod. Do not widen the existing exceptions: the SPACE containerd shim and
   its wrapper (`scripts/install-shim.sh`) and, on the Direct lane, the

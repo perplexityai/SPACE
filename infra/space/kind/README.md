@@ -2477,7 +2477,9 @@ node layer (`infra/space/packer`): the packages, scripts and enabled systemd
 units that give it a btrfs `/space/cache`, a cgroup subtree, loop-device
 headroom, device permissions, SPACE accounts and the `/space` skeleton before
 any SPACE pod starts. Kind does the same with the **SPACE Kind node image**,
-[`node/Dockerfile`](node/Dockerfile): `kindest/node:v1.34.0` (the default of
+which Bazel builds
+([`//bazel/kind_node:image`](../../../bazel/kind_node/BUILD.bazel)):
+`kindest/node:v1.34.0` (the default of
 the pinned kind v0.30.0, pinned by digest) plus `btrfs-progs`,
 [`node/space-kind-node.sh`](node/space-kind-node.sh) with its libraries, and
 these units, enabled in the image:
@@ -2519,7 +2521,7 @@ The drop-in is written in the version 2 format of kind's own containerd config,
 which imports it, so containerd migrates both into the CRI v1 runtime plugin
 where a deployed node has the handler, and kind's runc settings (the systemd
 cgroup driver, which kubelet adopts from containerd) still apply; the image
-build fails otherwise. Check them with
+test (`//bazel/kind_node:image_test`) checks the resulting files. Check a node with
 `kubectl get --raw /api/v1/nodes/<node>/proxy/configz` and `docker exec <node>
 containerd config dump`.
 
@@ -2545,16 +2547,23 @@ The production init container still stages the guest kernel into the cache.
 Recreate existing Kind clusters to pick up this node-image change.
 
 **Distribution.** [`kind-node-image.sh`](scripts/kind-node-image.sh) computes
-the tag from the first 16 hex digits of a SHA-256 over the Docker context,
-Bazel node recipes, module pins and publication format. The Docker context
-holds only the Dockerfile and the files it copies. The `inputs` command lists
-all files in the key. `ensure` uses a local image with that tag, else pulls it from
-`ghcr.io/perplexityai/space-kind-node`, else builds it (about ten seconds on a
-warm Docker cache). The bring-up runs it before `kind create`, and the
-renderer writes the tag into the cluster config. Main CI publishes each new tag
-once; Bazel Kind CI instead loads its own manifest-tagged images. Local Docker builds take the
-`kindest/node` base from the third-party image mirror (`ci/mirrored-images.txt`)
-when `SPACE_CI_IMAGE_MIRROR` is set, and from the source otherwise.
+the tag from the first 16 hex digits of a SHA-256 over the node layer's
+sources, Bazel node recipes, module pins and publication format. The `inputs`
+command lists all files in the key. Nothing builds
+[`node/Dockerfile`](node/Dockerfile) any more: it pins the base and stays in
+the key. `ensure` uses a local image with that tag, else pulls it from
+`ghcr.io/perplexityai/space-kind-node`. The bring-up runs it before
+`kind create`, and the renderer writes the tag into the cluster config. Main CI
+publishes each new tag once; Bazel Kind CI instead loads its own
+manifest-tagged images.
+
+When the tag is neither local nor pullable, no Docker build stands in for it:
+- A bring-up (`up.sh`, the smoke suites) on Linux x86_64 with `bazel` on
+  `PATH` builds and loads the same manifest-tagged pair as Kind CI, whichever
+  builder the service images use, and renders the config with those references.
+- Any other miss stops with the remedy: another host, a hand-run
+  `render-cluster-config.sh`, GitHub Actions, or a bring-up given prebuilt
+  service images.
 
 With `SPACE_CI_IMAGE_MIRROR` set, `ensure` also pulls that base for the
 control-plane and infra nodes from the mirror. The mirror holds the index's
@@ -2572,7 +2581,8 @@ instead of pulling the index from Docker Hub.
 
 Elsewhere the config names the index and kind pulls it. A package
 administrator has to make the `space-kind-node` package public for bring-ups
-outside CI to pull it; until then they build it, with the same result.
+outside CI to pull it without credentials; until then a pull needs a registry
+login that can read the package.
 
 Firecracker, its jails and the per-sandbox sidecars run on the node under
 `space-runtime-supervisor.service`, so the jails live in the node's mount

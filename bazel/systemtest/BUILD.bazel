@@ -7,6 +7,12 @@ load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
 load(":kind_fixture.bzl", "kind_cluster", "with_kind_rust_build_env")
 
+# kind-node-image.sh sources this on a local registry miss; its test stubs Bazel.
+exports_files(
+    ["load-kind-nodes.sh"],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
 _KIND_RUST_BUILD = select({
     "//bazel/core:kind_test_hooks_enabled": "test-hooks",
     "//conditions:default": "release",

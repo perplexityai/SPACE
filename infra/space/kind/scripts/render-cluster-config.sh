@@ -18,8 +18,8 @@
 # missing vendor tree or /dev/kvm, because Docker's answer to a missing
 # bind-mount source is an empty directory rather than an error. Once that
 # passes, it makes the SPACE Kind node image the config names available locally
-# (`kind-node-image.sh ensure`: local, else GHCR, else a local build), so
-# `kind create` never falls back to pulling a tag that was never published,
+# (`kind-node-image.sh ensure`: local, else GHCR; it fails with the remedy
+# when neither has it), so `kind create` never pulls a tag that was never published,
 # and copies the add-on images each node image preloads into the containerd
 # directories that are still empty (`seed-node-containerd.sh`).
 #
