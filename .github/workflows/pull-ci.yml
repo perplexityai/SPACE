@@ -73,7 +73,7 @@ jobs:
         with:
           mode: gate
           groups: |
-            guest=//bazel/guest_kernel:guest_kernel_smoke_test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
+            guest=//bazel/guest_kernel:guest_kernel_smoke_*test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
             probe=//bazel:image_exec_test
             artifacts=//bazel:main_ci_artifacts,//bazel:main_ci_artifact_tests,//bazel:main_ci_artifact_parity_test,//bazel:image_exec_test
       - id: selection
