@@ -232,7 +232,8 @@ def main() -> int:
     tree = prepare_tree(repo, cache, merge)
     print(f"preflight: base {args.base} = {base}\npreflight: head {head}\npreflight: merge {merge} in {tree}")
     check_tools(tree)
-    plan = load_plan(tree)
+    # A merge that predates this tool has no steps.toml; use the running copy's.
+    plan = load_plan(tree if (tree / "ci/preflight/steps.toml").exists() else Path(__file__).resolve().parents[2])
     local, ci_only, problems = classify(tree, plan)
     problems += check_expressions(local, plan)
     if problems:
