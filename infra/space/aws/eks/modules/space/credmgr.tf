@@ -1,11 +1,15 @@
 # Workload identity for the credential-manager DaemonSet. See
 # `modules/credential_manager_iam/README.md` for the cross-cloud story.
 #
-# This intentionally lives in its own .tf file (rather than being merged
-# into app_deploy.tf) because the credmgr's IAM identity is conceptually a
-# separate concern from per-app deploy plumbing: it vends scoped storage
-# credentials to node services, and we want a stable, discoverable home for
-# those permissions.
+# The node-local credential manager is a forwarding agent. It authenticates to
+# the credential authority with a Kubernetes projected token and needs no AWS
+# permissions of its own. Storage credentials for template artifacts and
+# snapshots come from the authority (credmgr_authority_kms.tf,
+# credmgr_s3_vend.tf), not from this role.
+#
+# The role stays so that a calling root's references to it remain valid. It
+# carries no storage access, because every node that runs the DaemonSet can
+# assume it.
 module "credential_manager_iam" {
   source = "../credential_manager_iam"
 
@@ -17,30 +21,11 @@ module "credential_manager_iam" {
   tags                 = var.common_tags
 }
 
-# space-buildmgr-svc obtains S3 credentials for template artifact uploads
-# from space-credmgr-svc over a unix socket; credmgr signs them with its
-# own IRSA-derived identity. So the publish permission must live on the
-# credmgr role, even though the operation is conceptually "the builder's"
-# (the existing policy attachment to aws_iam_role.node["builders"] only
-# covers fallback paths that read creds from node IMDS).
-resource "aws_iam_role_policy_attachment" "credmgr_template_artifacts_publish" {
-  policy_arn = aws_iam_policy.builder_template_artifacts_publish.arn
-  role       = module.credential_manager_iam.role_name
-}
-
-# Pull-side counterpart for the same routing reason: worker tmplmgr pulls
-# rootfs.ext4 through credmgr-issued credentials, so the credmgr role needs
-# `s3:GetObject` on the templates prefix to satisfy HEAD + GET. Without
-# this, freshly registered template releases fail to materialize on workers
-# and `:latest` resolves to releases that workers cannot pull.
-resource "aws_iam_role_policy_attachment" "credmgr_template_artifacts_pull" {
-  policy_arn = aws_iam_policy.template_artifacts_pull.arn
-  role       = module.credential_manager_iam.role_name
-}
-
-# sbx-mgr's suspend uploads and cross-node restore pulls flow through
-# credmgr-issued credentials, matching the template_artifacts pattern.
-resource "aws_iam_role_policy_attachment" "credmgr_snapshots_rw" {
-  policy_arn = aws_iam_policy.snapshots_rw.arn
-  role       = module.credential_manager_iam.role_name
+# Keep the node-resident role free of managed policies. On each apply Terraform
+# detaches any managed policy found on the role, whether it was attached in
+# this module, in a calling root or by hand. A policy attached to this role in
+# configuration therefore shows up as a plan diff that never settles.
+resource "aws_iam_role_policy_attachments_exclusive" "credential_manager_node" {
+  role_name   = module.credential_manager_iam.role_name
+  policy_arns = []
 }
