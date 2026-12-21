@@ -1,6 +1,6 @@
 use super::activation_support::{
     IdentityFreeDirectActivationAuthority, internal_request, sandbox_event_trigger,
-    space_api_route_identity_to_wire, wake_target_state_from_proto,
+    wake_target_state_from_proto,
 };
 use super::cleanup::{AsyncCleanupRequest, SynchronousCleanupRequest};
 use super::cleanup_support::{CleanupCompletion, CleanupLockTryResult};
@@ -139,6 +139,24 @@ fn list_page_response(
         sandboxes,
         next_page_token: next_after.unwrap_or_default().to_owned(),
     })
+}
+
+pub(super) fn resumed_pool_create_response(
+    (sandbox, resumed): (crate::db::SandboxRow, ResumeResponse),
+    effective_mode: BootMode,
+) -> CreateResponse {
+    CreateResponse {
+        log_path: Some(format!("{RUN_DIR}/{}/fc.log", sandbox.id)),
+        sandbox_id: sandbox.id,
+        pid: sandbox.pid,
+        guest_ip: Some("169.254.0.21".to_string()),
+        namespace: Some(format!("sns-{}", sandbox.uuid8)),
+        vsock_uds_path: sandbox.vsock_uds_path,
+        boot_mode_used: effective_mode.into(),
+        route_identity: resumed.route_identity,
+        effective_shape: resumed.effective_shape,
+        ..Default::default()
+    }
 }
 
 pub(super) fn pool_adoption_request(
@@ -400,33 +418,15 @@ impl SandboxManagerService {
                     // Pool members were fully started and paused after readiness before
                     // adoption. Do not spend create --blocking latency on a fresh guest
                     // probe here; resume_sandbox is the handoff point.
-                    self.resume(internal_request(ResumeRequest {
+                    let resumed = self.resume_with_row(internal_request(ResumeRequest {
                         activation_auto_lifecycle: None,
                         expected_execution_generation: None,
-                        sandbox_id: sbx_id.clone(),
+                        sandbox_id: sbx_id,
                         blocking: false,
                         ready_timeout_secs: None,
                     }))
                     .await?;
-                    let sandbox = self.lookup_sandbox(&sbx_id)?;
-                    let log_path = format!("{RUN_DIR}/{}/fc.log", sbx_id);
-                    let namespace = format!("sns-{}", sandbox.uuid8);
-                    let effective_shape = super::tail_support::recorded_effective_shape(&sbx_id);
-                    return Ok(Response::new(CreateResponse {
-                        environment: None,
-                        sandbox_id: sbx_id,
-                        pid: sandbox.pid,
-                        guest_ip: Some("169.254.0.21".to_string()),
-                        namespace: Some(namespace),
-                        log_path: Some(log_path),
-                        vsock_uds_path: sandbox.vsock_uds_path,
-                        boot_mode_used: effective_mode.into(),
-                        reused_existing: false,
-                        route_identity: space_api_route_identity_to_wire(
-                            &sandbox.space_api_route_identity,
-                        ),
-                        effective_shape,
-                    }));
+                    return Ok(Response::new(resumed_pool_create_response(resumed, effective_mode)));
                 }
                 return Ok(Response::new(CreateResponse {
                     sandbox_id: sbx_id,
@@ -443,6 +443,9 @@ impl SandboxManagerService {
                     &resolved_template.template_dir,
                     resolved_template.content_hash.as_deref(),
                 )?;
+                let mut receipt_guard = self.write_gate.try_lock_for_read(
+                    &requested_id.to_string(), super::write_gate::Reader::ActivationReceipt,
+                );
                 if let Some(mut existing) = self.lookup_requested_sandbox(requested_id)? {
                     let identity = super::activation_support::space_api_route_identity_from_create_request(req)?;
                     super::activation_support::validate_route_identity_sandbox(&identity, &existing.id)?;
@@ -483,9 +486,13 @@ impl SandboxManagerService {
                     }
 
                     if auto_lifecycle_changed {
+                        drop(receipt_guard);
                         let sandbox_id = existing.id.clone();
                         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox_id);
                         let _guard = wake_lock.lock().await;
+                        receipt_guard = self.write_gate.try_lock_for_read(
+                            &sandbox_id, super::write_gate::Reader::ActivationReceipt,
+                        );
                         {
                             let db = self.db_conn()?;
                             existing = crate::db::read::sandbox(&db, &sandbox_id)
@@ -560,6 +567,7 @@ impl SandboxManagerService {
                     return Ok(Response::new(create_response_for_existing_sandbox(
                         &existing,
                         effective_mode,
+                        receipt_guard,
                     )));
                 }
             }

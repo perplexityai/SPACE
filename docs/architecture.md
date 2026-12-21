@@ -197,6 +197,30 @@ it does not resize the guest or replace that stored shape. Pause/resume keeps
 the live quota. A new start or restore returns to the activation allocation,
 so a temporary reduction does not permanently prevent raising the quota again.
 
+Activation receipts distinguish applied limits from requested sizes and
+snapshot topology. The node reports whole vCPUs from the VM's `cpu.max` and
+guest MiB without host headroom. A memory-limit increase changes the guest's
+allocation ceiling, not the VM's physical RAM. Only `applied_vcpu` and
+`applied_memory_mib` establish the corresponding limits. Missing dimensions
+remain unknown, even when a legacy receipt reports guest shape or the pod
+is ready. Each fork target reports its own allocation on create; the source's
+fork completion is not a new activation. On resume or reattach, a live
+ceiling above the recorded guest size plus fixed headroom could reflect
+scaled overhead or a resize. Without evidence to distinguish them, memory
+is unknown and the CPU observation remains independent.
+
+For live updates, the VM cgroup writer calls a typed callback immediately
+after each successful CPU quota or memory limit write. Each change has its
+own monotonic timestamp, even when the next write fails. The supervisor
+passes a no-op callback; it does not buffer or publish changes. Memory shrink
+and quota increases beyond the admitted budget are refused before writing.
+Node-manager passes the headroom scale on the existing update RPC. An old
+sender without that field leaves the memory delta unknown. CPU weight,
+PID limits, sidecar and parent cgroups, and out-of-band controller changes
+are not allocation updates. A collector needs a verified baseline and
+continuous coverage. Exclude uninstrumented paths and invalidate intervals
+after a gap or restart rather than extending a stale rate.
+
 By default, sandboxes created through the SPACE API suspend after six hours without access or command activity. This is an idle limit, not a maximum lifetime.
 
 A created or overwritten file that can replace its destination is published

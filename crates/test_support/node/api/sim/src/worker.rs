@@ -598,7 +598,7 @@ impl WorkerApi for SimWorkerApiService {
             log_path: String::new(),
             vsock_uds_path: String::new(),
             route_identity: Some(route_identity),
-            effective_shape: None,
+            effective_shape: self.state.activation_shape.get().cloned(),
         }))
     }
 
@@ -729,6 +729,7 @@ impl WorkerApi for SimWorkerApiService {
         // Resume keeps the execution the control plane already recorded, so
         // the receipt repeats the persisted generations.
         Ok(Response::new(sbx::ResumeResponse {
+            effective_shape: self.state.activation_shape.get().cloned(),
             route_identity: Some(
                 record_route_identity(self.state.node_id(), &rec)
                     .unwrap_or_else(|| sim_direct_route_identity(self.state.node_id(), None)),
@@ -1120,6 +1121,7 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::SpacedWaitReadyResponse {
+            effective_shape: self.state.activation_shape.get().cloned(),
             guest_uptime: None,
         }))
     }

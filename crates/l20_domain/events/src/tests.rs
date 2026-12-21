@@ -442,6 +442,29 @@ fn emitted_field(captured: &[(String, String)], name: &str) -> String {
         .clone()
 }
 
+#[test]
+fn only_observed_dimensions_mark_lifecycle_events_as_applied() {
+    for (cpu, memory) in [(None, None), (Some(2), None), (None, Some(512))] {
+        let fields = emitted_fields(
+            SandboxEventType::CreateCompleted,
+            SandboxEventDetails::default()
+                .vcpu("4")
+                .effective_shape(Some(8), Some(512))
+                .applied_shape(cpu, memory),
+        );
+        let value = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("effective_vcpu"), Some("\"8\""));
+        assert_eq!(value("effective_memory_mib"), Some("\"512\""));
+        assert_eq!(value("applied_vcpu"), cpu.map(|_| "\"2\""));
+        assert_eq!(value("applied_memory_mib"), memory.map(|_| "\"512\""));
+    }
+}
+
 /// A detail reaches the event stream only if `emit_with` lists it. Setting it
 /// on the builder and reading it back exercises the setter and stops there, so
 /// capture what a subscriber is actually handed.

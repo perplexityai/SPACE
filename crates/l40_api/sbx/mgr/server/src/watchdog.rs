@@ -38,6 +38,7 @@ use crate::sidecar::{sidecar_alive, sidecar_live_pid};
 use crate::snapshot_scheduler::SnapshotScheduler;
 
 mod diagnostics;
+pub(crate) use diagnostics::SANDBOX_CGROUP_PARENT;
 mod vm_memory;
 
 /// Health transition lines keep the watchdog's target, which log searches

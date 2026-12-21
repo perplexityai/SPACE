@@ -4,6 +4,58 @@
 use super::*;
 use crate::controllers::substrate::kubernetes::test_fixtures::substrate_with_store;
 
+#[tokio::test(flavor = "current_thread")]
+async fn kubernetes_create_reports_applied_receipt_from_wait_ready() -> TestResult {
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
+        register_test_worker_node, running_pod_kubernetes_client,
+        substrate_with_store_client_and_proxy_port,
+    };
+    use pplx_space_node_api_sim::{start_sim_worker, test_worker_node_id};
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let worker = start_sim_worker().await?;
+    register_test_worker_node(&db.pool, test_worker_node_id(), "10.0.0.10", "ready").await?;
+    let release = insert_template_release(&db.pool, "seed", "hash-seed").await?;
+    insert_template_release_tag(&db.pool, release, "seed", "latest").await?;
+    let actor =
+        pplx_space_accounts_store::users::get_user(&db.pool, UserId::from_uuid(SEED_USER_ID))
+            .await?
+            .unwrap();
+    let controller =
+        SandboxController::new(crate::controllers::substrate::Substrate::from_kubernetes(
+            substrate_with_store_client_and_proxy_port(
+                db.pool.clone(),
+                running_pod_kubernetes_client(Default::default(), "127.0.0.1"),
+                worker.port(),
+            ),
+        ));
+    let request = CreateSandboxRequest {
+        template: Some("seed:latest".parse()?),
+        boot_mode: Some("cold".into()),
+        wait_until_ready: true,
+        ..pooled_create_request("cold-create", None)
+    };
+    let (_guard, events) = capture_applied_receipt(worker.state(), "create_completed");
+    controller
+        .create(
+            &Db::from(db.pool.clone()),
+            &actor,
+            &request,
+            SandboxApiMetricIdentity::native("create"),
+            crate::controllers::sandbox::FederatedSandboxCreateContext::new(
+                None,
+                None,
+                pplx_space_tenant::Tenant::Unset,
+            ),
+            ActivationClient::Native,
+        )
+        .await?;
+    assert_applied_receipt(events);
+    Ok(())
+}
+
 /// Twin of `postgres_failed_pooled_create_finalizes_after_claim_cleanup`,
 /// renamed because the outcome differs. On direct the claim cleanup finds no
 /// `node_direct`

@@ -725,13 +725,17 @@ struct KubernetesPoolAssignment {
     source: CreateShapeSource,
 }
 
-/// Stamps `shape_source` on a `create_completed` event and counts it.
-fn with_shape_source(
+/// The source explains how the request was resolved, not what the node
+/// applied. Forks have no source and can still have an observed allocation.
+fn completed_create_details(
     details: SandboxEventDetails,
     source: Option<CreateShapeSource>,
+    applied: Option<pplx_space_substrate::AppliedSandboxResources>,
     runtime: &str,
     template: &str,
 ) -> SandboxEventDetails {
+    let shape = applied.unwrap_or_default();
+    let details = details.applied_shape(shape.vcpu, shape.memory_mib);
     let Some(source) = source else {
         return details;
     };
@@ -2257,7 +2261,13 @@ impl SandboxController {
             .lifecycle_state(&sandbox.lifecycle)
             .placement(&sandbox.placement);
         let (create_event, details) = if outcome.command_ready {
-            let details = with_shape_source(details, shape_source, &backend, template);
+            let details = completed_create_details(
+                details,
+                shape_source,
+                outcome.effective_shape,
+                &backend,
+                template,
+            );
             (SandboxEventType::CreateCompleted, details)
         } else {
             (SandboxEventType::CreatePending, details)
@@ -2632,7 +2642,7 @@ impl SandboxController {
                 pool_slot_claimed_event_details(&claim, &create_event_context),
             );
 
-            let in_place_prepare_attempts = match Self::prepare_pooled_execution_with_retries(
+            let prepared = Self::prepare_pooled_execution_with_retries(
                 substrate,
                 input.metric_identity,
                 &claim_request,
@@ -2641,9 +2651,9 @@ impl SandboxController {
                 input.req.wait_until_ready,
                 prepare_attempt,
             )
-            .await
-            {
-                Ok(attempts) => attempts,
+            .await;
+            let (in_place_prepare_attempts, effective_shape) = match prepared {
+                Ok(result) => result,
                 Err(PooledPrepareAttemptError {
                     error,
                     attempts: in_place_prepare_attempts,
@@ -2812,17 +2822,19 @@ impl SandboxController {
                         internal_error("pooled sandbox created but DB fetch failed", err)
                     })?
             };
+            let completed_details = completed_create_details(
+                create_event_details()
+                    .lifecycle_state(&sandbox.lifecycle)
+                    .placement(&sandbox.placement),
+                Some(CreateShapeSource::PoolConfig),
+                effective_shape,
+                input.backend,
+                input.template,
+            );
             emit_create_sandbox_event(
                 sandbox.id,
                 SandboxEventType::CreateCompleted,
-                with_shape_source(
-                    create_event_details()
-                        .lifecycle_state(&sandbox.lifecycle)
-                        .placement(&sandbox.placement),
-                    Some(CreateShapeSource::PoolConfig),
-                    input.backend,
-                    input.template,
-                ),
+                completed_details,
             );
             requested_size_metrics::record_pool_claim(
                 input.metric_identity.surface,
@@ -3061,7 +3073,7 @@ impl SandboxController {
             pool_slot_claimed_event_details(&claim, &create_event_context),
         );
 
-        let in_place_prepare_attempts = match Self::prepare_pooled_execution_with_retries(
+        let prepared = Self::prepare_pooled_execution_with_retries(
             substrate,
             input.metric_identity,
             &claim_request,
@@ -3070,9 +3082,9 @@ impl SandboxController {
             true,
             1,
         )
-        .await
-        {
-            Ok(attempts) => attempts,
+        .await;
+        let (in_place_prepare_attempts, effective_shape) = match prepared {
+            Ok(result) => result,
             Err(PooledPrepareAttemptError { error, attempts }) => {
                 let error = error.without_retry_after();
                 crate::metrics::sandbox::api::create_step_error(
@@ -3116,17 +3128,19 @@ impl SandboxController {
         let sandbox =
             update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
                 .await?;
+        let completed_details = completed_create_details(
+            create_event_details()
+                .lifecycle_state(&sandbox.lifecycle)
+                .placement(&sandbox.placement),
+            Some(CreateShapeSource::PoolConfig),
+            effective_shape,
+            input.backend,
+            input.template,
+        );
         emit_create_sandbox_event(
             sandbox.id,
             SandboxEventType::CreateCompleted,
-            with_shape_source(
-                create_event_details()
-                    .lifecycle_state(&sandbox.lifecycle)
-                    .placement(&sandbox.placement),
-                Some(CreateShapeSource::PoolConfig),
-                input.backend,
-                input.template,
-            ),
+            completed_details,
         );
         requested_size_metrics::record_pool_claim(
             input.metric_identity.surface,
@@ -3157,7 +3171,10 @@ impl SandboxController {
         db: &Db,
         wait_until_ready: bool,
         reclaim_attempt: usize,
-    ) -> Result<usize, PooledPrepareAttemptError> {
+    ) -> Result<
+        (usize, Option<pplx_space_substrate::AppliedSandboxResources>),
+        PooledPrepareAttemptError,
+    > {
         let mut in_place_attempt = 1;
         loop {
             let prepare = async {
@@ -3185,7 +3202,7 @@ impl SandboxController {
                     .await
             };
             match prepare.await {
-                Ok(()) => return Ok(in_place_attempt),
+                Ok(effective_shape) => return Ok((in_place_attempt, effective_shape)),
                 Err(error)
                     if in_place_attempt < MAX_POOLED_PREPARE_IN_PLACE_ATTEMPTS
                         && pooled_prepare_error_is_reclaimable(&error) =>

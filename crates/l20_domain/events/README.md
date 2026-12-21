@@ -113,6 +113,17 @@ context. Keep event names domain-level: prefer `pause_requested` or
   local artifact ID, metadata SHA, storage URI presence, restore codec, and
   rootfs/kernel versions. Do not include the exact storage URI because endpoint
   query parameters can contain credentials.
+- On activation events, `applied_vcpu` is the live CPU quota and
+  `applied_memory_mib` is capped guest memory excluding host overhead.
+  Each is verified independently. Missing values are unknown. Never use
+  requested sizes or guest shape (`effective_vcpu`, `effective_memory_mib`)
+  as a fallback.
+  When Kubernetes receives both Wake and readiness observations, it uses
+  the latest nonempty observation as a unit. A resize can intervene, so
+  missing dimensions are not backfilled from an earlier sample.
+  Legacy readiness without execution identity supplies no applied limits.
+  A checkpoint reattach or a busy Wake guard can also omit guest shape
+  when metadata cannot be tied to the completed execution.
 - For runtime and guest readiness events, include boot type, runtime PID,
   guest CID/IP/gateway, network slot, readiness elapsed time, guest uptime,
   guest `spaced_version`, and timeout/error details when available. For

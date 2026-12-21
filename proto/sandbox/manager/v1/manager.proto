@@ -1080,6 +1080,7 @@ message ResumeRequest {
 }
 message ResumeResponse {
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 1;
+  SandboxEffectiveShape effective_shape = 2;
 }
 message WakeRequest {
   string sandbox_id = 1;
@@ -1786,6 +1787,7 @@ message SpacedWaitReadyRequest {
 }
 message SpacedWaitReadyResponse {
   optional google.protobuf.Duration guest_uptime = 1;
+  SandboxEffectiveShape effective_shape = 2;
 }
 
 message SpacedStatRequest {
@@ -2401,6 +2403,14 @@ message PromoteSuspendUpload {
 // template, pool or snapshot can supply the shape. A field is absent when the
 // node did not record it.
 message SandboxEffectiveShape {
-  optional uint32 vcpu = 1;
+  optional uint32 vcpu = 1; // Guest topology, including captured vCPUs on restore
   optional uint32 memory_mib = 2; // Guest RAM in MiB, not the VM cgroup limit
+  // Never reinterpret legacy disk sizes or the former aggregate marker.
+  reserved 3;
+  reserved "disk_mib";
+  reserved 4;
+  reserved "applied_limits";
+  // Each applied dimension is verified independently. Absence means unknown.
+  optional uint32 applied_vcpu = 5; // Live CPU quota, not the launch reservation
+  optional uint32 applied_memory_mib = 6; // Verified guest allocation excluding host headroom
 }

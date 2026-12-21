@@ -177,13 +177,13 @@ use pplx_space_sbx_mgr_client::auto_lifecycle::policy::{policy_from_proto, polic
 use pplx_space_substrate::ControllerError;
 use pplx_space_substrate::controller_error::db_contention_error;
 use pplx_space_substrate::{
-    ActivationCompletion, ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
-    CreateExecutionRequest, DbContext, ExecutionActivation, ExecutionActivityKind,
-    ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget, PooledExecutionClaim,
-    PooledExecutionClaimAttempt, PooledExecutionClaimRequest, PooledExecutionPoolShape,
-    RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient, SandboxResources,
-    SubstrateAdapter, SubstrateCapabilities, SubstrateError, connect_builder, connect_worker,
-    node_api_endpoint, restore_claim_error, substrate_db_error,
+    ActivationOptions, AppliedSandboxResources, BuilderClient, CreateBootMode,
+    CreateExecutionOutcome, CreateExecutionRequest, DbContext, ExecutionActivation,
+    ExecutionActivityKind, ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget,
+    PooledExecutionClaim, PooledExecutionClaimAttempt, PooledExecutionClaimRequest,
+    PooledExecutionPoolShape, RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient,
+    SandboxResources, SubstrateAdapter, SubstrateCapabilities, SubstrateError, connect_builder,
+    connect_worker, node_api_endpoint, restore_claim_error, substrate_db_error,
 };
 use pplx_space_substrate::{ChargeState, KeyResolution, RecoveryCharge};
 use pplx_space_substrate_placement::environment_placement::{
@@ -308,6 +308,7 @@ struct DirectRestoreCandidate {
 struct DirectRestoreResult {
     endpoint: Endpoint,
     execution_generation: u64,
+    effective_shape: Option<AppliedSandboxResources>,
 }
 
 impl DirectRestoreCandidate {
@@ -3338,9 +3339,12 @@ impl DirectSubstrate {
                         remote_restore,
                         "direct restore succeeded"
                     );
+                    let effective_shape =
+                        AppliedSandboxResources::from_proto(response.into_inner().effective_shape);
                     return Ok(DirectRestoreResult {
                         endpoint,
                         execution_generation: receipt_execution_generation(route_identity.as_ref()),
+                        effective_shape,
                     });
                 }
                 Ok(Err(status)) if source_node_refusal(&candidate.kind, &status) => {
@@ -3449,7 +3453,8 @@ impl DirectSubstrate {
             execution_object_id: sandbox.id.to_string(),
             runtime_endpoint: restored.endpoint,
             execution_generation: restored.execution_generation,
-        }))
+        })
+        .with_effective_shape(restored.effective_shape))
     }
 
     /// The record the node holding an unplaced sandbox's local state
@@ -4418,7 +4423,7 @@ impl SubstrateAdapter for DirectSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<(), ControllerError> {
+    ) -> Result<Option<AppliedSandboxResources>, ControllerError> {
         let sandbox_id = claim.sandbox_id;
         let (node, _, mut client) = self
             .worker_client_for_sandbox(sandbox_id)
@@ -4442,18 +4447,20 @@ impl SubstrateAdapter for DirectSubstrate {
             })
             .await
             .map_err(|err| ControllerError::internal(format!("node-api resume error: {err}")))?;
+        let response = response.into_inner();
+        let effective_shape = AppliedSandboxResources::from_proto(response.effective_shape);
         self.persist_route_identity_receipt(
             sandbox_id,
             node.id,
             &sandbox_id.to_string(),
-            response.into_inner().route_identity,
+            response.route_identity,
             DirectRouteIdentityOperation::Resume,
             // The adoption's `insert_pooled` recorded the claiming client.
             ReceiptRecord::Unchanged,
         )
         .await
         .map_err(ControllerError::from)?;
-        Ok(())
+        Ok(effective_shape)
     }
 
     /// Direct adopts node-side and has no pod to label.
@@ -4633,6 +4640,9 @@ impl SubstrateAdapter for DirectSubstrate {
                 initial_lifecycle: "started",
                 initial_placement: "on_node",
                 active_node_id: Some(node.id),
+                effective_shape: pplx_space_substrate::AppliedSandboxResources::from_proto(
+                    create_response.effective_shape,
+                ),
                 command_ready: true,
             });
         }
@@ -4718,6 +4728,9 @@ impl SubstrateAdapter for DirectSubstrate {
                 initial_lifecycle: "started",
                 initial_placement: "on_node",
                 active_node_id: Some(node.id),
+                effective_shape: pplx_space_substrate::AppliedSandboxResources::from_proto(
+                    resume_response.effective_shape,
+                ),
                 command_ready: true,
             });
         }
@@ -4849,6 +4862,9 @@ impl SubstrateAdapter for DirectSubstrate {
             initial_lifecycle: "started",
             initial_placement: "on_node",
             active_node_id: Some(node.id),
+            effective_shape: pplx_space_substrate::AppliedSandboxResources::from_proto(
+                start_response.effective_shape,
+            ),
             command_ready: true,
         })
     }
@@ -4976,7 +4992,10 @@ impl SubstrateAdapter for DirectSubstrate {
             execution_object_id: sandbox_id.to_string(),
             runtime_endpoint: endpoint,
             execution_generation,
-        }))
+        })
+        .with_effective_shape(pplx_space_substrate::AppliedSandboxResources::from_proto(
+            response.get_ref().effective_shape,
+        )))
     }
 
     async fn restore_execution(
@@ -4985,11 +5004,14 @@ impl SubstrateAdapter for DirectSubstrate {
         sandbox_id: SandboxId,
         options: ActivationOptions,
         charge: pplx_space_substrate::RecoveryCharge,
-    ) -> Result<ActivationCompletion, SubstrateError> {
+    ) -> Result<pplx_space_substrate::RestoreExecutionOutcome, SubstrateError> {
         // Admission is charged once the restore lease is claimed.
-        self.restore_execution_with_candidates(sandbox_id, options, &charge)
+        let restored = self
+            .restore_execution_with_candidates(sandbox_id, options, &charge)
             .await?;
-        Ok(ActivationCompletion::Owned)
+        Ok(pplx_space_substrate::RestoreExecutionOutcome::owned(
+            restored.effective_shape,
+        ))
     }
     async fn suspend_execution(
         &self,
@@ -5254,7 +5276,10 @@ impl SubstrateAdapter for DirectSubstrate {
             execution_object_id: sandbox.id.to_string(),
             runtime_endpoint: endpoint,
             execution_generation,
-        }))
+        })
+        .with_effective_shape(pplx_space_substrate::AppliedSandboxResources::from_proto(
+            response.effective_shape,
+        )))
     }
 
     async fn runtime_client(

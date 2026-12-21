@@ -90,17 +90,19 @@ use store::{
 };
 
 use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+#[cfg(any(test, feature = "test-support"))]
+use pplx_space_substrate::ActivationCompletion;
 use pplx_space_substrate::ControllerError;
 use pplx_space_substrate_placement::node_group_placement::NodeGroupPlacementResolver;
 
 use pplx_space_substrate::{
-    ActivationCompletion, ActivationOptions, BuilderClient, CreateExecutionOutcome,
-    CreateExecutionRequest, ExecutionActivation, ExecutionActivityKind, ExecutionBinding,
-    ExecutionIdentity, ExecutionRoutabilityCheck, NODE_RPC_TIMEOUT, NodeApiTarget,
-    NodeInventoryEntry, ObservedPod, ObservedPodIdentity, OwnedNodeApiTarget, PodFenceMismatch,
-    PodIdentityFence, RecordedExecution, RetireExecutionOutcome, RetireExecutionRequest,
-    RetireFence, RetireStopRoute, RuntimeClient, SubstrateAdapter, SubstrateCapabilities,
-    SubstrateError, TeardownProgress, WaitReadyTimeoutPhase, connect_worker, node_api_endpoint,
+    ActivationOptions, BuilderClient, CreateExecutionOutcome, CreateExecutionRequest,
+    ExecutionActivation, ExecutionActivityKind, ExecutionBinding, ExecutionIdentity,
+    ExecutionRoutabilityCheck, NODE_RPC_TIMEOUT, NodeApiTarget, NodeInventoryEntry, ObservedPod,
+    ObservedPodIdentity, OwnedNodeApiTarget, PodFenceMismatch, PodIdentityFence, RecordedExecution,
+    RetireExecutionOutcome, RetireExecutionRequest, RetireFence, RetireStopRoute, RuntimeClient,
+    SubstrateAdapter, SubstrateCapabilities, SubstrateError, TeardownProgress,
+    WaitReadyTimeoutPhase, connect_worker, node_api_endpoint,
 };
 
 const START_WAIT_FAST_POLL_INTERVAL: Duration = Duration::from_millis(250);

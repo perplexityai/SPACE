@@ -1229,6 +1229,61 @@ fn wait_ready_request(
     )
 }
 
+#[tokio::test]
+async fn readiness_receipt_fences_only_the_started_row_and_skips_busy_executions() {
+    use super::super::write_gate::Reader;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox(&conn, &id, SandboxState::Started);
+    let service = SandboxManagerService::for_test(conn);
+    let lookup = || service.lookup_started_sandbox_after_start(&id, tokio::time::Instant::now());
+    let (_, guard) = lookup().await.unwrap();
+    assert!(guard.is_some());
+    assert!(
+        service
+            .write_gate
+            .try_lock_for_read(&id, Reader::Test)
+            .is_none()
+    );
+    let (_, busy) = lookup().await.unwrap();
+    assert!(busy.is_none());
+    let label = pplx_space_sandbox_model::ids::sandbox_label(&id).unwrap();
+    let (resolved, prefix_guard) = service
+        .lookup_started_sandbox_after_start(&label, tokio::time::Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(resolved.id, id);
+    assert!(
+        prefix_guard.is_none(),
+        "a prefix lock cannot protect the resolved VM"
+    );
+    drop(guard);
+    assert!(
+        service
+            .write_gate
+            .try_lock_for_read(&id, Reader::Test)
+            .is_some()
+    );
+}
+
+#[test]
+fn wake_receipt_rejects_a_replacement_even_with_the_same_pid_and_route() {
+    use super::super::tail_support::same_receipt_execution;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_starting_sandbox_with_runtime(&conn, &id);
+    let mut before = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    let mut after = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    before.node_execution_id = None;
+    after.node_execution_id = None;
+    assert!(!same_receipt_execution(&before, &after));
+    before.node_execution_id = Some(SandboxActivationAttemptId::new());
+    after.node_execution_id = before.node_execution_id;
+    assert!(same_receipt_execution(&before, &after));
+    after.node_execution_id = Some(SandboxActivationAttemptId::new());
+    assert!(!same_receipt_execution(&before, &after));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_readiness_probe_waits_for_a_start_in_progress() {
     if !super::super::tests::enter_route_test_process(&[]) {
