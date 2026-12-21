@@ -1496,7 +1496,7 @@ bootstrap_kind_stack__prepare_cluster() { # [--defer-chart-images]
         if [[ -n "${node_id:-}" ]]; then
             SPACE_KIND_PREBUILT_NODES=1 SPACE_KIND_NODE_IMAGE_ID="$node_id" \
                 SPACE_KIND_BASE_NODE_IMAGE_ID="${base_id:?}" \
-                bash "$REPO_ROOT/infra/space/kind/scripts/check-kind-node-image.sh" "$KIND_CLUSTER" || return 1
+                bash "$REPO_ROOT/infra/space/kind/scripts/check-kind-node-image.sh" "$KIND_CLUSTER" --fresh || return 1
         fi
         if [[ "${1:-}" == --defer-chart-images ]]; then
             KIND_STACK_CHART_IMAGES_LOG="$(mktemp "${TMPDIR:-/tmp}/kind-chart-loads.XXXXXX")"

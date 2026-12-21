@@ -18,7 +18,7 @@
 # this tree's image, 1 (with the remedy on stderr) otherwise or when the
 # cluster cannot be read.
 #
-# Usage: check-kind-node-image.sh [cluster]   (default: $SPACE_KIND_CLUSTER or space-local)
+# Usage: check-kind-node-image.sh [cluster] [--fresh]   (default: $SPACE_KIND_CLUSTER or space-local)
 set -euo pipefail
 
 KIND_CLUSTER="${1:-${SPACE_KIND_CLUSTER:-space-local}}"
@@ -33,6 +33,12 @@ if [[ "${SPACE_KIND_PREBUILT_NODES:-}" == 1 ]]; then
   nodes="$(kind get nodes --name "$KIND_CLUSTER")"
   [[ -n "$nodes" ]] || die "no nodes found in $KIND_CLUSTER"
   for node in $nodes; do
+    # On fresh local fallback, kubeadm join can finish before the kubelet
+    # registers its Node. Wait for creation, not readiness or pod startup.
+    if [[ "${2:-}" == --fresh ]]; then
+      kubectl --context "$KCTX" wait --for=create --timeout=30s "node/$node" >/dev/null ||
+        die "could not confirm registration of $node in $KCTX within 30s; check kubelet startup"
+    fi
     pool="$(kubectl --context "$KCTX" get node "$node" -o 'jsonpath={.metadata.labels.space\.pplx\.net/node-pool}')"
     case "$pool" in
       sandbox|builder) expected="${SPACE_KIND_NODE_IMAGE_ID:?}" ;;
