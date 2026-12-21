@@ -21,8 +21,8 @@ load(
     "MAIN_CI_NON_BAZEL_FEATURES",
 )
 load("//bazel:pytest.bzl", "space_py_test")
-load("//bazel:rust.bzl", "archcheck_workspace_test")
-load("//bazel:rust_graph.bzl", "rust_image_graph")
+load("//bazel:rust.bzl", "archcheck_workspace_test", "kind_test_hooks_filegroup")
+load("//bazel:rust_graph.bzl", "release_features_filegroup", "rust_image_graph")
 load(
     "//bazel:rust_suites.bzl",
     "POSTGRES_BACKED_RUST_TESTS",
@@ -688,6 +688,22 @@ _SBX_GRAPHS = [
     "//crates/l50_app/sbx/mgr/svc:migration_graph",
 ]
 
+kind_test_hooks_filegroup(
+    name = "kind_sbxmgr_graphs",
+    testonly = True,
+    srcs = _SBX_GRAPHS,
+)
+
+py_test(
+    name = "kind_sbxmgr_graph_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = ["$(rlocationpaths :kind_sbxmgr_graphs)"],
+    data = [":kind_sbxmgr_graphs"],
+    main = "rust_graph_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
 py_test(
     name = "sbxmgr_graph_test",
     size = "small",
@@ -698,7 +714,7 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# The publisher requests this test explicitly. If --config=release stops
+# The artifact lane requests this test explicitly. If --config=release stops
 # setting release_features, Bazel must reject that invocation as incompatible.
 # Wildcard test invocations in the default test configuration skip it.
 _RELEASE_ONLY = select({
@@ -743,6 +759,29 @@ py_test(
     ],
     main = "rust_graph_test.py",
     target_compatible_with = _RELEASE_ONLY,
+    deps = ["@rules_python//python/runfiles"],
+)
+
+release_features_filegroup(
+    name = "lint_release_graph",
+    testonly = True,
+    srcs = [":release_graph"],
+)
+
+py_test(
+    name = "lint_release_features_test",
+    size = "small",
+    srcs = ["rust_graph_test.py"],
+    args = [
+        "$(rlocationpath :lint_release_graph)",
+        "--policy",
+        "$(rlocationpath //ci/scripts:release-feature-policy.txt)",
+    ],
+    data = [
+        ":lint_release_graph",
+        "//ci/scripts:release-feature-policy.txt",
+    ],
+    main = "rust_graph_test.py",
     deps = ["@rules_python//python/runfiles"],
 )
 

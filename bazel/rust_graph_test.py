@@ -89,7 +89,10 @@ def main():
     files = runfiles.Create()
 
     def read(name):
-        return Path(files.Rlocation(name)).read_text(encoding="utf-8")
+        path = files.Rlocation(name) if files is not None else None
+        if not path:
+            raise FileNotFoundError(f"cannot resolve Bazel runfile: {name}")
+        return Path(path).read_text(encoding="utf-8")
 
     policy = release_policy(read(args.policy)) if args.policy else None
     for name in args.graphs:

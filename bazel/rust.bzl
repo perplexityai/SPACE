@@ -330,31 +330,30 @@ _KIND_TEST_HOOKS_EXTRA_DEPS = {
     ("crates/l40_api/node/ctl/server", "lib"): ["@crates//:libc"],
 }
 
-def _with_kind_test_hooks(name, kwargs):
-    key = (native.package_name(), name)
-    if key == ("crates/l10_foundation/test/hooks", "lib"):
-        updated = dict(kwargs)
-        base_features = [f for f in list(kwargs.get("crate_features") or []) if f != "test-hooks"]
-        updated["crate_features"] = base_features + select({
-            "//bazel/core:kind_test_hooks_enabled": ["test-hooks"],
-            "//conditions:default": [],
-        })
-        return updated
-
+def _with_release_features(kwargs, hooks_library):
     # Gazelle's per-package feature lists include features requested by dev
     # dependencies. Keep those for tests, but not in deployable artifacts.
     # Do this before adding the independent Kind select below.
     features = kwargs.get("crate_features")
-    if type(features) == "list":
-        production = [f for f in features if not f.startswith("test-")]
-        if len(production) != len(features):
-            kwargs = dict(kwargs)
-            kwargs["crate_features"] = select({
-                "//bazel/core:release_features_enabled": production,
-                "//conditions:default": features,
-            })
+    if features == None:
+        return kwargs
+    if type(features) != "list":
+        fail("release filtering requires a plain crate_features list")
+    if hooks_library:
+        features = [f for f in features if f != "test-hooks"]
+    production = [f for f in features if not f.startswith("test-")]
+    if production != features:
+        features = select({
+            "//bazel/core:release_features_enabled": production,
+            "//conditions:default": features,
+        })
+    return dict(kwargs, crate_features = features)
 
-    extra_features = _KIND_TEST_HOOKS_EXTRA_FEATURES.get(key)
+def _with_kind_test_hooks(name, kwargs):
+    key = (native.package_name(), name)
+    hooks_library = key == ("crates/l10_foundation/test/hooks", "lib")
+    kwargs = _with_release_features(kwargs, hooks_library)
+    extra_features = ["test-hooks"] if hooks_library else _KIND_TEST_HOOKS_EXTRA_FEATURES.get(key)
     extra_deps = _KIND_TEST_HOOKS_EXTRA_DEPS.get(key)
     if not extra_features and not extra_deps:
         return kwargs
@@ -656,7 +655,7 @@ def space_rust_library(name, **kwargs):
 
 # A copy of a service binary built as `--config=kind-test-hooks` builds it.
 # buildifier: disable=unused-variable
-_test_hooks_filegroup, _test_hooks_filegroup_internal = (
+kind_test_hooks_filegroup, _test_hooks_filegroup_internal = (
     with_cfg(native.filegroup)
         .set(Label("//bazel/core:kind_test_hooks"), True)
         .build()
@@ -674,7 +673,7 @@ def _with_test_hooks_binary(name, kwargs):
         return kwargs
     plain = ":" + binary
     hooked = plain + "_test_hooks"
-    _test_hooks_filegroup(
+    kind_test_hooks_filegroup(
         name = binary + "_test_hooks",
         testonly = True,
         srcs = [plain],
