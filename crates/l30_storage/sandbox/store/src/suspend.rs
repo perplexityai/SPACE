@@ -21,6 +21,8 @@ use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 
+use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
 /// while it is `suspending` or `suspended` with `artifact_id` of
 /// `artifact_kind` as its current local `suspend` artifact. Returns the
@@ -58,19 +60,36 @@ where
 
 /// **Operation step.** Claim the suspend of the execution at `generation`
 /// tracking `pod_uid`: flip the row from `previous` to `suspending` while
-/// that execution is still the active `running` one. Returns whether the row
-/// flipped.
+/// that execution is still the active `running` one and no active migration
+/// claim owns the sandbox. Returns whether the row flipped.
+///
+/// Locks `sandboxes` in a separate statement before the guarded `UPDATE` so
+/// `READ COMMITTED` takes a fresh snapshot for the active-migration-claim
+/// check when racing with concurrent migration claim enrollment.
 ///
 /// The caller tries each lifecycle a suspend may start from (`started`,
-/// `paused`) in turn; a zero-row match means another writer won or the
-/// execution moved on.
+/// `paused`) in turn; a zero-row match means another writer won, a migration
+/// claim owns the sandbox, or the execution moved on.
 pub async fn claim(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
     previous: SandboxLifecycle,
 ) -> Result<bool, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    crate::migration_claims::ensure_read_committed(tx.as_sqlx(), "suspend::claim").await?;
+    let prelock_q =
+        sql!("SELECT 1 FROM sandboxes WHERE id = $1 AND lifecycle = $2 FOR NO KEY UPDATE");
+    let locked: Option<i32> = sqlx::query_scalar(prelock_q)
+        .bind(sandbox_id.as_uuid())
+        .bind(previous.as_str())
+        .fetch_optional(tx.as_sqlx())
+        .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let claimed = sqlx::query(sql!(
         "UPDATE sandboxes s
                     SET lifecycle = 'suspending'
@@ -81,14 +100,20 @@ pub async fn claim(
                     AND e.generation = $2
                     AND e.active
                     AND e.pod_uid = $3
-                    AND e.state = 'running'"
+                    AND e.state = 'running'
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM sandbox_migration_claims mc
+                         WHERE mc.active_sandbox_id = s.id
+                    )"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
     .bind(pod_uid.as_str())
     .bind(previous.as_str())
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(claimed.rows_affected() == 1)
 }
 

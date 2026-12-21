@@ -297,6 +297,11 @@ where
                  WHERE d.sandbox_id = s.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = s.id
+            )
          RETURNING e.generation"
     ))
     .bind(sandbox_id)
@@ -422,6 +427,11 @@ where
                  WHERE d.sandbox_id = s.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = s.id
+            )
          RETURNING e.generation"
     ))
     .bind(sandbox_id)

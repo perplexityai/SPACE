@@ -213,7 +213,12 @@ where
                       FROM sandbox_runtime_upgrade_dispatches d
                      WHERE d.sandbox_id = s.id
                        AND d.settled_at IS NULL
-                ) IS NULL"
+                ) IS NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = s.id
+                )"
     );
     sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)

@@ -44,6 +44,7 @@ pub async fn complete_wake(
     enforce_published_suspend_fence: bool,
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
+    crate::migration_claims::ensure_read_committed(tx.as_sqlx(), "wake::complete_wake").await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
            FROM sandboxes
@@ -94,6 +95,11 @@ pub async fn complete_wake(
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )
         RETURNING TRUE"
     ))
     .bind(sandbox_id)
@@ -132,7 +138,12 @@ fn fenced_completion_cas() -> String {
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )"
     )
 }
 

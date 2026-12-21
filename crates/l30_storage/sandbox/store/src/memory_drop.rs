@@ -137,9 +137,15 @@ impl MemoryDropRefusal {
     }
 }
 
-/// Unplaced and without an active Kubernetes execution on `s`.
+/// Unplaced, unowned by an evacuation or active migration claim, and without
+/// an active Kubernetes execution on `s`.
 pub(super) const UNPLACED: &str = "s.active_node_id IS NULL
             AND s.evacuation_restore_target IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = s.id
+            )
             AND NOT EXISTS (
                 SELECT 1
                   FROM sandbox_k8s_executions ske

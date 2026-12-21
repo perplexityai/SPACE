@@ -224,6 +224,12 @@ fn suspended_projection_query(prelock: bool) -> String {
            ) susp_ev
           WHERE {locked_and_dispatch_guard}s.active_node_id = $1
             AND input.published_lifecycle = 'suspended'
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = s.id
+                   AND mc.status = 'suspending'
+            )
             AND (
                 (
                     {lifecycle_eligible}

@@ -530,6 +530,11 @@ pub async fn converge_published_restoring_to_started(
                 AND input.transition_receipt_kind IS DISTINCT FROM $3
                 AND LOWER(TRIM(s.lifecycle)) = 'restoring'
                 AND {routable_execution}
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = s.id
+                )
               ORDER BY s.id
                 FOR NO KEY UPDATE OF s"
         ))
@@ -563,6 +568,11 @@ pub async fn converge_published_restoring_to_started(
                     WHERE d.sandbox_id = s.id
                       AND d.settled_at IS NULL
                ) IS NULL
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM sandbox_migration_claims mc
+                    WHERE mc.active_sandbox_id = s.id
+               )
              RETURNING s.id"
         ))
     });

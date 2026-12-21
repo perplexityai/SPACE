@@ -269,6 +269,7 @@ pub mod k8s_node_attribution;
 mod lifecycle;
 pub mod lost;
 pub mod memory_drop;
+pub mod migration_claims;
 pub mod node_desired_state;
 pub mod node_holds;
 pub mod node_local_backup_pending;

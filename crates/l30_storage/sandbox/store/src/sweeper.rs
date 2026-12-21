@@ -198,7 +198,12 @@ fn restoring_ownership_guards(
                       FROM sandbox_runtime_upgrade_dispatches d
                      WHERE d.sandbox_id = sandboxes.id
                        AND d.settled_at IS NULL
-                ) IS NULL"
+                ) IS NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = sandboxes.id
+                )"
     )
 }
 
@@ -343,7 +348,12 @@ fn evacuation_guards(
                       FROM sandbox_runtime_upgrade_dispatches d
                      WHERE d.sandbox_id = sandboxes.id
                        AND d.settled_at IS NULL
-                ) IS NULL"
+                ) IS NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = sandboxes.id
+                )"
         )
     };
     format!(
@@ -988,6 +998,11 @@ pub(crate) fn converge_restoring_query() -> String {
              WHERE d.sandbox_id = sandboxes.id
                AND d.settled_at IS NULL
         ) IS NULL
+        AND NOT EXISTS (
+            SELECT 1
+              FROM sandbox_migration_claims mc
+             WHERE mc.active_sandbox_id = sandboxes.id
+        )
         AND id = $3
       RETURNING id"
     )
@@ -1341,6 +1356,11 @@ fn unrestorable_restoring_guards() -> String {
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
+            )
             AND sandboxes.placement_changed_at IS NOT NULL
             AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)"
     )
