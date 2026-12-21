@@ -37,28 +37,13 @@ def _kw_value(call: ast.Call, name: str) -> object:
 
 
 def _extract_strs(node: ast.AST, env: dict[str, list[str]]) -> list[str]:
-    """Resolve string constants, module-local name bindings, and simple containers/calls."""
+    """Collect string constants and resolve module-local name bindings across an expression."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
     if isinstance(node, ast.Name):
         return list(env.get(node.id, ()))
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return [s for elt in node.elts for s in _extract_strs(elt, env)]
-    if isinstance(node, ast.Dict):
-        out: list[str] = []
-        for k, v in zip(node.keys, node.values):
-            if k is not None:
-                out.extend(_extract_strs(k, env))
-            out.extend(_extract_strs(v, env))
-        return out
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _extract_strs(node.left, env) + _extract_strs(node.right, env)
-    if isinstance(node, ast.Call):
-        out = [s for a in node.args for s in _extract_strs(a, env)]
-        for kw in node.keywords:
-            out.extend(_extract_strs(kw.value, env))
-        return out
-    return []
+    children = (*node.args, *(kw.value for kw in node.keywords)) if isinstance(node, ast.Call) else ast.iter_child_nodes(node)
+    return [s for child in children for s in _extract_strs(child, env)]
 
 
 def parse_module_bazel(content: str) -> ModuleInfo:
@@ -172,12 +157,34 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
     default_public = False
 
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            local_strs[stmt.targets[0].id] = _extract_strs(stmt.value, local_strs)
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                local_strs[tgt.id] = _extract_strs(stmt.value, local_strs)
+            elif (
+                isinstance(tgt, (ast.Tuple, ast.List))
+                and isinstance(stmt.value, (ast.Tuple, ast.List))
+                and len(tgt.elts) == len(stmt.value.elts)
+            ):
+                for name_elt, val_elt in zip(tgt.elts, stmt.value.elts):
+                    if isinstance(name_elt, ast.Name):
+                        local_strs[name_elt.id] = _extract_strs(val_elt, local_strs)
+            continue
+        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+            local_strs[stmt.target.id] = local_strs.get(stmt.target.id, []) + _extract_strs(stmt.value, local_strs)
             continue
         if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
             continue
         call = stmt.value
+        if (
+            isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.attr in ("extend", "append")
+            and call.args
+        ):
+            var = call.func.value.id
+            local_strs[var] = local_strs.get(var, []) + _extract_strs(call.args[0], local_strs)
+            continue
         fn = call.func.id if isinstance(call.func, ast.Name) else ""
         if fn == "package":
             for kw in call.keywords:

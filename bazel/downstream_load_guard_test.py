@@ -114,16 +114,25 @@ def test_allows_shimmed_crate_loads_and_dev_only_packages() -> None:
 
 
 def test_follows_module_local_alias_lists_in_target_attrs() -> None:
+    dev_pkg = 'load("@rules_python//python:defs.bzl", "py_test")\nfilegroup(name = "rootfs")\n'
     files = {
         "MODULE.bazel": _MODULE,
         "crates/api/BUILD.bazel": (
-            'DATA = ["//templates/seed:rootfs"]\n'
-            'filegroup(name = "pkg", srcs = DATA, visibility = ["//visibility:public"])\n'
+            'DATA = ["//templates/a:rootfs"]\n'
+            'DATA += ["//templates/b:rootfs"]\n'
+            'DATA.extend(["//templates/c:rootfs"])\n'
+            'EXTRA, UNUSED = ["//templates/d:rootfs"], ["//templates/unused:rootfs"]\n'
+            'filegroup(name = "pkg", srcs = DATA + EXTRA + [x for x in ["//templates/e:rootfs"]], visibility = ["//visibility:public"])\n'
         ),
-        "templates/seed/BUILD.bazel": 'load("@rules_python//python:defs.bzl", "py_test")\nfilegroup(name = "rootfs")\n',
+        "templates/a/BUILD.bazel": dev_pkg,
+        "templates/b/BUILD.bazel": dev_pkg,
+        "templates/c/BUILD.bazel": dev_pkg,
+        "templates/d/BUILD.bazel": dev_pkg,
+        "templates/e/BUILD.bazel": dev_pkg,
+        "templates/unused/BUILD.bazel": dev_pkg,
     }
     violations = find_violations(files, seed_prefixes=("crates/",))
-    assert len(violations) == 1 and "templates/seed/BUILD.bazel:1" in violations[0] and "@rules_python" in violations[0]
+    assert {v.split(":", 1)[0] for v in violations} == {f"templates/{k}/BUILD.bazel" for k in ("a", "b", "c", "d", "e")}
 
 
 def test_follows_constraint_label_dependencies() -> None:
