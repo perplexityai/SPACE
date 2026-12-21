@@ -5,11 +5,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-try:
-    from python.runfiles import runfiles as _runfiles
-except ImportError:
-    _runfiles = None
-
 from bazel.downstream_load_guard import find_violations
 
 _MODULE = (
@@ -23,35 +18,23 @@ _MODULE = (
 )
 
 
-def _walk_workspace_files(root: Path) -> dict[str, str]:
-    always_ignored = {".git", "__pycache__", "node_modules"}
-    root_ignored = {".cache", ".terraform", ".venv", "bazel-bin", "bazel-out", "bazel-testlogs", "dist", "target", f"bazel-{root.name}"}
-    return {
-        (Path(dp) / fn).relative_to(root).as_posix(): (Path(dp) / fn).read_text(encoding="utf-8")
-        for dp, dns, fns in os.walk(root)
-        if not dns.__setitem__(
-            slice(None),
-            sorted(d for d in dns if d not in always_ignored and not (Path(dp) == root and d in root_ignored)),
-        )
-        for fn in sorted(fns)
-        if fn in ("MODULE.bazel", "BUILD.bazel", "BUILD") or fn.endswith(".bzl")
-    }
-
-
 def _load_workspace_files() -> dict[str, str]:
+    from python.runfiles import runfiles
+
     manifest_rloc = os.environ.get("SPACE_BAZEL_FILES_MANIFEST")
-    if manifest_rloc and _runfiles is not None:
-        rf = _runfiles.Create()
-        assert rf is not None, "Bazel runfiles unavailable"
-        manifest_path = rf.Rlocation(manifest_rloc)
-        assert manifest_path, f"could not resolve {manifest_rloc}"
-        repo_prefix = manifest_rloc.rsplit("/", 1)[0]
-        return {
-            rel: Path(rf.Rlocation(f"{repo_prefix}/files/{rel}.starlark")).read_text(encoding="utf-8")
-            for rel in Path(manifest_path).read_text(encoding="utf-8").splitlines()
-            if rel
-        }
-    return _walk_workspace_files(Path(__file__).resolve().parent.parent)
+    assert manifest_rloc, "SPACE_BAZEL_FILES_MANIFEST must be set by Bazel test env"
+    rf = runfiles.Create()
+    assert rf is not None, "Bazel runfiles unavailable"
+    manifest_path = rf.Rlocation(manifest_rloc)
+    assert manifest_path, f"could not resolve {manifest_rloc}"
+    repo_prefix = manifest_rloc.rsplit("/", 1)[0]
+    files: dict[str, str] = {}
+    for rel in Path(manifest_path).read_text(encoding="utf-8").splitlines():
+        if rel:
+            resolved = rf.Rlocation(f"{repo_prefix}/files/{rel}.starlark")
+            assert resolved, f"could not resolve {rel} from {manifest_rloc}"
+            files[rel] = Path(resolved).read_text(encoding="utf-8")
+    return files
 
 
 def _csv_env(name: str, default: str = "") -> tuple[str, ...]:
@@ -59,8 +42,13 @@ def _csv_env(name: str, default: str = "") -> tuple[str, ...]:
 
 
 def test_workspace_downstream_loads_are_safe() -> None:
+    files = _load_workspace_files()
+    required = {"MODULE.bazel", "BUILD.bazel", "bazel/BUILD.bazel", "bazel/rust.bzl", "shim/BUILD.bazel"}
+    missing = required - set(files)
+    assert not missing, f"manifest missing expected workspace files: {sorted(missing)}"
+    assert any(p.startswith("crates/") and p.endswith("/BUILD.bazel") for p in files), "manifest missing crates BUILD files"
     violations = find_violations(
-        files=_load_workspace_files(),
+        files=files,
         seed_prefixes=_csv_env("SPACE_DOWNSTREAM_SEED_PREFIXES", "crates/,shim"),
         exclude_prefixes=_csv_env("SPACE_DOWNSTREAM_EXCLUDE_PREFIXES", "shim/tests"),
     )
@@ -125,20 +113,17 @@ def test_allows_shimmed_crate_loads_and_dev_only_packages() -> None:
     assert find_violations(files, seed_prefixes=("crates/",)) == []
 
 
-def test_walk_preserves_nested_and_non_output_directories(tmp_path: Path) -> None:
-    for rel in (
-        "bazel-bin/BUILD.bazel",
-        f"bazel-{tmp_path.name}/BUILD.bazel",
-        "target/BUILD.bazel",
-        "bazel-app/BUILD.bazel",
-        "crates/bazel-helper/BUILD.bazel",
-        "crates/app/target/rules.bzl",
-    ):
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / rel).write_text("# test\n", encoding="utf-8")
-    walked = _walk_workspace_files(tmp_path)
-    assert "bazel-bin/BUILD.bazel" not in walked and f"bazel-{tmp_path.name}/BUILD.bazel" not in walked and "target/BUILD.bazel" not in walked
-    assert {"bazel-app/BUILD.bazel", "crates/bazel-helper/BUILD.bazel", "crates/app/target/rules.bzl"} <= set(walked)
+def test_follows_module_local_alias_lists_in_target_attrs() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/api/BUILD.bazel": (
+            'DATA = ["//templates/seed:rootfs"]\n'
+            'filegroup(name = "pkg", srcs = DATA, visibility = ["//visibility:public"])\n'
+        ),
+        "templates/seed/BUILD.bazel": 'load("@rules_python//python:defs.bzl", "py_test")\nfilegroup(name = "rootfs")\n',
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert len(violations) == 1 and "templates/seed/BUILD.bazel:1" in violations[0] and "@rules_python" in violations[0]
 
 
 def test_follows_constraint_label_dependencies() -> None:

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ast
+import re
 from collections import deque
 from dataclasses import dataclass
-import re
 
 _LABEL_RE = re.compile(r"(?<![@a-zA-Z0-9_./:-])//([a-zA-Z0-9_./-]*)(?::([a-zA-Z0-9_./-]+))?")
 _DEFAULT_FORBIDDEN_NON_CRATE_LOADS = ("@space_dev_test_rules", "//bazel:sh_test.bzl", "//bazel:pytest.bzl")
@@ -36,8 +36,29 @@ def _kw_value(call: ast.Call, name: str) -> object:
     return next((kw.value.value for kw in call.keywords if kw.arg == name and isinstance(kw.value, ast.Constant)), None)
 
 
-def _iter_str_constants(node: ast.AST) -> list[str]:
-    return [sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and isinstance(sub.value, str)]
+def _extract_strs(node: ast.AST, env: dict[str, list[str]]) -> list[str]:
+    """Resolve string constants, module-local name bindings, and simple containers/calls."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.Name):
+        return list(env.get(node.id, ()))
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [s for elt in node.elts for s in _extract_strs(elt, env)]
+    if isinstance(node, ast.Dict):
+        out: list[str] = []
+        for k, v in zip(node.keys, node.values):
+            if k is not None:
+                out.extend(_extract_strs(k, env))
+            out.extend(_extract_strs(v, env))
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _extract_strs(node.left, env) + _extract_strs(node.right, env)
+    if isinstance(node, ast.Call):
+        out = [s for a in node.args for s in _extract_strs(a, env)]
+        for kw in node.keywords:
+            out.extend(_extract_strs(kw.value, env))
+        return out
+    return []
 
 
 def parse_module_bazel(content: str) -> ModuleInfo:
@@ -75,13 +96,16 @@ def parse_module_bazel(content: str) -> ModuleInfo:
                 name = _kw_value(call, "name")
                 if isinstance(name, str):
                     (dev_only if is_dev else non_dev).add(name)
-            elif isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-                if not ext_is_dev.get(call.func.value.id, False):
-                    for text in _iter_str_constants(call):
-                        for m in _LABEL_RE.finditer(text):
-                            pkg, tgt = m.group(1), m.group(2)
-                            if pkg and not pkg.startswith(("visibility", "conditions")):
-                                local_targets.add((pkg, tgt or pkg.rsplit("/", 1)[-1]))
+            elif (
+                isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and not ext_is_dev.get(call.func.value.id, False)
+            ):
+                for text in _extract_strs(call, {}):
+                    for m in _LABEL_RE.finditer(text):
+                        pkg, tgt = m.group(1), m.group(2)
+                        if pkg and not pkg.startswith(("visibility", "conditions")):
+                            local_targets.add((pkg, tgt or pkg.rsplit("/", 1)[-1]))
 
     return ModuleInfo(frozenset(non_dev), frozenset(dev_only - non_dev), frozenset(local_targets))
 
@@ -119,7 +143,7 @@ def parse_starlark_loads(content: str, file_path: str, owning_pkg: str | None = 
             pkg_part, _, file_part = norm[2:].partition(":")
             local_bzl = f"{pkg_part}/{file_part}" if pkg_part else file_part
         else:
-            rel = norm[1:] if norm.startswith(":") else norm
+            rel = norm.removeprefix(":")
             local_bzl = f"{pkg}/{rel}" if pkg else rel
         entries.append(LoadEntry(call.lineno, spec, ext_repo, local_bzl))
     return entries
@@ -144,9 +168,13 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
     tree = ast.parse(content, filename=f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel")
     targets: dict[str, tuple[bool, bool, set[tuple[str, str]]]] = {}
     bare_refs: dict[str, set[str]] = {}
+    local_strs: dict[str, list[str]] = {}
     default_public = False
 
     for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            local_strs[stmt.targets[0].id] = _extract_strs(stmt.value, local_strs)
+            continue
         if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
             continue
         call = stmt.value
@@ -154,14 +182,14 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
         if fn == "package":
             for kw in call.keywords:
                 if kw.arg == "default_visibility":
-                    default_public = "//visibility:public" in _iter_str_constants(kw.value)
+                    default_public = "//visibility:public" in _extract_strs(kw.value, local_strs)
             continue
         if fn == "exports_files":
             vis_kw = next((kw for kw in call.keywords if kw.arg == "visibility"), None)
-            ef_public = True if vis_kw is None else ("//visibility:public" in _iter_str_constants(vis_kw.value))
+            ef_public = True if vis_kw is None else ("//visibility:public" in _extract_strs(vis_kw.value, local_strs))
             srcs_node = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "srcs"), None)
             if ef_public and srcs_node is not None:
-                for exported in _iter_str_constants(srcs_node):
+                for exported in _extract_strs(srcs_node, local_strs):
                     targets.setdefault(exported, (True, False, set()))
                     bare_refs.setdefault(exported, set())
             continue
@@ -176,9 +204,9 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
         refs: set[str] = set()
         for kw in call.keywords:
             if kw.arg == "visibility":
-                is_public = "//visibility:public" in _iter_str_constants(kw.value)
+                is_public = "//visibility:public" in _extract_strs(kw.value, local_strs)
             elif kw.arg != "name":
-                for val in _iter_str_constants(kw.value):
+                for val in _extract_strs(kw.value, local_strs):
                     norm = val.removeprefix("@@").removeprefix("@") if val.startswith(("@//", "@@//")) else val
                     if norm.startswith(":") and len(norm) > 1:
                         deps.add((pkg, norm[1:]))
