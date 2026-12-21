@@ -379,6 +379,21 @@ fn restore_placement_sample_reflects_pin_shape() {
     assert_eq!(evac_sample.placement, RestorePlacement::CrossNode);
     assert_eq!(evac_sample.pin, SourcePin::None);
     assert_eq!(evac_sample.host_cpu, HostCpuPlacement::RenderedUnreachable);
+
+    // Retained pod with same UID preserves the original host_cpu sample.
+    let mut same_uid = Some(required);
+    reconcile_retained_placement_sample(&mut same_uid, Some("uid-a"), Some("uid-a"), false);
+    assert_eq!(same_uid, Some(required));
+
+    // Retained replacement pod (different or unknown UID) suppresses the
+    // unprovable sample instead of attributing pod A's host_cpu tag to pod B.
+    let mut replaced = Some(required);
+    reconcile_retained_placement_sample(&mut replaced, Some("uid-a"), Some("uid-b"), true);
+    assert!(replaced.is_none());
+
+    let mut unknown_uid = Some(required);
+    reconcile_retained_placement_sample(&mut unknown_uid, Some("uid-a"), None, false);
+    assert!(unknown_uid.is_none());
 }
 
 fn pod_with_phase(phase: &str) -> Pod {

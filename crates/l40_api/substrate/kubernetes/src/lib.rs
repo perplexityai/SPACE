@@ -1538,7 +1538,7 @@ impl KubernetesSubstrate {
             .filter(|node| !exclude_not_ready_services || !adapter::node_services_not_ready(node))
             .collect();
         // The readiness filter must not leave an excluded source without a
-        // schedulable fallback: `restore_host_cpu_requirement` decided a
+        // schedulable fallback: `restore_host_cpu_decision` decided a
         // compatible host exists without consulting readiness, and a shortlist
         // of only an incompatible source (or only nodes with untolerated
         // taints) can't place the pod at all. A not-ready node costs a slower

@@ -169,8 +169,9 @@ impl KubernetesSubstrate {
             .flatten())
     }
 
-    /// Emit the gate-only per-restore-pod diagnostic log line carrying the
-    /// pod's identity and host-CPU placement decision before scheduling binds.
+    /// Emit the gate-only per-restore-pod diagnostic log line for a committed
+    /// fresh restore pod create or committed cross-node re-drive successor,
+    /// carrying the pod's identity and host-CPU placement decision.
     pub(crate) fn log_restore_pod_host_cpu_decision(
         &self,
         sandbox_id: SandboxId,

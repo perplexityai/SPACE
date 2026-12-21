@@ -71,6 +71,32 @@ pub(super) fn restore_placement_sample(
     }
 }
 
+/// Update or suppress a fresh pinned pod's pending placement sample after an
+/// in-request re-drive returned [`RedriveOutcome::PodRetained`].
+///
+/// When the retained pod is the same UID this request created (for example, a
+/// stale `Unschedulable` verdict raced with the scheduler binding the original
+/// pod), the original pod's `host_cpu` decision still holds. When a different
+/// (or unidentified) UID is live — such as an ambiguous successor POST or a
+/// concurrent re-drive that replaced the pinned pod — this request did not
+/// observe that pod's own host-CPU decision, so suppress the sample rather
+/// than misattributing the replaced pod's `host_cpu` tag to it.
+pub(super) fn reconcile_retained_placement_sample(
+    sample: &mut Option<crate::metrics::sandbox::restore::PlacementSample>,
+    created_uid: Option<&str>,
+    retained_uid: Option<&str>,
+    cross_node: bool,
+) {
+    use crate::metrics::sandbox::restore::{RestorePlacement, SourcePin};
+    let same_pod = created_uid.zip(retained_uid).is_some_and(|(a, b)| a == b);
+    if !same_pod {
+        *sample = None;
+    } else if cross_node && let Some(s) = sample.as_mut() {
+        s.placement = RestorePlacement::CrossNode;
+        s.pin = SourcePin::None;
+    }
+}
+
 /// Why `pod` may not serve a materialization rendering `upgrade` of a sandbox
 /// in `lifecycle` on runtime upgrade grounds alone, or `None`.
 ///
@@ -2364,7 +2390,17 @@ impl KubernetesSubstrate {
                 }
                 let inf = SubstrateError::restore_in_flight;
                 match self.live_pod_tracked(sandbox.id, pod.uid()).await {
-                    Ok(true) => return Ok(()),
+                    Ok(true) => {
+                        if let Some(restore_kind) = restore_kind {
+                            self.log_restore_pod_host_cpu_decision(
+                                sandbox.id,
+                                &pod,
+                                restore_kind,
+                                &host_cpu_decision,
+                            );
+                        }
+                        return Ok(());
+                    }
                     Err(se) => return Err(inf(format!("{error}; {se}"))),
                     Ok(false) => {}
                 }
@@ -2509,17 +2545,19 @@ impl KubernetesSubstrate {
                             }
                             placement_pod = cross_node_pod;
                         }
-                        // Nothing torn down. A retained cross-node successor
-                        // (installed by a concurrent re-drive) must still be
-                        // recorded as cross-node — this request created the
-                        // pinned pod, so it is the one that emits below. A
-                        // retained bound-on-source pod keeps the same-node
-                        // sample.
+                        // Nothing torn down. When the retained pod is the same
+                        // UID this request created (stale Unschedulable verdict
+                        // raced with binding), keep the original sample; when a
+                        // different or unidentified UID is live, suppress the
+                        // placement sample so the replaced pod's `host_cpu` tag
+                        // is never misattributed to it.
                         RedriveOutcome::PodRetained { pod, cross_node } => {
-                            if cross_node && let Some(sample) = placement_sample.as_mut() {
-                                sample.placement = RestorePlacement::CrossNode;
-                                sample.pin = SourcePin::None;
-                            }
+                            reconcile_retained_placement_sample(
+                                &mut placement_sample,
+                                placement_pod.uid(),
+                                pod.uid(),
+                                cross_node,
+                            );
                             placement_pod = pod;
                         }
                         // Materialization ownership was lost mid-flight; the

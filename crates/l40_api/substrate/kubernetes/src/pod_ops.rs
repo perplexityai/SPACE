@@ -50,9 +50,9 @@ pub(super) use delete::retry_kube_throttling;
 #[cfg(test)]
 use delete::{K8S_THROTTLE_RETRY_ATTEMPTS, lingering_sandbox_pod_names};
 #[cfg(test)]
-use ensure_pod::restore_placement_sample;
-#[cfg(test)]
 use ensure_pod::runtime_upgrade_stale_reason;
+#[cfg(test)]
+use ensure_pod::{reconcile_retained_placement_sample, restore_placement_sample};
 pub(super) use read::{
     LiveExecutionSnapshot, NodeLookupCoalescer, PodGetFailure, PooledClaimPodObservation,
     ReadinessFallback, ReadinessFallbackLookup, ReadinessPersistedState, ResolutionGetKind,
