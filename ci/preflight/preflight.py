@@ -235,6 +235,11 @@ def prepare_tree(repo: Path, cache: Path, merge: str) -> Path:
     return tree
 
 
+def reached_last_step(local, ran, failed) -> bool:
+    """True once the last local step (Build and test) ran, passed or not."""
+    return bool(local) and (len(ran) == len(local) or failed == local[-1][0])
+
+
 def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
     values = ctx["values"]
     env = clean_env(ctx["drop_env"])
@@ -267,7 +272,7 @@ def run_step(sid, job, step, wenv, jenv, ctx, job_env, job_path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--base", default="origin/main", help="branch the PR targets (default origin/main); fetched first when it is origin/<branch>")
+    parser.add_argument("--base", default="origin/main", help="branch or commit the PR targets (default origin/main); an origin/<branch> is fetched first, a commit SHA is used as is")
     parser.add_argument("--head", default="HEAD", help="commit to test (default HEAD); uncommitted changes are not tested, as in CI")
     args = parser.parse_args()
     repo = Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY") or git("rev-parse", "--show-toplevel"))
@@ -322,7 +327,7 @@ def main() -> int:
                 failed = sid
                 break
             ran.append(sid)
-        if len(ran) == len(local) or (failed and failed == local[-1][0]):
+        if reached_last_step(local, ran, failed):
             (cache / "warm").touch()
     except Unsupported as err:
         print(f"preflight: {err}; failing closed")

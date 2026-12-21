@@ -102,3 +102,20 @@ def test_tag_regex_matches_whole_tags_only():
     pattern = re.compile(preflight.tag_re(["privileged-rbe", "unprivileged-rust"]))
     assert pattern.search("[privileged-rbe]") and pattern.search("[a, unprivileged-rust, b]")
     assert not pattern.search("[privileged-rbe-new]") and not pattern.search("[xunprivileged-rust]")
+
+
+def test_ci_keys_never_reach_local_processes(monkeypatch):
+    monkeypatch.setenv("BB_RO_KEY", "x")
+    monkeypatch.setenv("BB_RW_KEY", "x")
+    monkeypatch.setenv("RUNFILES_DIR", "x")
+    drop = set(preflight.load_plan(REPO)["runner"]["drop_env"])
+    env = preflight.clean_env(drop)
+    assert not {"BB_RO_KEY", "BB_RW_KEY", "RUNFILES_DIR"} & set(env)
+
+
+def test_interrupted_cold_run_is_not_warm():
+    local = [("a",), ("b",), ("build and test",)]
+    assert not preflight.reached_last_step(local, ["a"], "b")
+    assert not preflight.reached_last_step(local, ["a"], None)  # stopped by an error or Ctrl-C
+    assert preflight.reached_last_step(local, ["a", "b"], "build and test")
+    assert preflight.reached_last_step(local, ["a", "b", "build and test"], None)
