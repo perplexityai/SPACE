@@ -327,6 +327,12 @@ where
                      WHERE successor.sandbox_id = s.id
                        AND successor.generation > $2
                 )
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM sandbox_migration_claims mc
+                     WHERE mc.active_sandbox_id = s.id
+                       AND mc.status = 'suspending'
+                )
                 AND {eligible}",
         ))
     });

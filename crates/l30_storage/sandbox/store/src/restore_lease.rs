@@ -167,6 +167,28 @@ pub struct RestoreClaimRow {
     pub restore_lease_token: Option<Uuid>,
 }
 
+async fn lock_sandbox_read_committed(
+    tx: &mut claim_handle::ClaimTx<'_>,
+    sandbox_id: SandboxId,
+) -> Result<bool, RestoreClaimError> {
+    let q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
+    let rc: bool = sqlx::query_scalar(q)
+        .fetch_one(tx.as_sqlx())
+        .await
+        .map_err(DbError::from)?;
+    if !rc {
+        let msg = "restore claim requires a READ COMMITTED transaction".to_owned();
+        return Err(DbError::from(sqlx::Error::InvalidArgument(msg)).into());
+    }
+    let q = sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE");
+    let locked: Option<i32> = sqlx::query_scalar(q)
+        .bind(sandbox_id)
+        .fetch_optional(tx.as_sqlx())
+        .await
+        .map_err(DbError::from)?;
+    Ok(locked.is_some())
+}
+
 /// The evacuation restore claim: flip a row that carries the node-drain
 /// `evacuation_restore_target` marker to `restoring`, atomically on that
 /// marker. Writes an **operation step** (the claim). Returns the row's
@@ -204,6 +226,10 @@ pub async fn claim_evacuation_restore_checked(
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    if !lock_sandbox_read_committed(&mut tx, sandbox_id).await? {
+        tx.end(true).await?;
+        return Ok(None);
+    }
     let updated = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
@@ -233,6 +259,11 @@ pub async fn claim_evacuation_restore_checked(
                            WHERE d.sandbox_id = sandboxes.id
                              AND d.settled_at IS NULL
                         ) IS NULL
+                        AND NOT EXISTS (
+                          SELECT 1
+                            FROM sandbox_migration_claims mc
+                           WHERE mc.active_sandbox_id = sandboxes.id
+                        )
                       FOR UPDATE
                  ),
                  updated AS (
@@ -327,6 +358,10 @@ pub async fn claim_user_restore_checked(
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    if !lock_sandbox_read_committed(&mut tx, sandbox_id).await? {
+        tx.end(true).await?;
+        return Ok(None);
+    }
     let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
@@ -366,6 +401,11 @@ pub async fn claim_user_restore_checked(
                            WHERE d.sandbox_id = sandboxes.id
                              AND d.settled_at IS NULL
                         ) IS NULL
+                        AND NOT EXISTS (
+                          SELECT 1
+                            FROM sandbox_migration_claims mc
+                           WHERE mc.active_sandbox_id = sandboxes.id
+                        )
                       FOR UPDATE
                  ),
                  updated AS (
@@ -388,6 +428,62 @@ pub async fn claim_user_restore_checked(
     .fetch_optional(tx.as_sqlx())
     .await
     .map_err(DbError::from)?;
+    if let Some(row) = &claimed
+        && !row.lifecycle.trim().eq_ignore_ascii_case("restoring")
+    {
+        commit_fresh_restore_claim(tx, sandbox_id).await?;
+    } else {
+        tx.end(true).await?;
+    }
+    Ok(claimed)
+}
+
+/// Owner-authorized restore claim for an `artifact_bound` migration claim.
+pub async fn claim_migration_restore_checked(
+    executor: impl RestoreClaimHandle<'_>,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+    execution_ownership_ttl_secs: i64,
+    fence: &crate::migration_claims::ClaimFence<'_>,
+) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
+    if fence.sandbox_id != sandbox_id || fence.owner_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut tx = executor.begin_claim().await?;
+    if !lock_sandbox_read_committed(&mut tx, sandbox_id).await? {
+        tx.end(true).await?;
+        return Ok(None);
+    }
+    let q = sql!(
+        "WITH candidate AS (SELECT id, lifecycle FROM sandboxes WHERE id = $1 \
+          AND (LOWER(TRIM(lifecycle)) = 'suspended' OR (LOWER(TRIM(lifecycle)) = 'restoring' \
+               AND evacuation_restore_target IS NULL AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()))) \
+          AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) \
+          AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = sandboxes.id \
+               AND e.active AND e.state IN ('creating','created','recovering','running') \
+               AND e.updated_at > NOW() - make_interval(secs => $4)) \
+          AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') \
+          AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d WHERE d.sandbox_id = sandboxes.id AND d.settled_at IS NULL) IS NULL \
+          AND EXISTS (SELECT 1 FROM sandbox_migration_claims mc WHERE mc.active_sandbox_id = sandboxes.id \
+               AND mc.claim_nonce = $5 AND mc.claim_generation = $6 AND mc.owner_id = $7 AND mc.status = 'artifact_bound') \
+          FOR UPDATE), \
+         updated AS (UPDATE sandboxes s SET lifecycle = 'restoring', evacuation_restore_target = NULL, \
+          restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'), restore_lease_token = $3 \
+          FROM candidate c WHERE s.id = c.id RETURNING c.lifecycle) \
+         SELECT lifecycle, $3::uuid AS restore_lease_token FROM updated"
+    );
+    let claimed = sqlx::query_as::<_, RestoreClaimRow>(q)
+        .bind(sandbox_id)
+        .bind(lease_ttl_secs)
+        .bind(Some(restore_lease_token))
+        .bind(execution_ownership_ttl_secs)
+        .bind(fence.claim_nonce)
+        .bind(fence.claim_generation.get())
+        .bind(fence.owner_id)
+        .fetch_optional(tx.as_sqlx())
+        .await
+        .map_err(DbError::from)?;
     if let Some(row) = &claimed
         && !row.lifecycle.trim().eq_ignore_ascii_case("restoring")
     {
@@ -447,6 +543,11 @@ pub async fn claim_markerless_restoring_lease(
                        WHERE d.sandbox_id = sandboxes.id
                          AND d.settled_at IS NULL
                     ) IS NULL
+                    AND NOT EXISTS (
+                      SELECT 1
+                        FROM sandbox_migration_claims mc
+                       WHERE mc.active_sandbox_id = sandboxes.id
+                    )
                   FOR UPDATE
              ),
              updated AS (

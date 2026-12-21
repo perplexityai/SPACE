@@ -78,6 +78,16 @@ pub async fn claim(
     previous: SandboxLifecycle,
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
+    let read_committed: bool = sqlx::query_scalar(sql!(
+        "SELECT current_setting('transaction_isolation') = 'read committed'"
+    ))
+    .fetch_one(tx.as_sqlx())
+    .await?;
+    if !read_committed {
+        return Err(DbError::from(sqlx::Error::InvalidArgument(
+            "suspend::claim requires a READ COMMITTED transaction".to_owned(),
+        )));
+    }
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
            FROM sandboxes
