@@ -19,7 +19,9 @@ Tilt is the one Kind bring-up. `scripts/up.sh` creates the cluster, stages the
 Firecracker vendor tree, starts `tilt up` on the repository's `Tiltfile`
 detached in its own session, and returns once the stack is ready, printing its
 endpoints; [docs/installation.md](../../../docs/installation.md) walks through
-it on a fresh host:
+it on a fresh host. Have Bazelisk installed as `bazel` on PATH (the checkout
+pins Bazel in `.bazelversion`) and `debugfs` and `e2fsck` from e2fsprogs on
+PATH for local seed key injection. Docker still hosts the Kind nodes.
 
 ```bash
 bash infra/space/kind/scripts/install-prereqs.sh    # kind, kubectl, helm, grpcurl, tilt, go
@@ -63,7 +65,22 @@ that is missing, then watches the tree, rebuilding affected images and rolling
 the corresponding workloads without recreating the cluster or its persistent
 data. Tilt orders resources only on their first build: on a later update an
 API image can roll before that revision's `space-db-migrate` Job has finished,
-which a fresh bring-up never does. Every Rust binary comes from one artifact image,
+which a fresh bring-up never does.
+
+By default, Tilt builds each SPACE image, including the UI, with Bazel and
+streams the `oci_load` tarball directly into containerd on the selected nodes.
+`--config=kind-test-hooks` is the default; `SPACE_KIND_RUST_BUILD=release`
+selects `--config=kind` without hooks. Tilt stages the Bazel seed rootfs
+with the local SSH key on the infra node; the publisher reads that mount.
+Set `SPACE_KIND_SKIP_UI=1` to omit the UI. The systemtest's prebuilt images
+take precedence and never start another Bazel build.
+
+For the Dockerfile path run
+`SPACE_KIND_IMAGE_BUILDER=docker bash infra/space/kind/scripts/up.sh`.
+The default `auto` also selects that path for an explicit
+`SPACE_KIND_RUST_ARTIFACTS=incremental|docker|prebuilt`. Use
+`SPACE_KIND_IMAGE_BUILDER=bazel` to override the Rust artifact setting.
+In Dockerfile mode every Rust binary comes from one artifact image,
 `space-rust-build-kind:local` (the union of the production artifact sets),
 owned by `scripts/build-rust-artifacts.sh`: on Linux/x86_64 it runs **one
 incremental cargo build inside the production `chef-base` builder image** —
@@ -122,7 +139,12 @@ pidfile does not name, so a `kind-down` cannot leave the stale watcher behind.
 
 ### Build identity and provenance
 
-Every image Tilt builds goes through
+For Bazel images, `scripts/image-provenance.py` checks the Rust mode where
+applicable and records the image config digest directly from the tarball.
+Kind builds are unstamped: the revision label is `unknown`, not a claim that
+the worktree is clean. The running image must still match the recorded digest.
+
+In Dockerfile mode every image Tilt builds goes through
 `scripts/image-provenance.py`, which gives it a build identity when it is
 built, not when Tilt starts: the checkout's commit (`git rev-parse --short=12
 HEAD`) when the image is what that commit builds, and

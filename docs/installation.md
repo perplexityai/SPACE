@@ -200,6 +200,8 @@ env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 
 The bring-up creates the Kind cluster, then starts [Tilt](https://tilt.dev/) in the background on the repository's `Tiltfile`. Tilt builds every image, deploys every chart, and publishes the seed template. The command returns once Tilt has nothing left to build, every workload has rolled out, `seed:latest` is published, and every node is registered and schedulable. The first build compiles the Rust workspace and builds the seed template.
 
+The default image builder requires Bazelisk installed as `bazel` and the e2fsprogs tools `debugfs` and `e2fsck` on PATH, in addition to the tools above. Check with `command -v bazel debugfs e2fsck` before starting. To use the Dockerfile build instead, set `export SPACE_KIND_IMAGE_BUILDER=docker` before bring-up; see the [Kind build modes](../infra/space/kind/README.md#default-workflow-tilt).
+
 Continue in the same shell, checkout, and Docker environment.
 
 Do not configure cloud credentials for this setup. Clear any inherited AWS credentials below: with `SPACE_KIND_STORAGE_CREDENTIALS=static` the bring-up copies them from the shell into a cluster Secret, for optional integrations this guide does not use. The default mode does not copy them.
