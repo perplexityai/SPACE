@@ -167,27 +167,56 @@ pub struct RestoreClaimRow {
     pub restore_lease_token: Option<Uuid>,
 }
 
-async fn lock_sandbox_read_committed(
+async fn prelock_sandbox(
     tx: &mut claim_handle::ClaimTx<'_>,
+    q: &'static str,
     sandbox_id: SandboxId,
+    evacuation_target: Option<Option<SandboxLifecycle>>,
 ) -> Result<bool, RestoreClaimError> {
-    let q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
-    let rc: bool = sqlx::query_scalar(q)
+    let iso_q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
+    if !sqlx::query_scalar::<_, bool>(iso_q)
         .fetch_one(tx.as_sqlx())
         .await
-        .map_err(DbError::from)?;
-    if !rc {
+        .map_err(DbError::from)?
+    {
         let msg = "restore claim requires a READ COMMITTED transaction".to_owned();
         return Err(DbError::from(sqlx::Error::InvalidArgument(msg)).into());
     }
-    let q = sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE");
-    let locked: Option<i32> = sqlx::query_scalar(q)
-        .bind(sandbox_id)
+    let mut query = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(q)).bind(sandbox_id);
+    if let Some(target) = evacuation_target {
+        query = query.bind(target.map(SandboxLifecycle::as_str));
+    }
+    Ok(query
         .fetch_optional(tx.as_sqlx())
         .await
-        .map_err(DbError::from)?;
-    Ok(locked.is_some())
+        .map_err(DbError::from)?
+        .is_some())
 }
+
+const PRELOCK_EVACUATION_SQL: &str = sql!(
+    "SELECT 1 FROM sandboxes WHERE id = $1 \
+      AND (LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring') \
+           OR (LOWER(TRIM(lifecycle)) = 'stopped' AND evacuation_restore_target = 'stopped' \
+               AND active_node_id IS NULL AND $2::text = 'stopped')) \
+      AND evacuation_restore_target IS NOT NULL \
+      AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') \
+      AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) FOR UPDATE"
+);
+const PRELOCK_USER_SQL: &str = sql!(
+    "SELECT 1 FROM sandboxes WHERE id = $1 \
+      AND (LOWER(TRIM(lifecycle)) = 'suspended' \
+           OR (LOWER(TRIM(lifecycle)) = 'restoring' AND evacuation_restore_target IS NULL)) \
+      AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW()) \
+      AND NOT (LOWER(TRIM(lifecycle)) = 'suspended' AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk') FOR UPDATE"
+);
+const PRELOCK_MIGRATION_SQL: &str = sql!(
+    "SELECT 1 FROM sandboxes WHERE id = $1 \
+      AND (LOWER(TRIM(lifecycle)) = 'suspended' \
+           OR (LOWER(TRIM(lifecycle)) = 'restoring' AND evacuation_restore_target IS NULL)) \
+      AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= GREATEST(NOW(), clock_timestamp())) \
+      AND current_local_artifact_id IS NOT NULL AND current_local_artifact_kind = 'full' \
+      AND current_local_artifact_origin = 'suspend' FOR UPDATE"
+);
 
 /// The evacuation restore claim: flip a row that carries the node-drain
 /// `evacuation_restore_target` marker to `restoring`, atomically on that
@@ -226,7 +255,14 @@ pub async fn claim_evacuation_restore_checked(
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
-    if !lock_sandbox_read_committed(&mut tx, sandbox_id).await? {
+    if !prelock_sandbox(
+        &mut tx,
+        PRELOCK_EVACUATION_SQL,
+        sandbox_id,
+        Some(evacuation_target),
+    )
+    .await?
+    {
         tx.end(true).await?;
         return Ok(None);
     }
@@ -358,7 +394,7 @@ pub async fn claim_user_restore_checked(
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
-    if !lock_sandbox_read_committed(&mut tx, sandbox_id).await? {
+    if !prelock_sandbox(&mut tx, PRELOCK_USER_SQL, sandbox_id, None).await? {
         tx.end(true).await?;
         return Ok(None);
     }
@@ -455,7 +491,7 @@ pub async fn claim_migration_restore_checked(
         return Ok(None);
     }
     let mut tx = executor.begin_claim().await?;
-    if !lock_sandbox_read_committed(&mut tx, sandbox_id).await? {
+    if !prelock_sandbox(&mut tx, PRELOCK_MIGRATION_SQL, sandbox_id, None).await? {
         tx.end(true).await?;
         return Ok(None);
     }

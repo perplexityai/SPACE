@@ -78,27 +78,20 @@ pub async fn claim(
     previous: SandboxLifecycle,
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
-    let read_committed: bool = sqlx::query_scalar(sql!(
-        "SELECT current_setting('transaction_isolation') = 'read committed'"
-    ))
-    .fetch_one(tx.as_sqlx())
-    .await?;
-    if !read_committed {
-        return Err(DbError::from(sqlx::Error::InvalidArgument(
-            "suspend::claim requires a READ COMMITTED transaction".to_owned(),
-        )));
+    let iso_q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
+    if !sqlx::query_scalar::<_, bool>(iso_q)
+        .fetch_one(tx.as_sqlx())
+        .await?
+    {
+        let msg = "suspend::claim requires a READ COMMITTED transaction".to_owned();
+        return Err(DbError::from(sqlx::Error::InvalidArgument(msg)));
     }
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes
-          WHERE id = $1
-            AND lifecycle = $2
-            FOR UPDATE"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(previous.as_str())
-    .fetch_optional(tx.as_sqlx())
-    .await?;
+    let prelock_q = sql!("SELECT 1 FROM sandboxes WHERE id = $1 AND lifecycle = $2 FOR UPDATE");
+    let locked: Option<i32> = sqlx::query_scalar(prelock_q)
+        .bind(sandbox_id.as_uuid())
+        .bind(previous.as_str())
+        .fetch_optional(tx.as_sqlx())
+        .await?;
     if locked.is_none() {
         tx.finish().await?;
         return Ok(false);

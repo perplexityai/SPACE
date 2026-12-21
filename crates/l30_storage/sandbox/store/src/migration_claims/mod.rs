@@ -1,27 +1,18 @@
 //! Fenced pre-suspension migration claims for controlled cross-node sandbox evacuation.
 //!
-//! Establishes exclusive control-plane ownership over a live sandbox (`started` or
-//! `paused`) before source suspension, binds the durable suspend artifact idempotently
-//! by `snapshots.migration_claim_nonce`, and records explicit completion on a non-source
-//! destination or safe cancellation. Claims never expire on a timeout, and settled
-//! claims never resurrect. Existing v1 `evacuation_restore_target` markers remain
-//! untouched (`enroll` rejects sandboxes carrying an active v1 marker).
+//! Establishes exclusive control-plane ownership over a live sandbox (`started` or `paused`)
+//! before source suspension, binds the durable suspend artifact idempotently by
+//! `snapshots.migration_claim_nonce`, and records non-source completion or safe cancellation.
+//! Claims never expire on a timeout, settled claims never resurrect, and v1
+//! `evacuation_restore_target` markers remain untouched.
 //!
-//! Every mutating verb and [`authorize_operation`] requires an open `READ COMMITTED`
-//! transaction ([`Tx`]) and locks `sandboxes FOR UPDATE` first:
-//! 1. [`enroll`] pins `(source_node_id, source_execution_id, source_execution_generation,
-//!    source_pod_uid)`, rejects competing `creating`/`ready` full suspend snapshots
-//!    (concurrent `BeginArtifactBackup` holds FK `FOR KEY SHARE` on `sandboxes`), and
-//!    fences with `expected_claim_generation`.
-//! 2. [`claim_source_suspend`] atomically transitions `sandboxes.lifecycle` and claim
-//!    `status` to `suspending`, re-verifying `expected_source_pod_uid`. Active claims
-//!    fence `suspend::claim`, `suspend_reads::claim_held`/`committed_marker`, ordinary
-//!    restores (`restore_lease`), node-published suspend finalization while `suspending`,
-//!    and `ready_suspend_projection::lock_candidates` for unowned idle suspends.
-//! 3. [`bind_artifact`] requires `status = 'suspending'`, `lifecycle = 'suspending'`,
-//!    matching `expected_source_pod_uid` and `snapshots.migration_claim_nonce`,
-//!    `capture_registered_at >= max(lifecycle_changed_at, claimed_at, source_suspend_claimed_at)`,
-//!    and `suspend_snapshot_is_current_capture`.
+//! Every mutating verb and [`authorize_operation`] requires an open `READ COMMITTED` [`Tx`]
+//! locking `sandboxes FOR UPDATE` first: [`enroll`] pins `(source_node_id, source_execution_id,
+//! source_execution_generation, source_pod_uid)` and rejects competing `creating`/`ready` suspend
+//! snapshots; [`claim_source_suspend`] atomically claims `suspending` while fencing ordinary
+//! suspend/restore/drain/memory-drop/projection paths; [`bind_artifact`] requires committed
+//! source-suspend evidence, matching `migration_claim_nonce`, post-claim capture timestamp, and
+//! `suspend_snapshot_is_current_capture`.
 
 use std::fmt;
 use std::sync::LazyLock;
@@ -175,14 +166,14 @@ pub struct ClaimGeneration(i64);
 impl ClaimGeneration {
     pub const FIRST: Self = Self(1);
     pub fn new(v: i64) -> ClaimResult<Self> {
-        let err = || E::InvalidInput("claim_generation", format!("must be positive, got {v}"));
-        (v > 0).then_some(Self(v)).ok_or_else(err)
+        (v > 0).then_some(Self(v)).ok_or_else(|| {
+            E::InvalidInput("claim_generation", format!("must be positive, got {v}"))
+        })
     }
     pub const fn get(self) -> i64 {
         self.0
     }
 }
-
 impl fmt::Display for ClaimGeneration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
@@ -194,14 +185,12 @@ pub struct PreferredCohort {
     pub key: String,
     pub value: String,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactBinding {
     pub snapshot_id: SnapshotId,
     pub local_artifact_id: LocalArtifactId,
     pub bound_at: OffsetDateTime,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionOutcome {
     pub destination_node_id: NodeId,
@@ -264,9 +253,7 @@ pub struct ClaimFence<'a> {
 pub struct EnrollClaimRequest<'a> {
     pub claim_nonce: Uuid,
     pub sandbox_id: SandboxId,
-    /// Monotonic generation expected for this enrollment (`ClaimGeneration::FIRST`
-    /// for a sandbox with no prior claims, or `latest + 1` after settlement).
-    /// Prevents delayed retries of pruned claim nonces from enrolling a new claim.
+    /// Monotonic generation (`ClaimGeneration::FIRST`, or `latest + 1` after settlement).
     pub expected_claim_generation: ClaimGeneration,
     pub campaign_id: &'a str,
     pub wave_id: &'a str,
@@ -274,8 +261,7 @@ pub struct EnrollClaimRequest<'a> {
     pub source_node_id: NodeId,
     pub source_execution_id: Uuid,
     pub source_execution_generation: ExecutionGeneration,
-    /// Pod UID observed on the active source execution; verified under the
-    /// execution lock so replacement pods cannot be enrolled under stale metadata.
+    /// Active source pod UID verified under the execution lock.
     pub source_pod_uid: &'a PodUid,
     pub preferred_cohort: Option<(&'a str, &'a str)>,
 }
@@ -285,8 +271,7 @@ pub struct EnrollClaimRequest<'a> {
 pub struct BindArtifactRequest<'a> {
     pub snapshot_id: SnapshotId,
     pub local_artifact_id: LocalArtifactId,
-    /// Pod UID of the suspended source execution; re-checked under the
-    /// execution lock to fence replacement pods on the same execution row.
+    /// Source pod UID re-verified under the execution lock.
     pub expected_source_pod_uid: &'a PodUid,
 }
 
@@ -426,8 +411,7 @@ impl TryFrom<ClaimRow> for MigrationClaim {
     type Error = E;
     fn try_from(r: ClaimRow) -> ClaimResult<Self> {
         let g = r.source_execution_generation;
-        let exec_gen =
-            ExecutionGeneration::new(g).map_err(|_| E::CorruptRow(format!("gen {g}")))?;
+        let eg = ExecutionGeneration::new(g).map_err(|_| E::CorruptRow(format!("gen {g}")))?;
         let pod =
             PodUid::parse(r.source_pod_uid).map_err(|e| E::CorruptRow(format!("pod: {e}")))?;
         let preferred_cohort = match (r.preferred_cohort_key, r.preferred_cohort_value) {
@@ -440,10 +424,10 @@ impl TryFrom<ClaimRow> for MigrationClaim {
             r.bound_local_artifact_id,
             r.artifact_bound_at,
         ) {
-            (Some(s), Some(l), Some(b)) => Some(ArtifactBinding {
-                snapshot_id: s,
-                local_artifact_id: l,
-                bound_at: b,
+            (Some(snapshot_id), Some(local_artifact_id), Some(bound_at)) => Some(ArtifactBinding {
+                snapshot_id,
+                local_artifact_id,
+                bound_at,
             }),
             (None, None, None) => None,
             _ => return Err(E::CorruptRow("partial artifact".into())),
@@ -453,11 +437,13 @@ impl TryFrom<ClaimRow> for MigrationClaim {
             r.destination_execution_id,
             r.used_fallback,
         ) {
-            (Some(n), Some(e), Some(u)) => Some(CompletionOutcome {
-                destination_node_id: n,
-                destination_execution_id: e,
-                used_fallback: u,
-            }),
+            (Some(destination_node_id), Some(destination_execution_id), Some(used_fallback)) => {
+                Some(CompletionOutcome {
+                    destination_node_id,
+                    destination_execution_id,
+                    used_fallback,
+                })
+            }
             (None, None, None) => None,
             _ => return Err(E::CorruptRow("partial completion".into())),
         };
@@ -472,7 +458,7 @@ impl TryFrom<ClaimRow> for MigrationClaim {
             source_lifecycle: SourceLifecycle::try_from(r.source_lifecycle.as_str())?,
             source_node_id: r.source_node_id,
             source_execution_id: r.source_execution_id,
-            source_execution_generation: exec_gen,
+            source_execution_generation: eg,
             source_pod_uid: pod,
             preferred_cohort,
             artifact_binding,
@@ -525,26 +511,14 @@ struct SnapRow {
 }
 
 macro_rules! ensure {
-    ($cond:expr => $err:expr) => {
-        if !($cond) {
-            return Err($err);
+    ($c:expr => $e:expr) => {
+        if !($c) {
+            return Err($e);
         }
     };
 }
-
-fn non_blank(f: &'static str, v: &str) -> ClaimResult<()> {
-    ensure!(!v.trim().is_empty() => E::InvalidInput(f, "blank".into()));
-    Ok(())
-}
-fn pos_limit(n: i64) -> ClaimResult<()> {
-    ensure!(n > 0 => E::InvalidInput("limit", format!("got {n}")));
-    Ok(())
-}
 fn db<T>(r: Result<T, sqlx::Error>) -> ClaimResult<T> {
     r.map_err(|e| E::Database(DbError::from(e)))
-}
-fn rows(r: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> ClaimResult<u64> {
-    Ok(db(r)?.rows_affected())
 }
 fn cq(
     q: &'static LazyLock<String>,
@@ -554,125 +528,103 @@ fn cq(
 fn parse_opt(r: Result<Option<ClaimRow>, sqlx::Error>) -> ClaimResult<Option<MigrationClaim>> {
     db(r)?.map(MigrationClaim::try_from).transpose()
 }
-fn parse_one(row: Result<ClaimRow, sqlx::Error>) -> ClaimResult<MigrationClaim> {
-    MigrationClaim::try_from(db(row)?)
+fn parse_one(r: Result<ClaimRow, sqlx::Error>) -> ClaimResult<MigrationClaim> {
+    MigrationClaim::try_from(db(r)?)
 }
-fn parse_vec(rows: Result<Vec<ClaimRow>, sqlx::Error>) -> ClaimResult<Vec<MigrationClaim>> {
-    db(rows)?
-        .into_iter()
-        .map(MigrationClaim::try_from)
-        .collect()
+fn parse_vec(r: Result<Vec<ClaimRow>, sqlx::Error>) -> ClaimResult<Vec<MigrationClaim>> {
+    db(r)?.into_iter().map(MigrationClaim::try_from).collect()
 }
 fn bad_status(c: &MigrationClaim, expected: &'static str) -> E {
+    let (claim_nonce, actual) = (c.claim_nonce, c.status);
     E::InvalidClaimStatus {
-        claim_nonce: c.claim_nonce,
-        actual: c.status,
+        claim_nonce,
+        actual,
         expected,
     }
 }
-fn req_lc(id: SandboxId, actual: &str, expected: &'static str) -> ClaimResult<()> {
-    ensure!(actual == expected => E::InvalidSandboxLifecycle(id, actual.into(), expected));
+fn non_blank(f: &'static str, v: &str) -> ClaimResult<()> {
+    ensure!(!v.trim().is_empty() => E::InvalidInput(f, "blank".into()));
     Ok(())
 }
-fn node_mismatch(active: Option<&str>, exec: Option<&str>) -> bool {
-    !matches!((active, exec), (Some(a), Some(b)) if a == b)
-}
-fn conn<'a>(tx: &'a mut Tx<'_>) -> impl sqlx::PgExecutor<'a> {
-    tx.into_sqlx()
+fn pos_limit(limit: i64) -> ClaimResult<()> {
+    ensure!(limit > 0 => E::InvalidInput("limit", format!("got {limit}")));
+    Ok(())
 }
 async fn cancel_row(tx: &mut Tx<'_>, nonce: Uuid) -> ClaimResult<CancelClaimOutcome> {
-    Ok(CancelClaimOutcome::Cancelled(parse_one(
-        cq(&SQL_CANCEL).bind(nonce).fetch_one(conn(tx)).await,
-    )?))
+    let r = cq(&SQL_CANCEL).bind(nonce).fetch_one(tx.into_sqlx()).await;
+    Ok(CancelClaimOutcome::Cancelled(parse_one(r)?))
 }
-
 async fn require_read_committed(tx: &mut Tx<'_>) -> ClaimResult<()> {
-    let iso: String = db(sqlx::query_scalar(sql!(
-        "SELECT current_setting('transaction_isolation')"
-    ))
-    .fetch_one(conn(tx))
-    .await)?;
+    let q = sql!("SELECT current_setting('transaction_isolation')");
+    let iso: String = db(sqlx::query_scalar(q).fetch_one(tx.into_sqlx()).await)?;
     ensure!(iso == "read committed" => E::UnsupportedTransactionIsolation(iso));
     Ok(())
 }
-
-fn validate_fence(c: &MigrationClaim, f: &ClaimFence<'_>) -> ClaimResult<()> {
-    non_blank("owner_id", f.owner_id)?;
-    let n = c.claim_nonce;
-    ensure!(c.sandbox_id == f.sandbox_id => E::SandboxMismatch(n, f.sandbox_id, c.sandbox_id));
-    ensure!(c.claim_generation == f.claim_generation => E::StaleClaimGeneration(n, f.claim_generation, c.claim_generation));
-    ensure!(c.owner_id == f.owner_id => E::WrongOwner(n, f.owner_id.into(), c.owner_id.clone()));
-    Ok(())
-}
-
 async fn lock_sandbox(tx: &mut Tx<'_>, id: SandboxId) -> ClaimResult<Option<SbxRow>> {
     let q = sql!(
         "SELECT s.lifecycle, s.active_node_id, nk.k8s_node_name AS active_k8s_node_name, \
                 s.evacuation_restore_target, s.current_local_artifact_id, \
-                s.current_local_artifact_kind, s.current_local_artifact_origin, \
-                s.lifecycle_changed_at \
-           FROM sandboxes s LEFT JOIN node_k8s nk ON nk.node_id = s.active_node_id \
-          WHERE s.id = $1 FOR UPDATE OF s"
+                s.current_local_artifact_kind, s.current_local_artifact_origin, s.lifecycle_changed_at \
+           FROM sandboxes s LEFT JOIN node_k8s nk ON nk.node_id = s.active_node_id WHERE s.id = $1 FOR UPDATE OF s"
     );
-    db(sqlx::query_as(q).bind(id).fetch_optional(conn(tx)).await)
+    let q = sqlx::query_as(q).bind(id);
+    db(q.fetch_optional(tx.into_sqlx()).await)
 }
-
 async fn lock_exec(tx: &mut Tx<'_>, id: SandboxId, ex: Uuid) -> ClaimResult<Option<ExecRow>> {
     let q = sql!(
         "SELECT generation, state, active, k8s_node_name, pod_uid, (pod_ip IS NOT NULL) AS has_pod_ip \
            FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND id = $2 FOR UPDATE"
     );
-    db(bind!(sqlx::query_as(q); id, ex)
-        .fetch_optional(conn(tx))
-        .await)
+    let q = bind!(sqlx::query_as(q); id, ex);
+    db(q.fetch_optional(tx.into_sqlx()).await)
 }
-
+type Src<'a> = (SandboxId, NodeId, Uuid, ExecutionGeneration, &'a PodUid);
 async fn verify_exec(
     tx: &mut Tx<'_>,
     sbx: &SbxRow,
-    src: (SandboxId, NodeId, Uuid, ExecutionGeneration, &PodUid),
-    allow_susp: bool,
+    s: Src<'_>,
+    susp: bool,
 ) -> ClaimResult<ExecRow> {
-    let (id, node, ex_id, g, pod_uid) = src;
+    let (id, node, ex_id, g, pod) = s;
     ensure!(sbx.active_node_id == Some(node) => E::SourceNodeMismatch(id, node, sbx.active_node_id));
     let stale = || E::StaleSourceExecution(id, ex_id, g);
     let ex = lock_exec(tx, id, ex_id).await?.ok_or_else(stale)?;
     let q = sql!(
         "SELECT EXISTS (SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation > $2)"
     );
-    let has_succ: bool = db(bind!(sqlx::query_scalar(q); id, g.get())
-        .fetch_one(conn(tx))
-        .await)?;
-    let st_ok = ex.state == "running" || (allow_susp && ex.state == "suspended");
-    let node_ok = !node_mismatch(
-        sbx.active_k8s_node_name.as_deref(),
-        ex.k8s_node_name.as_deref(),
-    );
+    let q = bind!(sqlx::query_scalar(q); id, g.get());
+    let succ: bool = db(q.fetch_one(tx.into_sqlx()).await)?;
+    let st_ok = ex.state == "running" || (susp && ex.state == "suspended");
+    let n_ok = matches!((sbx.active_k8s_node_name.as_deref(), ex.k8s_node_name.as_deref()), (Some(a), Some(b)) if a == b);
     let ok = ex.active
         && st_ok
-        && ex.pod_uid.as_deref() == Some(pod_uid.as_str())
+        && ex.pod_uid.as_deref() == Some(pod.as_str())
         && ex.generation == g.get()
-        && node_ok
-        && !has_succ;
+        && n_ok
+        && !succ;
     ensure!(ok => stale());
     Ok(ex)
 }
-
-async fn verify_claim_source(
+async fn verify_src(
     tx: &mut Tx<'_>,
     sbx: &SbxRow,
     c: &MigrationClaim,
-    expected_pod: &PodUid,
-    allow_susp: bool,
+    pod: &PodUid,
+    susp: bool,
 ) -> ClaimResult<ExecRow> {
-    let (id, n, ex, g) = (
+    let (id, ex, g) = (
         c.sandbox_id,
-        c.source_node_id,
         c.source_execution_id,
         c.source_execution_generation,
     );
-    ensure!(expected_pod == &c.source_pod_uid => E::StaleSourceExecution(id, ex, g));
-    verify_exec(tx, sbx, (id, n, ex, g, &c.source_pod_uid), allow_susp).await
+    ensure!(pod == &c.source_pod_uid => E::StaleSourceExecution(id, ex, g));
+    verify_exec(
+        tx,
+        sbx,
+        (id, c.source_node_id, ex, g, &c.source_pod_uid),
+        susp,
+    )
+    .await
 }
 
 const SNAP_SUSPEND_WHERE: &str = "sn.sandbox_id = $1 AND sn.type = 'full' \
@@ -682,9 +634,8 @@ const SNAP_SUSPEND_WHERE: &str = "sn.sandbox_id = $1 AND sn.type = 'full' \
 
 /// Reject if any `creating` or `ready` full suspend snapshot exists for `(node, g)`
 /// (or a legacy generationless row). Omits a `snapshots.timestamp` cutoff because
-/// `snapshot_store::insert` stamps transaction-start `NOW()`, which can predate
-/// `source_suspend_claimed_at` when an earlier backup tx waited on `sandboxes`.
-async fn ensure_no_snapshot_for(
+/// `snapshot_store::insert` stamps transaction-start `NOW()`.
+async fn no_snap(
     tx: &mut Tx<'_>,
     id: SandboxId,
     node: NodeId,
@@ -698,38 +649,25 @@ async fn ensure_no_snapshot_for(
         ))
     });
     let q = bind!(sqlx::query_scalar(sqlx::AssertSqlSafe(Q.as_str())); id, g.get(), node);
-    ensure!(!db::<bool>(q.fetch_one(conn(tx)).await)? => E::ConcurrentSuspendInProgress(id, g));
+    ensure!(!db::<bool>(q.fetch_one(tx.into_sqlx()).await)? => E::ConcurrentSuspendInProgress(id, g));
     Ok(())
 }
-
-async fn ensure_no_snapshot(tx: &mut Tx<'_>, c: &MigrationClaim) -> ClaimResult<()> {
-    ensure_no_snapshot_for(
-        tx,
-        c.sandbox_id,
-        c.source_node_id,
-        c.source_execution_generation,
-    )
-    .await
-}
-
-async fn lock_claim_opt(tx: &mut Tx<'_>, nonce: Uuid) -> ClaimResult<Option<MigrationClaim>> {
-    let q = cq(&SQL_LOCK_BY_NONCE).bind(nonce);
-    parse_opt(q.fetch_optional(conn(tx)).await)
-}
-
 async fn lock_fenced(
     tx: &mut Tx<'_>,
     f: &ClaimFence<'_>,
 ) -> ClaimResult<(Option<SbxRow>, MigrationClaim)> {
     require_read_committed(tx).await?;
+    non_blank("owner_id", f.owner_id)?;
     let sbx = lock_sandbox(tx, f.sandbox_id).await?;
-    let c = lock_claim_opt(tx, f.claim_nonce)
-        .await?
+    let q = cq(&SQL_LOCK_BY_NONCE).bind(f.claim_nonce);
+    let c = parse_opt(q.fetch_optional(tx.into_sqlx()).await)?
         .ok_or(E::ClaimNotFound(f.claim_nonce))?;
-    validate_fence(&c, f)?;
+    let n = c.claim_nonce;
+    ensure!(c.sandbox_id == f.sandbox_id => E::SandboxMismatch(n, f.sandbox_id, c.sandbox_id));
+    ensure!(c.claim_generation == f.claim_generation => E::StaleClaimGeneration(n, f.claim_generation, c.claim_generation));
+    ensure!(c.owner_id == f.owner_id => E::WrongOwner(n, f.owner_id.into(), c.owner_id.clone()));
     Ok((sbx, c))
 }
-
 async fn lock_fenced_sbx(
     tx: &mut Tx<'_>,
     f: &ClaimFence<'_>,
@@ -737,17 +675,16 @@ async fn lock_fenced_sbx(
     let (sbx, c) = lock_fenced(tx, f).await?;
     Ok((sbx.ok_or(E::SandboxNotFound(f.sandbox_id))?, c))
 }
-
 async fn verify_suspending(
     tx: &mut Tx<'_>,
     sbx: &SbxRow,
     c: &MigrationClaim,
-    expected_pod: &PodUid,
-    allow_susp: bool,
+    pod: &PodUid,
+    susp: bool,
 ) -> ClaimResult<ExecRow> {
     ensure!(c.status == ClaimStatus::Suspending => bad_status(c, "suspending"));
-    req_lc(c.sandbox_id, &sbx.lifecycle, "suspending")?;
-    verify_claim_source(tx, sbx, c, expected_pod, allow_susp).await
+    ensure!(sbx.lifecycle == "suspending" => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle.clone(), "suspending"));
+    verify_src(tx, sbx, c, pod, susp).await
 }
 
 fn validate_snapshot(
@@ -811,8 +748,7 @@ pub async fn latest_claim_generation(
     g.map(ClaimGeneration::new).transpose()
 }
 
-/// Check operation admission against any active migration claim, locking `sandboxes FOR UPDATE`
-/// inside an open `READ COMMITTED` transaction to serialize against concurrent claim transitions.
+/// Check operation admission against any active migration claim inside a `READ COMMITTED` tx.
 pub async fn authorize_operation(
     tx: &mut Tx<'_>,
     id: SandboxId,
@@ -878,9 +814,8 @@ pub async fn list_active_for_source_node(
     parse_vec(q.fetch_all(ex.into_sqlx()).await)
 }
 
-/// Prune settled claim history older than `settled_before`, retaining the
-/// highest `claim_generation` row for every non-deleted sandbox to preserve
-/// monotonic generation allocation; tombstoned/deleted sandboxes prune fully.
+/// Prune settled claim history older than `settled_before`, retaining the highest
+/// `claim_generation` row per non-deleted sandbox to preserve generation monotonicity.
 pub async fn prune_settled(
     ex: impl Executor<'_>,
     settled_before: OffsetDateTime,
@@ -896,8 +831,10 @@ pub async fn prune_settled(
               ORDER BY c.settled_at ASC, c.claim_nonce ASC LIMIT $2 FOR UPDATE OF c SKIP LOCKED \
          ) DELETE FROM sandbox_migration_claims target USING candidates WHERE target.claim_nonce = candidates.claim_nonce"
     );
-    let q = bind!(sqlx::query(q); settled_before, limit);
-    rows(q.execute(ex.into_sqlx()).await)
+    Ok(db(bind!(sqlx::query(q); settled_before, limit)
+        .execute(ex.into_sqlx())
+        .await)?
+    .rows_affected())
 }
 
 /// Enroll an exclusive pre-suspension migration claim in an open `READ COMMITTED`
@@ -916,61 +853,65 @@ pub async fn enroll(tx: &mut Tx<'_>, req: &EnrollClaimRequest<'_>) -> ClaimResul
     }
     require_read_committed(tx).await?;
 
-    let sbx = lock_sandbox(tx, req.sandbox_id).await?;
-    if let Some(ex) = lock_claim_opt(tx, req.claim_nonce).await? {
-        ensure!(!ex.is_settled() => bad_status(&ex, "active (settled cannot resurrect)"));
-        let cohort = req.preferred_cohort.map(|(k, v)| PreferredCohort {
-            key: k.into(),
-            value: v.into(),
-        });
-        let same = ex.sandbox_id == req.sandbox_id
-            && ex.claim_generation == req.expected_claim_generation
-            && ex.campaign_id == req.campaign_id
-            && ex.wave_id == req.wave_id
-            && ex.owner_id == req.owner_id
-            && ex.source_node_id == req.source_node_id
-            && ex.source_execution_id == req.source_execution_id
-            && ex.source_execution_generation == req.source_execution_generation
-            && ex.source_pod_uid == *req.source_pod_uid
-            && ex.preferred_cohort == cohort;
-        ensure!(same => E::IdempotencyConflict(req.claim_nonce, "params mismatch"));
-        return Ok(EnrollOutcome::AlreadyEnrolled(ex));
-    }
-
-    let sbx = sbx.ok_or(E::SandboxNotFound(req.sandbox_id))?;
-    if let Some(ex) = get_active(&mut *tx, req.sandbox_id).await? {
-        return Err(E::AlreadyClaimed {
-            sandbox_id: req.sandbox_id,
-            existing_claim_nonce: ex.claim_nonce,
-            existing_generation: ex.claim_generation,
-            existing_owner_id: ex.owner_id,
-        });
-    }
-    let latest = latest_claim_generation(&mut *tx, req.sandbox_id).await?;
-    let next = ClaimGeneration::new(latest.map_or(1, |g| g.get() + 1))?;
-    ensure!(req.expected_claim_generation == next => E::StaleClaimGeneration(req.claim_nonce, req.expected_claim_generation, next));
-    if let Some(marker) = sbx.evacuation_restore_target.as_ref() {
-        return Err(E::EvacuationMarkerActive(req.sandbox_id, marker.clone()));
-    }
-    let src_lc = match sbx.lifecycle.as_str() {
-        "started" => SourceLifecycle::Started,
-        "paused" => SourceLifecycle::Paused,
-        _ => {
-            return Err(E::InvalidSandboxLifecycle(
-                req.sandbox_id,
-                sbx.lifecycle,
-                "'started' or 'paused'",
-            ));
-        }
-    };
     let (id, node, ex_id, g) = (
         req.sandbox_id,
         req.source_node_id,
         req.source_execution_id,
         req.source_execution_generation,
     );
+    let sbx = lock_sandbox(tx, id).await?;
+    let q = cq(&SQL_LOCK_BY_NONCE).bind(req.claim_nonce);
+    if let Some(ex) = parse_opt(q.fetch_optional(tx.into_sqlx()).await)? {
+        ensure!(!ex.is_settled() => bad_status(&ex, "active (settled cannot resurrect)"));
+        let cohort = req.preferred_cohort.map(|(k, v)| PreferredCohort {
+            key: k.into(),
+            value: v.into(),
+        });
+        let same = ex.sandbox_id == id
+            && ex.claim_generation == req.expected_claim_generation
+            && ex.campaign_id == req.campaign_id
+            && ex.wave_id == req.wave_id
+            && ex.owner_id == req.owner_id
+            && ex.source_node_id == node
+            && ex.source_execution_id == ex_id
+            && ex.source_execution_generation == g
+            && ex.source_pod_uid == *req.source_pod_uid
+            && ex.preferred_cohort == cohort;
+        ensure!(same => E::IdempotencyConflict(req.claim_nonce, "params mismatch"));
+        return Ok(EnrollOutcome::AlreadyEnrolled(ex));
+    }
+
+    let sbx = sbx.ok_or(E::SandboxNotFound(id))?;
+    if let Some(ex) = get_active(&mut *tx, id).await? {
+        return Err(E::AlreadyClaimed {
+            sandbox_id: id,
+            existing_claim_nonce: ex.claim_nonce,
+            existing_generation: ex.claim_generation,
+            existing_owner_id: ex.owner_id,
+        });
+    }
+    let next = ClaimGeneration::new(
+        latest_claim_generation(&mut *tx, id)
+            .await?
+            .map_or(1, |x| x.get() + 1),
+    )?;
+    ensure!(req.expected_claim_generation == next => E::StaleClaimGeneration(req.claim_nonce, req.expected_claim_generation, next));
+    if let Some(m) = sbx.evacuation_restore_target.as_ref() {
+        return Err(E::EvacuationMarkerActive(id, m.clone()));
+    }
+    let src_lc = match sbx.lifecycle.as_str() {
+        "started" => SourceLifecycle::Started,
+        "paused" => SourceLifecycle::Paused,
+        _ => {
+            return Err(E::InvalidSandboxLifecycle(
+                id,
+                sbx.lifecycle,
+                "'started' or 'paused'",
+            ));
+        }
+    };
     verify_exec(tx, &sbx, (id, node, ex_id, g, req.source_pod_uid), false).await?;
-    ensure_no_snapshot_for(tx, id, node, g).await?;
+    no_snap(tx, id, node, g).await?;
 
     let (ck, cv) = req
         .preferred_cohort
@@ -980,7 +921,7 @@ pub async fn enroll(tx: &mut Tx<'_>, req: &EnrollClaimRequest<'_>) -> ClaimResul
         src_lc.as_str(), node, ex_id, g.get(), req.source_pod_uid.as_str(), ck, cv,
     );
     Ok(EnrollOutcome::Enrolled(parse_one(
-        q.fetch_one(conn(tx)).await,
+        q.fetch_one(tx.into_sqlx()).await,
     )?))
 }
 
@@ -993,8 +934,8 @@ pub async fn claim_source_suspend(
     let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
     match c.status {
         ClaimStatus::Suspending => {
-            req_lc(c.sandbox_id, &sbx.lifecycle, "suspending")?;
-            verify_claim_source(tx, &sbx, &c, expected_source_pod_uid, true).await?;
+            ensure!(sbx.lifecycle == "suspending" => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
+            verify_src(tx, &sbx, &c, expected_source_pod_uid, true).await?;
             return Ok(SourceSuspendOwnership::AlreadyOwned(
                 Box::new(c),
                 sbx.lifecycle_changed_at,
@@ -1004,18 +945,24 @@ pub async fn claim_source_suspend(
         _ => return Err(bad_status(&c, "'claimed' or 'suspending'")),
     }
     let exp_lc = c.source_lifecycle.as_str();
-    req_lc(c.sandbox_id, &sbx.lifecycle, exp_lc)?;
-    verify_claim_source(tx, &sbx, &c, expected_source_pod_uid, false).await?;
-    ensure_no_snapshot(tx, &c).await?;
+    ensure!(sbx.lifecycle == exp_lc => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, exp_lc));
+    verify_src(tx, &sbx, &c, expected_source_pod_uid, false).await?;
+    no_snap(
+        tx,
+        c.sandbox_id,
+        c.source_node_id,
+        c.source_execution_generation,
+    )
+    .await?;
 
     let q_upd = sql!(
         "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1 AND lifecycle = $2 AND active_node_id = $3 RETURNING lifecycle_changed_at"
     );
     let q = bind!(sqlx::query_scalar(q_upd); c.sandbox_id, exp_lc, c.source_node_id);
-    let ts: OffsetDateTime = db(q.fetch_one(conn(tx)).await)?;
+    let ts: OffsetDateTime = db(q.fetch_one(tx.into_sqlx()).await)?;
     let row = cq(&SQL_SUSPEND)
         .bind(c.claim_nonce)
-        .fetch_one(conn(tx))
+        .fetch_one(tx.into_sqlx())
         .await;
     Ok(SourceSuspendOwnership::Claimed(
         Box::new(parse_one(row)?),
@@ -1052,18 +999,15 @@ pub async fn record_committed_source_suspend(
               WHERE sandbox_id = $1 AND id = $2 AND active AND pod_uid = $3 AND state = 'running'"
         );
         let q = bind!(sqlx::query(q_ex); id, c.source_execution_id, c.source_pod_uid.as_str());
-        let n = rows(q.execute(conn(tx)).await)?;
+        let n = db(q.execute(tx.into_sqlx()).await)?.rows_affected();
         ensure!(n == 1 => E::StaleSourceExecution(id, c.source_execution_id, c.source_execution_generation));
     }
     let q_sbx = sql!(
         "UPDATE sandboxes SET current_local_artifact_id = $2, current_local_artifact_kind = 'full', \
                 current_local_artifact_origin = 'suspend' WHERE id = $1 AND lifecycle = 'suspending'"
     );
-    let n = rows(
-        bind!(sqlx::query(q_sbx); id, local_artifact_id)
-            .execute(conn(tx))
-            .await,
-    )?;
+    let q = bind!(sqlx::query(q_sbx); id, local_artifact_id);
+    let n = db(q.execute(tx.into_sqlx()).await)?.rows_affected();
     ensure!(n == 1 => E::InvalidSandboxLifecycle(id, sbx.lifecycle, "suspending"));
     Ok(c)
 }
@@ -1103,20 +1047,18 @@ pub async fn bind_artifact(
         "started" | "paused" => return Err(E::SourceSuspendNotOwned(id, sbx.lifecycle)),
         _ => return Err(E::InvalidSandboxLifecycle(id, sbx.lifecycle, "suspending")),
     }
-    let ex = verify_claim_source(tx, &sbx, &c, req.expected_source_pod_uid, true).await?;
+    let ex = verify_src(tx, &sbx, &c, req.expected_source_pod_uid, true).await?;
     ensure!(ex.state == "suspended" && sbx.current_local_artifact_id.is_some() => E::SourceSuspendNotCommitted(id, nonce));
     ensure!(committed_artifact_matches(&sbx, req.local_artifact_id) => E::CommittedArtifactMismatch(id));
 
-    let q_snap = sqlx::AssertSqlSafe(SQL_SNAPSHOT_CANDIDATE.as_str());
-    let snap: Option<SnapRow> = db(sqlx::query_as(q_snap)
-        .bind(req.snapshot_id)
-        .fetch_optional(conn(tx))
-        .await)?;
+    let q_snap =
+        sqlx::query_as(sqlx::AssertSqlSafe(SQL_SNAPSHOT_CANDIDATE.as_str())).bind(req.snapshot_id);
+    let snap: Option<SnapRow> = db(q_snap.fetch_optional(tx.into_sqlx()).await)?;
     validate_snapshot(snap, &c, &sbx, req)?;
 
     let q = bind!(cq(&SQL_BIND); nonce, req.snapshot_id, req.local_artifact_id);
     Ok(BindArtifactOutcome::Bound(parse_one(
-        q.fetch_one(conn(tx)).await,
+        q.fetch_one(tx.into_sqlx()).await,
     )?))
 }
 
@@ -1140,18 +1082,15 @@ pub async fn complete(
 
     let bad = |msg: &'static str| E::InvalidCompletion(c.claim_nonce, msg);
     let sbx = sbx.ok_or(E::SandboxNotFound(c.sandbox_id))?;
-    let dst = lock_exec(tx, c.sandbox_id, req.destination_execution_id)
-        .await?
-        .ok_or_else(|| bad("destination execution row not found"))?;
+    let dst = lock_exec(tx, c.sandbox_id, req.destination_execution_id).await?;
+    let dst = dst.ok_or_else(|| bad("destination execution row not found"))?;
+    let n_ok = matches!((sbx.active_k8s_node_name.as_deref(), dst.k8s_node_name.as_deref()), (Some(a), Some(b)) if a == b);
     let live = dst.active
         && dst.state == "running"
         && dst.has_pod_ip
         && dst.pod_uid.is_some()
         && dst.generation > c.source_execution_generation.get()
-        && !node_mismatch(
-            sbx.active_k8s_node_name.as_deref(),
-            dst.k8s_node_name.as_deref(),
-        );
+        && n_ok;
     check!(bad;
         req.destination_node_id != c.source_node_id => "destination_node_id == source",
         req.destination_execution_id != c.source_execution_id => "destination_execution_id == source",
@@ -1163,16 +1102,22 @@ pub async fn complete(
 
     let q = bind!(cq(&SQL_COMPLETE); c.claim_nonce, req.destination_node_id, req.destination_execution_id, req.used_fallback);
     Ok(CompleteClaimOutcome::Completed(parse_one(
-        q.fetch_one(conn(tx)).await,
+        q.fetch_one(tx.into_sqlx()).await,
     )?))
+}
+
+macro_rules! ret_if_cancelled {
+    ($c:expr) => {
+        if $c.status == ClaimStatus::Cancelled {
+            return Ok(CancelClaimOutcome::AlreadyCancelled($c));
+        }
+    };
 }
 
 /// Safely cancel an active claim when no claim-owned transient transition is in flight.
 pub async fn cancel(tx: &mut Tx<'_>, fence: &ClaimFence<'_>) -> ClaimResult<CancelClaimOutcome> {
     let (sbx, c) = lock_fenced(tx, fence).await?;
-    if c.status == ClaimStatus::Cancelled {
-        return Ok(CancelClaimOutcome::AlreadyCancelled(c));
-    }
+    ret_if_cancelled!(c);
     ensure!(c.is_active() => bad_status(&c, "'claimed', 'suspending', or 'artifact_bound'"));
     if let Some(sbx) = sbx {
         let own = matches!(
@@ -1193,17 +1138,22 @@ pub async fn release_uncommitted_source_suspend_and_cancel(
     expected_source_pod_uid: &PodUid,
 ) -> ClaimResult<CancelClaimOutcome> {
     let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
-    if c.status == ClaimStatus::Cancelled {
-        return Ok(CancelClaimOutcome::AlreadyCancelled(c));
-    }
+    ret_if_cancelled!(c);
     verify_suspending(tx, &sbx, &c, expected_source_pod_uid, false).await?;
-    ensure_no_snapshot(tx, &c).await?;
+    no_snap(
+        tx,
+        c.sandbox_id,
+        c.source_node_id,
+        c.source_execution_generation,
+    )
+    .await?;
 
     let q = sql!(
         "UPDATE sandboxes SET lifecycle = $2 WHERE id = $1 AND lifecycle = 'suspending' AND active_node_id = $3"
     );
     let q = bind!(sqlx::query(q); c.sandbox_id, c.source_lifecycle.as_str(), c.source_node_id);
-    ensure!(rows(q.execute(conn(tx)).await)? == 1 => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
+    let n = db(q.execute(tx.into_sqlx()).await)?.rows_affected();
+    ensure!(n == 1 => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
     cancel_row(tx, c.claim_nonce).await
 }
 
@@ -1227,15 +1177,13 @@ pub async fn yield_to_unowned_source_suspend_and_cancel(
         ))
     });
     let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
-    if c.status == ClaimStatus::Cancelled {
-        return Ok(CancelClaimOutcome::AlreadyCancelled(c));
-    }
+    ret_if_cancelled!(c);
     verify_suspending(tx, &sbx, &c, expected_source_pod_uid, true).await?;
 
     let q = bind!(sqlx::query_as(sqlx::AssertSqlSafe(Q.as_str()));
         c.sandbox_id, c.source_execution_generation.get(), c.source_node_id, c.claim_nonce
     );
-    let (has_unowned, has_owned): (bool, bool) = db(q.fetch_one(conn(tx)).await)?;
+    let (has_unowned, has_owned): (bool, bool) = db(q.fetch_one(tx.into_sqlx()).await)?;
     ensure!(has_unowned => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "unowned suspend snapshot in progress"));
     ensure!(!has_owned => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "no migration-owned suspend snapshot"));
     cancel_row(tx, c.claim_nonce).await
@@ -1249,12 +1197,10 @@ pub async fn cancel_superseded_source_suspend(
     fence: &ClaimFence<'_>,
 ) -> ClaimResult<CancelClaimOutcome> {
     let (sbx, c) = lock_fenced_sbx(tx, fence).await?;
-    if c.status == ClaimStatus::Cancelled {
-        return Ok(CancelClaimOutcome::AlreadyCancelled(c));
-    }
+    ret_if_cancelled!(c);
     ensure!(c.status == ClaimStatus::Suspending => bad_status(&c, "suspending"));
-    req_lc(c.sandbox_id, &sbx.lifecycle, "suspending")?;
-    match verify_claim_source(tx, &sbx, &c, &c.source_pod_uid, true).await {
+    ensure!(sbx.lifecycle == "suspending" => E::InvalidSandboxLifecycle(c.sandbox_id, sbx.lifecycle, "suspending"));
+    match verify_src(tx, &sbx, &c, &c.source_pod_uid, true).await {
         Err(E::StaleSourceExecution(..) | E::SourceNodeMismatch(..)) => {
             cancel_row(tx, c.claim_nonce).await
         }

@@ -81,13 +81,41 @@ fn secs_bind(duration: PositiveDuration) -> i64 {
 ///
 /// Writes an **operation step**: it claims the row for the evacuation by moving
 /// it to `suspending` with the pre-evacuation lifecycle as the marker, or
-/// resumes a claim that already carries the same marker.
+/// resumes a claim that already carries the same marker. Locks eligible rows in
+/// a separate statement before checking `sandbox_migration_claims` under a
+/// fresh `READ COMMITTED` snapshot so concurrent migration-claim enrollment
+/// cannot race with legacy drain enrollment.
 pub async fn claim_evacuation_suspend(
-    executor: impl Executor<'_>,
+    executor: impl GuardedWriteHandle,
     sandbox_id: SandboxId,
     source_node_id: NodeId,
     pre_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    let iso_q = sql!("SELECT current_setting('transaction_isolation') = 'read committed'");
+    if !sqlx::query_scalar::<_, bool>(iso_q)
+        .fetch_one(tx.as_sqlx())
+        .await?
+    {
+        let msg =
+            "drain::claim_evacuation_suspend requires a READ COMMITTED transaction".to_owned();
+        return Err(DbError::from(sqlx::Error::InvalidArgument(msg)));
+    }
+    let prelock_q = sql!(
+        "SELECT 1 FROM sandboxes WHERE id = $1 AND active_node_id = $3 \
+         AND (lifecycle = $2 OR (lifecycle = 'suspending' AND evacuation_restore_target = $2)) \
+         FOR UPDATE"
+    );
+    let locked: Option<i32> = sqlx::query_scalar(prelock_q)
+        .bind(sandbox_id)
+        .bind(pre_lifecycle.as_str())
+        .bind(source_node_id)
+        .fetch_optional(tx.as_sqlx())
+        .await?;
+    if locked.is_none() {
+        tx.finish().await?;
+        return Ok(false);
+    }
     let claimed = sqlx::query(sql!(
         "UPDATE sandboxes
             SET lifecycle = 'suspending',
@@ -108,6 +136,11 @@ pub async fn claim_evacuation_suspend(
                    AND n.drain_phase = $4
                    AND n.drain_mode = $5
                    AND n.drain_engine IS NULL
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_migration_claims mc
+                 WHERE mc.active_sandbox_id = sandboxes.id
             )"
     ))
     .bind(sandbox_id)
@@ -115,8 +148,9 @@ pub async fn claim_evacuation_suspend(
     .bind(source_node_id)
     .bind(NodeDrainPhase::Draining)
     .bind(NodeDrainMode::Forced)
-    .execute(executor.into_sqlx())
+    .execute(tx.as_sqlx())
     .await?;
+    tx.finish().await?;
     Ok(claimed.rows_affected() == 1)
 }
 
