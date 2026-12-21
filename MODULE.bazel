@@ -878,3 +878,99 @@ http_archive(
     strip_prefix = "util-linux-2.40.4",
     urls = ["https://www.kernel.org/pub/linux/utils/util-linux/v2.40/util-linux-2.40.4.tar.xz"],
 )
+
+# Firecracker guest kernel (Linux 6.1.155) source tarball and Firecracker v1.15
+# base configs, matching templates/firecracker/kernel/build.sh. Pinned as single
+# http_file blobs so Bazel/REAPI caches one archive instead of ~80k source files.
+http_file(
+    name = "guest_kernel_source",
+    dev_dependency = True,
+    downloaded_file_path = "linux-6.1.155.tar.gz",
+    sha256 = "ceb46180eff2f733b8e95ac641d3640fca6473cb72dc48064a6fd39d16e696cf",
+    urls = ["https://github.com/amazonlinux/linux/archive/069c93d2b7bddda87c472453c38c450faf86f999.tar.gz"],
+)
+
+http_file(
+    name = "guest_kernel_base_config_x86_64",
+    dev_dependency = True,
+    downloaded_file_path = "vmlinux-6.1.155-x86_64.config",
+    sha256 = "024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3",
+    urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config"],
+)
+
+http_file(
+    name = "guest_kernel_base_config_aarch64",
+    dev_dependency = True,
+    downloaded_file_path = "vmlinux-6.1.155-aarch64.config",
+    sha256 = "3bf796f6dd0d2449d596d688ea5be1a0996e3ed3f404f0cc1116d3a8fa1bc3a2",
+    urls = ["https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155.config"],
+)
+
+# Hermetic Firecracker guest kernel build toolchain and QEMU boot-smoke runtime
+# (Ubuntu 22.04 jammy, glibc 2.35, matching the RBE executor image so extracted
+# binaries execute natively on RBE and newer Linux hosts without Docker).
+apt.sources_list(
+    allow_unsigned = True,
+    architectures = ["amd64"],
+    components = [
+        "main",
+        "universe",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+)
+apt.install(
+    dependency_set = "guest_kernel_toolchain_apt",
+    packages = [
+        "bash",
+        "bc",
+        "binutils",
+        "binutils-aarch64-linux-gnu",
+        "bison",
+        "coreutils",
+        "diffutils",
+        "dwarves",
+        "findutils",
+        "flex",
+        "gcc",
+        "gcc-aarch64-linux-gnu",
+        "grep",
+        "gzip",
+        "libc6-dev",
+        "libelf-dev",
+        "libssl-dev",
+        "m4",
+        "make",
+        "mawk",
+        "openssl",
+        "perl",
+        "pkg-config",
+        "python3",
+        "sed",
+        "tar",
+        "xz-utils",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+apt.install(
+    dependency_set = "guest_kernel_qemu_apt",
+    packages = [
+        "qemu-system-arm",
+        "qemu-system-x86",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(apt, "guest_kernel_qemu_apt", "guest_kernel_toolchain_apt")
