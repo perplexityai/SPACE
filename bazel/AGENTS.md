@@ -133,6 +133,19 @@ and Bazel CI workflows in SPACE.
   pinned in `MODULE.bazel`) are tagged `functional_test` and `external`, so
   `test:ci` skips them. `oss-registry.yml` and `reference-deployment.yml` run
   them with `--test_tag_filters=`.
+- **Where a check belongs**: A check that compares against a base commit or
+  diff (archcheck's baseline comparison, the migration guards) is a
+  `lefthook.yaml` `pre-push` command; CI runs it with
+  `lefthook run pre-push --all-files --command <name>` (`bazel-ci.yml`,
+  `bazel-rust-static-ci.yml`). A hermetic check is a Bazel test. A
+  non-hermetic check (network, host tools, timed runs) is a Bazel test tagged
+  `functional_test`, `external` and `no-cache` (plus the escape tags it needs,
+  each justified), run by its lane with `--test_tag_filters=functional_test`.
+- **Adding a test**: Declare it in the `BUILD.bazel` beside its sources with the
+  `bazel/*.bzl` macros (Gazelle generates Rust, Go, Python and TypeScript
+  targets). `bazel-ci.yml` runs `bazel test --config=ci //...`, so a new target
+  runs in Pull and Main CI unless a tag that `test:ci` in `.bazelrc` excludes
+  routes it to its host lane. A new tag needs that lane.
 - **Windows guest tests (exception)**: Bazel cross-compiles the Windows guest
   test binaries, but the `windows-guest` job in `bazel-ci.yml` runs them with
   PowerShell on a Windows runner, because there is no Windows execution
@@ -189,7 +202,8 @@ and Bazel CI workflows in SPACE.
 ## Common commands
 
 ```bash
-# Full shadow CI build + test lane (runs Clippy and rustfmt aspects by default)
+# Main Bazel CI build + test lane, as bazel-ci.yml runs it (runs Clippy and
+# rustfmt aspects by default)
 bazel test --config=ci --build_tests_only=false --test_output=errors //...
 
 # Regenerate or verify Gazelle-managed BUILD.bazel files (Go, Python, Rust, TS)
@@ -200,10 +214,10 @@ bazel run //bazel/gazelle:gazelle -- -mode=diff
 bazel run @buildifier_prebuilt//:buildifier -- -mode=check -lint=warn "$PWD/MODULE.bazel" "$PWD/bazel/BUILD.bazel"
 
 # Check Rust formatting without compiling crates or running Clippy
-bazel build --config=ci --config=rustfmt //crates/... //scripts:env_contract_generator
+bazel build --config=ci --config=rustfmt --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator
 
 # Run Clippy without rustfmt or linking final binaries
-bazel build --config=ci --config=clippy //crates/... //scripts:env_contract_generator //bazel:isolated_feature_clippy
+bazel build --config=ci --config=clippy --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator //bazel:isolated_feature_clippy //bazel:windows_guest_clippy
 
 # Run repository architecture checks (archcheck)
 bazel test --config=ci //bazel:repo_structure_test
@@ -212,8 +226,15 @@ bazel test --config=ci //bazel:repo_structure_test
 bazel test --config=ci //bazel:main_ci_artifact_tests
 
 # Run Bazel-native Kind direct smoke test (requires host KVM and Docker)
-bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind-direct //bazel/systemtest:kind_direct_smoke_test
+
+# Run one Kubernetes Kind smoke shard (requires host KVM and Docker)
+SPACE_REPO_ROOT="$PWD" bazel test --config=kind //bazel/systemtest:kind_smoke_shard_1_test
 ```
+
+Each `bazel-*-ci.yml` workflow is the exact command for its lane, including
+the host lanes (`bazel-host-tests-ci.yml`, `bazel-gateway-traffic-ci.yml`) that
+need root or a dedicated runner.
 
 ## Reference docs
 

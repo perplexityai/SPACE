@@ -132,3 +132,8 @@ Choose the narrowest smoke that exercises the affected public behavior. A live
 stack uses `SKIP_BOOTSTRAP=1`. Green Tilt status is readiness evidence, not
 runtime proof; report the selected smoke result and any remaining environment
 limits.
+
+CI does not use Tilt: it runs the smoke as Bazel systemtests
+(`//bazel/systemtest:kind_smoke_shard_<n>_test`,
+`:kind_firewall_rules_<scenario>_test` and `:kind_direct_smoke_test`).
+"Running locally" in `bazel/systemtest/README.md` reproduces a CI shard.
