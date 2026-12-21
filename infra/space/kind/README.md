@@ -2558,12 +2558,14 @@ publishes each new tag once; Bazel Kind CI instead loads its own
 manifest-tagged images.
 
 When the tag is neither local nor pullable, no Docker build stands in for it:
-- A bring-up (`up.sh`, the smoke suites) on Linux x86_64 with `bazel` on
-  `PATH` builds and loads the same manifest-tagged pair as Kind CI, whichever
-  builder the service images use, and renders the config with those references.
+- A bring-up (`up.sh`, the typed `space_smoke` suites) on Linux x86_64 with
+  `bazel` on `PATH` builds and loads the same manifest-tagged pair as Kind CI,
+  whichever builder the service images use, and renders the config with those
+  references.
 - Any other miss stops with the remedy: another host, a hand-run
-  `render-cluster-config.sh`, GitHub Actions, or a bring-up given prebuilt
-  service images.
+  `render-cluster-config.sh`, `scripts/tests/smoke-kind-parallel.sh` (it needs
+  the published image locally or registry access), GitHub Actions, or a
+  bring-up given prebuilt service images.
 
 With `SPACE_CI_IMAGE_MIRROR` set, `ensure` also pulls that base for the
 control-plane and infra nodes from the mirror. The mirror holds the index's

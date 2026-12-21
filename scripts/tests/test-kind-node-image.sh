@@ -217,8 +217,13 @@ miss() {
   with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
     SPACE_KIND_NODE_IMAGE_REPOSITORY= SPACE_KIND_PREBUILT_SERVICE_IMAGES=0 "$@" >"$work/out" 2>"$work/err"
 }
+# `miss` resets the recorder, so each case checks its own calls before the next.
+no_docker_build() {
+  if grep -q "^build " "$work/calls"; then fail "$1 ran docker build"; fi
+}
 refused() {
   grep -q "nothing here can build it" "$work/err" || fail "$1 did not fail with the remedy: $(cat "$work/err")"
+  no_docker_build "$1"
   grep -q "^bazel " "$work/calls" && fail "$1 ran Bazel"
   [[ ! -s "$work/out" ]] || fail "$1 printed a reference it could not provide: $(cat "$work/out")"
 }
@@ -236,9 +241,9 @@ if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
       fail "the failing Bazel stub passed for the $builder builder"
     fi
     grep -q "^bazel build " "$work/calls" || fail "a bootstrap miss with the $builder builder did not build with Bazel"
+    no_docker_build "a bootstrap miss with the $builder builder"
   done
 fi
-grep -q "^build " "$work/calls" && fail "a miss ran docker build"
 if bash "$image_script" build >/dev/null 2>&1; then fail "the build command still exists"; fi
 
 # ── check-kind-node-image.sh ─────────────────────────────────────────────────

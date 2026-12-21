@@ -78,7 +78,10 @@ to another lane, and each `.github/workflows/bazel-*-ci.yml` workflow shows the
 command for its lane. "Common commands" in `bazel/AGENTS.md` lists the local
 equivalents, and "Running locally" in `bazel/systemtest/README.md` covers the
 Kind smoke. `lefthook install` adds the formatting, lint and Gazelle drift hooks
-in `lefthook.yaml`. The Cargo commands below suit quick local iteration.
+in `lefthook.yaml`. It replaces the installed pre-commit hook, so run
+`pre-commit install --install-hooks` again afterwards: pre-commit then runs the
+lefthook hook as well, and the Gitleaks scan stays on. The Cargo commands below
+suit quick local iteration.
 
 Tests that need Postgres or Redis start them in Docker, so run them with a
 reachable Docker daemon. `cargo nextest run` starts one shared Postgres and
