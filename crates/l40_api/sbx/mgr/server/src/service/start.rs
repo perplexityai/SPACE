@@ -1527,18 +1527,6 @@ impl SandboxManagerService {
         )
         .await?;
 
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
-        let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
-        let local_vmstate = local_snapshot_dir.join("vmstate");
-        if sandbox.current_local_artifact_id.is_none() && local_vmstate.exists() {
-            let local_artifact_id = LocalArtifactId::new();
-            let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
-            self.local_artifacts
-                .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
-                .map_err(|err| Status::internal(format!("db artifact adoption failed: {err}")))?;
-            sandbox = self.lookup_sandbox(&sandbox.id)?;
-        }
-
         if !remote_stage_completed && restored_snapshot.preparation.is_none() {
             let staging_lock = self.auto_lifecycle.staging_lock(&sandbox.id);
             let staging_guard = start_stage(
@@ -1609,6 +1597,29 @@ impl SandboxManagerService {
         // Do not check out a stale pin on a source-local or legacy start.
         // A prepared start instead owns the scope until it consumes it.
         if restored_snapshot.preparation.is_none() {
+            if !remote_stage_completed
+                && restored_snapshot.storage_uri.is_none()
+                && sandbox.current_local_artifact_id.is_none()
+            {
+                let sandbox_dir = self.cache_root().join(&sandbox.id);
+                let local_snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
+                if local_snapshot_dir.join("vmstate").exists() {
+                    super::runtime_upgrade::node_effects::refuse_superseded_checkpoint_with_node(
+                        &self.node_manager,
+                        &sandbox,
+                        &local_snapshot_dir,
+                    )
+                    .await?;
+                    let local_artifact_id = LocalArtifactId::new();
+                    let local_snapshot_path = local_snapshot_dir.to_string_lossy().into_owned();
+                    self.local_artifacts
+                        .adopt_suspended(&sandbox.id, local_artifact_id, &local_snapshot_path)
+                        .map_err(|err| {
+                            Status::internal(format!("db artifact adoption failed: {err}"))
+                        })?;
+                    sandbox = self.lookup_sandbox(&sandbox.id)?;
+                }
+            }
             self.require_published_checkpoint(&sandbox.id)?;
             if restored_snapshot.storage_uri.is_some() {
                 sandbox = self.lookup_sandbox(&sandbox.id)?;

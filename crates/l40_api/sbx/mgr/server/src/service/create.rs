@@ -789,13 +789,13 @@ impl SandboxManagerService {
             Self::node_sandbox_memory_policy(&mut node_client),
         )
         .await?;
-        let snapshot_dir = cache_root
-            .join(id)
-            .join("snapshot")
-            .to_string_lossy()
-            .into_owned();
-        let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let snapshot_dir_path = cache_root.join(id).join("snapshot");
+        let snapshot_dir = snapshot_dir_path.to_string_lossy().into_owned();
+        let snapshot_execution =
+            super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution(
+                &snapshot_dir_path,
+            )
+            .map_err(Status::failed_precondition)?;
         let captured_vcpu = snapshot_execution.cpu_budget();
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let captured_memory = snapshot_execution.guest_memory();
@@ -819,6 +819,19 @@ impl SandboxManagerService {
             ),
         )
         .await?;
+        if sandbox.execution_metadata.is_some() {
+            start_stage_timeout(
+                "restore.check_checkpoint_supersession",
+                START_NODE_METADATA_TIMEOUT,
+                id,
+                super::runtime_upgrade::node_effects::refuse_superseded_execution_with_client(
+                    &mut node_client,
+                    sandbox,
+                    &producer_execution,
+                ),
+            )
+            .await?;
+        }
         let snapshot_memory_mib = ensure_snapshot_memory_allowed(
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
             node_memory_policy.guest_memory_max_mib,
