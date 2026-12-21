@@ -740,14 +740,17 @@ async fn sweep_respects_limit_across_expired_and_ended_branches() -> TestResult 
         UserId::from_uuid(SEED_USER_ID),
     )
     .await?;
-    // Two expired rows + two revoked (non-expired) rows = 4 eligible rows.
+    // Two expired + revoked rows (eligible in both branches) with older
+    // updated_at, plus two revoked-only rows with newer updated_at.
+    // Excluding expired_candidates from ended_candidates ensures limit 3
+    // deletes 3 distinct rows rather than returning a short 2-row batch.
     let rows = [
-        ("proc_00000000-0000-7000-8000-000000000021", "open", true),
-        ("proc_00000000-0000-7000-8000-000000000022", "open", true),
-        ("proc_00000000-0000-7000-8000-000000000023", "revoked", false),
-        ("proc_00000000-0000-7000-8000-000000000024", "revoked", false),
+        ("proc_00000000-0000-7000-8000-000000000021", "revoked", true, 4_i64),
+        ("proc_00000000-0000-7000-8000-000000000022", "revoked", true, 3_i64),
+        ("proc_00000000-0000-7000-8000-000000000023", "revoked", false, 2_i64),
+        ("proc_00000000-0000-7000-8000-000000000024", "revoked", false, 1_i64),
     ];
-    for (session_id, state, expired) in rows {
+    for (session_id, state, expired, updated_hours_ago) in rows {
         sqlx::query(sql!(
             "INSERT INTO data_plane_sessions (
                  session_id, org_id, sandbox_id, kind, state, expires_at, updated_at,
@@ -755,23 +758,27 @@ async fn sweep_respects_limit_across_expired_and_ended_branches() -> TestResult 
              )
              SELECT $1, org_id, id, 'process', $2,
                     NOW() + CASE WHEN $3 THEN INTERVAL '-2 hours' ELSE INTERVAL '20 hours' END,
-                    NOW() - INTERVAL '2 hours',
+                    NOW() - ($4::BIGINT * INTERVAL '1 hour') - INTERVAL '1 hour',
                     $1
                FROM sandboxes
-              WHERE id = $4"
+              WHERE id = $5"
         ))
         .bind(session_id)
         .bind(state)
         .bind(expired)
+        .bind(updated_hours_ago)
         .bind(sandbox_id)
         .execute(pool)
         .await?;
     }
 
-    // Limit 3 takes both expired rows plus 1 ended row, leaving 1 ended row.
+    // Limit 3 takes both expired rows plus 1 non-expired revoked row, leaving 1 row.
     let first = delete_ended_sessions(pool, 3600, 3).await?;
     assert_eq!(first, 3);
-    assert_eq!(remaining_sessions(pool).await?.len(), 1);
+    assert_eq!(
+        remaining_sessions(pool).await?,
+        vec!["proc_00000000-0000-7000-8000-000000000024".to_owned()]
+    );
 
     // Second sweep drains the remaining ended row.
     let second = delete_ended_sessions(pool, 3600, 3).await?;

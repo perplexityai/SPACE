@@ -709,6 +709,7 @@ pub async fn delete_ended_sessions(
                             END
                         ) < NOW() - ($1::BIGINT * INTERVAL '1 second')
                     AND (backend_process_id IS NULL OR backend_process_id = session_id)
+                    AND session_id NOT IN (SELECT session_id FROM expired_candidates)
                   ORDER BY (
                             CASE
                                 WHEN state IN ('revoked', 'failed')
