@@ -296,3 +296,192 @@ fn an_incremental_stream_names_its_parent_s_received_uuid() {
     let other = stream_starting_with(3, &[(15, b"file")]);
     incremental_parent_uuid(&std::fs::File::open(other.path()).unwrap()).unwrap_err();
 }
+
+#[test]
+fn validating_command_filter_emits_exact_bytes_across_chunk_boundaries() {
+    for chunk_size in [1, 3, 7, 17, 64, STREAM.len()] {
+        let mut filter = ValidatingCommandFilter::new();
+        let mut emitted = Vec::new();
+        for chunk in STREAM.chunks(chunk_size) {
+            filter
+                .feed(chunk, |bytes| {
+                    emitted.extend_from_slice(bytes);
+                    Ok::<(), ()>(())
+                })
+                .expect("valid stream chunk");
+        }
+        filter.finish().expect("valid END");
+        assert_eq!(emitted, STREAM, "chunk_size={chunk_size}");
+        assert_eq!(filter.parent_uuid(), Some(None));
+    }
+}
+
+#[test]
+fn validating_command_filter_extracts_incremental_parent_uuid() {
+    let parent = uuid::Uuid::from_bytes([0x42; 16]);
+    let mut payload = Vec::new();
+    for (attr, value) in [
+        (15u16, b"subvol".as_slice()),
+        (CLONE_UUID_ATTR, parent.as_bytes().as_slice()),
+    ] {
+        payload.extend_from_slice(&attr.to_le_bytes());
+        payload.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+        payload.extend_from_slice(value);
+    }
+    let mut stream = MAGIC.to_vec();
+    stream.extend_from_slice(&1u32.to_le_bytes());
+    let mut cmd_hdr = [0u8; 10];
+    cmd_hdr[0..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    cmd_hdr[4..6].copy_from_slice(&SNAPSHOT_COMMAND.to_le_bytes());
+    let mut digest = CRC32C.digest();
+    digest.update(&cmd_hdr);
+    digest.update(&payload);
+    cmd_hdr[6..10].copy_from_slice(&digest.finalize().to_le_bytes());
+    stream.extend_from_slice(&cmd_hdr);
+    stream.extend_from_slice(&payload);
+    // Append valid END command.
+    let mut end_hdr = [0u8; 10];
+    end_hdr[4..6].copy_from_slice(&END_COMMAND.to_le_bytes());
+    let mut end_digest = CRC32C.digest();
+    end_digest.update(&end_hdr);
+    end_hdr[6..10].copy_from_slice(&end_digest.finalize().to_le_bytes());
+    stream.extend_from_slice(&end_hdr);
+
+    let mut filter = ValidatingCommandFilter::new();
+    let mut emitted = Vec::new();
+    filter
+        .feed(&stream, |bytes| {
+            emitted.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        })
+        .expect("valid incremental stream");
+    filter.finish().expect("valid END");
+    assert_eq!(emitted, stream);
+    assert_eq!(filter.parent_uuid(), Some(Some(parent)));
+}
+
+#[test]
+fn validating_command_filter_withholds_corrupt_or_disallowed_commands() {
+    // Flip a bit in the final END command's CRC: prior commands pass, END is NOT emitted.
+    let mut corrupt = STREAM.to_vec();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xff;
+    let mut filter = ValidatingCommandFilter::new();
+    let mut emitted = Vec::new();
+    let err = filter
+        .feed(&corrupt, |bytes| {
+            emitted.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        FilterError::Framing(StreamFilterError::Framing(FramingError::Crc { .. }))
+    ));
+    assert_eq!(emitted.len(), STREAM.len() - 10);
+
+    // Trailing data after END is rejected before emission.
+    let mut trailing = STREAM.to_vec();
+    trailing.push(0x00);
+    let mut filter = ValidatingCommandFilter::new();
+    let mut emitted = Vec::new();
+    let err = filter
+        .feed(&trailing, |bytes| {
+            emitted.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        FilterError::Framing(StreamFilterError::Framing(
+            FramingError::DataAfterEnd { .. }
+        ))
+    ));
+    assert!(matches!(
+        filter.finish().unwrap_err(),
+        StreamFilterError::Framing(FramingError::DataAfterEnd { .. })
+    ));
+    assert_eq!(emitted, STREAM);
+
+    // CRC-valid SNAPSHOT missing CLONE_UUID is rejected before recording parent or emitting.
+    let make_first_cmd_stream = |cmd: u16, attrs: &[(u16, &[u8])]| {
+        let mut payload = Vec::new();
+        for (attr, value) in attrs {
+            payload.extend_from_slice(&attr.to_le_bytes());
+            payload.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+            payload.extend_from_slice(value);
+        }
+        let mut stream = MAGIC.to_vec();
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        let mut cmd_hdr = [0u8; 10];
+        cmd_hdr[0..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        cmd_hdr[4..6].copy_from_slice(&cmd.to_le_bytes());
+        let mut digest = CRC32C.digest();
+        digest.update(&cmd_hdr);
+        digest.update(&payload);
+        cmd_hdr[6..10].copy_from_slice(&digest.finalize().to_le_bytes());
+        stream.extend_from_slice(&cmd_hdr);
+        stream.extend_from_slice(&payload);
+        stream
+    };
+
+    for bad_stream in [
+        make_first_cmd_stream(SNAPSHOT_COMMAND, &[(15u16, b"subvol")]),
+        make_first_cmd_stream(
+            SNAPSHOT_COMMAND,
+            &[(15u16, b"subvol"), (CLONE_UUID_ATTR, &[0x42u8; 15])],
+        ),
+        make_first_cmd_stream(END_COMMAND, &[]),
+    ] {
+        let mut filter = ValidatingCommandFilter::new();
+        let mut emitted = Vec::new();
+        let err = filter
+            .feed(&bad_stream, |bytes| {
+                emitted.extend_from_slice(bytes);
+                Ok::<(), ()>(())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FilterError::Framing(StreamFilterError::InvalidFirstCommand { .. })
+        ));
+        assert_eq!(filter.parent_uuid(), None);
+        assert_eq!(emitted, &bad_stream[..17]);
+        assert!(matches!(
+            filter.finish().unwrap_err(),
+            StreamFilterError::InvalidFirstCommand { .. }
+        ));
+    }
+
+    // Disallowed v2 opcode (23 = ENCODED_WRITE) is rejected before emission.
+    let mut bad_cmd = STREAM[..17].to_vec();
+    bad_cmd.extend_from_slice(&0u32.to_le_bytes());
+    bad_cmd.extend_from_slice(&23u16.to_le_bytes());
+    bad_cmd.extend_from_slice(&0u32.to_le_bytes());
+    let mut filter = ValidatingCommandFilter::new();
+    let mut emitted = Vec::new();
+    let err = filter
+        .feed(&bad_cmd, |bytes| {
+            emitted.extend_from_slice(bytes);
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        FilterError::Framing(StreamFilterError::Framing(FramingError::Command {
+            cmd: 23,
+            ..
+        }))
+    ));
+    assert_eq!(emitted, &STREAM[..17]);
+
+    // Truncated stream fails finish().
+    let mut filter = ValidatingCommandFilter::new();
+    filter
+        .feed(&STREAM[..STREAM.len() - 5], |_| Ok::<(), ()>(()))
+        .expect("partial feed");
+    assert!(matches!(
+        filter.finish().unwrap_err(),
+        StreamFilterError::Framing(FramingError::Truncated { .. })
+    ));
+}
