@@ -1773,6 +1773,18 @@ async fn kueue_409_metadata_only_update_preserves_elapsed_admission_timer() -> T
                     kube_status(StatusCode::CONFLICT, "PreconditionFailed")
                 } else {
                     deleted_h.store(true, Ordering::SeqCst);
+                    let deleted = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "43",
+                    );
+                    reply_writer.lock().unwrap().apply_watcher_event(
+                        &kube::runtime::watcher::Event::Delete(deleted.into()),
+                    );
+                    let _ = reply_events_tx.send(super::super::pod_reflector::PodEventSignal::Pod(
+                        pod_name.clone(),
+                    ));
                     kube_status(StatusCode::OK, "Success")
                 }
             }
