@@ -1162,7 +1162,7 @@ impl KubernetesSubstrate {
                 )
                 .await
                 .map_err(ActivationWakeFailure::into_error)?;
-            let binding = self
+            let (binding, _) = self
                 .poll_until_command_ready(
                     sandbox_id,
                     metric_identity,
@@ -1351,11 +1351,7 @@ impl KubernetesSubstrate {
                     {
                         UserRestoreJoin::Completed(_) => {
                             unstarted_live.disarm();
-                            return Ok(
-                                pplx_space_substrate::RestoreExecutionOutcome::from_completion(
-                                    ActivationCompletion::Joined,
-                                ),
-                            );
+                            return Ok(pplx_space_substrate::RestoreExecutionOutcome::JOINED);
                         }
                         UserRestoreJoin::Claimable => {
                             crate::metrics::sandbox::api::restore_claim_lap(
@@ -1374,11 +1370,7 @@ impl KubernetesSubstrate {
                         .is_some()
                     {
                         unstarted_live.disarm();
-                        return Ok(
-                            pplx_space_substrate::RestoreExecutionOutcome::from_completion(
-                                ActivationCompletion::Joined,
-                            ),
-                        );
+                        return Ok(pplx_space_substrate::RestoreExecutionOutcome::JOINED);
                     }
                     return Err(err);
                 }
@@ -2579,7 +2571,7 @@ impl KubernetesSubstrate {
             applied = wake_outcome.applied_shape();
             let binding = match target_state {
                 SandboxLifecycle::Started => self
-                    .poll_ready_with_shape(
+                    .poll_until_command_ready(
                         sandbox_id,
                         metric_identity,
                         timeout.min(remaining_ready_window(phase_deadline)),

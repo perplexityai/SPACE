@@ -1514,7 +1514,7 @@ impl SubstrateAdapter for Substrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         match &self.inner {
             Inner::Direct(substrate) => {
                 Box::pin(substrate.prepare_pooled_execution(

@@ -944,7 +944,7 @@ impl KubernetesSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         let sandbox_id = claim.sandbox_id;
         let pod_ip = PodIp::parse(&claim.pod_ip).map_err(ControllerError::from)?;
         let endpoint = Self::endpoint_for_pod_ip(pod_ip, self.k8s.sandbox_proxy_port)
@@ -1036,7 +1036,7 @@ impl KubernetesSubstrate {
                 require_pooled_adoption_node_id,
             )
             .map_err(ControllerError::from)?;
-            effective_shape = pplx_space_substrate::EffectiveSandboxShape::from_proto(
+            effective_shape = pplx_space_substrate::AppliedSandboxResources::from_proto(
                 response.into_inner().effective_shape,
             );
         } else {
@@ -1163,7 +1163,7 @@ impl KubernetesSubstrate {
                                     policy.requires_route_identity(),
                                 )
                                 .map_err(ControllerError::from)?;
-                                effective_shape = pplx_space_substrate::EffectiveSandboxShape::from_proto(response.into_inner().effective_shape);
+                                effective_shape = pplx_space_substrate::AppliedSandboxResources::from_proto(response.into_inner().effective_shape);
                                 break;
                             }
                             Err(error) => match classify_wake_rpc_error(&error) {

@@ -248,7 +248,7 @@ async fn a_lost_pod_ip_refresh_race_in_the_command_ready_poll_is_polled_through(
         .ok_or("the sandbox has no active execution")?;
     let route_identity = k8s_execution_route_identity(&execution)?;
 
-    let binding = fixture
+    let (binding, _) = fixture
         .substrate
         .poll_until_command_ready(
             fixture.sandbox_id,

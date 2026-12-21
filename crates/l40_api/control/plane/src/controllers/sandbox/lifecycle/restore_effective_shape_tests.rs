@@ -2,17 +2,16 @@ use super::*;
 
 #[test]
 fn restore_completed_details_carries_effective_shape_when_present() {
-    let with_shape =
-        restore_completed_event_details(Some(pplx_space_substrate::EffectiveSandboxShape {
-            vcpu: Some(4),
-            memory_mib: Some(3968),
-        }));
+    let with_shape = started_event_details(Some(pplx_space_substrate::AppliedSandboxResources {
+        vcpu: Some(4),
+        memory_mib: Some(3968),
+    }));
     assert_eq!(with_shape.to_state.as_deref(), Some("started"));
     assert_eq!(with_shape.placement.as_deref(), Some("on_node"));
     assert_eq!(with_shape.applied_vcpu.as_deref(), Some("4"));
     assert_eq!(with_shape.applied_memory_mib.as_deref(), Some("3968"));
 
-    let without_shape = restore_completed_event_details(None);
+    let without_shape = started_event_details(None);
     assert_eq!(without_shape.applied_vcpu, None);
     assert_eq!(without_shape.applied_memory_mib, None);
 }

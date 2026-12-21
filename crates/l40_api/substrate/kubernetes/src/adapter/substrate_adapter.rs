@@ -516,7 +516,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
                 emit_wake_completed(false);
             }
             let (binding, ready_shape) = self
-                .poll_ready_with_shape(
+                .poll_until_command_ready(
                     sandbox_id,
                     metric_identity,
                     options
@@ -1033,7 +1033,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         self.execute_prepare_pooled_execution(
             metric_identity,
             request,

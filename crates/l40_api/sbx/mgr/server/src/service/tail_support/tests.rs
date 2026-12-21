@@ -109,7 +109,7 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     let path = root.path().join(&id);
     std::fs::create_dir(&path).unwrap();
     let read = || {
-        recorded_effective_shape_in(
+        live_shape_in(
             root.path(),
             &id,
             Some(8),
@@ -132,7 +132,7 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     assert_eq!(resumed.memory_mib, Some(3968));
     assert_eq!(resumed.applied_memory_mib, Some(3968));
     assert_eq!(
-        recorded_effective_shape_in(root.path(), &id, None, None),
+        live_shape_in(root.path(), &id, None, None),
         effective_shape(None, None, Some(1), None)
     );
     std::fs::write(path.join("cpu.max"), "400000 100000").unwrap();
@@ -170,23 +170,20 @@ fn restored_metadata_records_the_captured_guest_for_later_lookups() {
     let vcpus = |count| Some(VcpuCount::try_from_u32(count).unwrap());
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(&id)).unwrap();
-    let recorded = |budget, captured| {
-        let json = super::super::create::restored_activation_metadata_json(
-            &row,
-            budget,
-            captured,
-            Some(4096),
-        )
-        .unwrap();
-        std::fs::write(root.path().join(&id).join("metadata.json"), &json).unwrap();
-        sandbox_artifact_metadata_in(root.path(), &id)
-            .unwrap()
-            .unwrap()
-    };
-
-    let metadata = recorded(vcpus(8), vcpus(2));
-    assert_eq!(metadata.effective_guest_vcpu(), vcpus(2));
-    assert_eq!(metadata.guest_memory.unwrap().as_mib_floor(), 4096);
+    let json = super::super::create::restored_activation_metadata_json(
+        &row,
+        vcpus(8),
+        vcpus(2),
+        Some(4096),
+    )
+    .unwrap();
+    std::fs::write(root.path().join(&id).join("metadata.json"), json).unwrap();
+    std::fs::write(root.path().join(&id).join("cpu.max"), "300000 100000").unwrap();
+    let shape = recorded_effective_shape_in(root.path(), root.path(), &id).unwrap();
+    assert_eq!(shape.vcpu, Some(2));
+    assert_eq!(shape.applied_vcpu, Some(3));
+    assert_eq!(shape.memory_mib, Some(4096));
+    assert_eq!(shape.applied_memory_mib, None);
 }
 
 #[test]

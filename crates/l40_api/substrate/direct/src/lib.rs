@@ -177,8 +177,8 @@ use pplx_space_sbx_mgr_client::auto_lifecycle::policy::{policy_from_proto, polic
 use pplx_space_substrate::ControllerError;
 use pplx_space_substrate::controller_error::db_contention_error;
 use pplx_space_substrate::{
-    ActivationOptions, BuilderClient, CreateBootMode, CreateExecutionOutcome,
-    CreateExecutionRequest, DbContext, EffectiveSandboxShape, ExecutionActivation,
+    ActivationOptions, AppliedSandboxResources, BuilderClient, CreateBootMode,
+    CreateExecutionOutcome, CreateExecutionRequest, DbContext, ExecutionActivation,
     ExecutionActivityKind, ExecutionBinding, NodeApiTarget, NodeInventoryEntry, OwnedNodeApiTarget,
     PooledExecutionClaim, PooledExecutionClaimAttempt, PooledExecutionClaimRequest,
     PooledExecutionPoolShape, RetireExecutionOutcome, RetireExecutionRequest, RuntimeClient,
@@ -308,7 +308,7 @@ struct DirectRestoreCandidate {
 struct DirectRestoreResult {
     endpoint: Endpoint,
     execution_generation: u64,
-    effective_shape: Option<EffectiveSandboxShape>,
+    effective_shape: Option<AppliedSandboxResources>,
 }
 
 impl DirectRestoreCandidate {
@@ -3340,7 +3340,7 @@ impl DirectSubstrate {
                         "direct restore succeeded"
                     );
                     let effective_shape =
-                        EffectiveSandboxShape::from_proto(response.into_inner().effective_shape);
+                        AppliedSandboxResources::from_proto(response.into_inner().effective_shape);
                     return Ok(DirectRestoreResult {
                         endpoint,
                         execution_generation: receipt_execution_generation(route_identity.as_ref()),
@@ -4423,7 +4423,7 @@ impl SubstrateAdapter for DirectSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<Option<EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<AppliedSandboxResources>, ControllerError> {
         let sandbox_id = claim.sandbox_id;
         let (node, _, mut client) = self
             .worker_client_for_sandbox(sandbox_id)
@@ -4448,7 +4448,7 @@ impl SubstrateAdapter for DirectSubstrate {
             .await
             .map_err(|err| ControllerError::internal(format!("node-api resume error: {err}")))?;
         let response = response.into_inner();
-        let effective_shape = EffectiveSandboxShape::from_proto(response.effective_shape);
+        let effective_shape = AppliedSandboxResources::from_proto(response.effective_shape);
         self.persist_route_identity_receipt(
             sandbox_id,
             node.id,
@@ -4640,7 +4640,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 initial_lifecycle: "started",
                 initial_placement: "on_node",
                 active_node_id: Some(node.id),
-                effective_shape: pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                effective_shape: pplx_space_substrate::AppliedSandboxResources::from_proto(
                     create_response.effective_shape,
                 ),
                 command_ready: true,
@@ -4728,7 +4728,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 initial_lifecycle: "started",
                 initial_placement: "on_node",
                 active_node_id: Some(node.id),
-                effective_shape: pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                effective_shape: pplx_space_substrate::AppliedSandboxResources::from_proto(
                     resume_response.effective_shape,
                 ),
                 command_ready: true,
@@ -4862,7 +4862,7 @@ impl SubstrateAdapter for DirectSubstrate {
             initial_lifecycle: "started",
             initial_placement: "on_node",
             active_node_id: Some(node.id),
-            effective_shape: pplx_space_substrate::EffectiveSandboxShape::from_proto(
+            effective_shape: pplx_space_substrate::AppliedSandboxResources::from_proto(
                 start_response.effective_shape,
             ),
             command_ready: true,
@@ -4993,7 +4993,7 @@ impl SubstrateAdapter for DirectSubstrate {
             runtime_endpoint: endpoint,
             execution_generation,
         })
-        .with_effective_shape(pplx_space_substrate::EffectiveSandboxShape::from_proto(
+        .with_effective_shape(pplx_space_substrate::AppliedSandboxResources::from_proto(
             response.get_ref().effective_shape,
         )))
     }
@@ -5277,7 +5277,7 @@ impl SubstrateAdapter for DirectSubstrate {
             runtime_endpoint: endpoint,
             execution_generation,
         })
-        .with_effective_shape(pplx_space_substrate::EffectiveSandboxShape::from_proto(
+        .with_effective_shape(pplx_space_substrate::AppliedSandboxResources::from_proto(
             response.effective_shape,
         )))
     }

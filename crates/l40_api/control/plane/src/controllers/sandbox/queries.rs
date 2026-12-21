@@ -730,7 +730,7 @@ struct KubernetesPoolAssignment {
 fn completed_create_details(
     details: SandboxEventDetails,
     source: Option<CreateShapeSource>,
-    applied: Option<pplx_space_substrate::EffectiveSandboxShape>,
+    applied: Option<pplx_space_substrate::AppliedSandboxResources>,
     runtime: &str,
     template: &str,
 ) -> SandboxEventDetails {
@@ -3172,7 +3172,7 @@ impl SandboxController {
         wait_until_ready: bool,
         reclaim_attempt: usize,
     ) -> Result<
-        (usize, Option<pplx_space_substrate::EffectiveSandboxShape>),
+        (usize, Option<pplx_space_substrate::AppliedSandboxResources>),
         PooledPrepareAttemptError,
     > {
         let mut in_place_attempt = 1;

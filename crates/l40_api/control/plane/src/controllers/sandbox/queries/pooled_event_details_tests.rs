@@ -128,7 +128,7 @@ fn applied_shape_is_independent_of_inherited_defaults_pool_claims_and_forks() {
         let old = completed(None);
         assert_eq!(old.applied_vcpu, None);
         assert_eq!(old.applied_memory_mib, None);
-        let applied = completed(Some(pplx_space_substrate::EffectiveSandboxShape {
+        let applied = completed(Some(pplx_space_substrate::AppliedSandboxResources {
             vcpu: Some(2),
             memory_mib: Some(3968),
         }));

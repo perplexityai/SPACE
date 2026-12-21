@@ -1750,7 +1750,7 @@ pub mod pooled_adoption {
         substrate: &KubernetesSubstrate,
         inputs: &PooledInputs,
         wait_until_ready: bool,
-    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         substrate
             .prepare_pooled_execution(
                 SandboxApiMetricIdentity::native("create"),

@@ -78,12 +78,20 @@ pub(super) fn same_receipt_execution(
 
 /// Read the VM controller, not the sidecar, launch reservation or snapshot topology.
 pub(super) fn recorded_effective_shape(sandbox_id: &str) -> Option<SandboxEffectiveShape> {
+    recorded_effective_shape_in(std::path::Path::new(CACHE_DIR), cgroup_parent(), sandbox_id)
+}
+
+fn recorded_effective_shape_in(
+    cache: &std::path::Path,
+    parent: &std::path::Path,
+    sandbox_id: &str,
+) -> Option<SandboxEffectiveShape> {
     // Legacy restores with no guest memory evidence use the host ceiling.
     // Metadata proves the limit was guest-derived, but its launch value may
     // have been superseded by a live update.
     // Without the launch policy, a larger ceiling could be scaled overhead
     // or a later resize. Only accept the unambiguous fixed-headroom match.
-    let metadata = sandbox_artifact_metadata_in(std::path::Path::new(CACHE_DIR), sandbox_id)
+    let metadata = sandbox_artifact_metadata_in(cache, sandbox_id)
         .ok()
         .flatten();
     let topology = metadata
@@ -97,7 +105,7 @@ pub(super) fn recorded_effective_shape(sandbox_id: &str) -> Option<SandboxEffect
             cgroup_mib: u64::from(guest_mib) + DEFAULT_SANDBOX_MEMORY_HEADROOM_MIB,
         })
     });
-    live_shape(sandbox_id, topology, allocation)
+    live_shape_in(parent, sandbox_id, topology, allocation)
 }
 
 pub(super) fn live_shape(
@@ -105,16 +113,19 @@ pub(super) fn live_shape(
     topology: Option<u32>,
     allocation: Option<MemoryAllocation>,
 ) -> Option<SandboxEffectiveShape> {
+    live_shape_in(cgroup_parent(), sandbox_id, topology, allocation)
+}
+
+fn cgroup_parent() -> &'static std::path::Path {
     let mounted = std::path::Path::new(crate::watchdog::SANDBOX_CGROUP_PARENT);
-    let parent = if mounted.is_dir() {
+    if mounted.is_dir() {
         mounted
     } else {
         std::path::Path::new(pplx_space_node_runtime_core::cgroup_paths::CGROUP_BASE)
-    };
-    recorded_effective_shape_in(parent, sandbox_id, topology, allocation)
+    }
 }
 
-pub(super) fn recorded_effective_shape_in(
+fn live_shape_in(
     parent: &std::path::Path,
     sandbox_id: &str,
     topology: Option<u32>,

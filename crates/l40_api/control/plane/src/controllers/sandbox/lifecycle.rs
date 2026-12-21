@@ -707,7 +707,7 @@ impl super::lifecycle_controller::LifecycleController {
         db: &Db,
         sandbox: &Sandbox,
         options: crate::controllers::substrate::ActivationOptions,
-    ) -> Result<Option<pplx_space_substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
         let id = sandbox.id;
         let mut client = self.reachable_runtime_client_or_unavailable(id).await?;
@@ -722,7 +722,7 @@ impl super::lifecycle_controller::LifecycleController {
         }
         let error = match client.resume_sandbox(request).await {
             Ok(response) => {
-                return Ok(pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                return Ok(pplx_space_substrate::AppliedSandboxResources::from_proto(
                     response.into_inner().effective_shape,
                 ));
             }
@@ -1694,12 +1694,7 @@ impl super::lifecycle_controller::LifecycleController {
                     // 'started'` on the row we just CAS'd.
                     self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
                         .await;
-                    let mut details = SandboxEventDetails::default()
-                        .with_to_state("started")
-                        .placement("on_node");
-                    if let Some(shape) = execution.effective_shape {
-                        details = details.applied_shape(shape.vcpu, shape.memory_mib);
-                    }
+                    let details = started_event_details(execution.effective_shape);
                     emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
                     Ok((None, body))
                 }
@@ -1761,7 +1756,7 @@ impl super::lifecycle_controller::LifecycleController {
                             return Err(ControllerError::from(err));
                         }
                     };
-                    if !restore_outcome.should_finalize_lifecycle() {
+                    if !restore_outcome.completion.should_finalize_lifecycle() {
                         completion_guard.defuse();
                         requested_kind = None;
                         return Ok(body);
@@ -1840,7 +1835,7 @@ impl super::lifecycle_controller::LifecycleController {
                         typed_id,
                         action.completed_event(),
                         action,
-                        restore_completed_event_details(restore_outcome.effective_shape),
+                        started_event_details(restore_outcome.effective_shape),
                     );
                     Ok((None, body))
                 }
@@ -2004,7 +1999,7 @@ impl super::lifecycle_controller::LifecycleController {
                                 .await
                                 .map(|resp| {
                                     effective_shape =
-                                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                                        pplx_space_substrate::AppliedSandboxResources::from_proto(
                                             resp.into_inner().effective_shape,
                                         );
                                     (Some(SandboxLifecycleStatus::Started), body)
@@ -2374,16 +2369,14 @@ pub mod user_admission {
 #[cfg(test)]
 mod tests;
 
-fn restore_completed_event_details(
-    effective_shape: Option<pplx_space_substrate::EffectiveSandboxShape>,
+fn started_event_details(
+    effective_shape: Option<pplx_space_substrate::AppliedSandboxResources>,
 ) -> SandboxEventDetails {
-    let mut details = SandboxEventDetails::default()
+    let shape = effective_shape.unwrap_or_default();
+    SandboxEventDetails::default()
         .with_to_state("started")
-        .placement("on_node");
-    if let Some(shape) = effective_shape {
-        details = details.applied_shape(shape.vcpu, shape.memory_mib);
-    }
-    details
+        .placement("on_node")
+        .applied_shape(shape.vcpu, shape.memory_mib)
 }
 
 #[cfg(test)]

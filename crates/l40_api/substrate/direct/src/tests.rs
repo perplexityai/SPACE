@@ -43,7 +43,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
         }
         .encode_to_vec();
         let receipt = ResumeResponse::decode(bytes.as_slice()).unwrap();
-        EffectiveSandboxShape::from_proto(receipt.effective_shape)
+        AppliedSandboxResources::from_proto(receipt.effective_shape)
     };
     assert_eq!(read(None), None);
     // Legacy ResumeResponse: 8 guest CPUs, 4096 MiB RAM and 10240 MiB disk.
@@ -52,7 +52,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
         ResumeResponse::decode(&[0x12, 10, 8, 8, 16, 0x80, 0x20, 24, 0x80, 0x50, 32, 1][..])
             .unwrap();
     assert_eq!(
-        EffectiveSandboxShape::from_proto(legacy.effective_shape),
+        AppliedSandboxResources::from_proto(legacy.effective_shape),
         None
     );
     let mut shape = SandboxEffectiveShape {
@@ -67,7 +67,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
     shape.applied_vcpu = Some(0);
     assert_eq!(
         read(Some(shape)),
-        Some(EffectiveSandboxShape {
+        Some(AppliedSandboxResources {
             vcpu: None,
             memory_mib: Some(8192)
         })
@@ -76,7 +76,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
     shape.applied_memory_mib = Some(0);
     assert_eq!(
         read(Some(shape)),
-        Some(EffectiveSandboxShape {
+        Some(AppliedSandboxResources {
             vcpu: Some(2),
             memory_mib: None
         })

@@ -118,6 +118,9 @@ context. Keep event names domain-level: prefer `pause_requested` or
   Each is verified independently. Missing values are unknown. Never use
   requested sizes or guest shape (`effective_vcpu`, `effective_memory_mib`)
   as a fallback.
+  When Kubernetes receives both Wake and readiness observations, it uses
+  the latest nonempty observation as a unit. A resize can intervene, so
+  missing dimensions are not backfilled from an earlier sample.
 - For runtime and guest readiness events, include boot type, runtime PID,
   guest CID/IP/gateway, network slot, readiness elapsed time, guest uptime,
   guest `spaced_version`, and timeout/error details when available. For

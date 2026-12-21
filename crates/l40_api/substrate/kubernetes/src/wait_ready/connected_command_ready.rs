@@ -18,7 +18,7 @@ pub(crate) enum CommandReadyPod<'a> {
 /// How [`KubernetesSubstrate::probe_connected_client_until_command_ready`]
 /// ended.
 pub(crate) enum ConnectedCommandReadiness {
-    Ready(Option<pplx_space_substrate::EffectiveSandboxShape>),
+    Ready(Option<pplx_space_substrate::AppliedSandboxResources>),
     /// The readiness deadline passed first.
     TimedOut(SwallowedCommandProbes),
 }
@@ -52,23 +52,10 @@ impl KubernetesSubstrate {
         // template tag when the create deadline fires. Ignored for non-create
         // operations.
         template: Option<&str>,
-    ) -> Result<ExecutionBinding, SubstrateError> {
-        self.poll_ready_with_shape(sandbox_id, metric_identity, ready_timeout, pod, template)
-            .await
-            .map(|(binding, _)| binding)
-    }
-
-    pub(crate) async fn poll_ready_with_shape(
-        &self,
-        sandbox_id: SandboxId,
-        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
-        ready_timeout: Duration,
-        pod: CommandReadyPod<'_>,
-        template: Option<&str>,
     ) -> Result<
         (
             ExecutionBinding,
-            Option<pplx_space_substrate::EffectiveSandboxShape>,
+            Option<pplx_space_substrate::AppliedSandboxResources>,
         ),
         SubstrateError,
     > {
@@ -228,7 +215,7 @@ impl KubernetesSubstrate {
                     ));
                     match timeout(probe_timeout, probe).await {
                         Ok(Ok(response)) => {
-                            let shape = pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                            let shape = pplx_space_substrate::AppliedSandboxResources::from_proto(
                                 response.into_inner().effective_shape,
                             );
                             record_api_wait_ready_latency(
@@ -387,7 +374,7 @@ impl KubernetesSubstrate {
     ) -> Result<
         (
             ExecutionBinding,
-            Option<pplx_space_substrate::EffectiveSandboxShape>,
+            Option<pplx_space_substrate::AppliedSandboxResources>,
         ),
         SubstrateError,
     > {
@@ -501,7 +488,7 @@ impl KubernetesSubstrate {
                         Some("placement"),
                     );
                     return Ok(ConnectedCommandReadiness::Ready(
-                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
+                        pplx_space_substrate::AppliedSandboxResources::from_proto(
                             response.into_inner().effective_shape,
                         ),
                     ));

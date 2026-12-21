@@ -208,7 +208,7 @@ impl KubernetesSubstrate {
                 // row, and with it the execution the owner is still starting.
                 let (binding, effective_shape) = if request.wait_until_ready {
                     match self
-                        .poll_ready_with_shape(
+                        .poll_until_command_ready(
                             sandbox_id,
                             request.metric_identity,
                             command_ready_bound(
@@ -550,7 +550,7 @@ impl KubernetesSubstrate {
             Ready(
                 Box<ExecutionBinding>,
                 Option<NodeId>,
-                Option<pplx_space_substrate::EffectiveSandboxShape>,
+                Option<pplx_space_substrate::AppliedSandboxResources>,
             ),
             KueueCleanupFinished(SubstrateError),
         }
@@ -783,7 +783,7 @@ impl KubernetesSubstrate {
                         // and converges on retry. So a guest that needs longer
                         // than this cap still heals; we don't hold the create
                         // call open for the full budget waiting on it.
-                        self.poll_ready_with_shape(
+                        self.poll_until_command_ready(
                             sandbox_id,
                             request.metric_identity,
                             command_ready_bound(

@@ -224,11 +224,7 @@ pub(super) struct RuntimeActivatedEvent<'a> {
     pub(super) vcpu: Option<u32>,
     /// The VM cgroup memory limit.
     pub(super) memory_mib: u32,
-    /// Guest topology can differ from the quota after a restore.
-    pub(super) guest_vcpu: Option<u32>,
-    /// The guest RAM the VM was given.
-    pub(super) guest_memory_mib: Option<u32>,
-    pub(super) applied: Option<SandboxEffectiveShape>,
+    pub(super) shape: Option<SandboxEffectiveShape>,
     pub(super) has_netns_path: bool,
     pub(super) execution: &'a pplx_space_execution_spec::ExecutionMetadata,
     pub(super) execution_generation: Option<i64>,
@@ -290,9 +286,10 @@ pub(super) fn emit_runtime_activated_event(event: RuntimeActivatedEvent<'_>) {
     if let Some(vcpu) = event.vcpu {
         details = details.vcpu(vcpu.to_string());
     }
-    details = details.effective_shape(event.guest_vcpu, event.guest_memory_mib);
-    if let Some(shape) = event.applied {
-        details = details.applied_shape(shape.applied_vcpu, shape.applied_memory_mib);
+    if let Some(shape) = event.shape {
+        details = details
+            .effective_shape(shape.vcpu, shape.memory_mib)
+            .applied_shape(shape.applied_vcpu, shape.applied_memory_mib);
     }
     if let Some(execution_generation) = event.execution_generation {
         details = details.execution_generation(execution_generation.to_string());

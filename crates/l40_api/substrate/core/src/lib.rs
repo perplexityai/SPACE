@@ -206,12 +206,12 @@ pub struct ActivationLeaseCompletion {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct EffectiveSandboxShape {
+pub struct AppliedSandboxResources {
     pub vcpu: Option<u32>,
     pub memory_mib: Option<u32>,
 }
 
-impl EffectiveSandboxShape {
+impl AppliedSandboxResources {
     pub fn from_proto(
         shape: Option<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>,
     ) -> Option<Self> {
@@ -225,27 +225,21 @@ impl EffectiveSandboxShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreExecutionOutcome {
     pub completion: ActivationCompletion,
-    pub effective_shape: Option<EffectiveSandboxShape>,
+    pub effective_shape: Option<AppliedSandboxResources>,
 }
 
 impl RestoreExecutionOutcome {
-    pub const fn owned(effective_shape: Option<EffectiveSandboxShape>) -> Self {
+    pub const fn owned(effective_shape: Option<AppliedSandboxResources>) -> Self {
         Self {
             completion: ActivationCompletion::Owned,
             effective_shape,
         }
     }
 
-    pub const fn from_completion(completion: ActivationCompletion) -> Self {
-        Self {
-            completion,
-            effective_shape: None,
-        }
-    }
-
-    pub fn should_finalize_lifecycle(self) -> bool {
-        self.completion.should_finalize_lifecycle()
-    }
+    pub const JOINED: Self = Self {
+        completion: ActivationCompletion::Joined,
+        effective_shape: None,
+    };
 }
 
 #[derive(Debug, Clone)]
@@ -253,7 +247,7 @@ pub struct ExecutionActivation {
     pub binding: ExecutionBinding,
     pub completion: ActivationCompletion,
     pub lease_completion: Option<ActivationLeaseCompletion>,
-    pub effective_shape: Option<EffectiveSandboxShape>,
+    pub effective_shape: Option<AppliedSandboxResources>,
 }
 
 impl ExecutionActivation {
@@ -275,7 +269,10 @@ impl ExecutionActivation {
         }
     }
 
-    pub fn with_effective_shape(mut self, effective_shape: Option<EffectiveSandboxShape>) -> Self {
+    pub fn with_effective_shape(
+        mut self,
+        effective_shape: Option<AppliedSandboxResources>,
+    ) -> Self {
         self.effective_shape = effective_shape;
         self
     }
@@ -553,7 +550,7 @@ pub struct CreateExecutionOutcome {
     pub initial_placement: &'static str,
     pub active_node_id: Option<NodeId>,
     /// Effective runtime shape reported by the node when known at create time.
-    pub effective_shape: Option<EffectiveSandboxShape>,
+    pub effective_shape: Option<AppliedSandboxResources>,
     /// Whether the runtime reached command-readiness before create returned.
     /// `false` on the slow-tail path where the readiness wait exhausted its
     /// ALB-aware budget: the pod is left running and the sandbox is reported
@@ -1839,7 +1836,7 @@ pub trait SubstrateAdapter: Send + Sync {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         timeout: Duration,
-    ) -> Result<Option<EffectiveSandboxShape>, ControllerError>;
+    ) -> Result<Option<AppliedSandboxResources>, ControllerError>;
 
     async fn list_pool_configs(&self) -> Result<Vec<ClusterPoolConfigResponse>, ControllerError> {
         Err(SubstrateError::Unsupported {

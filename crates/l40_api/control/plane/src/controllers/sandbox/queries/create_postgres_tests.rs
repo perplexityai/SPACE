@@ -1495,7 +1495,8 @@ impl SubstrateAdapter for RetryingPoolSubstrate {
         policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         _timeout: Duration,
-    ) -> Result<Option<crate::controllers::substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<crate::controllers::substrate::AppliedSandboxResources>, ControllerError>
+    {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         self.prepare_wait_until_ready
             .lock()
@@ -1792,7 +1793,8 @@ impl SubstrateAdapter for NodeRpcStubbedKubernetes {
         _policy: &AutoLifecyclePolicy,
         wait_until_ready: bool,
         _timeout: Duration,
-    ) -> Result<Option<crate::controllers::substrate::EffectiveSandboxShape>, ControllerError> {
+    ) -> Result<Option<crate::controllers::substrate::AppliedSandboxResources>, ControllerError>
+    {
         self.prepared
             .lock()
             .unwrap()

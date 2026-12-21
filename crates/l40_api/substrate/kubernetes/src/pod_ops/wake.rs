@@ -14,8 +14,8 @@ pub(crate) struct SelectedWakeOutcome {
 }
 
 impl SelectedWakeOutcome {
-    pub(crate) fn applied_shape(self) -> Option<pplx_space_substrate::EffectiveSandboxShape> {
-        pplx_space_substrate::EffectiveSandboxShape::from_proto(self.effective_shape)
+    pub(crate) fn applied_shape(self) -> Option<pplx_space_substrate::AppliedSandboxResources> {
+        pplx_space_substrate::AppliedSandboxResources::from_proto(self.effective_shape)
     }
 
     pub(crate) fn record(self, details: SandboxEventDetails) -> SandboxEventDetails {
