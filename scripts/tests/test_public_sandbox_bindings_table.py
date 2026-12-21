@@ -16,7 +16,7 @@ import psycopg
 from firewall_rules_postgres import MIGRATIONS_DIR, apply_migrations, fresh_database
 from psycopg import errors
 
-VERSION = 20261221042501
+VERSION = 20261221213419
 UP = MIGRATIONS_DIR / f"{VERSION}_public_sandbox_bindings.up.sql"
 DOWN = UP.with_name(UP.name.replace(".up.", ".down."))
 
