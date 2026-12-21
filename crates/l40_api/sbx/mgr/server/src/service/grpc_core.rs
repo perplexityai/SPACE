@@ -1087,11 +1087,15 @@ impl SandboxManagerService {
 
             // Admission owns the authoritative lifecycle row under the
             // per-sandbox cleanup lock. Monitoring is removed only after that
-            // claim succeeds, so a deferred delete leaves the sandbox intact.
-            self.watchdog.remove_sandbox(id).await;
-            self.snapshot_scheduler.remove_sandbox(id).await;
+            // claim succeeds (or, on unpersisted fallback, after the retention
+            // guard clears), so a refused delete leaves the sandbox intact.
+            let unpersisted = admission.is_unpersisted_for_sandbox(sandbox_id)?;
+            if !unpersisted {
+                self.watchdog.remove_sandbox(id).await;
+                self.snapshot_scheduler.remove_sandbox(id).await;
+            }
 
-            if admission.is_unpersisted_for_sandbox(sandbox_id)? {
+            if unpersisted {
                 let persistence_error = self
                     .run_cleanup_after_persistence_failure(
                         SynchronousCleanupRequest {

@@ -28,43 +28,29 @@ fn assert_state(conn: &Connection, id: &str, state: SandboxState, reason: Option
 fn assert_recovery_membership(conn: &Connection, id: &str, expected: bool) {
     let listed = list_requested_cleanup_recovery_candidate_ids(conn)
         .unwrap()
-        .into_iter()
+        .iter()
         .any(|s| s.to_string() == id);
     let paged = cleanup_recovery_page(conn, None, 128)
         .unwrap()
         .ids
         .iter()
         .any(|s| s == id);
-    assert_eq!(
-        (listed, paged),
-        (expected, expected),
-        "recovery membership for {id}"
-    );
+    assert_eq!((listed, paged), (expected, expected), "recovery {id}");
 }
 
 fn seed_blob_reason(conn: &Connection, id: &str) {
-    conn.execute(
-        "UPDATE sandboxes SET failure_reason = X'deadbeef' WHERE id = ?1",
-        params![id],
-    )
-    .unwrap();
+    let sql = "UPDATE sandboxes SET failure_reason = X'deadbeef' WHERE id = ?1";
+    conn.execute(sql, params![id]).unwrap();
 }
 
 fn col_str(conn: &Connection, id: &str, col: &str) -> String {
-    conn.query_row(
-        &format!("SELECT {col} FROM sandboxes WHERE id = ?1"),
-        params![id],
-        |r| r.get(0),
-    )
-    .unwrap()
+    let sql = format!("SELECT {col} FROM sandboxes WHERE id = ?1");
+    conn.query_row(&sql, params![id], |r| r.get(0)).unwrap()
 }
 
 fn seed_failure_reason(conn: &Connection, id: &str, reason: &str) {
-    conn.execute(
-        "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2",
-        params![reason, id],
-    )
-    .unwrap();
+    let sql = "UPDATE sandboxes SET failure_reason = ?1 WHERE id = ?2";
+    conn.execute(sql, params![reason, id]).unwrap();
 }
 
 fn insert_row(conn: &Connection, label: &str, state: SandboxState) -> String {
@@ -81,18 +67,14 @@ fn complete_row_intent(
     complete_row_intent_cleanup_for_job(conn, id, completion, None, None, None).unwrap()
 }
 
-fn assert_row_and_marker_preserved(conn: &Connection, id: &str, path_label: &str) {
+fn assert_row_and_marker_preserved(conn: &Connection, id: &str, label: &str) {
     let row = get_sandbox(conn, id)
         .unwrap()
-        .unwrap_or_else(|| panic!("{path_label}: deleted {id}"));
-    assert_ne!(
-        row.state.unowned(),
-        Some(SandboxState::Deleting),
-        "{path_label}: deleting"
-    );
+        .unwrap_or_else(|| panic!("{label}: deleted {id}"));
+    assert_ne!(row.state.unowned(), Some(SandboxState::Deleting), "{label}");
     assert!(
         suspend_evidence_requires_retention(row.failure_reason.as_deref()),
-        "{path_label}: lost retention marker ({:?})",
+        "{label}: lost retention marker ({:?})",
         row.failure_reason
     );
 }
@@ -140,73 +122,47 @@ fn request_creating_delete_episode(
 fn setup_quarantined_restore_row(
     conn: &Connection,
     label: &str,
-    failure_msg: &str,
+    msg: &str,
     live_node: Option<NodeId>,
 ) -> (SandboxId, String) {
-    let sandbox_id = SandboxId::new();
-    let id = sandbox_id.to_string();
+    let sid = SandboxId::new();
+    let id = sid.to_string();
     insert_test_sandbox(
         conn,
         TestSandboxInsert::new(&id, label, SandboxState::Restoring),
     );
     let art = LocalArtifactId::new();
     let snap = format!("/cache/{label}/snapshot");
-    insert_local_artifact(
-        conn,
-        &id,
-        art,
-        ArtifactKind::Full,
-        ArtifactOrigin::Suspend,
-        None,
-        &snap,
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE sandboxes SET current_local_artifact_id = ?1, current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend', space_api_route_execution_generation = 7
-          WHERE id = ?2",
-        params![art.to_string(), &id],
-    )
-    .unwrap();
+    let kind = ArtifactKind::Full;
+    let origin = ArtifactOrigin::Suspend;
+    insert_local_artifact(conn, &id, art, kind, origin, None, &snap).unwrap();
+    let sql = "UPDATE sandboxes SET current_local_artifact_id = ?1, current_local_artifact_kind = 'full', \
+               current_local_artifact_origin = 'suspend', space_api_route_execution_generation = 7 WHERE id = ?2";
+    conn.execute(sql, params![art.to_string(), &id]).unwrap();
     if let Some(node_id) = live_node {
         seed_live_runtime_ownership(conn, &id, node_id);
     }
-    assert!(
-        mark_restoring_quarantined(
-            conn,
-            &id,
-            SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed,
-            failure_msg,
-        )
-        .unwrap()
-    );
-    (sandbox_id, id)
+    let code = SandboxQuarantineReasonCode::RestoreFirecrackerLaunchFailed;
+    assert!(mark_restoring_quarantined(conn, &id, code, msg).unwrap());
+    (sid, id)
 }
 
 fn claim_single_recovery(conn: &Connection) -> ClaimedQuarantineRecoveryCandidate {
-    let [candidate] = scan_quarantine_recovery_candidates(conn)
+    let [c] = scan_quarantine_recovery_candidates(conn)
         .unwrap()
         .candidates
         .try_into()
         .unwrap();
-    claim_quarantine_recovery_candidate(conn, &candidate, PlanRejectionRunEffect::Leaves)
+    claim_quarantine_recovery_candidate(conn, &c, PlanRejectionRunEffect::Leaves)
         .unwrap()
         .unwrap()
 }
 
 fn seed_live_runtime_ownership(conn: &Connection, id: &str, node_id: NodeId) {
-    conn.execute(
-        "UPDATE sandboxes
-            SET pid = 4242, slot = 7,
-                vsock_uds_path = '/run/sbx/vsock.sock',
-                api_socket_path = '/run/sbx/api.sock',
-                space_api_route_generation = 11,
-                space_api_route_node_id = ?2,
-                space_api_route_execution_generation = 7
-          WHERE id = ?1",
-        params![id, node_id.to_string()],
-    )
-    .unwrap();
+    let sql = "UPDATE sandboxes SET pid = 4242, slot = 7, vsock_uds_path = '/run/sbx/vsock.sock', \
+               api_socket_path = '/run/sbx/api.sock', space_api_route_generation = 11, \
+               space_api_route_node_id = ?2, space_api_route_execution_generation = 7 WHERE id = ?1";
+    conn.execute(sql, params![id, node_id.to_string()]).unwrap();
 }
 
 fn request_activation_cleanup(
@@ -244,20 +200,31 @@ fn setup_orphan_publish_claimed(
     ClaimedQuarantineRecoveryCandidate,
     ExecutionGeneration,
 ) {
-    let id = setup_quarantine_recovery_episode(
-        conn,
-        SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
-    )
-    .to_string();
+    let code = SandboxQuarantineReasonCode::OrphanedSandboxRowMissing;
+    let id = setup_quarantine_recovery_episode(conn, code).to_string();
     let claimed = claim_single_recovery(conn);
-    conn.execute(
-        "UPDATE sandboxes SET state = 'restoring' WHERE id = ?1",
-        params![&id],
-    )
-    .unwrap();
+    let sql = "UPDATE sandboxes SET state = 'restoring' WHERE id = ?1";
+    conn.execute(sql, params![&id]).unwrap();
     let generation = ExecutionGeneration::new(9).unwrap();
     assert!(set_orphan_quarantine_recovery_generation(conn, &claimed, generation).unwrap());
     (id, claimed, generation)
+}
+
+fn publish_orphan_recovery(
+    conn: &Connection,
+    claimed: &ClaimedQuarantineRecoveryCandidate,
+    path: &str,
+    generation: ExecutionGeneration,
+) -> bool {
+    publish_orphan_quarantine_recovered_artifact(
+        conn,
+        claimed,
+        Some(LocalArtifactId::new()),
+        path,
+        generation,
+        SandboxCleanupEpisodeId::new(),
+    )
+    .unwrap()
 }
 
 fn adopt_recovery(
@@ -278,44 +245,32 @@ fn adopt_recovery(
     .unwrap()
 }
 
-fn assert_live_runtime_ownership_preserved(
-    conn: &Connection,
-    id: &str,
-    node_id: NodeId,
-    label: &str,
-) {
-    let row = get_sandbox(conn, id)
+fn assert_live_runtime_ownership_preserved(conn: &Connection, id: &str, node: NodeId, label: &str) {
+    let r = get_sandbox(conn, id)
         .unwrap()
-        .unwrap_or_else(|| panic!("{label}: row missing"));
-    let route = &row.space_api_route_identity;
-    assert_eq!(row.pid, Some(4242), "{label}");
-    assert_eq!(row.slot, Some(7), "{label}");
-    assert_eq!(
-        row.vsock_uds_path.as_deref(),
+        .unwrap_or_else(|| panic!("{label}: missing"));
+    let rt = &r.space_api_route_identity;
+    let got = (
+        r.pid,
+        r.slot,
+        r.vsock_uds_path.as_deref(),
+        r.api_socket_path.as_deref(),
+        rt.route_generation,
+        rt.current_node_id,
+        rt.execution_generation,
+        r.failure_reason.as_deref(),
+    );
+    let want = (
+        Some(4242),
+        Some(7),
         Some("/run/sbx/vsock.sock"),
-        "{label}"
-    );
-    assert_eq!(
-        row.api_socket_path.as_deref(),
         Some("/run/sbx/api.sock"),
-        "{label}"
-    );
-    assert_eq!(
-        route.route_generation,
         Some(RouteGeneration::new(11).unwrap()),
-        "{label}"
-    );
-    assert_eq!(route.current_node_id, Some(node_id), "{label}");
-    assert_eq!(
-        route.execution_generation,
+        Some(node),
         Some(ExecutionGeneration::new(7).unwrap()),
-        "{label}"
-    );
-    assert_eq!(
-        row.failure_reason.as_deref(),
         Some(SEEDED_MARKER),
-        "{label}"
     );
+    assert_eq!(got, want, "{label}");
 }
 
 #[test]
@@ -395,19 +350,11 @@ fn seeded_marker_excludes_rows_from_eviction_scans() {
     let insert_aged = |label: &str, with_art: bool, reason: Option<&str>| {
         let id = insert_row(&conn, label, SandboxState::Suspended);
         if with_art {
-            adopt_suspended_local_artifact(
-                &conn,
-                &id,
-                LocalArtifactId::new(),
-                &format!("/cache/{label}/snapshot"),
-            )
-            .unwrap();
+            let p = format!("/cache/{label}/snapshot");
+            adopt_suspended_local_artifact(&conn, &id, LocalArtifactId::new(), &p).unwrap();
         }
-        conn.execute(
-            "UPDATE sandboxes SET updated_at = '100', failure_reason = ?1 WHERE id = ?2",
-            params![reason, &id],
-        )
-        .unwrap();
+        let sql = "UPDATE sandboxes SET updated_at = '100', failure_reason = ?1 WHERE id = ?2";
+        conn.execute(sql, params![reason, &id]).unwrap();
         id
     };
 
@@ -537,11 +484,8 @@ fn seeded_marker_blocks_non_deleting_drop_filesystem_work_and_projection_fails_c
     assert!(!cleanup_jobs::current(&conn, &stale).unwrap());
 
     let proj = insert_row(&conn, "prj", SandboxState::Stopped);
-    conn.execute(
-        "UPDATE sandboxes SET process_env_json = '{bad' WHERE id = ?1",
-        params![&proj],
-    )
-    .unwrap();
+    let bad_env = "UPDATE sandboxes SET process_env_json = '{bad' WHERE id = ?1";
+    conn.execute(bad_env, params![&proj]).unwrap();
     let view = read::sandbox_view(&conn, &proj);
     assert_eq!(
         view.status_and_failure_reason().unwrap(),
@@ -550,11 +494,8 @@ fn seeded_marker_blocks_non_deleting_drop_filesystem_work_and_projection_fails_c
     seed_blob_reason(&conn, &proj);
     view.status_and_failure_reason().unwrap_err();
     seed_historical_lifecycle_rows(&conn, |tx| {
-        tx.execute(
-            "UPDATE sandboxes SET state = 'bad', failure_reason = NULL WHERE id = ?1",
-            params![&proj],
-        )
-        .unwrap();
+        let sql = "UPDATE sandboxes SET state = 'bad', failure_reason = NULL WHERE id = ?1";
+        tx.execute(sql, params![&proj]).unwrap();
     });
     view.status_and_failure_reason().unwrap_err();
 }
@@ -640,17 +581,12 @@ fn seeded_marker_blocks_quarantine_recovery_scan_claim_adopt_and_orphan_publish(
     let conn = test_conn();
     let (id, claimed, generation) = setup_orphan_publish_claimed(&conn);
     seed_failure_reason(&conn, &id, SEEDED_MARKER);
-    assert!(
-        !publish_orphan_quarantine_recovered_artifact(
-            &conn,
-            &claimed,
-            Some(LocalArtifactId::new()),
-            "/cache/orp/snapshot",
-            generation,
-            SandboxCleanupEpisodeId::new(),
-        )
-        .unwrap()
-    );
+    assert!(!publish_orphan_recovery(
+        &conn,
+        &claimed,
+        "/cache/orp/snapshot",
+        generation
+    ));
     assert_row_and_marker_preserved(&conn, &id, "orphan quarantine recovery publish");
 }
 
@@ -697,37 +633,34 @@ fn seeded_marker_blocks_pause_failed_watchdog_and_preserves_restage() {
 
 #[test]
 fn binary_rollback_pre_3440_reader_vs_current_reader() {
-    let pre_3440_erase_safety = |state: SandboxState, failure_reason: Option<&str>| {
+    let pre_3440_erase_safety = |state: SandboxState, reason: Option<&str>| {
         if matches!(state, SandboxState::Quarantined | SandboxState::Failed)
-            && legacy_suspend_evidence_requires_retention(failure_reason)
+            && legacy_suspend_evidence_requires_retention(reason)
         {
             SandboxEraseSafety::RetainedFilesystemOnlyCopy
         } else {
             SandboxEraseSafety::Safe
         }
     };
-
     let conn = test_conn();
     let id = insert_row(&conn, "rbk", SandboxState::Quarantined);
     seed_failure_reason(&conn, &id, SEEDED_MARKER);
     let row = get_sandbox(&conn, &id).unwrap().unwrap();
-
     assert_eq!(
         row.erase_safety(),
         SandboxEraseSafety::RetainedFilesystemOnlyCopy
     );
+    let evicted = claim_quarantined_sandbox_for_eviction(&conn, &id, &row.updated_at).unwrap();
     assert_eq!(
-        claim_quarantined_sandbox_for_eviction(&conn, &id, &row.updated_at).unwrap(),
+        evicted,
         QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy
     );
     // Pre-#3440 binary classifies the same quarantined B1 row as `Safe`, which
     // would permit quarantined eviction and ordinary Delete; stale-inventory
     // cleanup already defers Quarantined rows by state, while marked Suspended
     // or Stopped rows rely on this PR's marker guard.
-    assert_eq!(
-        pre_3440_erase_safety(SandboxState::Quarantined, row.failure_reason.as_deref()),
-        SandboxEraseSafety::Safe
-    );
+    let pre = pre_3440_erase_safety(SandboxState::Quarantined, row.failure_reason.as_deref());
+    assert_eq!(pre, SandboxEraseSafety::Safe);
 }
 
 #[test]
@@ -744,17 +677,12 @@ fn unmarked_rows_delete_settle_adopt_and_publish_normally() {
     // 2. Orphan quarantine recovery publish on unmarked row.
     let conn = test_conn();
     let (id, claimed, generation) = setup_orphan_publish_claimed(&conn);
-    assert!(
-        publish_orphan_quarantine_recovered_artifact(
-            &conn,
-            &claimed,
-            Some(LocalArtifactId::new()),
-            "/cache/uor/snapshot",
-            generation,
-            SandboxCleanupEpisodeId::new(),
-        )
-        .unwrap()
-    );
+    assert!(publish_orphan_recovery(
+        &conn,
+        &claimed,
+        "/cache/uor/snapshot",
+        generation
+    ));
     assert_state(&conn, &id, SandboxState::Suspended, None);
 
     // 3-9. Watchdog, inventory, row-intent, episodes, settle, and rollback restage.

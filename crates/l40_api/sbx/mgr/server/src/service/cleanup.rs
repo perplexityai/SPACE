@@ -3039,14 +3039,16 @@ impl SandboxManagerService {
                     Status::unavailable("cleanup ownership cannot be decoded; retain resources")
                 })?;
             if !request.keep_filesystem || request.completion.deletes_row() {
-                let row = crate::db::read::sandbox(&db, sandbox_id).map_err(|error| {
-                    Status::unavailable(format!(
-                        "inspect sandbox before unpersisted destructive cleanup: {error}"
-                    ))
-                })?;
-                if let Some(row) = row {
+                let row = crate::db::read::sandbox_view(&db, sandbox_id)
+                    .status_and_failure_reason()
+                    .map_err(|error| {
+                        Status::unavailable(format!(
+                            "inspect sandbox before unpersisted destructive cleanup: {error}"
+                        ))
+                    })?;
+                if let Some((_, reason)) = row {
                     if pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
-                        row.failure_reason.as_deref(),
+                        reason.as_deref(),
                     ) {
                         return Err(Status::failed_precondition(format!(
                             "sandbox {sandbox_id} carries retained filesystem evidence; refuse unpersisted destructive cleanup"
@@ -3064,6 +3066,8 @@ impl SandboxManagerService {
             parsed_sandbox_id,
             admission.expected_execution_generation(parsed_sandbox_id)?,
         )?;
+        self.watchdog.remove_sandbox(sandbox_id).await;
+        self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
         if row_missing {
             // A late legacy Delete can arrive after durable deletion removed
             // the row: not authority to send an unfenced node cleanup or
