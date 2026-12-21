@@ -2,16 +2,31 @@
 # Check the Bazel launcher's complete name/tag contract without Docker or GHCR.
 set -euo pipefail
 unset GHCR_TOKEN SPACE_MIRRORED_IMAGES SPACE_KIND_NODE_IMAGE_REPOSITORY
-if [[ -n "${TEST_SRCDIR:-}" ]]; then
-    cd "$TEST_SRCDIR/$TEST_WORKSPACE"
-    launcher=ci/scripts/infra_images
+if (( $# )); then
+    # --- begin runfiles.bash initialization v3 ---
+    set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
+    # shellcheck disable=SC1090
+    source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \
+      source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \
+      source "$0.runfiles/$f" 2>/dev/null || \
+      source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+      source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \
+      { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
+    # --- end runfiles.bash initialization v3 ---
+    launcher="$(rlocation "$1")"
+    list="$(rlocation "$2")"
+    shift 2
+    node="$(rlocation "$1")"
 else
-    cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-    launcher=ci/scripts/infra-images.sh
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    launcher="$root/ci/scripts/infra-images.sh"
+    list="$root/ci/mirrored-images.txt"
+    node="$root/infra/space/kind/scripts/kind-node-image.sh"
 fi
-node=infra/space/kind/scripts/kind-node-image.sh
 inputs="$(bash "$node" inputs)"
 tag="$({
+    # The hash includes workspace-relative filenames.
+    cd "$(dirname "$node")/../../../.."
     while IFS= read -r path; do sha256sum "$path"; done <<<"$inputs"
     echo 'format: zstd'
 } | sha256sum | cut -c1-16)"
@@ -29,7 +44,7 @@ while read -r name digest destination _; do
         use="$repository:pin-$pin"
     fi
     expected+=$'\n'"$destination $use"
-done <ci/mirrored-images.txt
+done <"$list"
 
-actual="$("$launcher" refs)"
+actual="$("$launcher" "$@" refs)"
 diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")

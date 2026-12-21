@@ -8,8 +8,8 @@
 # again. A pass is recorded as a marker image in GHCR: one small file naming
 # the commit that passed, with that commit in its labels. Its tag is the first
 # 16 characters of the SHA-256 over the directory's files (each hashed with its
-# path and executable bit) and a format salt, as ci/scripts/ci-image.sh tags the
-# CI image. A run that finds the marker skips the ~30-minute rebuild and every
+# path and executable bit) and a format salt. A run that finds the marker
+# skips the ~30-minute rebuild and every
 # download it needs.
 #
 #   hash     print the input hash
