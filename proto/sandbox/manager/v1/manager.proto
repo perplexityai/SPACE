@@ -2408,7 +2408,8 @@ message SandboxEffectiveShape {
   // A prior shape used this varint for disk MiB. Nonzero sizes decode as true.
   reserved 3;
   reserved "disk_mib";
-  // Certifies only applied_vcpu and memory_mib, never the guest topology.
+  // Certifies only the applied fields, never the guest shape in fields 1 and 2.
   bool applied_limits = 4;
   optional uint32 applied_vcpu = 5; // Live CPU quota, not the launch reservation
+  optional uint32 applied_memory_mib = 6; // Verified guest allocation excluding host headroom
 }

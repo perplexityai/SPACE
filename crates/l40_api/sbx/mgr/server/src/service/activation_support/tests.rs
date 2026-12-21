@@ -1247,6 +1247,16 @@ async fn readiness_receipt_fences_only_the_started_row_and_skips_busy_executions
     );
     let (_, busy) = lookup().await.unwrap();
     assert!(busy.is_none());
+    let label = pplx_space_sandbox_model::ids::sandbox_label(&id).unwrap();
+    let (resolved, prefix_guard) = service
+        .lookup_started_sandbox_after_start(&label, tokio::time::Instant::now())
+        .await
+        .unwrap();
+    assert_eq!(resolved.id, id);
+    assert!(
+        prefix_guard.is_none(),
+        "a prefix lock cannot protect the resolved VM"
+    );
     drop(guard);
     assert!(
         service

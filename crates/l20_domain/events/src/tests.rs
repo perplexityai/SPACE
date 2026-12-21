@@ -448,8 +448,9 @@ fn only_observed_dimensions_mark_lifecycle_events_as_applied() {
         let fields = emitted_fields(
             SandboxEventType::CreateCompleted,
             SandboxEventDetails::default()
-                .vcpu("8")
-                .effective_shape(cpu, memory),
+                .vcpu("4")
+                .effective_shape(Some(8), Some(512))
+                .applied_shape(cpu, memory),
         );
         let value = |name: &str| {
             fields
@@ -461,8 +462,10 @@ fn only_observed_dimensions_mark_lifecycle_events_as_applied() {
             value("applied_limits"),
             (cpu.is_some() || memory.is_some()).then_some("true")
         );
-        assert_eq!(value("effective_vcpu"), cpu.map(|_| "\"2\""));
-        assert_eq!(value("effective_memory_mib"), memory.map(|_| "\"512\""));
+        assert_eq!(value("effective_vcpu"), Some("\"8\""));
+        assert_eq!(value("effective_memory_mib"), Some("\"512\""));
+        assert_eq!(value("applied_vcpu"), cpu.map(|_| "\"2\""));
+        assert_eq!(value("applied_memory_mib"), memory.map(|_| "\"512\""));
     }
 }
 

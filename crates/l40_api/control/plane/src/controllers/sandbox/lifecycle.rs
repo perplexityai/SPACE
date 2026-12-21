@@ -1698,7 +1698,7 @@ impl super::lifecycle_controller::LifecycleController {
                         .with_to_state("started")
                         .placement("on_node");
                     if let Some(shape) = execution.effective_shape {
-                        details = details.effective_shape(shape.vcpu, shape.memory_mib);
+                        details = details.applied_shape(shape.vcpu, shape.memory_mib);
                     }
                     emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
                     Ok((None, body))
@@ -2076,7 +2076,7 @@ impl super::lifecycle_controller::LifecycleController {
                 }
                 let mut details = SandboxEventDetails::default().with_to_state(status.as_str());
                 if let Some(shape) = effective_shape {
-                    details = details.effective_shape(shape.vcpu, shape.memory_mib);
+                    details = details.applied_shape(shape.vcpu, shape.memory_mib);
                 }
                 emit_api_sandbox_event(typed_id, action.completed_event(), action, details);
             }
@@ -2381,7 +2381,7 @@ fn restore_completed_event_details(
         .with_to_state("started")
         .placement("on_node");
     if let Some(shape) = effective_shape {
-        details = details.effective_shape(shape.vcpu, shape.memory_mib);
+        details = details.applied_shape(shape.vcpu, shape.memory_mib);
     }
     details
 }

@@ -57,11 +57,14 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
     let mut shape = SandboxEffectiveShape {
         vcpu: Some(8),
         applied_vcpu: None,
+        applied_memory_mib: None,
         memory_mib: Some(8192),
         applied_limits: false,
     };
     assert_eq!(read(Some(shape)), None);
     shape.applied_limits = true;
+    assert_eq!(read(Some(shape)), None);
+    shape.applied_memory_mib = Some(8192);
     assert_eq!(read(Some(shape)).unwrap().vcpu, None);
     shape.applied_vcpu = Some(0);
     assert_eq!(
@@ -72,7 +75,7 @@ fn direct_applied_shape_rejects_legacy_topology_and_preserves_partial_observatio
         })
     );
     shape.applied_vcpu = Some(2);
-    shape.memory_mib = None;
+    shape.applied_memory_mib = None;
     assert_eq!(
         read(Some(shape)),
         Some(EffectiveSandboxShape {

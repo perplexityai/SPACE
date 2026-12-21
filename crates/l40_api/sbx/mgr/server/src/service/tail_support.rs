@@ -67,7 +67,8 @@ pub(super) fn same_receipt_execution(
     before: &crate::db::SandboxRow,
     after: &crate::db::SandboxRow,
 ) -> bool {
-    before.node_execution_id.is_some()
+    before.id == after.id
+        && before.node_execution_id.is_some()
         && before.node_execution_id == after.node_execution_id
         && before.pid.is_some()
         && before.pid == after.pid
@@ -122,21 +123,29 @@ pub(super) fn recorded_effective_shape_in(
     let path =
         pplx_space_node_runtime_core::cgroup_paths::jailer_cgroup_path_in(parent, sandbox_id);
     let live = pplx_space_node_runtime_core::cgroup::applied_resources(&path, allocation);
-    effective_shape(topology, live.vcpu, live.memory_mib)
+    effective_shape(
+        topology,
+        allocation.map(|a| a.guest_mib),
+        live.vcpu,
+        live.memory_mib,
+    )
 }
 
 pub(super) fn effective_shape(
     vcpu: Option<u32>,
-    applied_vcpu: Option<u32>,
     memory_mib: Option<u32>,
+    applied_vcpu: Option<u32>,
+    applied_memory_mib: Option<u32>,
 ) -> Option<SandboxEffectiveShape> {
     let vcpu = vcpu.filter(|count| *count > 0);
     let applied_vcpu = applied_vcpu.filter(|count| *count > 0);
     let memory_mib = memory_mib.filter(|mib| *mib > 0);
-    let applied_limits = applied_vcpu.is_some() || memory_mib.is_some();
-    (vcpu.is_some() || applied_limits).then_some(SandboxEffectiveShape {
+    let applied_memory_mib = applied_memory_mib.filter(|mib| *mib > 0);
+    let applied_limits = applied_vcpu.is_some() || applied_memory_mib.is_some();
+    (vcpu.is_some() || memory_mib.is_some() || applied_limits).then_some(SandboxEffectiveShape {
         vcpu,
         applied_vcpu,
+        applied_memory_mib,
         memory_mib,
         applied_limits,
     })

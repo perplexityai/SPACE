@@ -735,7 +735,7 @@ fn completed_create_details(
     template: &str,
 ) -> SandboxEventDetails {
     let shape = applied.unwrap_or_default();
-    let details = details.effective_shape(shape.vcpu, shape.memory_mib);
+    let details = details.applied_shape(shape.vcpu, shape.memory_mib);
     let Some(source) = source else {
         return details;
     };

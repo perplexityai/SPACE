@@ -540,7 +540,7 @@ impl SubstrateAdapter for KubernetesSubstrate {
             Ok((
                 binding,
                 owned_attempt,
-                ready_shape.or(wake_outcome.effective_shape),
+                ready_shape.or(wake_outcome.applied_shape()),
             ))
         };
         let result = match tokio::time::timeout(wait_budget, wait).await {

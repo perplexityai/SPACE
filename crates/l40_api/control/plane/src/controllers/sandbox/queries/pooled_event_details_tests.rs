@@ -126,14 +126,14 @@ fn applied_shape_is_independent_of_inherited_defaults_pool_claims_and_forks() {
             )
         };
         let old = completed(None);
-        assert_eq!(old.effective_vcpu, None);
-        assert_eq!(old.effective_memory_mib, None);
+        assert_eq!(old.applied_vcpu, None);
+        assert_eq!(old.applied_memory_mib, None);
         let applied = completed(Some(pplx_space_substrate::EffectiveSandboxShape {
             vcpu: Some(2),
             memory_mib: Some(3968),
         }));
-        assert_eq!(applied.effective_vcpu.as_deref(), Some("2"));
-        assert_eq!(applied.effective_memory_mib.as_deref(), Some("3968"));
+        assert_eq!(applied.applied_vcpu.as_deref(), Some("2"));
+        assert_eq!(applied.applied_memory_mib.as_deref(), Some("3968"));
         assert_eq!(applied.shape_source.as_deref(), source.map(|s| s.as_str()));
     }
 }

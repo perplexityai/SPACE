@@ -122,6 +122,8 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     let legacy = read().unwrap();
     assert_eq!(legacy.vcpu, Some(8));
     assert_eq!(legacy.applied_vcpu, None);
+    assert_eq!(legacy.memory_mib, Some(3968));
+    assert_eq!(legacy.applied_memory_mib, None);
     assert!(!legacy.applied_limits);
     std::fs::write(path.join("memory.max"), (4096_u64 << 20).to_string()).unwrap();
     std::fs::write(path.join("cpu.max"), "100000 100000\n").unwrap();
@@ -129,20 +131,30 @@ fn resume_keeps_live_quota_and_restore_reads_the_replacement() {
     assert_eq!(resumed.vcpu, Some(8));
     assert_eq!(resumed.applied_vcpu, Some(1));
     assert_eq!(resumed.memory_mib, Some(3968));
+    assert_eq!(resumed.applied_memory_mib, Some(3968));
     assert!(resumed.applied_limits);
     assert_eq!(
         recorded_effective_shape_in(root.path(), &id, None, None),
-        effective_shape(None, Some(1), None)
+        effective_shape(None, None, Some(1), None)
     );
     std::fs::write(path.join("cpu.max"), "400000 100000").unwrap();
-    assert_eq!(read(), effective_shape(Some(8), Some(4), Some(3968)));
+    assert_eq!(
+        read(),
+        effective_shape(Some(8), Some(3968), Some(4), Some(3968))
+    );
     std::fs::write(path.join("cpu.max"), "max 100000").unwrap();
-    assert_eq!(read(), effective_shape(Some(8), None, Some(3968)));
+    assert_eq!(
+        read(),
+        effective_shape(Some(8), Some(3968), None, Some(3968))
+    );
     std::fs::write(path.join("cpu.max"), "200000 100000").unwrap();
     std::fs::write(path.join("memory.max"), (2048_u64 << 20).to_string()).unwrap();
-    assert_eq!(read(), effective_shape(Some(8), Some(2), None));
+    let changed = read().unwrap();
+    assert_eq!(changed.memory_mib, Some(3968));
+    assert_eq!(changed.applied_memory_mib, None);
+    assert_eq!(changed.applied_vcpu, Some(2));
     std::fs::remove_file(path.join("memory.max")).unwrap();
-    assert_eq!(read(), effective_shape(Some(8), Some(2), None));
+    assert_eq!(read(), Some(changed));
 }
 
 /// Later lookups read the shape back from `metadata.json`, so a restore under

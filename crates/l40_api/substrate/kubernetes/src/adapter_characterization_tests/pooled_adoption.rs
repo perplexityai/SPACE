@@ -40,6 +40,7 @@ async fn started_pool_claim_uses_applied_receipt_from_readiness_when_wake_has_no
         effective_shape: Some(sbx::SandboxEffectiveShape {
             vcpu: Some(8),
             applied_vcpu: Some(2),
+            applied_memory_mib: None,
             memory_mib: None,
             applied_limits: true,
         }),
@@ -78,6 +79,7 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
     response.effective_shape = Some(sbx::SandboxEffectiveShape {
         vcpu: Some(8),
         applied_vcpu: Some(1),
+        applied_memory_mib: Some(3968),
         memory_mib: Some(3968),
         applied_limits: true,
     });

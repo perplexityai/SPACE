@@ -890,11 +890,11 @@ impl SandboxManagerService {
             )
         };
 
-        let guard = completed.as_ref().and_then(|_| {
+        let guard = completed.as_ref().and_then(|row| {
             self.write_gate
-                .try_lock_for_read(&sandbox_id, super::write_gate::Reader::ActivationReceipt)
+                .try_lock_for_read(&row.id, super::write_gate::Reader::ActivationReceipt)
         });
-        let sandbox = self.lookup_sandbox(&sandbox_id)?;
+        let sandbox = self.lookup_sandbox(completed.as_ref().map_or(&sandbox_id, |row| &row.id))?;
         let effective_shape = guard.and_then(|_guard| {
             let completed = completed.as_ref()?;
             if !same_receipt_execution(completed, &sandbox) {

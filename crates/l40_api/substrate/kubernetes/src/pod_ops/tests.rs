@@ -20,6 +20,33 @@ use pplx_space_sandbox_pod::{SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID
 use super::*;
 
 #[test]
+fn wake_receipt_keeps_legacy_guest_shape_separate_from_applied_limits() {
+    for (verified, memory_verified) in [(false, false), (true, false), (true, true)] {
+        let outcome = wake::SelectedWakeOutcome {
+            dispatch: WakeDispatchStatus::MayHaveLanded,
+            landed: true,
+            pod_ip: None,
+            effective_shape: Some(pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape {
+                vcpu: Some(8),
+                memory_mib: Some(4096),
+                applied_vcpu: verified.then_some(2),
+                applied_memory_mib: memory_verified.then_some(4096),
+                applied_limits: verified,
+            }),
+        };
+        let event = outcome.record(SandboxEventDetails::default());
+        assert_eq!(event.effective_vcpu.as_deref(), Some("8"));
+        assert_eq!(event.effective_memory_mib.as_deref(), Some("4096"));
+        assert_eq!(event.applied_limits, verified.then_some(true));
+        assert_eq!(event.applied_vcpu.as_deref(), verified.then_some("2"));
+        assert_eq!(
+            event.applied_memory_mib.as_deref(),
+            memory_verified.then_some("4096")
+        );
+    }
+}
+
+#[test]
 fn activation_assignment_retains_the_database_canonical_id_across_clones() {
     let requested_id = SandboxActivationAttemptId::from_uuid(
         Uuid::parse_str("019c0000-0000-7000-8000-000000000001").unwrap(),

@@ -630,6 +630,9 @@ impl SandboxManagerService {
                 Some(SandboxState::Creating | SandboxState::Starting)
             ) || remaining.is_zero()
             {
+                // A prefix can resolve successfully but does not lock the
+                // canonical ID used by activation writers.
+                let guard = guard.filter(|_| sandbox.id == sandbox_id);
                 return Ok((require_started(sandbox)?, guard));
             }
             drop(guard);

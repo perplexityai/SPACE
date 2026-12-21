@@ -40,6 +40,7 @@ fn capture_applied_receipt(
         .set(pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape {
             vcpu: Some(8),
             applied_vcpu: Some(2),
+            applied_memory_mib: Some(1024),
             memory_mib: Some(1024),
             applied_limits: true,
         })
@@ -60,11 +61,8 @@ fn assert_applied_receipt(events: pplx_space_observability::test_capture::Captur
     let events = events.events();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(field_value(&events[0], "applied_limits"), Some("true"));
-    assert_eq!(field_value(&events[0], "effective_vcpu"), Some("2"));
-    assert_eq!(
-        field_value(&events[0], "effective_memory_mib"),
-        Some("1024")
-    );
+    assert_eq!(field_value(&events[0], "applied_vcpu"), Some("2"));
+    assert_eq!(field_value(&events[0], "applied_memory_mib"), Some("1024"));
 }
 
 use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};

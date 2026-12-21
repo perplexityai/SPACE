@@ -2576,7 +2576,7 @@ impl KubernetesSubstrate {
                 emit_wake_completed(false);
             }
 
-            applied = wake_outcome.effective_shape;
+            applied = wake_outcome.applied_shape();
             let binding = match target_state {
                 SandboxLifecycle::Started => self
                     .poll_ready_with_shape(
@@ -2907,7 +2907,7 @@ impl KubernetesSubstrate {
                 )
                 .emit_with(
                     SandboxEventDetails::default()
-                        .effective_shape(
+                        .applied_shape(
                             applied.and_then(|s| s.vcpu),
                             applied.and_then(|s| s.memory_mib),
                         )

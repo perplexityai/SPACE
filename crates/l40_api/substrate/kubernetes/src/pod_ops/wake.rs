@@ -10,13 +10,20 @@ pub(crate) struct SelectedWakeOutcome {
     pub(crate) landed: bool,
     pub(crate) pod_ip: Option<PodIp>,
     /// The guest shape the node reported for a landed Wake.
-    pub(crate) effective_shape: Option<pplx_space_substrate::EffectiveSandboxShape>,
+    pub(super) effective_shape: Option<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>,
 }
 
 impl SelectedWakeOutcome {
+    pub(crate) fn applied_shape(self) -> Option<pplx_space_substrate::EffectiveSandboxShape> {
+        pplx_space_substrate::EffectiveSandboxShape::from_proto(self.effective_shape)
+    }
+
     pub(crate) fn record(self, details: SandboxEventDetails) -> SandboxEventDetails {
         let shape = self.effective_shape.unwrap_or_default();
-        details.effective_shape(shape.vcpu, shape.memory_mib)
+        let applied = self.applied_shape().unwrap_or_default();
+        details
+            .effective_shape(shape.vcpu, shape.memory_mib)
+            .applied_shape(applied.vcpu, applied.memory_mib)
     }
 }
 
@@ -592,10 +599,7 @@ impl KubernetesSubstrate {
                                     dispatch: WakeDispatchStatus::MayHaveLanded,
                                     landed: true,
                                     pod_ip: Some(pod_ip),
-                                    effective_shape:
-                                        pplx_space_substrate::EffectiveSandboxShape::from_proto(
-                                            response.get_ref().effective_shape,
-                                        ),
+                                    effective_shape: response.get_ref().effective_shape,
                                 });
                             }
                             Err(error) => match classify_wake_rpc_error(&error) {

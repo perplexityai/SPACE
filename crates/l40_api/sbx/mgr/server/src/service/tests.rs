@@ -6880,8 +6880,9 @@ pub(crate) mod service_tests {
             namespace: "test-netns",
             vcpu: Some(1),
             memory_mib: 512,
-            guest_vcpu: Some(1),
+            guest_vcpu: Some(8),
             guest_memory_mib: Some(448),
+            applied: effective_shape(Some(8), Some(448), Some(2), None),
             has_netns_path: true,
             execution: &execution,
             execution_generation: Some(1),
@@ -6903,6 +6904,9 @@ pub(crate) mod service_tests {
                     .is_some_and(|value| value == "runtime_activated")
             })
             .expect("runtime activation must emit a timeline event");
+        assert_eq!(event.get("effective_vcpu").map(String::as_str), Some("8"));
+        assert_eq!(event.get("applied_vcpu").map(String::as_str), Some("2"));
+        assert!(!event.contains_key("applied_memory_mib"));
         assert_eq!(
             event.get("restore_storage_uri_present").map(String::as_str),
             Some("true")

@@ -9,10 +9,10 @@ fn restore_completed_details_carries_effective_shape_when_present() {
         }));
     assert_eq!(with_shape.to_state.as_deref(), Some("started"));
     assert_eq!(with_shape.placement.as_deref(), Some("on_node"));
-    assert_eq!(with_shape.effective_vcpu.as_deref(), Some("4"));
-    assert_eq!(with_shape.effective_memory_mib.as_deref(), Some("3968"));
+    assert_eq!(with_shape.applied_vcpu.as_deref(), Some("4"));
+    assert_eq!(with_shape.applied_memory_mib.as_deref(), Some("3968"));
 
     let without_shape = restore_completed_event_details(None);
-    assert_eq!(without_shape.effective_vcpu, None);
-    assert_eq!(without_shape.effective_memory_mib, None);
+    assert_eq!(without_shape.applied_vcpu, None);
+    assert_eq!(without_shape.applied_memory_mib, None);
 }
