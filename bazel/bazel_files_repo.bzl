@@ -30,11 +30,14 @@ def _bazel_files_repo_impl(repository_ctx):
             name = entry.basename
             rel = prefix + "/" + name if prefix else name
             if entry.is_dir:
-                if name in _IGNORED_DIRS or name.startswith("bazel-"):
+                if name in _IGNORED_DIRS or (prefix == "" and name.startswith("bazel-")):
                     continue
                 stack.append((rel, entry))
             elif _is_bazel_source(name):
                 rel_paths.append(rel)
+
+    if stack:
+        fail("space_bazel_files: directory walk exceeded 100000 directories")
 
     rel_paths = sorted(rel_paths)
     srcs = ["manifest.txt"]

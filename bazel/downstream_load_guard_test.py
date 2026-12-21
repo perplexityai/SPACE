@@ -23,6 +23,20 @@ _MODULE = (
 )
 
 
+def _walk_workspace_files(root: Path) -> dict[str, str]:
+    ignored = {".cache", ".git", ".terraform", ".venv", "__pycache__", "dist", "node_modules", "target"}
+    return {
+        (Path(dp) / fn).relative_to(root).as_posix(): (Path(dp) / fn).read_text(encoding="utf-8")
+        for dp, dns, fns in os.walk(root)
+        if not dns.__setitem__(
+            slice(None),
+            sorted(d for d in dns if d not in ignored and not (Path(dp) == root and d.startswith("bazel-"))),
+        )
+        for fn in sorted(fns)
+        if fn in ("MODULE.bazel", "BUILD.bazel", "BUILD") or fn.endswith(".bzl")
+    }
+
+
 def _load_workspace_files() -> dict[str, str]:
     manifest_rloc = os.environ.get("SPACE_BAZEL_FILES_MANIFEST")
     if manifest_rloc and _runfiles is not None:
@@ -36,15 +50,7 @@ def _load_workspace_files() -> dict[str, str]:
             for rel in Path(manifest_path).read_text(encoding="utf-8").splitlines()
             if rel
         }
-    root = Path(__file__).resolve().parent.parent
-    ignored = {".cache", ".git", ".terraform", ".venv", "__pycache__", "dist", "node_modules", "target"}
-    return {
-        (Path(dp) / fn).relative_to(root).as_posix(): (Path(dp) / fn).read_text(encoding="utf-8")
-        for dp, dns, fns in os.walk(root)
-        if not dns.__setitem__(slice(None), sorted(d for d in dns if d not in ignored and not d.startswith("bazel-")))
-        for fn in sorted(fns)
-        if fn in ("MODULE.bazel", "BUILD.bazel", "BUILD") or fn.endswith(".bzl")
-    }
+    return _walk_workspace_files(Path(__file__).resolve().parent.parent)
 
 
 def _csv_env(name: str, default: str = "") -> tuple[str, ...]:
@@ -114,5 +120,60 @@ def test_allows_shimmed_crate_loads_and_dev_only_packages() -> None:
             'space_rust_library(name = "lib", visibility = ["//visibility:public"])\n'
             'space_rust_test(name = "unit_test", data = ["//bazel:helper"])\n'
         ),
+    }
+    assert find_violations(files, seed_prefixes=("crates/",)) == []
+
+
+def test_walk_preserves_nested_bazel_prefixed_packages(tmp_path: Path) -> None:
+    (tmp_path / "bazel-bin").mkdir()
+    (tmp_path / "bazel-bin" / "BUILD.bazel").write_text("# output\n", encoding="utf-8")
+    (tmp_path / "crates" / "bazel-helper").mkdir(parents=True)
+    (tmp_path / "crates" / "bazel-helper" / "BUILD.bazel").write_text("# pkg\n", encoding="utf-8")
+    walked = _walk_workspace_files(tmp_path)
+    assert "bazel-bin/BUILD.bazel" not in walked and "crates/bazel-helper/BUILD.bazel" in walked
+
+
+def test_follows_constraint_label_dependencies() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/lib/BUILD.bazel": 'rust_library(name = "lib", target_compatible_with = ["//platforms/custom:enabled"], visibility = ["//visibility:public"])\n',
+        "platforms/custom/BUILD.bazel": 'load("@rules_python//python:defs.bzl", "py_test")\nconstraint_value(name = "enabled")\n',
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert len(violations) == 1 and "platforms/custom/BUILD.bazel:1" in violations[0]
+
+
+def test_resolves_relative_loads_from_owning_package_and_without_colon() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "bazel/BUILD.bazel": "",
+        "bazel/unsafe.bzl": 'load("@rules_python//python:defs.bzl", "py_test")\n',
+        "bazel/sub/wrapper.bzl": 'load(":unsafe.bzl", "py_test")\n',
+        "crates/a/BUILD.bazel": 'load("//bazel:sub/wrapper.bzl", "py_test")\nrust_library(name = "a", visibility = ["//visibility:public"])\n',
+        "crates/b/BUILD.bazel": 'load("local.bzl", "x")\nrust_library(name = "b", visibility = ["//visibility:public"])\n',
+        "crates/b/local.bzl": 'load("@rules_shell//shell:sh_test.bzl", "sh_test")\n',
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert any("bazel/unsafe.bzl:1" in v and "@rules_python" in v for v in violations)
+    assert any("crates/b/local.bzl:1" in v and "@rules_shell" in v for v in violations)
+
+
+def test_follows_bare_same_package_target_dependencies() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/lib/BUILD.bazel": (
+            'rust_library(name = "lib", data = ["helper"], visibility = ["//visibility:public"])\n'
+            'filegroup(name = "helper", srcs = ["//templates/seed:rootfs"])\n'
+        ),
+        "templates/seed/BUILD.bazel": 'load("@rules_shell//shell:sh_test.bzl", "sh_test")\nfilegroup(name = "rootfs")\n',
+    }
+    violations = find_violations(files, seed_prefixes=("crates/",))
+    assert len(violations) == 1 and "templates/seed/BUILD.bazel:1" in violations[0]
+
+
+def test_skips_test_only_seed_packages_without_production_roots() -> None:
+    files = {
+        "MODULE.bazel": _MODULE,
+        "crates/app/tests/BUILD.bazel": 'load("@rules_shell//shell:sh_test.bzl", "sh_test")\nsh_test(name = "smoke", srcs = ["smoke.sh"])\n',
     }
     assert find_violations(files, seed_prefixes=("crates/",)) == []

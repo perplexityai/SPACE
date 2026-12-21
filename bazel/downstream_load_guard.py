@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import re
 
 _LABEL_RE = re.compile(r"(?<![@a-zA-Z0-9_./:-])//([a-zA-Z0-9_./-]*)(?::([a-zA-Z0-9_./-]+))?")
-_SKIP_DEP_KWS = frozenset({"visibility", "compatible_with", "target_compatible_with", "exec_compatible_with"})
 _DEFAULT_FORBIDDEN_NON_CRATE_LOADS = ("@space_dev_test_rules", "//bazel:sh_test.bzl", "//bazel:pytest.bzl")
 
 
@@ -81,10 +80,19 @@ def parse_module_bazel(content: str) -> ModuleInfo:
     return ModuleInfo(frozenset(non_dev), frozenset(dev_only - non_dev), frozenset(local_targets))
 
 
-def parse_starlark_loads(content: str, file_path: str) -> list[LoadEntry]:
+def _owning_pkg(file_path: str, known_pkgs: set[str]) -> str:
+    cur = file_path.rsplit("/", 1)[0] if "/" in file_path else ""
+    while cur:
+        if cur in known_pkgs:
+            return cur
+        cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
+    return ""
+
+
+def parse_starlark_loads(content: str, file_path: str, owning_pkg: str | None = None) -> list[LoadEntry]:
     """Extract all `load(...)` statements from a BUILD or .bzl file."""
     tree = ast.parse(content, filename=file_path)
-    cur_pkg = file_path.rsplit("/", 1)[0] if "/" in file_path else ""
+    pkg = (file_path.rsplit("/", 1)[0] if "/" in file_path else "") if owning_pkg is None else owning_pkg
     entries: list[LoadEntry] = []
     for stmt in tree.body:
         if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
@@ -103,8 +111,9 @@ def parse_starlark_loads(content: str, file_path: str) -> list[LoadEntry]:
         elif spec.startswith("//"):
             pkg_part, _, file_part = spec[2:].partition(":")
             local_bzl = f"{pkg_part}/{file_part}" if pkg_part else file_part
-        elif spec.startswith(":"):
-            local_bzl = f"{cur_pkg}/{spec[1:]}" if cur_pkg else spec[1:]
+        else:
+            rel = spec[1:] if spec.startswith(":") else spec
+            local_bzl = f"{pkg}/{rel}" if pkg else rel
         entries.append(LoadEntry(call.lineno, spec, ext_repo, local_bzl))
     return entries
 
@@ -127,6 +136,7 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
     """Return {target_name: (is_public, is_test, dep_labels)} for a BUILD file."""
     tree = ast.parse(content, filename=f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel")
     targets: dict[str, tuple[bool, bool, set[tuple[str, str]]]] = {}
+    bare_refs: dict[str, set[str]] = {}
     default_public = False
 
     for stmt in tree.body:
@@ -147,19 +157,25 @@ def _parse_targets(content: str, pkg: str, known_pkgs: set[str]) -> dict[str, tu
         is_public = default_public
         is_test = fn.endswith(("_test", "_tests")) or "test_wrapper" in fn or fn == "test_suite" or _kw_value(call, "testonly") is True
         deps: set[tuple[str, str]] = set()
+        refs: set[str] = set()
         for kw in call.keywords:
             if kw.arg == "visibility":
                 is_public = "//visibility:public" in _iter_str_constants(kw.value)
-            elif kw.arg not in _SKIP_DEP_KWS:
+            elif kw.arg != "name":
                 for val in _iter_str_constants(kw.value):
                     if val.startswith(":") and len(val) > 1:
                         deps.add((pkg, val[1:]))
-                    else:
+                    elif "//" in val:
                         for m in _LABEL_RE.finditer(val):
                             dp, dn = m.group(1), m.group(2)
                             if dp in known_pkgs and not dp.startswith(("visibility", "conditions")):
                                 deps.add((dp, dn or (dp.rsplit("/", 1)[-1] if dp else "")))
+                    elif val and not val.startswith("@"):
+                        refs.add(val)
         targets[name] = (is_public, is_test, deps)
+        bare_refs[name] = refs
+    for name, (_, _, deps) in targets.items():
+        deps.update((pkg, ref) for ref in bare_refs[name] if ref in targets and ref != name)
     return targets
 
 
@@ -183,9 +199,9 @@ def derive_production_packages(
 
     for pkg in sorted(known_pkgs):
         if any(_matches_prefix(pkg, s) for s in seed_prefixes) and not any(_matches_prefix(pkg, e) for e in exclude_prefixes):
-            derived[pkg] = "seed"
             for tname, (is_pub, is_test, _) in sorted(all_targets[pkg].items()):
                 if is_pub and not is_test:
+                    derived.setdefault(pkg, "seed")
                     visited.add((pkg, tname))
                     queue.append((pkg, tname))
 
@@ -218,12 +234,13 @@ def find_violations(
     """Return all downstream-load violations for the given workspace snapshot."""
     module_info = parse_module_bazel(files["MODULE.bazel"])
     pkg_to_build = _build_pkg_map(files)
+    known_pkgs = set(pkg_to_build)
     prod_pkgs = derive_production_packages(files, seed_prefixes, exclude_prefixes, module_info.non_dev_local_targets)
     loads_cache: dict[str, list[LoadEntry]] = {}
 
     def get_loads(path: str) -> list[LoadEntry]:
         if path not in loads_cache:
-            loads_cache[path] = parse_starlark_loads(files[path], path) if path in files else []
+            loads_cache[path] = parse_starlark_loads(files[path], path, _owning_pkg(path, known_pkgs)) if path in files else []
         return loads_cache[path]
 
     violations: list[str] = []
