@@ -1,0 +1,60 @@
+# Match every product CLI in these directories, excluding helper scripts.
+# Explicit lists fail on both missing and newly untested binaries.
+placements:
+  - image: api
+    directory: /space/bin
+    pattern: &cli 'space-[a-z0-9-]+'
+    runtime: image
+    binaries: [space-api-svc, space-db-migrator, space-template-publish]
+  - image: cluster-controller
+    directory: /space/bin
+    pattern: *cli
+    runtime: image
+    binaries: [space-cluster-controller]
+  - image: data-plane
+    directory: /space/bin
+    pattern: *cli
+    runtime: image
+    binaries: [space-data-plane-svc]
+  - image: openshell-driver
+    directory: /space/bin
+    pattern: *cli
+    runtime: image
+    binaries: [space-openshell-driver-svc]
+  - image: worker
+    directory: /opt/space/bin
+    pattern: *cli
+    runtime: image
+    binaries:
+      - space-buildmgr
+      - space-buildmgr-svc
+      - space-credmgr-svc
+      - space-db-migrator
+      - space-internal-api-svc
+      - space-netgtw-svc
+      - space-node-api-svc
+      - space-nodectl
+      - space-nodectl-svc
+      - space-nodemgr-svc
+      - space-rtmgr
+      - space-rtmgr-svc
+      - space-runtime-supervisor-svc
+      - space-sbxmgr
+      - space-sbxmgr-svc
+      - space-spaced-host-svc
+      - space-tmplmgr
+      - space-tmplmgr-svc
+      - space-volmgr
+      - space-volmgr-svc
+  - image: worker
+    directory: /opt/space/data/spaced
+    pattern: 'spaced[a-z0-9-]*'
+    runtime: seed
+    destination: /usr/local/bin
+    binaries: [spaced, spaced-svc]
+  # Scratch is a transfer bundle. Launching these requires the consumer rootfs.
+  - image: builder
+    directory: /bundle/space/bin
+    pattern: *cli
+    runtime: payload
+    binaries: [space-buildmgr, space-db-migrator, space-tmplmgr]
