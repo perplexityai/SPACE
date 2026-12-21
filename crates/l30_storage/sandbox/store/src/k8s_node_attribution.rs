@@ -28,7 +28,7 @@ pub struct AttributedK8sNode {
 }
 
 /// The registered nodes named by the sandbox's active placement, target
-/// placement, or latest Kubernetes execution. Snapshot source nodes are not
+/// placement, or active Kubernetes execution. Snapshot source nodes are not
 /// included. Placement resolves through the current node registration; it
 /// does not retain the UID of a replaced Kubernetes Node.
 pub async fn attributed_k8s_nodes_for_sandbox(
@@ -43,13 +43,14 @@ async fn read_attributed_k8s_nodes(
     sandbox_ids: &[SandboxId],
     snapshot_id: Option<SnapshotId>,
 ) -> Result<Vec<AttributedK8sNode>, DbError> {
-    // The CTEs keep the latest execution per sandbox separate from the
-    // placement records, which can name both ends of a handoff.
+    // Snapshot vending also needs historical execution attribution. Without a
+    // snapshot, only the active execution may supplement current placement.
     Ok(sqlx::query_as::<_, AttributedK8sNode>(sql!(
         "WITH latest_execution AS (
              SELECT DISTINCT ON (sandbox_id) k8s_node_name
              FROM sandbox_k8s_executions
              WHERE sandbox_id = ANY($1::UUID[]) AND k8s_node_name IS NOT NULL
+               AND ($2::UUID IS NOT NULL OR (active AND state <> 'forgotten'))
              ORDER BY sandbox_id, generation DESC
          ), candidate_nodes AS (
              SELECT active_node_id AS node_id FROM sandboxes WHERE id = ANY($1::UUID[])
@@ -127,8 +128,8 @@ pub async fn volume_key_owner_for_k8s_node(
 }
 
 /// Read the versioned fork relationship recorded by the operation engine.
-/// Comparing the JSON id as text avoids turning malformed old payloads into
-/// query errors; an unrecognized version or phase grants no access.
+/// Validate the stored target before casting it so malformed old payloads
+/// grant no access while the join can still use the sandbox UUID index.
 async fn restoring_fork_targets(
     executor: impl Executor<'_>,
     source: SandboxId,
@@ -138,7 +139,10 @@ async fn restoring_fork_targets(
         "SELECT DISTINCT target.id
          FROM public_operations operation
          JOIN sandboxes target
-           ON target.id::TEXT = operation.payload_json #>> '{payload,target_sandbox_id}'
+           ON target.id = CASE
+               WHEN pg_input_is_valid(operation.payload_json #>> '{payload,target_sandbox_id}', 'uuid')
+               THEN (operation.payload_json #>> '{payload,target_sandbox_id}')::UUID
+           END
          WHERE operation.org_id = $2 AND target.org_id = $2
            AND operation.kind = 'fork_sandbox'
            AND operation.target_id IN ($1, 'sbx_' || $1)

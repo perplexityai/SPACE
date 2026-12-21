@@ -130,6 +130,76 @@ fn payload_persists_one_explicit_workflow_phase() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn serialized_restoring_fork_allows_the_destination_to_read_the_source_key() -> TestResult {
+    use pplx_space_node_model::NodeRole;
+    use pplx_space_public_operation_store::operations;
+    use pplx_space_sandbox_store::{create, k8s_node_attribution};
+    use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let source = SandboxId::new();
+    let mut payload = ForkSandboxPayloadV1::new(
+        source,
+        ForkRequest::from_wire(Some(60), Some(1))?,
+        "e2b.example.test".into(),
+    );
+    let target = payload.target_sandbox_id();
+    let node = pplx_space_node_test_fixtures::register_k8s_node_fixture(
+        &db.pool,
+        "fork-key-worker",
+        NodeRole::Worker,
+        "192.0.2.8",
+    )
+    .await?;
+    insert_unplaced_k8s_sandbox(&db.pool, source, "started").await?;
+    insert_unplaced_k8s_sandbox(&db.pool, target, "creating").await?;
+    create::record_created_placement(&db.pool, target, node).await?;
+    assert!(
+        create::finalize_created(
+            &db.pool,
+            target,
+            "started",
+            "on_node",
+            Some(node),
+            true,
+            None
+        )
+        .await?
+    );
+
+    payload.freeze_source(1, ForkSourceLifecycle::Paused, test_target_config(), None);
+    payload.resolve_fork_snapshot(SnapshotId::new(), Uuid::now_v7());
+    let source_name = source.to_string();
+    operations::insert(
+        &db.pool,
+        operations::NewOperation {
+            operation_id: OperationId::new(),
+            org_id: OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID),
+            actor_user_id: None,
+            api_product: "native",
+            kind: OperationKind::ForkSandbox,
+            target_type: Some(&OperationTargetType::Sandbox),
+            target_id: Some(&source_name),
+            payload_json: serde_json::to_value(ForkSandboxPayload::v1(payload))?,
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
+    .await?;
+    assert!(
+        k8s_node_attribution::volume_key_owner_for_k8s_node(
+            &db.pool.clone().into(),
+            source,
+            &"fork-key-worker".parse()?,
+            &"fork-key-worker-uid".parse()?,
+        )
+        .await?
+        .is_some()
+    );
+    Ok(())
+}
+
 #[test]
 fn federated_subject_is_part_of_the_idempotency_fingerprint() -> TestResult {
     let source = SandboxId::new();

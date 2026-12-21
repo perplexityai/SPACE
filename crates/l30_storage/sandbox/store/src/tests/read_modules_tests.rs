@@ -453,6 +453,37 @@ async fn attributed_k8s_nodes_take_only_the_latest_execution_and_need_a_uid() ->
     .await?;
     assert!(!volume_key_allowed(pool, id, newer, "uid-newer").await?);
     assert!(volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = NULL, target_node_id = NULL WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'suspended'
+         WHERE sandbox_id = $1 AND generation = 2"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        attributed_uids(pool, id, SnapshotId::new()).await?,
+        ["uid-replacement"],
+        "snapshot credentials retain historical node attribution"
+    );
+    assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    insert_execution(pool, id, 3, "pod-uid-3", None, "creating", true).await?;
+    assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET k8s_node_name = $2, state = 'forgotten'
+         WHERE sandbox_id = $1 AND generation = 3"
+    ))
+    .bind(id)
+    .bind(&newer_name)
+    .execute(pool)
+    .await?;
+    assert!(!volume_key_allowed(pool, id, newer, "uid-replacement").await?);
     Ok(())
 }
 
@@ -482,6 +513,17 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
     let source = insert_sandbox(pool, None, "started").await?;
     let target = insert_sandbox(pool, None, "restoring").await?;
     let node = insert_k8s_node(pool, "uid-copy").await?;
+    insert_execution(
+        pool,
+        target,
+        1,
+        "retired-copy-pod",
+        Some(&format!("ip-{node}.ec2.internal")),
+        "forgotten",
+        false,
+    )
+    .await?;
+    insert_execution(pool, target, 2, "pending-copy-pod", None, "creating", true).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
     ))
@@ -520,6 +562,20 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
         )
         .await?;
         assert!(volume_key_allowed(pool, source, node, "uid-copy").await?);
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
+        ))
+        .bind(target)
+        .execute(pool)
+        .await?;
+        assert!(!volume_key_allowed(pool, source, node, "uid-copy").await?);
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+        ))
+        .bind(target)
+        .bind(node)
+        .execute(pool)
+        .await?;
         sqlx::query(sql!("UPDATE sandboxes SET org_id = $2 WHERE id = $1"))
             .bind(target)
             .bind(Uuid::from_u128(2))
