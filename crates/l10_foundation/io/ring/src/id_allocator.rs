@@ -33,6 +33,7 @@ impl ReloadableIDAllocatorInner {
         self.free_ids.push_back(id);
     }
 
+    #[cfg(test)]
     fn pop_free_id(&mut self) -> Option<u32> {
         if let Some(id) = self.free_ids.pop_front() {
             self.free_ids_lookup.remove(&id);
@@ -89,6 +90,8 @@ impl ReloadableIDAllocator {
         }
     }
 
+    /// For the tests only: it has no limit, so its add can overflow. See `allocate_below`.
+    #[cfg(test)]
     pub fn allocate(&self) -> u32 {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(val) = inner.pop_free_id() {

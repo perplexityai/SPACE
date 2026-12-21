@@ -157,6 +157,8 @@ fn real_ring_default_sizes_are_128_and_128() {
 /// registration see `page_buffer`.
 #[test]
 fn real_ring_failed_buffer_registration_releases_its_index() {
+    // Declared before the ring, so that it outlives the ring on every path.
+    let mut good = page_buffer();
     let builder = AsyncIoRingBuilder::new().sqe_entries(8).cqe_entries(16);
     let ring: AsyncIoRing = builder.nr_sparse_buffer(1).build().expect(REFUSED);
 
@@ -175,15 +177,21 @@ fn real_ring_failed_buffer_registration_releases_its_index() {
     // SAFETY: `map` is `len` bytes of readable and writable memory, zero when
     // read, that nothing else refers to, and it lives until the munmap below.
     let too_large = unsafe { std::slice::from_raw_parts_mut(map.cast::<u8>(), len) };
-    let over_size = refusal(ring.register_buffer(too_large));
+    // SAFETY: the mapping stays until the munmap below. The line before the
+    // munmap passes only if this call was refused, and a refused call
+    // registers nothing.
+    let over_size = unsafe { ring.register_buffer(too_large) };
+    assert_eq!(
+        refusal(over_size),
+        refused("register buffers", Some(libc::EFAULT))
+    );
     // SAFETY: `map` and `len` are those of the mmap above, and `too_large`
     // is not used after this line.
     unsafe { libc::munmap(map, len) };
-    assert_eq!(over_size, refused("register buffers", Some(libc::EFAULT)));
 
     // The only slot is free again.
-    let mut good = page_buffer();
-    let registered = ring.register_buffer(&mut good);
+    // SAFETY: `good` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut good) };
     assert_eq!(registered.expect("register a buffer of 4096 bytes"), 0);
     ring.unregister_buffer(0).expect("unregister buffer");
 }
@@ -230,6 +238,8 @@ fn real_ring_full_file_table_fails_until_a_slot_is_released() {
 
 #[test]
 fn real_ring_full_buffer_table_fails_until_an_index_is_released() {
+    // Declared before the ring, so that it outlives the ring on every path.
+    let mut buf = page_buffer();
     let ring: AsyncIoRing = AsyncIoRingBuilder::new()
         .nr_sparse_buffer(2)
         .build()
@@ -248,19 +258,24 @@ fn real_ring_full_buffer_table_fails_until_an_index_is_released() {
     // A released index is the next one for a registration in the kernel.
     ring.release_sparse_buffer_index(1)
         .expect("release index 1");
-    let mut buf = page_buffer();
-    assert_eq!(ring.register_buffer(&mut buf).expect("register"), 1);
+    // SAFETY: `buf` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut buf) };
+    assert_eq!(registered.expect("register"), 1);
     assert_eq!(refusal(ring.occupy_sparse_buffer_index()), full);
     ring.unregister_buffer(1).expect("unregister buffer");
 }
 
 #[test]
 fn real_ring_without_sparse_tables_refuses_each_registration() {
+    // Declared before the ring, so that it outlives the ring on every path.
+    let mut buf = [0u8; 8];
     let ring: AsyncIoRing = AsyncIoRingBuilder::new().build().expect(REFUSED);
     let no_buffers = refused("io uring does not support sparse buffer", None);
     let no_files = refused("io uring does not support sparse file", None);
 
-    assert_eq!(refusal(ring.register_buffer(&mut [0u8; 8])), no_buffers);
+    // SAFETY: `buf` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut buf) };
+    assert_eq!(refusal(registered), no_buffers);
     assert_eq!(refusal(ring.occupy_sparse_buffer_index()), no_buffers);
     assert_eq!(refusal(ring.register_fd(dev_null())), no_files);
 }
@@ -282,6 +297,9 @@ fn kernel_tables(ring: &AsyncIoRing) -> String {
 /// fails, and does not skip, where the kernel prints no table lines.
 #[test]
 fn real_ring_unregister_empties_the_slot_in_the_kernel() {
+    // Declared before the ring, so that it outlives the ring on every path:
+    // the last line of the test leaves it registered.
+    let mut buf = page_buffer();
     let builder = AsyncIoRingBuilder::new().nr_sparse_file(1);
     let ring: AsyncIoRing = builder.nr_sparse_buffer(1).build().expect(REFUSED);
     let empty = kernel_tables(&ring);
@@ -292,13 +310,17 @@ fn real_ring_unregister_empties_the_slot_in_the_kernel() {
     ring.unregister_fd_sync(0).expect("unregister index 0");
     assert_eq!(kernel_tables(&ring), empty, "the file slot is empty again");
 
-    let mut buf = page_buffer();
-    assert_eq!(ring.register_buffer(&mut buf).expect("register buffer"), 0);
+    // SAFETY: `buf` is declared before `ring`, so it outlives the ring.
+    let registered = unsafe { ring.register_buffer(&mut buf) };
+    assert_eq!(registered.expect("register buffer"), 0);
     assert_ne!(kernel_tables(&ring), empty, "the buffer is in the list");
     ring.unregister_buffer(0).expect("unregister buffer");
     assert_eq!(kernel_tables(&ring), empty, "the buffer slot is empty too");
 
     // Each index is free again in the crate too.
     assert_eq!(ring.register_fd(dev_null()).expect("register fd"), 0);
-    assert_eq!(ring.register_buffer(&mut buf).expect("register buffer"), 0);
+    // SAFETY: `buf` is declared before `ring`, so it outlives the ring, which
+    // is dropped with this registration in it.
+    let registered = unsafe { ring.register_buffer(&mut buf) };
+    assert_eq!(registered.expect("register buffer"), 0);
 }

@@ -176,16 +176,27 @@ struct AsyncIoRingInner {
 
 impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Register a buffer into the ring at runtime, returned the corresponding index.
-    pub fn register_buffer(&self, buf: &mut [u8]) -> Result<u32, Error> {
+    ///
+    /// # Safety
+    ///
+    /// The kernel keeps the pages of `buf` after this call returns, for I/O that names
+    /// the returned index, and the borrow of `buf` ends with the call. The caller must
+    /// keep the memory of `buf` valid, and must not move or free it, until
+    /// [unregister_buffer](Self::unregister_buffer) succeeds for the returned index,
+    /// or until the ring is destroyed. Dropping this value does not destroy the ring
+    /// while a clone of it, or a clone of its field `ring`, is alive. A call that
+    /// returns an error registers nothing, and asks nothing of the caller.
+    pub unsafe fn register_buffer(&self, buf: &mut [u8]) -> Result<u32, Error> {
         let bufs = [libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
         }];
         self.inner.buffers.register(|idx| {
             let ring = self.ring.borrow();
-            // SAFETY: the iovec describes `buf`, which is valid for this call.
-            // The kernel pins the pages of `buf` in the call and keeps its own
-            // reference to them; it does not read the iovec after the call.
+            // SAFETY: the iovec describes `buf`. The dependency asks that this
+            // memory stays valid until the buffer is unregistered or the ring is
+            // destroyed; the contract of this function puts that on the caller.
+            // The kernel does not read the iovec after the call.
             unsafe { ring.submitter().register_buffers_update(idx, &bufs, None) }
         })
     }

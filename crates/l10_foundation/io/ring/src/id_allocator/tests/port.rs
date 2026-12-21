@@ -145,6 +145,20 @@ fn a_limit_of_zero_gives_nothing() {
     assert_eq!(allocator.allocate(), 0);
 }
 
+/// `allocate_below` compares `next_id` with the limit before it adds 1, so
+/// the add cannot overflow, not even at the highest limit.
+#[test]
+fn the_highest_limit_gives_its_last_id_and_then_nothing() {
+    let allocator = ReloadableIDAllocator::new(u32::MAX - 1);
+    let next_id = || allocator.inner.lock().unwrap().next_id;
+    assert_eq!(allocator.allocate_below(u32::MAX), Some(u32::MAX - 1));
+    assert_eq!(next_id(), u32::MAX);
+    assert_eq!(allocator.allocate_below(u32::MAX), None);
+    assert_eq!(allocator.allocate_below(u32::MAX), None);
+    assert_eq!(next_id(), u32::MAX);
+    assert!(allocator.is_occupied(u32::MAX - 1));
+}
+
 /// Builds the state the poisoned-lock test starts from: ids 0 to 3 handed out,
 /// then 1 recycled.
 fn used_allocator() -> ReloadableIDAllocator {
@@ -166,8 +180,9 @@ fn use_every_locking_function(allocator: &ReloadableIDAllocator) -> (bool, bool,
 
 /// Upstream unwrapped the lock, so a panic while the lock was held made every
 /// later call panic. The port takes a poisoned lock as it is, and the next
-/// caller gets the answer it would have had. Under the lock, one line can
-/// panic: the add in `allocate`, before the write, with overflow checks on.
+/// caller gets the answer it would have had. Under the lock, no line of the
+/// crate can panic but the add in `allocate`, which is compiled for tests
+/// only; it panics before the write, with overflow checks on.
 #[test]
 fn a_poisoned_lock_does_not_stop_the_next_caller() {
     let poisoned = used_allocator();
