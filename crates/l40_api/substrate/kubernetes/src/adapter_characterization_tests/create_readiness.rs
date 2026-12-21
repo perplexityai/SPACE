@@ -1913,9 +1913,17 @@ async fn kueue_transient_503_delete_retries_same_rv_and_returns_gpu_capacity_una
                 }
             }
             Method::GET => {
-                let gated =
-                    kueue_gated_gpu_pod(&pod_name, &format!("{}-uid", *pod_name), sandbox_id, "42");
-                pod_reply(&gated)
+                if delete_attempts_h.load(Ordering::SeqCst) >= 2 {
+                    kube_status(StatusCode::NOT_FOUND, "NotFound")
+                } else {
+                    let gated = kueue_gated_gpu_pod(
+                        &pod_name,
+                        &format!("{}-uid", *pod_name),
+                        sandbox_id,
+                        "42",
+                    );
+                    pod_reply(&gated)
+                }
             }
             _ => kube_status(StatusCode::BAD_REQUEST, "BadRequest"),
         }
