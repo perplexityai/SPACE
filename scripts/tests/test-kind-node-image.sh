@@ -245,6 +245,15 @@ if miss SPACE_KIND_NODE_IMAGE="$supplied" bash "$image_script" ensure --bootstra
 fi
 refused "a missing supplied node image"
 grep -q "SPACE_KIND_NODE_IMAGE names it" "$work/err" || fail "a missing supplied node image did not name the override"
+# Another repository is the operator's to fill: a miss there is refused, and
+# the remedy does not offer a build that the override rules out.
+if miss SPACE_KIND_NODE_IMAGE_REPOSITORY=example.test/space-kind-node bash "$image_script" ensure --bootstrap; then
+  fail "a miss in an overridden repository succeeded"
+fi
+refused "a miss in an overridden repository"
+grep -q "SPACE_KIND_NODE_IMAGE_REPOSITORY names that repository" "$work/err" \
+  || fail "a miss in an overridden repository did not name the override"
+if grep -q "Or build it" "$work/err"; then fail "a miss in an overridden repository offered a build"; fi
 if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
   for builder in bazel docker; do
     if miss SPACE_KIND_IMAGE_BUILDER="$builder" bash "$image_script" ensure --bootstrap; then
