@@ -44,6 +44,8 @@ pub(super) struct UsageReports {
     /// The continuity of each sandbox that had a report fail, until it stops.
     broken: Arc<Mutex<HashMap<String, Uuid>>>,
     metadata_reads: Arc<Semaphore>,
+    /// Where sandboxes keep their launch metadata.
+    sandbox_cache: Arc<Path>,
 }
 
 impl UsageReports {
@@ -53,6 +55,7 @@ impl UsageReports {
             process: Uuid::now_v7(),
             broken: Arc::default(),
             metadata_reads: Arc::new(Semaphore::new(METADATA_READS)),
+            sandbox_cache: Path::new(CACHE_DIR).into(),
         }
     }
 
@@ -149,10 +152,11 @@ impl NodeManagerService {
             .current()
             .to_string();
         let sandbox_id = req.sandbox_id.clone();
+        let sandbox_cache = Arc::clone(&self.usage_reports.sandbox_cache);
         let recorded = self
             .usage_reports
             .read_metadata(self, move || {
-                super::runtime_control::recorded_artifact_in(Path::new(CACHE_DIR), &sandbox_id)
+                super::runtime_control::recorded_artifact_in(&sandbox_cache, &sandbox_id)
             })
             .await?;
         if recorded.as_ref().is_some_and(|recorded| {

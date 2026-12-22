@@ -225,8 +225,9 @@ after a gap or restart rather than extending a stale rate.
 
 With `SPACE_SANDBOX_USAGE_ACCOUNTING` on, the runtime supervisor keeps
 cumulative running time, allocated vCPU time, allocated guest memory time and
-host CPU time for each VM. It is the only owner of these counters. They live
-in its memory and are not published yet.
+host CPU time for each reported Firecracker VM; other runtimes are not
+metered. It is the only owner of these counters. They live in its memory and
+are not published yet.
 
 - Sandbox-manager reports a sandbox to node-manager once it is started for a
   user, and every running one again each minute. A pooled VM is not reported.

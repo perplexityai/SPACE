@@ -39,7 +39,11 @@ type Sent = Arc<Mutex<Vec<(UsageTransition, String)>>>;
 async fn metering_service(refuse: Option<UsageTransition>) -> (NodeManagerService, Sent) {
     let sent = Sent::default();
     let mut service = service_for_unit_tests().await;
-    service.usage_reports = UsageReports::new(true);
+    service.usage_reports = UsageReports {
+        // Not the host's own cache, which the test may be unable to read.
+        sandbox_cache: Path::new("/nonexistent").into(),
+        ..UsageReports::new(true)
+    };
     service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
         usage_transition: Some(Arc::new({
             let sent = Arc::clone(&sent);

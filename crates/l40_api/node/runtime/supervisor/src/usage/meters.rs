@@ -200,7 +200,6 @@ impl UsageMeters {
         tracing::debug!(
             sandbox_id = %sandbox,
             execution_id = %metered.execution,
-            counters = ?metered.meter.counters(),
             "sandbox usage epoch closed"
         );
     }
