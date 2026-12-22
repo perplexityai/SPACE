@@ -25,7 +25,7 @@ on:
         type: boolean
         default: false
       run_kind_firewall_rules:
-        description: Run the 4-scenario Kind firewall rules smoke matrix
+        description: Run the Kind firewall rules scenario matrix
         type: boolean
         default: false
 
