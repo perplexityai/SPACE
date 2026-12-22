@@ -122,7 +122,7 @@ impl fmt::Debug for SpaceApiEndpoint {
 /// Configuration supplied by CLI flags or environment variables so each
 /// deployment environment (local, experimental, demo) injects its own Unix
 /// socket path and SPACE native API endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct DriverConfig {
     /// Local Unix domain socket path where the gRPC `ComputeDriver` listens.
     pub socket_path: PathBuf,
@@ -136,11 +136,9 @@ pub struct DriverConfig {
     /// shutdown and `StartSandbox` for persisted running sandboxes on startup.
     /// It stays `false` until the driver implements both.
     pub gateway_manages_lifecycle: bool,
-    /// SPACE network policy every sandbox is created with.
-    ///
-    /// DEMO SHORTCUT (not PLA-8991): one operator-chosen policy for every
-    /// sandbox. The OpenShell `spec.policy` is not translated or applied.
-    /// Deny-all unless the operator configures one.
+    /// Validated gateway transport. Absent means no configuration admission.
+    pub gateway_endpoint: Option<tonic::transport::Endpoint>,
+    /// Static policy for deployments without configuration sync.
     pub network_policy: NetworkPolicyV1,
 }
 
@@ -154,6 +152,7 @@ impl DriverConfig {
             space_api_endpoint,
             default_image: DEFAULT_SANDBOX_IMAGE.to_owned(),
             gateway_manages_lifecycle: false,
+            gateway_endpoint: None,
             network_policy: NetworkPolicyV1::deny_all(),
         }
     }

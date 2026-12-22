@@ -97,14 +97,26 @@ reference to the configured `driver.defaultImage` or use it when omitted.
 Other templates are rejected even if the shared token can access them. Validation
 does not provision a sandbox. Custom commands, environment, resources and
 template labels are unsupported. The driver reports the SPACE sandbox ID as
-`instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
-denied unless the operator sets `driver.networkPolicy` (a SPACE
-`NetworkPolicyV1`; the driver refuses to start on one SPACE would reject). As
-a demo shortcut that one policy applies to every sandbox: the OpenShell
-`spec.policy` is not translated or applied, and the driver logs a warning
-when a create carries one (PLA-8991 owns translation). As a demo shortcut the driver reports `Ready` once SPACE reports the
-sandbox running, without confirming that the host enforces its policy
-(PLA-8984 gates `Ready` on confirmed enforcement).
+`instance_id` (gateway `agent_pod`), not a runtime generation.
+
+Set `driver.gatewayEndpoint` to `https://127.0.0.1:8080` for configuration
+sync and `driver.gatewayTls.caSecretName` to a Secret containing the server CA
+(`ca.crt`). For mutual TLS, also set `driver.gatewayTls.clientSecretName` to
+a client Secret containing `tls.crt` and `tls.key`. Override
+the three paths via `driver.gatewayTls.caCert`, `clientCert` and `clientKey`.
+Use loopback HTTP without a Secret only with a plaintext gateway.
+Without an endpoint the static `driver.networkPolicy` applies and the
+driver does not report Ready.
+
+Sync starts with deny-all and replaces it with the effective gateway policy
+every time its generation changes (two-second poll). Leave `driver.networkPolicy`
+unset. Ready requires Running, a successful SPACE PATCH operation and gateway
+acceptance. The operation does not prove host enforcement. Empty network rules
+deny all. L4 host rules allow every port and ignore binary selectors; domain
+rules add the guest DNS resolvers. Unsupported rules reject the initial policy
+or fail a later load without a PATCH. Tokens are memory-only; recreate the
+sandbox after driver restart or token expiry to resume sync. The last submitted
+policy is not revoked by expiry.
 
 ### Recovering interrupted creates and deletes
 
@@ -233,7 +245,7 @@ Replace the scenario name in the command to run each check independently:
 
 | Scenario | What it verifies |
 | --- | --- |
-| `native.openshell_lifecycle` | Default and explicit creates, get/list, native bindings, and removal from both APIs. Native `running` is reported as `Ready` (demo shortcut). |
+| `native.openshell_lifecycle` | Default and explicit creates, get/list, native bindings, and removal from both APIs. Checks readiness after configuration admission. |
 | `native.openshell_admission` | Invalid or unapproved templates and caller driver configuration leave no binding in either inventory. |
 | `native.openshell_name_reuse` | A duplicate live name fails without replacing the original. After deletion, a repeated delete with `allow_missing` succeeds and the name gets fresh IDs on reuse. |
 | `native.openshell_isolation` | Two live sandboxes appear exactly once across one-item pages. Deleting one preserves the other's running VM and binding. Requires two free slots. |

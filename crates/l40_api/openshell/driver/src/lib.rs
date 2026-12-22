@@ -5,10 +5,12 @@
 //! supervisor, one sandbox-wide network policy), and delegates sandbox
 //! lifecycle operations to the SPACE native API.
 
+pub mod admission;
 pub mod binding;
 pub mod capabilities;
 pub mod config;
 pub mod lifecycle;
+pub mod policy;
 pub mod server;
 pub mod service;
 pub mod space_api;

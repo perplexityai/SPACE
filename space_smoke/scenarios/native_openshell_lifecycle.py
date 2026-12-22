@@ -13,8 +13,8 @@ from space_smoke.registry import scenario
     manual_reason="Requires the OpenShell SDK and a port-forward to the Kind gateway.",
 )
 def openshell_lifecycle(test: NativeHardeningFixture) -> None:
-    """Default and explicit SDK creates bind to running SPACE sandboxes and
-    report Ready once they run.
+    """Default and explicit SDK creates bind to running SPACE sandboxes, which the
+    gateway reports Ready once the driver accepts their configuration.
     Deleting through the gateway removes both the binding and the native sandbox."""
     from openshell import SandboxClient
     from openshell._proto import openshell_pb2 as pb
@@ -36,8 +36,9 @@ def openshell_lifecycle(test: NativeHardeningFixture) -> None:
                 listed == [created_id] and observed.id == created_id,
                 "OpenShell create, get and list disagree",
             )
-            # Demo shortcut: the driver reports Ready once SPACE runs the VM,
-            # without confirmed policy enforcement (PLA-8984 replaces this).
+            # With OPENSHELL_GATEWAY_ENDPOINT set, the
+            # driver accepts the configuration once SPACE runs, so the gateway
+            # reports Ready with the native sandbox as agent_pod.
             deadline = time.monotonic() + 60
             while not any(
                 c.type == "Ready" and c.status == "True"
@@ -45,10 +46,14 @@ def openshell_lifecycle(test: NativeHardeningFixture) -> None:
             ):
                 test.context.verify(
                     time.monotonic() < deadline,
-                    "running SPACE sandbox never reported Ready",
+                    "gateway never reported the running sandbox Ready",
                 )
-                time.sleep(1)
+                time.sleep(0.5)
                 observed = client.get(owned.name, workspace=WORKSPACE)
+            test.context.verify(
+                owned.space_id is not None and owned.space_id.startswith("sbx_"),
+                "gateway did not name the SPACE sandbox",
+            )
             owned.delete(client)
             test.context.verify(
                 all(

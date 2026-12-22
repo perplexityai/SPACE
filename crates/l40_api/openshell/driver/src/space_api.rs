@@ -7,10 +7,11 @@
 use std::fmt;
 use std::time::Duration;
 
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_public_api::{
     CreateSandboxRequest, IdempotencyKey, OperationId, PageCursor, PublicErrorCode,
     PublicErrorEnvelope, PublicOperationRecord, PublicPage, PublicSandbox, PublicSandboxId,
-    SandboxOperationResponse,
+    SandboxNetworkPolicyPatch, SandboxOperationResponse, UpdateSandboxRequest,
 };
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
@@ -131,6 +132,14 @@ pub trait SpaceApi: fmt::Debug + Send + Sync + 'static {
 
     /// Reads the progress of an accepted operation.
     async fn get_operation(&self, id: OperationId) -> Result<PublicOperationRecord, SpaceApiError>;
+
+    /// Replace desired policy. Operation success is not host confirmation.
+    async fn set_network_policy(
+        &self,
+        key: &IdempotencyKey,
+        id: PublicSandboxId,
+        policy: &NetworkPolicyV1,
+    ) -> Result<SandboxOperationResponse, SpaceApiError>;
 }
 
 /// Bearer token for the SPACE native API.
@@ -334,6 +343,31 @@ impl SpaceApi for HttpSpaceApi {
             }
         }
         self.send(self.http.request(Method::GET, url)).await
+    }
+
+    async fn set_network_policy(
+        &self,
+        key: &IdempotencyKey,
+        id: PublicSandboxId,
+        policy: &NetworkPolicyV1,
+    ) -> Result<SandboxOperationResponse, SpaceApiError> {
+        let request = UpdateSandboxRequest {
+            metadata: None,
+            resources: None,
+            network_policy: Some(SandboxNetworkPolicyPatch::Set {
+                policy: policy.clone(),
+            }),
+            auto_lifecycle: None,
+        };
+        let http = self
+            .http
+            .request(
+                Method::PATCH,
+                self.url(&["v1", "sandboxes", &id.to_string()]),
+            )
+            .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
+            .json(&request);
+        self.send(http).await
     }
 
     async fn delete_sandbox(

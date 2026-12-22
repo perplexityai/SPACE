@@ -89,6 +89,20 @@ spec:
               value: {{ .Values.driver.defaultImage | quote }}
             - name: OPENSHELL_GATEWAY_MANAGES_LIFECYCLE
               value: {{ .Values.driver.gatewayManagesLifecycle | ternary "true" "false" | quote }}
+            {{- with .Values.driver.gatewayEndpoint }}
+            - name: OPENSHELL_GATEWAY_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.driver.gatewayTls.caSecretName }}
+            - name: OPENSHELL_GATEWAY_CA_CERT
+              value: {{ .Values.driver.gatewayTls.caCert | quote }}
+            {{- end }}
+            {{- if .Values.driver.gatewayTls.clientSecretName }}
+            - name: OPENSHELL_GATEWAY_CLIENT_CERT
+              value: {{ .Values.driver.gatewayTls.clientCert | quote }}
+            - name: OPENSHELL_GATEWAY_CLIENT_KEY
+              value: {{ .Values.driver.gatewayTls.clientKey | quote }}
+            {{- end }}
             {{- with .Values.driver.networkPolicy }}
             - name: OPENSHELL_DRIVER_NETWORK_POLICY
               value: {{ toJson . | quote }}
@@ -123,6 +137,16 @@ spec:
           volumeMounts:
             - name: driver-socket
               mountPath: {{ .Values.socket.directory | quote }}
+            {{- if .Values.driver.gatewayTls.clientSecretName }}
+            - name: gateway-client
+              mountPath: /etc/openshell-gateway-client
+              readOnly: true
+            {{- end }}
+            {{- if .Values.driver.gatewayTls.caSecretName }}
+            - name: gateway-ca
+              mountPath: /etc/openshell-gateway-ca
+              readOnly: true
+            {{- end }}
       containers:
         - name: openshell-gateway
           image: {{ $gatewayImage | quote }}
@@ -237,6 +261,16 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- with .Values.driver.gatewayTls.caSecretName }}
+        - name: gateway-ca
+          secret:
+            secretName: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.driver.gatewayTls.clientSecretName }}
+        - name: gateway-client
+          secret:
+            secretName: {{ . | quote }}
+        {{- end }}
         - name: gateway-config
           configMap:
             name: {{ .Values.service.name }}-config

@@ -101,3 +101,25 @@ fn network_policy_is_parsed_and_an_invalid_one_fails_startup() {
         );
     }
 }
+
+#[test]
+fn gateway_sync_requires_a_complete_transport_and_deny_all_bootstrap() {
+    let config = |extra: &[&str]| driver_config(parse(ENDPOINT, extra).unwrap());
+    assert!(
+        config(&["--gateway-endpoint", ENDPOINT])
+            .unwrap()
+            .gateway_endpoint
+            .is_some()
+    );
+    for endpoint in ["https://127.0.0.1:8080", "http://gateway:8080"] {
+        config(&["--gateway-endpoint", endpoint]).unwrap_err();
+    }
+    config(&[
+        "--gateway-endpoint",
+        ENDPOINT,
+        "--gateway-client-key",
+        "unused",
+    ])
+    .unwrap_err();
+    config(&["--gateway-endpoint", ENDPOINT, "--network-policy", r#"{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"example.com"}],"deny":[]}}"#]).unwrap_err();
+}

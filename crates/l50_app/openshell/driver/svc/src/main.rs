@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
+use pplx_space_openshell_driver::admission::{GatewayTls, gateway_endpoint};
 use pplx_space_openshell_driver::config::DEFAULT_SANDBOX_IMAGE;
 use pplx_space_openshell_driver::{
     DriverConfig, HttpSpaceApi, NetworkPolicyV1, SpaceApiEndpoint, SpaceApiToken,
@@ -63,12 +64,17 @@ struct Cli {
     )]
     gateway_manages_lifecycle: bool,
 
-    /// SPACE network policy (NetworkPolicyV1 JSON) every sandbox is created
-    /// with. Deny-all when unset. Startup fails on a policy SPACE would
-    /// refuse.
-    ///
-    /// DEMO SHORTCUT (not PLA-8991): the same policy for every sandbox; the
-    /// OpenShell spec.policy is neither translated nor applied.
+    /// Gateway supervisor RPC listener. Plaintext is limited to loopback.
+    #[arg(long, env = "OPENSHELL_GATEWAY_ENDPOINT", hide_env_values = true)]
+    gateway_endpoint: Option<String>,
+    #[arg(long, env = "OPENSHELL_GATEWAY_CA_CERT")]
+    gateway_ca_cert: Option<PathBuf>,
+    #[arg(long, env = "OPENSHELL_GATEWAY_CLIENT_CERT")]
+    gateway_client_cert: Option<PathBuf>,
+    #[arg(long, env = "OPENSHELL_GATEWAY_CLIENT_KEY")]
+    gateway_client_key: Option<PathBuf>,
+
+    /// Static policy when sync is disabled. Sync requires deny-all at create.
     #[arg(long, env = "OPENSHELL_DRIVER_NETWORK_POLICY")]
     network_policy: Option<String>,
 }
@@ -82,7 +88,41 @@ fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
         Some(raw) => parse_network_policy(raw)
             .context("invalid --network-policy / OPENSHELL_DRIVER_NETWORK_POLICY")?,
     };
+    let gateway = cli
+        .gateway_endpoint
+        .as_deref()
+        .map(SpaceApiEndpoint::parse)
+        .transpose()
+        .context("invalid OPENSHELL_GATEWAY_ENDPOINT; expected HTTPS or loopback HTTP")?;
+    let tls = match (
+        gateway.as_ref().map(|url| url.as_url().scheme()),
+        cli.gateway_ca_cert,
+        cli.gateway_client_cert,
+        cli.gateway_client_key,
+    ) {
+        (Some("https"), Some(ca), cert, key) => Some(GatewayTls {
+            ca: std::fs::read(ca).context("reading gateway CA")?,
+            client: match (cert, key) {
+                (Some(cert), Some(key)) => Some((
+                    std::fs::read(cert).context("reading gateway client certificate")?,
+                    std::fs::read(key).context("reading gateway client key")?,
+                )),
+                (None, None) => None,
+                _ => anyhow::bail!("gateway client certificate and key must be provided together"),
+            },
+        }),
+        (None | Some("http"), None, None, None) => None,
+        _ => anyhow::bail!("HTTPS requires a gateway CA; TLS settings require HTTPS"),
+    };
+    anyhow::ensure!(
+        gateway.is_none() || network_policy == NetworkPolicyV1::deny_all(),
+        "OPENSHELL_DRIVER_NETWORK_POLICY must be unset or deny-all with gateway sync"
+    );
     Ok(DriverConfig {
+        gateway_endpoint: gateway
+            .map(|url| gateway_endpoint(url.as_url(), tls))
+            .transpose()
+            .context("invalid gateway transport")?,
         socket_path: cli.socket_path,
         space_api_endpoint,
         default_image: cli.default_image,
@@ -100,7 +140,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = driver_config(Cli::parse())?;
+    let cli = Cli::parse();
+    let config = tokio::task::spawn_blocking(move || driver_config(cli)).await??;
     let space_api_token = std::env::var(SPACE_API_TOKEN_ENV)
         .ok()
         .with_context(|| format!("{SPACE_API_TOKEN_ENV} is not set"))?

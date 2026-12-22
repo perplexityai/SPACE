@@ -3,11 +3,13 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/admission.rs",
         "src/binding.rs",
         "src/capabilities.rs",
         "src/config.rs",
         "src/lib.rs",
         "src/lifecycle.rs",
+        "src/policy.rs",
         "src/server.rs",
         "src/service.rs",
         "src/space_api.rs",
@@ -45,12 +47,15 @@ space_rust_library(
         "@crates//:tonic-0.14.6",
         "@crates//:tracing-0.1.44",
         "@crates//:url-2.5.9",
+        "@crates//:uuid-1.26.1",
     ],
 )
 
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/admission.rs",
+        "src/admission/tests.rs",
         "src/binding.rs",
         "src/binding/tests.rs",
         "src/capabilities.rs",
@@ -60,6 +65,8 @@ space_rust_test(
         "src/lib.rs",
         "src/lifecycle.rs",
         "src/lifecycle/tests.rs",
+        "src/policy.rs",
+        "src/policy/tests.rs",
         "src/server.rs",
         "src/server/tests.rs",
         "src/service.rs",
@@ -107,5 +114,6 @@ space_rust_test(
         "@crates//:tower-0.5.3",
         "@crates//:tracing-0.1.44",
         "@crates//:url-2.5.9",
+        "@crates//:uuid-1.26.1",
     ],
 )

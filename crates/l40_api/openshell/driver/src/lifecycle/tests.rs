@@ -70,6 +70,63 @@ async fn create_records_the_binding_and_denies_egress() {
 }
 
 #[tokio::test]
+async fn set_network_policy_replaces_the_policy_with_a_fresh_key_each_time() {
+    let space = FakeSpace::new();
+    let lifecycle = driver(&space);
+    let created = lifecycle.create(binding("sb-1")).await.unwrap();
+    let mut allow = NetworkPolicyV1::deny_all();
+    allow.egress = pplx_space_net_common::EgressPolicyV1::new(
+        pplx_space_net_common::EgressDefaultAction::Deny,
+        vec![pplx_space_net_common::EgressDestinationV1::Domain(
+            "api.github.com".parse().unwrap(),
+        )],
+        Vec::new(),
+    )
+    .unwrap();
+
+    lifecycle
+        .set_network_policy(created.sandbox.id, &allow)
+        .await
+        .unwrap();
+    lifecycle
+        .set_network_policy(created.sandbox.id, &NetworkPolicyV1::deny_all())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        space.network_policies(),
+        [
+            (created.sandbox.id, allow),
+            (created.sandbox.id, NetworkPolicyV1::deny_all())
+        ]
+    );
+    let keys: Vec<_> = space
+        .mutations()
+        .into_iter()
+        .filter_map(|mutation| match mutation {
+            crate::test_support::Mutation::SetNetworkPolicy { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[tokio::test]
+async fn set_network_policy_on_a_missing_sandbox_reports_not_found() {
+    let space = FakeSpace::new();
+
+    let error = driver(&space)
+        .set_network_policy(PublicSandboxId::new(), &NetworkPolicyV1::deny_all())
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, NetworkPolicyError::Space(cause) if cause.code() == Some(&PublicErrorCode::NotFound)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn create_refuses_an_id_already_bound_with_another_definition() {
     let space = FakeSpace::new();
     let lifecycle = driver(&space);

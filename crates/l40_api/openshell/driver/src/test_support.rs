@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_public_api::{
     CreateSandboxRequest, IdempotencyKey, OperationId, OperationKind, OperationState, PageCursor,
     PublicErrorCode, PublicOperationRecord, PublicPage, PublicSandbox, PublicSandboxId,
@@ -35,6 +36,11 @@ pub(crate) enum Mutation {
     Delete {
         key: String,
         sandbox_id: PublicSandboxId,
+    },
+    SetNetworkPolicy {
+        key: String,
+        sandbox_id: PublicSandboxId,
+        policy: Box<NetworkPolicyV1>,
     },
 }
 
@@ -136,7 +142,7 @@ impl FakeSpace {
             .into_iter()
             .filter_map(|mutation| match mutation {
                 Mutation::Delete { key, .. } => Some(key),
-                Mutation::Create { .. } => None,
+                Mutation::Create { .. } | Mutation::SetNetworkPolicy { .. } => None,
             })
             .collect()
     }
@@ -147,7 +153,20 @@ impl FakeSpace {
             .into_iter()
             .filter_map(|mutation| match mutation {
                 Mutation::Create { request, .. } => Some(*request),
-                Mutation::Delete { .. } => None,
+                Mutation::Delete { .. } | Mutation::SetNetworkPolicy { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The network policies the driver set, in order.
+    pub(crate) fn network_policies(&self) -> Vec<(PublicSandboxId, NetworkPolicyV1)> {
+        self.mutations()
+            .into_iter()
+            .filter_map(|mutation| match mutation {
+                Mutation::SetNetworkPolicy {
+                    sandbox_id, policy, ..
+                } => Some((sandbox_id, *policy)),
+                Mutation::Create { .. } | Mutation::Delete { .. } => None,
             })
             .collect()
     }
@@ -546,6 +565,34 @@ impl SpaceApi for FakeSpace {
             late.notified().await;
         }
         Ok(page)
+    }
+
+    async fn set_network_policy(
+        &self,
+        key: &IdempotencyKey,
+        id: PublicSandboxId,
+        policy: &NetworkPolicyV1,
+    ) -> Result<SandboxOperationResponse, SpaceApiError> {
+        let mut state = self.state();
+        state.check_available()?;
+        state.mutations.push(Mutation::SetNetworkPolicy {
+            key: key.as_str().to_owned(),
+            sandbox_id: id,
+            policy: Box::new(policy.clone()),
+        });
+        if !state.sandboxes.iter().any(|sandbox| sandbox.id == id) {
+            return Err(refused(404, PublicErrorCode::NotFound, false));
+        }
+        let operation_id = state.new_operation(
+            OperationKind::UpdateSandbox,
+            OperationState::Succeeded,
+            None,
+        );
+        Ok(SandboxOperationResponse {
+            operation_id,
+            sandbox_id: id,
+            operation: None,
+        })
     }
 
     async fn delete_sandbox(
