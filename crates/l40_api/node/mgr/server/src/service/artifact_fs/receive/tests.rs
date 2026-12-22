@@ -108,6 +108,7 @@ fn receive_keeps_destination_identity_through_scrub_and_publication() {
                         &File::open(case.join("stream")).unwrap(),
                         parent,
                         None,
+                        None,
                         std::time::Instant::now() + crate::host_command::MUTATION_BUDGET,
                     )
                     .unwrap();
@@ -240,7 +241,7 @@ fn a_restarted_send_restores_from_its_complete_stream() {
                 .unwrap();
             assert!(stream_parent.is_some(), "{case}");
             let receive = ReceiveRoot::open(&destination).unwrap();
-            let received = receive.receive_staged(stream_parent, salvaged_offset, None);
+            let received = receive.receive_staged(stream_parent, salvaged_offset, None, None);
             match expected {
                 Some(salvaged) => {
                     assert_eq!(received.unwrap(), salvaged, "{case}");
@@ -295,6 +296,7 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
         &File::open(&source_path).unwrap(),
         None,
         None,
+        None,
         deadline(),
     )
     .unwrap();
@@ -330,6 +332,7 @@ fn validation_pins_bytes_and_rejects_before_scrubbing() {
     let error = ValidatedStream::prepare(
         &root.directory,
         &File::open(&source_path).unwrap(),
+        None,
         None,
         None,
         std::time::Instant::now(),
@@ -588,21 +591,223 @@ fn prepare_error_carries_framing_rejection_reason_and_maps_status() {
 }
 
 #[cfg(target_os = "linux")]
+fn btrfs_send_crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82f6_3b78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+#[cfg(target_os = "linux")]
+fn build_test_send_stream(
+    cmd: u16,
+    subvol_name: &[u8],
+    own_uuid: uuid::Uuid,
+    parent_uuid: Option<uuid::Uuid>,
+) -> Vec<u8> {
+    let append_cmd = |out: &mut Vec<u8>, opcode: u16, attrs: &[(u16, &[u8])]| {
+        let mut payload = Vec::new();
+        for (attr, value) in attrs {
+            payload.extend_from_slice(&attr.to_le_bytes());
+            payload.extend_from_slice(
+                &u16::try_from(value.len())
+                    .expect("attribute length fits in u16")
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(value);
+        }
+        let mut hdr = [0u8; 10];
+        hdr[0..4].copy_from_slice(
+            &u32::try_from(payload.len())
+                .expect("payload length fits in u32")
+                .to_le_bytes(),
+        );
+        hdr[4..6].copy_from_slice(&opcode.to_le_bytes());
+        let mut crc_input = Vec::with_capacity(hdr.len() + payload.len());
+        crc_input.extend_from_slice(&hdr);
+        crc_input.extend_from_slice(&payload);
+        hdr[6..10].copy_from_slice(&btrfs_send_crc32c(&crc_input).to_le_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&payload);
+    };
+
+    let mut out = b"btrfs-stream\0".to_vec();
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let mut attrs: Vec<(u16, &[u8])> = vec![(15, subvol_name), (1, own_uuid.as_bytes())];
+    if let Some(ref parent) = parent_uuid {
+        attrs.push((20, parent.as_bytes()));
+    }
+    append_cmd(&mut out, cmd, &attrs);
+    append_cmd(&mut out, 21, &[]);
+    out
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn receive_staged_with_salvaged_offset_still_enters_validation() {
+fn validate_stream_from_validates_salvaged_suffix_at_offset() {
+    use std::io::Seek;
+
+    use crate::service::btrfs_send_stream::FramingError;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let bad_prefix = b"corrupt-prefix-before-salvaged-stream";
+    let offset = bad_prefix.len() as u64;
+    let own_uuid = uuid::Uuid::from_bytes([1; 16]);
+    let parent_a = uuid::Uuid::from_bytes([2; 16]);
+    let parent_b = uuid::Uuid::from_bytes([3; 16]);
+
+    // 1. Bad prefix + valid suffix with trailing bytes after END must fail with
+    //    DataAfterEnd (not BadMagic, which would happen if offset were ignored).
+    let mut trailing = bad_prefix.to_vec();
+    trailing.extend_from_slice(&build_test_send_stream(1, b"instance.ro", own_uuid, None));
+    trailing.push(0x42);
+    let trailing_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(trailing_file.path(), &trailing).unwrap();
+    let mut f = File::open(trailing_file.path()).unwrap();
+    let err = validate_stream_from(&mut f, offset, None, None, None, deadline).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PrepareError::Framing(FramingError::DataAfterEnd { .. })
+        ),
+        "expected DataAfterEnd, got {err:?}"
+    );
+    let err_at_zero = validate_stream_from(&mut f, 0, None, None, None, deadline).unwrap_err();
+    assert!(matches!(
+        err_at_zero,
+        PrepareError::Framing(FramingError::BadMagic)
+    ));
+
+    // 2. Bad prefix + valid incremental suffix naming parent_b when prepared for
+    //    parent_a must fail with Parent (not BadMagic).
+    let mut wrong_parent = bad_prefix.to_vec();
+    wrong_parent.extend_from_slice(&build_test_send_stream(
+        2,
+        b"instance.ro",
+        own_uuid,
+        Some(parent_b),
+    ));
+    let wrong_parent_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(wrong_parent_file.path(), &wrong_parent).unwrap();
+    let mut f = File::open(wrong_parent_file.path()).unwrap();
+    let err =
+        validate_stream_from(&mut f, offset, Some(parent_a), None, None, deadline).unwrap_err();
+    assert!(
+        matches!(err, PrepareError::Framing(FramingError::Parent { .. })),
+        "expected Parent, got {err:?}"
+    );
+    let err_at_zero =
+        validate_stream_from(&mut f, 0, Some(parent_a), None, None, deadline).unwrap_err();
+    assert!(matches!(
+        err_at_zero,
+        PrepareError::Framing(FramingError::BadMagic)
+    ));
+
+    // 3. Bad prefix + valid suffix naming the expected parent passes and rewinds
+    //    to `offset` so the receiver reads the validated suffix.
+    let mut valid = bad_prefix.to_vec();
+    valid.extend_from_slice(&build_test_send_stream(
+        2,
+        b"instance.ro",
+        own_uuid,
+        Some(parent_a),
+    ));
+    let valid_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(valid_file.path(), &valid).unwrap();
+    let mut f = File::open(valid_file.path()).unwrap();
+    validate_stream_from(&mut f, offset, Some(parent_a), None, None, deadline).unwrap();
+    assert_eq!(f.stream_position().unwrap(), offset);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn find_complete_stream_within_returns_deadline_exceeded_on_expiry() {
+    let own_uuid = uuid::Uuid::from_bytes([4; 16]);
+    let valid = build_test_send_stream(1, b"instance.ro", own_uuid, None);
+    let restarted = [&valid[..valid.len() / 2], valid.as_slice()].concat();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &restarted).unwrap();
+    let f = File::open(file.path()).unwrap();
+
+    // Expired budget must report DeadlineExceeded rather than Ok(None).
+    let err = find_complete_stream_within(&f, None, None, std::time::Duration::ZERO).unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+
+    // Cancellation takes precedence over timeout and reports Cancelled.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = find_complete_stream_within(&f, None, Some(&cancel), std::time::Duration::ZERO)
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Cancelled);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validate_stream_from_refuses_private_copy_larger_than_admitted_length() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let own_uuid = uuid::Uuid::from_bytes([5; 16]);
+    let stream = build_test_send_stream(1, b"instance.ro", own_uuid, None);
+    let len = stream.len() as u64;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &stream).unwrap();
+    let mut f = File::open(file.path()).unwrap();
+
+    let err = validate_stream_from(&mut f, 0, None, Some(len - 1), None, deadline).unwrap_err();
+    match err {
+        PrepareError::Status(status) => assert_eq!(status.code(), tonic::Code::FailedPrecondition),
+        other => panic!("expected FailedPrecondition status, got {other:?}"),
+    }
+
+    validate_stream_from(&mut f, 0, None, Some(len), None, deadline).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn validate_stream_from_requires_instance_ro_and_leaves_existing_entries_untouched() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let own_uuid = uuid::Uuid::from_bytes([6; 16]);
+    let bad_name = build_test_send_stream(1, b"other.ro", own_uuid, None);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), &bad_name).unwrap();
+    let mut f = File::open(file.path()).unwrap();
+
+    let err = validate_stream_from(&mut f, 0, None, None, None, deadline).unwrap_err();
+    match err {
+        PrepareError::Status(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
+        other => panic!("expected InvalidArgument status, got {other:?}"),
+    }
+
+    // Existing `instance` and `instance.ro` are never removed when validation
+    // refuses the staged stream before `receive_validated` runs.
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("snapshot")).unwrap();
-    let stream_path = temp.path().join("snapshot/rootfs.btrfs-send");
-    std::fs::write(&stream_path, b"0123456789not-a-valid-stream").unwrap();
-    let receive = ReceiveRoot::open(temp.path()).unwrap();
+    std::fs::write(temp.path().join("snapshot/rootfs.btrfs-send"), &bad_name).unwrap();
+    std::fs::create_dir(temp.path().join("instance")).unwrap();
+    std::fs::write(temp.path().join("instance/marker"), b"keep-instance").unwrap();
+    std::fs::create_dir(temp.path().join("instance.ro")).unwrap();
+    std::fs::write(temp.path().join("instance.ro/marker"), b"keep-instance-ro").unwrap();
 
-    // Even when a caller supplies a recovered offset, `receive_staged` seeks
-    // and enters `ValidatedStream::prepare` (honoring cancellation before any
-    // scrub or receive).
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    let status = receive
-        .receive_staged(None, Some(10), Some(&cancelled))
+    let receive = ReceiveRoot::open(temp.path()).unwrap();
+    let err = receive
+        .receive_staged(None, None, Some(bad_name.len() as u64), None)
         .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::Cancelled);
+    assert_ne!(err.code(), tonic::Code::Ok);
+    assert_eq!(
+        std::fs::read(temp.path().join("instance/marker")).unwrap(),
+        b"keep-instance",
+        "existing instance must remain untouched on refusal"
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("instance.ro/marker")).unwrap(),
+        b"keep-instance-ro",
+        "existing instance.ro must remain untouched on refusal"
+    );
 }

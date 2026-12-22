@@ -6,6 +6,34 @@ use tonic::Status;
 
 use super::{btrfs, directory, error, remove_at, trusted_paths};
 
+const SALVAGE_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn find_complete_stream_within(
+    stream: &File,
+    parent: Option<uuid::Uuid>,
+    cancel: Option<&CancellationToken>,
+    budget: std::time::Duration,
+) -> Result<Option<u64>, Status> {
+    let deadline = std::time::Instant::now() + budget;
+    let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
+    let stopped = || cancelled() || std::time::Instant::now() >= deadline;
+    let complete = crate::service::btrfs_send_stream::last_complete_stream_expecting_parent(
+        stream, parent, &stopped,
+    )
+    .map_err(error)?;
+    if cancelled() {
+        return Err(Status::cancelled(
+            "btrfs receive cancelled while looking for a complete stream",
+        ));
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(Status::deadline_exceeded(
+            "btrfs receive timed out while looking for a complete stream",
+        ));
+    }
+    Ok(complete)
+}
+
 pub(in crate::service) struct ReceiveRoot {
     directory: File,
 }
@@ -38,13 +66,14 @@ impl ReceiveRoot {
         &self,
         parent: Option<uuid::Uuid>,
         salvaged_offset: Option<u64>,
+        max_bytes: Option<u64>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<u64>, Status> {
         if let Some(offset) = salvaged_offset.filter(|offset| *offset > 0) {
             use std::io::{Seek, SeekFrom};
             let mut stream = self.stream()?;
             stream.seek(SeekFrom::Start(offset)).map_err(error)?;
-            return match self.receive_with_rejection(stream, parent, cancel) {
+            return match self.receive_with_rejection(stream, parent, max_bytes, cancel) {
                 Ok(()) => Ok(Some(offset)),
                 Err((status, rejection)) => {
                     if let Some(reason) = rejection {
@@ -55,7 +84,7 @@ impl ReceiveRoot {
             };
         }
         let (failure, first_rejection) =
-            match self.receive_with_rejection(self.stream()?, parent, cancel) {
+            match self.receive_with_rejection(self.stream()?, parent, max_bytes, cancel) {
                 Ok(()) => return Ok(None),
                 Err((status, _))
                     if matches!(
@@ -68,21 +97,12 @@ impl ReceiveRoot {
                 Err(failed) => failed,
             };
         let mut stream = self.stream()?;
-        let cancelled = || cancel.is_some_and(CancellationToken::is_cancelled);
-        let complete = crate::service::btrfs_send_stream::last_complete_stream_expecting_parent(
-            &stream, parent, &cancelled,
-        )
-        .map_err(error)?;
-        if cancelled() {
-            return Err(Status::cancelled(
-                "btrfs receive cancelled while looking for a complete stream",
-            ));
-        }
+        let complete = find_complete_stream_within(&stream, parent, cancel, SALVAGE_SEARCH_BUDGET)?;
         match complete {
             Some(offset) if offset > 0 => {
                 use std::io::{Seek, SeekFrom};
                 stream.seek(SeekFrom::Start(offset)).map_err(error)?;
-                match self.receive_with_rejection(stream, parent, cancel) {
+                match self.receive_with_rejection(stream, parent, max_bytes, cancel) {
                     Ok(()) => Ok(Some(offset)),
                     Err((status, second_rejection)) => {
                         if let Some(reason) = second_rejection.or(first_rejection) {
@@ -108,7 +128,7 @@ impl ReceiveRoot {
         parent: Option<uuid::Uuid>,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), Status> {
-        self.receive_with_rejection(stream, parent, cancel)
+        self.receive_with_rejection(stream, parent, None, cancel)
             .map_err(|(status, rejection)| {
                 if let Some(reason) = rejection {
                     crate::metrics::node_manager::btrfs_receive_stream_rejected(reason);
@@ -121,6 +141,7 @@ impl ReceiveRoot {
         &self,
         stream: File,
         parent: Option<uuid::Uuid>,
+        max_bytes: Option<u64>,
         cancel: Option<&CancellationToken>,
     ) -> Result<
         (),
@@ -130,8 +151,15 @@ impl ReceiveRoot {
         ),
     > {
         let deadline = std::time::Instant::now() + crate::host_command::MUTATION_BUDGET;
-        let stream = ValidatedStream::prepare(&self.directory, &stream, parent, cancel, deadline)
-            .map_err(PrepareError::into_status_and_rejection)?;
+        let stream = ValidatedStream::prepare(
+            &self.directory,
+            &stream,
+            parent,
+            max_bytes,
+            cancel,
+            deadline,
+        )
+        .map_err(PrepareError::into_status_and_rejection)?;
         self.receive_validated(stream, cancel)
             .map_err(|status| (status, None))
     }
@@ -394,14 +422,11 @@ impl ReceiveRoot {
                     }) {
                         Ok(()) => {}
                         Err(FilterError::Framing(framing_err)) => {
-                            if let crate::service::btrfs_send_stream::StreamFilterError::Framing(
-                                ref inner,
-                            ) = framing_err
-                            {
-                                crate::metrics::node_manager::btrfs_receive_stream_rejected(
-                                    crate::service::btrfs_send_transport::framing_rejection(inner),
-                                );
-                            }
+                            crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                                crate::service::btrfs_send_transport::framing_rejection(
+                                    &framing_err,
+                                ),
+                            );
                             feed_err = Some(Status::invalid_argument(format!(
                                 "invalid btrfs send stream: {framing_err}"
                             )));
@@ -435,13 +460,9 @@ impl ReceiveRoot {
                 && !receiver_failed.is_cancelled()
                 && let Err(framing_err) = filter.finish()
             {
-                if let crate::service::btrfs_send_stream::StreamFilterError::Framing(ref inner) =
-                    framing_err
-                {
-                    crate::metrics::node_manager::btrfs_receive_stream_rejected(
-                        crate::service::btrfs_send_transport::framing_rejection(inner),
-                    );
-                }
+                crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                    crate::service::btrfs_send_transport::framing_rejection(&framing_err),
+                );
                 feed_err = Some(Status::invalid_argument(format!(
                     "invalid btrfs send stream: {framing_err}"
                 )));
@@ -565,6 +586,117 @@ impl PrepareError {
     }
 }
 
+/// Validate `stream` starting at `offset` against v1 framing, the expected
+/// parent, the admitted size bound (if supplied), and the requirement that the
+/// first command names `instance.ro`, then rewind to `offset`.
+#[cfg(target_os = "linux")]
+fn validate_stream_from(
+    stream: &mut File,
+    offset: u64,
+    parent: Option<uuid::Uuid>,
+    max_bytes: Option<u64>,
+    cancel: Option<&CancellationToken>,
+    deadline: std::time::Instant,
+) -> Result<(), PrepareError> {
+    use std::io::{Read, Seek};
+
+    use super::super::btrfs_send_stream::SendStreamFraming;
+
+    const STREAM_HEADER_LEN: usize = 17;
+    const COMMAND_HEADER_LEN: usize = 10;
+
+    let check_budget = || {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(PrepareError::Status(Status::cancelled(
+                "btrfs receive validation cancelled",
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(PrepareError::Status(Status::deadline_exceeded(
+                "btrfs receive validation timed out",
+            )));
+        }
+        Ok(())
+    };
+    check_budget()?;
+    if let Some(max_len) = max_bytes {
+        let actual_len = stream
+            .metadata()
+            .map_err(|err| PrepareError::Status(error(err)))?
+            .len();
+        if actual_len > max_len {
+            return Err(PrepareError::Status(Status::failed_precondition(format!(
+                "staged btrfs send stream grew from admitted {max_len} bytes to {actual_len} bytes"
+            ))));
+        }
+    }
+    stream
+        .seek(std::io::SeekFrom::Start(offset))
+        .map_err(|err| PrepareError::Status(error(err)))?;
+    let mut framing = SendStreamFraming::expecting_parent(parent);
+    let mut buffer = [0_u8; 128 * 1024];
+    let mut initial_buf = Vec::new();
+    let mut first_cmd_end: Option<usize> = None;
+    let mut checked_initial_subvol = false;
+    loop {
+        check_budget()?;
+        let count = stream
+            .read(&mut buffer)
+            .map_err(|err| PrepareError::Status(error(err)))?;
+        if count == 0 {
+            break;
+        }
+        let data = buffer
+            .get(..count)
+            .ok_or_else(|| PrepareError::Status(error("invalid read length")))?;
+        framing.feed(data).map_err(PrepareError::Framing)?;
+        if !checked_initial_subvol {
+            let need = first_cmd_end
+                .map(|end| end.saturating_sub(initial_buf.len()))
+                .unwrap_or(data.len());
+            let take = data.len().min(need);
+            if let Some(prefix) = data.get(..take) {
+                initial_buf.extend_from_slice(prefix);
+            }
+            if first_cmd_end.is_none()
+                && let Some(&[l0, l1, l2, l3]) =
+                    initial_buf.get(STREAM_HEADER_LEN..STREAM_HEADER_LEN + 4)
+            {
+                let payload_len = usize::try_from(u32::from_le_bytes([l0, l1, l2, l3]))
+                    .map_err(|_| PrepareError::Status(error("command length overflow")))?;
+                let end = STREAM_HEADER_LEN + COMMAND_HEADER_LEN + payload_len;
+                first_cmd_end = Some(end);
+                // If `data` carried more bytes than the first command, trim to
+                // the first command boundary so `validate_initial_stream_subvolume`
+                // inspects only the complete first command.
+                if initial_buf.len() > end {
+                    initial_buf.truncate(end);
+                }
+            }
+            if let Some(end) = first_cmd_end
+                && let Some(first_cmd_bytes) = initial_buf.get(..end)
+            {
+                crate::service::btrfs_delegation::validate_initial_stream_subvolume(
+                    first_cmd_bytes,
+                )
+                .map_err(PrepareError::Status)?;
+                initial_buf.clear();
+                checked_initial_subvol = true;
+            }
+        }
+    }
+    framing.finish().map_err(PrepareError::Framing)?;
+    if !checked_initial_subvol {
+        return Err(PrepareError::Status(Status::invalid_argument(
+            "btrfs send stream missing initial subvolume command",
+        )));
+    }
+    stream
+        .seek(std::io::SeekFrom::Start(offset))
+        .map_err(|err| PrepareError::Status(error(err)))?;
+    Ok(())
+}
+
 /// The receiver consumes the same private inode that passed validation. An
 /// open source fd alone is insufficient: cache peers can still write that inode.
 struct ValidatedStream(File);
@@ -575,30 +707,25 @@ impl ValidatedStream {
         directory: &File,
         mut source: &File,
         parent: Option<uuid::Uuid>,
+        max_bytes: Option<u64>,
         cancel: Option<&CancellationToken>,
         deadline: std::time::Instant,
     ) -> Result<Self, PrepareError> {
-        use std::io::{Read, Seek};
+        use std::io::Seek;
 
         use nix::fcntl::{OFlag, openat};
         use nix::sys::stat::Mode;
 
-        use super::super::btrfs_send_stream::SendStreamFraming;
-
-        let check_budget = || {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(PrepareError::Status(Status::cancelled(
-                    "btrfs receive validation cancelled",
-                )));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(PrepareError::Status(Status::deadline_exceeded(
-                    "btrfs receive validation timed out",
-                )));
-            }
-            Ok(())
-        };
-        check_budget()?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(PrepareError::Status(Status::cancelled(
+                "btrfs receive validation cancelled",
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(PrepareError::Status(Status::deadline_exceeded(
+                "btrfs receive validation timed out",
+            )));
+        }
         if !source
             .metadata()
             .map_err(|err| PrepareError::Status(error(err)))?
@@ -631,28 +758,7 @@ impl ValidatedStream {
         let offset = source
             .stream_position()
             .map_err(|err| PrepareError::Status(error(err)))?;
-        stream
-            .seek(std::io::SeekFrom::Start(offset))
-            .map_err(|err| PrepareError::Status(error(err)))?;
-        let mut framing = SendStreamFraming::expecting_parent(parent);
-        let mut buffer = [0_u8; 128 * 1024];
-        loop {
-            check_budget()?;
-            let count = stream
-                .read(&mut buffer)
-                .map_err(|err| PrepareError::Status(error(err)))?;
-            if count == 0 {
-                break;
-            }
-            let data = buffer
-                .get(..count)
-                .ok_or_else(|| PrepareError::Status(error("invalid read length")))?;
-            framing.feed(data).map_err(PrepareError::Framing)?;
-        }
-        framing.finish().map_err(PrepareError::Framing)?;
-        stream
-            .seek(std::io::SeekFrom::Start(offset))
-            .map_err(|err| PrepareError::Status(error(err)))?;
+        validate_stream_from(&mut stream, offset, parent, max_bytes, cancel, deadline)?;
         Ok(Self(stream))
     }
 
@@ -661,6 +767,7 @@ impl ValidatedStream {
         _directory: &File,
         _source: &File,
         _parent: Option<uuid::Uuid>,
+        _max_bytes: Option<u64>,
         _cancel: Option<&CancellationToken>,
         _deadline: std::time::Instant,
     ) -> Result<Self, PrepareError> {

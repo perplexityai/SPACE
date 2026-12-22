@@ -104,7 +104,7 @@ fn authorize_stream_receive_target(
 /// Validate that the first validated command in `initial_validated` names
 /// `instance.ro` (the only subvolume publication and cleanup manage) and that
 /// no secondary `SUBVOL` or `SNAPSHOT` command appears in the preflight buffer.
-fn validate_initial_stream_subvolume(initial_validated: &[u8]) -> Result<(), Status> {
+pub(super) fn validate_initial_stream_subvolume(initial_validated: &[u8]) -> Result<(), Status> {
     const STREAM_HEADER_LEN: usize = 17;
     const COMMAND_HEADER_LEN: usize = 10;
     const BTRFS_SEND_C_SUBVOL: u16 = 1;
@@ -1420,12 +1420,12 @@ impl NodeManagerService {
             Resolved {
                 template: TemplateBuildTarget,
                 stream_parent: Option<uuid::Uuid>,
-                stream_len: Option<u64>,
+                stream_len: u64,
             },
             NeedsRecovery {
                 passing: Vec<(TemplateBuildTarget, ())>,
                 first: std::io::Error,
-                stream_len: Option<u64>,
+                stream_len: u64,
             },
         }
 
@@ -1480,7 +1480,7 @@ impl NodeManagerService {
                 // pinned sandbox root, following no link, without blocking, and
                 // only if it is a regular file with one link.
                 let stream = artifact_fs::receive::ReceiveRoot::open(&sandbox_root)?.stream()?;
-                let stream_len = stream.metadata().ok().map(|metadata| metadata.len());
+                let stream_len = stream.metadata().map_err(artifact_fs::error)?.len();
                 let cancelled = || {
                     cancel
                         .as_ref()
@@ -1523,9 +1523,9 @@ impl NodeManagerService {
             ParentProbe::Resolved { stream_len, .. }
             | ParentProbe::NeedsRecovery { stream_len, .. } => *stream_len,
         };
-        let restore_reservation_bytes = stream_len.map(|len| {
-            len.saturating_add(self.disk_admission.config().allocation_reservation_bytes)
-        });
+        let restore_reservation_bytes = Some(
+            stream_len.saturating_add(self.disk_admission.config().allocation_reservation_bytes),
+        );
         let disk_reservation = self.disk_admission.reserve(
             crate::disk_admission::DiskAllocationOperation::BtrfsReceiveInstance,
             restore_reservation_bytes,
@@ -1558,12 +1558,13 @@ impl NodeManagerService {
                 receive.receive_staged(
                     stream_parent,
                     salvaged_offset,
+                    Some(stream_len),
                     owner.as_ref().map(|owner| &owner.cancel),
                 )
             })
             .await
             .inspect_err(|status| {
-                if should_record_receive_failure(status) {
+                if should_record_staged_receive_failure(status) {
                     crate::metrics::node_manager::btrfs_receive_failed();
                     tracing::warn!(
                         sandbox_id,
@@ -1767,6 +1768,11 @@ impl NodeManagerService {
                         })
                         .map_err(|err| match err {
                             super::btrfs_send_stream::FilterError::Framing(framing_err) => {
+                                crate::metrics::node_manager::btrfs_receive_stream_rejected(
+                                    crate::service::btrfs_send_transport::framing_rejection(
+                                        &framing_err,
+                                    ),
+                                );
                                 Status::invalid_argument(format!(
                                     "invalid btrfs send stream: {framing_err}"
                                 ))
@@ -2222,11 +2228,21 @@ fn map_parent_lookup_error(error: std::io::Error, cancelled: bool, timed_out: bo
     ))
 }
 
+/// For template/parent selection before receive starts, `FailedPrecondition`
+/// means the node cannot satisfy the template lineage (caller falls back to
+/// another codec) and `Cancelled` means the caller stopped waiting.
 fn should_record_receive_failure(status: &Status) -> bool {
     !matches!(
         status.code(),
         tonic::Code::Cancelled | tonic::Code::FailedPrecondition
     )
+}
+
+/// For `receive_staged`, `artifact_fs::error()` maps filesystem errors to
+/// `FailedPrecondition`, so every non-cancelled failure must record the metric
+/// and warning.
+fn should_record_staged_receive_failure(status: &Status) -> bool {
+    status.code() != tonic::Code::Cancelled
 }
 
 #[cfg(test)]
@@ -2292,6 +2308,24 @@ mod parent_lookup_tests {
             "timed out"
         )));
         assert!(should_record_receive_failure(&Status::internal("io error")));
+
+        // Staged receive maps filesystem errors to FailedPrecondition via
+        // artifact_fs::error(), so only Cancelled is excluded there.
+        assert!(!should_record_staged_receive_failure(&Status::cancelled(
+            "stop"
+        )));
+        assert!(should_record_staged_receive_failure(
+            &Status::failed_precondition("filesystem error")
+        ));
+        assert!(should_record_staged_receive_failure(
+            &Status::invalid_argument("bad stream")
+        ));
+        assert!(should_record_staged_receive_failure(
+            &Status::deadline_exceeded("timed out")
+        ));
+        assert!(should_record_staged_receive_failure(&Status::internal(
+            "io error"
+        )));
     }
 
     #[test]
