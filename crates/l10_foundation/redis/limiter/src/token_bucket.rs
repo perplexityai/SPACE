@@ -62,9 +62,8 @@ pub enum BucketError {
 ///
 /// One atomic `EVALSHA` per admission performs refill + consume + TTL using the
 /// Redis server clock, so every client replica shares one rate with no
-/// client-clock skew, no `SELECT … FOR UPDATE`, and no transaction. The connection pool is lazy, so constructing this never blocks
-/// on Redis reachability; connection failures surface at consume time and the
-/// caller fails open.
+/// client-clock skew, no `SELECT … FOR UPDATE`, and no transaction. Construction
+/// never blocks on Redis reachability; a failed check lets the caller fail open.
 #[derive(Clone)]
 pub struct RedisTokenBucket {
     backend: Backend,
@@ -95,10 +94,7 @@ struct ClusterPoolInner {
 }
 
 enum ColdSetupFailure {
-    Redis {
-        error: Option<redis::RedisError>,
-        message: String,
-    },
+    Redis(redis::RedisError),
     Timeout(Duration),
 }
 
@@ -107,7 +103,7 @@ struct ClusterPoolState {
     size: usize,
     waiting: usize,
     growing: bool,
-    growth_retry_after: Option<Instant>,
+    growth_retry_after: Option<tokio::time::Instant>,
     cold_setup_generation: u64,
     last_cold_failure: Option<(u64, ColdSetupFailure)>,
 }
@@ -115,6 +111,7 @@ struct ClusterPoolState {
 struct ClusterLease {
     pool: ClusterPool,
     conn: Option<ClusterConnection>,
+    reusable: bool,
 }
 
 impl std::ops::Deref for ClusterLease {
@@ -139,7 +136,11 @@ impl Drop for ClusterLease {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             let mut state = self.pool.lock_state();
-            state.idle.push(conn);
+            if self.reusable {
+                state.idle.push(conn);
+            } else {
+                state.size -= 1;
+            }
             drop(state);
             self.pool.inner.available.notify_one();
         }
@@ -231,6 +232,7 @@ impl ClusterPool {
                 return Ok(ClusterLease {
                     pool: self.clone(),
                     conn: Some(conn),
+                    reusable: true,
                 });
             }
             state.waiting += 1;
@@ -245,38 +247,34 @@ impl ClusterPool {
             // established concurrently cannot miss this waiter.
             notified.as_mut().enable();
 
-            let should_grow = {
+            let (should_grow, retry_at) = {
                 let mut state = self.lock_state();
                 if let Some(conn) = state.idle.pop() {
                     return Ok(ClusterLease {
                         pool: self.clone(),
                         conn: Some(conn),
+                        reusable: true,
                     });
                 }
                 if state.size == 0
-                    && let Some((generation, failure)) = &mut state.last_cold_failure
+                    && let Some((generation, failure)) = &state.last_cold_failure
                     && *generation != seen_cold_generation
                 {
                     return Err(match failure {
-                        ColdSetupFailure::Redis { error, message } => match error.take() {
-                            Some(err) => BucketError::Redis(err),
-                            None => {
-                                BucketError::Redis(std::io::Error::other(message.clone()).into())
-                            }
-                        },
+                        ColdSetupFailure::Redis(err) => BucketError::Redis(err.clone()),
                         ColdSetupFailure::Timeout(timeout) => BucketError::Timeout(*timeout),
                     });
                 }
                 let backoff_elapsed = state.size == 0
                     || state
                         .growth_retry_after
-                        .is_none_or(|retry_at| Instant::now() >= retry_at);
+                        .is_none_or(|retry_at| tokio::time::Instant::now() >= retry_at);
                 if !state.growing && state.size < self.inner.max_size && backoff_elapsed {
                     state.growing = true;
                     state.growth_retry_after = None;
-                    true
+                    (true, None)
                 } else {
-                    false
+                    (false, state.growth_retry_after)
                 }
             };
 
@@ -284,17 +282,24 @@ impl ClusterPool {
                 self.spawn_growth();
             }
 
-            notified.await;
+            // A failed dial may be the last event while every warm lease is
+            // busy. Don't depend on another request to restart growth.
+            if let Some(at) = retry_at {
+                let _wake = tokio::time::timeout_at(at, notified).await;
+            } else {
+                notified.await;
+            }
         }
     }
 
     fn spawn_growth(&self) {
         let inner = Arc::clone(&self.inner);
+        let guard = GrowthGuard {
+            inner: Arc::clone(&inner),
+            finished: false,
+        };
         tokio::spawn(async move {
-            let mut guard = GrowthGuard {
-                inner: Arc::clone(&inner),
-                finished: false,
-            };
+            let mut guard = guard;
             let outcome =
                 tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, inner.client.get_async_connection())
                     .await;
@@ -309,25 +314,16 @@ impl ClusterPool {
                     state.size += 1;
                     state.idle.push(conn);
                     state.growth_retry_after = None;
-                    drop(state);
-                    inner.available.notify_one();
+                    state.last_cold_failure = None;
                 }
                 Ok(Err(err)) => {
                     if state.size == 0 {
                         state.cold_setup_generation = state.cold_setup_generation.wrapping_add(1);
                         let generation = state.cold_setup_generation;
-                        let message = err.to_string();
-                        state.last_cold_failure = Some((
-                            generation,
-                            ColdSetupFailure::Redis {
-                                error: Some(err),
-                                message,
-                            },
-                        ));
-                        drop(state);
-                        inner.available.notify_waiters();
+                        state.last_cold_failure = Some((generation, ColdSetupFailure::Redis(err)));
                     } else {
-                        state.growth_retry_after = Some(Instant::now() + CLUSTER_GROWTH_BACKOFF);
+                        state.growth_retry_after =
+                            Some(tokio::time::Instant::now() + CLUSTER_GROWTH_BACKOFF);
                     }
                 }
                 Err(_) => {
@@ -336,13 +332,16 @@ impl ClusterPool {
                         let generation = state.cold_setup_generation;
                         state.last_cold_failure =
                             Some((generation, ColdSetupFailure::Timeout(CLUSTER_SETUP_TIMEOUT)));
-                        drop(state);
-                        inner.available.notify_waiters();
                     } else {
-                        state.growth_retry_after = Some(Instant::now() + CLUSTER_GROWTH_BACKOFF);
+                        state.growth_retry_after =
+                            Some(tokio::time::Instant::now() + CLUSTER_GROWTH_BACKOFF);
                     }
                 }
             }
+            // One waiter takes the new connection; another can start the
+            // next dial. On failure all waiters must also learn the retry time.
+            drop(state);
+            inner.available.notify_waiters();
         });
     }
 }
@@ -376,8 +375,17 @@ impl RedisTokenBucket {
     /// Like [`Self::from_url`], for a cluster-mode-enabled cluster reached
     /// through its configuration endpoint (or any one node). The pool opens
     /// up to 64 independent cluster connections as concurrent demand grows.
+    /// Start one bounded discovery in a Tokio runtime. Outside a runtime the
+    /// first checkout starts it instead. Neither path spends a token.
     pub fn from_cluster_url(url: &str) -> Result<Self, BucketError> {
-        Self::from_cluster_config(url, PoolConfig::new(CLUSTER_POOL_MAX_SIZE))
+        let bucket = Self::from_cluster_config(url, PoolConfig::new(CLUSTER_POOL_MAX_SIZE))?;
+        if let Backend::Cluster(pool) = &bucket.backend
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            pool.lock_state().growing = true;
+            pool.spawn_growth();
+        }
+        Ok(bucket)
     }
 
     fn from_cluster_config(url: &str, pool_config: PoolConfig) -> Result<Self, BucketError> {
@@ -414,7 +422,9 @@ impl RedisTokenBucket {
             }
             Backend::Cluster(pool) => {
                 let mut conn = pool.get().await?;
+                conn.reusable = false;
                 command.query_async::<()>(&mut *conn).await?;
+                conn.reusable = true;
             }
         }
         Ok(())
@@ -474,7 +484,14 @@ impl RedisTokenBucket {
             Backend::Cluster(pool) => {
                 let mut conn = pool.get().await?;
                 *checkout = Some((Instant::now(), pool.status()));
-                invocation.invoke_async(&mut *conn).await?
+                // Dropping a multiplexed request does not drain its reply.
+                // Until a response arrives, cancellation must retire this
+                // lease, not queue the next charge behind a stalled socket.
+                conn.reusable = false;
+                let result = invocation.invoke_async(&mut *conn).await;
+                conn.reusable =
+                    !matches!(&result, Err(e) if e.is_timeout() || e.is_unrecoverable_error());
+                result?
             }
         };
         let remaining = remaining

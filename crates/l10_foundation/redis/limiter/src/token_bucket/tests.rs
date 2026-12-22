@@ -329,6 +329,33 @@ async fn slow_to_connect_proxy(
 }
 
 #[tokio::test]
+async fn a_cluster_bucket_discovers_shards_before_its_first_charge() -> TestResult {
+    let Some((_node, url)) = try_redis_cluster_url().await? else {
+        return Ok(());
+    };
+    let target = url.trim_start_matches("redis://").trim_end_matches('/');
+    let (proxied, _proxy) = slow_to_connect_proxy(target.to_owned(), SHORT_TIMEOUT * 3).await;
+    let bucket = RedisTokenBucket::from_cluster_url(&proxied)?.with_timeout(SHORT_TIMEOUT);
+    let Backend::Cluster(pool) = &bucket.backend else {
+        panic!("a cluster bucket");
+    };
+    tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, async {
+        while pool.status().available == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no connection before the first request");
+    let key = format!("test:warmup:{}", Uuid::now_v7());
+    assert!(matches!(
+        bucket.consume(&key, 0.001, 1.0, 1.0).await?,
+        ConsumeOutcome::Admitted { .. }
+    ));
+    bucket.clear(&key).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
     let Some((_node, url)) = try_redis_cluster_url().await? else {
         return Ok(());
@@ -400,13 +427,16 @@ async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
         second.local_addr()?.port()
     );
     let stalled = Arc::new(AtomicBool::new(false));
+    let stall_next_command = Arc::new(AtomicBool::new(false));
     for (listener, unrelated) in [(first, false), (second, true)] {
         let slots = slots.clone();
         let stalled = Arc::clone(&stalled);
+        let stall_next_command = Arc::clone(&stall_next_command);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let slots = slots.clone();
                 let stalled = Arc::clone(&stalled);
+                let stall_next_command = Arc::clone(&stall_next_command);
                 tokio::spawn(async move {
                     let mut decoder = Default::default();
                     while let Ok(value) =
@@ -423,6 +453,9 @@ async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
                                 format!("+{}\r\n", args.get(1).map_or("PONG", String::as_str))
                             }
                             "CLUSTER" => slots.clone(),
+                            "EVALSHA" if stall_next_command.swap(false, Ordering::AcqRel) => {
+                                std::future::pending::<String>().await
+                            }
                             "EVALSHA" if !unrelated => "*2\r\n:0\r\n$1\r\n0\r\n".to_owned(),
                             "DEL" if !unrelated => ":1\r\n".to_owned(),
                             _ => panic!("unexpected command: {args:?}"),
@@ -445,6 +478,55 @@ async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
         ));
     }
     tokio::time::timeout(CONSUME_TIMEOUT, bucket.clear(key)).await??;
+    // Only this socket loses its reply. A subsequent take must not queue
+    // behind the abandoned command when a replacement can serve it.
+    stalled.store(false, Ordering::Release);
+    stall_next_command.store(true, Ordering::Release);
+    let short = bucket.with_timeout(SHORT_TIMEOUT);
+    let start = Instant::now();
+    assert_timed_out(short.consume(key, 1.0, 1.0, 1.0).await, start);
+    assert!(matches!(
+        short.consume(key, 1.0, 1.0, 1.0).await?,
+        ConsumeOutcome::RateLimited { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_cluster_checkouts_can_grow_without_another_arrival() -> TestResult {
+    let Some((_node, url)) = try_redis_cluster_url().await? else {
+        return Ok(());
+    };
+    let bucket = RedisTokenBucket::from_cluster_config(&url, PoolConfig::new(2))?;
+    let Backend::Cluster(pool) = &bucket.backend else {
+        panic!("a cluster bucket");
+    };
+    // Both borrowers arrive cold and neither can return its lease until
+    // the other is ready. Finishing one dial must unblock the next.
+    let (_first, _second) = tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, async {
+        tokio::try_join!(pool.get(), pool.get())
+    })
+    .await
+    .expect("second borrower waited for a third arrival")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiter_retries_growth_when_the_cooldown_ends() -> TestResult {
+    let Some((_node, url)) = try_redis_cluster_url().await? else {
+        return Ok(());
+    };
+    let bucket = RedisTokenBucket::from_cluster_config(&url, PoolConfig::new(2))?;
+    let Backend::Cluster(pool) = &bucket.backend else {
+        panic!("a cluster bucket");
+    };
+    let _busy = pool.get().await?;
+    // Start just before a failed dial's cooldown ends. The only borrower
+    // keeps its lease, so no return or new caller will wake this waiter.
+    pool.lock_state().growth_retry_after = Some(tokio::time::Instant::now() + SHORT_TIMEOUT);
+    let _second = tokio::time::timeout(CLUSTER_SETUP_TIMEOUT, pool.get())
+        .await
+        .expect("checkout did not retry after cooldown")?;
     Ok(())
 }
 
