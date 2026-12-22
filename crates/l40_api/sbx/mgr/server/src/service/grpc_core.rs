@@ -228,6 +228,11 @@ impl SandboxManagerService {
             super::validation::required_environment(request.get_ref(), environment)?;
         let span = tracing::info_span!("sbxmgr.create", template = %request.get_ref().template);
         let publish_node_state = !should_skip_node_publish(&request);
+        let guarded = !request.get_ref().expected_policy_ref.is_empty();
+        // The default the template hint was checked against, which a guarded
+        // Create answers for an inheriting sandbox without asking again.
+        let mut checked_default = None;
+        let checked_default_slot = &mut checked_default;
         let mut result = async move {
             let req = request.get_ref();
             let sandbox_owner = Self::authorize_create_sandbox_owner(&peer, req)?;
@@ -335,7 +340,8 @@ impl SandboxManagerService {
                 req.template_network_policy_authority,
             )?;
             if let Some(policy) = &template_hint {
-                self.template_network_policies
+                *checked_default_slot = self
+                    .template_network_policies
                     .require_hint(template, policy, req.network_policy.is_none())
                     .await?;
             }
@@ -622,6 +628,15 @@ impl SandboxManagerService {
         }
         .instrument(span)
         .await;
+        if guarded && let Ok(response) = result.as_ref() {
+            let accepted = self
+                .held_policy_ref(&response.get_ref().sandbox_id, checked_default)
+                .await;
+            result = result.and_then(|mut response| {
+                response.get_mut().accepted_policy_ref = accepted?;
+                Ok(response)
+            });
+        }
         if let Ok(response) = result.as_mut() {
             response.get_mut().environment = environment.map(|reference| reference.to_string());
         }
@@ -629,6 +644,20 @@ impl SandboxManagerService {
             mark_sandbox_dirty(&self.db, &response.get_ref().sandbox_id);
         }
         result
+    }
+
+    /// The reference of the effective policy `sandbox_id` holds, taking
+    /// `template_default`, when given, as its template's default.
+    async fn held_policy_ref(
+        &self,
+        sandbox_id: &str,
+        template_default: Option<super::network_policy::EffectiveNetworkPolicy>,
+    ) -> Result<String, Status> {
+        let sandbox = self.lookup_sandbox(sandbox_id)?;
+        let policy = self
+            .effective_network_policy_with_default(&sandbox, template_default)
+            .await?;
+        Ok(super::network_policy::effective_network_policy_ref(&sandbox, &policy)?.to_string())
     }
 
     pub(super) async fn start(

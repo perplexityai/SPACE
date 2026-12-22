@@ -418,3 +418,191 @@ async fn a_guarded_inheriting_create_needs_a_template_hint() {
     assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
     assert_eq!(fixture.row_count(), 0);
 }
+
+/// Drop the insert fence so Create can finish, and give it a cache root.
+fn unfenced(fixture: &mut Fixture) -> tempfile::TempDir {
+    fixture
+        .service
+        .db_conn()
+        .unwrap()
+        .execute_batch("DROP TRIGGER create_after_lookup_insert_fence")
+        .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fixture.service.create_cache_dir = Some(cache.path().to_owned());
+    cache
+}
+
+/// A guarded Create answers the reference of the policy the new sandbox
+/// holds: its own override, the seed under its own ID, or the default
+/// Template Manager serves, which may be newer than the hint. An unguarded
+/// Create answers none.
+#[tokio::test]
+async fn a_guarded_create_answers_the_reference_of_the_policy_it_holds() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let requested = policy("api.example.test");
+    let hash = network_policy_hash(&requested);
+    let served = policy("served.example.test");
+    let served_hash = network_policy_hash(&served);
+    let cluster = |scope, owner: &str, generation, hash: &str| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, hash)
+            .unwrap()
+            .to_string()
+    };
+    struct Case {
+        name: &'static str,
+        request: CreateRequest,
+        accepted: String,
+    }
+    let override_id = SandboxId::new().to_string();
+    let seed_id = SandboxId::new().to_string();
+    let inheriting_id = SandboxId::new().to_string();
+    let unguarded_id = SandboxId::new().to_string();
+    let cases = [
+        Case {
+            name: "override",
+            request: CreateRequest {
+                sandbox_id: Some(override_id.clone()),
+                network_policy: Some(policy_proto(&requested)),
+                network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                network_policy_generation: 5,
+                expected_policy_ref: cluster(Sandbox, &override_id, 5, &hash),
+                ..create_request()
+            },
+            accepted: cluster(Sandbox, &override_id, 5, &hash),
+        },
+        Case {
+            name: "seed",
+            request: CreateRequest {
+                sandbox_id: Some(seed_id.clone()),
+                network_policy: Some(policy_proto(&requested)),
+                network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                network_policy_generation: 0,
+                expected_policy_ref: cluster(Template, TEMPLATE, 2, &hash),
+                ..create_request()
+            },
+            accepted: cluster(Sandbox, &seed_id, 0, &hash),
+        },
+        Case {
+            name: "inheriting",
+            request: CreateRequest {
+                sandbox_id: Some(inheriting_id.clone()),
+                template_network_policy: Some(policy_proto(&requested)),
+                template_network_policy_generation: 3,
+                template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                expected_policy_ref: cluster(Template, TEMPLATE, 3, &hash),
+                ..create_request()
+            },
+            accepted: cluster(Template, TEMPLATE, 4, &served_hash),
+        },
+        Case {
+            name: "unguarded",
+            request: CreateRequest {
+                sandbox_id: Some(unguarded_id.clone()),
+                network_policy: Some(policy_proto(&requested)),
+                network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                network_policy_generation: 5,
+                ..create_request()
+            },
+            accepted: String::new(),
+        },
+    ];
+    for case in cases {
+        let build = TemplateBuild::new();
+        let mut fixture = Fixture::new(
+            crate::db::test_conn(),
+            serving_default(&build, &served, 4),
+            FakeNodeManager::default(),
+        );
+        let _cache = unfenced(&mut fixture);
+
+        let created = fixture
+            .create(CreateRequest {
+                boot_mode: BootMode::Cold as i32,
+                ..case.request
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+
+        assert!(!created.reused_existing, "{}", case.name);
+        assert_eq!(created.accepted_policy_ref, case.accepted, "{}", case.name);
+    }
+}
+
+/// A guarded Create that reuses its requested sandbox writes no policy: it
+/// answers the reference of the policy the sandbox already holds, and the
+/// caller decides.
+#[tokio::test]
+async fn a_guarded_reuse_answers_the_existing_reference_and_writes_no_policy() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    let served = policy("served.example.test");
+    let build = TemplateBuild::new();
+    let fixture = Fixture::new(
+        conn,
+        serving_default(&build, &served, 4),
+        FakeNodeManager::default(),
+    );
+    let before = fixture.row(&id).unwrap();
+    let requested = policy("api.example.test");
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        5,
+        network_policy_hash(&requested),
+    )
+    .unwrap();
+
+    let created = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id.clone()),
+            network_policy: Some(policy_proto(&requested)),
+            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+            network_policy_generation: 5,
+            expected_policy_ref: reference.to_string(),
+            ..create_request()
+        })
+        .await
+        .unwrap();
+
+    assert!(created.reused_existing);
+    assert_eq!(
+        created.accepted_policy_ref,
+        EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            TEMPLATE,
+            4,
+            network_policy_hash(&served),
+        )
+        .unwrap()
+        .to_string()
+    );
+    let after = fixture.row(&id).unwrap();
+    assert_eq!(
+        after.network_policy_override,
+        before.network_policy_override
+    );
+    assert_eq!(
+        after.network_policy_generation,
+        before.network_policy_generation
+    );
+    assert_eq!(
+        after.network_policy_authority,
+        before.network_policy_authority
+    );
+}
