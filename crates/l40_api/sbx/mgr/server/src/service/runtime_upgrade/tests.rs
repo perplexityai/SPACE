@@ -2174,6 +2174,13 @@ fn requests_are_parsed_strictly() {
             Box::new(|r| r.start.as_mut().unwrap().target_state = WakeTargetState::Stopped as i32),
         ),
         (
+            "expected policy reference",
+            Box::new(|r| {
+                r.start.as_mut().unwrap().expected_policy_ref =
+                    "cluster:sandbox:owner:1:hash".into();
+            }),
+        ),
+        (
             "empty attempt id",
             Box::new(|r| r.attempt_id = Some(String::new())),
         ),

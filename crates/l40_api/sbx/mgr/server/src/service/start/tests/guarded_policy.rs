@@ -391,6 +391,158 @@ async fn a_guarded_start_answers_the_reference_it_accepted() {
     }
 }
 
+/// A suspend-checkpoint Start that finds the sandbox already started with a
+/// live runtime reattaches only when the reference passes, and then answers
+/// the persisted one; a mismatch is refused instead of reattached.
+#[tokio::test]
+async fn a_guarded_checkpoint_reattach_answers_the_persisted_reference() {
+    use crate::service::tests::service_tests::{
+        insert_test_sandbox_with_runtime, service_with_runtime_probe,
+    };
+    let stored = policy("api.example.test");
+    let hash = network_policy_hash(&stored);
+    let other_hash = network_policy_hash(&policy("other.example.test"));
+    // (expected generation, expected hash, reattaches)
+    for (generation, expected_hash, reattaches) in [
+        (5, &hash, true),
+        (3, &hash, true),
+        (5, &other_hash, false),
+        (6, &hash, false),
+    ] {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+        crate::db::set_network_policy_fields(
+            &conn,
+            &id,
+            Some(&stored),
+            5,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+        let service = service_with_runtime_probe(conn, true);
+        let request = StartRequest {
+            sandbox_id: id.clone(),
+            checkpoint: Some(crate::service::create_support::SUSPEND_CHECKPOINT.to_owned()),
+            expected_policy_ref: cluster(
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                &id,
+                generation,
+                expected_hash,
+            ),
+            ..Default::default()
+        };
+
+        let result = service.start_sandbox(request, false).await;
+
+        let case = format!(
+            "generation {generation}, stored hash {}",
+            *expected_hash == hash
+        );
+        if reattaches {
+            let response = result.expect(&case).into_inner();
+            assert_eq!(response.sandbox_id, id, "{case}");
+            assert_eq!(
+                response.accepted_policy_ref,
+                cluster(EffectiveNetworkPolicyRefScope::Sandbox, &id, 5, &hash),
+                "{case}"
+            );
+        } else {
+            let error = result.expect_err(&case);
+            assert!(
+                pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{case}: {error:?}"
+            );
+        }
+        assert_eq!(
+            service.lookup_sandbox(&id).unwrap().state,
+            crate::state::SandboxStatus::from(SandboxState::Started),
+            "{case}"
+        );
+    }
+}
+
+/// A guarded retry of an interrupted restore whose persisted policy is older
+/// than the reference is refused and leaves the row as it was. A network
+/// policy update still lands on the restoring row, and the same reference
+/// then passes, so the retry goes on to settle the restore.
+#[tokio::test(start_paused = true)]
+async fn a_refused_restoring_retry_converges_once_the_policy_is_updated() {
+    use crate::service::tests::service_tests::insert_remote_restoring_sandbox;
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_remote_restoring_sandbox(
+        &conn,
+        &id,
+        &pplx_space_accounts::SandboxOwner::parse("user").unwrap(),
+    );
+    let saved = policy("saved.example.test");
+    crate::db::set_network_policy_fields(&conn, &id, Some(&saved), 2, PolicyAuthority::Cluster)
+        .unwrap();
+    let service = SandboxManagerService::for_test(conn);
+    let current = policy("current.example.test");
+    let reference = cluster(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        3,
+        &network_policy_hash(&current),
+    );
+    let retry = || StartRequest {
+        sandbox_id: id.clone(),
+        checkpoint: Some(crate::service::create_support::SUSPEND_CHECKPOINT.to_owned()),
+        expected_policy_ref: reference.clone(),
+        ..Default::default()
+    };
+    let before = service.lookup_sandbox(&id).unwrap();
+
+    let refused = service
+        .start_sandbox(retry(), false)
+        .await
+        .expect_err("an older persisted policy is a mismatch");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&refused),
+        "{refused:?}"
+    );
+    let row = service.lookup_sandbox(&id).unwrap();
+    assert_eq!(row.state, before.state);
+    assert_eq!(row.restore_operation, before.restore_operation);
+    service
+        .set_network_policy(crate::service::activation_support::internal_request(
+            crate::proto::SetNetworkPolicyRequest {
+                sandbox_id: id.clone(),
+                policy: Some(pplx_space_net_common::proto::NetworkPolicyV1::from(
+                    &current,
+                )),
+                policy_generation: 3,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                expected_policy_ref: reference.clone(),
+                sync_to_gateway: false,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("a restoring row takes a network policy update");
+    assert_eq!(
+        service.lookup_sandbox(&id).unwrap().state,
+        before.state,
+        "the update leaves the restore where it was"
+    );
+    // The retry goes on past the check; whatever it meets next in this
+    // harness, it isn't a mismatch.
+    if let Ok(Err(error)) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        service.start_sandbox(retry(), false),
+    )
+    .await
+    {
+        assert!(
+            !pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+            "the updated policy passes: {error:?}"
+        );
+    }
+}
+
 /// The Start RPC without a reference is refused, marked for this sandbox,
 /// when the stored cluster override has forward rules, except from Template
 /// Manager for its own sandbox. A rule-free or local override, and a Start

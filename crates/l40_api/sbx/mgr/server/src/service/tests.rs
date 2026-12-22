@@ -7716,7 +7716,7 @@ pub(crate) mod service_tests {
 
     /// A `restoring` row owned by `user` as the cross-node restore inserts
     /// it, staging its metadata, then moved on to staging its artifact.
-    fn insert_remote_restoring_sandbox(
+    pub(crate) fn insert_remote_restoring_sandbox(
         conn: &crate::db::Connection,
         id: &str,
         user: &SandboxOwner,

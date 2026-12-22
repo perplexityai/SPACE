@@ -693,7 +693,9 @@ message StartRequest {
   // policy-reference-mismatch marker, and a pool member, which holds no
   // policy until adoption, is INVALID_ARGUMENT. Empty means unguarded: such a
   // Start is refused when the sandbox's persisted cluster policy has forward
-  // rules, unless Template Manager sends it.
+  // rules, unless Template Manager sends it. An upgrade's Start
+  // (UpgradeRuntimeRequest.start) takes none: a non-empty one is
+  // INVALID_ARGUMENT.
   string expected_policy_ref = 23;
 }
 
@@ -710,9 +712,12 @@ message StartResponse {
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 8;
   optional SandboxEffectiveShape effective_shape = 9;
   // On a Start with expected_policy_ref, the reference of the persisted
-  // policy the Start checked, which can be newer than the expected one.
-  // Empty otherwise, and from a Sandbox Manager that predates the field,
-  // which a guarded caller treats as not guarded.
+  // policy the Start checked, which can be newer than the expected one. A
+  // SetNetworkPolicy that lands while the Start runs may already have
+  // replaced that policy, and the gateway then enforces the newer one, so
+  // this names what the Start checked, not what is enforced. Empty
+  // otherwise, and from a Sandbox Manager that predates the field, which a
+  // guarded caller treats as not guarded.
   string accepted_policy_ref = 10;
 }
 
@@ -1414,8 +1419,8 @@ message UpgradeRuntimeRequest {
   RuntimeUpgradeAuthorization authorization = 4;
   // The cold start the upgrade runs, with the route identity and start
   // context a Start would carry. It must name `sandbox_id`, block until guest
-  // readiness, and leave checkpoint, warm-start, restore-as-new and
-  // stopped-target fields unset.
+  // readiness, and leave checkpoint, warm-start, restore-as-new,
+  // stopped-target and expected_policy_ref fields unset.
   StartRequest start = 5;
   // Lifecycle after a verified boot: STARTED (or unspecified) leaves the new
   // execution running; STOPPED stops it again, unless the sandbox stopped,

@@ -3377,7 +3377,9 @@ type StartRequest struct {
 	// policy-reference-mismatch marker, and a pool member, which holds no
 	// policy until adoption, is INVALID_ARGUMENT. Empty means unguarded: such a
 	// Start is refused when the sandbox's persisted cluster policy has forward
-	// rules, unless Template Manager sends it.
+	// rules, unless Template Manager sends it. An upgrade's Start
+	// (UpgradeRuntimeRequest.start) takes none: a non-empty one is
+	// INVALID_ARGUMENT.
 	ExpectedPolicyRef string `protobuf:"bytes,23,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -3560,9 +3562,12 @@ type StartResponse struct {
 	RouteIdentity  *v12.SpaceApiRouteIdentity `protobuf:"bytes,8,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	EffectiveShape *SandboxEffectiveShape     `protobuf:"bytes,9,opt,name=effective_shape,json=effectiveShape,proto3,oneof" json:"effective_shape,omitempty"`
 	// On a Start with expected_policy_ref, the reference of the persisted
-	// policy the Start checked, which can be newer than the expected one.
-	// Empty otherwise, and from a Sandbox Manager that predates the field,
-	// which a guarded caller treats as not guarded.
+	// policy the Start checked, which can be newer than the expected one. A
+	// SetNetworkPolicy that lands while the Start runs may already have
+	// replaced that policy, and the gateway then enforces the newer one, so
+	// this names what the Start checked, not what is enforced. Empty
+	// otherwise, and from a Sandbox Manager that predates the field, which a
+	// guarded caller treats as not guarded.
 	AcceptedPolicyRef string `protobuf:"bytes,10,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -7447,8 +7452,8 @@ type UpgradeRuntimeRequest struct {
 	Authorization     *RuntimeUpgradeAuthorization `protobuf:"bytes,4,opt,name=authorization,proto3" json:"authorization,omitempty"`
 	// The cold start the upgrade runs, with the route identity and start
 	// context a Start would carry. It must name `sandbox_id`, block until guest
-	// readiness, and leave checkpoint, warm-start, restore-as-new and
-	// stopped-target fields unset.
+	// readiness, and leave checkpoint, warm-start, restore-as-new,
+	// stopped-target and expected_policy_ref fields unset.
 	Start *StartRequest `protobuf:"bytes,5,opt,name=start,proto3" json:"start,omitempty"`
 	// Lifecycle after a verified boot: STARTED (or unspecified) leaves the new
 	// execution running; STOPPED stops it again, unless the sandbox stopped,

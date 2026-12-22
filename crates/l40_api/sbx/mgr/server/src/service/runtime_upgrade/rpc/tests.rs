@@ -863,6 +863,63 @@ async fn a_replay_of_a_finished_upgrade_answers_only_the_pod_that_runs_it() {
     }
 }
 
+/// An upgrade's Start takes no expected policy reference. A fresh upgrade, a
+/// replay of a finished one and a sandbox already running on the target all
+/// refuse one as an invalid argument before anything is read or changed.
+#[tokio::test]
+async fn an_upgrade_start_with_an_expected_policy_ref_is_refused_before_anything_changes() {
+    for case in ["fresh", "replay", "already running"] {
+        let f = fixture(SandboxState::Stopped, false, FakeNodeManager::default());
+        let target = certified_target(&f.source);
+        let operation_id = operation();
+        match case {
+            "fresh" => {}
+            "replay" => {
+                retire(
+                    &f,
+                    &target,
+                    operation_id,
+                    crate::db::RuntimeUpgradeTargetState::Started,
+                );
+                run_as(&f, &pod_identity(&f.sandbox_id, POD_UID, 4));
+            }
+            _ => {
+                f.put_on(&target);
+                run_as(&f, &pod_identity(&f.sandbox_id, POD_UID, 4));
+            }
+        }
+        let service = f.live_service();
+        let mut request = pod_upgrade(
+            &f.sandbox_id,
+            &target,
+            operation_id,
+            WakeTargetState::Started,
+        );
+        request.start.as_mut().unwrap().expected_policy_ref = "cluster:sandbox:owner:1:hash".into();
+        let before = (f.row(), report(&f.service, &f.sandbox_id, operation_id));
+
+        let error = upgrade(&service, request).await.unwrap_err();
+
+        assert_eq!(
+            error.code(),
+            tonic::Code::InvalidArgument,
+            "{case}: {error}"
+        );
+        assert!(
+            error.message().contains("expected_policy_ref"),
+            "{case}: {error}"
+        );
+        let after = (f.row(), report(&f.service, &f.sandbox_id, operation_id));
+        assert_eq!(after.0.state, before.0.state, "{case}");
+        assert_eq!(
+            after.0.node_execution_id, before.0.node_execution_id,
+            "{case}"
+        );
+        assert_eq!(after.1, before.1, "{case}");
+        f.assert_no_node_calls();
+    }
+}
+
 /// A started sandbox already on the target is the pod's only if it runs the
 /// pod's execution: the same pod gets its execution back, any other pod is
 /// refused, and nothing is stopped or started either way.

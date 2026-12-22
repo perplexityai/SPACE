@@ -2085,7 +2085,9 @@ impl SandboxManagerService {
             ));
         }
         // Every path below may launch, so the expected policy reference is
-        // checked against the persisted policy first.
+        // checked against the persisted policy first. The answer names the
+        // policy read here; a network policy update that lands before the
+        // launch replaces it, and the gateway then enforces the newer one.
         *accepted_policy_ref = self.check_start_policy_ref(&sandbox, &start_ctx).await?;
         // The hypervisor boundary for an evacuated stopped sandbox. The local
         // row now carries the materialized disk artifact and its pin, which is
