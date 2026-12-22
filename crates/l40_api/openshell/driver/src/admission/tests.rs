@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use pplx_space_openshell_protocol::openshell::v1::open_shell_server::{OpenShell, OpenShellServer};
 use pplx_space_openshell_protocol::openshell::v1::{
-    ReportPolicyStatusResponse, ReportSandboxConfigurationResponse,
+    RefreshSandboxTokenResponse, ReportPolicyStatusResponse, ReportSandboxConfigurationResponse,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -11,6 +11,8 @@ use super::*;
 
 #[derive(Debug, Default)]
 struct Seen {
+    refreshes: Vec<String>,
+    fail_refresh: bool,
     config_reads: Vec<(String, String, Vec<String>, String)>,
     reports: Vec<(ReportSandboxConfigurationRequest, String)>,
     policy_reports: Vec<(ReportPolicyStatusRequest, String)>,
@@ -51,6 +53,21 @@ fn bearer<T>(request: &Request<T>) -> String {
 
 #[tonic::async_trait]
 impl OpenShell for FakeGateway {
+    async fn refresh_sandbox_token(
+        &self,
+        request: Request<RefreshSandboxTokenRequest>,
+    ) -> Result<Response<RefreshSandboxTokenResponse>, Status> {
+        let mut seen = self.seen.lock().unwrap();
+        seen.refreshes.push(bearer(&request));
+        if seen.fail_refresh {
+            return Err(Status::unavailable("try later"));
+        }
+        Ok(Response::new(RefreshSandboxTokenResponse {
+            token: format!("jwt-{}", seen.refreshes.len() + 1),
+            expiration_time: Some((SystemTime::now() + Duration::from_secs(3600)).into()),
+        }))
+    }
+
     async fn get_sandbox_config(
         &self,
         request: Request<GetSandboxConfigRequest>,
@@ -140,6 +157,44 @@ async fn client_for(gateway: FakeGateway) -> SandboxPrincipalClient {
 
 fn state(admission: &SandboxConfigurationAdmission) -> ConfigurationAdmissionState {
     ConfigurationAdmissionState::try_from(admission.state).unwrap()
+}
+
+#[tokio::test]
+async fn policy_changes_use_rotated_credentials_without_reregistering() {
+    let (gateway, seen) = FakeGateway::new(true);
+    let mut sync = ConfigurationSync::new(client_for(gateway).await);
+    let first = sync.changed().await.unwrap().unwrap();
+    sync.accept(&first).await.unwrap();
+    seen.lock().unwrap().fail_refresh = true;
+    sync.client.refresh_at = Some(tokio::time::Instant::now());
+    assert!(sync.changed().await.unwrap().is_none());
+    assert_eq!(
+        seen.lock().unwrap().config_reads.last().unwrap().3,
+        "Bearer jwt-1"
+    );
+    seen.lock().unwrap().fail_refresh = false;
+    for version in [2, 3] {
+        sync.client.refresh_at = Some(tokio::time::Instant::now());
+        seen.lock().unwrap().version = version;
+        let snapshot = sync.changed().await.unwrap().unwrap();
+        sync.accept(&snapshot).await.unwrap();
+        let remaining = sync
+            .client
+            .refresh_at
+            .unwrap()
+            .duration_since(tokio::time::Instant::now());
+        assert!((2870..=2880).contains(&remaining.as_secs()));
+        assert!(sync.changed().await.unwrap().is_none());
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.refreshes,
+        ["Bearer jwt-1", "Bearer jwt-1", "Bearer jwt-3"]
+    );
+    assert_eq!(seen.reports.len(), 4);
+    assert_eq!(seen.config_reads.last().unwrap().3, "Bearer jwt-4");
+    assert_eq!(seen.reports.last().unwrap().1, "Bearer jwt-4");
+    assert_eq!(seen.policy_reports.last().unwrap().1, "Bearer jwt-4");
 }
 
 #[tokio::test]
