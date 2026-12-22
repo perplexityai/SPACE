@@ -59,15 +59,50 @@ impl<'de> Deserialize<'de> for CreateVolumeRequest {
                 #[serde(deny_unknown_fields)]
                 struct Fields {
                     limit_mib: u64,
+                    #[serde(default)]
+                    lifetime: SandboxLifetime,
                 }
 
-                let Fields { limit_mib } =
-                    Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                // The lifetime is read and dropped: it is the one every volume
+                // has, so a request that names it is the same request as one
+                // that leaves it out, with the same fingerprint.
+                let Fields {
+                    limit_mib,
+                    lifetime: SandboxLifetime,
+                } = Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
                 Ok(CreateVolumeRequest { limit_mib })
             }
         }
 
         deserializer.deserialize_map(Object)
+    }
+}
+
+/// The one lifetime a create may name, and the one it gets when it names none.
+#[derive(Default)]
+struct SandboxLifetime;
+
+impl<'de> Deserialize<'de> for SandboxLifetime {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Name;
+
+        impl de::Visitor<'_> for Name {
+            type Value = SandboxLifetime;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the string `sandbox`")
+            }
+
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                match name {
+                    "sandbox" => Ok(SandboxLifetime),
+                    _ => Err(E::unknown_variant(name, &["sandbox"])),
+                }
+            }
+        }
+
+        // Not an `Option`, which would read `null` as the field left out.
+        deserializer.deserialize_str(Name)
     }
 }
 

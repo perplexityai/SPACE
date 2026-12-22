@@ -236,6 +236,14 @@ on_both_stores!(
     create_volume_size_bounds,
     create_volume_validation_retry_and_gating_parity,
     create_volume_keeps_a_forged_owner_key_in_its_own_org,
+    create_volume_reads_the_sandbox_lifetime_as_the_field_left_out,
+    create_volume_refuses_another_lifetime,
+    create_volume_refuses_the_lifetime_in_another_case,
+    create_volume_refuses_an_empty_lifetime,
+    create_volume_refuses_a_null_lifetime,
+    create_volume_refuses_a_number_as_the_lifetime,
+    create_volume_refuses_an_object_as_the_lifetime,
+    create_volume_refuses_the_lifetime_sent_twice,
 );
 
 async fn seed_key(
@@ -959,7 +967,7 @@ async fn create_volume_validation_retry_and_gating_parity(kind: StoreKind) -> Te
             ),
             Some("k-t") => concat!(
                 "invalid request body: tenant_id: unknown field `tenant_id`, ",
-                "expected `limit_mib` at line 1 column 30"
+                "expected `limit_mib` or `lifetime` at line 1 column 30"
             ),
             _ => continue,
         };
@@ -1124,6 +1132,146 @@ async fn create_volume_keeps_a_forged_owner_key_in_its_own_org(
 /// `postgres::an_http_read_hides_a_volume_from_720_hours_by_the_database_clock`
 /// here, and `every_verb_expires_a_volume_at_exactly_720_hours` in
 /// `pplx-space-volume-store`.
+/// What a create of 51200 MiB stored as its request fingerprint before the
+/// request had a `lifetime` field: the SHA-256 of `{"limit_mib":51200}`.
+const FINGERPRINT_OF_51200_MIB: &str =
+    "db3db5a7e2965ad5a9718cc66dc8b998fe8f96a313ab1e99c345c89a68ef384e";
+
+/// `lifetime` set to `sandbox` is the field left out: the same volume and,
+/// under one key, the same request in either order.
+async fn create_volume_reads_the_sandbox_lifetime_as_the_field_left_out(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let key = "vol-lifetime";
+    seed_key(&db, org_id, key, false).await?;
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let create = |idem: &'static str, body: &'static str| {
+        send(
+            &app,
+            Method::POST,
+            "/v1/volumes",
+            Some(key),
+            Some(idem),
+            &[],
+            Some(body),
+        )
+    };
+
+    let without = r#"{"limit_mib":51200}"#;
+    let with = r#"{"limit_mib":51200,"lifetime":"sandbox"}"#;
+    let mut volumes = Vec::new();
+    for (idem, first, retry) in [
+        ("k-without-first", without, with),
+        ("k-with-first", with, without),
+    ] {
+        let (status, _, created) = create(idem, first).await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let (status, _, replayed) = create(idem, retry).await;
+        assert_eq!(status, StatusCode::CREATED, "{retry} after {first}");
+        assert_eq!(replayed, created);
+        let stored = store.find(org_id, idem).await;
+        assert_eq!(stored.fingerprint, FINGERPRINT_OF_51200_MIB, "{first}");
+        assert_eq!(created["id"], stored.record.id.to_string());
+        volumes.push(created);
+    }
+    assert_eq!(store.len().await, 2);
+
+    // Apart from what names one volume, the two answers are one answer.
+    for volume in &mut volumes {
+        assert_eq!(volume["lifetime"], "sandbox");
+        volume["id"].take();
+        volume["created_at"].take();
+    }
+    assert_eq!(volumes[0], volumes[1]);
+
+    // The field does not hide a change of the size under the same key.
+    let other_size = r#"{"limit_mib":1024,"lifetime":"sandbox"}"#;
+    let (status, _, err) = create("k-with-first", other_size).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "idempotency_conflict");
+    assert_eq!(store.len().await, 2);
+    Ok(())
+}
+
+/// A create whose `lifetime` is not the string `sandbox` once is refused for
+/// `reason` before the store is called, and stores nothing.
+async fn refused_lifetime(kind: StoreKind, lifetime: &str, reason: &str) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "vol-lifetime-refused";
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+
+    let body = format!(r#"{{"limit_mib":51200,{lifetime}}}"#);
+    let idem = Some("k-refused");
+    let (status, _, err) = send(
+        &app,
+        Method::POST,
+        "/v1/volumes",
+        Some(key),
+        idem,
+        &[],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(err["code"], "invalid_request", "{body}");
+    assert_eq!(err["message"], format!("invalid request body: {reason}"));
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.len().await, 0);
+    Ok(())
+}
+
+async fn create_volume_refuses_another_lifetime(kind: StoreKind) -> TestDbResult<()> {
+    let reason = "lifetime: unknown variant, expected `sandbox` at line 1 column 42";
+    refused_lifetime(kind, r#""lifetime":"persistent""#, reason).await
+}
+
+async fn create_volume_refuses_the_lifetime_in_another_case(kind: StoreKind) -> TestDbResult<()> {
+    let reason = "lifetime: unknown variant, expected `sandbox` at line 1 column 39";
+    refused_lifetime(kind, r#""lifetime":"Sandbox""#, reason).await
+}
+
+async fn create_volume_refuses_an_empty_lifetime(kind: StoreKind) -> TestDbResult<()> {
+    let reason = "lifetime: unknown variant, expected `sandbox` at line 1 column 32";
+    refused_lifetime(kind, r#""lifetime":"""#, reason).await
+}
+
+async fn create_volume_refuses_a_null_lifetime(kind: StoreKind) -> TestDbResult<()> {
+    let reason = "lifetime: invalid type: null, expected the string `sandbox` at line 1 column 34";
+    refused_lifetime(kind, r#""lifetime":null"#, reason).await
+}
+
+async fn create_volume_refuses_a_number_as_the_lifetime(kind: StoreKind) -> TestDbResult<()> {
+    let reason =
+        "lifetime: invalid type: integer `1`, expected the string `sandbox` at line 1 column 31";
+    refused_lifetime(kind, r#""lifetime":1"#, reason).await
+}
+
+async fn create_volume_refuses_an_object_as_the_lifetime(kind: StoreKind) -> TestDbResult<()> {
+    let reason = "lifetime: invalid type: map, expected the string `sandbox` at line 1 column 30";
+    refused_lifetime(kind, r#""lifetime":{}"#, reason).await
+}
+
+async fn create_volume_refuses_the_lifetime_sent_twice(kind: StoreKind) -> TestDbResult<()> {
+    let reason = "duplicate field `lifetime` at line 1 column 50";
+    refused_lifetime(kind, r#""lifetime":"sandbox","lifetime":"sandbox""#, reason).await
+}
+
+/// The public description of the create offers the field with its one value
+/// and does not ask for it.
+#[test]
+fn create_volume_description_offers_the_one_lifetime() {
+    let spec = pplx_space_public_api_http::public_docs::public_openapi_value();
+    let schema =
+        &spec["paths"]["/volumes"]["post"]["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(schema["properties"]["lifetime"]["const"], "sandbox");
+    assert_eq!(schema["required"], json!(["limit_mib"]));
+}
+
 #[tokio::test]
 async fn get_volume_exposes_mount_state_and_shows_a_stored_volume_at_any_age() -> TestDbResult<()> {
     let db = pg_test_db().await?;
