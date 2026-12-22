@@ -691,7 +691,10 @@ function SnapshotsCard({
 
   const storageById = snapshotStorageById(sectionData(debug?.snapshots)?.snapshots ?? []);
 
-  const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
+  // Unknown when any listed size is unknown, rather than a partial sum.
+  const totalBytes = snapshots.some((s) => s.size_bytes == null)
+    ? null
+    : snapshots.reduce((acc, s) => acc + (s.size_bytes ?? 0), 0);
 
   const columns: ColumnsType<SnapshotInfo> = [
     { title: 'Name', dataIndex: 'id', ellipsis: true },
