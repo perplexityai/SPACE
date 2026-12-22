@@ -247,13 +247,9 @@ space_rust_library(
     crate_name = "pplx_space_control_plane",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
-    },
     # :lib leaves out the test-support feature that Gazelle lists for the
     # package's tests; :lib_test_hooks keeps it.
     strip_test_support = True,
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -765,7 +761,6 @@ space_rust_test(
     # Fails intermittently: controllers::sandbox::updates::postgres_tests::unchanged_timeout_does_not_wait_for_an_unrelated_row_lock
     flaky = True,
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     shard_count = 4,
@@ -773,7 +768,6 @@ space_rust_test(
         "service-postgres",
         "service-redis",
     ],
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",

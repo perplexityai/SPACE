@@ -137,12 +137,14 @@ the baseline in the workspace; it does not create a release tag or implement
 serialized publication. Release owners must coordinate subsequent version
 allocations against main and advance both workspace version and guest marker
 for every guest-relevant change before publishing it to existing guests.
-When advancing the workspace version in `Cargo.toml`, also update `version` in
-`MODULE.bazel`, `WORKSPACE_VERSION` in `bazel/core/version.bzl` (also the
-seed rootfs `/etc/spaced/version`), and any explicit
-`version` or `CARGO_PKG_VERSION` values in `crates/**/BUILD.bazel` (and refresh
-generated files via `bazel run //bazel/gazelle:gazelle`) so Bazel-built binaries report the
-same version.
+`WORKSPACE_VERSION` in `bazel/core/version.bzl` is the single source of the
+workspace version. Bazel targets load it: the Rust macros default `version`
+(and so `CARGO_PKG_VERSION`) to it, and it supplies the seed rootfs
+`/etc/spaced/version` and the guest-update catalog. To advance it, run
+`bazel run //bazel/version:sync_workspace_version -- --set X.Y.Z`, which also
+regenerates the literals in `Cargo.toml`, `MODULE.bazel`, `Cargo.lock` and
+`fuzz/Cargo.lock`. `//bazel/version:sync_workspace_version_test` fails if any of
+them drift. Do not set `version` or `CARGO_PKG_VERSION` in `BUILD.bazel` files.
 Within the same recovery contract and architecture, never install a target
 catalog offering existing guests bytes different from an earlier target with
 the same workspace version. Different platform/architecture entries may share
