@@ -4282,6 +4282,54 @@ class KindHarness:
     def exercise_restore_deadline(self) -> bool:
         return self.environment.get("SPACE_SMOKE_RESTORE_DEADLINE") == "1"
 
+    def require_legacy_restore_bench(self, source: str, destination: str) -> None:
+        self._require_isolated_kind("testing first route publication")
+        key = "SPACE_SBXMGR_REUSE_RESTORE_PREPARATION"
+        if set(self.sandbox_pool_nodes()) != {source, destination} or (
+            self._node_service_env(destination, NODE_SANDBOX_MANAGER, key).get(key) != "true"
+        ):
+            raise SmokeConfigurationError("legacy restore needs two workers and preparation reuse on the destination")
+
+    def withhold_restore_route(self, sandbox_id: str, snapshot: SnapshotRowFacts) -> tuple[str, str] | None:
+        """Model a pre-publication execution, never a route lost after admission."""
+        self._require_isolated_kind("withholding a restore route")
+        action = "withholding a restore route"
+        record, _ = self._assert_lease_owned(self._held_public_api_lease(action), action)
+        annotations = record.get("annotations")
+        paused = annotations.get(PAUSED_SCHEDULER_ANNOTATION) if isinstance(annotations, dict) else None
+        nodes = _recorded_paused_scheduler_nodes(paused) if isinstance(paused, str) else []
+        if not nodes or set(nodes) != set(self.control_plane_nodes()):
+            raise SmokeConfigurationError("the run must hold the scheduler pause")
+        pod = self._sandbox_pod_json(sandbox_id)
+        if not pod:
+            return None
+        metadata = pod["metadata"]
+        annotations = metadata.get("annotations") or {}
+        if annotations.get(RESTORE_STORAGE_URI_ANNOTATION) != snapshot.storage_uri:
+            return None
+        if pod["spec"].get("nodeName"):
+            raise RuntimeError("restore was already scheduled; refusing to clear its route")
+        uid = _sql_uuid(metadata["uid"])
+        attempt = _sql_uuid(annotations["space.pplx.net/activation-attempt-id"])
+        generation = int(annotations[EXECUTION_GENERATION_ANNOTATION])
+        changed = self._returned_value(self._psql(
+            f"""UPDATE sandbox_k8s_executions SET route_activation_id = NULL
+                WHERE sandbox_id = '{_sql_uuid(sandbox_id)}' AND generation = {generation}
+                  AND active AND pod_uid = '{uid}' AND pod_ip IS NULL AND state = 'created'
+                  AND activation_attempt_id = '{attempt}' AND route_activation_id = activation_attempt_id
+                RETURNING activation_attempt_id""",
+            action="withhold only the unscheduled restore pod's first route",
+        ))
+        return (uid, changed) if changed else None
+
+    def published_restore_route(self, pod: SandboxPodPlacement) -> str:
+        return self._psql(
+            f"""SELECT route_activation_id FROM sandbox_k8s_executions
+                WHERE sandbox_id = '{_sql_uuid(pod.sandbox_id)}' AND active
+                  AND generation = {int(pod.execution_generation)} AND pod_uid = '{_sql_uuid(pod.pod_uid)}'""",
+            action="read the route published for the acknowledged restore",
+        ).strip()
+
     def restore_start_timed_out(self, pod: SandboxPodPlacement) -> bool:
         events = self.kubectl(
             "get", "events", "--field-selector",

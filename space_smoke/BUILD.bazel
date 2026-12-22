@@ -134,6 +134,7 @@ py_library(
         "scenarios/local_idle_orphan_is_given_up_as_lost.py",
         "scenarios/local_interrupted_suspend_keeps_only_copy_until_discard.py",
         "scenarios/local_leader_election_brownout_keeps_one_leader.py",
+        "scenarios/local_legacy_restore_publishes_route.py",
         "scenarios/local_no_free_slot_refuses_cold_create.py",
         "scenarios/local_node_ctl_fence_refuses_and_reconciles.py",
         "scenarios/local_node_group_boundary_schedules.py",

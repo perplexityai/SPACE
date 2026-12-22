@@ -5,6 +5,54 @@ use crate::snapshot_upload::build_storage_uri_for_tests;
 use pplx_space_bearer_token::BearerTokenError;
 use pplx_space_node_api_client::cluster::ConnectClusterApiError;
 
+// A completed download in scratch storage. Only the two transfer calls and
+// the fixed host cache path are substituted; recovery publishes the root.
+tokio::task_local! {
+    pub(crate) static SCOPED_RECEIVE: ScopedReceive;
+}
+
+pub(crate) struct ScopedReceive {
+    pub(crate) canonical: PathBuf,
+    pub(crate) download: PathBuf,
+}
+
+pub(crate) fn canonical_or(path: PathBuf) -> PathBuf {
+    SCOPED_RECEIVE
+        .try_with(|receive| receive.canonical.clone())
+        .unwrap_or(path)
+}
+
+impl ScopedReceive {
+    pub(super) fn metadata(
+        &self,
+        id: &str,
+        uri: &str,
+        scope: pplx_space_snapshot_model::TransferScopeId,
+    ) -> RestoreMetadataStaged {
+        let meta = serde_json::from_slice(
+            &std::fs::read(self.download.join("snapshot/snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        let root = paths::sandbox_restore_staging_dir_in(
+            self.canonical.parent().unwrap(),
+            id,
+            &scope.to_string(),
+        );
+        RestoreMetadataStaged {
+            snapshot_dir: root.join("snapshot"),
+            instance_dir: root.join("instance"),
+            sandbox_dir: root,
+            config: SnapshotUploadConfig::from_uri(uri).unwrap(),
+            storage_uri: uri.into(),
+            codec: codec_from_meta(&meta).unwrap(),
+            meta,
+            transfer_scope_id: Some(scope),
+            credential_subject_id: id.into(),
+            filesystem_scope_id: Some(scope),
+        }
+    }
+}
+
 #[test]
 fn disk_restore_stages_only_the_rootfs() {
     assert_eq!(

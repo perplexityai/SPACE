@@ -60,6 +60,10 @@ fixtures) fall under the rule above and are not listed here.
 
 Postgres rows:
 
+- A scenario-owned restore pod's `sandbox_k8s_executions.route_activation_id`
+  cleared before it can schedule (`withhold_restore_route`): no API creates
+  a legacy pod with an unpublished route. Its real attempt and UID stay in
+  place. Wake publishes the route; sandbox deletion owns failure cleanup.
 - One inactive, materialized successor in `sandbox_k8s_executions` for a
   scenario-owned paused resident (`paused_capture_retention`, through
   `PausedCaptureRetention.arm_refusal`): no API

@@ -173,8 +173,11 @@ pub(in crate::service) async fn finish_in_place_restore(
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
     let sandbox_id = &sandbox.id;
-    let preparation = if let Some((claim, artifact)) =
-        restore_preparation::admit_checkpoint(claim, &prepared.meta).await?
+    let preparation = if let Some((claim, artifact)) = restore_preparation::admit_checkpoint(
+        claim.map(restore_preparation::CheckpointClaim::Bound),
+        &prepared.meta,
+    )
+    .await?
     {
         let source = pplx_space_artifact_model::ExactStorageUri::parse(&prepared.storage_uri)
             .map_err(|e| RestoreError::Other(e.to_string()))?;

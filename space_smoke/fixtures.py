@@ -4275,6 +4275,43 @@ class SuspendCodecAssertions:
 
         return self._control.other_sandbox_worker_node(node_name)
 
+    def reconnect_legacy(self, source: str, snapshot: SnapshotRowFacts) -> None:
+        """Keep the destination eligible for admission but hold pod scheduling."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        test, control = self._fixture, self._control
+        destination = self.other_sandbox_worker(source)
+        control.require_legacy_restore_bench(source, destination)
+        nodes = control.control_plane_nodes()
+        test.verify(bool(nodes), "no control-plane node hosting the scheduler")
+        lease = self._scope.defer(
+            "release the public API mutation lease", control.acquire_public_api_mutation(), critical=True,
+        )
+        resume = self._scope.defer(
+            "resume kube-scheduler", lambda: control.resume_kube_scheduler(nodes), critical=True,
+        )
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            try:
+                control.pause_kube_scheduler(nodes)
+                wake = calls.submit(test.reconnect_by_id)
+                deadline = time.monotonic() + 10
+                while not (legacy := control.withhold_restore_route(test.sandbox.sandbox_id, snapshot)):
+                    test.verify(not wake.done() and time.monotonic() < deadline,
+                                "no unscheduled restore with an owned activation")
+                    test.wait(0.25)
+                uid, attempt = legacy
+                test.record("unpublished_pod_uid", uid)
+                test.record("restore_attempt", attempt)
+            finally:
+                resume.release()
+                lease.release()
+            wake.result()
+        landed = test.cross_node_restore.current_placement()
+        published = control.published_restore_route(landed)
+        test.record("published_route", published)
+        test.verify(landed.pod_uid == uid and landed.node_name == destination and published == attempt,
+                    "the original restore pod did not publish its acknowledged attempt")
+
     def reconnect_cross_node(self, source: str, snapshot: SnapshotRowFacts) -> None:
         """On a dedicated short-CRI-budget bench, force a retry of the same pod."""
         from concurrent.futures import ThreadPoolExecutor

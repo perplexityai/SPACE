@@ -683,6 +683,8 @@ pub(crate) fn exchange_remote_restore_metadata(
     sandbox_id: SandboxId,
 ) -> Result<(), RestoreError> {
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
+    #[cfg(test)]
+    let canonical_sandbox_dir = tests::canonical_or(canonical_sandbox_dir);
     exchange_remote_restore_metadata_to(stage, sandbox_id, canonical_sandbox_dir)
 }
 
@@ -931,6 +933,8 @@ pub(crate) async fn reclaimable_published_remote_restore_source(
     sandbox_id: SandboxId,
 ) -> Result<Option<ExactStorageUri>, RestoreError> {
     let canonical_sandbox_dir = PathBuf::from(paths::sandbox_cache_dir(&sandbox_id.to_string()));
+    #[cfg(test)]
+    let canonical_sandbox_dir = tests::canonical_or(canonical_sandbox_dir);
     tokio::task::spawn_blocking(move || {
         reclaimable_published_remote_restore_source_at(&canonical_sandbox_dir, sandbox_id)
     })
@@ -1750,6 +1754,12 @@ pub async fn restore_pull_metadata_from_uri_scoped(
     storage_uri: &str,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
 ) -> Result<RestoreMetadataStaged, RestoreError> {
+    #[cfg(test)]
+    if let Ok(stage) = tests::SCOPED_RECEIVE
+        .try_with(|receive| receive.metadata(sandbox_id, storage_uri, transfer_scope_id))
+    {
+        return Ok(stage);
+    }
     let config = SnapshotUploadConfig::from_uri(storage_uri)
         .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?;
     restore_pull_metadata_from_source(
@@ -2073,6 +2083,15 @@ pub async fn restore_pull_rootfs(
     instance: InstanceRequirement,
 ) -> Result<(), RestoreError> {
     use pplx_space_node_mgr_client::execution_fence::InstanceTarget;
+    #[cfg(test)]
+    if tests::SCOPED_RECEIVE
+        .try_with(|receive| {
+            std::fs::rename(&receive.download, &stage.sandbox_dir).unwrap();
+        })
+        .is_ok()
+    {
+        return Ok(());
+    }
     let target = stage.filesystem_scope_id.map_or(
         InstanceTarget::Execution(execution_fence),
         InstanceTarget::RestoreScope,
