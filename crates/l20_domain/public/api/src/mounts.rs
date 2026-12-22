@@ -83,11 +83,44 @@ impl FromStr for MountRejectReason {
 /// How a sandbox may use a mount. In JSON it is `"read"` or `"write"`.
 /// Admission accepts only [`MountAccess::Write`] for now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum MountAccess {
     Read,
     Write,
+}
+
+/// Reads only a JSON string. The derived reader of an enum also reads an
+/// object whose one member has the name of a variant.
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for MountAccess {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Name {
+            Read,
+            Write,
+        }
+
+        struct Text;
+
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Name;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a mount access string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Name, E> {
+                serde::Deserialize::deserialize(serde::de::value::StrDeserializer::new(text))
+            }
+        }
+
+        Ok(match deserializer.deserialize_str(Text)? {
+            Name::Read => Self::Read,
+            Name::Write => Self::Write,
+        })
+    }
 }
 
 /// Where the data of a mount comes from. In JSON it is an object tagged by
@@ -96,11 +129,8 @@ pub enum MountAccess {
 /// Its `Debug` shows `host_path`, `bucket`, `prefix` and
 /// `credential_reference_id` as `<redacted>`, because they are caller text.
 #[derive(Clone, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(tag = "type", rename_all = "snake_case"))]
 pub enum MountSource {
     /// A volume of the caller's organization.
     Volume { volume_id: PublicVolumeId },
@@ -113,6 +143,45 @@ pub enum MountSource {
         prefix: String,
         credential_reference_id: String,
     },
+}
+
+// A derived reader also takes a positional array, so the source is read by
+// hand: only from an object. The derived reader of the fields inside keeps
+// the answers for an unknown, a repeated and a missing field and for an
+// unknown type.
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for MountSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum Fields {
+            Volume {
+                volume_id: PublicVolumeId,
+            },
+            Local {
+                host_path: String,
+            },
+            ObjectStore {
+                bucket: String,
+                prefix: String,
+                credential_reference_id: String,
+            },
+        }
+
+        Ok(match read_object(deserializer, "a mount source object")? {
+            Fields::Volume { volume_id } => Self::Volume { volume_id },
+            Fields::Local { host_path } => Self::Local { host_path },
+            Fields::ObjectStore {
+                bucket,
+                prefix,
+                credential_reference_id,
+            } => Self::ObjectStore {
+                bucket,
+                prefix,
+                credential_reference_id,
+            },
+        })
+    }
 }
 
 impl MountSource {
@@ -215,18 +284,75 @@ impl fmt::Display for MountSourceField {
 /// Its `Debug` shows `path` and `subpath` as `<redacted>`, because they are
 /// caller text, and the source as [`MountSource`] shows itself.
 #[derive(Clone, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct RequestedMount {
     pub path: String,
     pub access: MountAccess,
     /// A directory inside the source; `None` mounts the root of the source.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub subpath: Option<String>,
     pub source: MountSource,
+}
+
+// Read by hand for the reason given at the reader of `MountSource`.
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for RequestedMount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            path: String,
+            access: MountAccess,
+            #[serde(default)]
+            subpath: Option<String>,
+            source: MountSource,
+        }
+
+        let Fields {
+            path,
+            access,
+            subpath,
+            source,
+        } = read_object(deserializer, "a mount entry object")?;
+        Ok(Self {
+            path,
+            access,
+            subpath,
+            source,
+        })
+    }
+}
+
+/// Reads `F` from a JSON object and refuses every other JSON value with
+/// `expecting` as the name of what it wanted. The object is handed on as it
+/// arrives, not collected first, so a repeated field is still seen.
+#[cfg(feature = "serde")]
+fn read_object<'de, D, F>(deserializer: D, expecting: &'static str) -> Result<F, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    F: serde::Deserialize<'de>,
+{
+    struct Object<F> {
+        expecting: &'static str,
+        fields: std::marker::PhantomData<F>,
+    }
+
+    impl<'de, F: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<F> {
+        type Value = F;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(self.expecting)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<F, A::Error> {
+            F::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object {
+        expecting,
+        fields: std::marker::PhantomData,
+    })
 }
 
 impl fmt::Debug for RequestedMount {
