@@ -7,14 +7,23 @@
 //! shared base file adds one), so a single call has no bound the caller
 //! controls and cannot be killed until it returns.
 //!
-//! [`written_bytes`] reads only the measured file's own items, with
+//! [`written_bytes`] reads only the measured file's subvolume tree, with
 //! `BTRFS_IOC_TREE_SEARCH_V2` in fixed-size chunks, the mechanism
-//! `btrfs subvolume find-new` uses. It never visits the extent tree, so its
-//! cost is bounded by the file's own extent-item count, whatever the fan-out,
-//! and the caller regains control between chunks. The search also skips tree
-//! blocks older than the cutoff, so a file whose inherited items all sit in
-//! unchanged blocks costs little; a reflink can still place old items in newer
-//! blocks, which the search then reads and filters.
+//! `btrfs subvolume find-new` uses. It never visits the extent tree or any
+//! back-reference, so snapshot and reflink fan-out add nothing to its cost,
+//! and the caller regains control between chunks.
+//!
+//! Each search passes the cutoff as `min_transid`. The kernel then descends
+//! only into tree blocks written at or after the cutoff, skipping older
+//! subtrees by their parent's pointer generation without reading them, and
+//! applies the file's key range only to the leaves it reaches. One call ends
+//! when its 64 KiB buffer fills or at the first such leaf past the file's
+//! keys, so it can cross newer blocks of unrelated files in the same
+//! subvolume on the way. Its work is bounded by the subvolume's tree blocks
+//! written since the cutoff, not by its older metadata or the file's
+//! inherited items; with a zero cutoff it is the file's own leaves plus one.
+//! A reflink can still place old items in newer blocks, which the search
+//! then reads and filters by item generation.
 //!
 //! Instead of exclusivity it reports the bytes whose data was written at or
 //! after a caller-chosen generation. A clone (reflink) copies the source's
@@ -52,8 +61,10 @@ pub fn inode_generation(file: &File) -> io::Result<u64> {
 /// and data not yet written back from the page cache does not appear until
 /// writeback. Not exclusivity: other files can share these bytes.
 ///
-/// Returns `TimedOut` if `deadline` passes between search chunks; each chunk
-/// is bounded by a fixed result buffer. Requires `CAP_SYS_ADMIN`
+/// Returns `TimedOut` if `deadline` passes between search chunks. Each chunk
+/// fills at most a fixed result buffer, and its kernel work is bounded by the
+/// subvolume's tree blocks written since `since_generation` (see the module
+/// docs), never by how many subvolumes share the data. Requires `CAP_SYS_ADMIN`
 /// (`TREE_SEARCH_V2`).
 pub fn written_bytes(file: &File, since_generation: u64, deadline: Instant) -> io::Result<u64> {
     #[cfg(target_os = "linux")]
@@ -224,9 +235,12 @@ mod linux {
         }
 
         /// Visits, in offset order, every file-extent item in a tree block
-        /// written at or after `min_transid`, one bounded chunk at a time,
-        /// checking `deadline` between chunks. An item of that generation or
-        /// later lives in such a block, since changing it rewrote the block.
+        /// written at or after `min_transid`, one buffer-sized chunk at a
+        /// time, checking `deadline` between chunks. An item of that
+        /// generation or later lives in such a block, since changing it
+        /// rewrote the block. A chunk's kernel work is bounded by the
+        /// subvolume's blocks written since `min_transid` (module docs), and
+        /// the deadline cannot interrupt one.
         pub(super) fn extent_items(
             &mut self,
             min_transid: u64,

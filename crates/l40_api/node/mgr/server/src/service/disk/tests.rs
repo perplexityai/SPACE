@@ -44,6 +44,8 @@ fn extent_usage_counts_each_inode_once_and_never_follows_symlinks() {
         eprintln!("not opted in: set SPACE_NOCOW_TEST_BTRFS_DIR to a disposable btrfs directory");
         return;
     };
+    // Canonical, so a symlinked operator path is not mistaken for refusal.
+    let root = std::path::PathBuf::from(root).canonicalize().unwrap();
     let outside = tempfile::tempdir_in(&root).unwrap();
     std::fs::write(outside.path().join("elsewhere"), vec![3; 32 * 1024]).unwrap();
     let measured = tempfile::tempdir_in(&root).unwrap();
@@ -88,5 +90,43 @@ fn extent_usage_counts_each_inode_once_and_never_follows_symlinks() {
         )
         .unwrap()
         .is_none()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_measured_root_exchanged_during_the_walk_is_an_error_not_missing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let (instance, clone) = (base.join("instance"), base.join("clone"));
+    std::fs::create_dir(&instance).unwrap();
+    std::fs::create_dir(&clone).unwrap();
+    let root = super::super::trusted_paths::open_directory(&instance).unwrap();
+    let path = instance.to_str().unwrap();
+    let usage = || BtrfsDiskUsage {
+        written_bytes: Some(1),
+        allocated_bytes: 1,
+    };
+
+    assert!(
+        finish_measurement(path, &root, Ok(()), usage())
+            .unwrap()
+            .is_some()
+    );
+    // As commit_exchange swaps `instance/` with its clone.
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &instance,
+        rustix::fs::CWD,
+        &clone,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .unwrap();
+    assert!(finish_measurement(path, &root, Ok(()), usage()).is_err());
+    std::fs::remove_dir(&instance).unwrap();
+    assert!(
+        finish_measurement(path, &root, Ok(()), usage())
+            .unwrap()
+            .is_none()
     );
 }

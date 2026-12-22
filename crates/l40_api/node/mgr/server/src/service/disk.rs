@@ -79,8 +79,10 @@ pub(super) struct BtrfsDiskUsage {
     pub(super) allocated_bytes: u64,
 }
 
-// Checked between kernel calls, each of which reads one bounded chunk of one
-// file's items. It bounds the walk, not a call stalled on I/O or locks.
+// Checked between kernel calls, each of which fills at most one fixed-size
+// chunk of one file's items. It bounds the walk, not one call, whose work is
+// bounded by its subvolume's blocks written since the cutoff (see
+// `pplx_space_btrfs::fd::written_bytes`), nor a call stalled on I/O or locks.
 pub(super) const DISK_MEASUREMENT_BUDGET: Duration = Duration::from_secs(30);
 const MEASUREMENT_MAX_DEPTH: usize = 64;
 
@@ -96,14 +98,19 @@ pub(super) enum WrittenSince<'a> {
 }
 
 /// Measures the regular files under directory `path`, which must be on btrfs,
-/// without following symlinks, and sums their written bytes from `since`. Each kernel call reads at most one
-/// fixed-size chunk of one file's own items, so cost is bounded by the files'
-/// extent-item count, never by how many subvolumes share an extent. This
-/// replaces `btrfs filesystem du`, whose FIEMAP sharedness walk is one
-/// unkillable ioctl whose cost grows with reflink and snapshot fan-out.
+/// without following symlinks, and sums their written bytes from `since`.
+/// Each kernel call returns at most one fixed-size chunk of one file's items
+/// and reads only the file's subvolume tree, descending only into blocks
+/// written since the cutoff, so its work is bounded by that subvolume's
+/// metadata written since then, never by how many subvolumes share an extent.
+/// This replaces `btrfs filesystem du`, whose FIEMAP sharedness walk is one
+/// unkillable back-reference walk whose cost grows with reflink and snapshot
+/// fan-out.
 ///
 /// Returns `Ok(None)` when the path or its owner is gone by the time it is
-/// measured.
+/// measured, and an error when `path` names a different directory after the
+/// walk than the one measured, as a concurrent exchange of `instance/` leaves
+/// it.
 pub(super) fn btrfs_extent_usage(
     path: &str,
     since: WrittenSince<'_>,
@@ -138,15 +145,35 @@ pub(super) fn btrfs_extent_usage(
         written_bytes: since.map(|_| 0),
         allocated_bytes: 0,
     };
-    let mut linked = std::collections::HashSet::new();
-    let measured = measure_inode(&root, since, deadline, 0, &mut usage, &mut linked);
-    // A concurrently deleted target can fail part-way or come back partial.
-    match (measured, Path::new(path).try_exists()) {
-        (_, Ok(false)) => Ok(None),
-        (Ok(()), _) => Ok(Some(usage)),
+    let mut seen = std::collections::HashSet::new();
+    let measured = measure_inode(&root, since, deadline, 0, &mut usage, &mut seen);
+    finish_measurement(path, &root, measured, usage)
+}
+
+/// The result of measuring `root`, opened from `path`, once the walk ended. A
+/// concurrently deleted target can fail part-way or come back partial, and a
+/// renamed or exchanged one was measured under the wrong name.
+fn finish_measurement(
+    path: &str,
+    root: &std::fs::File,
+    measured: std::io::Result<()>,
+    usage: BtrfsDiskUsage,
+) -> Result<Option<BtrfsDiskUsage>, String> {
+    let still_measured = super::trusted_paths::open_directory(Path::new(path))
+        .map_err(super::trusted_paths::io_error)
+        .and_then(|current| Ok((current.metadata()?, root.metadata()?)))
+        // The open `root` keeps its subvolume's device number from reuse.
+        .map(|(current, root)| (current.dev(), current.ino()) == (root.dev(), root.ino()));
+    match (measured, still_measured) {
+        (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        (_, Ok(false)) => Err(format!(
+            "{path} was replaced while it was measured; the result is not its own"
+        )),
+        (Ok(()), Ok(true)) => Ok(Some(usage)),
         (Err(error), Ok(true)) => Err(format!("measure {path}: {error}")),
-        (Err(error), Err(exists_error)) => Err(format!(
-            "measure {path}: {error}; check path existence: {exists_error}"
+        (Ok(()), Err(error)) => Err(format!("reopen {path} after measuring: {error}")),
+        (Err(error), Err(reopen_error)) => Err(format!(
+            "measure {path}: {error}; reopen after measuring: {reopen_error}"
         )),
     }
 }
@@ -157,13 +184,15 @@ fn measure_inode(
     deadline: Instant,
     depth: usize,
     usage: &mut BtrfsDiskUsage,
-    linked: &mut std::collections::HashSet<(u64, u64)>,
+    seen: &mut std::collections::HashSet<(u64, u64)>,
 ) -> std::io::Result<()> {
     let metadata = file.metadata()?;
     if metadata.is_file() {
-        // Count a multiply linked inode once; btrfs gives each subvolume its
-        // own device number, so (dev, ino) is unique.
-        if metadata.nlink() > 1 && !linked.insert((metadata.dev(), metadata.ino())) {
+        // Count each inode once, whatever its link count when visited, since
+        // links can come and go during the walk. btrfs gives each subvolume
+        // its own device number, so (dev, ino) is unique. One entry per file
+        // node-manager placed here, visited within the walk's deadline.
+        if !seen.insert((metadata.dev(), metadata.ino())) {
             return Ok(());
         }
         usage.allocated_bytes = usage
@@ -216,7 +245,7 @@ fn measure_inode(
             }
             Err(error) => return Err(error),
         };
-        match measure_inode(&child, since, deadline, depth + 1, usage, linked) {
+        match measure_inode(&child, since, deadline, depth + 1, usage, seen) {
             // A nested subvolume or inode deleted while it was being read.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             result => result?,
