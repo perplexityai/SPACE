@@ -174,8 +174,6 @@ py_test(
         "$(rlocationpath :reference_cluster_terraform)",
         "--addons-terraform",
         "$(rlocationpath :reference_addons_terraform)",
-        "--workflow",
-        "$(rlocationpath //:.github/workflows/reference-deployment.yml)",
     ] + select({
         "//bazel:linux_x86_64": [
             "--cluster-check-nodes",
@@ -188,7 +186,6 @@ py_test(
     data = [
         ":reference_addons_terraform",
         ":reference_cluster_terraform",
-        "//:.github/workflows/reference-deployment.yml",
     ] + select({
         "//bazel:linux_x86_64": [
             ":reference_addons_verify",

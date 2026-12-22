@@ -5,35 +5,18 @@ def _rlocationpath(ctx, file):
         return file.short_path[3:]
     return "{}/{}".format(ctx.workspace_name, file.short_path)
 
-def _shell_quote(value):
-    return "'" + value.replace("'", "'\"'\"'") + "'"
-
-_RUNFILES_INIT = """#!/usr/bin/env bash
-# --- begin runfiles.bash initialization v3 ---
-set -uo pipefail; set +e; f=bazel_tools/tools/bash/runfiles/runfiles.bash
-source "${RUNFILES_DIR:-/dev/null}/$f" 2>/dev/null || \\
-  source "$(grep -sm1 "^$f " "${RUNFILES_MANIFEST_FILE:-/dev/null}" | cut -f2- -d' ')" 2>/dev/null || \\
-  source "$0.runfiles/$f" 2>/dev/null || \\
-  source "$(grep -sm1 "^$f " "$0.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \\
-  source "$(grep -sm1 "^$f " "$0.exe.runfiles_manifest" | cut -f2- -d' ')" 2>/dev/null || \\
-  { echo>&2 "ERROR: cannot find $f"; exit 1; }; f=; set -e
-# --- end runfiles.bash initialization v3 ---
-"""
-
 def _iac_run_impl(ctx):
     if ctx.attr.mode == "script" and not ctx.attr.script:
         fail("iac_run with mode='script' requires a non-empty script attribute")
     if ctx.attr.mode == "terraform" and "terraform" not in ctx.attr.tools.values():
         fail("iac_run with mode='terraform' requires a tool mapped to 'terraform'")
 
-    flags = [
-        "--mode",
-        ctx.attr.mode,
-        "--root-dir",
-        ctx.attr.root_dir,
+    cfg_lines = [
+        "mode=" + ctx.attr.mode,
+        "root_dir=" + ctx.attr.root_dir,
     ]
     if ctx.attr.script:
-        flags.extend(["--script", ctx.attr.script])
+        cfg_lines.append("script=" + ctx.attr.script)
 
     tool_files = []
     transitive_runfiles = [ctx.attr._runfiles[DefaultInfo].default_runfiles]
@@ -45,34 +28,35 @@ def _iac_run_impl(ctx):
         tool_file = files[0]
         tool_files.append(tool_file)
         transitive_runfiles.append(target[DefaultInfo].default_runfiles)
-        flags.extend(["--tool", "{}={}".format(bin_name, _rlocationpath(ctx, tool_file))])
+        cfg_lines.append("tool={}={}".format(bin_name, _rlocationpath(ctx, tool_file)))
 
     for target in ctx.attr.data:
         transitive_runfiles.append(target[DefaultInfo].default_runfiles)
 
-    runner_rloc = _rlocationpath(ctx, ctx.file._runner)
-    quoted_flags = " ".join([_shell_quote(f) for f in flags])
     launcher = ctx.actions.declare_file(ctx.label.name)
-    ctx.actions.write(
+    ctx.actions.symlink(
         output = launcher,
-        content = (
-            _RUNFILES_INIT +
-            "set -euo pipefail\n" +
-            'runner="$(rlocation ' + _shell_quote(runner_rloc) + ')"\n' +
-            'if [[ -z "${runner}" || ! -x "${runner}" ]]; then\n' +
-            '  echo "ERROR: cannot resolve iac_run.sh runfile" >&2\n' +
-            "  exit 1\n" +
-            "fi\n" +
-            'exec "${runner}" ' + quoted_flags + ' -- "$@"\n'
-        ),
+        target_file = ctx.file._runner,
         is_executable = True,
     )
 
-    runfiles = ctx.runfiles(files = [ctx.file._runner] + tool_files)
+    cfg = ctx.actions.declare_file(ctx.label.name + ".iac_run.cfg")
+    ctx.actions.write(
+        output = cfg,
+        content = "\n".join(cfg_lines) + "\n",
+        is_executable = False,
+    )
+
+    runfiles = ctx.runfiles(files = [ctx.file._runner, cfg] + tool_files)
     for rf in transitive_runfiles:
         runfiles = runfiles.merge(rf)
 
-    return [DefaultInfo(executable = launcher, runfiles = runfiles)]
+    return [
+        DefaultInfo(
+            executable = launcher,
+            runfiles = runfiles,
+        ),
+    ]
 
 _iac_run = rule(
     implementation = _iac_run_impl,

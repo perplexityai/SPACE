@@ -149,6 +149,19 @@ jobs:
         with:
           repo-cache: "false"
 
+      # Materialize every runner before any mutating Terraform step so
+      # post-apply checks do not depend on Bazel or the remote cache.
+      - name: Build reference runners
+        run: |
+          set -euo pipefail
+          bazel build --config=ci \
+            //infra/space/aws:reference_cluster_terraform \
+            //infra/space/aws:reference_cluster_check_nodes
+          {
+            echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
+            echo "REFDEPLOY_BIN=$(bazel info --config=ci bazel-bin)/infra/space/aws"
+          } >>"${GITHUB_ENV}"
+
       - name: Assume the apply role
         uses: ./.github/actions/assume-reference-role
         with:
@@ -161,7 +174,7 @@ jobs:
         env:
           STATE_BUCKET: ${{ vars.REFERENCE_TF_STATE_BUCKET }}
         run: |
-          bazel run --config=ci //infra/space/aws:reference_cluster_terraform -- \
+          "${REFDEPLOY_BIN}/reference_cluster_terraform" \
             init -lockfile=readonly \
             -backend-config="bucket=${STATE_BUCKET}" \
             -backend-config="region=${AWS_REGION}"
@@ -179,7 +192,7 @@ jobs:
           fi
           rm -f "${REFERENCE_DIR}/cluster/tfplan"
           status=0
-          bazel run --config=ci //infra/space/aws:reference_cluster_terraform -- \
+          "${REFDEPLOY_BIN}/reference_cluster_terraform" \
             plan -detailed-exitcode -out=tfplan "${var_args[@]}" || status=$?
           # 0 = no changes, 2 = changes present (with tfplan written); anything else is a failure.
           case "${status}" in
@@ -198,7 +211,7 @@ jobs:
         if: >-
           steps.plan.outputs.changes == 'true'
           && (github.event_name == 'schedule' || inputs.apply)
-        run: bazel run --config=ci //infra/space/aws:reference_cluster_terraform -- apply tfplan
+        run: '"${REFDEPLOY_BIN}/reference_cluster_terraform" apply tfplan'
 
       # A cluster that exists isn't the goal; one whose nodes register is. Runs
       # whenever the cluster should match the configuration: after an apply, or
@@ -209,7 +222,7 @@ jobs:
       - name: Check that nodes are Ready
         id: nodes
         if: steps.apply.outcome == 'success' || steps.plan.outputs.changes == 'false'
-        run: bazel run --config=ci //infra/space/aws:reference_cluster_check_nodes
+        run: '"${REFDEPLOY_BIN}/reference_cluster_check_nodes"'
 
   # The add-ons are their own root and their own job, so none of them gates the
   # cluster: this runs only once the cluster job has left every pool Ready,
@@ -248,6 +261,19 @@ jobs:
         with:
           repo-cache: "false"
 
+      # Materialize every runner before any mutating Terraform step so
+      # post-apply verification steps do not depend on Bazel or the remote cache.
+      - name: Build reference runners
+        run: |
+          set -euo pipefail
+          bazel build --config=ci \
+            //infra/space/aws:reference_addons_terraform \
+            //infra/space/aws:reference_addons_verify
+          {
+            echo "BUILD_WORKSPACE_DIRECTORY=${GITHUB_WORKSPACE}"
+            echo "REFDEPLOY_BIN=$(bazel info --config=ci bazel-bin)/infra/space/aws"
+          } >>"${GITHUB_ENV}"
+
       - name: Assume the apply role
         uses: ./.github/actions/assume-reference-role
         with:
@@ -260,7 +286,7 @@ jobs:
         env:
           STATE_BUCKET: ${{ vars.REFERENCE_TF_STATE_BUCKET }}
         run: |
-          bazel run --config=ci //infra/space/aws:reference_addons_terraform -- \
+          "${REFDEPLOY_BIN}/reference_addons_terraform" \
             init -lockfile=readonly \
             -backend-config="bucket=${STATE_BUCKET}" \
             -backend-config="region=${AWS_REGION}"
@@ -274,7 +300,7 @@ jobs:
         run: |
           rm -f "${REFERENCE_DIR}/addons/tfplan"
           status=0
-          bazel run --config=ci //infra/space/aws:reference_addons_terraform -- \
+          "${REFDEPLOY_BIN}/reference_addons_terraform" \
             plan -detailed-exitcode -out=tfplan -var="region=${AWS_REGION}" -var="cluster_name=${CLUSTER_NAME}" || status=$?
           # 0 = no changes, 2 = changes present (with tfplan written); anything else is a failure.
           case "${status}" in
@@ -293,7 +319,7 @@ jobs:
         if: >-
           steps.plan.outputs.changes == 'true'
           && (github.event_name == 'schedule' || inputs.apply)
-        run: bazel run --config=ci //infra/space/aws:reference_addons_terraform -- apply tfplan
+        run: '"${REFDEPLOY_BIN}/reference_addons_terraform" apply tfplan'
 
       # After a failed apply too: Terraform keeps whatever it did create, so
       # the checks still say which add-ons work.
@@ -309,15 +335,15 @@ jobs:
 
       - name: Verify metrics-server
         if: ${{ !cancelled() && steps.kubeconfig.outcome == 'success' }}
-        run: bazel run --config=ci //infra/space/aws:reference_addons_verify -- metrics-server
+        run: '"${REFDEPLOY_BIN}/reference_addons_verify" metrics-server'
 
       - name: Verify PostgreSQL
         if: ${{ !cancelled() && steps.kubeconfig.outcome == 'success' }}
-        run: bazel run --config=ci //infra/space/aws:reference_addons_verify -- postgresql
+        run: '"${REFDEPLOY_BIN}/reference_addons_verify" postgresql'
 
       - name: Verify Valkey
         if: ${{ !cancelled() && steps.kubeconfig.outcome == 'success' }}
-        run: bazel run --config=ci //infra/space/aws:reference_addons_verify -- valkey
+        run: '"${REFDEPLOY_BIN}/reference_addons_verify" valkey'
 
   report-failure:
     name: Report a failed scheduled run

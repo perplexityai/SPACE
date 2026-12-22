@@ -50,7 +50,6 @@ exports_files(
         ".dockerignore",
         ".github/workflows/main-ci.yml",
         ".github/workflows/pull-ci.yml",
-        ".github/workflows/reference-deployment.yml",
         "ARCHITECTURE.toml",
         "Cargo.lock",
         "Cargo.toml",
