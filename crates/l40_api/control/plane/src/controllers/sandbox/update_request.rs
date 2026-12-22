@@ -251,11 +251,12 @@ impl SandboxController {
             policy_override,
             sandbox.template_network_policy.as_ref(),
         )?;
-        let policy_override = crate::tls_interception_exemptions::compose(
+        let policy_override = crate::tls_interception_exemptions::compose_checked(
             self.tls_interception_exemptions.as_ref(),
             policy_override,
             sandbox.template_network_policy.as_ref(),
-        );
+        )
+        .map_err(|error| ControllerError::bad_request(error.to_string()))?;
         let base_details = || {
             let mut details = SandboxEventDetails::default()
                 .operation(operation)

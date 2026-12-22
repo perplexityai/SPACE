@@ -56,6 +56,33 @@ impl TlsInterceptionExemptions {
     }
 }
 
+/// Check the effective policy before persisting it. Exact grants cannot
+/// admit additional profile destinations or bypass inspection. Exemptions
+/// outside their closed host set cannot match and need not be stored.
+pub fn compose_checked(
+    configured: Option<&TlsInterceptionExemptions>,
+    policy_override: Option<NetworkPolicyV1>,
+    template_default: Option<&NetworkPolicyV1>,
+) -> Result<Option<NetworkPolicyV1>, crate::NetworkPolicyProtoError> {
+    if let Some(base) = policy_override.as_ref().or(template_default)
+        && !base.egress.exact_endpoints.is_empty()
+    {
+        base.validate_endpoint()?;
+        if configured.is_some_and(|config| {
+            config.destinations.iter().any(|exemption| {
+                base.egress
+                    .exact_endpoints
+                    .iter()
+                    .any(|endpoint| exemption.matches_domain_name(&endpoint.host))
+            })
+        }) {
+            return Err(crate::NetworkPolicyProtoError::InvalidEndpoint);
+        }
+        return Ok(policy_override);
+    }
+    Ok(compose(configured, policy_override, template_default))
+}
+
 pub fn compose(
     configured: Option<&TlsInterceptionExemptions>,
     policy_override: Option<NetworkPolicyV1>,

@@ -1498,11 +1498,12 @@ impl SandboxController {
                 Some(&template_network_policy),
             )?
         };
-        let network_policy_override = crate::tls_interception_exemptions::compose(
+        let network_policy_override = crate::tls_interception_exemptions::compose_checked(
             self.tls_interception_exemptions.as_ref(),
             network_policy_override,
             Some(&template_network_policy),
-        );
+        )
+        .map_err(|error| ControllerError::bad_request(error.to_string()))?;
         if let Some(policy) = network_policy_override.as_ref() {
             crate::controllers::ensure_no_egress_forward_rules(
                 policy,

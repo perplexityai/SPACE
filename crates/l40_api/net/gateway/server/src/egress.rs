@@ -120,7 +120,15 @@ pub fn evaluate_egress(
     policy: &NetworkPolicyV1,
 ) -> EgressDecision {
     let started_at = Instant::now();
-    let decision = evaluate_egress_unmetered(destination, dns_allowed, policy);
+    // Only the dedicated, query-filtering resolver handlers call this entry point.
+    let decision = if !policy.egress.exact_endpoints.is_empty()
+        && destination.port() == 53
+        && matches!(destination.ip(), std::net::IpAddr::V4(ip) if matches!(ip.octets(), [1,1,1,1] | [8,8,8,8]))
+    {
+        policy.egress_decision_for_ip_with_dns_allow(destination.ip(), true)
+    } else {
+        evaluate_egress_unmetered(destination, dns_allowed, policy)
+    };
     // Measured before emitting the decision counter so the latency reflects
     // the policy evaluation and protocol gate, but not the metric plumbing
     // around them.

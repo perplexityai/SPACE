@@ -151,6 +151,15 @@ fn check_tcp(
     dns_allowed: bool,
     attributed_host: Option<&DomainName>,
 ) -> Result<AdmittedTcp, DenyReason> {
+    if !policy.egress.exact_endpoints.is_empty()
+        && !policy
+            .egress
+            .exact_endpoints
+            .iter()
+            .any(|ep| scan.server_name() == Some(&ep.host) && attributed_host == Some(&ep.host))
+    {
+        return Err(DenyReason::Rule);
+    }
     let decision = policy.egress_decision_for_socket(destination, dns_allowed);
     let interception = policy.tls_interception_for(destination.ip(), attributed_host);
     let explicit_domain_deny = scan

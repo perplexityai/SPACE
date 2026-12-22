@@ -135,7 +135,7 @@ where
         );
         Self::record(protocol, "connect_forwarded", response.status());
         forwarding.finish(Outcome::Success, "response_headers");
-        response.map(|_| Either::Right(Empty::new()))
+        response.map(|_| Either::Right(Full::default()))
     }
 }
 

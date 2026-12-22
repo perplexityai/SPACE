@@ -5,6 +5,120 @@ use crate::certificates::NetworkCredentialAccessError;
 use http::HeaderMap;
 use pplx_space_accounts::CredentialReferenceId;
 
+#[tokio::test]
+async fn exact_endpoints_filter_reused_http2_connection_before_origin() {
+    use crate::{dns::test_fixtures::a_response, egress, tls_sni::ClientHelloScan};
+    use pplx_space_net_common::{ExactEndpointV1, NetworkPolicyV1, TlsInterception, proto};
+    let host = "allowed.test"
+        .parse::<pplx_space_net_common::DomainName>()
+        .unwrap();
+    let mut policy = NetworkPolicyV1::deny_all();
+    policy.tls_interception = TlsInterception::On;
+    policy.egress.exact_endpoints.push(ExactEndpointV1 {
+        host: host.clone(),
+        port: 443,
+        method: "GET".into(),
+        path: "/v2/read".into(),
+    });
+    policy.egress.exact_endpoints.push(ExactEndpointV1 {
+        host: host.clone(),
+        port: 443,
+        method: "POST".into(),
+        path: "/v2/write".into(),
+    });
+    let mut wire = proto::NetworkPolicyV1::from(&policy);
+    assert_eq!(NetworkPolicyV1::try_from(&wire).unwrap(), policy);
+    wire.exact_endpoints.clear();
+    assert!(
+        !NetworkPolicyV1::try_from(&wire)
+            .unwrap()
+            .allows_domain("allowed.test")
+    );
+    let mut invalid = proto::NetworkPolicyV1::from(&policy);
+    invalid.tls_interception = 0;
+    assert!(NetworkPolicyV1::try_from(&invalid).is_err());
+    let state = crate::state::GatewayNetworkState::pending_policy();
+    let (_, _, provider) = crate::certificates::local_provider_with_policy(
+        state.clone(),
+        policy.clone(),
+        Default::default(),
+    )
+    .await;
+    let cache = state.dns_allow_cache();
+    let dst = "93.184.216.34:443".parse().unwrap();
+    let scan = ClientHelloScan::ServerName(host.clone());
+    assert!(egress::admit_tcp(dst, &scan, &policy, cache).is_err());
+    cache.observe_response(&a_response("allowed.test", [93, 184, 216, 34], 60), &policy);
+    assert!(egress::admit_tcp(dst, &scan, &policy, cache).is_ok());
+    assert!(
+        egress::admit_tcp("93.184.216.34:8443".parse().unwrap(), &scan, &policy, cache).is_err()
+    );
+    assert!(egress::admit_tcp(dst, &ClientHelloScan::NotTls, &policy, cache).is_err());
+    assert!(!egress::admit_udp(cache, dst, &policy).is_allowed());
+    let lease = provider.get(host, 443).await.unwrap();
+    let binding = HostBinding::new("test", dst, state);
+    let (origin, peer) = tokio::io::duplex(4096);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let recorder = tokio::spawn(
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(
+            TokioIo::new(peer),
+            service_fn(move |req: Request<Incoming>| {
+                tx.send((req.method().clone(), req.uri().path().to_owned()))
+                    .unwrap();
+                async { Ok::<_, Infallible>(Response::new(Empty::<Bytes>::new())) }
+            }),
+        ),
+    );
+    let (guest, peer) = tokio::io::duplex(4096);
+    let gateway = tokio::spawn(serve(guest, binding, lease, move |_| async move {
+        Ok((origin, HttpProtocol::Http2))
+    }));
+    let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(peer))
+        .await
+        .unwrap();
+    let client = tokio::spawn(connection);
+    for (method, path, status) in [
+        ("GET", "/v2/read", 200),
+        ("POST", "/v2/read", 403),
+        ("GET", "/v2/write", 403),
+        ("GET", "/v2/Read", 403),
+        ("GET", "/v2/read/", 403),
+        ("GET", "/v2/read?x", 200),
+        ("GET", "/v2/read", 200),
+        ("POST", "/v2/write", 200),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("https://allowed.test:443{path}"))
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let response = sender.send_request(req).await.unwrap();
+        assert_eq!(response.status(), status);
+        if status == 403 {
+            use http_body_util::BodyExt;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                body,
+                format!("SPACE egress denied: method={method} host=allowed.test path={path}\n")
+            );
+        }
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (http::Method::GET, "/v2/read".to_owned())
+        );
+    }
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        (http::Method::POST, "/v2/write".to_owned())
+    );
+    assert!(rx.try_recv().is_err());
+    client.abort();
+    gateway.abort();
+    recorder.abort();
+}
+
 #[test]
 fn authority_binds_every_http_routing_field_to_the_tls_origin() {
     let host = "allowed.test".parse().unwrap();
