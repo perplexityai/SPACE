@@ -85,9 +85,15 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
 - **Fixture rule ([`kind_fixture.bzl`](./kind_fixture.bzl)).** `kind_cluster`
   is a `systemtest_fixture_rule` with
   `impl_id = "//bazel/systemtest:kind_cluster"`. It accepts `cluster_name`,
-  `substrate`, `rust_build`, `storage_credentials`, `telemetry_mode`,
-  `observability_layout`, and `images_manifest`
-  (`//docker:kind_service_images_manifest`).
+  `substrate`, `storage_credentials`, `telemetry_mode`,
+  `observability_layout`, the bring-up tuning `api_max_surge`,
+  `nodectl_poll_interval_secs`, `skip_ui` and `ci_image_mirror` (passed to
+  `up.sh` as `SPACE_KIND_API_MAX_SURGE`, `SPACE_KIND_NODECTL_POLL_INTERVAL_SECS`,
+  `SPACE_KIND_SKIP_UI` and `SPACE_CI_IMAGE_MIRROR`), and `images_manifest`
+  (`//docker:kind_service_images_manifest`). The Rust build mode is not an
+  attribute: the plugin reads it from the manifest's `rust_build`, the mode its
+  binaries were built in. Settings that shape the cluster belong here, not in
+  the test's `env`.
 - **Coordinator plugin ([`plugin/main.go`](./plugin/main.go), `:kind_plugin`).**
   Implements `CreateFixture`, `GetFixtureInfo`, and `DestroyFixture`:
   - Acquires an exclusive per-cluster lock and refuses to hijack an existing
@@ -103,8 +109,9 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     with `SPACE_KIND_PREBUILT_SERVICE_IMAGES=1` and
     `SPACE_KIND_PREBUILT_TARBALLS_MANIFEST` pointing to the Bazel tarballs.
   - Emits two schema blobs: `systemtest.ports` (API and data-plane host/port)
-    and `space.kind.cluster` (`cluster_name`, `substrate`, `kubeconfig`,
-    `api_url`, `data_plane_url`).
+    and `space.kind.cluster` (`cluster_name`, `substrate`, `rust_build`,
+    `storage_credentials`, `telemetry_mode`, `kubeconfig`, `api_url`,
+    `data_plane_url`).
   - Rolls back on provisioning failure and runs
     `infra/space/kind/scripts/teardown.sh` on `DestroyFixture` unless
     `SPACE_KIND_SKIP_TEARDOWN=1` is set (used on ephemeral CI runners to save
@@ -113,8 +120,11 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
   `rules_systemtest` runner with `kindEnvHook`, which extracts both
   `systemtest.ports` (`<FIXTURE>_<PORT>_HOST`, `<FIXTURE>_<PORT>_PORT`) and
   `space.kind.cluster` (`KUBECONFIG`, `SPACE_KIND_CLUSTER`,
-  `SPACE_KIND_SUBSTRATE`, `SPACE_API_URL`, `SPACE_DATA_PLANE_URL`) into the
-  inner test process environment.
+  `SPACE_KIND_SUBSTRATE`, `SPACE_KIND_RUST_BUILD`,
+  `SPACE_KIND_STORAGE_CREDENTIALS`, `SPACE_KIND_TELEMETRY_MODE`,
+  `SPACE_API_URL`, `SPACE_DATA_PLANE_URL`) into the inner test process
+  environment, so the smoke's `SKIP_BOOTSTRAP=1` checks compare the cluster
+  with the settings it was actually brought up with.
 
 ### Cluster fixtures and test targets
 
@@ -362,8 +372,10 @@ binaries.
 4. [`docker/BUILD.bazel`](../../docker/BUILD.bazel) and
    [`bazel/systemtest/BUILD.bazel`](./BUILD.bazel) select on
    `//bazel:kind_test_hooks_enabled` so OCI image labels
-   (`space.pplx.net/kind-rust-build`), `kind_service_images.manifest.json`, and
-   `SPACE_KIND_RUST_BUILD` switch cleanly between `release` and `test-hooks`.
+   (`space.pplx.net/kind-rust-build`), `kind_service_images.manifest.json`
+   (whose `rust_build` the plugin passes on as `SPACE_KIND_RUST_BUILD`), and the
+   Kubernetes shards' `SPACE_SMOKE_TIERS` switch cleanly between `release` and
+   `test-hooks`.
 
 ### `lib_test_hooks`, crate diamonds, and `manual`
 

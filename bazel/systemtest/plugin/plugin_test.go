@@ -106,6 +106,26 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 		t.Fatalf("SPACE_KIND_PREBUILT_TARBALLS_MANIFEST = %q, want /tmp/prebuilt-tarballs.json", got)
 	}
 
+	tunedCfg := testProvisionConfig()
+	tunedCfg.APIMaxSurge = "100%"
+	tunedCfg.NodectlPollIntervalSecs = "5"
+	tunedCfg.SkipUI = "0"
+	tunedCfg.CIImageMirror = "ghcr"
+	_, tunedEnv, err := buildProvisionPlan(tunedCfg)
+	if err != nil {
+		t.Fatalf("buildProvisionPlan(tuned) failed: %v", err)
+	}
+	for key, want := range map[string]string{
+		"SPACE_KIND_API_MAX_SURGE":              "100%",
+		"SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
+		"SPACE_KIND_SKIP_UI":                    "0",
+		"SPACE_CI_IMAGE_MIRROR":                 "ghcr",
+	} {
+		if got := tunedEnv[key]; got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
+	}
+
 	noSHA := testProvisionConfig()
 	noSHA.SeedRootfs.SHA256 = ""
 	_, noSHAEnv, err := buildProvisionPlan(noSHA)
@@ -154,7 +174,7 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 	}
 
 	manifestBytes, err := json.Marshal(withRequiredArtifacts(imagesManifest{
-		RustBuild: "release",
+		RustBuild: "test-hooks",
 		Images: []imageEntry{
 			{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar", SHA256: "abc123"},
 		},
@@ -167,7 +187,6 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 		Inputs: map[string]*systemtestpb.Value{
 			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-unit-test"}},
 			"substrate":       {Value: &systemtestpb.Value_Str{Str: "direct"}},
-			"rust_build":      {Value: &systemtestpb.Value_Str{Str: "release"}},
 			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
 		},
 	})
@@ -183,7 +202,7 @@ func TestKindPluginDryRunLifecycle(t *testing.T) {
 	if err := json.Unmarshal(clusterBlob.GetContents(), &co); err != nil {
 		t.Fatalf("unmarshal cluster output: %v", err)
 	}
-	if co.ClusterName != "space-unit-test" || co.Substrate != "direct" {
+	if co.ClusterName != "space-unit-test" || co.Substrate != "direct" || co.RustBuild != "test-hooks" || co.StorageCredentials != defaultStorageCred || co.TelemetryMode != defaultTelemetry {
 		t.Fatalf("unexpected cluster output: %+v", co)
 	}
 	fileInfo, err := os.Stat(co.Kubeconfig)
@@ -294,7 +313,7 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, provisionConfig) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -345,7 +364,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
 			return fakeLoadedImages(t), nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, provisionConfig) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -405,7 +424,7 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return &loadedImagesResult{}, nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, string, string, *seedRootfsPaths, bool) (bool, error) {
+		provisionFn: func(context.Context, string, string, provisionConfig) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -466,7 +485,7 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		loadImagesFn: func(context.Context, *imagesManifest) (*loadedImagesResult, error) {
 			return fakeLoadedImages(t), nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _, _, _ string, _ *seedRootfsPaths, _ bool) (bool, error) {
+		provisionFn: func(_ context.Context, _, kubeconfigPath string, _ provisionConfig) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
 			return false, errors.New("waiting for precreated cluster: not ready")
 		},
@@ -753,6 +772,7 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	var sawSeedGuestBinDir string
 	var sawShimBin string
 	var sawSeedRootfs *seedRootfsPaths
+	var sawCfg provisionConfig
 	pExists := &kindPlugin{
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
@@ -772,19 +792,24 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 				},
 			}, nil
 		},
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, tarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreated bool) (bool, error) {
-			sawPrecreated = precreated
-			sawShimBin = shimBin
-			sawTarballsManifest = tarballsManifest
-			sawSeedGuestBinDir = seedGuestBinDir
-			sawSeedRootfs = seedRootfs
+		provisionFn: func(_ context.Context, _, kubeconfigPath string, cfg provisionConfig) (bool, error) {
+			sawCfg = cfg
+			sawPrecreated = cfg.PrecreatedCluster
+			sawShimBin = cfg.ShimBin
+			sawTarballsManifest = cfg.PrebuiltTarballsManifest
+			sawSeedGuestBinDir = cfg.SeedGuestBinDir
+			sawSeedRootfs = cfg.SeedRootfs
 			return false, writePrivateFile(kubeconfigPath, []byte("apiVersion: v1\n"))
 		},
 	}
 	resp, err := pExists.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
 		Inputs: map[string]*systemtestpb.Value{
-			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
-			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+			"cluster_name":               {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"api_max_surge":              {Value: &systemtestpb.Value_Str{Str: "100%"}},
+			"nodectl_poll_interval_secs": {Value: &systemtestpb.Value_Str{Str: "5"}},
+			"skip_ui":                    {Value: &systemtestpb.Value_Str{Str: "0"}},
+			"ci_image_mirror":            {Value: &systemtestpb.Value_Str{Str: "ghcr"}},
+			"images_manifest":            {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
 		},
 	})
 	if err != nil {
@@ -792,6 +817,9 @@ func TestKindPluginPrecreatedCluster(t *testing.T) {
 	}
 	if !sawPrecreated {
 		t.Fatal("expected precreatedCluster=true to propagate to provisionFn")
+	}
+	if sawCfg.RustBuild != "release" || sawCfg.APIMaxSurge != "100%" || sawCfg.NodectlPollIntervalSecs != "5" || sawCfg.SkipUI != "0" || sawCfg.CIImageMirror != "ghcr" {
+		t.Fatalf("expected manifest rust_build and kind_cluster settings to reach provisionFn, got %+v", sawCfg)
 	}
 	if sawTarballsManifest == "" {
 		t.Fatal("expected prebuilt tarballs manifest path to propagate to provisionFn")
@@ -891,6 +919,7 @@ func TestParseImagesManifestRequiresArtifacts(t *testing.T) {
 		"shim":                func(m *imagesManifest) { m.Shim = "" },
 		"seed_rootfs":         func(m *imagesManifest) { m.SeedRootfs = nil },
 		"seed_rootfs.debugfs": func(m *imagesManifest) { m.SeedRootfs.Debugfs = "" },
+		"rust_build":          func(m *imagesManifest) { m.RustBuild = "debug" },
 	} {
 		broken := withRequiredArtifacts(imagesManifest{RustBuild: "release"})
 		mutate(&broken)

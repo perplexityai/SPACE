@@ -103,6 +103,8 @@ type instanceState struct {
 	ClusterName   string `json:"cluster_name"`
 	Substrate     string `json:"substrate"`
 	RustBuild     string `json:"rust_build"`
+	StorageCreds  string `json:"storage_credentials,omitempty"`
+	TelemetryMode string `json:"telemetry_mode,omitempty"`
 	Kubeconfig    string `json:"kubeconfig"`
 	KubeconfigDir string `json:"kubeconfig_dir,omitempty"`
 	APIURL        string `json:"api_url"`
@@ -112,12 +114,17 @@ type instanceState struct {
 }
 
 // clusterOutput mirrors the `space.kind.cluster` schema blob.
+// The runner exports every field to the test, so the test reads the settings
+// the cluster was brought up with instead of repeating them in its env.
 type clusterOutput struct {
-	ClusterName  string `json:"cluster_name"`
-	Substrate    string `json:"substrate"`
-	Kubeconfig   string `json:"kubeconfig"`
-	APIURL       string `json:"api_url"`
-	DataPlaneURL string `json:"data_plane_url"`
+	ClusterName        string `json:"cluster_name"`
+	Substrate          string `json:"substrate"`
+	RustBuild          string `json:"rust_build"`
+	StorageCredentials string `json:"storage_credentials"`
+	TelemetryMode      string `json:"telemetry_mode"`
+	Kubeconfig         string `json:"kubeconfig"`
+	APIURL             string `json:"api_url"`
+	DataPlaneURL       string `json:"data_plane_url"`
 }
 
 type portEntry struct {
@@ -149,7 +156,7 @@ type kindPlugin struct {
 	lockClusterFn   func(clusterName string) (func(), error)
 	clusterExistsFn func(ctx context.Context, clusterName string) (bool, error)
 	loadImagesFn    func(ctx context.Context, manifest *imagesManifest) (*loadedImagesResult, error)
-	provisionFn     func(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool) (bool, error)
+	provisionFn     func(ctx context.Context, repoRoot, kubeconfigPath string, cfg provisionConfig) (bool, error)
 	teardownFn      func(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error
 }
 
@@ -174,11 +181,11 @@ func (p *kindPlugin) loadImages(ctx context.Context, manifest *imagesManifest) (
 	return loadOCIImages(ctx, manifest)
 }
 
-func (p *kindPlugin) provision(ctx context.Context, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, prebuiltTarballsManifest, seedGuestBinDir, shimBin string, seedRootfs *seedRootfsPaths, precreatedCluster bool, nodeEnv map[string]string) (bool, error) {
+func (p *kindPlugin) provision(ctx context.Context, repoRoot, kubeconfigPath string, cfg provisionConfig, nodeEnv map[string]string) (bool, error) {
 	if p.provisionFn != nil {
-		return p.provisionFn(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster)
+		return p.provisionFn(ctx, repoRoot, kubeconfigPath, cfg)
 	}
-	return provisionKindCluster(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, prebuiltTarballsManifest, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, nodeEnv, p.clusterExists)
+	return provisionKindCluster(ctx, repoRoot, kubeconfigPath, cfg, nodeEnv, p.clusterExists)
 }
 
 func (p *kindPlugin) teardown(ctx context.Context, repoRoot, clusterName, kubeconfigPath string) error {
@@ -229,16 +236,22 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	clusterName := stringInput(req.GetInputs(), "cluster_name", defaultClusterName)
-	substrate := stringInput(req.GetInputs(), "substrate", defaultSubstrate)
-	rustBuild := stringInput(req.GetInputs(), "rust_build", defaultRustBuild)
-	storageCreds := stringInput(req.GetInputs(), "storage_credentials", defaultStorageCred)
-	telemetryMode := stringInput(req.GetInputs(), "telemetry_mode", defaultTelemetry)
-	obsLayout := stringInput(req.GetInputs(), "observability_layout", defaultObsLayout)
+	inputs := req.GetInputs()
+	clusterName := stringInput(inputs, "cluster_name", defaultClusterName)
+	substrate := stringInput(inputs, "substrate", defaultSubstrate)
+	storageCreds := stringInput(inputs, "storage_credentials", defaultStorageCred)
+	telemetryMode := stringInput(inputs, "telemetry_mode", defaultTelemetry)
+	obsLayout := stringInput(inputs, "observability_layout", defaultObsLayout)
 
-	manifest, err := parseImagesManifest(req.GetInputs())
+	manifest, err := parseImagesManifest(inputs)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "parsing images_manifest: %v", err)
+	}
+	// The manifest's binaries were built in this mode, so it is the only
+	// source of the mode bring-up and the test are told.
+	rustBuild := manifest.RustBuild
+	if rustBuild == "" {
+		rustBuild = defaultRustBuild
 	}
 
 	dryRun := os.Getenv("SPACE_SYSTEMTEST_DRY_RUN") == "1"
@@ -262,6 +275,8 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		ClusterName:   clusterName,
 		Substrate:     substrate,
 		RustBuild:     rustBuild,
+		StorageCreds:  storageCreds,
+		TelemetryMode: telemetryMode,
 		Kubeconfig:    kubeconfigPath,
 		KubeconfigDir: kubeconfigDir,
 		APIURL:        fmt.Sprintf("http://%s:%d", defaultAPIHost, defaultAPIPort),
@@ -391,7 +406,23 @@ func (p *kindPlugin) CreateFixture(ctx context.Context, req *systemtestpb.Create
 		}
 
 		provisionStart := time.Now()
-		clusterTouched, err := p.provision(ctx, repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, tarballsManifestPath, seedGuestBinDir, shimBin, seedRootfs, precreatedCluster, nodeEnv)
+		clusterTouched, err := p.provision(ctx, repoRoot, kubeconfigPath, provisionConfig{
+			ClusterName:              clusterName,
+			Substrate:                substrate,
+			RustBuild:                rustBuild,
+			StorageCreds:             storageCreds,
+			TelemetryMode:            telemetryMode,
+			ObsLayout:                obsLayout,
+			APIMaxSurge:              stringInput(inputs, "api_max_surge", ""),
+			NodectlPollIntervalSecs:  stringInput(inputs, "nodectl_poll_interval_secs", ""),
+			SkipUI:                   stringInput(inputs, "skip_ui", ""),
+			CIImageMirror:            stringInput(inputs, "ci_image_mirror", ""),
+			PrebuiltTarballsManifest: tarballsManifestPath,
+			SeedGuestBinDir:          seedGuestBinDir,
+			ShimBin:                  shimBin,
+			SeedRootfs:               seedRootfs,
+			PrecreatedCluster:        precreatedCluster,
+		}, nodeEnv)
 		log.Printf("provisioned Kind cluster %q (precreated=%t) in %s (err=%v)", clusterName, precreatedCluster, time.Since(provisionStart).Round(time.Millisecond), err)
 		if err != nil {
 			if clusterTouched {
@@ -566,6 +597,9 @@ func parseImagesManifest(inputs map[string]*systemtestpb.Value) (*imagesManifest
 // `//docker:kind_service_images_manifest` always lists them, and up.sh has no
 // other source for them.
 func (m *imagesManifest) validate() error {
+	if m.RustBuild != "release" && m.RustBuild != "test-hooks" {
+		return fmt.Errorf("rust_build must be release or test-hooks, got %q", m.RustBuild)
+	}
 	if m.GuestBins == nil || m.GuestBins.Spaced == "" || m.GuestBins.SpacedSvc == "" {
 		return errors.New("guest_bins must specify both spaced and spaced_svc rlocations")
 	}
@@ -590,11 +624,14 @@ func buildOutputs(state instanceState) (map[string]*systemtestpb.Value, error) {
 	}
 
 	clusterJSON, err := json.Marshal(clusterOutput{
-		ClusterName:  state.ClusterName,
-		Substrate:    state.Substrate,
-		Kubeconfig:   state.Kubeconfig,
-		APIURL:       state.APIURL,
-		DataPlaneURL: state.DataPlaneURL,
+		ClusterName:        state.ClusterName,
+		Substrate:          state.Substrate,
+		RustBuild:          state.RustBuild,
+		StorageCredentials: state.StorageCreds,
+		TelemetryMode:      state.TelemetryMode,
+		Kubeconfig:         state.Kubeconfig,
+		APIURL:             state.APIURL,
+		DataPlaneURL:       state.DataPlaneURL,
 	})
 	if err != nil {
 		return nil, err
@@ -972,6 +1009,10 @@ type provisionConfig struct {
 	StorageCreds             string
 	TelemetryMode            string
 	ObsLayout                string
+	APIMaxSurge              string
+	NodectlPollIntervalSecs  string
+	SkipUI                   string
+	CIImageMirror            string
 	BootstrapTimeout         string
 	PrebuiltTarballsManifest string
 	SeedGuestBinDir          string
@@ -1019,6 +1060,17 @@ func buildProvisionPlan(cfg provisionConfig) ([][]string, map[string]string, err
 	}
 	if p := strings.TrimSpace(cfg.SeedRootfs.E2fsckPath); p != "" {
 		env["SPACE_KIND_PREBUILT_SEED_E2FSCK"] = p
+	}
+	// Bring-up tuning from the kind_cluster target; unset keeps up.sh's default.
+	for key, value := range map[string]string{
+		"SPACE_KIND_API_MAX_SURGE":              cfg.APIMaxSurge,
+		"SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": cfg.NodectlPollIntervalSecs,
+		"SPACE_KIND_SKIP_UI":                    cfg.SkipUI,
+		"SPACE_CI_IMAGE_MIRROR":                 cfg.CIImageMirror,
+	} {
+		if value = strings.TrimSpace(value); value != "" {
+			env[key] = value
+		}
 	}
 	if strings.TrimSpace(cfg.PrebuiltTarballsManifest) != "" {
 		env["SPACE_KIND_PREBUILT_TARBALLS_MANIFEST"] = cfg.PrebuiltTarballsManifest
@@ -1134,26 +1186,16 @@ func isClusterCreatingStep(argv []string) bool {
 
 func provisionKindCluster(
 	ctx context.Context,
-	repoRoot, clusterName, substrate, rustBuild, storageCreds, telemetryMode, obsLayout, kubeconfigPath, prebuiltTarballsManifest, seedGuestBinDir, shimBin string,
-	seedRootfs *seedRootfsPaths,
-	precreatedCluster bool,
+	repoRoot, kubeconfigPath string,
+	cfg provisionConfig,
 	nodeEnv map[string]string,
 	clusterExists func(ctx context.Context, clusterName string) (bool, error),
 ) (bool, error) {
-	steps, extraEnv, err := buildProvisionPlan(provisionConfig{
-		ClusterName:              clusterName,
-		Substrate:                substrate,
-		RustBuild:                rustBuild,
-		StorageCreds:             storageCreds,
-		TelemetryMode:            telemetryMode,
-		ObsLayout:                obsLayout,
-		BootstrapTimeout:         "1200",
-		PrebuiltTarballsManifest: prebuiltTarballsManifest,
-		SeedGuestBinDir:          seedGuestBinDir,
-		ShimBin:                  shimBin,
-		SeedRootfs:               seedRootfs,
-		PrecreatedCluster:        precreatedCluster,
-	})
+	if cfg.BootstrapTimeout == "" {
+		cfg.BootstrapTimeout = "1200"
+	}
+	clusterName, precreatedCluster := cfg.ClusterName, cfg.PrecreatedCluster
+	steps, extraEnv, err := buildProvisionPlan(cfg)
 	if err != nil {
 		return false, err
 	}

@@ -7,7 +7,7 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
 load("//bazel:pytest.bzl", "space_py_test")
-load(":kind_fixture.bzl", "kind_cluster", "with_kind_rust_build_env")
+load(":kind_fixture.bzl", "kind_cluster")
 load(
     ":kind_matrix.bzl",
     "KIND_DIRECT_SHARD_COUNT",
@@ -21,11 +21,6 @@ exports_files(
     ["load-kind-nodes.sh"],
     visibility = ["//scripts/tests:__pkg__"],
 )
-
-_KIND_RUST_BUILD = select({
-    "//bazel/core:kind_test_hooks_enabled": "test-hooks",
-    "//conditions:default": "release",
-})
 
 # Everything a Kind test reads that is not a Bazel output. The tests run on the
 # host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
@@ -52,11 +47,14 @@ systemtest_plugin(
 
 kind_cluster(
     name = "kind_direct_cluster",
+    api_max_surge = "100%",
+    ci_image_mirror = "ghcr",
     cluster_name = "space-local",
     images_manifest = "//docker:kind_service_images_manifest",
+    nodectl_poll_interval_secs = "5",
     observability_layout = "ci",
     plugin = ":kind_plugin",
-    rust_build = _KIND_RUST_BUILD,
+    skip_ui = "0",
     startup_timeout_s = 1800,
     storage_credentials = "static",
     substrate = "direct",
@@ -112,15 +110,11 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
+# Test-side settings only. Cluster shape lives on :kind_direct_cluster, and the
+# runner exports the cluster's substrate, storage credentials, telemetry mode
+# and Rust build mode to the test from the fixture output.
 _KIND_DIRECT_SMOKE_ENV = {
     "SKIP_BOOTSTRAP": "1",
-    "SPACE_CI_IMAGE_MIRROR": "ghcr",
-    "SPACE_KIND_API_MAX_SURGE": "100%",
-    "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
-    "SPACE_KIND_SKIP_UI": "0",
-    "SPACE_KIND_STORAGE_CREDENTIALS": "static",
-    "SPACE_KIND_SUBSTRATE": "direct",
-    "SPACE_KIND_TELEMETRY_MODE": "off",
     "SPACE_SDK_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
     "SPACE_SMOKE_KNOWN_FAILURES": "ci/kind-direct-known-failures.txt",
     "SPACE_SMOKE_SUBSTRATE": "direct",
@@ -131,10 +125,10 @@ _KIND_DIRECT_SMOKE_ENV = {
     systemtest(
         name = "kind_direct_smoke_shard_{}_test".format(shard),
         timeout = "eternal",
-        env = with_kind_rust_build_env(dict(
+        env = dict(
             _KIND_DIRECT_SMOKE_ENV,
             SMOKE_SHARD = "{}/{}".format(shard, KIND_DIRECT_SHARD_COUNT),
-        )),
+        ),
         env_inherit = [
             "DOCKER_HOST",
             "HOME",
@@ -177,11 +171,14 @@ test_suite(
 
 kind_cluster(
     name = "kind_kubernetes_cluster",
+    api_max_surge = "100%",
+    ci_image_mirror = "ghcr",
     cluster_name = "space-local",
     images_manifest = "//docker:kind_service_images_manifest",
+    nodectl_poll_interval_secs = "5",
     observability_layout = "ci",
     plugin = ":kind_plugin",
-    rust_build = _KIND_RUST_BUILD,
+    skip_ui = "0",
     startup_timeout_s = 1800,
     storage_credentials = "exchange",
     substrate = "kubernetes",
@@ -196,11 +193,14 @@ kind_cluster(
 
 kind_cluster(
     name = "kind_kubernetes_no_telemetry_cluster",
+    api_max_surge = "100%",
+    ci_image_mirror = "ghcr",
     cluster_name = "space-local",
     images_manifest = "//docker:kind_service_images_manifest",
+    nodectl_poll_interval_secs = "5",
     observability_layout = "ci",
     plugin = ":kind_plugin",
-    rust_build = _KIND_RUST_BUILD,
+    skip_ui = "0",
     startup_timeout_s = 1800,
     storage_credentials = "exchange",
     substrate = "kubernetes",
@@ -254,16 +254,9 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
+# Test-side settings only; see _KIND_DIRECT_SMOKE_ENV.
 _KIND_KUBERNETES_SMOKE_BASE_ENV = {
     "SKIP_BOOTSTRAP": "1",
-    "SPACE_CI_IMAGE_MIRROR": "ghcr",
-    "SPACE_KIND_API_MAX_SURGE": "100%",
-    "SPACE_KIND_NODECTL_POLL_INTERVAL_SECS": "5",
-    "SPACE_KIND_OBSERVABILITY_LAYOUT": "ci",
-    "SPACE_KIND_SKIP_UI": "0",
-    "SPACE_KIND_STORAGE_CREDENTIALS": "exchange",
-    "SPACE_KIND_SUBSTRATE": "kubernetes",
-    "SPACE_KIND_TELEMETRY_MODE": "otel",
     "SPACE_SDK_GENERATOR_MIRROR": "ghcr.io/perplexityai/space-ci-mirror",
     "SPACE_SMOKE_BROWSER_SCENARIOS": "withhold",
     "SPACE_SMOKE_TIERS": "routine",
@@ -290,13 +283,11 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
             "//bazel/core:kind_test_hooks_enabled": dict(
                 _KIND_KUBERNETES_SMOKE_BASE_ENV,
                 SMOKE_SHARD = "{}/{}".format(shard, KIND_SMOKE_SHARD_COUNT),
-                SPACE_KIND_RUST_BUILD = "test-hooks",
                 SPACE_SMOKE_TIERS = "routine,main",
             ),
             "//conditions:default": dict(
                 _KIND_KUBERNETES_SMOKE_BASE_ENV,
                 SMOKE_SHARD = "{}/{}".format(shard, KIND_SMOKE_SHARD_COUNT),
-                SPACE_KIND_RUST_BUILD = "release",
             ),
         }),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
@@ -323,11 +314,10 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
     systemtest(
         name = "kind_firewall_rules_{}_test".format(short_name),
         timeout = "eternal",
-        env = with_kind_rust_build_env(dict(
+        env = dict(
             _KIND_KUBERNETES_SMOKE_BASE_ENV,
             SMOKE_SCENARIO = scenario,
-            SPACE_KIND_TELEMETRY_MODE = "off",
-        )),
+        ),
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_no_telemetry_cluster"],
         tags = [
