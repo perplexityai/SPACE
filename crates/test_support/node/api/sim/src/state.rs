@@ -160,6 +160,7 @@ pub struct SimState {
     last_wait_ready_route_token: Arc<Mutex<Option<String>>>,
     processes: crate::processes::SimProcessTable,
     sandbox_pod: bool,
+    pub(crate) volumes: Arc<Mutex<crate::volumes::SimVolumes>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +212,7 @@ impl SimState {
             last_wait_ready_route_token: Arc::new(Mutex::new(None)),
             processes: crate::processes::SimProcessTable::default(),
             sandbox_pod: false,
+            volumes: Default::default(),
         }
     }
 
@@ -463,6 +465,23 @@ impl SimState {
             }
         }
         (found, missing)
+    }
+
+    /// Runs `call` on the volume slots while no sandbox can change its
+    /// status. `call` is told whether `sandbox_id` is running. Slots of a
+    /// sandbox that is neither running nor paused are dropped first: its
+    /// drives went away with its VM.
+    pub(crate) async fn with_volumes<T>(
+        &self,
+        sandbox_id: &str,
+        call: impl FnOnce(&mut crate::volumes::SimVolumes, bool) -> T,
+    ) -> T {
+        let sandboxes = self.inner.lock().await;
+        let status_of = |id: &str| sandboxes.get(id).map(|record| record.status.as_str());
+        let mut volumes = self.volumes.lock().await;
+        volumes
+            .keep_sandboxes(|id| matches!(status_of(id), Some(status::RUNNING | status::PAUSED)));
+        call(&mut volumes, status_of(sandbox_id) == Some(status::RUNNING))
     }
 
     pub async fn set_status(

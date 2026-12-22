@@ -7800,6 +7800,7 @@ dependencies = [
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
  "pplx-space-grpc-lb",
+ "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
