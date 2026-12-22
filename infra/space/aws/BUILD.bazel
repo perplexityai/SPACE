@@ -5,6 +5,7 @@
 # test; none needs AWS credentials.
 
 load("@rules_python//python:defs.bzl", "py_test")
+load("//bazel/iac:iac_run.bzl", "iac_script_run", "iac_terraform_run")
 load("//bazel/iac:iac_test.bzl", "iac_test")
 
 _TERRAFORM_ROOTS = [
@@ -103,6 +104,65 @@ iac_test(
     args = ["infra/space/aws/reference/addons/verify.sh"],
     mode = "shellcheck",
     tool = "//bazel/iac:shellcheck",
+)
+
+iac_test(
+    name = "cluster_check_nodes_shellcheck_test",
+    size = "small",
+    srcs = ["reference/cluster/check-nodes.sh"],
+    args = ["infra/space/aws/reference/cluster/check-nodes.sh"],
+    mode = "shellcheck",
+    tool = "//bazel/iac:shellcheck",
+)
+
+# Bazel-native runners for the reference deployment workflow's apply and
+# addons jobs. Each target runs the pinned Terraform (and, for verification
+# scripts on linux_x86_64, pinned jq and kubectl) inside the checked-out root
+# directory so init/plan/apply/output share state without downloading tools
+# outside Bazel.
+iac_terraform_run(
+    name = "reference_cluster_terraform",
+    root_dir = "infra/space/aws/reference/cluster",
+    tool = "//bazel/iac:terraform",
+    visibility = ["//visibility:public"],
+)
+
+iac_terraform_run(
+    name = "reference_addons_terraform",
+    root_dir = "infra/space/aws/reference/addons",
+    tool = "//bazel/iac:terraform",
+    visibility = ["//visibility:public"],
+)
+
+_LINUX_X86_64_ONLY = [
+    "@platforms//os:linux",
+    "@platforms//cpu:x86_64",
+]
+
+iac_script_run(
+    name = "reference_cluster_check_nodes",
+    root_dir = "infra/space/aws/reference/cluster",
+    script = "check-nodes.sh",
+    target_compatible_with = _LINUX_X86_64_ONLY,
+    tools = {
+        "//bazel/iac:kubectl": "kubectl",
+        "//bazel/iac:terraform": "terraform",
+        "//bazel/system_tools:jq": "jq",
+    },
+    visibility = ["//visibility:public"],
+)
+
+iac_script_run(
+    name = "reference_addons_verify",
+    root_dir = "infra/space/aws/reference/addons",
+    script = "verify.sh",
+    target_compatible_with = _LINUX_X86_64_ONLY,
+    tools = {
+        "//bazel/iac:kubectl": "kubectl",
+        "//bazel/iac:terraform": "terraform",
+        "//bazel/system_tools:jq": "jq",
+    },
+    visibility = ["//visibility:public"],
 )
 
 # Functional tests: `terraform init` downloads the locked providers from the
