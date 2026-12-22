@@ -84,7 +84,10 @@ def _assert_pinned_executable(path: Path, name: str) -> None:
 
 
 def _check_terraform_targets(
-    cluster_bin: Path, addons_bin: Path, workspace: Path
+    cluster_bin: Path,
+    addons_bin: Path,
+    workspace: Path,
+    expected_tf_version: str,
 ) -> None:
     cluster_plan_args = [
         "plan",
@@ -120,17 +123,20 @@ def _check_terraform_targets(
         "-detailed-exitcode",
         "-out=tfplan",
         "-var=region=us-east-1",
-        "-var=cluster_name=space-reference",
+        "-var=cluster_name=test-cluster",
     ]
     out = _run_dry(addons_bin, workspace, addons_plan_args)
     assert out["ARG"] == addons_plan_args, out
     tools = _parse_tools(out["TOOL"])
     _assert_pinned_executable(tools["terraform"], "terraform")
 
-    # Live offline execution: pinned Terraform runs cleanly inside the root dir.
+    # Live offline execution: pinned Terraform matches .terraform-version.
     ver = _run_target(cluster_bin, workspace, ["version"])
     assert ver.returncode == 0, (ver.stdout, ver.stderr)
-    assert "Terraform v1.14.9" in ver.stdout, ver.stdout
+    assert f"Terraform v{expected_tf_version}" in ver.stdout, (
+        expected_tf_version,
+        ver.stdout,
+    )
 
 
 def _check_script_targets(
@@ -174,6 +180,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cluster-terraform", required=True)
     parser.add_argument("--addons-terraform", required=True)
+    parser.add_argument("--terraform-version", required=True)
     parser.add_argument("--cluster-check-nodes")
     parser.add_argument("--addons-verify")
     args = parser.parse_args(argv)
@@ -181,6 +188,10 @@ def main(argv: list[str]) -> int:
     rf = runfiles.Create()
     cluster_bin = _resolve(rf, args.cluster_terraform)
     addons_bin = _resolve(rf, args.addons_terraform)
+    expected_tf_version = (
+        _resolve(rf, args.terraform_version).read_text(encoding="utf-8").strip()
+    )
+    assert expected_tf_version, "reference/.terraform-version must not be empty"
 
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
@@ -201,7 +212,9 @@ def main(argv: list[str]) -> int:
         )
         (addons_dir / "verify.sh").chmod(0o755)
 
-        _check_terraform_targets(cluster_bin, addons_bin, workspace)
+        _check_terraform_targets(
+            cluster_bin, addons_bin, workspace, expected_tf_version
+        )
         if args.cluster_check_nodes and args.addons_verify:
             _check_script_targets(
                 _resolve(rf, args.cluster_check_nodes),
