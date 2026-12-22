@@ -209,7 +209,7 @@ async fn a_stop_is_announced_before_the_runtime_is_stopped() {
 #[tokio::test]
 async fn a_node_without_accounting_reports_nothing() {
     let (mut service, sent) = metering_service(None).await;
-    service.usage_reports = UsageReports::default();
+    service.usage_reports = UsageReports::new(false);
     let reply = service
         .report_sandbox_running(root_request(running(stale_test_fence())))
         .await
@@ -221,4 +221,59 @@ async fn a_node_without_accounting_reports_nothing() {
         .await
         .unwrap();
     assert!(sent.lock().unwrap().is_empty());
+}
+
+/// Reads left behind by reports that gave up are bounded, and a finished one
+/// makes room again.
+#[tokio::test]
+async fn hung_metadata_reads_do_not_pile_up() {
+    let (service, _) = metering_service(None).await;
+    let reports = &service.usage_reports;
+    let (release, hang) = std::sync::mpsc::channel::<()>();
+    let hang = Arc::new(Mutex::new(hang));
+    let results = futures_util::future::join_all((0..METADATA_READS + 3).map(|_| {
+        let hang = Arc::clone(&hang);
+        reports.read_metadata(&service, move || {
+            // Until `release` is dropped.
+            let _ = hang.lock().unwrap().recv();
+            Ok(())
+        })
+    }))
+    .await;
+    for result in results {
+        assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
+    }
+    // Held by the reads, not by the reports that gave up.
+    assert_eq!(reports.metadata_reads.available_permits(), 0);
+    drop(release);
+    reports.read_metadata(&service, || Ok(())).await.unwrap();
+}
+
+/// A pause of an execution that already stopped leaves nothing behind once the
+/// sandbox next stops.
+#[tokio::test]
+async fn a_failed_report_is_forgotten_when_the_sandbox_next_stops() {
+    let (mut service, _) = metering_service(None).await;
+    service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
+        usage_transition: Some(Arc::new(|_| Ok(()))),
+        stop_runtime: Some(Arc::new(|_| Ok(Default::default()))),
+        ..Default::default()
+    });
+    let reports = &service.usage_reports;
+    let gone = FcApiClient::new("/nonexistent/firecracker.sock");
+    service
+        .pause_reported(&gone, SANDBOX, "stopped-before", async {
+            Err(Status::unavailable("no VM"))
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(reports.continuity(SANDBOX), reports.process);
+    allocate_test_lease(&service, SANDBOX);
+    bind_test_execution(&service, SANDBOX);
+    crate::service::cleanup_helpers::stop_sandbox_runtime_with_supervisor(
+        &service, SANDBOX, true, None,
+    )
+    .await
+    .unwrap();
+    assert!(reports.broken().is_empty());
 }

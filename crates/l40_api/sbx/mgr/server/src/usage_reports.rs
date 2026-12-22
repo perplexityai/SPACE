@@ -6,17 +6,20 @@
 //! node service restarted. Time before a sandbox's first report is not metered.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use pplx_space_node_mgr_client::execution_fence::ExecutionFence;
 use pplx_space_node_mgr_client::proto::ReportSandboxRunningRequest;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::db::{SandboxRow, SharedConnection};
+use crate::db::scan::RunningExecution;
+use crate::db::{SharedConnection, read, scan};
 use crate::node_manager_transport::NodeManagerConnector;
-use crate::state::SandboxState;
+use crate::node_state_sync::connection_or_signal_failure;
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +37,14 @@ struct Started {
 }
 
 impl Started {
+    fn add(&self, sandbox_id: &str) {
+        self.ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sandbox_id.to_owned());
+        self.notify.notify_one();
+    }
+
     fn take(&self) -> HashSet<String> {
         std::mem::take(&mut *self.ids.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -47,12 +58,7 @@ fn started() -> &'static Started {
 /// Call once a transition to `Started` is committed. The worker reads the row
 /// again, so a call for one that left the state since does nothing.
 pub(crate) fn sandbox_started(sandbox_id: &str) {
-    started()
-        .ids
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(sandbox_id.to_owned());
-    started().notify.notify_one();
+    started().add(sandbox_id);
 }
 
 pub(crate) async fn run(
@@ -60,93 +66,126 @@ pub(crate) async fn run(
     node_manager: NodeManagerConnector,
     shutdown_token: CancellationToken,
 ) {
-    let mut resync = tokio::time::interval(RESYNC_INTERVAL);
-    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut metered = false;
-    loop {
-        let resyncing = tokio::select! {
-            () = shutdown_token.cancelled() => return,
-            _ = resync.tick() => true,
-            () = started().notify.notified() => false,
-        };
-        let ids = started().take();
-        let pass = async {
-            if resyncing {
-                // Asked first, so that a node without metering is never scanned.
-                metered = send(&node_manager, ReportSandboxRunningRequest::default())
-                    .await
-                    .unwrap_or(false);
-            }
-            if !metered {
-                return;
-            }
-            let db = db.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                if resyncing {
-                    running_sandboxes(&db)
-                } else {
-                    running_among(&db, &ids)
-                }
-            });
-            match read.await {
-                Ok(requests) => metered = report(&node_manager, requests).await,
-                Err(error) => tracing::warn!(%error, "usage report read failed"),
-            }
-        };
+    Reporter::new(db, node_manager, started())
+        .run(shutdown_token)
+        .await;
+}
+
+struct Reporter<'a> {
+    db: SharedConnection,
+    node_manager: NodeManagerConnector,
+    started: &'a Started,
+    /// Node-manager last said that it does not meter, so starts are not sent.
+    /// Only the resync writes it, before it reads the store: a start skipped
+    /// because of it is in the first read after metering is turned on.
+    unmetered: AtomicBool,
+}
+
+impl<'a> Reporter<'a> {
+    fn new(db: SharedConnection, node_manager: NodeManagerConnector, started: &'a Started) -> Self {
+        Self {
+            db,
+            node_manager,
+            started,
+            unmetered: AtomicBool::new(false),
+        }
+    }
+
+    async fn run(&self, shutdown_token: CancellationToken) {
+        // Apart, so that a new sandbox never waits for a pass over a busy node.
         tokio::select! {
-            () = shutdown_token.cancelled() => return,
-            () = pass => {}
+            () = shutdown_token.cancelled() => {}
+            () = self.resync() => {}
+            () = self.report_started() => {}
         }
     }
-}
 
-fn running_sandboxes(db: &SharedConnection) -> Vec<ReportSandboxRunningRequest> {
-    let Ok(db) = crate::node_state_sync::connection_or_signal_failure(db) else {
-        return Vec::new();
-    };
-    match crate::db::scan::all_sandboxes(&db, crate::db::scan::SkipUndecodableRows) {
-        Ok(rows) => rows.iter().filter_map(running).collect(),
-        Err(error) => {
-            tracing::warn!(%error, "failed to list running sandboxes for usage reports");
-            Vec::new()
-        }
-    }
-}
-
-fn running_among(db: &SharedConnection, ids: &HashSet<String>) -> Vec<ReportSandboxRunningRequest> {
-    ids.iter()
-        .filter_map(|id| {
-            let db = crate::node_state_sync::connection_or_signal_failure(db).ok()?;
-            match crate::db::read::sandbox(&db, id) {
-                Ok(row) => row.as_ref().and_then(running),
-                Err(error) => {
-                    tracing::warn!(sandbox_id = %id, %error, "failed to read sandbox for its usage report");
-                    None
+    async fn resync(&self) {
+        let mut ticks = tokio::time::interval(RESYNC_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            // Asked first, so that a node without metering is never scanned.
+            if self.probe().await {
+                let running = self
+                    .read(|db| {
+                        let Ok(db) = connection_or_signal_failure(db) else {
+                            return Vec::new();
+                        };
+                        scan::running_executions(&db).unwrap_or_else(|error| {
+                            tracing::warn!(%error, "failed to list running sandboxes for usage reports");
+                            Vec::new()
+                        })
+                    })
+                    .await;
+                if !report(&self.node_manager, running).await {
+                    self.unmetered.store(true, Ordering::SeqCst);
                 }
             }
-        })
-        .collect()
+        }
+    }
+
+    /// Whether node-manager says that it meters. No answer says nothing about
+    /// metering, so it leaves `unmetered` as it was.
+    async fn probe(&self) -> bool {
+        let metered = send(&self.node_manager, ReportSandboxRunningRequest::default()).await;
+        if let Some(metered) = metered {
+            self.unmetered.store(!metered, Ordering::SeqCst);
+        }
+        metered == Some(true)
+    }
+
+    async fn report_started(&self) {
+        loop {
+            self.started.notify.notified().await;
+            let ids = self.started.take();
+            if self.unmetered.load(Ordering::SeqCst) {
+                continue;
+            }
+            let running = self
+                .read(move |db| ids.iter().filter_map(|id| read_one(db, id)).collect())
+                .await;
+            // The resync keeps track of whether the node meters.
+            report(&self.node_manager, running).await;
+        }
+    }
+
+    async fn read(
+        &self,
+        read: impl FnOnce(&SharedConnection) -> Vec<RunningExecution> + Send + 'static,
+    ) -> Vec<RunningExecution> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || read(&db))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "usage report read failed");
+                Vec::new()
+            })
+    }
 }
 
-/// `None` unless the sandbox is running for a user: a pooled VM has none yet.
-fn running(row: &SandboxRow) -> Option<ReportSandboxRunningRequest> {
-    if row.state.unowned() != Some(SandboxState::Started) || row.pool_template.is_some() {
-        return None;
-    }
-    Some(ReportSandboxRunningRequest {
-        sandbox_id: row.id.clone(),
-        execution_fence: Some(row.node_execution_fence()?),
+/// Holds the connection for this one read, so that a long list of sandboxes
+/// does not keep lifecycle work from it.
+fn read_one(db: &SharedConnection, sandbox_id: &str) -> Option<RunningExecution> {
+    let db = connection_or_signal_failure(db).ok()?;
+    read::running_execution(&db, sandbox_id).unwrap_or_else(|error| {
+        tracing::warn!(sandbox_id, %error, "failed to read sandbox for its usage report");
+        None
     })
+}
+
+fn request(running: RunningExecution) -> ReportSandboxRunningRequest {
+    ReportSandboxRunningRequest {
+        sandbox_id: running.sandbox_id,
+        execution_fence: Some(ExecutionFence::new(running.execution, None).into()),
+    }
 }
 
 /// False once node-manager answers that it does not meter usage; the remaining
 /// reports are then skipped.
-async fn report(
-    node_manager: &NodeManagerConnector,
-    requests: Vec<ReportSandboxRunningRequest>,
-) -> bool {
-    let mut replies = futures_util::stream::iter(requests)
-        .map(|request| send(node_manager, request))
+async fn report(node_manager: &NodeManagerConnector, running: Vec<RunningExecution>) -> bool {
+    let mut replies = futures_util::stream::iter(running)
+        .map(|running| send(node_manager, request(running)))
         .buffer_unordered(REPORT_CONCURRENCY);
     while let Some(metered) = replies.next().await {
         // One sandbox's failure says nothing about the node.

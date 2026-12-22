@@ -5,6 +5,7 @@ use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 
 use super::*;
 use crate::node_manager_transport::fake::FakeNodeManager;
+use crate::state::SandboxState;
 
 fn insert(conn: &crate::db::Connection, state: SandboxState) -> String {
     let id = SandboxId::new().to_string();
@@ -69,12 +70,72 @@ async fn running_user_sandboxes_are_reported_at_startup_and_when_they_start() {
     reported.try_recv().unwrap_err();
 }
 
+/// A new sandbox waits neither for a resync that node-manager is slow to
+/// answer, nor for the next one after node-manager failed to say whether it
+/// meters.
+#[tokio::test]
+async fn a_new_sandbox_does_not_wait_for_a_resync() {
+    for probe_fails in [false, true] {
+        let conn = crate::db::test_conn();
+        let stuck: HashSet<String> = (0..2 * REPORT_CONCURRENCY)
+            .map(|_| insert(&conn, SandboxState::Started))
+            .collect();
+        let new = insert(&conn, SandboxState::Started);
+        crate::db::set_pool_template(&conn, &new, Some("template")).unwrap();
+        let db = SharedConnection::new(conn);
+        let (sender, mut reported) = tokio::sync::mpsc::unbounded_channel();
+        let node = FakeNodeManager::default()
+            .unary_async("ReportSandboxRunning", {
+                let stuck = stuck.clone();
+                move |request: ReportSandboxRunningRequest| {
+                    let hang = stuck.contains(&request.sandbox_id);
+                    let fail = probe_fails && request.sandbox_id.is_empty();
+                    sender.send(request.sandbox_id).unwrap();
+                    async move {
+                        if hang {
+                            std::future::pending::<()>().await;
+                        }
+                        if fail {
+                            return Err(tonic::Status::unavailable("restarting"));
+                        }
+                        Ok(ReportSandboxRunningResponse {
+                            accounting_enabled: true,
+                        })
+                    }
+                }
+            })
+            .serve();
+        let queue = Started::default();
+        let reporter = Reporter::new(db.clone(), node.connector(), &queue);
+        if probe_fails {
+            assert!(!reporter.probe().await);
+            assert_eq!(reported.recv().await.unwrap(), "");
+        }
+        let start_one = async {
+            assert_eq!(reported.recv().await.unwrap(), "");
+            if !probe_fails {
+                for _ in 0..REPORT_CONCURRENCY {
+                    assert!(stuck.contains(&reported.recv().await.unwrap()));
+                }
+            }
+            crate::db::set_pool_template(&db.lock().unwrap(), &new, None).unwrap();
+            queue.add(&new);
+            assert_eq!(reported.recv().await, Some(new));
+        };
+        tokio::select! {
+            () = reporter.run(CancellationToken::new()) => unreachable!(),
+            // Before the stuck reports time out.
+            result = tokio::time::timeout(REPORT_TIMEOUT / 2, start_one) => result.unwrap(),
+        }
+    }
+}
+
 /// A node that does not meter, or is too old to know the report, ends the pass.
 #[tokio::test]
 async fn a_node_without_accounting_is_not_sent_the_rest() {
-    let request = || ReportSandboxRunningRequest {
+    let running = || RunningExecution {
         sandbox_id: SandboxId::new().to_string(),
-        execution_fence: None,
+        execution: SandboxActivationAttemptId::new(),
     };
     for reply in [
         Ok(ReportSandboxRunningResponse {
@@ -92,8 +153,8 @@ async fn a_node_without_accounting_is_not_sent_the_rest() {
                 }
             })
             .serve();
-        let requests = (0..10 * REPORT_CONCURRENCY).map(|_| request()).collect();
-        assert!(!report(&node.connector(), requests).await);
+        let running = (0..10 * REPORT_CONCURRENCY).map(|_| running()).collect();
+        assert!(!report(&node.connector(), running).await);
         assert!(*calls.lock().unwrap() < 10 * REPORT_CONCURRENCY);
     }
 }

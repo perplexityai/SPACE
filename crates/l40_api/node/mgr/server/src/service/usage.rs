@@ -15,6 +15,7 @@ use std::time::Duration;
 use pplx_space_node_runtime_core::fc_api::{FcApiClient, FirecrackerVmState};
 use pplx_space_node_runtime_core::proto::{RecordUsageTransitionRequest, UsageTransition};
 use pplx_space_node_runtime_core::usage_report;
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -32,12 +33,17 @@ mod tests;
 /// waiting longer gains nothing.
 const GATE_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Default)]
+/// A read that hangs outlives the report that started it, so this many reports
+/// can leave one behind before later ones fail without starting another.
+const METADATA_READS: usize = 8;
+
+#[derive(Clone)]
 pub(super) struct UsageReports {
     enabled: bool,
     process: Uuid,
-    /// The continuity of each execution that had a report fail, until it stops.
+    /// The continuity of each sandbox that had a report fail, until it stops.
     broken: Arc<Mutex<HashMap<String, Uuid>>>,
+    metadata_reads: Arc<Semaphore>,
 }
 
 impl UsageReports {
@@ -46,6 +52,7 @@ impl UsageReports {
             enabled,
             process: Uuid::now_v7(),
             broken: Arc::default(),
+            metadata_reads: Arc::new(Semaphore::new(METADATA_READS)),
         }
     }
 
@@ -53,20 +60,42 @@ impl UsageReports {
         self.broken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn continuity(&self, execution_id: &str) -> Uuid {
+    fn continuity(&self, sandbox_id: &str) -> Uuid {
         self.broken()
-            .get(execution_id)
+            .get(sandbox_id)
             .copied()
             .unwrap_or(self.process)
     }
 
-    fn break_continuity(&self, execution_id: &str) {
-        self.broken()
-            .insert(execution_id.to_owned(), Uuid::now_v7());
+    fn break_continuity(&self, sandbox_id: &str) {
+        self.broken().insert(sandbox_id.to_owned(), Uuid::now_v7());
     }
 
-    pub(super) fn stopped(&self, execution_id: &str) {
-        self.broken().remove(execution_id);
+    pub(super) fn stopped(&self, sandbox_id: &str) {
+        self.broken().remove(sandbox_id);
+    }
+
+    /// Run `read` on a blocking thread, giving up on it after [`GATE_TIMEOUT`].
+    async fn read_metadata<T: Send + 'static>(
+        &self,
+        service: &NodeManagerService,
+        read: impl FnOnce() -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        tokio::time::timeout(GATE_TIMEOUT, async {
+            let permit = Arc::clone(&self.metadata_reads)
+                .acquire_owned()
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?;
+            service
+                .off_runtime("read sandbox launch metadata", move || {
+                    // Held by the read, which goes on after a timeout.
+                    let _permit = permit;
+                    read()
+                })
+                .await
+        })
+        .await
+        .map_err(|_| Status::unavailable("reading sandbox launch metadata timed out"))?
     }
 }
 
@@ -120,14 +149,12 @@ impl NodeManagerService {
             .current()
             .to_string();
         let sandbox_id = req.sandbox_id.clone();
-        let recorded = tokio::time::timeout(
-            GATE_TIMEOUT,
-            self.off_runtime("read sandbox launch metadata", move || {
+        let recorded = self
+            .usage_reports
+            .read_metadata(self, move || {
                 super::runtime_control::recorded_artifact_in(Path::new(CACHE_DIR), &sandbox_id)
-            }),
-        )
-        .await
-        .map_err(|_| Status::unavailable("reading sandbox launch metadata timed out"))??;
+            })
+            .await?;
         if recorded.as_ref().is_some_and(|recorded| {
             recorded.execution.runtime().kind != pplx_space_execution_spec::RuntimeKind::Firecracker
         }) {
@@ -181,7 +208,7 @@ impl NodeManagerService {
             Ok(()) => UsageTransition::Paused,
             Err(_) if vm_is_running(client).await => UsageTransition::PauseFailed,
             Err(_) => {
-                self.usage_reports.break_continuity(execution_id);
+                self.usage_reports.break_continuity(sandbox_id);
                 return paused;
             }
         };
@@ -192,19 +219,19 @@ impl NodeManagerService {
     }
 
     /// Adds at most `MAX_AGE` to the caller's operation. A failure may mean that
-    /// the report never applied, so it changes the continuity. A supervisor without accounting has nothing to lose.
+    /// the report never applied, so it changes the continuity. A supervisor
+    /// without accounting has nothing to lose.
     async fn send_usage_transition(
         &self,
         mut request: RecordUsageTransitionRequest,
     ) -> Result<(), Status> {
         let kind = request.transition();
         let sandbox_id = request.sandbox_id.clone();
-        let execution_id = request.execution_id.clone();
         // Stamped before the continuity is read: if a concurrent report fails
         // in between, this one must not vouch for a later time.
         // The supervisor refuses the 0 an unreadable clock leaves.
         request.observed_monotonic_ns = usage_report::monotonic_nanos().unwrap_or_default();
-        request.continuity_id = self.usage_reports.continuity(&execution_id).to_string();
+        request.continuity_id = self.usage_reports.continuity(&sandbox_id).to_string();
         let sent = tokio::time::timeout(
             usage_report::MAX_AGE,
             self.runtime_supervisor.record_usage_transition(request),
@@ -215,7 +242,7 @@ impl NodeManagerService {
             Ok(_) => Ok(()),
             Err(error) if error.code() == tonic::Code::Unimplemented => Ok(()),
             Err(error) => {
-                self.usage_reports.break_continuity(&execution_id);
+                self.usage_reports.break_continuity(&sandbox_id);
                 tracing::warn!(sandbox_id, transition = kind.as_str_name(), %error, "usage report failed");
                 Err(error)
             }
