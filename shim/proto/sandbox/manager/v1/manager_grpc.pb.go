@@ -27,6 +27,7 @@ const (
 	SandboxManager_GetExecutionCapabilities_FullMethodName               = "/space.sandbox.manager.v1.SandboxManager/GetExecutionCapabilities"
 	SandboxManager_Create_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Create"
 	SandboxManager_SetGuestConfig_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/SetGuestConfig"
+	SandboxManager_RelaySsh_FullMethodName                               = "/space.sandbox.manager.v1.SandboxManager/RelaySsh"
 	SandboxManager_Start_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Start"
 	SandboxManager_Stop_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Stop"
 	SandboxManager_Kill_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Kill"
@@ -126,6 +127,9 @@ type SandboxManagerClient interface {
 	// Persist and (when running) dynamically apply declarative guest configuration
 	// to an existing sandbox via spaced.
 	SetGuestConfig(ctx context.Context, in *SetGuestConfigRequest, opts ...grpc.CallOption) (*SetGuestConfigResponse, error)
+	// Bidirectional SSH protocol byte relay to a sandbox's embedded russh server
+	// inside spaced over vsock. First chunk carries `sandbox_id`.
+	RelaySsh(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SshRelayChunk, SshRelayChunk], error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -454,6 +458,19 @@ func (c *sandboxManagerClient) SetGuestConfig(ctx context.Context, in *SetGuestC
 	return out, nil
 }
 
+func (c *sandboxManagerClient) RelaySsh(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[SshRelayChunk, SshRelayChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[0], SandboxManager_RelaySsh_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SshRelayChunk, SshRelayChunk]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxManager_RelaySshClient = grpc.BidiStreamingClient[SshRelayChunk, SshRelayChunk]
+
 func (c *sandboxManagerClient) Start(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(StartResponse)
@@ -536,7 +553,7 @@ func (c *sandboxManagerClient) List(ctx context.Context, in *ListRequest, opts .
 
 func (c *sandboxManagerClient) ScanCleanupTargets(ctx context.Context, in *ScanCleanupTargetsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[CleanupTargetBatch], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[0], SandboxManager_ScanCleanupTargets_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[1], SandboxManager_ScanCleanupTargets_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -925,7 +942,7 @@ func (c *sandboxManagerClient) SpacedStat(ctx context.Context, in *SpacedStatReq
 
 func (c *sandboxManagerClient) SpacedList(ctx context.Context, in *SpacedListRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileInfo], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[1], SandboxManager_SpacedList_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[2], SandboxManager_SpacedList_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -944,7 +961,7 @@ type SandboxManager_SpacedListClient = grpc.ServerStreamingClient[v1.FileInfo]
 
 func (c *sandboxManagerClient) SpacedRead(ctx context.Context, in *SpacedReadRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileChunk], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[2], SandboxManager_SpacedRead_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[3], SandboxManager_SpacedRead_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -963,7 +980,7 @@ type SandboxManager_SpacedReadClient = grpc.ServerStreamingClient[v1.FileChunk]
 
 func (c *sandboxManagerClient) SpacedWrite(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SpacedWriteRequest, v1.WriteResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[3], SandboxManager_SpacedWrite_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[4], SandboxManager_SpacedWrite_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1026,7 +1043,7 @@ func (c *sandboxManagerClient) SpacedNormalizeWatchRoot(ctx context.Context, in 
 
 func (c *sandboxManagerClient) SpacedWatch(ctx context.Context, in *SpacedWatchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.FileEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[4], SandboxManager_SpacedWatch_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[5], SandboxManager_SpacedWatch_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1105,7 +1122,7 @@ func (c *sandboxManagerClient) SpacedGetModifiedFiles(ctx context.Context, in *S
 
 func (c *sandboxManagerClient) SpacedStartProcess(ctx context.Context, in *SpacedStartProcessRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.ProcessEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[5], SandboxManager_SpacedStartProcess_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[6], SandboxManager_SpacedStartProcess_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1124,7 +1141,7 @@ type SandboxManager_SpacedStartProcessClient = grpc.ServerStreamingClient[v1.Pro
 
 func (c *sandboxManagerClient) SpacedConnectProcess(ctx context.Context, in *SpacedConnectProcessRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1.ProcessEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[6], SandboxManager_SpacedConnectProcess_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[7], SandboxManager_SpacedConnectProcess_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1223,7 +1240,7 @@ func (c *sandboxManagerClient) SpacedCloseLoopbackBridge(ctx context.Context, in
 
 func (c *sandboxManagerClient) ServicePortIngress(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[v11.ServicePortIngressFrame, v11.ServicePortIngressFrame], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[7], SandboxManager_ServicePortIngress_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &SandboxManager_ServiceDesc.Streams[8], SandboxManager_ServicePortIngress_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1286,6 +1303,9 @@ type SandboxManagerServer interface {
 	// Persist and (when running) dynamically apply declarative guest configuration
 	// to an existing sandbox via spaced.
 	SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error)
+	// Bidirectional SSH protocol byte relay to a sandbox's embedded russh server
+	// inside spaced over vsock. First chunk carries `sandbox_id`.
+	RelaySsh(grpc.BidiStreamingServer[SshRelayChunk, SshRelayChunk]) error
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -1571,6 +1591,9 @@ func (UnimplementedSandboxManagerServer) Create(context.Context, *CreateRequest)
 }
 func (UnimplementedSandboxManagerServer) SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetGuestConfig not implemented")
+}
+func (UnimplementedSandboxManagerServer) RelaySsh(grpc.BidiStreamingServer[SshRelayChunk, SshRelayChunk]) error {
+	return status.Error(codes.Unimplemented, "method RelaySsh not implemented")
 }
 func (UnimplementedSandboxManagerServer) Start(context.Context, *StartRequest) (*StartResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Start not implemented")
@@ -1925,6 +1948,13 @@ func _SandboxManager_SetGuestConfig_Handler(srv interface{}, ctx context.Context
 	}
 	return interceptor(ctx, in, info, handler)
 }
+
+func _SandboxManager_RelaySsh_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(SandboxManagerServer).RelaySsh(&grpc.GenericServerStream[SshRelayChunk, SshRelayChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type SandboxManager_RelaySshServer = grpc.BidiStreamingServer[SshRelayChunk, SshRelayChunk]
 
 func _SandboxManager_Start_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(StartRequest)
@@ -3513,6 +3543,12 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "RelaySsh",
+			Handler:       _SandboxManager_RelaySsh_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
 		{
 			StreamName:    "ScanCleanupTargets",
 			Handler:       _SandboxManager_ScanCleanupTargets_Handler,

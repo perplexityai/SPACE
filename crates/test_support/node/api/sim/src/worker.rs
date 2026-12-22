@@ -458,6 +458,7 @@ impl WorkerApi for SimWorkerApiService {
     type SpacedStartProcessStream = BoxStream<sbx::SpacedProcessEvent>;
     type SpacedConnectProcessStream = BoxStream<sbx::SpacedProcessEvent>;
     type ServicePortIngressStream = BoxStream<ServicePortIngressFrame>;
+    type RelaySshStream = BoxStream<sbx::SshRelayChunk>;
     type NodeExportTemplateStream = BoxStream<tmpl::ExportTemplateChunk>;
 
     // ── Sandbox lifecycle ────────────────────────────────────────────────────
@@ -1578,6 +1579,13 @@ impl WorkerApi for SimWorkerApiService {
         _request: Request<sbx::SpacedCloseLoopbackBridgeRequest>,
     ) -> Result<Response<sbx::SpacedCloseLoopbackBridgeResponse>, Status> {
         unimplemented()
+    }
+
+    async fn relay_ssh(
+        &self,
+        _request: Request<tonic::Streaming<sbx::SshRelayChunk>>,
+    ) -> Result<Response<Self::RelaySshStream>, Status> {
+        Err(Status::unimplemented("ssh relay not supported in sim"))
     }
 
     async fn service_port_ingress(

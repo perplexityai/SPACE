@@ -46,6 +46,85 @@ pub(crate) struct GuestConfigApplyOutcome {
     pub guest_capabilities: Option<ObservedGuestCapabilities>,
 }
 
+/// What the guest reported when it last applied a config, so a repeated
+/// `SetGuestConfig` answers with observed capabilities rather than assumed
+/// ones. Process-local: after a restart the config is applied once more, which
+/// is idempotent and also recovers a report that never reached the cluster.
+struct AppliedEvidence {
+    generation: u64,
+    config_json: String,
+    capabilities: ObservedGuestCapabilities,
+}
+
+/// Bounds entries left behind by deleted sandboxes. Clearing only costs one
+/// repeated apply per sandbox.
+const MAX_APPLIED_EVIDENCE: usize = 8192;
+
+fn applied_evidence() -> std::sync::MutexGuard<'static, HashMap<String, AppliedEvidence>> {
+    static EVIDENCE: OnceLock<Mutex<HashMap<String, AppliedEvidence>>> = OnceLock::new();
+    EVIDENCE
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remember an applied outcome. Any other outcome forgets the previous one.
+pub(crate) fn remember_applied(
+    sandbox_id: &str,
+    generation: u64,
+    config_json: &str,
+    outcome: &GuestConfigApplyOutcome,
+) {
+    let mut evidence = applied_evidence();
+    match &outcome.guest_capabilities {
+        Some(capabilities) if outcome.apply_state == ApplyState::Applied => {
+            if evidence.len() >= MAX_APPLIED_EVIDENCE && !evidence.contains_key(sandbox_id) {
+                evidence.clear();
+            }
+            evidence.insert(
+                sandbox_id.to_owned(),
+                AppliedEvidence {
+                    generation,
+                    config_json: config_json.to_owned(),
+                    capabilities: capabilities.clone(),
+                },
+            );
+        }
+        _ => {
+            evidence.remove(sandbox_id);
+        }
+    }
+}
+
+/// Capabilities to answer a repeated apply with, or `None` when the config
+/// must be applied again: nothing was observed for it, or it enables SSH. The
+/// guest daemon holds its SSH policy in memory, so a daemon restart turns SSH
+/// off without any signal here. An expired grant is applied again too: what was
+/// observed is the grant, not its end.
+pub(crate) fn repeat_apply_capabilities(
+    sandbox_id: &str,
+    generation: u64,
+    config_json: &str,
+    config: &GuestConfigV1,
+) -> Option<ObservedGuestCapabilities> {
+    if config
+        .ssh()
+        .is_some_and(|ssh| ssh.state == pplx_space_guest_config::SshAccess::Enabled)
+    {
+        return None;
+    }
+    applied_evidence()
+        .get(sandbox_id)
+        .filter(|seen| seen.generation == generation && seen.config_json == config_json)
+        .map(|seen| seen.capabilities.clone())
+}
+
+fn ssh_enabled(config: &GuestConfigV1) -> bool {
+    config
+        .effective_ssh_now()
+        .is_some_and(|ssh| ssh.state == pplx_space_guest_config::SshAccess::Enabled)
+}
+
 /// Probe the sandbox's running `spaced` guest version string for
 /// `not_applicable` cache invalidation across live `spaced` upgrades.
 pub(crate) async fn probe_spaced_guest_version(sandbox_id: &str) -> Option<String> {
@@ -81,6 +160,20 @@ pub(crate) async fn apply_guest_config_to_spaced(
     let privilege_elevation = config
         .effective_privilege_elevation_now()
         .unwrap_or(PrivilegeElevation::Enabled);
+    let ssh_policy = config.effective_ssh_now().unwrap_or_default();
+    let ssh_proto = pplx_space_spaced_host_client::proto::SshAccessConfig {
+        state: match ssh_policy.state {
+            pplx_space_guest_config::SshAccess::Disabled => {
+                pplx_space_spaced_host_client::proto::SshAccessState::Disabled as i32
+            }
+            pplx_space_guest_config::SshAccess::Enabled => {
+                pplx_space_spaced_host_client::proto::SshAccessState::Enabled as i32
+            }
+        },
+        allow_root: ssh_policy.allow_root,
+        user_ca_public_key: std::env::var("SPACE_SSH_USER_CA_PUBLIC_KEY").unwrap_or_default(),
+        sandbox_id: sandbox_id.to_string(),
+    };
 
     let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
     let client_config = pplx_space_spaced_host_client::SpacedHostClientConfig::default()
@@ -114,25 +207,53 @@ pub(crate) async fn apply_guest_config_to_spaced(
 
     let call = tokio::time::timeout(
         GUEST_CONFIG_RPC_TIMEOUT,
-        client.configure_guest(privilege_elevation, generation),
+        client.configure_guest_with_ssh(privilege_elevation, Some(ssh_proto), generation),
     )
     .await;
 
     match call {
-        Ok(Ok(response)) => GuestConfigApplyOutcome {
-            applied_generation: response.applied_generation,
-            apply_state: ApplyState::Applied,
-            error: None,
-            service_generation: (!response.service_generation.is_empty())
-                .then_some(response.service_generation),
-            guest_capabilities: Some(ObservedGuestCapabilities {
-                isolation_class: IsolationClass::HardwareVm,
-                guest_os: Some(GuestOperatingSystem::Linux),
-                supported_settings: vec![GuestSettingKey::PrivilegeElevation],
-                ssh_host_key_public: None,
-                ssh_host_key_fingerprint: None,
-            }),
-        },
+        Ok(Ok(response)) => {
+            // The guest chose these, and one oversized report would fail the
+            // node's whole batch.
+            let bounded = |text: String| (1..=256).contains(&text.len()).then_some(text);
+            let ssh_host_key_public = bounded(response.ssh_host_key_public);
+            let ssh_host_key_fingerprint = bounded(response.ssh_host_key_fingerprint);
+            // A guest that predates SSH ignores the section and still reports
+            // success. Only a host key shows the policy was understood.
+            if ssh_enabled(config) && ssh_host_key_fingerprint.is_none() {
+                return GuestConfigApplyOutcome {
+                    applied_generation: 0,
+                    apply_state: ApplyState::Failed,
+                    error: Some("the running guest agent does not support access.ssh".to_string()),
+                    service_generation: None,
+                    guest_capabilities: Some(ObservedGuestCapabilities {
+                        isolation_class: IsolationClass::HardwareVm,
+                        guest_os: Some(GuestOperatingSystem::Linux),
+                        supported_settings: vec![GuestSettingKey::PrivilegeElevation],
+                        ssh_host_key_public: None,
+                        ssh_host_key_fingerprint: None,
+                    }),
+                };
+            }
+            let mut supported_settings = vec![GuestSettingKey::PrivilegeElevation];
+            if ssh_host_key_fingerprint.is_some() {
+                supported_settings.push(GuestSettingKey::Ssh);
+            }
+            GuestConfigApplyOutcome {
+                applied_generation: response.applied_generation,
+                apply_state: ApplyState::Applied,
+                error: None,
+                service_generation: (!response.service_generation.is_empty())
+                    .then_some(response.service_generation),
+                guest_capabilities: Some(ObservedGuestCapabilities {
+                    isolation_class: IsolationClass::HardwareVm,
+                    guest_os: Some(GuestOperatingSystem::Linux),
+                    supported_settings,
+                    ssh_host_key_public,
+                    ssh_host_key_fingerprint,
+                }),
+            }
+        }
         Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
             // Capture the guest spaced version as `service_generation` so a
             // live spaced upgrade invalidates the cached `not_applicable` state.
@@ -211,6 +332,7 @@ pub(crate) async fn apply_persisted_guest_config_if_present(
             "failed to apply persisted guest_config after activation"
         );
     }
+    remember_applied(sandbox_id, desired.generation, config_json, &outcome);
     if let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) {
         let _ = db::guest_config::record_guest_config_apply(
             &conn,

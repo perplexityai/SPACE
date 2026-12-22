@@ -43,6 +43,7 @@ impl SandboxManager for SandboxManagerService {
     type SpacedStartProcessStream = BoxedStatusStream<SpacedProcessEvent>;
     type SpacedConnectProcessStream = BoxedStatusStream<SpacedProcessEvent>;
     type ServicePortIngressStream = BoxedStatusStream<ServicePortIngressFrame>;
+    type RelaySshStream = BoxedStatusStream<crate::proto::SshRelayChunk>;
     type ScanCleanupTargetsStream = BoxedStatusStream<CleanupTargetBatch>;
 
     async fn create(
@@ -63,6 +64,15 @@ impl SandboxManager for SandboxManagerService {
     ) -> Result<Response<crate::proto::SetGuestConfigResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
         SandboxManagerService::set_guest_config(self, request).await
+    }
+
+    async fn relay_ssh(
+        &self,
+        _request: Request<tonic::Streaming<crate::proto::SshRelayChunk>>,
+    ) -> Result<Response<Self::RelaySshStream>, Status> {
+        Err(Status::unimplemented(
+            "embedded russh relay not enabled yet",
+        ))
     }
 
     async fn start(

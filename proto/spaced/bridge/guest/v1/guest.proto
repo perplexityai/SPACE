@@ -30,6 +30,11 @@ service Meta {
   rpc FlushFilesystems(FlushFilesystemsRequest) returns (FlushFilesystemsResponse);
 }
 
+// Embedded russh protocol relay over vsock (no guest TCP port 22).
+service Ssh {
+  rpc Relay(stream SshRelayFrame) returns (stream SshRelayFrame);
+}
+
 service Process {
   rpc Start(space.spaced.operations.v1.StartRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
   rpc ConnectProcess(space.spaced.operations.v1.ConnectProcessRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
@@ -134,8 +139,24 @@ enum PrivilegeElevation {
   PRIVILEGE_ELEVATION_ENABLED = 2;
 }
 
+enum SshAccessState {
+  SSH_ACCESS_STATE_UNSPECIFIED = 0;
+  SSH_ACCESS_STATE_DISABLED = 1;
+  SSH_ACCESS_STATE_ENABLED = 2;
+}
+
+message SshAccessConfig {
+  SshAccessState state = 1;
+  bool allow_root = 2;
+  // OpenSSH CA public key (`ssh-ed25519 AAAA...`) trusted to sign short-lived user certs.
+  string user_ca_public_key = 3;
+  // Canonical sandbox ID enforced against certificate critical options / extensions.
+  string sandbox_id = 4;
+}
+
 message GuestAccessConfig {
   PrivilegeElevation privilege_elevation = 1;
+  SshAccessConfig ssh = 2;
 }
 
 message GuestConfig {
@@ -150,6 +171,12 @@ message ConfigureGuestRequest {
 message ConfigureGuestResponse {
   uint64 applied_generation = 1;
   string service_generation = 2;
+  string ssh_host_key_public = 3;
+  string ssh_host_key_fingerprint = 4;
+}
+
+message SshRelayFrame {
+  bytes data = 1;
 }
 
 

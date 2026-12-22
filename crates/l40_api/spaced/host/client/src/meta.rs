@@ -69,6 +69,16 @@ impl SpacedHostClient {
         privilege_elevation: pplx_space_guest_config::PrivilegeElevation,
         generation: u64,
     ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
+        self.configure_guest_with_ssh(privilege_elevation, None, generation)
+            .await
+    }
+
+    pub async fn configure_guest_with_ssh(
+        &self,
+        privilege_elevation: pplx_space_guest_config::PrivilegeElevation,
+        ssh: Option<proto::SshAccessConfig>,
+        generation: u64,
+    ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
         let proto_elevation = match privilege_elevation {
             pplx_space_guest_config::PrivilegeElevation::Disabled => {
                 proto::PrivilegeElevation::Disabled as i32
@@ -77,17 +87,21 @@ impl SpacedHostClient {
                 proto::PrivilegeElevation::Enabled as i32
             }
         };
-        self.call_meta_once("configure_guest", |mut client| async move {
-            client
-                .configure_guest(proto::ConfigureGuestRequest {
-                    config: Some(proto::GuestConfig {
-                        access: Some(proto::GuestAccessConfig {
-                            privilege_elevation: proto_elevation,
+        self.call_meta_once("configure_guest", |mut client| {
+            let ssh = ssh.clone();
+            async move {
+                client
+                    .configure_guest(proto::ConfigureGuestRequest {
+                        config: Some(proto::GuestConfig {
+                            access: Some(proto::GuestAccessConfig {
+                                privilege_elevation: proto_elevation,
+                                ssh,
+                            }),
                         }),
-                    }),
-                    generation,
-                })
-                .await
+                        generation,
+                    })
+                    .await
+            }
         })
         .await
     }

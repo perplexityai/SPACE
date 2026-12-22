@@ -111,6 +111,14 @@ impl Meta for SpacedHostService {
             .access
             .ok_or_else(|| Status::invalid_argument("guest config access section is required"))?;
         let privilege_elevation = access.privilege_elevation;
+        let ssh = access.ssh.map(|ssh| {
+            pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessConfig {
+                state: ssh.state,
+                allow_root: ssh.allow_root,
+                user_ca_public_key: ssh.user_ca_public_key,
+                sandbox_id: ssh.sandbox_id,
+            }
+        });
         let generation = request.generation;
         let response = self
             .call_bridge_guest_once(
@@ -119,23 +127,29 @@ impl Meta for SpacedHostService {
                     pplx_space_spaced_guest_protocol::proto::platform::GuestSetting::PrivilegeElevation,
                 ]),
                 BridgeGuestOperationBudget::RuntimeMetadata,
-                |mut client| async move {
-                    client
-                        .configure_guest(BridgeGuestConfigureGuestRequest {
-                            config: Some(BridgeGuestConfig {
-                                access: Some(BridgeGuestAccessConfig {
-                                    privilege_elevation,
+                |mut client| {
+                    let ssh = ssh.clone();
+                    async move {
+                        client
+                            .configure_guest(BridgeGuestConfigureGuestRequest {
+                                config: Some(BridgeGuestConfig {
+                                    access: Some(BridgeGuestAccessConfig {
+                                        privilege_elevation,
+                                        ssh,
+                                    }),
                                 }),
-                            }),
-                            generation,
-                        })
-                        .await
+                                generation,
+                            })
+                            .await
+                    }
                 },
             )
             .await?;
         Ok(Response::new(ConfigureGuestResponse {
             applied_generation: response.applied_generation,
             service_generation: response.service_generation,
+            ssh_host_key_public: response.ssh_host_key_public,
+            ssh_host_key_fingerprint: response.ssh_host_key_fingerprint,
         }))
     }
 

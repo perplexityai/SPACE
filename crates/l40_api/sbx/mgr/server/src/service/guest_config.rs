@@ -1,9 +1,7 @@
 //! `SetGuestConfig` RPC handler on `SandboxManagerService`.
 
 use pplx_space_execution_spec::{GuestOperatingSystem, IsolationClass};
-use pplx_space_guest_config::{
-    ApplyState, GuestConfigV1, GuestSettingKey, ObservedGuestCapabilities,
-};
+use pplx_space_guest_config::{ApplyState, GuestConfigV1, ObservedGuestCapabilities};
 use pplx_space_sbx_mgr_store::db;
 use pplx_space_sbx_mgr_store::state::{SandboxState, SandboxStatus};
 use tonic::{Request, Response, Status};
@@ -13,15 +11,12 @@ use crate::proto::{SetGuestConfigRequest, SetGuestConfigResponse};
 use super::SandboxManagerService;
 use super::peer_allow_lists::ALLOW_SANDBOX_GUEST_CONFIG_OPERATOR;
 
-fn cached_capabilities_json(supported: bool) -> Option<String> {
+/// Capabilities of a guest whose agent has no `ConfigureGuest` at all.
+fn unsupported_capabilities_json() -> Option<String> {
     let caps = ObservedGuestCapabilities {
         isolation_class: IsolationClass::HardwareVm,
         guest_os: Some(GuestOperatingSystem::Linux),
-        supported_settings: if supported {
-            vec![GuestSettingKey::PrivilegeElevation]
-        } else {
-            Vec::new()
-        },
+        supported_settings: Vec::new(),
         ssh_host_key_public: None,
         ssh_host_key_fingerprint: None,
     };
@@ -57,17 +52,28 @@ impl SandboxManagerService {
                 })?;
             let existing = db::guest_config::get_guest_config(&conn, &req.sandbox_id)
                 .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
+            let is_running = sandbox.state == SandboxStatus::Unowned(SandboxState::Started);
+            // A stopped sandbox keeps its stored state, and omitting the
+            // capabilities keeps the ones the cluster already has.
+            let capabilities = crate::guest_config::repeat_apply_capabilities(
+                &req.sandbox_id,
+                req.generation,
+                &req.config_json,
+                &config,
+            );
             if let Some(ref existing) = existing
                 && existing.generation == req.generation
                 && existing.config_json.as_deref() == Some(req.config_json.as_str())
                 && existing.apply_state.as_deref() == Some("applied")
+                && (!is_running || capabilities.is_some())
             {
                 return Ok(Response::new(SetGuestConfigResponse {
                     applied_generation: existing.applied_generation,
                     apply_state: ApplyState::Applied.as_str().to_string(),
                     error: existing.apply_error.clone(),
                     service_generation: existing.service_generation.clone(),
-                    guest_capabilities_json: cached_capabilities_json(true),
+                    guest_capabilities_json: capabilities
+                        .and_then(|caps| serde_json::to_string(&caps).ok()),
                 }));
             }
             let cached_not_applicable = existing.filter(|existing| {
@@ -75,10 +81,7 @@ impl SandboxManagerService {
                     && existing.config_json.as_deref() == Some(req.config_json.as_str())
                     && existing.apply_state.as_deref() == Some("not_applicable")
             });
-            (
-                sandbox.state == SandboxStatus::Unowned(SandboxState::Started),
-                cached_not_applicable,
-            )
+            (is_running, cached_not_applicable)
         };
 
         if let Some(existing) = cached_not_applicable {
@@ -88,7 +91,7 @@ impl SandboxManagerService {
                     apply_state: ApplyState::NotApplicable.as_str().to_string(),
                     error: existing.apply_error,
                     service_generation: existing.service_generation,
-                    guest_capabilities_json: cached_capabilities_json(false),
+                    guest_capabilities_json: unsupported_capabilities_json(),
                 }));
             }
             if existing.service_generation.is_some() {
@@ -100,7 +103,7 @@ impl SandboxManagerService {
                         apply_state: ApplyState::NotApplicable.as_str().to_string(),
                         error: existing.apply_error,
                         service_generation: existing.service_generation,
-                        guest_capabilities_json: cached_capabilities_json(false),
+                        guest_capabilities_json: unsupported_capabilities_json(),
                     }));
                 }
             }
@@ -159,6 +162,12 @@ impl SandboxManagerService {
             req.generation,
         )
         .await;
+        crate::guest_config::remember_applied(
+            &req.sandbox_id,
+            req.generation,
+            &req.config_json,
+            &outcome,
+        );
 
         {
             let conn = self.db_conn()?;
