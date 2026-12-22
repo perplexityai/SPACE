@@ -7,8 +7,8 @@ them from version.bzl:
     bazel run //bazel/version:sync_workspace_version                  # regenerate
     bazel run //bazel/version:sync_workspace_version -- --set 0.8.3   # bump
 
-`--check` reports drift without writing; //bazel/version:workspace_version_test
-runs it in CI.
+`--check` reports drift without writing;
+//bazel/version:sync_workspace_version_test runs it in CI.
 """
 
 from __future__ import annotations
@@ -26,7 +26,16 @@ MODULE_BAZEL = "MODULE.bazel"
 CARGO_LOCK = "Cargo.lock"
 FUZZ_CARGO_LOCK = "fuzz/Cargo.lock"
 
-_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+# SemVer 2.0.0, as Cargo enforces it: no leading zeros in numeric identifiers and
+# no empty identifiers.
+_NUMERIC = r"(?:0|[1-9][0-9]*)"
+_PRERELEASE = rf"(?:{_NUMERIC}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_BUILD = r"[0-9A-Za-z-]+"
+_VERSION_RE = re.compile(
+    rf"{_NUMERIC}\.{_NUMERIC}\.{_NUMERIC}"
+    rf"(?:-{_PRERELEASE}(?:\.{_PRERELEASE})*)?"
+    rf"(?:\+{_BUILD}(?:\.{_BUILD})*)?"
+)
 _BZL_LINE = re.compile(r'^(WORKSPACE_VERSION = ")([^"]*)(")$', re.M)
 _VERSION_LINE = re.compile(r'^(\s*version\s*=\s*")([^"]*)(".*)$')
 
@@ -124,7 +133,7 @@ def sync(root: Path, new_version: str | None, check: bool) -> list[str]:
     if new_version is not None:
         bzl = set_workspace_version(bzl, new_version)
     version = read_workspace_version(bzl)
-    if not _VERSION_RE.match(version):
+    if not _VERSION_RE.fullmatch(version):
         raise VersionError(f"WORKSPACE_VERSION {version!r} is not a semantic version")
 
     cargo_lock = (root / CARGO_LOCK).read_text(encoding="utf-8")

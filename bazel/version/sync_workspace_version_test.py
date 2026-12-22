@@ -104,8 +104,21 @@ class SyncWorkspaceVersionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_repo(root)
-            with self.assertRaises(sync.VersionError):
-                sync.sync(root, "next", check=True)
+            original = (root / sync.VERSION_BZL).read_text()
+            for version in ("next", "01.8.3", "0.8.3-01", "0.8.3-rc..1"):
+                with self.subTest(version=version):
+                    with self.assertRaises(sync.VersionError):
+                        sync.sync(root, version, check=False)
+                    self.assertEqual((root / sync.VERSION_BZL).read_text(), original)
+
+    def test_accepts_prerelease_and_build_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo(root)
+            for version in ("0.8.3-0", "0.8.3-rc.1", "0.8.3-01a", "0.8.3-rc.1+build.01"):
+                with self.subTest(version=version):
+                    sync.sync(root, version, check=False)
+                    self.assertEqual(sync.read_workspace_version((root / sync.VERSION_BZL).read_text()), version)
 
     def test_repository_is_in_sync(self) -> None:
         if "VERSION_BZL" not in os.environ:
