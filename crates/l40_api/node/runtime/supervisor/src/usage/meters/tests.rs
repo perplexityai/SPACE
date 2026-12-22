@@ -173,6 +173,22 @@ fn a_resident_pause_and_resume_keep_the_epoch_and_skip_the_pause() {
 }
 
 #[test]
+fn a_vm_that_is_gone_when_its_pause_is_reported_keeps_its_last_counters() {
+    let node = Node::new();
+    node.report(0, VERIFIED);
+    node.report(60, Transition::HaltRequested);
+    let before = node.counters();
+    node.populated(false);
+    node.cpu(95_000);
+    node.report(61, Transition::Paused);
+    assert_eq!(node.counters(), before);
+
+    node.populated(true);
+    node.report(90, VERIFIED);
+    assert_ne!(node.epoch(), before.unwrap().counter_epoch);
+}
+
+#[test]
 fn a_failed_pause_counts_the_time_the_vm_kept_running() {
     let node = Node::new();
     node.report(0, VERIFIED);
@@ -390,7 +406,10 @@ fn a_report_that_expires_during_the_kernel_read_changes_nothing() {
                 let mut node = Node::new();
                 node.start = Instant::now().checked_sub(MAX_AGE / 2).unwrap();
                 if metered {
-                    node.report(0, VERIFIED);
+                    let first = node.fact(0, VERIFIED);
+                    node.meters
+                        .record(node.sandbox, node.execution, first)
+                        .ok()?;
                 }
                 let before = node.counters();
                 let mut late = node.fact(0, VERIFIED);

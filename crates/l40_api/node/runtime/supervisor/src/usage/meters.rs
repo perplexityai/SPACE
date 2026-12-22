@@ -122,6 +122,7 @@ impl UsageMeters {
                 metered.meter.close();
             }
             Transition::HaltRequested => metered.hold(fact.at, &reading),
+            Transition::Paused if reading.populated == Some(false) => metered.meter.close(),
             Transition::Paused => {
                 let result = metered.meter.paused(reading.cpu_usage_usec);
                 metered.close_on_regression(result);
