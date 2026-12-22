@@ -30,8 +30,11 @@ load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@npm//:defs.bzl", "npm_link_all_packages")
 load("//bazel/helm:helm_chart.bzl", "space_helm_packaged_chart")
+load("//bazel/systemtest:charts.bzl", "kind_charts")
 
 npm_link_all_packages(name = "node_modules")
+
+kind_charts(name = "kind_packaged_charts")
 
 js_library(
     name = "package_json",

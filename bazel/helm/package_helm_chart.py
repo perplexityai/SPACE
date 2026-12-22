@@ -44,7 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     helm_bin = pathlib.Path(args.helm).resolve()
-    chart_yaml = pathlib.Path(args.chart_yaml).resolve()
+    chart_yaml = pathlib.Path(args.chart_yaml).absolute()
     chart_root = chart_yaml.parent
     out_path = pathlib.Path(args.output)
 
@@ -54,7 +54,9 @@ def main(argv: list[str] | None = None) -> int:
         stage_dir.mkdir(parents=True)
 
         for raw_src in args.src:
-            src_path = pathlib.Path(raw_src).resolve()
+            # Preserve the declared chart-relative name of linked files, e.g.
+            # identity/node-identities.sh, while copying their actual contents.
+            src_path = pathlib.Path(raw_src).absolute()
             rel = src_path.relative_to(chart_root)
             dest = stage_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)

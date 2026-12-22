@@ -22,10 +22,25 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+filegroup(
+    name = "kind_tools",
+    srcs = [
+        "//bazel/system_tools:grpcurl",
+        "//bazel/system_tools:helm",
+        "//bazel/system_tools:jq",
+        "//bazel/system_tools:kind",
+        "//bazel/system_tools:kubectl",
+        "//bazel/system_tools:python3",
+    ],
+    visibility = ["//bazel/systemtest:__subpackages__"],
+)
+
 # Everything a Kind test reads that is not a Bazel output. The tests run on the
 # host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
 # keep the dependency graph honest rather than read through runfiles.
 _KIND_HOST_DATA = [
+    ":kind_tools",
+    "//:kind_packaged_charts",
     # Bump to rerun every Kind test after a host change Bazel cannot see.
     "kind_host_salt.txt",
     "//:kind_host_inputs",
