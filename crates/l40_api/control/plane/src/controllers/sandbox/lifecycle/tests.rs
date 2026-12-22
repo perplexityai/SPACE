@@ -820,7 +820,7 @@ async fn overlapping_failed_deletes_restore_the_lifecycle_with_a_new_stamp(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn finalize_failure_restores_the_previous_lifecycle_and_stamp() -> TestResult {
+async fn finalize_failure_restores_the_previous_lifecycle_with_a_new_stamp() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
     insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
@@ -841,7 +841,7 @@ async fn finalize_failure_restores_the_previous_lifecycle_and_stamp() -> TestRes
         .await?
         .ok_or("the sandbox is missing")?;
     assert_eq!(after.lifecycle, "paused");
-    assert_eq!(after.lifecycle_changed_at, before.lifecycle_changed_at);
+    assert!(after.lifecycle_changed_at > before.lifecycle_changed_at);
     Ok(())
 }
 

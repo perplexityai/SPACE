@@ -8,6 +8,7 @@
 //! `pplx-space-cluster-trigger-queue`'s; teardown's verbs delete all of them in
 //! the same transaction.
 
+use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -25,12 +26,20 @@ use crate::StoredSandboxLifecycle;
 /// [`restore_after_failed_delete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeletingMark {
-    /// The row's stamp before the delete.
-    pub previous_changed_at: OffsetDateTime,
-    /// The row's `evacuation_restore_target` before the delete.
-    pub previous_evacuation_target: Option<String>,
+    pub before: BeforeDelete,
     /// The stamp this delete left, which identifies its mark.
     pub marked_at: OffsetDateTime,
+}
+
+/// The columns an undo needs, as the row had them before the delete.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct BeforeDelete {
+    pub lifecycle_changed_at: OffsetDateTime,
+    pub evacuation_restore_target: Option<String>,
+    pub restore_attempt_count: i32,
+    pub next_restore_attempt_at: Option<OffsetDateTime>,
+    pub active_node_id: Option<NodeId>,
+    pub placement_changed_at: Option<OffsetDateTime>,
 }
 
 /// Record a caller's delete intent: set `sandboxes.lifecycle` to `deleting`.
@@ -104,22 +113,19 @@ pub async fn mark_deleting_with_undo<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let previous: Option<(OffsetDateTime, Option<String>)> = sqlx::query_as(sql!(
-        "SELECT lifecycle_changed_at, evacuation_restore_target
+    let before: Option<BeforeDelete> = sqlx::query_as(sql!(
+        "SELECT lifecycle_changed_at, evacuation_restore_target, restore_attempt_count,
+                next_restore_attempt_at, active_node_id, placement_changed_at
            FROM sandboxes WHERE id = $1 FOR UPDATE"
     ))
     .bind(sandbox_id)
     .fetch_optional(tx.into_sqlx())
     .await?;
-    let Some((previous_changed_at, previous_evacuation_target)) = previous else {
+    let Some(before) = before else {
         return Ok(None);
     };
     let marked_at = write_deleting(tx, sandbox_id).await?;
-    Ok(marked_at.map(|marked_at| DeletingMark {
-        previous_changed_at,
-        previous_evacuation_target,
-        marked_at,
-    }))
+    Ok(marked_at.map(|marked_at| DeletingMark { before, marked_at }))
 }
 
 #[derive(sqlx::FromRow)]
@@ -227,7 +233,9 @@ pub async fn restore_lifecycle_from_deleting(
 /// forced drain fails a `suspending` row past its age limit, and spares one
 /// with a recoverable capture only while that marker is set
 /// ([`crate::drain::abandon_stale_resident_sandboxes`]), so the old stamp alone
-/// could fail a sandbox the drain was about to finish suspending.
+/// could fail a sandbox the drain was about to finish suspending. Its retry
+/// count and deadline go back too: `deleting` reset them, and without them the
+/// drain would retry a failing restore at once, as if it had never failed.
 ///
 /// The new stamp stays, without the marker, when:
 /// - `lifecycle` isn't `started`, `paused`, `suspending` or `suspended`.
@@ -236,6 +244,11 @@ pub async fn restore_lifecycle_from_deleting(
 /// - the row doesn't carry `mark`, or the caller has none. The row may have
 ///   left `deleting` and been marked again since, so a capture older than that
 ///   isn't evidence.
+/// - the row's placement changed under the mark. A suspend that finishes moves
+///   the row out of `deleting` as it unplaces it, so this was a teardown. An
+///   unplaced `suspending` row with the marker reads as a finished suspend
+///   ([`crate::drain::redrive_stranded_suspending_query`]), and the drain would
+///   restore whatever older artifact the row still names.
 pub async fn restore_after_failed_delete(
     db: &Db,
     sandbox_id: SandboxId,
@@ -243,16 +256,18 @@ pub async fn restore_after_failed_delete(
     mark: Option<DeletingMark>,
 ) -> Result<bool, DbError> {
     let mut tx = db.begin().await?;
-    let marked_at: Option<OffsetDateTime> = sqlx::query_scalar(sql!(
-        "SELECT lifecycle_changed_at FROM sandboxes
-          WHERE id = $1 AND lifecycle = 'deleting'
-            FOR NO KEY UPDATE"
-    ))
-    .bind(sandbox_id)
-    .fetch_optional((&mut tx).into_sqlx())
-    .await?;
+    let marked: Option<(OffsetDateTime, Option<NodeId>, Option<OffsetDateTime>)> =
+        sqlx::query_as(sql!(
+            "SELECT lifecycle_changed_at, active_node_id, placement_changed_at
+               FROM sandboxes
+              WHERE id = $1 AND lifecycle = 'deleting'
+                FOR NO KEY UPDATE"
+        ))
+        .bind(sandbox_id)
+        .fetch_optional((&mut tx).into_sqlx())
+        .await?;
     // Nothing is locked here, so the write below could reach a newer delete.
-    let Some(marked_at) = marked_at else {
+    let Some((marked_at, active_node_id, placement_changed_at)) = marked else {
         return Ok(false);
     };
     let restored = restore_lifecycle_from_deleting(&mut tx, sandbox_id, lifecycle).await?;
@@ -263,19 +278,28 @@ pub async fn restore_after_failed_delete(
             | SandboxLifecycle::Suspending
             | SandboxLifecycle::Suspended
     );
-    let own_mark = mark.filter(|mark| marked_at == mark.marked_at);
-    if let Some(mark) = own_mark
+    let untouched = mark
+        .filter(|mark| {
+            marked_at == mark.marked_at
+                && active_node_id == mark.before.active_node_id
+                && placement_changed_at == mark.before.placement_changed_at
+        })
+        .map(|mark| mark.before);
+    if let Some(before) = untouched
         && restored
         && capture_counts
     {
         sqlx::query(sql!(
             "UPDATE sandboxes
-                SET lifecycle_changed_at = $2, evacuation_restore_target = $3
+                SET lifecycle_changed_at = $2, evacuation_restore_target = $3,
+                    restore_attempt_count = $4, next_restore_attempt_at = $5
               WHERE id = $1"
         ))
         .bind(sandbox_id)
-        .bind(mark.previous_changed_at)
-        .bind(mark.previous_evacuation_target)
+        .bind(before.lifecycle_changed_at)
+        .bind(before.evacuation_restore_target)
+        .bind(before.restore_attempt_count)
+        .bind(before.next_restore_attempt_at)
         .execute((&mut tx).into_sqlx())
         .await?;
     }

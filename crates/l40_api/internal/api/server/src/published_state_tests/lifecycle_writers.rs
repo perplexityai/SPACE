@@ -1082,6 +1082,17 @@ async fn project_ready_backup(pool: &PgPool, snapshot_id: SnapshotId) -> TestRes
     Ok(projected)
 }
 
+async fn mark_deleting(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<pplx_space_sandbox_store::delete::DeletingMark>> {
+    let mut tx = pool.begin().await?;
+    let mark =
+        pplx_space_sandbox_store::delete::mark_deleting_with_undo(&mut *tx, sandbox_id).await?;
+    tx.commit().await?;
+    Ok(mark)
+}
+
 /// A user delete that fails while the node is suspending the sandbox leaves
 /// the suspend able to finish. The capture registers, the delete marks the
 /// row `deleting` (so the node's report moves nothing), and the delete puts
@@ -1121,11 +1132,7 @@ async fn a_failed_delete_does_not_strand_the_suspend_it_raced() -> TestResult {
                     .ok_or("no running execution to suspend")?;
             }
 
-            let mark = pplx_space_sandbox_store::delete::mark_deleting_with_undo(
-                &mut *pool.acquire().await?,
-                sandbox_id,
-            )
-            .await?;
+            let mark = mark_deleting(pool, sandbox_id).await?;
             publish(pool, node_id, report.clone()).await?;
             assert_eq!(row(pool, sandbox_id).await?.lifecycle, "deleting");
             assert!(
@@ -1177,11 +1184,7 @@ async fn a_failed_delete_does_not_admit_a_capture_from_before_the_last_wake() ->
     let before = row(pool, sandbox_id).await?;
     assert_eq!(before.lifecycle, "started");
 
-    let mark = pplx_space_sandbox_store::delete::mark_deleting_with_undo(
-        &mut *pool.acquire().await?,
-        sandbox_id,
-    )
-    .await?;
+    let mark = mark_deleting(pool, sandbox_id).await?;
     assert!(
         pplx_space_sandbox_store::delete::restore_after_failed_delete(
             &Db::from(pool.clone()),
@@ -1238,11 +1241,7 @@ async fn a_failed_delete_of_a_suspended_sandbox_keeps_its_backup_current(
     let restorable = pplx_space_sandbox_store::durably_restorable(pool, sandbox_id).await?;
     assert!(restorable);
 
-    let mark = pplx_space_sandbox_store::delete::mark_deleting_with_undo(
-        &mut *pool.acquire().await?,
-        sandbox_id,
-    )
-    .await?;
+    let mark = mark_deleting(pool, sandbox_id).await?;
     assert!(
         pplx_space_sandbox_store::delete::restore_after_failed_delete(
             &Db::from(pool.clone()),

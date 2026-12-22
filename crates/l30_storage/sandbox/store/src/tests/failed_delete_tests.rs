@@ -31,9 +31,10 @@ async fn evacuation_target(pool: &PgPool, id: SandboxId) -> TestResult<Option<St
 }
 
 async fn mark(pool: &PgPool, id: SandboxId) -> TestResult<DeletingMark> {
-    Ok(mark_deleting_with_undo(&mut *pool.acquire().await?, id)
-        .await?
-        .ok_or("the sandbox is missing")?)
+    let mut tx = pool.begin().await?;
+    let mark = mark_deleting_with_undo(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(mark.ok_or("the sandbox is missing")?)
 }
 
 /// Deletes that fail one after another leave the stamp the row had before the
@@ -91,7 +92,7 @@ async fn a_failed_delete_keeps_the_new_stamp_when_its_mark_was_replaced() -> Tes
     let id = SandboxId::from_uuid(insert_sandbox(pool, None, "started").await?);
     let first = mark(pool, id).await?;
     let second = mark(pool, id).await?;
-    assert_eq!(second.previous_changed_at, first.marked_at);
+    assert_eq!(second.before.lifecycle_changed_at, first.marked_at);
     assert!(second.marked_at > first.marked_at);
 
     assert!(
@@ -186,5 +187,113 @@ async fn a_failed_delete_leaves_an_aged_evacuation_with_a_capture_to_the_drain()
         evacuation_target(pool, id).await?.as_deref(),
         Some("started")
     );
+    Ok(())
+}
+
+/// An evacuated sandbox whose restore keeps failing waits out a backoff. A
+/// failed delete must not start that over.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delete_keeps_an_evacuations_restore_backoff() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = SandboxId::from_uuid(insert_sandbox(pool, None, "suspended").await?);
+    let backoff = || {
+        sqlx::query_as::<_, (Option<String>, i32, Option<OffsetDateTime>)>(sql!(
+            "SELECT evacuation_restore_target, restore_attempt_count, next_restore_attempt_at
+               FROM sandboxes WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+    };
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET evacuation_restore_target = 'started', restore_attempt_count = 3,
+                next_restore_attempt_at = NOW() + INTERVAL '10 minutes'
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let before = backoff().await?;
+    assert_eq!(before.1, 3);
+    assert!(before.2.is_some());
+
+    let mark = mark(pool, id).await?;
+    assert_eq!(backoff().await?, (None, 0, None));
+    assert!(
+        restore_after_failed_delete(
+            &Db::from(pool.clone()),
+            id,
+            SandboxLifecycle::Suspended,
+            Some(mark),
+        )
+        .await?
+    );
+
+    assert_eq!(backoff().await?, before);
+    Ok(())
+}
+
+/// A delete that got as far as unplacing the sandbox tore it down. Undoing it
+/// must not hand an unfinished evacuation back to the drain, which would
+/// restore the older backup the row still names.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delete_that_failed_after_teardown_leaves_no_evacuation_to_restore() -> TestResult {
+    use crate::pod_tracking::{
+        unplace_after_pod_teardown, unplace_after_pod_teardown_preserving_placement_clock,
+    };
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    insert_ready_worker_node(pool, node_id).await?;
+    for keep_clock in [false, true] {
+        let id = SandboxId::from_uuid(insert_sandbox(pool, None, "suspending").await?);
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET active_node_id = $2, placement = 'placed',
+                    evacuation_restore_target = 'started',
+                    current_local_artifact_id = gen_random_uuid(),
+                    current_local_artifact_kind = 'full',
+                    current_local_artifact_origin = 'suspend'
+              WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(node_id)
+        .execute(pool)
+        .await?;
+
+        let mark = mark(pool, id).await?;
+        let mut tx = pool.begin().await?;
+        let unplaced = if keep_clock {
+            unplace_after_pod_teardown_preserving_placement_clock(&mut *tx, id).await?
+        } else {
+            unplace_after_pod_teardown(&mut *tx, id).await?
+        };
+        assert!(unplaced);
+        tx.commit().await?;
+        let marked_at = mark.marked_at;
+        assert!(
+            restore_after_failed_delete(
+                &Db::from(pool.clone()),
+                id,
+                SandboxLifecycle::Suspending,
+                Some(mark),
+            )
+            .await?
+        );
+
+        let (lifecycle, stamp) = lifecycle_and_stamp(pool, id).await?;
+        assert_eq!(lifecycle, SandboxLifecycle::Suspending);
+        assert!(stamp > marked_at);
+        assert_eq!(evacuation_target(pool, id).await?, None);
+        assert_eq!(
+            crate::drain::redrive_stranded_suspending_evacuations(pool).await?,
+            []
+        );
+    }
     Ok(())
 }

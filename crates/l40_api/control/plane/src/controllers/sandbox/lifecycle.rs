@@ -383,7 +383,8 @@ async fn restore_lifecycle_after_failed_finalize_delete(
     let Some(previous) = previous else {
         return Ok(());
     };
-    let restored = restore_after_failed_delete(db, sandbox_id, previous.lifecycle, previous.mark)
+    // No mark: the teardown succeeded, so there is no suspend left to finish.
+    let restored = restore_after_failed_delete(db, sandbox_id, previous.lifecycle, None)
         .await
         // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
         // a race with any concurrent writer of that row. Its caller uses `?`, so a
