@@ -36,12 +36,31 @@ filegroup(
     visibility = ["//bazel/systemtest:__subpackages__"],
 )
 
+# Tilt owns these listeners in developer clusters. Only the fresh fixture
+# publishes them through kube-proxy, so a pod replacement needs no reconnect.
+expand_template(
+    name = "fixture_cluster_template",
+    out = "kind-cluster.yaml.tmpl",
+    substitutions = {
+        "# @BAZEL_APPLICATION_PORTS@": """- containerPort: 30083
+        hostPort: 8333
+        listenAddress: 127.0.0.1
+        protocol: TCP
+      - containerPort: 30030
+        hostPort: 3000
+        listenAddress: 127.0.0.1
+        protocol: TCP""",
+    },
+    template = "//:infra/space/kind/kind-cluster.yaml.tmpl",
+)
+
 # A small target CI can start while the rest of the test is still building.
 # The plugin invokes the same runfile on local, non-precreated runs.
 sh_binary(
     name = "precreate",
     srcs = ["precreate.sh"],
     data = [
+        ":fixture_cluster_template",
         ":kind_tools",
         "//:kind_host_inputs",
     ],

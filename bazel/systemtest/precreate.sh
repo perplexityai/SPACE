@@ -38,7 +38,7 @@ if [[ "${SPACE_KIND_TELEMETRY_MODE:-off}" == otel ]]; then
 fi
 # Keep the local host boundary shared: udev, mount paths, Firecracker
 # vendor staging, sysctl floors, node image inspection and mirror loads.
-kind_stack_prepare_cluster ""
+kind_stack_prepare_cluster "" "$REPO_ROOT/bazel/systemtest/kind-cluster.yaml.tmpl"
 if [[ -n "$pull_pid" ]]; then
   wait "$pull_pid"
 fi

@@ -1293,9 +1293,6 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 			return touched, context.Cause(ctx)
 		}
 	}
-	if err := svc.applicationForwards(ctx, cfg.SkipUI == "1"); err != nil {
-		return touched, err
-	}
 	if p.services == nil {
 		p.services = make(map[string]*fixtureServices)
 	}

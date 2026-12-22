@@ -48,7 +48,7 @@ def releases(telemetry: list[str], checksum: str) -> list[Release]:
         Release("space-sandbox-network-policy"),
         Release("space-postgres", common),
         Release("space-redis-local", common),
-        Release("space-object-store", common),
+        Release("space-object-store", (*common, "service.nodePort=30083")),
         Release("space-kind-sts-bridge", common),
         Release("space-kind-key-broker", rust),
         Release("space-kind-fake-ec2", common),
@@ -62,7 +62,12 @@ def releases(telemetry: list[str], checksum: str) -> list[Release]:
         Release("space-seed-publish", (*common, "seedHostPath=/var/lib/space-seed")),
     ]
     if os.getenv("SPACE_KIND_SKIP_UI") != "1":
-        result.append(Release("space-ui-local", common))
+        result.append(
+            Release(
+                "space-ui-local",
+                (*common, "service.type=NodePort", "service.nodePort=30030"),
+            )
+        )
     nodes = subprocess.check_output(
         ["bash", KIND / "lib/node-services.sh", "releases"], text=True
     )

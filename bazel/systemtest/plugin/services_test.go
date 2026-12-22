@@ -78,15 +78,15 @@ func TestObservabilityForwardDeadline(t *testing.T) {
 	}
 }
 
-func TestApplicationForwardLifecycle(t *testing.T) {
+func TestBackendForwardLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	scripts := filepath.Join(dir, "infra/space/kind/scripts")
 	if err := os.MkdirAll(scripts, 0700); err != nil {
 		t.Fatal(err)
 	}
 	script := `set -eu
-[[ $3 == svc/object-store && $4 == 8333:8333 ]]
-echo "Forwarding from 127.0.0.1:8333 -> 8333"
+[[ $3 == svc/prometheus && $4 == 19090:9090 ]]
+echo "Forwarding from 127.0.0.1:19090 -> 9090"
 exec tail -f /dev/null
 `
 	if err := os.WriteFile(filepath.Join(scripts, "port-forward.sh"), []byte(script), 0600); err != nil {
@@ -98,7 +98,9 @@ exec tail -f /dev/null
 	}
 	svc := newServices(dir, nil, output, "fixture")
 	defer svc.stop()
-	if err := svc.applicationForwards(context.Background(), true); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := svc.startForward(ctx, forward{"space-metrics", "prometheus", "19090:9090"}); err != nil {
 		t.Fatal(err)
 	}
 }

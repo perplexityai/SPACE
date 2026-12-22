@@ -6366,6 +6366,7 @@ class KindHarness:
         _require_ok(result, "await the object-store pod deletion")
 
     def wait_object_store_rollout(self, *, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
         _require_ok(
             self.kubectl(
                 "rollout", "status", f"deploy/{KIND_OBJECT_STORE_DEPLOYMENT}",
@@ -6373,6 +6374,10 @@ class KindHarness:
             ),
             "await the object-store rollout",
         )
+        # The Deployment can report Ready before kube-proxy has the new
+        # endpoint. Don't release the bench until the host S3 route works.
+        endpoint = self.environment.get("S3_ENDPOINT", "http://127.0.0.1:8333")
+        self._wait_http_ready(f"{endpoint.rstrip('/')}/healthz", deadline)
 
     # --- node-local traffic faults (drain v2) -----------------------------------
     #
@@ -7334,17 +7339,19 @@ class KindHarness:
     def wait_public_api_ready(self, *, timeout: float) -> None:
         """`/readyz`, not `/healthz`: readiness gates the Service on the reflector's initial LIST."""
 
-        deadline = time.monotonic() + timeout
-        url = f"{self.config.api_url.rstrip('/')}/readyz"
+        self._wait_http_ready(f"{self.config.api_url.rstrip('/')}/readyz", time.monotonic() + timeout)
+
+    @staticmethod
+    def _wait_http_ready(url: str, deadline: float) -> None:
         while True:
             try:
                 with urlopen(Request(url), timeout=5) as response:
                     if response.status == 200:
                         return
-            except (HTTPError, URLError, OSError):
+            except (HTTPError, URLError, OSError, HTTPException):
                 pass
             if time.monotonic() > deadline:
-                raise RuntimeError(f"the public API did not report /readyz=200 within {timeout:g}s")
+                raise RuntimeError(f"{url} did not return HTTP 200 before the readiness deadline")
             time.sleep(1)
 
     def activation_attribution_available(self) -> bool:

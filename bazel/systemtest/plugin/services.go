@@ -99,16 +99,6 @@ func (s *fixtureServices) startForward(ctx context.Context, f forward) error {
 	}
 }
 
-func (s *fixtureServices) applicationForwards(ctx context.Context, skipUI bool) error {
-	if err := s.startForward(ctx, forward{"space", "object-store", "8333:8333"}); err != nil {
-		return err
-	}
-	if !skipUI {
-		return s.startForward(ctx, forward{"space", "space-ui", "3000:3000"})
-	}
-	return nil
-}
-
 // Hold an exclusive lock before starting the installation. A smoke selection
 // that queries the backends takes a shared lock; unrelated tests do not wait.
 // Early process exit releases the lock but never leaves a successful receipt.
