@@ -6,11 +6,16 @@ GitHub Actions workflows live in `.github/workflows/`; shared runners live in
 Bazel lanes they call (`bazel-ci.yml`, `bazel-host-tests-ci.yml`,
 `bazel-rust-static-ci.yml` and the other `bazel-*-ci.yml` workflows), and
 `.github/actions/bazel-diff-gate` skips a host-runner lane whose targets a
-change cannot affect. CI does not run Cargo, nextest or the old shell runners
-to test the tree; `bazel/AGENTS.md` describes how to add or change a lane.
+change cannot affect. The Kind systemtests run as blocking Bazel targets
+(`bazel-kind-matrix-ci.yml`, `bazel-kind-direct-ci.yml`;
+`bazel/systemtest/README.md`). CI does not run Cargo, nextest or the old shell
+runners to test the tree; `bazel/AGENTS.md` describes how to add or change a
+lane, where a new check belongs, and the local commands.
 
 Main CI runs `//ci/scripts:infra_images` to refresh the mirror with `crane`
-and publish the Kind node image with `oci_push`. Registry writes happen outside
+and publish the Kind node image with `oci_push`; its `publish-images` job pushes
+the service images through the `//docker:push_*` targets that
+`bazel-main-artifacts-ci.yml` built and tested. Registry writes happen outside
 cacheable actions. Bazel Kind uses service tarballs and a seed rootfs built by Bazel,
 not a BuildKit registry layer cache.
 

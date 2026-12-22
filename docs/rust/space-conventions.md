@@ -308,8 +308,8 @@ why this is a mechanical move rather than a refactor:
   `tests/`) is what breaks this, not moving them to another file.
 - **Nextest test IDs are unchanged.** Local `--filter-expr` / `-E` selectors
   and muscle-memory test names keep working, and a moved-tests diff can be
-  verified by an empty `cargo nextest list` delta. (CI itself never names
-  tests — `scripts/check_ci_test_completeness.py` forbids selectors there.)
+  verified by an empty `cargo nextest list` delta. (CI runs Bazel test
+  targets, not nextest selectors.)
 - **insta snapshot *filenames* are unchanged**, because insta derives them from
   the module path. Only the snapshot *directory* moves, and only when the host
   file's directory changes: `foo.rs` → `foo/tests.rs` means insta now looks for

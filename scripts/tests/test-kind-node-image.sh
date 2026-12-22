@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The SPACE Kind node image's tag, the configs that name it, and the check that
-# refuses a cluster on another node image. Hermetic: docker, kind and kubectl
-# are stubs, and no image is built.
+# refuses a cluster on another node image. Hermetic: docker, bazel, kind and
+# kubectl are stubs, and no image is built.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -39,26 +39,22 @@ while IFS= read -r input; do
 done < <(bash "$image_script" inputs)
 [[ "$(copy_ref)" == "$ref" ]] || fail "restoring the inputs did not restore the tag"
 
-# Every file the Dockerfile copies is an input, so none can change the image
-# without changing the tag.
-inputs="$(bash "$image_script" inputs)"
-while read -r source; do
-  if [[ "$source" == */ ]]; then
-    for file in "$repo_root/$source"*; do
-      grep -qxF "${file#"$repo_root/"}" <<<"$inputs" \
-        || fail "the Dockerfile copies ${file#"$repo_root/"}, which the tag does not cover"
-    done
-  else
-    grep -qxF "$source" <<<"$inputs" || fail "the Dockerfile copies $source, which the tag does not cover"
-  fi
-done < <(awk 'toupper($1) == "COPY" { for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' \
-  "$repo_root/infra/space/kind/node/Dockerfile")
+# //bazel/kind_node:published_inputs_test holds the other direction: every
+# source the image takes is an input.
 
 # ── One base for every node, and the mirror carries it ───────────────────────
 base="$(bash "$image_script" base)"
 [[ "$base" =~ ^kindest/node:v[0-9.]+@sha256:[0-9a-f]{64}$ ]] || fail "the base is not pinned by digest: $base"
 bash "$repo_root/ci/scripts/mirror-images.sh" listed "$base" \
   || fail "$base is not in ci/mirrored-images.txt"
+# The SPACE node image builds on the linux/amd64 manifest the mirror list pairs
+# with that index, so the other nodes cannot drift to another Kubernetes build.
+listed_manifest="$(bash "$repo_root/ci/scripts/mirror-images.sh" pinned "$base")"
+listed_manifest="${listed_manifest##*@}"
+bazel_manifest="$(awk '/name = "oci_kindest_node"/ { found = 1 } found && /digest = / { gsub(/[",]/, "", $3); print $3; exit }' \
+  "$repo_root/MODULE.bazel")"
+[[ "$bazel_manifest" =~ ^sha256:[0-9a-f]{64}$ && "$bazel_manifest" == "$listed_manifest" ]] \
+  || fail "MODULE.bazel builds the node image on ${bazel_manifest:-no digest}, not the ${listed_manifest} that ci/mirrored-images.txt pairs with $base"
 
 # In GitHub CI the other nodes name the base by the digest the mirror holds,
 # the one a pull from the mirror resolves under, but only while the mirror's
@@ -87,7 +83,6 @@ cat >"$work/stub-bin/docker" <<'EOF'
 printf '%s\n' "$*" >>"$FAKE_CALLS"
 case "$1 $2" in
   "image inspect") [[ "$3" == "$FAKE_NODE_REF" ]] || grep -qxF -- "$3" "$FAKE_LOCAL" ;;
-  "build "*) exit 0 ;;
   "pull "*)
     for entry in ${FAKE_PULLABLE:-}; do
       [[ "${entry%%=*}" == "${*: -1}" ]] || continue
@@ -202,13 +197,72 @@ run_ensure SPACE_CI_IMAGE_MIRROR= FAKE_RECORDS="$pin_ref=$mirror_digest" FAKE_PU
 grep -q "^pull " "$work/calls" && fail "ensure pulled the base outside GitHub CI"
 unset SPACE_MIRRORED_IMAGES
 
-# A cold bootstrap must honor the same Docker selection as up.sh's preflight.
-with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
-  SPACE_KIND_NODE_IMAGE_REPOSITORY= SPACE_KIND_PREBUILT_SERVICE_IMAGES=0 \
-  SPACE_KIND_IMAGE_BUILDER=docker bash "$image_script" ensure --bootstrap >"$work/out" 2>"$work/err" \
-  || fail "Docker bootstrap required Bazel on a miss: $(cat "$work/err")"
-grep -qF -- "--tag $ref " "$work/calls" || fail "Docker bootstrap did not build the requested node image"
-[[ "$(cat "$work/out")" == "$ref" ]] || fail "Docker bootstrap changed the node reference"
+# ── A registry miss never builds with Docker ─────────────────────────────────
+# Only a bootstrap on Linux x86_64 with bazel on PATH may build, and then with
+# Bazel whichever builder the service images use. Every other miss fails with
+# the remedy. The bazel stub fails, so reaching it is visible without a build.
+cat >"$work/stub-bin/bazel" <<'EOF'
+#!/usr/bin/env bash
+echo "bazel $*" >>"$FAKE_CALLS"
+exit 1
+EOF
+chmod +x "$work/stub-bin/bazel"
+miss() {
+  : >"$work/calls"
+  : >"$work/local"
+  with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
+    SPACE_KIND_NODE_IMAGE_REPOSITORY= SPACE_KIND_PREBUILT_SERVICE_IMAGES=0 "$@" >"$work/out" 2>"$work/err"
+}
+# `miss` resets the recorder, so each case checks its own calls before the next.
+no_docker_build() {
+  if grep -q "^build " "$work/calls"; then fail "$1 ran docker build"; fi
+}
+refused() {
+  grep -q "nothing here can build it: $2" "$work/err" || fail "$1 did not fail with its reason and the remedy: $(cat "$work/err")"
+  # The remedy never sends the caller to a command that cannot help it.
+  if grep -q "up\.sh\|Or build it" "$work/err"; then fail "$1 offered a build: $(cat "$work/err")"; fi
+  no_docker_build "$1"
+  grep -q "^bazel " "$work/calls" && fail "$1 ran Bazel"
+  [[ ! -s "$work/out" ]] || fail "$1 printed a reference it could not provide: $(cat "$work/out")"
+}
+if miss bash "$image_script" ensure; then fail "a miss outside bootstrap succeeded"; fi
+refused "a miss outside bootstrap" "only the bring-up of a new cluster"
+if miss GITHUB_ACTIONS=true bash "$image_script" ensure --bootstrap; then fail "a miss in GitHub CI succeeded"; fi
+refused "a miss in GitHub CI" "a GitHub Actions job"
+if miss SPACE_KIND_PREBUILT_SERVICE_IMAGES=1 bash "$image_script" ensure --bootstrap; then
+  fail "a miss with prebuilt service images succeeded"
+fi
+refused "a miss with prebuilt service images" "SPACE_KIND_PREBUILT_SERVICE_IMAGES=1"
+# An operator-supplied image is the one the config names: a local one passes
+# without the publication, and a missing one is refused, never built.
+supplied=example.test/space-kind-node:supplied
+: >"$work/calls"
+printf '%s\n' "$supplied" >"$work/local"
+[[ "$(with_stub FAKE_NODE_REF= FAKE_PULLABLE= GITHUB_ACTIONS= SPACE_CI_IMAGE_MIRROR= \
+  SPACE_KIND_NODE_IMAGE="$supplied" bash "$image_script" ensure 2>/dev/null)" == "$supplied" ]] \
+  || fail "a local supplied node image was refused"
+if grep -q "^pull \|^bazel " "$work/calls"; then fail "a local supplied node image pulled or built"; fi
+if miss SPACE_KIND_NODE_IMAGE="$supplied" bash "$image_script" ensure --bootstrap; then
+  fail "a missing supplied node image succeeded"
+fi
+refused "a missing supplied node image" "SPACE_KIND_NODE_IMAGE names it"
+# A bring-up builds only the pair it names itself. With another repository or
+# another base left in place, a miss is refused and names the override.
+for override in SPACE_KIND_NODE_IMAGE_REPOSITORY=example.test/space-kind-node \
+  SPACE_KIND_BASE_NODE_IMAGE=example.test/kindest-node:custom; do
+  if miss "$override" bash "$image_script" ensure --bootstrap; then fail "a miss with ${override%%=*} succeeded"; fi
+  refused "a miss with ${override%%=*}" "${override%%=*} is set"
+done
+if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+  for builder in bazel docker; do
+    if miss SPACE_KIND_IMAGE_BUILDER="$builder" bash "$image_script" ensure --bootstrap; then
+      fail "the failing Bazel stub passed for the $builder builder"
+    fi
+    grep -q "^bazel build " "$work/calls" || fail "a bootstrap miss with the $builder builder did not build with Bazel"
+    no_docker_build "a bootstrap miss with the $builder builder"
+  done
+fi
+if bash "$image_script" build >/dev/null 2>&1; then fail "the build command still exists"; fi
 
 # ── check-kind-node-image.sh ─────────────────────────────────────────────────
 # Stubs: one cluster with two SPACE nodes whose image labels come from

@@ -177,6 +177,7 @@ _SH_TEST_DATA = {
         "//:infra/space/kind/scripts/kind-node-image.sh",
         "//:infra/space/kind/scripts/lib/kind-host-paths.sh",
         "//:kind_node_files",
+        "//bazel/systemtest:load-kind-nodes.sh",
         "//ci:mirrored-images.txt",
         "//ci/scripts:lib/test-deps.sh",
         "//ci/scripts:mirror-images.sh",
