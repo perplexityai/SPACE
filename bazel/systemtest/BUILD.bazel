@@ -29,8 +29,8 @@ _KIND_HOST_DATA = [
     # Bump to rerun every Kind test after a host change Bazel cannot see.
     "kind_host_salt.txt",
     "//:kind_host_inputs",
-    # The workflows prepare the host the tests run on (KVM, sysctl limits, the
-    # pre-created cluster), so a workflow change must not reuse a cached pass.
+    # The workflows prepare the host (KVM, sysctl limits, pre-created cluster);
+    # changes must select these tests through bazel-diff.
     "//:bazel_ci_config",
     # The workflows source this to load the Bazel-built Kind node images
     # before the tests run, so a change to it must select and rerun them.
@@ -113,6 +113,8 @@ sh_binary(
     deps = ["@rules_shell//shell/runfiles"],
 )
 
+# All Kind scenarios depend on live KVM, Docker and cluster state that the
+# runner fingerprint cannot capture. Cache the build inputs, never the test.
 # Test-side settings only. Cluster shape lives on :kind_direct_cluster, and the
 # runner exports the cluster's substrate, storage credentials, telemetry mode
 # and Rust build mode to the test from the fixture output.
@@ -144,7 +146,10 @@ _KIND_DIRECT_SMOKE_ENV = {
         ],
         fixtures = [":kind_direct_cluster"],
         tags = [
+            "external",
+            "functional_test",
             "kind-direct",
+            "no-cache",
             "no-remote-exec",
             "no-sandbox",
         ],
@@ -296,7 +301,10 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_cluster"],
         tags = [
+            "external",
+            "functional_test",
             "kind-smoke",
+            "no-cache",
             "no-remote-exec",
             "no-sandbox",
         ],
@@ -324,7 +332,10 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
         env_inherit = _KIND_KUBERNETES_SMOKE_ENV_INHERIT,
         fixtures = [":kind_kubernetes_no_telemetry_cluster"],
         tags = [
+            "external",
+            "functional_test",
             "kind-firewall-rules",
+            "no-cache",
             "no-remote-exec",
             "no-sandbox",
         ],
