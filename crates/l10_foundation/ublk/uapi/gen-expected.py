@@ -1,11 +1,10 @@
 """Write the expected file of this crate from the C header, with gcc.
 
-usage: gen-expected.py ublk_cmd.h [control] > src/expected-v6.18.txt
+usage: gen-expected.py ublk_cmd.h > src/expected-v6.18.txt
 
 The names come from the header: every `#define` that has a value, and every
 struct with its fields, members of anonymous unions included. The values and
 the layout come from a C program that gcc compiles against that same file.
-With `control`, only the records of the control side are written.
 """
 import collections
 import hashlib
@@ -22,8 +21,6 @@ URLS = [
     f"https://raw.githubusercontent.com/torvalds/linux/v6.18/{PATH}",
 ]
 FLAGS = ["-std=c11", "-Wall", "-Wextra"]
-CONTROL = r"const (UBLK_CMD_|UBLK_U_CMD_|UBLK_FEATURES_LEN |UBLK_F_|UBLK_S_DEV_)|\w+ ublksrv_ctrl_"
-CONTROL_NAMES = "constants UBLK_CMD_*, UBLK_U_CMD_*, UBLK_FEATURES_LEN, UBLK_F_*, UBLK_S_DEV_* and structs ublksrv_ctrl_*"
 
 
 def gcc(*args):
@@ -34,7 +31,6 @@ def gcc(*args):
 
 
 header = os.path.abspath(sys.argv[1])
-control = sys.argv[2:] == ["control"]
 raw = open(header, "rb").read()
 if hashlib.sha256(raw).hexdigest() != SHA256:
     sys.exit(f"{header}: sha256 is not {SHA256}")
@@ -66,20 +62,16 @@ with tempfile.TemporaryDirectory() as tmp:
     gcc(*FLAGS, "-o", f"{tmp}/dump", f"{tmp}/dump.c")
     records = sorted(subprocess.run([f"{tmp}/dump"], capture_output=True, check=True).stdout.splitlines())
 records = [r.decode() for r in records]
-total = len(records)
-if control:
-    records = [r for r in records if re.match(CONTROL, r)]
 
 n = collections.Counter(r.split()[0] for r in records)
 counts = f"{len(records)} = {n['const']} const, {n['size']} size, {n['align']} align, {n['offset']} offset, {n['fsize']} fsize"
 unions = ", ".join(f"{s}.{f}" for s, fields in structs.items() for f, inside in fields if inside)
-note = f"the control side only, of {total} in the header: {CONTROL_NAMES}" if control else f"members of anonymous unions: {unions}"
 machine = gcc("-dumpmachine").split("-")[0]
 print(f"# expected ublk constants and struct layout: {PATH} of Linux v6.18")
 print("".join(f"# url: {u}\n" for u in URLS), end="")
 print(f"# header sha256: {SHA256} ({len(text.splitlines())} lines; v6.17 has the same file)")
 print("# identity: the file was fetched from the first url, its sha256 was compared with the line above, then gcc compiled that file")
 print(f"# compiler: gcc {gcc('-dumpfullversion').strip()}, {machine}, {' '.join(FLAGS)}, 0 warnings; records sorted with LC_ALL=C sort")
-print(f"# records: {counts}; {note}")
+print(f"# records: {counts}; members of anonymous unions: {unions}")
 print("# format: 'const NAME 0x%016llx' (value cast to signed then unsigned 64-bit), 'size|align S N', 'offset|fsize S.F N'")
 print("\n".join(records))
