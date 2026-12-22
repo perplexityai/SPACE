@@ -8,6 +8,8 @@ use pplx_space_openshell_protocol::openshell::compute::v1::{
 use pplx_space_openshell_protocol::openshell::extension::v1::{PeerMetadata, ProtocolVersion};
 use tokio::time::timeout;
 
+use pplx_space_net_common::NetworkPolicyV1;
+
 use super::*;
 use crate::test_support::FakeSpace;
 
@@ -193,6 +195,40 @@ async fn next_event(
         .unwrap()
         .payload
         .unwrap()
+}
+
+// DEMO SHORTCUT (not PLA-8991): the operator's policy, not the one the
+// OpenShell spec carries, is what SPACE is asked to enforce.
+#[tokio::test]
+async fn creates_send_the_operator_network_policy_whatever_the_spec_asks() {
+    let space = FakeSpace::new();
+    let operator: NetworkPolicyV1 = serde_json::from_str(
+        r#"{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"example.com"}],"deny":[]}}"#,
+    )
+    .unwrap();
+    let mut config = config();
+    config.network_policy = operator.clone();
+    let driver = SpaceComputeDriver::new(config, space.api(), CancellationToken::new());
+    let mut sandbox = gateway_sandbox("sb-1", &[]);
+    sandbox.spec.as_mut().unwrap().policy = Some(Default::default());
+
+    create(&driver, sandbox).await.unwrap();
+
+    assert_eq!(space.create_requests()[0].network_policy, Some(operator));
+}
+
+#[tokio::test]
+async fn creates_deny_all_egress_unless_an_operator_policy_is_configured() {
+    let space = FakeSpace::new();
+
+    create(&driver(&space), gateway_sandbox("sb-1", &[]))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        space.create_requests()[0].network_policy,
+        Some(NetworkPolicyV1::deny_all())
+    );
 }
 
 #[tokio::test]

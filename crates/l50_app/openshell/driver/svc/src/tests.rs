@@ -71,3 +71,33 @@ fn invalid_endpoint_is_rejected_without_echoing_it() {
     let err = driver_config(cli).expect_err("hostless endpoint is rejected");
     assert!(!format!("{err:#}").contains("secret"), "{err:#}");
 }
+
+#[test]
+fn network_policy_defaults_to_deny_all() {
+    let config = driver_config(parse(ENDPOINT, &[]).unwrap()).unwrap();
+    assert_eq!(config.network_policy, NetworkPolicyV1::deny_all());
+}
+
+#[test]
+fn network_policy_is_parsed_and_an_invalid_one_fails_startup() {
+    let allow = r#"{"version":"v1","egress":{"default_action":"deny","allow":[{"domain":"example.com"}],"deny":[]}}"#;
+    let config = driver_config(parse(ENDPOINT, &["--network-policy", allow]).unwrap()).unwrap();
+    assert_eq!(config.network_policy, parse_network_policy(allow).unwrap());
+    assert_ne!(config.network_policy, NetworkPolicyV1::deny_all());
+
+    for invalid in [
+        "",
+        "not json",
+        r#"{"version":"v1"}"#,
+        r#"{"version":"v1","egress":{"default_action":"sometimes","allow":[],"deny":[]}}"#,
+    ] {
+        let error = driver_config(parse(ENDPOINT, &["--network-policy", invalid]).unwrap())
+            .expect_err(invalid);
+        assert!(
+            error
+                .to_string()
+                .contains("OPENSHELL_DRIVER_NETWORK_POLICY"),
+            "{error:#}"
+        );
+    }
+}

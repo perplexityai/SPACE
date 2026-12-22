@@ -87,6 +87,7 @@ pub async fn serve(
     tracing::info!(
         socket = %socket_path.display(),
         space_api_endpoint = %config.space_api_endpoint.origin_for_log(),
+        network_policy = %serde_json::to_string(&config.network_policy).unwrap_or_default(),
         "listening for OpenShell Gateway ComputeDriver requests"
     );
 

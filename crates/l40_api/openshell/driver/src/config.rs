@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_template_model::TemplateReference;
 use url::Url;
 
@@ -23,6 +24,16 @@ pub enum ConfigError {
     EmptyDefaultImage,
     #[error("default_image must be a SPACE template reference such as name:tag")]
     InvalidDefaultImage,
+    #[error("network_policy must be a SPACE NetworkPolicyV1 JSON document SPACE accepts: {0}")]
+    InvalidNetworkPolicy(String),
+}
+
+/// Parses the operator's SPACE network policy, with SPACE's own validation.
+///
+/// The error carries the parser's reason, which names the offending field;
+/// a policy holds credential reference IDs, never secrets.
+pub fn parse_network_policy(raw: &str) -> Result<NetworkPolicyV1, ConfigError> {
+    serde_json::from_str(raw).map_err(|error| ConfigError::InvalidNetworkPolicy(error.to_string()))
 }
 
 /// Validated base URL of the SPACE native API.
@@ -125,6 +136,12 @@ pub struct DriverConfig {
     /// shutdown and `StartSandbox` for persisted running sandboxes on startup.
     /// It stays `false` until the driver implements both.
     pub gateway_manages_lifecycle: bool,
+    /// SPACE network policy every sandbox is created with.
+    ///
+    /// DEMO SHORTCUT (not PLA-8991): one operator-chosen policy for every
+    /// sandbox. The OpenShell `spec.policy` is not translated or applied.
+    /// Deny-all unless the operator configures one.
+    pub network_policy: NetworkPolicyV1,
 }
 
 impl DriverConfig {
@@ -137,6 +154,7 @@ impl DriverConfig {
             space_api_endpoint,
             default_image: DEFAULT_SANDBOX_IMAGE.to_owned(),
             gateway_manages_lifecycle: false,
+            network_policy: NetworkPolicyV1::deny_all(),
         }
     }
 

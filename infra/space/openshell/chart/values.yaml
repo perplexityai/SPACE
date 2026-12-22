@@ -49,6 +49,12 @@ driver:
   # OPENSHELL_GATEWAY_MANAGES_LIFECYCLE. Leave off until the driver implements
   # StartSandbox and StopSandbox.
   gatewayManagesLifecycle: false
+  # DEMO SHORTCUT (not PLA-8991): SPACE NetworkPolicyV1, as an object, that
+  # every sandbox is created with (OPENSHELL_DRIVER_NETWORK_POLICY). Unset
+  # (null) means deny-all. The OpenShell spec.policy is neither translated
+  # nor applied, and the driver fails to start on a policy SPACE refuses.
+  # Example: {version: v1, egress: {default_action: deny, allow: [{domain: pypi.org}], deny: []}}
+  networkPolicy: null
   # RUST_LOG filter.
   logLevel: info
   # Extra environment entries, in Kubernetes form. Deliver secrets with

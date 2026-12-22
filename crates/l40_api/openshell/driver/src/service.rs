@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use pplx_space_net_common::NetworkPolicyV1;
 use pplx_space_openshell_protocol::openshell::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CreateSandboxRequest,
     CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteWorkspaceRequest,
@@ -60,9 +61,11 @@ impl SpaceComputeDriver {
         shutdown_token: CancellationToken,
     ) -> Self {
         let (events, _) = broadcast::channel(64);
+        let lifecycle = SandboxLifecycle::new(space_api, LifecycleTiming::default())
+            .with_network_policy(config.network_policy.clone());
         Self {
             config: Arc::new(config),
-            lifecycle: Arc::new(SandboxLifecycle::new(space_api, LifecycleTiming::default())),
+            lifecycle: Arc::new(lifecycle),
             events,
             shutdown_token,
         }
@@ -334,9 +337,23 @@ impl ComputeDriver for SpaceComputeDriver {
         &self,
         request: Request<CreateSandboxRequest>,
     ) -> Result<Response<CreateSandboxResponse>, Status> {
+        let sandbox = request.into_inner().sandbox;
+        let policy_sent = sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.spec.as_ref())
+            .is_some_and(|spec| spec.policy.is_some());
         let create = self
-            .parse_create(request.into_inner().sandbox)
+            .parse_create(sandbox)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if policy_sent {
+            // DEMO SHORTCUT (not PLA-8991): say so at every create, so the
+            // operator's fixed policy is not mistaken for the one asked for.
+            tracing::warn!(
+                sandbox_id = %create.sandbox_id,
+                operator_policy_is_deny_all = self.config.network_policy == NetworkPolicyV1::deny_all(),
+                "OpenShell spec.policy received and not applied; the sandbox gets the driver's fixed SPACE network policy"
+            );
+        }
         let bound = self.lifecycle.create(create).await.map_err(|error| {
             tracing::warn!(error = %describe(&error), "CreateSandbox failed");
             create_status(&error)

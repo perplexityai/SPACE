@@ -98,7 +98,11 @@ Other templates are rejected even if the shared token can access them. Validatio
 does not provision a sandbox. Custom commands, environment, resources and
 template labels are unsupported. The driver reports the SPACE sandbox ID as
 `instance_id` (gateway `agent_pod`), not a runtime generation. Egress is
-denied. As a demo shortcut the driver reports `Ready` once SPACE reports the
+denied unless the operator sets `driver.networkPolicy` (a SPACE
+`NetworkPolicyV1`; the driver refuses to start on one SPACE would reject). As
+a demo shortcut that one policy applies to every sandbox: the OpenShell
+`spec.policy` is not translated or applied, and the driver logs a warning
+when a create carries one (PLA-8991 owns translation). As a demo shortcut the driver reports `Ready` once SPACE reports the
 sandbox running, without confirming that the host enforces its policy
 (PLA-8984 gates `Ready` on confirmed enforcement).
 

@@ -7,7 +7,8 @@ use anyhow::Context;
 use clap::Parser;
 use pplx_space_openshell_driver::config::DEFAULT_SANDBOX_IMAGE;
 use pplx_space_openshell_driver::{
-    DriverConfig, HttpSpaceApi, SpaceApiEndpoint, SpaceApiToken, serve,
+    DriverConfig, HttpSpaceApi, NetworkPolicyV1, SpaceApiEndpoint, SpaceApiToken,
+    parse_network_policy, serve,
 };
 
 /// Environment variable holding the bearer token for the SPACE native API.
@@ -61,17 +62,32 @@ struct Cli {
         default_value_t = false
     )]
     gateway_manages_lifecycle: bool,
+
+    /// SPACE network policy (NetworkPolicyV1 JSON) every sandbox is created
+    /// with. Deny-all when unset. Startup fails on a policy SPACE would
+    /// refuse.
+    ///
+    /// DEMO SHORTCUT (not PLA-8991): the same policy for every sandbox; the
+    /// OpenShell spec.policy is neither translated nor applied.
+    #[arg(long, env = "OPENSHELL_DRIVER_NETWORK_POLICY")]
+    network_policy: Option<String>,
 }
 
 fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
     let space_api_endpoint =
         SpaceApiEndpoint::parse_with_transport(&cli.space_api_endpoint, cli.allow_insecure_http)
             .context("invalid --space-api-endpoint / SPACE_API_ENDPOINT")?;
+    let network_policy = match cli.network_policy.as_deref() {
+        None => NetworkPolicyV1::deny_all(),
+        Some(raw) => parse_network_policy(raw)
+            .context("invalid --network-policy / OPENSHELL_DRIVER_NETWORK_POLICY")?,
+    };
     Ok(DriverConfig {
         socket_path: cli.socket_path,
         space_api_endpoint,
         default_image: cli.default_image,
         gateway_manages_lifecycle: cli.gateway_manages_lifecycle,
+        network_policy,
     })
 }
 
