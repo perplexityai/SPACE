@@ -434,18 +434,15 @@ fn publish_entry_noreplace(
     directory: &File,
     sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
 ) -> Result<(), Status> {
-    use nix::errno::Errno;
-    use nix::fcntl::{RenameFlags, renameat2};
-
-    match renameat2(
+    match rustix::fs::renameat_with(
         directory,
         "instance.ro",
         directory,
         "instance",
-        RenameFlags::RENAME_NOREPLACE,
+        rustix::fs::RenameFlags::NOREPLACE,
     ) {
         Ok(()) => {}
-        Err(Errno::EEXIST) => {
+        Err(rustix::io::Errno::EXIST) => {
             return Err(Status::failed_precondition(
                 "restore scope already contains instance; refusing to overwrite",
             ));
