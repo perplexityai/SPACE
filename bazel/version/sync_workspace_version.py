@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -126,37 +128,49 @@ def sync_cargo_lock(text: str, version: str, members: set[str]) -> str:
     return "".join(lines)
 
 
+def _replace_file(target: Path, original: str, content: str) -> None:
+    """Atomically replaces target, unless it no longer holds the text content was derived from."""
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(content)
+        shutil.copymode(target, temporary)
+        if target.read_text(encoding="utf-8") != original:
+            raise VersionError(f"{target} changed during the sync; rerun once other writers finish")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def sync(root: Path, new_version: str | None, check: bool) -> list[str]:
     """Rewrites (or with check, compares) the generated version fields. Returns stale paths."""
-    bzl_path = root / VERSION_BZL
-    bzl = bzl_path.read_text(encoding="utf-8")
+    paths = [VERSION_BZL, CARGO_TOML, MODULE_BAZEL, CARGO_LOCK]
+    if (root / FUZZ_CARGO_LOCK).exists():
+        paths.append(FUZZ_CARGO_LOCK)
+    original = {path: (root / path).read_text(encoding="utf-8") for path in paths}
+
+    bzl = original[VERSION_BZL]
     if new_version is not None:
         bzl = set_workspace_version(bzl, new_version)
     version = read_workspace_version(bzl)
     if not _VERSION_RE.fullmatch(version):
         raise VersionError(f"WORKSPACE_VERSION {version!r} is not a semantic version")
 
-    cargo_lock = (root / CARGO_LOCK).read_text(encoding="utf-8")
-    members = workspace_lock_members(cargo_lock)
+    members = workspace_lock_members(original[CARGO_LOCK])
     expected = {
         VERSION_BZL: bzl,
-        CARGO_TOML: sync_cargo_toml((root / CARGO_TOML).read_text(encoding="utf-8"), version),
-        MODULE_BAZEL: sync_module_bazel((root / MODULE_BAZEL).read_text(encoding="utf-8"), version),
-        CARGO_LOCK: sync_cargo_lock(cargo_lock, version, members),
+        CARGO_TOML: sync_cargo_toml(original[CARGO_TOML], version),
+        MODULE_BAZEL: sync_module_bazel(original[MODULE_BAZEL], version),
+        CARGO_LOCK: sync_cargo_lock(original[CARGO_LOCK], version, members),
     }
-    if (root / FUZZ_CARGO_LOCK).exists():
-        expected[FUZZ_CARGO_LOCK] = sync_cargo_lock(
-            (root / FUZZ_CARGO_LOCK).read_text(encoding="utf-8"), version, members
-        )
+    if FUZZ_CARGO_LOCK in original:
+        expected[FUZZ_CARGO_LOCK] = sync_cargo_lock(original[FUZZ_CARGO_LOCK], version, members)
 
-    stale = []
-    for path, content in expected.items():
-        target = root / path
-        if target.read_text(encoding="utf-8") == content:
-            continue
-        stale.append(path)
-        if not check:
-            target.write_text(content, encoding="utf-8")
+    stale = [path for path, content in expected.items() if content != original[path]]
+    if not check:
+        for path in stale:
+            _replace_file(root / path, original[path], expected[path])
     return stale
 
 

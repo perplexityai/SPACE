@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import sync_workspace_version as sync
 
@@ -119,6 +120,39 @@ class SyncWorkspaceVersionTest(unittest.TestCase):
                 with self.subTest(version=version):
                     sync.sync(root, version, check=False)
                     self.assertEqual(sync.read_workspace_version((root / sync.VERSION_BZL).read_text()), version)
+
+    def test_keeps_lockfile_changed_by_another_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo(root)
+            lock = root / sync.CARGO_LOCK
+            updated = _LOCK.replace('checksum = "00"', 'checksum = "11"')
+            sync_cargo_lock = sync.sync_cargo_lock
+
+            def update_lock_after_read(*args) -> str:
+                lock.write_text(updated, encoding="utf-8")
+                return sync_cargo_lock(*args)
+
+            with mock.patch.object(sync, "sync_cargo_lock", update_lock_after_read):
+                with self.assertRaises(sync.VersionError):
+                    sync.sync(root, "0.2.0", check=False)
+            self.assertEqual(lock.read_text(), updated)
+
+            sync.sync(root, None, check=False)
+            self.assertIn('checksum = "11"', lock.read_text())
+            self.assertEqual(sync.sync(root, None, check=True), [])
+
+    def test_interrupted_write_keeps_the_original_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo(root)
+            before = {path: path.read_text() for path in root.rglob("*") if path.is_file()}
+
+            with mock.patch.object(Path, "replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    sync.sync(root, "0.2.0", check=False)
+
+            self.assertEqual({path: path.read_text() for path in root.rglob("*") if path.is_file()}, before)
 
     def test_repository_is_in_sync(self) -> None:
         if "VERSION_BZL" not in os.environ:
