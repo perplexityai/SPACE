@@ -3050,8 +3050,9 @@ fn an_orphan_without_a_cluster_override_needs_no_clear() {
         template: String::new(),
         expected_policy_ref: String::new(),
     };
+    // Sandbox Manager records the gateway's deny-all as its own policy.
     let mut local = local_sandbox_policy(
-        NetworkPolicySource::Unspecified,
+        NetworkPolicySource::Override,
         false,
         ProtoNetworkPolicyV1::default(),
         0,
@@ -3078,6 +3079,14 @@ fn an_orphan_without_a_cluster_override_needs_no_clear() {
         Some(&local)
     ));
     local.applied_generation = local.effective_generation;
+    // Nor is one a replacement gateway hasn't applied: Sandbox Manager resets
+    // the applied record to generation 0 with no source.
+    local.applied_source = NetworkPolicySource::Unspecified as i32;
+    assert!(network_policy::sandbox_policy_needs_apply(
+        &desired,
+        Some(&local)
+    ));
+    local.applied_source = NetworkPolicySource::Override as i32;
 
     local.authority = PolicyAuthority::Cluster.as_proto_i32();
     assert!(network_policy::sandbox_policy_needs_apply(
