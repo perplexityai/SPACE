@@ -119,22 +119,22 @@ pub(super) async fn prepare_suspend_restore_dir(
         )));
     }
     let owner = &sandbox.user;
-    let prepared: Result<crate::snapshot_restore::RestorePrepared, RestoreError> = async {
+    let prepared = async {
         let staged = crate::snapshot_restore::pull_in_place_restore_metadata(
             &sandbox_id,
             storage_uri.as_deref(),
             transfer_scope_id,
         )
-        .await?;
-        if enforce_binding && sandbox.execution_metadata.is_some() {
-            super::super::runtime_upgrade::node_effects::refuse_superseded_snapshot_meta_with_node(
-                &service.node_manager,
-                sandbox,
-                &staged.meta,
-            )
-            .await
-            .map_err(RestoreError::AdmissionRejected)?;
-        }
+        .await
+        .map_err(Ok)?;
+        super::super::runtime_upgrade::node_effects::refuse_superseded_snapshot_meta_with_node(
+            &service.node_manager,
+            sandbox,
+            &staged.meta,
+            enforce_binding,
+        )
+        .await
+        .map_err(Err)?;
         crate::snapshot_restore::restore_pull_rootfs(
             &staged,
             owner,
@@ -143,8 +143,9 @@ pub(super) async fn prepare_suspend_restore_dir(
             service.template_resolver.as_ref(),
             crate::snapshot_restore::InstanceRequirement::Bootable,
         )
-        .await?;
-        Ok(crate::snapshot_restore::RestorePrepared {
+        .await
+        .map_err(Ok)?;
+        Ok::<_, Result<RestoreError, Status>>(crate::snapshot_restore::RestorePrepared {
             snapshot_dir: staged.snapshot_dir,
             storage_uri: staged.storage_uri,
             local_artifact_id: staged.meta.local_artifact_id,
@@ -156,7 +157,8 @@ pub(super) async fn prepare_suspend_restore_dir(
 
     let prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(stage_error) => {
+        Err(Err(status)) => return Err(RestoreError::AdmissionRejected(status)),
+        Err(Ok(stage_error)) => {
             service
                 .cancel_restore_transfer_scope_and_remove_staging(&sandbox_id, &scope)
                 .await

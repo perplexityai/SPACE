@@ -121,7 +121,7 @@ pub(super) fn encrypted_restore_snapshot_error_status(
     error.into_status(reason)
 }
 
-fn memory_file_mib(path: &std::path::Path) -> Result<Option<u64>, Status> {
+pub(super) fn memory_file_mib(path: &std::path::Path) -> Result<Option<u64>, Status> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -146,7 +146,7 @@ fn snapshot_memory_file_mib(snapshot_dir: &str) -> Result<Option<u64>, Status> {
     memory_file_mib(&std::path::Path::new(snapshot_dir).join("memory"))
 }
 
-fn restored_guest_memory_mib(
+pub(super) fn restored_guest_memory_mib(
     captured: Option<pplx_space_byte_size::MemorySize>,
     file_mib: Option<u64>,
 ) -> Result<Option<u64>, Status> {
@@ -791,18 +791,18 @@ impl SandboxManagerService {
         .await?;
         let snapshot_dir_path = cache_root.join(id).join("snapshot");
         let snapshot_dir = snapshot_dir_path.to_string_lossy().into_owned();
-        let sidecar_source = if restored_snapshot.remote_snapshot_staged {
-            super::runtime_upgrade::node_effects::CheckpointSidecarSource::RemoteStaged
-        } else {
-            super::runtime_upgrade::node_effects::CheckpointSidecarSource::Local
-        };
         let sidecar_root = cache_root.to_path_buf();
         let sidecar_id = id.to_owned();
+        let sidecar_opts =
+            super::runtime_upgrade::node_effects::CheckpointSidecarOptions::for_suspend_sandbox(
+                sandbox,
+                restored_snapshot.remote_snapshot_staged,
+            );
         let snapshot_execution = tokio::task::spawn_blocking(move || {
-            super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution_under(
+            super::runtime_upgrade::node_effects::checkpoint_producer_snapshot_execution_with_options(
                 &sidecar_root,
                 &[&sidecar_id, "snapshot"],
-                sidecar_source,
+                sidecar_opts,
             )
         })
         .await
