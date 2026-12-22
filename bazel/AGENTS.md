@@ -115,6 +115,14 @@ and Bazel CI workflows in SPACE.
   Python, Rust, and TypeScript) own generated `BUILD.bazel` files. Avoid
   `# keep` or broad `# gazelle:ignore` directives without a documented reason,
   and keep targets alongside their sources.
+- **Workspace version**: `WORKSPACE_VERSION` in `bazel/core/version.bzl` is
+  the only hand-edited copy. Bump it with
+  `bazel run //bazel/version:sync_workspace_version -- --set X.Y.Z`, which
+  regenerates `Cargo.toml`, `MODULE.bazel`, `Cargo.lock` and `fuzz/Cargo.lock`;
+  never edit those version fields by hand. Never set `version` or
+  `CARGO_PKG_VERSION` in a `BUILD.bazel` file; the Rust macros and
+  `guest_update_catalog_dir` default to `WORKSPACE_VERSION`. Load
+  `//bazel/core:version.bzl` when a new rule needs the version.
 - **Local git hooks (`lefthook.yaml`)**: Install hooks with `lefthook install`.
   `pre-commit` auto-fixes `buildifier` and `rustfmt` (`stage_fixed: true`) and
   checks shell syntax (`bash -n`), while `pre-push` only checks: Gazelle and
