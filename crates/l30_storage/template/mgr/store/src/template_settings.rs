@@ -266,6 +266,24 @@ fn template_settings_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateSe
     })
 }
 
+/// Whether `template`'s stored default network policy has egress forward
+/// rules. A stored policy that doesn't decode reads as having none, so it
+/// can't block the update that replaces it.
+pub fn default_network_policy_has_forward_rules(conn: &Connection, template: &str) -> Result<bool> {
+    let json = conn
+        .0
+        .prepare(sql!(
+            "SELECT default_network_policy_json FROM template_settings WHERE template = ?1"
+        ))?
+        .query_map(params![template], |row| row.get::<_, Option<String>>(0))?
+        .next()
+        .transpose()?
+        .flatten();
+    Ok(json
+        .and_then(|json| serde_json::from_str::<NetworkPolicyV1>(&json).ok())
+        .is_some_and(|policy| policy.has_egress_forward_rules()))
+}
+
 pub fn get_template_settings(
     conn: &Connection,
     template: &str,

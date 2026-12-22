@@ -547,6 +547,14 @@ impl TemplateManagerService {
                 )),
                 network_policy_generation: settings.default_network_policy_generation,
                 network_policy_authority: settings.default_network_policy_authority.as_proto_i32(),
+                network_policy_ref: crate::db::template_network_policy_ref(
+                    &settings.template,
+                    &settings.default_network_policy,
+                    settings.default_network_policy_generation,
+                    settings.default_network_policy_authority,
+                )
+                .map(|reference| reference.to_string())
+                .unwrap_or_default(),
             },
         ))
     }
@@ -611,6 +619,35 @@ impl TemplateManagerService {
                 auto_lifecycle_authority == crate::db::PolicyAuthority::Local,
             )?;
         }
+        let network_policy_guarded = !req.expected_policy_ref.is_empty();
+        if network_policy_guarded {
+            let Some(policy) = network_policy.as_ref() else {
+                return Err(Status::invalid_argument(
+                    "expected_policy_ref needs a network policy to check",
+                ));
+            };
+            let expected = req
+                .expected_policy_ref
+                .parse::<pplx_space_net_common::EffectiveNetworkPolicyRef>()
+                .map_err(|error| {
+                    Status::invalid_argument(format!("expected_policy_ref: {error}"))
+                })?;
+            if crate::db::template_network_policy_ref(
+                &req.template,
+                policy,
+                req.network_policy_generation,
+                network_policy_authority,
+            )
+            .as_ref()
+                != Some(&expected)
+            {
+                return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+                    Status::failed_precondition(
+                        "network policy doesn't match its expected_policy_ref",
+                    ),
+                ));
+            }
+        }
 
         let db = self.db.clone();
         let template = req.template.clone();
@@ -629,15 +666,19 @@ impl TemplateManagerService {
                     default_network_policy_generation: network_policy_generation,
                     default_network_policy_authority: network_policy_authority,
                     mark_dirty: publish_node_state,
+                    network_policy_guarded,
                 },
             )
             .map_err(|e| match e {
-                crate::db::TemplateNetworkPolicyUpsertError::GenerationConflict => {
-                    Status::failed_precondition("template network policy generation conflict")
+                crate::db::TemplateSettingsUpdateError::RefusedUnguarded => {
+                    Status::failed_precondition(e.to_string())
                 }
-                crate::db::TemplateNetworkPolicyUpsertError::Db(e) => {
-                    Status::internal(format!("db upsert_template_settings: {e}"))
-                }
+                crate::db::TemplateSettingsUpdateError::Upsert(
+                    crate::db::TemplateNetworkPolicyUpsertError::GenerationConflict,
+                ) => Status::failed_precondition("template network policy generation conflict"),
+                crate::db::TemplateSettingsUpdateError::Upsert(
+                    crate::db::TemplateNetworkPolicyUpsertError::Db(e),
+                ) => Status::internal(format!("db upsert_template_settings: {e}")),
             })
         })
         .await
@@ -667,6 +708,10 @@ impl TemplateManagerService {
             } else {
                 NetworkPolicyApplyDecision::Unspecified as i32
             },
+            network_policy_ref: update_outcome
+                .stored_network_policy_ref
+                .map(|reference| reference.to_string())
+                .unwrap_or_default(),
         }))
     }
 

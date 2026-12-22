@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
-use pplx_space_net_common::NetworkPolicyV1;
+use pplx_space_net_common::{
+    EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope, NetworkPolicyV1, network_policy_hash,
+};
 pub use pplx_space_policy_authority::PolicyAuthority;
 use pplx_space_template_mgr_store::builds::{self, TemplateBuildRow};
 use pplx_space_template_mgr_store::database;
@@ -668,7 +670,8 @@ pub(crate) use pplx_space_template_mgr_store::template_settings::{
     update_template_snapshot_policy,
 };
 use pplx_space_template_mgr_store::template_settings::{
-    try_update_template_network_policy_tx, upsert_template_settings_tx,
+    default_network_policy_has_forward_rules, try_update_template_network_policy_tx,
+    upsert_template_settings_tx,
 };
 
 pub fn upsert_template_settings(
@@ -687,12 +690,37 @@ pub fn upsert_template_settings(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateSettingsUpdateOutcome {
     pub auto_lifecycle_applied: bool,
     pub network_policy: TemplateNetworkPolicyUpdate,
     pub queued_dirty_ref: bool,
     pub queued_sandbox_notification: bool,
+    /// The reference of the default stored after the update, read in its
+    /// transaction, when the update carried a network policy.
+    pub stored_network_policy_ref: Option<EffectiveNetworkPolicyRef>,
+}
+
+/// The reference of a template's default network policy, in the form Sandbox
+/// Manager and the internal API compute: the template, its generation under
+/// cluster authority, and the policy's digest. There is none for a cluster
+/// default at generation 0 (the seeded default no write has named yet) or a
+/// template name the format can't carry.
+pub(crate) fn template_network_policy_ref(
+    template: &str,
+    policy: &NetworkPolicyV1,
+    generation: u64,
+    authority: PolicyAuthority,
+) -> Option<EffectiveNetworkPolicyRef> {
+    let scope = EffectiveNetworkPolicyRefScope::Template;
+    let sha256 = network_policy_hash(policy);
+    match authority {
+        PolicyAuthority::Cluster if generation == 0 => None,
+        PolicyAuthority::Cluster => {
+            EffectiveNetworkPolicyRef::cluster(scope, template, generation, sha256).ok()
+        }
+        PolicyAuthority::Local => EffectiveNetworkPolicyRef::local(scope, template, sha256).ok(),
+    }
 }
 
 pub fn try_upsert_template_network_policy(
@@ -722,13 +750,40 @@ pub struct TemplateSettingsUpdate<'a> {
     pub default_network_policy_generation: u64,
     pub default_network_policy_authority: PolicyAuthority,
     pub mark_dirty: bool,
+    /// Whether the caller checked `default_network_policy` against an
+    /// expected reference. An update without one is refused when the stored
+    /// or requested default has forward rules.
+    pub network_policy_guarded: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TemplateSettingsUpdateError {
+    /// A network policy update without an expected reference, over a stored
+    /// default with forward rules or carrying them. Nothing was written.
+    #[error("a network policy change involving forward rules needs an expected policy reference")]
+    RefusedUnguarded,
+    #[error(transparent)]
+    Upsert(#[from] TemplateNetworkPolicyUpsertError),
+}
+
+impl From<Error> for TemplateSettingsUpdateError {
+    fn from(error: Error) -> Self {
+        Self::Upsert(error.into())
+    }
 }
 
 pub fn update_template_settings_with_outbox(
     conn: &Connection,
     update: TemplateSettingsUpdate<'_>,
-) -> std::result::Result<TemplateSettingsUpdateOutcome, TemplateNetworkPolicyUpsertError> {
+) -> std::result::Result<TemplateSettingsUpdateOutcome, TemplateSettingsUpdateError> {
     let tx = Transaction::immediate(conn)?;
+    if let Some(policy) = update.default_network_policy
+        && !update.network_policy_guarded
+        && (policy.has_egress_forward_rules()
+            || default_network_policy_has_forward_rules(&tx, update.template)?)
+    {
+        return Err(TemplateSettingsUpdateError::RefusedUnguarded);
+    }
     let mut auto_lifecycle_applied = false;
     if let Some(policy) = update.default_auto_lifecycle {
         auto_lifecycle_applied = upsert_template_settings_tx(
@@ -772,15 +827,30 @@ pub fn update_template_settings_with_outbox(
             Err(TemplateNetworkPolicyUpsertError::GenerationConflict) => {
                 network_policy = TemplateNetworkPolicyUpdate::Conflict;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
+    // A row that doesn't read leaves only the acknowledgement out: the
+    // caller then handles the decision as from a Template Manager that
+    // predates references.
+    let stored_network_policy_ref = update
+        .default_network_policy
+        .and_then(|_| get_template_settings(&tx, update.template).ok().flatten())
+        .and_then(|row| {
+            template_network_policy_ref(
+                &row.template,
+                &row.default_network_policy,
+                row.default_network_policy_generation,
+                row.default_network_policy_authority,
+            )
+        });
     tx.commit()?;
     Ok(TemplateSettingsUpdateOutcome {
         auto_lifecycle_applied,
         network_policy,
         queued_dirty_ref,
         queued_sandbox_notification,
+        stored_network_policy_ref,
     })
 }
 

@@ -11352,11 +11352,15 @@ func (x *SetNetworkPolicyResponse) GetAppliedPolicyRef() string {
 }
 
 type TemplateNetworkPolicyUpdatedRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Template      string                 `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
-	Policy        *v11.NetworkPolicyV1   `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
-	Generation    uint64                 `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
-	Authority     v11.PolicyAuthority    `protobuf:"varint,4,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Template   string                 `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
+	Policy     *v11.NetworkPolicyV1   `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
+	Generation uint64                 `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
+	Authority  v11.PolicyAuthority    `protobuf:"varint,4,opt,name=authority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"authority,omitempty"`
+	// Template Manager's reference of the notified default, as in its
+	// GetTemplateResponse.network_policy_ref. Empty from a Template Manager that
+	// predates references.
+	PolicyRef     string `protobuf:"bytes,5,opt,name=policy_ref,json=policyRef,proto3" json:"policy_ref,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11417,6 +11421,13 @@ func (x *TemplateNetworkPolicyUpdatedRequest) GetAuthority() v11.PolicyAuthority
 		return x.Authority
 	}
 	return v11.PolicyAuthority(0)
+}
+
+func (x *TemplateNetworkPolicyUpdatedRequest) GetPolicyRef() string {
+	if x != nil {
+		return x.PolicyRef
+	}
+	return ""
 }
 
 type TemplateNetworkPolicyUpdatedResponse struct {
@@ -15216,14 +15227,16 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\tauthority\x18\b \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12,\n" +
 	"\x12applied_policy_ref\x18\n" +
 	" \x01(\tR\x10appliedPolicyRefJ\x04\b\t\x10\n" +
-	"R\x15applied_synchronously\"\xe3\x01\n" +
+	"R\x15applied_synchronously\"\x82\x02\n" +
 	"#TemplateNetworkPolicyUpdatedRequest\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12<\n" +
 	"\x06policy\x18\x02 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1R\x06policy\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x03 \x01(\x04R\n" +
 	"generation\x12B\n" +
-	"\tauthority\x18\x04 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\"\xd8\x01\n" +
+	"\tauthority\x18\x04 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\tauthority\x12\x1d\n" +
+	"\n" +
+	"policy_ref\x18\x05 \x01(\tR\tpolicyRef\"\xd8\x01\n" +
 	"$TemplateNetworkPolicyUpdatedResponse\x12+\n" +
 	"\x11matched_sandboxes\x18\x01 \x01(\rR\x10matchedSandboxes\x12+\n" +
 	"\x11notified_gateways\x18\x02 \x01(\rR\x10notifiedGateways\x12V\n" +

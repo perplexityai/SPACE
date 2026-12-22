@@ -191,6 +191,7 @@ impl TemplateResolver for FakeTemplateResolver {
             network_policy: response.network_policy,
             network_policy_generation: response.network_policy_generation,
             network_policy_authority: response.network_policy_authority,
+            network_policy_ref: response.network_policy_ref,
         }))
     }
 }

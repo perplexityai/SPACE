@@ -30,6 +30,7 @@ pub(super) async fn handle(
                         network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
                         auto_lifecycle_authority: PolicyAuthority::Local.as_proto_i32(),
                         default_guest_config_json: None,
+                        expected_policy_ref: String::new(),
                     },
                 )
                 .await

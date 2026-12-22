@@ -2024,6 +2024,10 @@ message TemplateNetworkPolicyUpdatedRequest {
   space.net.policy.v1.NetworkPolicyV1 policy = 2;
   uint64 generation = 3;
   space.net.policy.v1.PolicyAuthority authority = 4;
+  // Template Manager's reference of the notified default, as in its
+  // GetTemplateResponse.network_policy_ref. Empty from a Template Manager that
+  // predates references.
+  string policy_ref = 5;
 }
 
 message TemplateNetworkPolicyUpdatedResponse {

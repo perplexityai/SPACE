@@ -249,6 +249,7 @@ async fn template_notification_matches_inherited_sandboxes_of_both_authorities()
                 )),
                 authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
                 generation: 1,
+                policy_ref: String::new(),
             },
         ))
         .await
