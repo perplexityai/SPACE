@@ -640,6 +640,16 @@ async fn volume_key_copy_access_requires_a_recorded_restoring_target() -> TestRe
         )
         .await?;
         assert!(volume_key_allowed(&restricted, source, node, "uid-copy").await?);
+        assert!(
+            k8s_node_attribution::current_key_owner_for_k8s_node(
+                &restricted.clone().into(),
+                SandboxId::from_uuid(source),
+                &format!("ip-{node}.ec2.internal").parse()?,
+                &"uid-copy".parse()?,
+            )
+            .await?
+            .is_none()
+        );
         sqlx::query(sql!(
             "UPDATE sandboxes SET target_node_id = NULL WHERE id = $1"
         ))

@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status};
 use crate::auth::{CallerResolver, ClientService, ResolvedCaller};
 use crate::credential_injection_authority::CredentialInjectionAuthority;
 use crate::credential_injection_rpc::CredentialInjectionRpc;
-use crate::credential_store::{CredentialStore, SandboxOwnerScope};
+use crate::credential_store::{CredentialStore, SandboxKeyUse, SandboxOwnerScope};
 use crate::envelope;
 use crate::intermediate_ca::csr::NodeCsr;
 use crate::intermediate_ca::{
@@ -385,6 +385,7 @@ impl CredentialManagerService {
         caller: ResolvedCaller,
         org: OrgId,
         aad: &[u8],
+        key_use: SandboxKeyUse,
     ) -> Result<Option<SandboxId>, Status> {
         let identity = match caller {
             ResolvedCaller::K8sJwt(identity) => identity,
@@ -407,7 +408,7 @@ impl CredentialManagerService {
             uid: identity.node().node_uid().clone(),
         };
         self.credential_store()?
-            .sandbox_owner(sandbox, scope)
+            .sandbox_owner(sandbox, scope, key_use)
             .await
             .map_err(|e| credential_store_error_to_status("sandbox owner lookup failed", e))?
             .filter(|owner| owner.org_id == org)
@@ -528,7 +529,7 @@ impl CredentialManager for CredentialManagerService {
 
         let org = parse_organization_id(&req.organization_id)?;
         let sandbox = self
-            .authorize_artifact_context(caller, org, &req.aad)
+            .authorize_artifact_context(caller, org, &req.aad, SandboxKeyUse::ArtifactIssue)
             .await?;
         let provider: KekProvider = req
             .provider
@@ -569,7 +570,7 @@ impl CredentialManager for CredentialManagerService {
 
         let org = parse_organization_id(&req.organization_id)?;
         let sandbox = self
-            .authorize_artifact_context(caller, org, &req.aad)
+            .authorize_artifact_context(caller, org, &req.aad, SandboxKeyUse::ArtifactUnwrap)
             .await?;
         let provider: KekProvider = req
             .provider
@@ -718,7 +719,7 @@ impl CredentialManager for CredentialManagerService {
         // itself — the whole KEK→DEK chain stays behind this service.
         let owner = self
             .credential_store()?
-            .sandbox_owner(sandbox_id, scope)
+            .sandbox_owner(sandbox_id, scope, SandboxKeyUse::Volume)
             .await
             .map_err(|e| credential_store_error_to_status("sandbox owner lookup failed", e))?
             .ok_or_else(|| Status::not_found("sandbox not found"))?;

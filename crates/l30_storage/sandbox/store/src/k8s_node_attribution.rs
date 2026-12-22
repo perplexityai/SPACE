@@ -100,6 +100,25 @@ async fn read_attributed_k8s_nodes(
     .await?)
 }
 
+/// Resolve a key's owner only for the sandbox's current worker placement.
+/// Ownership and placement come from one database snapshot.
+pub async fn current_key_owner_for_k8s_node(
+    db: &Db,
+    sandbox_id: SandboxId,
+    node_name: &K8sNodeName,
+    node_uid: &K8sNodeUid,
+) -> Result<Option<OwnerRecord>, DbError> {
+    let mut tx = db.begin_snapshot().await?;
+    let allowed = attributed_k8s_nodes_for_sandbox(&mut tx, sandbox_id)
+        .await?
+        .iter()
+        .any(|node| node.k8s_node_name == *node_name && node.k8s_node_uid == *node_uid);
+    if !allowed {
+        return Ok(None);
+    }
+    crate::row_reads::owner(&mut tx, sandbox_id).await
+}
+
 /// Resolve a volume key's owner for a worker assigned to the sandbox.
 /// A fork destination also needs the source key while re-encrypting the copied
 /// rootfs. That access lasts only while a same-organization fork is restoring

@@ -6456,6 +6456,8 @@ dependencies = [
  "pplx-space-node-test-fixtures",
  "pplx-space-observability",
  "pplx-space-postgres-pool",
+ "pplx-space-public-api",
+ "pplx-space-public-operation-store",
  "pplx-space-rpc-auth",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-store",

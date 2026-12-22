@@ -445,6 +445,7 @@ impl CredentialStore for TestCredentialStore {
         &self,
         _sandbox_id: SandboxId,
         _scope: SandboxOwnerScope,
+        _key_use: SandboxKeyUse,
     ) -> Result<
         Option<crate::credential_store::SandboxOwner>,
         crate::credential_store::CredentialStoreError,
@@ -689,10 +690,53 @@ async fn volume_dek_requires_the_recorded_worker_before_issuing_or_unwrapping()
     Ok(())
 }
 
+struct RecordingArtifactKeyWrapper {
+    inner: InMemoryKeyWrapper,
+    issued: std::sync::Mutex<Vec<Option<SandboxId>>>,
+    unwrapped: std::sync::Mutex<Vec<Option<SandboxId>>>,
+}
+
+#[tonic::async_trait]
+impl KeyWrapper for RecordingArtifactKeyWrapper {
+    async fn generate_and_wrap_dek(
+        &self,
+        org: OrgId,
+        sandbox: Option<SandboxId>,
+        provider: KekProvider,
+        key: &MasterKeyIdentifier,
+        spec: DekKeySpec,
+        aad: &[u8],
+    ) -> Result<GenerateDekOutput, WrapError> {
+        self.issued.lock().unwrap().push(sandbox);
+        self.inner
+            .generate_and_wrap_dek(org, sandbox, provider, key, spec, aad)
+            .await
+    }
+
+    async fn unwrap_dek(
+        &self,
+        org: OrgId,
+        sandbox: Option<SandboxId>,
+        provider: KekProvider,
+        key: &MasterKeyIdentifier,
+        wrapped: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, UnwrapError> {
+        self.unwrapped.lock().unwrap().push(sandbox);
+        self.inner
+            .unwrap_dek(org, sandbox, provider, key, wrapped, aad)
+            .await
+    }
+}
+
 #[tokio::test]
 async fn artifact_keys_keep_the_existing_format_and_require_the_recorded_worker()
 -> pplx_space_test_env::TestResult {
     use pplx_space_byok_model::artifact_wrap_aad;
+    use pplx_space_node_model::{NodeRole, SubstrateKind};
+    use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
+    use pplx_space_public_operation_store::operations;
+    use pplx_space_sandbox_test_fixtures::{SandboxSeed, seed_sandbox};
 
     fn request<T>(node: Option<&str>, message: T) -> Request<T> {
         match node {
@@ -702,10 +746,15 @@ async fn artifact_keys_keep_the_existing_format_and_require_the_recorded_worker(
     }
 
     let (db, org, sandbox) = placed_byok_sandbox().await?;
-    let wrapper = Arc::new(InMemoryKeyWrapper::new());
+    let wrapper = Arc::new(RecordingArtifactKeyWrapper {
+        inner: InMemoryKeyWrapper::new(),
+        issued: Default::default(),
+        unwrapped: Default::default(),
+    });
     let key = "test-kek".parse()?;
     let aad = artifact_wrap_aad(org, &sandbox);
     let legacy = wrapper
+        .inner
         .generate_and_wrap_dek(
             org,
             None,
@@ -716,7 +765,7 @@ async fn artifact_keys_keep_the_existing_format_and_require_the_recorded_worker(
         )
         .await?;
     let legacy_plaintext = Zeroizing::new(legacy.plaintext_dek);
-    let service = CredentialManagerService::new(wrapper, PeerProcessCheckMode::Off)
+    let service = CredentialManagerService::new(wrapper.clone(), PeerProcessCheckMode::Off)
         .with_credential_store(Arc::new(crate::credential_store::PgCredentialStore::new(
             db.pool.clone().into(),
         )));
@@ -792,6 +841,65 @@ async fn artifact_keys_keep_the_existing_format_and_require_the_recorded_worker(
             .into_inner();
         assert!(opened.plaintext_dek == plaintext);
     }
+    assert_eq!(*wrapper.issued.lock().unwrap(), [Some(sandbox)]);
+    assert_eq!(
+        *wrapper.unwrapped.lock().unwrap(),
+        [Some(sandbox), Some(sandbox)]
+    );
+    let restore_worker = pplx_space_node_test_fixtures::register_k8s_node_fixture(
+        &db.pool,
+        "restore-worker",
+        NodeRole::Worker,
+        "192.0.2.9",
+    )
+    .await?;
+    let destination = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            managed_by: SubstrateKind::Kubernetes,
+            target_node_id: Some(restore_worker),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let source_name = sandbox.to_string();
+    operations::insert(
+        &db.pool,
+        operations::NewOperation {
+            operation_id: OperationId::new(),
+            org_id: org,
+            actor_user_id: None,
+            api_product: "native",
+            kind: OperationKind::ForkSandbox,
+            target_type: Some(&OperationTargetType::Sandbox),
+            target_id: Some(&source_name),
+            payload_json: serde_json::json!({"version": "1", "payload": {
+                "source_sandbox_id": sandbox,
+                "target_sandbox_id": destination,
+                "workflow": {"phase": "restoring_target"}
+            }}),
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
+    .await?;
+    // The operation engine's serializer is covered by its fork-key test.
+    assert_eq!(
+        service
+            .issue_dek(request(Some("restore-worker"), issue(org, aad.clone())))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    let restored = service
+        .unwrap_dek(request(
+            Some("restore-worker"),
+            unwrap(org, aad.clone(), &legacy.wrapped_dek),
+        ))
+        .await?
+        .into_inner();
+    assert!(restored.plaintext_dek == *legacy_plaintext);
     let other_context = artifact_wrap_aad(org, &SandboxId::new());
     let other = service
         .issue_dek(root_request(issue(org, other_context)))

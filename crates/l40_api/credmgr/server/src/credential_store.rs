@@ -32,6 +32,15 @@ pub enum SandboxOwnerScope {
     KubernetesNode { name: K8sNodeName, uid: K8sNodeUid },
 }
 
+/// The operation determines whether a recorded fork may read its source key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxKeyUse {
+    Volume,
+    ArtifactIssue,
+    /// A restoring fork downloads artifacts under their source sandbox ID.
+    ArtifactUnwrap,
+}
+
 /// Sandbox-owner lookup. A trait so the handlers can be exercised without a
 /// live Postgres.
 #[tonic::async_trait]
@@ -42,6 +51,7 @@ pub trait CredentialStore: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
         scope: SandboxOwnerScope,
+        key_use: SandboxKeyUse,
     ) -> Result<Option<SandboxOwner>, CredentialStoreError>;
 }
 
@@ -61,16 +71,28 @@ impl CredentialStore for PgCredentialStore {
         &self,
         sandbox_id: SandboxId,
         scope: SandboxOwnerScope,
+        key_use: SandboxKeyUse,
     ) -> Result<Option<SandboxOwner>, CredentialStoreError> {
         let row = match scope {
             SandboxOwnerScope::AuthorityOperator => {
                 pplx_space_sandbox_store::row_reads::owner(&self.pool, sandbox_id).await?
             }
             SandboxOwnerScope::KubernetesNode { name, uid } => {
-                pplx_space_sandbox_store::k8s_node_attribution::volume_key_owner_for_k8s_node(
-                    &self.pool, sandbox_id, &name, &uid,
-                )
-                .await?
+                use pplx_space_sandbox_store::k8s_node_attribution;
+                match key_use {
+                    SandboxKeyUse::ArtifactIssue => {
+                        k8s_node_attribution::current_key_owner_for_k8s_node(
+                            &self.pool, sandbox_id, &name, &uid,
+                        )
+                        .await?
+                    }
+                    SandboxKeyUse::Volume | SandboxKeyUse::ArtifactUnwrap => {
+                        k8s_node_attribution::volume_key_owner_for_k8s_node(
+                            &self.pool, sandbox_id, &name, &uid,
+                        )
+                        .await?
+                    }
+                }
             }
         };
         Ok(row.map(|row| SandboxOwner {
