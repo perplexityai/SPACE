@@ -57,7 +57,8 @@ pre-commit:
 pre-push:
   parallel: false
   commands:
-    # The same targets and configs as bazel-rust-static-ci.yml.
+    # Builds the rustfmt and Clippy targets from bazel-rust-static-ci.yml
+    # (without that workflow's --config=ci or its separate test steps).
     rust-fmt:
       glob: "*.rs"
       run: bazel build --config=rustfmt --build_tag_filters=-itest-wrapper //crates/... //fuzz/... //scripts:env_contract_generator
@@ -104,8 +105,9 @@ pre-push:
         Buildifier format/lint check failed.
         Run `bazel run @buildifier_prebuilt//:buildifier -- -mode=fix -lint=fix <abs-paths>`.
 
-    # The checks below read the whole tree or its history, so they run on every
-    # push. A file filter would miss deletions, which lefthook does not list.
+    # The checks below read the whole tree. A plain pre-push skips them when
+    # the push has no existing changed file (for example, a deletion-only
+    # push); `--all-files` always runs them.
     gazelle-diff:
       run: bazel run //bazel/gazelle:gazelle -- -mode=diff
       fail_text: |
