@@ -12,17 +12,21 @@
 pub mod config;
 pub mod registry;
 
+#[cfg(feature = "serde")]
+pub use config::StoredGuestConfigV1;
 pub use config::{
     ApplyState, ApplyStateParseError, DEFAULT_ESCALATION_TIMEOUT_SECS, EffectiveAccessConfig,
     EffectiveGuestConfig, EffectiveSetting, EscalationTimeout, GuestAccessConfigPatch,
     GuestAccessConfigV1, GuestConfigPatch, GuestConfigSource, GuestConfigSourceParseError,
     GuestConfigV1, MAX_ESCALATION_TIMEOUT_SECS, ObservedAccessConfig, ObservedGuestConfig,
-    ObservedSetting, PrivilegeElevation, PrivilegeElevationParseError, SettingPatch,
-    resolve_guest_config, resolve_guest_config_at,
+    ObservedSetting, PrivilegeElevation, PrivilegeElevationParseError, SettingPatch, SshAccess,
+    SshAccessConfigV1, SshAccessParseError, SshAccessPolicy, resolve_guest_config,
+    resolve_guest_config_at,
 };
 pub use registry::{
     AdmissionOutcome, GuestConfigAdmissionError, GuestConfigEnvironment, GuestConfigSupport,
     GuestConfigSupportParseError, GuestSettingDescriptor, GuestSettingKey,
-    GuestSettingKeyParseError, ObservedGuestCapabilities, REGISTERED_SETTINGS,
-    admit_privilege_elevation, evaluate_setting_support, setting_descriptor,
+    GuestSettingKeyParseError, ObservedGuestCapabilities, REGISTERED_SETTINGS, admit_guest_config,
+    admit_guest_config_patch, admit_privilege_elevation, admit_ssh, create_environment,
+    evaluate_setting_support, setting_descriptor,
 };

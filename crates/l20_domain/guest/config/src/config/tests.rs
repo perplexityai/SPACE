@@ -102,6 +102,7 @@ fn patch_sets_and_clears_section_independently() {
                 value: PrivilegeElevation::Enabled,
                 timeout: None,
             }),
+            ..Default::default()
         }),
     });
     assert_eq!(
@@ -119,6 +120,7 @@ fn patch_sets_and_clears_section_independently() {
     config.apply_patch(GuestConfigPatch {
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
+            ..Default::default()
         }),
     });
     assert!(config.is_empty());
@@ -134,6 +136,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
                 value: PrivilegeElevation::Enabled,
                 timeout: None,
             }),
+            ..Default::default()
         }),
     };
     let json = serde_json::to_string(&patch).expect("serialize patch");
@@ -165,6 +168,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
                 value: PrivilegeElevation::Disabled,
                 timeout: None,
             }),
+            ..Default::default()
         }),
     });
     let reserialized: serde_json::Value =
@@ -187,6 +191,7 @@ fn serde_round_trip_forward_compat_and_strict_patch_rejection() {
     forward.apply_patch(GuestConfigPatch {
         access: Some(GuestAccessConfigPatch {
             privilege_elevation: Some(SettingPatch::InheritTemplateDefault),
+            ..Default::default()
         }),
     });
     assert!(!forward.is_empty());
@@ -223,6 +228,7 @@ fn escalation_timeout_defaults_to_five_minutes_and_revokes_on_expiry() {
                     value: PrivilegeElevation::Enabled,
                     timeout: None,
                 }),
+                ..Default::default()
             }),
         },
         t0,
@@ -287,6 +293,7 @@ fn escalation_timeout_none_grants_permanent_elevation() {
                     value: PrivilegeElevation::Enabled,
                     timeout: Some(EscalationTimeout::None),
                 }),
+                ..Default::default()
             }),
         },
         t0,
@@ -338,4 +345,157 @@ fn escalation_timeout_serde_round_trip_and_bounds() {
     let _ = serde_json::from_str::<EscalationTimeout>("-5").unwrap_err();
     let _ = serde_json::from_str::<EscalationTimeout>("86401").unwrap_err();
     let _ = serde_json::from_str::<EscalationTimeout>(r#""forever""#).unwrap_err();
+}
+
+#[test]
+fn ssh_policy_resolves_narrows_and_expires_independently_of_privilege_elevation() {
+    let t0 = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("valid timestamp");
+    let mut override_doc = GuestConfigV1::default();
+
+    // Enable privilege_elevation for 600s and ssh for 120s -> next expiry is ssh (+120s).
+    override_doc.apply_patch_at(
+        GuestConfigPatch {
+            access: Some(GuestAccessConfigPatch {
+                privilege_elevation: Some(SettingPatch::Set {
+                    value: PrivilegeElevation::Enabled,
+                    timeout: Some(EscalationTimeout::Seconds(600)),
+                }),
+                ssh: Some(SettingPatch::Set {
+                    value: SshAccessPolicy::enabled(true),
+                    timeout: Some(EscalationTimeout::Seconds(120)),
+                }),
+            }),
+        },
+        t0,
+    );
+    let ssh_exp = t0 + Duration::seconds(120);
+    let sudo_exp = t0 + Duration::seconds(600);
+    assert_eq!(override_doc.next_escalation_expires_at(), Some(ssh_exp));
+
+    // Org ceiling can cap allow_root while keeping ssh enabled.
+    let ceiling = GuestConfigV1 {
+        access: Some(GuestAccessConfigV1 {
+            ssh: Some(SshAccessConfigV1::from(SshAccessPolicy::enabled(false))),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let resolved = resolve_guest_config_at(
+        PrivilegeElevation::Disabled,
+        Some(&ceiling),
+        None,
+        Some(&override_doc),
+        t0 + Duration::seconds(10),
+    );
+    assert_eq!(resolved.access.ssh.value, SshAccessPolicy::enabled(false));
+    assert_eq!(resolved.access.ssh.source, GuestConfigSource::OrgCeiling);
+    assert_eq!(resolved.access.ssh.expires_at, Some(ssh_exp));
+
+    // At t0 + 120s, ssh revokes while privilege_elevation remains active until t0 + 600s.
+    assert!(override_doc.revoke_expired_escalations(ssh_exp));
+    assert_eq!(override_doc.ssh(), Some(SshAccessPolicy::disabled()));
+    assert_eq!(
+        override_doc.privilege_elevation(),
+        Some(PrivilegeElevation::Enabled)
+    );
+    assert_eq!(override_doc.next_escalation_expires_at(), Some(sudo_exp));
+
+    // At t0 + 600s, privilege_elevation also revokes.
+    assert!(override_doc.revoke_expired_escalations(sudo_exp));
+    assert_eq!(
+        override_doc.privilege_elevation(),
+        Some(PrivilegeElevation::Disabled)
+    );
+    assert_eq!(override_doc.next_escalation_expires_at(), None);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn stored_ssh_policy_preserves_unknown_fields_while_patch_rejects_them() {
+    let raw = r#"{"access":{"ssh":{"state":"enabled","allow_root":false,"future_option":true}}}"#;
+    let mut doc: GuestConfigV1 = serde_json::from_str(raw).expect("stored doc should deserialize");
+    assert_eq!(doc.ssh(), Some(SshAccessPolicy::enabled(false)));
+
+    // Updating ssh via patch preserves unknown future fields on write-back.
+    doc.apply_patch(GuestConfigPatch {
+        access: Some(GuestAccessConfigPatch {
+            privilege_elevation: None,
+            ssh: Some(SettingPatch::Set {
+                value: SshAccessPolicy::disabled(),
+                timeout: None,
+            }),
+        }),
+    });
+    let reserialized: serde_json::Value =
+        serde_json::to_value(&doc).expect("reserialize stored doc");
+    assert_eq!(reserialized["access"]["ssh"]["state"], "disabled");
+    assert_eq!(reserialized["access"]["ssh"]["future_option"], true);
+
+    // Request-side patches accept valid envelopes and still reject unknown fields strictly.
+    let valid_patch =
+        r#"{"access":{"ssh":{"mode":"set","value":{"state":"enabled","allow_root":false}}}}"#;
+    let parsed_patch: GuestConfigPatch =
+        serde_json::from_str(valid_patch).expect("valid patch envelope should deserialize");
+    assert!(parsed_patch.access.and_then(|a| a.ssh).is_some());
+
+    let bad_patch = r#"{"access":{"ssh":{"mode":"set","value":{"state":"enabled","allow_root":false,"future_option":true}}}}"#;
+    let _ = serde_json::from_str::<GuestConfigPatch>(bad_patch).unwrap_err();
+}
+
+#[test]
+fn create_bounds_only_ssh_that_names_no_expiry() {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let explicit = now + time::Duration::hours(1);
+    let default = now + time::Duration::seconds(DEFAULT_ESCALATION_TIMEOUT_SECS as i64);
+    for (policy, given, stored) in [
+        (SshAccessPolicy::enabled(false), None, Some(default)),
+        (
+            SshAccessPolicy::enabled(false),
+            Some(explicit),
+            Some(explicit),
+        ),
+        (SshAccessPolicy::disabled(), None, None),
+    ] {
+        let mut config = doc(PrivilegeElevation::Enabled);
+        let access = config.access.as_mut().unwrap();
+        access.ssh = Some(policy.into());
+        access.ssh_expires_at = given;
+        let created = config.for_create_at(now);
+        assert_eq!(created.ssh_expires_at(), stored, "{policy:?} {given:?}");
+        assert_eq!(created.privilege_elevation_expires_at(), None);
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn stored_ssh_setting_that_cannot_be_read_is_disabled_and_keeps_the_rest() {
+    let read = |access: serde_json::Value| {
+        serde_json::from_value::<crate::StoredGuestConfigV1>(serde_json::json!({
+            "access": access,
+        }))
+        .map(|stored| stored.0)
+    };
+    for access in [
+        serde_json::json!({ "privilege_elevation": "disabled", "ssh": "yes" }),
+        serde_json::json!({ "privilege_elevation": "disabled", "ssh": { "state": "open" } }),
+        serde_json::json!({
+            "privilege_elevation": "disabled",
+            "ssh": { "state": "enabled" },
+            "ssh_expires_at": 5,
+        }),
+    ] {
+        let config = read(access).expect("readable");
+        assert_eq!(config.ssh(), Some(SshAccessPolicy::disabled()));
+        assert_eq!(config.ssh_expires_at(), None);
+        assert_eq!(
+            config.privilege_elevation(),
+            Some(PrivilegeElevation::Disabled)
+        );
+    }
+    let valid = read(serde_json::json!({ "ssh": { "state": "enabled", "allow_root": true } }));
+    assert_eq!(
+        valid.expect("readable").ssh(),
+        Some(SshAccessPolicy::enabled(true))
+    );
+    read(serde_json::json!({ "privilege_elevation": 5 })).expect_err("not an SSH problem");
 }

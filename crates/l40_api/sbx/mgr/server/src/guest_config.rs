@@ -129,6 +129,8 @@ pub(crate) async fn apply_guest_config_to_spaced(
                 isolation_class: IsolationClass::HardwareVm,
                 guest_os: Some(GuestOperatingSystem::Linux),
                 supported_settings: vec![GuestSettingKey::PrivilegeElevation],
+                ssh_host_key_public: None,
+                ssh_host_key_fingerprint: None,
             }),
         },
         Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
@@ -150,6 +152,8 @@ pub(crate) async fn apply_guest_config_to_spaced(
                     isolation_class: IsolationClass::HardwareVm,
                     guest_os: Some(GuestOperatingSystem::Linux),
                     supported_settings: Vec::new(),
+                    ssh_host_key_public: None,
+                    ssh_host_key_fingerprint: None,
                 }),
             }
         }

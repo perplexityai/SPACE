@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{GuestAccessConfigPatch, GuestAccessConfigV1, SettingPatch};
 
 const ELEVATION_ONLY: &[GuestSettingKey] = &[GuestSettingKey::PrivilegeElevation];
 const NO_SETTINGS: &[GuestSettingKey] = &[];
@@ -93,7 +94,10 @@ fn setting_key_serde_matches_canonical_string() {
 #[cfg(feature = "serde")]
 #[test]
 fn observed_guest_capabilities_round_trip_and_drive_admission() {
-    let supported = ObservedGuestCapabilities::default_hardware_vm_linux();
+    let supported = ObservedGuestCapabilities {
+        ssh_host_key_fingerprint: Some("SHA256:test".to_owned()),
+        ..ObservedGuestCapabilities::default_hardware_vm_linux()
+    };
     let json = serde_json::to_string(&supported).expect("serialize ObservedGuestCapabilities");
     let decoded: ObservedGuestCapabilities =
         serde_json::from_str(&json).expect("deserialize ObservedGuestCapabilities");
@@ -109,6 +113,8 @@ fn observed_guest_capabilities_round_trip_and_drive_admission() {
         isolation_class: IsolationClass::HardwareVm,
         guest_os: Some(GuestOperatingSystem::Linux),
         supported_settings: Vec::new(),
+        ssh_host_key_public: None,
+        ssh_host_key_fingerprint: None,
     };
     assert_eq!(
         admit_privilege_elevation(PrivilegeElevation::Enabled, legacy_spaced.as_environment()),
@@ -123,4 +129,134 @@ fn observed_guest_capabilities_round_trip_and_drive_admission() {
             support: GuestConfigSupport::Unsupported,
         })
     );
+    assert_eq!(
+        admit_ssh(
+            SshAccessPolicy::enabled(false),
+            legacy_spaced.as_environment()
+        ),
+        Err(GuestConfigAdmissionError::CannotEnable {
+            setting: GuestSettingKey::Ssh,
+            support: GuestConfigSupport::Unsupported,
+        })
+    );
+    assert_eq!(
+        admit_ssh(SshAccessPolicy::disabled(), legacy_spaced.as_environment()),
+        Ok(AdmissionOutcome::SatisfiedByConstruction {
+            support: GuestConfigSupport::Unsupported,
+        })
+    );
+    assert_eq!(
+        admit_ssh(SshAccessPolicy::enabled(false), decoded.as_environment()),
+        Ok(AdmissionOutcome::Apply {
+            support: GuestConfigSupport::Supported,
+        })
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn capability_json_never_lists_ssh_and_skips_unknown_settings() {
+    let caps = ObservedGuestCapabilities {
+        ssh_host_key_fingerprint: Some("SHA256:test".to_owned()),
+        ..ObservedGuestCapabilities::default_hardware_vm_linux()
+    };
+    let json = serde_json::to_value(&caps).expect("serialize");
+    assert_eq!(
+        json["supported_settings"],
+        serde_json::json!(["access.privilege_elevation"])
+    );
+
+    let mut newer = json;
+    newer["supported_settings"] =
+        serde_json::json!(["access.privilege_elevation", "access.future"]);
+    let decoded: ObservedGuestCapabilities = serde_json::from_value(newer).expect("deserialize");
+    assert_eq!(decoded, caps);
+}
+
+#[test]
+fn create_admission_covers_every_setting_on_every_runtime() {
+    let sudo = GuestConfigV1 {
+        access: Some(GuestAccessConfigV1 {
+            privilege_elevation: Some(PrivilegeElevation::Enabled),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ssh = GuestConfigV1 {
+        access: Some(GuestAccessConfigV1 {
+            ssh: Some(SshAccessPolicy::enabled(false).into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (runtime, admitted) in [
+        (RuntimeKind::Firecracker, true),
+        (RuntimeKind::CloudHypervisor, true),
+        (RuntimeKind::Gvisor, false),
+    ] {
+        for config in [&sudo, &ssh] {
+            assert_eq!(
+                admit_guest_config(config, create_environment(runtime)).is_ok(),
+                admitted,
+                "{runtime:?} {config:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn an_agent_that_predates_ssh_does_not_block_a_later_enable() {
+    let admits_ssh = |supported: serde_json::Value| {
+        let caps: ObservedGuestCapabilities = serde_json::from_value(serde_json::json!({
+            "isolation_class": IsolationClass::HardwareVm,
+            "guest_os": GuestOperatingSystem::Linux,
+            "supported_settings": supported,
+        }))
+        .expect("deserialize");
+        admit_ssh(SshAccessPolicy::enabled(false), caps.as_environment()).is_ok()
+    };
+    assert!(admits_ssh(serde_json::json!([
+        "access.privilege_elevation"
+    ])));
+    assert!(!admits_ssh(serde_json::json!([])));
+}
+
+#[test]
+fn a_patch_is_admitted_for_the_settings_it_names() {
+    let access = |access| GuestConfigPatch {
+        access: Some(access),
+    };
+    let elevation = |value| {
+        access(GuestAccessConfigPatch {
+            privilege_elevation: Some(SettingPatch::Set {
+                value,
+                timeout: None,
+            }),
+            ssh: None,
+        })
+    };
+    let ssh = |value| {
+        access(GuestAccessConfigPatch {
+            privilege_elevation: None,
+            ssh: Some(SettingPatch::Set {
+                value,
+                timeout: None,
+            }),
+        })
+    };
+    let unsupported = env(Some(GuestOperatingSystem::Linux), NO_SETTINGS);
+    for (patch, admitted) in [
+        (GuestConfigPatch::default(), true),
+        (elevation(PrivilegeElevation::Disabled), true),
+        (elevation(PrivilegeElevation::Enabled), false),
+        (ssh(SshAccessPolicy::default()), true),
+        (ssh(SshAccessPolicy::enabled(false)), false),
+    ] {
+        assert_eq!(
+            admit_guest_config_patch(&patch, unsupported).is_ok(),
+            admitted,
+            "{patch:?}"
+        );
+    }
 }
