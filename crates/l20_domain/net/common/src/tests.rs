@@ -1260,6 +1260,30 @@ fn compatibility_policies() -> Vec<(&'static str, NetworkPolicyV1)> {
     ]
 }
 
+#[cfg(feature = "serde")]
+#[test]
+fn exact_endpoints_round_trip_requires_a_closed_policy() {
+    let raw = r#"{"version":"v1","egress":{"default_action":"deny","allow":[],"deny":[],"exact_endpoints":[{"host":"example.test","port":443,"method":"GET","path":"/v2/read"}]},"tls_interception":"on"}"#;
+    let policy: NetworkPolicyV1 = serde_json::from_str(raw).unwrap();
+    let wire = proto::NetworkPolicyV1::from(&policy);
+    let restored = NetworkPolicyV1::try_from(&wire).unwrap();
+    assert_eq!(serde_json::to_string(&restored).unwrap(), raw);
+    for bad in [
+        raw.replace("\"deny\",", "\"allow\","),
+        raw.replace("\"allow\":[]", r#""allow":[{"domain":"other.test"}]"#),
+        raw.replace("\"on\"", "\"off\""),
+        raw.replace("443", "0"),
+        raw.replace("443", "65536"),
+        raw.replace("/v2/read", "/v2/../read"),
+        raw.replace("GET", "CONNECT"),
+    ] {
+        assert!(
+            serde_json::from_str::<NetworkPolicyV1>(&bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
 /// Each entry is the policy hash and the SHA-256 of its protobuf encoding,
 /// recorded before `egress.forward_rules` existed.
 #[cfg(feature = "serde")]
