@@ -819,12 +819,31 @@ impl SandboxManagerService {
         if template.is_empty() {
             return Err(Status::invalid_argument("template is required"));
         }
-        req.policy
+        let policy = req
+            .policy
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("policy is required"))
             .and_then(network_policy_from_proto)?;
-        crate::db::PolicyAuthority::try_from(req.authority)
+        let authority = crate::db::PolicyAuthority::try_from(req.authority)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !req.policy_ref.is_empty() {
+            req.policy_ref
+                .parse::<pplx_space_net_common::EffectiveNetworkPolicyRef>()
+                .map_err(|error| Status::invalid_argument(format!("policy_ref: {error}")))?;
+        }
+        // Refused before anything changes, so Template Manager keeps the
+        // notification and sends it again. Its reference names the template
+        // as Template Manager stores it, untrimmed.
+        crate::service::network_policy::check_template_default_reference(
+            &req.template,
+            &crate::service::network_policy::EffectiveNetworkPolicy::new(
+                policy,
+                req.generation,
+                authority,
+                true,
+            ),
+            &req.policy_ref,
+        )?;
         self.template_network_policies
             .template_changed(template)
             .await;
