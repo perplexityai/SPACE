@@ -267,7 +267,7 @@ ensure() {
       fi
       log "ERROR: ${ref} is not available and nothing here can build it: ${blocker}."
       if [[ -n "${SPACE_KIND_NODE_IMAGE:-}" ]]; then
-        log "  Load or pull that image, or unset SPACE_KIND_NODE_IMAGE to use the published one."
+        log "  Load or pull that image, or unset SPACE_KIND_NODE_IMAGE to take the reference this checkout computes."
       else
         log "  Pull it: log in to ${REPOSITORY%%/*} (or set GHCR_TOKEN) with an account that can read the package."
         log "  Or load an image under that reference into Docker yourself."
