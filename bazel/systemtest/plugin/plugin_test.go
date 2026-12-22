@@ -50,15 +50,17 @@ func TestProvisionFailureBoundaries(t *testing.T) {
 		{"precreate", "precreate\n"},
 		{"registration", "precreate\nregistration\n"},
 		{"stack", "precreate\nregistration\nstack\n"},
+		{"observability", "precreate\nregistration\nstack\n"},
 		{"deadline", "precreate\nregistration\nstack\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			t.Setenv("TEST_UNDECLARED_OUTPUTS_DIR", root)
 			for name, path := range map[string]string{
-				"precreate":    "bazel/systemtest/precreate",
-				"registration": "infra/space/kind/scripts/check-kind-node-image.sh",
-				"stack":        "bazel/systemtest/stack",
+				"precreate":     "bazel/systemtest/precreate",
+				"registration":  "infra/space/kind/scripts/check-kind-node-image.sh",
+				"observability": "infra/space/kind/scripts/install-observability.sh",
+				"stack":         "bazel/systemtest/stack",
 			} {
 				path = filepath.Join(root, path)
 				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -71,6 +73,14 @@ func TestProvisionFailureBoundaries(t *testing.T) {
 				if name == "stack" && tc.name == "deadline" {
 					body += "exec sleep 60\n"
 				}
+				if tc.name == "observability" {
+					switch name {
+					case "stack":
+						body += "touch stack-started\nexec sleep 60\n"
+					case "observability":
+						body = "while [[ ! -e stack-started ]]; do sleep 0.01; done\necho 'release failed'\nexit 42\n"
+					}
+				}
 				if err := os.WriteFile(path, []byte(body), 0755); err != nil {
 					t.Fatal(err)
 				}
@@ -79,8 +89,14 @@ func TestProvisionFailureBoundaries(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			cfg := testProvisionConfig()
-			cfg.TelemetryMode = "off"
+			if tc.name != "observability" {
+				cfg.TelemetryMode = "off"
+			}
 			touched, err := p.provisionKindCluster(ctx, root, filepath.Join(root, "config"), cfg, nil)
+			if tc.name == "observability" && (err == nil || !strings.Contains(err.Error(), "install-observability.sh") ||
+				!strings.Contains(err.Error(), "exit status 42") || !strings.Contains(err.Error(), "release failed")) {
+				t.Fatalf("expected installer failure, not a canceled stack: %v", err)
+			}
 			got, readErr := os.ReadFile(filepath.Join(root, "commands"))
 			if err == nil || touched != (tc.commands != "") || string(got) != tc.commands {
 				t.Fatalf("touched=%t, err=%v, got %q (%v)", touched, err, got, readErr)

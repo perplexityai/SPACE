@@ -10,14 +10,11 @@ import (
 	"time"
 )
 
-func observabilityFixture(t *testing.T, install, forward string) (*fixtureServices, string) {
+func observabilityFixture(t *testing.T, forward string) (*fixtureServices, string) {
 	t.Helper()
 	dir := t.TempDir()
 	scripts := filepath.Join(dir, "infra/space/kind/scripts")
 	if err := os.MkdirAll(scripts, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(scripts, "install-observability.sh"), []byte(install), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(scripts, "port-forward.sh"), []byte(forward), 0600); err != nil {
@@ -36,11 +33,16 @@ func observabilityFixture(t *testing.T, install, forward string) (*fixtureServic
 }
 
 func TestObservabilityDoesNotGateStack(t *testing.T) {
-	svc, dir := observabilityFixture(t, `
-while [[ ! -f stack-progress ]]; do sleep 0.01; done
-exit 1
-`, "")
-	if err := svc.startObservability(dir, time.Minute); err != nil {
+	svc, dir := observabilityFixture(t, "")
+	progress := make(chan struct{})
+	if err := svc.startObservability(dir, time.Minute, func() error {
+		select {
+		case <-progress:
+			return os.ErrPermission
+		case <-svc.ctx.Done():
+			return svc.ctx.Err()
+		}
+	}); err != nil {
 		t.Fatal(err)
 	}
 	receipt := filepath.Join(dir, "observability.status")
@@ -53,19 +55,20 @@ exit 1
 	if err := syscall.Flock(int(status.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != syscall.EWOULDBLOCK {
 		t.Fatalf("expected pending observability lock, got %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "stack-progress"), nil, 0600); err != nil {
-		t.Fatal(err)
+	close(progress)
+	if err := <-svc.installed; err != os.ErrPermission {
+		t.Fatalf("lost installer error: %v", err)
 	}
 	svc.wg.Wait()
 	data, err := os.ReadFile(receipt)
-	if err != nil || string(data) != "failed: exit status 1\n" {
+	if err != nil || string(data) != "failed: installation\n" {
 		t.Fatalf("failed installation receipt: %q, %v", data, err)
 	}
 }
 
 func TestObservabilityForwardDeadline(t *testing.T) {
-	svc, dir := observabilityFixture(t, "exit 0", "exec tail -f /dev/null")
-	if err := svc.startObservability(dir, 100*time.Millisecond); err != nil {
+	svc, dir := observabilityFixture(t, "exec tail -f /dev/null")
+	if err := svc.startObservability(dir, 100*time.Millisecond, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	svc.wg.Wait()

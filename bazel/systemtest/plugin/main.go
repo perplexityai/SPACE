@@ -1227,13 +1227,13 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 		}
 	}()
 
+	// Fail both concurrent setup commands with the first error. Their child
+	// processes are short-lived; the forwards still use the fixture context.
+	ctx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
 	touched := false
-	run := func(argv ...string) error {
+	run := func(stage string, argv ...string) error {
 		start := time.Now()
-		stage := filepath.Base(argv[0])
-		if stage == "bash" {
-			stage = "registration"
-		}
 		defer func() {
 			line := fmt.Sprintf("[kind-stage] %s seconds=%.3f", stage, time.Since(start).Seconds())
 			fmt.Fprintln(output, line)
@@ -1241,7 +1241,8 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 		}()
 		fmt.Fprintf(output, "=== [%s] running %v ===\n", start.UTC().Format(time.RFC3339), argv)
 		if err := ownedCommand(ctx, root, env, output, argv...).Run(); err != nil {
-			return fmt.Errorf("running %v (log: %s): %w\n%s", argv, logPath, err, readFileTail(logPath, maxProvisionStatus))
+			fail(fmt.Errorf("running %v (log: %s): %w\n%s", argv, logPath, err, readFileTail(logPath, maxProvisionStatus)))
+			return context.Cause(ctx)
 		}
 		fmt.Fprintf(output, "=== finished %v (%s) ===\n", argv, time.Since(start).Round(time.Millisecond))
 		return nil
@@ -1267,17 +1268,29 @@ func (p *kindPlugin) provisionKindCluster(ctx context.Context, root, kubeconfig 
 				}
 			}
 			// Check registration and image IDs before labeling or installing anything.
-			if err := run("bash", "infra/space/kind/scripts/check-kind-node-image.sh", cfg.ClusterName, "--fresh"); err != nil {
+			if err := run("registration", "bash", "infra/space/kind/scripts/check-kind-node-image.sh", cfg.ClusterName, "--fresh"); err != nil {
 				return touched, err
 			}
 			if cfg.TelemetryMode == "otel" {
-				if err := svc.startObservability(dir, time.Minute); err != nil {
+				if err := svc.startObservability(dir, time.Minute, func() error {
+					return run("observability", "bash", "infra/space/kind/scripts/install-observability.sh")
+				}); err != nil {
 					return touched, err
 				}
 			}
 		}
-		if err := run(filepath.Join(root, step[0])); err != nil {
+		if err := run(filepath.Base(step[0]), filepath.Join(root, step[0])); err != nil {
 			return touched, err
+		}
+	}
+	if svc.installed != nil {
+		select {
+		case err := <-svc.installed:
+			if err != nil {
+				return touched, err
+			}
+		case <-ctx.Done():
+			return touched, context.Cause(ctx)
 		}
 	}
 	if err := svc.applicationForwards(ctx, cfg.SkipUI == "1"); err != nil {

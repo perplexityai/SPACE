@@ -112,8 +112,9 @@ The Kind systemtest targets live in [`BUILD.bazel`](./BUILD.bazel) and build on
     registration, [`:stack`](stack.py) renders packaged charts with Helm,
     imports the verified images, applies objects with kubectl and waits on
     rollouts, migration, seed publication, node publication and live checks.
-  - Installs observability alongside the stack. Only tests that query these
-    backends wait on the private readiness receipt. Compare `[kind-stage]`
+  - Installs observability alongside the stack and requires both to succeed
+    before granting the lease. Only tests that query these backends wait
+    on the private port-forward readiness receipt. Compare `[kind-stage]`
     lines in the precreation and provisioning logs; stages can overlap.
   - Emits two schema blobs: `systemtest.ports` (API and data-plane host/port)
     and `space.kind.cluster` (`cluster_name`, `substrate`, `rust_build`,

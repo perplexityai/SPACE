@@ -29,13 +29,14 @@ func ownedCommand(ctx context.Context, root string, env []string, output io.Writ
 }
 
 type fixtureServices struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	root    string
-	env     []string
-	log     *os.File
-	cluster string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	root      string
+	env       []string
+	log       *os.File
+	cluster   string
+	installed chan error
 }
 
 func newServices(root string, env []string, log *os.File, cluster string) *fixtureServices {
@@ -111,7 +112,7 @@ func (s *fixtureServices) applicationForwards(ctx context.Context, skipUI bool) 
 // Hold an exclusive lock before starting the installation. A smoke selection
 // that queries the backends takes a shared lock; unrelated tests do not wait.
 // Early process exit releases the lock but never leaves a successful receipt.
-func (s *fixtureServices) startObservability(dir string, forwardTimeout time.Duration) error {
+func (s *fixtureServices) startObservability(dir string, forwardTimeout time.Duration, install func() error) error {
 	status, err := os.OpenFile(filepath.Join(dir, "observability.status"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
@@ -120,12 +121,20 @@ func (s *fixtureServices) startObservability(dir string, forwardTimeout time.Dur
 		_ = status.Close()
 		return err
 	}
+	s.installed = make(chan error, 1)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer status.Close()
-		err := s.installObservability(forwardTimeout)
+		// Release installation gates the lease, not the start of the stack.
+		// Only telemetry consumers need to wait for the local forwards too.
+		err := install()
+		s.installed <- err
 		if err != nil {
+			fmt.Fprintln(status, "failed: installation")
+			return
+		}
+		if err := s.backendForwards(forwardTimeout); err != nil {
 			fmt.Fprintf(s.log, "observability setup: %v\n", err)
 			fmt.Fprintf(status, "failed: %v\n", err)
 			return
@@ -135,13 +144,7 @@ func (s *fixtureServices) startObservability(dir string, forwardTimeout time.Dur
 	return nil
 }
 
-func (s *fixtureServices) installObservability(forwardTimeout time.Duration) error {
-	start := time.Now()
-	err := ownedCommand(s.ctx, s.root, s.env, s.log, "bash", "infra/space/kind/scripts/install-observability.sh").Run()
-	fmt.Fprintf(s.log, "[kind-stage] observability seconds=%.3f\n", time.Since(start).Seconds())
-	if err != nil {
-		return err
-	}
+func (s *fixtureServices) backendForwards(forwardTimeout time.Duration) error {
 	// The supervisor retries forever on bind failure. Bound the entire
 	// batch after Helm finishes so a blocked port releases the receipt.
 	ready, cancel := context.WithTimeout(s.ctx, forwardTimeout)
