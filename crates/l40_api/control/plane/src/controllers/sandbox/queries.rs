@@ -1509,24 +1509,12 @@ impl SandboxController {
                 ControllerError::bad_request,
             )?;
         }
-        if let Some(guest_config) = req.guest_config.as_ref()
-            && let Some(requested) = guest_config.privilege_elevation()
-        {
-            let supported: &[pplx_space_guest_config::GuestSettingKey] = match runtime {
-                pplx_space_execution_spec::RuntimeKind::Firecracker
-                | pplx_space_execution_spec::RuntimeKind::CloudHypervisor => {
-                    &[pplx_space_guest_config::GuestSettingKey::PrivilegeElevation]
-                }
-                pplx_space_execution_spec::RuntimeKind::Gvisor => &[],
-            };
-            let env = pplx_space_guest_config::GuestConfigEnvironment {
-                isolation: pplx_space_execution_spec::IsolationClass::HardwareVm,
-                guest_os: Some(pplx_space_execution_spec::GuestOperatingSystem::Linux),
-                supported_settings: supported,
-            };
-            pplx_space_guest_config::admit_privilege_elevation(requested, env).map_err(|err| {
-                ControllerError::bad_request(format!("guest_config rejected: {err}"))
-            })?;
+        if let Some(guest_config) = req.guest_config.as_ref() {
+            pplx_space_guest_config::admit_guest_config(
+                guest_config,
+                pplx_space_guest_config::create_environment(runtime),
+            )
+            .map_err(|err| ControllerError::bad_request(format!("guest_config rejected: {err}")))?;
         }
         let tls_interception =
             effective_tls_interception(network_policy_override.as_ref(), &template_network_policy);
@@ -1747,7 +1735,7 @@ impl SandboxController {
         };
         let inserted_at = match (federated_owner, federated_service_grant) {
             (None, None) => {
-                if let Some(guest_config) = req.guest_config.as_ref() {
+                if let Some(guest_config) = req.guest_config.clone() {
                     let mut tx = db.begin().await.map_err(|err| {
                         db_contention_error("failed to start sandbox create transaction", &err)
                     })?;
@@ -1764,7 +1752,7 @@ impl SandboxController {
                     pplx_space_sandbox_store::guest_config::set_override(
                         &mut tx,
                         sandbox_id,
-                        Some(guest_config),
+                        Some(&guest_config.for_create_at(time::OffsetDateTime::now_utc())),
                     )
                     .await
                     .map_err(|err| {
@@ -1807,11 +1795,11 @@ impl SandboxController {
                 )
                 .await
                 .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
-                if let Some(guest_config) = req.guest_config.as_ref() {
+                if let Some(guest_config) = req.guest_config.clone() {
                     pplx_space_sandbox_store::guest_config::set_override(
                         &mut tx,
                         sandbox_id,
-                        Some(guest_config),
+                        Some(&guest_config.for_create_at(time::OffsetDateTime::now_utc())),
                     )
                     .await
                     .map_err(|err| {
@@ -3504,12 +3492,12 @@ async fn insert_pooled_sandbox(
         )
     })?;
 
-    if let Some(guest_config) = input.req.guest_config.as_ref() {
+    if let Some(guest_config) = input.req.guest_config.clone() {
         let pooled_id = claim.sandbox_id;
         pplx_space_sandbox_store::guest_config::set_override(
             &mut *tx,
             pooled_id,
-            Some(guest_config),
+            Some(&guest_config.for_create_at(time::OffsetDateTime::now_utc())),
         )
         .await
         .map_err(|err| {

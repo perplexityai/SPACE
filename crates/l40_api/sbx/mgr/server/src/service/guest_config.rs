@@ -22,6 +22,8 @@ fn cached_capabilities_json(supported: bool) -> Option<String> {
         } else {
             Vec::new()
         },
+        ssh_host_key_public: None,
+        ssh_host_key_fingerprint: None,
     };
     serde_json::to_string(&caps).ok()
 }

@@ -168,6 +168,96 @@ impl FromStr for PrivilegeElevation {
     }
 }
 
+/// Whether owner-controlled SSH protocol access (via `spaced` embedded `russh`)
+/// is permitted on the sandbox.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum SshAccess {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl SshAccess {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// Apply a ceiling that can only narrow (`Disabled` caps `Enabled`).
+    pub const fn narrow_by(self, ceiling: Self) -> Self {
+        match ceiling {
+            Self::Disabled => Self::Disabled,
+            Self::Enabled => self,
+        }
+    }
+}
+
+impl fmt::Display for SshAccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("unsupported ssh access value {0:?}")]
+pub struct SshAccessParseError(String);
+
+impl FromStr for SshAccess {
+    type Err = SshAccessParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "disabled" => Ok(Self::Disabled),
+            "enabled" => Ok(Self::Enabled),
+            other => Err(SshAccessParseError(other.to_owned())),
+        }
+    }
+}
+
+/// Declarative policy for owner-controlled SSH protocol access.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct SshAccessPolicy {
+    pub state: SshAccess,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allow_root: bool,
+}
+
+impl SshAccessPolicy {
+    pub const fn disabled() -> Self {
+        Self {
+            state: SshAccess::Disabled,
+            allow_root: false,
+        }
+    }
+
+    pub const fn enabled(allow_root: bool) -> Self {
+        Self {
+            state: SshAccess::Enabled,
+            allow_root,
+        }
+    }
+
+    /// Apply a ceiling that can only narrow `state` and `allow_root`.
+    pub const fn narrow_by(self, ceiling: Self) -> Self {
+        let state = self.state.narrow_by(ceiling.state);
+        let allow_root = match state {
+            SshAccess::Disabled => false,
+            SshAccess::Enabled => self.allow_root && ceiling.allow_root,
+        };
+        Self { state, allow_root }
+    }
+}
+
 /// Which configuration layer determined an effective setting value.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -264,6 +354,51 @@ impl FromStr for ApplyState {
     }
 }
 
+/// Persisted SSH policy section of [`GuestAccessConfigV1`].
+///
+/// Unknown fields are retained across read-modify-write for mixed-version
+/// forward compatibility. Request-side patches use [`SshAccessPolicy`], which
+/// rejects unknown fields.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SshAccessConfigV1 {
+    pub state: SshAccess,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub allow_root: bool,
+    #[cfg(feature = "serde")]
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl SshAccessConfigV1 {
+    pub const fn policy(&self) -> SshAccessPolicy {
+        SshAccessPolicy {
+            state: self.state,
+            allow_root: self.allow_root,
+        }
+    }
+
+    pub fn apply_policy(&mut self, policy: SshAccessPolicy) {
+        self.state = policy.state;
+        self.allow_root = policy.allow_root;
+    }
+}
+
+impl From<SshAccessPolicy> for SshAccessConfigV1 {
+    fn from(policy: SshAccessPolicy) -> Self {
+        Self {
+            state: policy.state,
+            allow_root: policy.allow_root,
+            #[cfg(feature = "serde")]
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 /// Access control section of [`GuestConfigV1`].
 ///
 /// Unknown fields are retained across read-modify-write for mixed-version
@@ -288,6 +423,23 @@ pub struct GuestAccessConfigV1 {
         )
     )]
     pub privilege_elevation_expires_at: Option<OffsetDateTime>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ssh: Option<SshAccessConfigV1>,
+    /// UTC timestamp when an active `ssh.state = enabled` grant automatically
+    /// expires and reverts to `disabled`. `None` for permanent grants
+    /// (`timeout: "none"`), `disabled` overrides, and template defaults.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "time::serde::rfc3339::option"
+        )
+    )]
+    pub ssh_expires_at: Option<OffsetDateTime>,
     #[cfg(feature = "serde")]
     #[serde(
         flatten,
@@ -303,7 +455,10 @@ impl GuestAccessConfigV1 {
         if !self.extra.is_empty() {
             return false;
         }
-        self.privilege_elevation.is_none() && self.privilege_elevation_expires_at.is_none()
+        self.privilege_elevation.is_none()
+            && self.privilege_elevation_expires_at.is_none()
+            && self.ssh.is_none()
+            && self.ssh_expires_at.is_none()
     }
 }
 
@@ -376,10 +531,47 @@ impl GuestConfigV1 {
         self.effective_privilege_elevation_at(OffsetDateTime::now_utc())
     }
 
+    pub fn ssh(&self) -> Option<SshAccessPolicy> {
+        self.access
+            .as_ref()
+            .and_then(|a| a.ssh.as_ref().map(SshAccessConfigV1::policy))
+    }
+
+    pub fn ssh_expires_at(&self) -> Option<OffsetDateTime> {
+        self.access
+            .as_ref()
+            .filter(|a| {
+                a.ssh
+                    .as_ref()
+                    .is_some_and(|s| s.state == SshAccess::Enabled)
+            })
+            .and_then(|a| a.ssh_expires_at)
+    }
+
+    /// Effective `ssh` policy at `now`, treating an expired `Enabled` grant as
+    /// `Disabled` even before the sweeper writes back.
+    pub fn effective_ssh_at(&self, now: OffsetDateTime) -> Option<SshAccessPolicy> {
+        let value = self.ssh()?;
+        if value.state == SshAccess::Enabled && self.ssh_expires_at().is_some_and(|exp| exp <= now)
+        {
+            Some(SshAccessPolicy::disabled())
+        } else {
+            Some(value)
+        }
+    }
+
+    /// Effective `ssh` policy at `OffsetDateTime::now_utc()`.
+    pub fn effective_ssh_now(&self) -> Option<SshAccessPolicy> {
+        self.effective_ssh_at(OffsetDateTime::now_utc())
+    }
+
     /// Soonest active escalation expiry timestamp across all settings in this
     /// guest configuration document.
     pub fn next_escalation_expires_at(&self) -> Option<OffsetDateTime> {
-        self.privilege_elevation_expires_at()
+        [self.privilege_elevation_expires_at(), self.ssh_expires_at()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Revoke any escalations in this document whose expiry timestamp is at or
@@ -395,6 +587,7 @@ impl GuestConfigV1 {
         let Some(access) = self.access.as_mut() else {
             return false;
         };
+        let mut mutated = false;
         if access.privilege_elevation == Some(PrivilegeElevation::Enabled)
             && access
                 .privilege_elevation_expires_at
@@ -402,9 +595,41 @@ impl GuestConfigV1 {
         {
             access.privilege_elevation = Some(PrivilegeElevation::Disabled);
             access.privilege_elevation_expires_at = None;
-            return true;
+            mutated = true;
         }
-        false
+        if access
+            .ssh
+            .as_ref()
+            .is_some_and(|ssh| ssh.state == SshAccess::Enabled)
+            && access.ssh_expires_at.is_some_and(|exp| exp <= now)
+        {
+            if let Some(ssh) = access.ssh.as_mut() {
+                ssh.apply_policy(SshAccessPolicy::disabled());
+            }
+            access.ssh_expires_at = None;
+            mutated = true;
+        }
+        mutated
+    }
+
+    /// The document a create stores for a caller's request at `now`.
+    ///
+    /// A create carries a document, not a patch, so it has no `timeout` to say
+    /// that SSH is meant to stay open: SSH enabled without an expiry gets
+    /// [`DEFAULT_ESCALATION_TIMEOUT_SECS`]. The setting's own endpoint accepts
+    /// `timeout: "none"`.
+    #[must_use]
+    pub fn for_create_at(mut self, now: OffsetDateTime) -> Self {
+        if let Some(access) = self.access.as_mut()
+            && access.ssh_expires_at.is_none()
+            && access
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.state == SshAccess::Enabled)
+        {
+            access.ssh_expires_at = EscalationTimeout::default_escalation().resolve_expiry(now);
+        }
+        self
     }
 
     /// Apply a partial patch to a baseline document (such as a template
@@ -419,6 +644,21 @@ impl GuestConfigV1 {
                 };
                 access.privilege_elevation_expires_at = None;
             }
+            if let Some(ssh_patch) = access_patch.ssh {
+                match ssh_patch {
+                    SettingPatch::Set { value, .. } => {
+                        if let Some(existing) = access.ssh.as_mut() {
+                            existing.apply_policy(value);
+                        } else {
+                            access.ssh = Some(SshAccessConfigV1::from(value));
+                        }
+                    }
+                    SettingPatch::InheritTemplateDefault => {
+                        access.ssh = None;
+                    }
+                }
+                access.ssh_expires_at = None;
+            }
             if access.is_empty() {
                 self.access = None;
             }
@@ -427,9 +667,9 @@ impl GuestConfigV1 {
 
     /// Apply a partial patch to a sandbox override document at `now`.
     ///
-    /// Escalations (`privilege_elevation = enabled`) default to
-    /// [`DEFAULT_ESCALATION_TIMEOUT_SECS`] (5 minutes) unless the caller
-    /// specifies a finite `timeout` or explicitly passes
+    /// Escalations (`privilege_elevation = enabled` or `ssh.state = enabled`)
+    /// default to [`DEFAULT_ESCALATION_TIMEOUT_SECS`] (5 minutes) unless the
+    /// caller specifies a finite `timeout` or explicitly passes
     /// [`EscalationTimeout::None`].
     pub fn apply_patch_at(&mut self, patch: GuestConfigPatch, now: OffsetDateTime) {
         if let Some(access_patch) = patch.access {
@@ -451,10 +691,62 @@ impl GuestConfigV1 {
                     }
                 }
             }
+            if let Some(ssh_patch) = access_patch.ssh {
+                match ssh_patch {
+                    SettingPatch::Set { value, timeout } => {
+                        if let Some(existing) = access.ssh.as_mut() {
+                            existing.apply_policy(value);
+                        } else {
+                            access.ssh = Some(SshAccessConfigV1::from(value));
+                        }
+                        access.ssh_expires_at = match value.state {
+                            SshAccess::Enabled => timeout
+                                .unwrap_or(EscalationTimeout::default_escalation())
+                                .resolve_expiry(now),
+                            SshAccess::Disabled => None,
+                        };
+                    }
+                    SettingPatch::InheritTemplateDefault => {
+                        access.ssh = None;
+                        access.ssh_expires_at = None;
+                    }
+                }
+            }
             if access.is_empty() {
                 self.access = None;
             }
         }
+    }
+}
+
+/// A [`GuestConfigV1`] as read from storage.
+///
+/// Releases without `access.ssh` stored whatever a caller put there. Rows are
+/// read in batches, so failing on one would hold back the others. An SSH
+/// setting that cannot be read is disabled instead. Requests are still strict.
+#[cfg(feature = "serde")]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct StoredGuestConfigV1(pub GuestConfigV1);
+
+#[cfg(feature = "serde")]
+impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
+    type Error = serde_json::Error;
+
+    fn try_from(mut document: serde_json::Value) -> Result<Self, Self::Error> {
+        let error = match GuestConfigV1::deserialize(&document) {
+            Ok(config) => return Ok(Self(config)),
+            Err(error) => error,
+        };
+        let Some(access) = document
+            .get_mut("access")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Err(error);
+        };
+        access.remove("ssh_expires_at");
+        access.insert("ssh".to_owned(), serde_json::json!({ "state": "disabled" }));
+        serde_json::from_value(document).map(Self)
     }
 }
 
@@ -487,6 +779,11 @@ pub struct GuestAccessConfigPatch {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub privilege_elevation: Option<SettingPatch<PrivilegeElevation>>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ssh: Option<SettingPatch<SshAccessPolicy>>,
 }
 
 /// Partial update to a sandbox's guest config override document.
@@ -527,6 +824,16 @@ pub struct EffectiveSetting<T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct EffectiveAccessConfig {
     pub privilege_elevation: EffectiveSetting<PrivilegeElevation>,
+    #[cfg_attr(feature = "serde", serde(default = "default_effective_ssh"))]
+    pub ssh: EffectiveSetting<SshAccessPolicy>,
+}
+
+fn default_effective_ssh() -> EffectiveSetting<SshAccessPolicy> {
+    EffectiveSetting {
+        value: SshAccessPolicy::disabled(),
+        source: GuestConfigSource::PlatformDefault,
+        expires_at: None,
+    }
 }
 
 /// Complete effective guest configuration resolved for a sandbox.
@@ -639,9 +946,51 @@ pub fn resolve_guest_config_at(
         None => base,
     };
 
+    let ssh_base = if let Some(value) = sandbox_override.and_then(|c| c.effective_ssh_at(now)) {
+        let expires_at = if value.state == SshAccess::Enabled {
+            sandbox_override.and_then(GuestConfigV1::ssh_expires_at)
+        } else {
+            None
+        };
+        EffectiveSetting {
+            value,
+            source: GuestConfigSource::Sandbox,
+            expires_at,
+        }
+    } else if let Some(value) = template_default.and_then(GuestConfigV1::ssh) {
+        EffectiveSetting {
+            value,
+            source: GuestConfigSource::Template,
+            expires_at: None,
+        }
+    } else {
+        default_effective_ssh()
+    };
+
+    let ssh = match org_ceiling.and_then(GuestConfigV1::ssh) {
+        Some(ceiling) => {
+            let narrowed = ssh_base.value.narrow_by(ceiling);
+            if narrowed != ssh_base.value {
+                EffectiveSetting {
+                    value: narrowed,
+                    source: GuestConfigSource::OrgCeiling,
+                    expires_at: if narrowed.state == SshAccess::Enabled {
+                        ssh_base.expires_at
+                    } else {
+                        None
+                    },
+                }
+            } else {
+                ssh_base
+            }
+        }
+        None => ssh_base,
+    };
+
     EffectiveGuestConfig {
         access: EffectiveAccessConfig {
             privilege_elevation,
+            ssh,
         },
     }
 }

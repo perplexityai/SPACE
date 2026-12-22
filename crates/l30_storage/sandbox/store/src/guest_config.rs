@@ -3,7 +3,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_guest_config::{
     ApplyState, EffectiveGuestConfig, GuestConfigV1, ObservedGuestCapabilities, PrivilegeElevation,
-    resolve_guest_config,
+    StoredGuestConfigV1, resolve_guest_config,
 };
 use pplx_space_postgres_pool::Executor;
 use pplx_space_sandbox_model::SandboxId;
@@ -47,8 +47,8 @@ impl SandboxGuestConfigRow {
 
 #[derive(FromRow)]
 struct RawGuestConfigRow {
-    template_config: Option<Json<GuestConfigV1>>,
-    sandbox_override: Option<Json<GuestConfigV1>>,
+    template_config: Option<Json<StoredGuestConfigV1>>,
+    sandbox_override: Option<Json<StoredGuestConfigV1>>,
     generation: i64,
     applied_generation: i64,
     apply_state: Option<String>,
@@ -89,8 +89,8 @@ pub async fn get(
     .await?;
 
     Ok(row.map(|row| SandboxGuestConfigRow {
-        template_config: row.template_config.map(|json| json.0).unwrap_or_default(),
-        sandbox_override: row.sandbox_override.map(|json| json.0),
+        template_config: row.template_config.map(|json| json.0.0).unwrap_or_default(),
+        sandbox_override: row.sandbox_override.map(|json| json.0.0),
         generation: row.generation,
         applied_generation: row.applied_generation,
         apply_state: row.apply_state.as_deref().and_then(parse_apply_state),

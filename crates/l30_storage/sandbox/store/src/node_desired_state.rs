@@ -4,7 +4,8 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_guest_config::{
-    GuestAccessConfigV1, GuestConfigV1, PrivilegeElevation, resolve_guest_config,
+    GuestAccessConfigV1, GuestConfigV1, PrivilegeElevation, StoredGuestConfigV1,
+    resolve_guest_config,
 };
 use pplx_space_postgres_pool::Executor;
 use pplx_space_sandbox_model::SandboxId;
@@ -38,8 +39,8 @@ struct DesiredStateRow {
     assigned_here: bool,
     snapshots_enabled_desired: Option<bool>,
     auto_lifecycle_json: Option<Json<AutoLifecyclePolicy>>,
-    template_guest_config: Option<Json<GuestConfigV1>>,
-    guest_config_override: Option<Json<GuestConfigV1>>,
+    template_guest_config: Option<Json<StoredGuestConfigV1>>,
+    guest_config_override: Option<Json<StoredGuestConfigV1>>,
     guest_config_generation: Option<i64>,
 }
 
@@ -59,12 +60,30 @@ fn merge_guest_config_layers(
                 None,
             )
         };
+    // The value and its expiry come from the same layer: a template default never
+    // inherits a sandbox grant's deadline, or the reverse.
+    let (ssh, ssh_expires_at) = match sandbox_override
+        .and_then(|config| config.access.as_ref())
+        .filter(|access| access.ssh.is_some())
+    {
+        Some(access) => (access.ssh.as_ref(), access.ssh_expires_at),
+        None => (
+            template_default
+                .and_then(|config| config.access.as_ref())
+                .and_then(|access| access.ssh.as_ref()),
+            None,
+        ),
+    };
+    let access = GuestAccessConfigV1 {
+        privilege_elevation,
+        privilege_elevation_expires_at,
+        // Without the unknown fields, whose size the owner chooses.
+        ssh: ssh.map(|ssh| ssh.policy().into()),
+        ssh_expires_at,
+        ..Default::default()
+    };
     GuestConfigV1 {
-        access: privilege_elevation.map(|privilege_elevation| GuestAccessConfigV1 {
-            privilege_elevation: Some(privilege_elevation),
-            privilege_elevation_expires_at,
-            ..Default::default()
-        }),
+        access: (!access.is_empty()).then_some(access),
         ..Default::default()
     }
 }
@@ -73,8 +92,8 @@ impl From<DesiredStateRow> for SandboxDesiredStateRow {
     fn from(row: DesiredStateRow) -> Self {
         let generation = row.guest_config_generation.unwrap_or(0);
         let guest_config = if row.assigned_here {
-            let template_default = row.template_guest_config.as_ref().map(|j| &j.0);
-            let sandbox_override = row.guest_config_override.as_ref().map(|j| &j.0);
+            let template_default = row.template_guest_config.as_ref().map(|j| &j.0.0);
+            let sandbox_override = row.guest_config_override.as_ref().map(|j| &j.0.0);
             let merged = merge_guest_config_layers(template_default, sandbox_override);
             if merged.is_empty() && generation == 0 {
                 None
@@ -152,6 +171,8 @@ pub async fn partition(
 
 #[cfg(test)]
 mod tests {
+    use pplx_space_guest_config::SshAccessPolicy;
+
     use super::*;
 
     fn row_with_guest_config(
@@ -164,8 +185,10 @@ mod tests {
             assigned_here: true,
             snapshots_enabled_desired: None,
             auto_lifecycle_json: None,
-            template_guest_config: template_guest_config.map(Json),
-            guest_config_override: guest_config_override.map(Json),
+            template_guest_config: template_guest_config
+                .map(|config| Json(StoredGuestConfigV1(config))),
+            guest_config_override: guest_config_override
+                .map(|config| Json(StoredGuestConfigV1(config))),
             guest_config_generation: Some(generation),
         })
     }
@@ -208,5 +231,49 @@ mod tests {
             Some(PrivilegeElevation::Enabled)
         );
         assert_eq!(config.privilege_elevation_expires_at(), Some(expiry));
+    }
+
+    fn ssh_config(allow_root: bool, expiry: Option<time::OffsetDateTime>) -> GuestConfigV1 {
+        GuestConfigV1 {
+            access: Some(GuestAccessConfigV1 {
+                ssh: Some(SshAccessPolicy::enabled(allow_root).into()),
+                ssh_expires_at: expiry,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ssh_policy_and_expiry_reach_the_node_from_the_winning_layer() {
+        let expiry = time::OffsetDateTime::from_unix_timestamp(1_800_000_300).expect("timestamp");
+        let template = ssh_config(true, None);
+        let sandbox = ssh_config(false, Some(expiry));
+        for (template, sandbox, policy, expires_at) in [
+            (
+                None,
+                Some(sandbox.clone()),
+                SshAccessPolicy::enabled(false),
+                Some(expiry),
+            ),
+            (
+                Some(template.clone()),
+                None,
+                SshAccessPolicy::enabled(true),
+                None,
+            ),
+            (
+                Some(template),
+                Some(sandbox),
+                SshAccessPolicy::enabled(false),
+                Some(expiry),
+            ),
+        ] {
+            let config = row_with_guest_config(template, sandbox, 3)
+                .guest_config
+                .expect("ssh policy emitted");
+            assert_eq!(config.ssh(), Some(policy));
+            assert_eq!(config.ssh_expires_at(), expires_at);
+        }
     }
 }

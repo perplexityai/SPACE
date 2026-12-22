@@ -1452,6 +1452,7 @@ impl SetSandboxPrivilegeElevationRequest {
         Ok(GuestConfigPatch {
             access: Some(GuestAccessConfigPatch {
                 privilege_elevation: Some(patch),
+                ..Default::default()
             }),
         })
     }
