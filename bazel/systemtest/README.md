@@ -562,9 +562,12 @@ in `bazel/PERF_NOTES.md`.
      Kind cluster setup or smoke suite. Pass it via `--test_env` because
      `SPACE_SYSTEMTEST_DRY_RUN` is not in `env_inherit`.
    - `SPACE_KIND_SKIP_TEARDOWN=1`: leaves the Kind cluster running after the
-     test exits so you can inspect pods and logs with `kubectl --context
-     kind-space-local`. Tear it down afterward with
-     `bash infra/space/kind/scripts/teardown.sh`.
+     test exits. The fixture's kubeconfig is private to the test and removed
+     with it, so export one first with
+     `kind get kubeconfig --name space-local > /tmp/space-local.kubeconfig`,
+     then inspect pods and logs with
+     `kubectl --kubeconfig /tmp/space-local.kubeconfig`. Tear the cluster down
+     afterward with `bash infra/space/kind/scripts/teardown.sh`.
 
 ## Troubleshooting and common pitfalls
 
