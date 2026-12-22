@@ -123,6 +123,26 @@ fn only_v1_commands_are_accepted_even_under_a_v1_header() {
                 "salvage version={version}, command={cmd}"
             );
         }
+        // Standalone SUBVOL (command 1) is also gated by stream version in both
+        // direct framing and salvage.
+        let subvol_only = stream_of(&[SUBVOL]);
+        let versioned = [
+            &MAGIC[..],
+            &version.to_le_bytes(),
+            &subvol_only[STREAM_HEADER..],
+        ]
+        .concat();
+        let accepted = version == 1;
+        assert_eq!(
+            check(&[&versioned]).is_ok(),
+            accepted,
+            "version={version}, standalone SUBVOL"
+        );
+        assert_eq!(
+            salvage(&versioned).is_some(),
+            accepted,
+            "salvage version={version}, standalone SUBVOL"
+        );
     }
 }
 
@@ -271,8 +291,8 @@ fn a_stopped_search_salvages_nothing() {
     assert_eq!(salvage_until(&restarted, &stop_after_first_read), None);
 }
 
-/// A stream whose first command is `cmd` with the given attributes, as
-/// `incremental_parent_uuid` reads it (the CRC isn't checked there).
+/// A stream whose first command is `cmd` with the given attributes and a valid
+/// CRC, as `incremental_parent_uuid` reads it.
 fn stream_starting_with(cmd: u16, attrs: &[(u16, &[u8])]) -> tempfile::NamedTempFile {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), stream_of(&[(cmd, attrs)])).unwrap();
@@ -418,15 +438,24 @@ fn a_command_creating_a_special_file_is_rejected() {
 }
 
 #[test]
-fn a_clone_from_the_stream_s_parent_passes() {
-    let stream = stream_of(&[
+fn a_clone_from_the_stream_s_parent_or_itself_passes() {
+    let incremental = stream_of(&[
         SNAPSHOT,
         (CLONE_COMMAND, &clone_from(PARENT, b"rootfs.ext4")),
         (CLONE_COMMAND, &clone_from(PARENT, b"dir/rootfs.ext4")),
         (CLONE_COMMAND, &clone_from(PARENT, b"./a..b/c..")),
+        (CLONE_COMMAND, &clone_from(OWN, b"rootfs.ext4")),
     ]);
-    assert_eq!(check(&[&stream]), Ok(()));
-    assert_eq!(salvage(&stream), Some(0));
+    assert_eq!(check(&[&incremental]), Ok(()));
+    assert_eq!(salvage(&incremental), Some(0));
+
+    let full = stream_of(&[
+        SUBVOL,
+        (CLONE_COMMAND, &clone_from(OWN, b"rootfs.ext4")),
+        (CLONE_COMMAND, &clone_from(OWN, b"dir/copy.ext4")),
+    ]);
+    assert_eq!(check(&[&full]), Ok(()));
+    assert_eq!(salvage(&full), Some(0));
 }
 
 #[test]
@@ -441,18 +470,18 @@ fn a_clone_from_another_subvolume_is_rejected() {
         SNAPSHOT,
         (CLONE_COMMAND, &clone_from(OTHER, b"rootfs.ext4"))
     ]));
-    // The stream's own UUID is whatever the sender wrote, so it is no source.
-    assert!(rejected(&[
-        SNAPSHOT,
-        (CLONE_COMMAND, &clone_from(OWN, b"rootfs.ext4"))
-    ]));
-    // A full stream has no parent to clone from.
-    for source in [OWN, PARENT] {
+    // A full stream has no parent to clone from, only its own UUID.
+    for source in [PARENT, OTHER] {
         assert!(rejected(&[
             SUBVOL,
             (CLONE_COMMAND, &clone_from(source, b"rootfs.ext4"))
         ]));
     }
+    // Without an own UUID on the first command, even a self-clone has no anchor.
+    assert!(rejected(&[
+        (SUBVOL_COMMAND, &[(15, b"subvol")]),
+        (CLONE_COMMAND, &clone_from(OWN, b"rootfs.ext4"))
+    ]));
     // A clone without a source is refused rather than left to the receiver.
     assert!(rejected(&[
         SNAPSHOT,
@@ -462,7 +491,11 @@ fn a_clone_from_another_subvolume_is_rejected() {
 
 #[test]
 fn a_clone_path_leaving_the_parent_is_rejected() {
-    let paths: [&[u8]; 5] = [
+    let paths: [&[u8]; 9] = [
+        b"",
+        b".",
+        b"./",
+        b"./.",
         b"../rootfs.ext4",
         b"dir/../../rootfs.ext4",
         b"/rootfs.ext4",
@@ -470,11 +503,13 @@ fn a_clone_path_leaving_the_parent_is_rejected() {
         b"..",
     ];
     for path in paths {
-        let stream = stream_of(&[SNAPSHOT, (CLONE_COMMAND, &clone_from(PARENT, path))]);
-        assert!(
-            matches!(check(&[&stream]), Err(FramingError::ClonePath { .. })),
-            "{path:?}"
-        );
+        for (first, source) in [(SNAPSHOT, PARENT), (SNAPSHOT, OWN), (SUBVOL, OWN)] {
+            let stream = stream_of(&[first, (CLONE_COMMAND, &clone_from(source, path))]);
+            assert!(
+                matches!(check(&[&stream]), Err(FramingError::ClonePath { .. })),
+                "{path:?}"
+            );
+        }
     }
     let unnamed = stream_of(&[SNAPSHOT, (CLONE_COMMAND, &[(CLONE_UUID_ATTR, PARENT)])]);
     assert!(matches!(
@@ -511,11 +546,24 @@ fn a_repeated_or_malformed_attribute_is_rejected() {
             ]
         )
     ]));
-    // A SNAPSHOT without a parent, or with one of the wrong size.
+    // A SNAPSHOT without a parent, or with one of the wrong size; or a
+    // SUBVOL/SNAPSHOT with a malformed own UUID.
     assert!(attributes(&[(SNAPSHOT_COMMAND, &[(15, b"subvol")])]));
     assert!(attributes(&[(
         SNAPSHOT_COMMAND,
         &[(15, b"subvol"), (CLONE_UUID_ATTR, &[7; 15])]
+    )]));
+    assert!(attributes(&[(
+        SUBVOL_COMMAND,
+        &[(15, b"subvol"), (UUID_ATTR, &[1; 15])]
+    )]));
+    assert!(attributes(&[(
+        SNAPSHOT_COMMAND,
+        &[
+            (15, b"subvol"),
+            (UUID_ATTR, &[1; 15]),
+            (CLONE_UUID_ATTR, PARENT)
+        ]
     )]));
     // Bytes after the last attribute that do not form one.
     let mut payload = encode(SNAPSHOT.1);
@@ -539,10 +587,9 @@ fn a_repeated_or_malformed_attribute_is_rejected() {
 #[test]
 fn only_one_initial_subvol_or_snapshot_is_accepted() {
     let subvolume = |commands: &[Command<'_>]| {
-        matches!(
-            check(&[&stream_of(commands)]),
-            Err(FramingError::Subvolume { .. })
-        )
+        let stream = stream_of(commands);
+        matches!(check(&[&stream]), Err(FramingError::Subvolume { .. }))
+            && salvage(&stream).is_none()
     };
     // The receiver starts another subvolume at a later SNAPSHOT or SUBVOL.
     assert!(subvolume(&[
@@ -628,6 +675,81 @@ fn the_received_stream_s_parent_falls_back_to_the_salvaged_stream() {
     // The first stream's error stands when no complete stream follows.
     parent_of(&incremental[..20]).unwrap_err();
     parent_of(&[&incremental[..20], &incremental[..incremental.len() - 1]].concat()).unwrap_err();
+}
+
+#[test]
+fn last_complete_stream_expecting_parent_respects_the_prepared_parent() {
+    use std::io::Write;
+    let parent = uuid::Uuid::from_slice(PARENT).unwrap();
+    let other_parent = uuid::Uuid::from_slice(OTHER).unwrap();
+    let expected_stream = stream_of(&[SNAPSHOT, (3, &[(15, b"rootfs.ext4")])]);
+    let wrong_stream = stream_of(&[
+        (
+            SNAPSHOT_COMMAND,
+            &[(15, b"subvol"), (CLONE_UUID_ATTR, OTHER)],
+        ),
+        (3, &[(15, b"rootfs.ext4")]),
+    ]);
+    let cut = expected_stream.len() - 4;
+
+    // A complete stream naming a different parent is ignored when expecting
+    // `parent`, and accepted when expecting `other_parent`.
+    let mut wrong_only = tempfile::tempfile().unwrap();
+    wrong_only
+        .write_all(&[&expected_stream[..cut], &wrong_stream].concat())
+        .unwrap();
+    assert_eq!(
+        last_complete_stream_expecting_parent(&wrong_only, Some(parent), &|| false).unwrap(),
+        None
+    );
+    assert_eq!(
+        last_complete_stream_expecting_parent(&wrong_only, Some(other_parent), &|| false).unwrap(),
+        Some(cut as u64)
+    );
+
+    // When a matching stream follows a wrong-parent one, salvage selects it.
+    let mut mixed = tempfile::tempfile().unwrap();
+    mixed
+        .write_all(&[&expected_stream[..cut], &wrong_stream, &expected_stream].concat())
+        .unwrap();
+    assert_eq!(
+        last_complete_stream_expecting_parent(&mixed, Some(parent), &|| false).unwrap(),
+        Some((cut + wrong_stream.len()) as u64)
+    );
+}
+
+#[test]
+fn received_stream_parent_lookup_respects_stop_and_does_not_salvage_non_stream_errors() {
+    let parent = uuid::Uuid::from_slice(PARENT).unwrap();
+    let incremental = stream_of(&[SNAPSHOT, (3, &[(15, b"rootfs.ext4")])]);
+    let intact = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(intact.path(), &incremental).unwrap();
+    let file = std::fs::File::open(intact.path()).unwrap();
+
+    // A stopped lookup stops before reading even an intact first command, and
+    // propagates `Interrupted` without falling back to salvage.
+    let err = received_stream_parent_uuid(&file, &|| true).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    let err = incremental_parent_uuid_within(&file, &|| true).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+
+    // Returning `Some(offset)` on recovery when offset > 0.
+    let cut = 20;
+    let restarted = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        restarted.path(),
+        [&incremental[..cut], &incremental[..]].concat(),
+    )
+    .unwrap();
+    let restarted_file = std::fs::File::open(restarted.path()).unwrap();
+    assert_eq!(
+        received_stream_parent_and_offset(&restarted_file, &|| false).unwrap(),
+        (Some(parent), Some(cut as u64))
+    );
+    // Stopping during the salvaged stream's first-command read returns
+    // `Interrupted` rather than falling back to the initial stream error.
+    let err = received_stream_parent_and_offset(&restarted_file, &|| true).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
 
 #[test]
