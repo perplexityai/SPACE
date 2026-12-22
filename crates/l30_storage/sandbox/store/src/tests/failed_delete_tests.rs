@@ -236,7 +236,8 @@ async fn a_failed_delete_keeps_an_evacuations_restore_backoff() -> TestResult {
     Ok(())
 }
 
-/// A delete that got as far as unplacing the sandbox tore it down. Undoing it
+/// A delete that got as far as unplacing the sandbox tore it down, even if the
+/// sandbox was unplaced already and only `placement_changed_at` moved. Undoing it
 /// must not hand an unfinished evacuation back to the drain, which would
 /// restore the older backup the row still names.
 #[tokio::test(flavor = "current_thread")]
@@ -250,11 +251,12 @@ async fn a_delete_that_failed_after_teardown_leaves_no_evacuation_to_restore() -
     let pool = &db.pool;
     let node_id = NodeId::new();
     insert_ready_worker_node(pool, node_id).await?;
-    for keep_clock in [false, true] {
+    for (node, keep_clock) in [(Some(node_id), false), (Some(node_id), true), (None, false)] {
         let id = SandboxId::from_uuid(insert_sandbox(pool, None, "suspending").await?);
         sqlx::query(sql!(
             "UPDATE sandboxes
-                SET active_node_id = $2, placement = 'placed',
+                SET active_node_id = $2,
+                    placement = CASE WHEN $2 IS NULL THEN 'unplaced' ELSE 'placed' END,
                     evacuation_restore_target = 'started',
                     current_local_artifact_id = gen_random_uuid(),
                     current_local_artifact_kind = 'full',
@@ -262,7 +264,7 @@ async fn a_delete_that_failed_after_teardown_leaves_no_evacuation_to_restore() -
               WHERE id = $1"
         ))
         .bind(id)
-        .bind(node_id)
+        .bind(node)
         .execute(pool)
         .await?;
 

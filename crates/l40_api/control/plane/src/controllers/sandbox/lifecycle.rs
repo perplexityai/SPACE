@@ -383,7 +383,8 @@ async fn restore_lifecycle_after_failed_finalize_delete(
     let Some(previous) = previous else {
         return Ok(());
     };
-    // No mark: the teardown succeeded, so there is no suspend left to finish.
+    // No mark: teardown came first and may have removed the runtime, even if it
+    // reported an error, so the capture and marker may no longer hold.
     let restored = restore_after_failed_delete(db, sandbox_id, previous.lifecycle, None)
         .await
         // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose

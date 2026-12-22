@@ -245,10 +245,10 @@ pub async fn restore_lifecycle_from_deleting(
 ///   left `deleting` and been marked again since, so a capture older than that
 ///   isn't evidence.
 /// - the row's placement changed under the mark. A suspend that finishes moves
-///   the row out of `deleting` as it unplaces it, so this was a teardown. An
-///   unplaced `suspending` row with the marker reads as a finished suspend
-///   ([`crate::drain::redrive_stranded_suspending_query`]), and the drain would
-///   restore whatever older artifact the row still names.
+///   the row out of `deleting` as it unplaces it, so this may have been a
+///   teardown. An unplaced `suspending` row with the marker reads as a
+///   finished suspend ([`crate::drain::redrive_stranded_suspending_query`]),
+///   and the drain would restore whatever older artifact the row still names.
 pub async fn restore_after_failed_delete(
     db: &Db,
     sandbox_id: SandboxId,
@@ -266,7 +266,7 @@ pub async fn restore_after_failed_delete(
         .bind(sandbox_id)
         .fetch_optional((&mut tx).into_sqlx())
         .await?;
-    // Nothing is locked here, so the write below could reach a newer delete.
+    // With no row locked, the write below could reach a newer delete.
     let Some((marked_at, active_node_id, placement_changed_at)) = marked else {
         return Ok(false);
     };
