@@ -64,7 +64,9 @@ Configured in [`.bazelrc`](../../.bazelrc):
   into Kind Rust binaries and label OCI images with
   `space.pplx.net/kind-rust-build=test-hooks`.
 - No config: the default filters in `.bazelrc` leave out every Kind target, even
-  one named on the command line. `--config=kind*` clears them.
+  one named on the command line. `--config=kind`, `--config=kind-direct`, and
+  `--config=kind-test-hooks` clear both filters (while `--config=kind-release`
+  does not).
 - `--config=ci`: CI test filter (`test:ci`) that excludes
   host-privileged tags (`-kind-direct`, `-kind-smoke`, `-kind-firewall-rules`,
   `-privileged-btrfs`, `-gateway-traffic`, `-guest-kernel`, `-external`) while
