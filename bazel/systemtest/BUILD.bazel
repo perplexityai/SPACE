@@ -4,6 +4,7 @@
 
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_systemtest//systemtest:defs.bzl", "systemtest", "systemtest_plugin")
 load("//bazel:pytest.bzl", "space_py_test")
@@ -44,6 +45,26 @@ sh_binary(
         ":kind_tools",
         "//:kind_host_inputs",
     ],
+)
+
+py_library(
+    name = "releases",
+    srcs = ["releases.py"],
+    data = [
+        "//:kind_host_inputs",
+        "//:kind_packaged_charts",
+        "//bazel/system_tools:helm",
+    ],
+    imports = ["."],
+    deps = ["@pip//pyyaml"],
+)
+
+space_py_test(
+    name = "releases_test",
+    size = "small",
+    srcs = ["releases_test.py"],
+    system_tools = ["//bazel/system_tools:helm"],
+    deps = [":releases"],
 )
 
 # Everything a Kind test reads that is not a Bazel output. The tests run on the
