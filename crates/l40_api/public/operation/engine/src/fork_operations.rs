@@ -706,14 +706,18 @@ impl ForkSandboxPayloadV1 {
         self.federated_create.as_ref()
     }
 
-    /// Whose activation the fork target is: the forking client, or, for a
-    /// payload written before forks carried their client, an inheriting
-    /// activation, which a new sandbox resolves to no client at all.
+    /// Whose activation the fork target is: the forking ECW client, `Native`
+    /// for a Native `:fork` payload (`ecw_host_domain: None`), or, for a legacy
+    /// ECW payload written before forks carried their client, an inheriting
+    /// activation.
     pub fn activating_client(&self) -> pplx_space_substrate::ActivationClient {
-        self.client_id.clone().map_or(
-            pplx_space_substrate::ActivationClient::Inherit,
-            pplx_space_substrate::ActivationClient::Client,
-        )
+        match (&self.client_id, &self.ecw_host_domain) {
+            (Some(client_id), _) => {
+                pplx_space_substrate::ActivationClient::Client(client_id.clone())
+            }
+            (None, None) => pplx_space_substrate::ActivationClient::Native,
+            (None, Some(_)) => pplx_space_substrate::ActivationClient::Inherit,
+        }
     }
 
     fn set_federated_create(

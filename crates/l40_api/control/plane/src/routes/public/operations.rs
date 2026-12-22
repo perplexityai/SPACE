@@ -49,7 +49,11 @@ pub async fn get_operation(
     let Some(mut operation) = store.fetch_operation(org.id, operation_id).await? else {
         return Err(PublicApiError::not_found("operation not found"));
     };
-    crate::fork_operation_executor::normalize_legacy_native_fork_operation(&mut operation);
+    if crate::fork_operation_executor::has_legacy_failed_fork_child(&operation)
+        && store.fetch_fork_is_native(org.id, operation_id).await?
+    {
+        crate::fork_operation_executor::normalize_legacy_native_fork_operation(&mut operation);
+    }
 
     Ok(Json(operation))
 }

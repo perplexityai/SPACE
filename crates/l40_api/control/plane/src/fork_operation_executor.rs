@@ -1037,7 +1037,11 @@ impl ForkSandboxOperationExecutor {
                         self.store.db(),
                         &actor,
                         &request,
-                        SandboxApiMetricIdentity::ecw("fork"),
+                        if payload.ecw_host_domain().is_none() {
+                            SandboxApiMetricIdentity::native("fork")
+                        } else {
+                            SandboxApiMetricIdentity::ecw("fork")
+                        },
                         RestoreForkDiskAsNewContext {
                             activating_client: payload.activating_client(),
                             volume_encryption: config.volume_encryption,
@@ -1795,10 +1799,31 @@ fn public_error_code_for_fork_target_status(status_code: i32) -> PublicErrorCode
     }
 }
 
-/// Normalize a legacy batch-level `Succeeded` fork operation record that holds a
-/// failed child target outcome (written by an older `space-cluster-controller`
-/// during a mixed-version rollout or rollback) into a terminal Native `Failed`
-/// operation record.
+/// Returns true when `operation` is a `ForkSandbox` operation recorded as
+/// `Succeeded` whose batch result contains a `ForkTargetOutcome::Failed` entry.
+pub(crate) fn has_legacy_failed_fork_child(
+    operation: &pplx_space_public_api::PublicOperationRecord,
+) -> bool {
+    if operation.kind != pplx_space_public_api::OperationKind::ForkSandbox
+        || operation.state != OperationState::Succeeded
+    {
+        return false;
+    }
+    let Some(PublicOperationResult::Fork(fork_result)) = operation.result.as_ref() else {
+        return false;
+    };
+    fork_result.results.iter().any(|entry| {
+        matches!(
+            serde_json::from_value::<ForkTargetOutcome>(entry.clone()),
+            Ok(ForkTargetOutcome::Failed { .. })
+        )
+    })
+}
+
+/// Normalize a legacy batch-level `Succeeded` Native fork operation record that
+/// holds a failed child target outcome (written by an older
+/// `space-cluster-controller` during a mixed-version rollout or rollback) into
+/// a terminal Native `Failed` operation record.
 pub(crate) fn normalize_legacy_native_fork_operation(
     operation: &mut pplx_space_public_api::PublicOperationRecord,
 ) {

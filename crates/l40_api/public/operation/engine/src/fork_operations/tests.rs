@@ -997,8 +997,19 @@ fn a_fork_payload_carries_its_activating_client() -> TestResult {
         .ok_or("fork payload is missing its body")?
         .remove("client_id");
     assert_eq!(
-        decode_fork_payload(old)?.activating_client(),
+        decode_fork_payload(old.clone())?.activating_client(),
         ActivationClient::Inherit
+    );
+
+    let mut native = old;
+    native
+        .pointer_mut("/payload")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("fork payload is missing its body")?
+        .remove("ecw_host_domain");
+    assert_eq!(
+        decode_fork_payload(native)?.activating_client(),
+        ActivationClient::Native
     );
     Ok(())
 }
