@@ -204,6 +204,15 @@ resource "aws_iam_role_policy" "cluster_controller_eks_nodegroup_manage" {
   name   = "${local.name}-cluster-controller-eks-nodegroup-manage"
   role   = aws_iam_role.db_client_pod_identity["cluster-controller"].name
   policy = data.aws_iam_policy_document.cluster_controller_eks_nodegroup_manage.json
+
+  # Root-declared worker ASGs don't bring their node-group ARNs, so this
+  # list can be empty while the ASG policy's below isn't.
+  lifecycle {
+    precondition {
+      condition     = length(local.cluster_controller_worker_nodegroup_arns) > 0
+      error_message = "The cluster-controller worker node group scope is empty. Keep workers-1 (workers_1_retired = false) or set additional_worker_node_group_arns."
+    }
+  }
 }
 
 # No `count` gate: every supported environment has at least one worker
