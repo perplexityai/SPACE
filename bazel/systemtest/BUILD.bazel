@@ -32,6 +32,9 @@ _KIND_HOST_DATA = [
     # The workflows prepare the host the tests run on (KVM, sysctl limits, the
     # pre-created cluster), so a workflow change must not reuse a cached pass.
     "//:bazel_ci_config",
+    # The workflows source this to load the Bazel-built Kind node images
+    # before the tests run, so a change to it must select and rerun them.
+    "load-kind-nodes.sh",
     # The runner is selected by toolchain resolution, which `bazel query` (and
     # so bazel-diff) does not follow. Naming it keeps a runner change visible.
     "//bazel/systemtest/runner",
@@ -366,5 +369,6 @@ filegroup(
         "BUILD.bazel",
         "kind_host_salt.txt",
         "kind_kubernetes_smoke_test.sh",
+        "load-kind-nodes.sh",
     ],
 )

@@ -170,6 +170,9 @@ binaries list `_KIND_HOST_DATA` as `data`:
   a PR forces `bazel-diff` to re-run every Kind lane.
 - `//bazel/systemtest/runner` is named because `bazel query` does not follow
   toolchain resolution.
+- [`load-kind-nodes.sh`](./load-kind-nodes.sh), which the workflows `source`
+  to load the Bazel-built node images before a test starts, so a change to it
+  selects the Kind lanes (it is in `:kind_firewall_inputs` too) and reruns them.
 
 This makes `deps(//bazel/systemtest:<test>)` the single answer to "what does a
 Kind run depend on". The `bazel-diff` gate uses those dependencies for
