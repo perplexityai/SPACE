@@ -14,7 +14,12 @@
 ///
 /// # Linux
 ///
-/// True. A region with no allocated extent is a hole, mechanically.
+/// True. It holds on a file system that reports holes from its own extent map:
+/// there a region with no allocated extent is a hole, mechanically. Where the
+/// kernel's `generic_file_llseek` answers the seek (`fs/read_write.c`, Linux
+/// v6.18), `SEEK_DATA` returns the offset it is given and `SEEK_HOLE` the end of
+/// the file, so the *entire* range is reported as data. This function does not
+/// look at the file system: it returns true there too.
 ///
 /// # macOS / APFS
 ///

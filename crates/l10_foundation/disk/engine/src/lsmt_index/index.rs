@@ -2,12 +2,13 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/index.rs L526-714 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source in four ways. `SegmentMapping::check_physical_range` is not in
+// Differs from the ported source in six ways. `SegmentMapping::check_physical_range` is not in
 // it, and `ReadOnlyIndex::new` and `MutableIndex::insert` refuse a mapping that fails it.
 // `ReadOnlyIndex::new` also refuses a list of mappings that `lookup` cannot search, and
 // `MutableIndex::insert` a mapping that ends past `u64::MAX`. Both refuse a data mapping whose
 // physical offset is `NO_PHYSICAL_OFFSET`, as `DiskSegmentMapping::to_memory` does. Each `lookup`
-// takes the end of its query as a saturating sum.
+// takes the end of its query as a saturating sum. `ReadOnlyIndex::merge` refuses more than 256
+// indexes, and `ComboIndex::new` a count of layers that takes a tag of the upper index past 255.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;

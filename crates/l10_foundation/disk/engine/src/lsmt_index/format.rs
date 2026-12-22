@@ -1,8 +1,10 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/format.rs L1-252 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-// Differs from the ported source by one check: `DiskSegmentMapping::to_memory` refuses a
+// Differs from the ported source in two functions. `DiskSegmentMapping::to_memory` refuses a
 // data record whose physical offset is `NO_PHYSICAL_OFFSET` or whose physical range reaches it.
+// `DiskSegmentMapping::from_memory` refuses a data mapping that `to_memory` refuses, and a
+// value that does not fit its field of the record.
 
 use crate::lsmt_index::index::{IndexError, SegmentMapping};
 use std::fmt;
