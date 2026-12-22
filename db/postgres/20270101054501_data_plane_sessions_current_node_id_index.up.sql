@@ -1,0 +1,35 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Non-partial B-tree index on `data_plane_sessions.current_node_id` backing the
+-- `data_plane_sessions_current_node_id_fkey` (`ON DELETE SET NULL`) foreign key.
+-- Without this index, deleting rows from `nodes` (including `tombstone_retention`
+-- batch prunes of up to 1,000 direct node tombstones and drained/orphaned node
+-- reaps) forces a full sequential scan of `data_plane_sessions` per deleted node
+-- and hits `app_statement_timeout` (10s, SQLSTATE 57014).
+--
+-- Non-partial by design: the migration guard forbids partial indexes (see
+-- db/README.md). B-tree deduplication stores NULL entries compactly as posting
+-- lists. `current_node_id` is only written by `repoint_session_route`, which
+-- already writes `updated_at` (non-HOT since `20261221143953`).
+--
+-- CONCURRENTLY avoids blocking concurrent session writes during the index
+-- build. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, first make sure that no run of the migrator is going (no
+-- migration Job is active), then look for this version in `_sqlx_migrations`
+-- (see db/README.md): `SELECT version FROM _sqlx_migrations WHERE version =
+-- 20270101054501;`. When the row is there, the migration is applied and these
+-- steps end here: do not drop the index. When there is no row, read the
+-- migrator's report of INVALID indexes (see db/README.md). While it shows
+-- `in_progress` true for this index, a build may still be running: do not drop
+-- the index, wait for it to end, then check again. Then run this migration's
+-- down statement by hand (`DROP INDEX CONCURRENTLY IF EXISTS
+-- public.idx_data_plane_sessions_current_node_id;`), whether the index is
+-- INVALID or valid, and rerun `space-db-migrator control-plane up`. Don't run
+-- `space-db-migrator control-plane down` after a failed up: this migration has
+-- no history row, so `down` would roll back the previous recorded migration.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_data_plane_sessions_current_node_id
+    ON public.data_plane_sessions USING btree (current_node_id);
