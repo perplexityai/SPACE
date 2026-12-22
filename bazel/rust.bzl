@@ -723,8 +723,9 @@ def _nonroot_test(name, binary, kwargs, companion, services = None, data = None,
         "data": inputs + list(data or []),
         "env": _prefix_manifest_dir(_unprivileged_env(env or kwargs.get("env"))),
         "exec_properties": props,
-        # The companion runs the same cases, so it needs the same reruns.
-        "flaky": kwargs.get("flaky", False),
+        # Set per package with nonroot_flaky: the companion skips the
+        # privileged cases, so a rerun for the root half may not apply here.
+        "flaky": companion.flaky,
         "tags": ["unprivileged-rust"],
         "timeout": kwargs.get("timeout") or _DEFAULT_TEST_TIMEOUT,
         "visibility": kwargs.get("visibility"),
@@ -1029,7 +1030,7 @@ def space_rust_path_test(name, test, path_tools, args, env = None, **kwargs):
         **kwargs
     )
 
-def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), doc_test_flags = [], variant_doc_test_visibility = {}, doc_test_deps = None, doc_test_extra_deps = None, test_hooks_binary = None, privileged_filters = (), path_tools = (), **kwargs):
+def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = False, nonroot_path_tools = (), nonroot_flaky = False, doc_test_flags = [], variant_doc_test_visibility = {}, doc_test_deps = None, doc_test_extra_deps = None, test_hooks_binary = None, privileged_filters = (), path_tools = (), **kwargs):
     """Declares a Rust test target, wrapping service-backed and Firecracker RBE tests.
 
     Args:
@@ -1039,6 +1040,9 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
       nonroot_install_root: Prepare an empty root-owned /space in disposable
         OCI isolation, then drop privileges before running the companion.
       nonroot_path_tools: Tool labels to add to the companion's PATH in order.
+      nonroot_flaky: Rerun the unprivileged companion once in CI. Set it only
+        when a case that fails intermittently runs in the companion; `flaky`
+        covers the root half and is not inherited.
       doc_test_flags: Extra rustdoc flags for the package doctest generated
         by unit_test.
       variant_doc_test_visibility: Map from isolated feature variant suffix
@@ -1106,6 +1110,7 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         return
     companion = struct(
         firecracker = nonroot_firecracker,
+        flaky = nonroot_flaky,
         install_root = nonroot_install_root,
         path_tools = nonroot_path_tools,
     )

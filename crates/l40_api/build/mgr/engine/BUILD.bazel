@@ -293,6 +293,8 @@ space_rust_test(
     # A scratch-output case failed to execute a script it had just written;
     # the cause was not confirmed.
     flaky = True,
+    # The intermittent case is unprivileged, so the companion runs it too.
+    nonroot_flaky = True,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
         "CARGO_PKG_VERSION": "0.8.2",

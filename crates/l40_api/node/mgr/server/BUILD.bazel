@@ -579,6 +579,8 @@ space_rust_test(
     },
     # Fails intermittently: rootfs_dmcrypt::fork::tests::encrypted_disk_copy_is_independent_sparse_and_replay_safe
     # Fails intermittently: service::artifact_fs::tests::btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup
+    # Both cases are in the privileged group, so the companion never runs
+    # them and gets no rerun.
     flaky = True,
     # Snapshot lookup requires the empty installation root. The ordinary
     # ext4 growth case operates on a regular file without a loop device.

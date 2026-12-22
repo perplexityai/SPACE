@@ -72,6 +72,8 @@ space_rust_test(
     flaky = True,
     # Guest process spawning needs kernel interfaces unavailable in OCI.
     nonroot_firecracker = True,
+    # The intermittent case fails the same way in the companion.
+    nonroot_flaky = True,
     rustc_env = {
         "CARGO_BIN_EXE_spaced-host": "$(rootpath :spaced-host)",
     },
