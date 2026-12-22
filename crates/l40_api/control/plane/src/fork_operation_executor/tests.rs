@@ -811,6 +811,7 @@ mod cold_copy_tests {
     #[test]
     fn cleanup_failure_does_not_overturn_a_successful_fork() {
         let result = successful_fork_result_after_retirement(
+            false,
             vec![ForkTargetOutcome::Failed {
                 code: 500,
                 message: "restore failed".to_string(),
@@ -1186,4 +1187,39 @@ fn replacement_network_policy_freezes_full_egress_profile_selection_for_mixed_ve
     );
     assert_eq!(replaced_policy, Some(replacement_policy));
     assert_eq!(replaced_added, full_selection);
+}
+
+#[test]
+fn native_single_child_failure_terminates_operation_as_failed_while_ecw_preserves_batch_result() {
+    let failed_results = vec![sandbox_error(
+        504,
+        "fork target restore reached its deadline",
+    )];
+
+    let native = successful_fork_result_after_retirement(true, failed_results.clone(), Ok(()))
+        .expect("native failure result");
+    assert_eq!(native.state, OperationState::Failed);
+    assert_eq!(
+        native.terminal_error_code,
+        Some(PublicErrorCode::ServiceUnavailable)
+    );
+    assert!(native.result_json.is_none());
+
+    let internal_native = successful_fork_result_after_retirement(
+        true,
+        vec![sandbox_error(500, "internal database detail")],
+        Ok(()),
+    )
+    .expect("native internal failure result");
+    assert_eq!(internal_native.state, OperationState::Failed);
+    assert_eq!(
+        internal_native.terminal_error_code,
+        Some(PublicErrorCode::Internal)
+    );
+    assert_eq!(internal_native.progress_message, "sandbox fork failed");
+
+    let ecw = successful_fork_result_after_retirement(false, failed_results, Ok(()))
+        .expect("ecw batch result");
+    assert_eq!(ecw.state, OperationState::Succeeded);
+    assert!(ecw.result_json.is_some());
 }

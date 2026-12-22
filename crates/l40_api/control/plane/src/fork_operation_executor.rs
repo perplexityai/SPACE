@@ -897,7 +897,11 @@ impl ForkSandboxOperationExecutor {
                 payload.restore_snapshot_id(),
                 &results,
             );
-            return successful_fork_result_after_retirement(results, retirement);
+            return successful_fork_result_after_retirement(
+                payload.ecw_host_domain().is_none(),
+                results,
+                retirement,
+            );
         }
         let (snapshot_id, artifact) = if let Some((source_snapshot_id, source_location_id)) =
             payload.borrowed_source_artifact()
@@ -1141,7 +1145,11 @@ impl ForkSandboxOperationExecutor {
             .await?;
         let retirement = self.retire_successful_copied_artifact(payload).await;
         let outcome = fork_outcome(&results);
-        let result = successful_fork_result_after_retirement(results, retirement)?;
+        let result = successful_fork_result_after_retirement(
+            payload.ecw_host_domain().is_none(),
+            results,
+            retirement,
+        )?;
         emit_terminal_fork_observability(
             payload.source_sandbox_id(),
             operation.id,
@@ -1748,6 +1756,7 @@ fn emit_terminal_fork_observability(
 }
 
 fn successful_fork_result_after_retirement(
+    is_native: bool,
     results: Vec<ForkTargetOutcome>,
     retirement: Result<(), ForkExecutionError>,
 ) -> Result<PublicOperationExecutionResult, ForkExecutionError> {
@@ -1757,7 +1766,33 @@ fn successful_fork_result_after_retirement(
             "copied fork artifact retirement failed; orphan reconciliation is required"
         );
     }
+    if is_native
+        && let Some(ForkTargetOutcome::Failed { code, message }) = results
+            .iter()
+            .find(|result| matches!(result, ForkTargetOutcome::Failed { .. }))
+    {
+        let public_code = public_error_code_for_fork_target_status(*code);
+        let public_message = if matches!(public_code, PublicErrorCode::Internal) {
+            "sandbox fork failed".to_string()
+        } else {
+            message.clone()
+        };
+        return Ok(failed(public_code, public_message));
+    }
     successful_fork_result(results)
+}
+
+fn public_error_code_for_fork_target_status(status_code: i32) -> PublicErrorCode {
+    match status_code {
+        400 => PublicErrorCode::InvalidRequest,
+        401 => PublicErrorCode::Unauthorized,
+        403 => PublicErrorCode::Forbidden,
+        404 => PublicErrorCode::NotFound,
+        409 => PublicErrorCode::Conflict,
+        412 => PublicErrorCode::FailedPrecondition,
+        503 | 504 => PublicErrorCode::ServiceUnavailable,
+        _ => PublicErrorCode::Internal,
+    }
 }
 
 #[cfg(test)]

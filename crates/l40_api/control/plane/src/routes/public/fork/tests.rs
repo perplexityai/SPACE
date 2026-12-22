@@ -346,3 +346,62 @@ async fn native_fork_accepts_empty_body_and_validates_inputs() -> TestDbResult<(
 
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_fork_replay_and_conflict_survive_source_deletion() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let source_id = seed_sandbox(&db.pool, suspending_policy()).await?;
+    let app = app(&db.pool).await?;
+
+    let initial_body = json!({ "idle_timeout": "10m" });
+    let (status, admitted) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-survives-delete"),
+        Some(initial_body.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{admitted}");
+
+    // Delete the source sandbox row before the caller retries.
+    sqlx::query("DELETE FROM sandboxes WHERE id = $1")
+        .bind(source_id.as_uuid())
+        .execute(&db.pool)
+        .await?;
+
+    // Exact retry with the same Idempotency-Key still returns 202 with the
+    // recorded operation and child sandbox ID.
+    let (status, replay) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-survives-delete"),
+        Some(initial_body),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["operation_id"], admitted["operation_id"]);
+    assert_eq!(replay["sandbox_id"], admitted["sandbox_id"]);
+
+    // Same Idempotency-Key with a different body still returns 409 conflict.
+    let (status, conflict) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-survives-delete"),
+        Some(json!({ "idle_timeout": "15m" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "idempotency_conflict");
+
+    // A brand-new Idempotency-Key against the deleted source still returns 404.
+    let (status, not_found) = post_fork(
+        &app,
+        source_id,
+        Some("native-fork-new-key-after-delete"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{not_found}");
+
+    Ok(())
+}

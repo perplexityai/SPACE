@@ -6,8 +6,9 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
+use pplx_space_postgres_pool::Db;
 use pplx_space_public_api::{
-    ForkSandboxRequest, OperationId, PublicSandboxId, SandboxOperationResponse,
+    ForkSandboxRequest, OperationId, PublicSandboxId, RequestFingerprint, SandboxOperationResponse,
 };
 use pplx_space_sandbox_model::SandboxId;
 
@@ -20,14 +21,62 @@ use crate::{
     controllers::sandbox::lifecycle::user_admission::{UserLifecycleRequest, admit_user_lifecycle},
     fork_operations::{
         AdmitForkOperationError, AdmitNativeForkOperation, ForkAvailabilityConfig, ForkRequest,
-        admit_locked_native_fork_operation, begin_native_fork_operation_admission,
+        NATIVE_FORK_PATH_TEMPLATE, admit_locked_native_fork_operation,
+        begin_native_fork_operation_admission,
     },
     middleware::auth::AuthFederatedOwner,
     public_operations::{
-        CreatePublicOperationResult, ObservePublicOperationIdempotency, PublicOperationStore,
+        ApiProduct, CreatePublicOperationIdempotency, CreatePublicOperationResult,
+        HttpOperationMethod, ObservePublicOperationIdempotency, PublicOperationStore,
     },
     routes::AppState,
 };
+
+pub(super) async fn fork_replay_in_owner_scope(
+    db: &Db,
+    org_id: OrgId,
+    subject_id: Option<UserId>,
+    headers: &HeaderMap,
+) -> Result<bool, PublicApiError> {
+    if !headers.contains_key("idempotency-key") {
+        return Ok(false);
+    }
+    let key = crate::routes::mirror::idempotency_key(headers)?;
+    let store = PublicOperationStore::new(db.clone());
+    // Probe with a sentinel fingerprint so any existing Native `:fork` record
+    // bound to this key yields its operation ID (whether exact match or
+    // conflict). Only operations belonging to the caller's owner scope pass
+    // through; `fork_sandbox` then checks the exact request fingerprint under
+    // the admission lock (returning 202 on match or 409 on mismatch).
+    let probe = RequestFingerprint::parse("0".repeat(64)).map_err(|_| PublicApiError::internal())?;
+    let observation = store
+        .observe_operation_idempotency(
+            org_id,
+            ApiProduct::Native,
+            &CreatePublicOperationIdempotency {
+                method: HttpOperationMethod::Post,
+                path_template: NATIVE_FORK_PATH_TEMPLATE,
+                key: &key,
+                request_fingerprint: &probe,
+            },
+        )
+        .await?;
+    let operation_id = match observation {
+        ObservePublicOperationIdempotency::Existing(operation_id)
+        | ObservePublicOperationIdempotency::Conflict {
+            operation_id: Some(operation_id),
+            ..
+        } => operation_id,
+        ObservePublicOperationIdempotency::Missing
+        | ObservePublicOperationIdempotency::Conflict {
+            operation_id: None,
+            ..
+        } => return Ok(false),
+    };
+    Ok(store
+        .operation_in_owner_scope(org_id, subject_id, operation_id)
+        .await?)
+}
 
 #[expect(
     clippy::too_many_arguments,
