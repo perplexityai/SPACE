@@ -18,10 +18,12 @@
 //! subtrees by their parent's pointer generation without reading them, and
 //! applies the file's key range only to the leaves it reaches. One call ends
 //! when its 64 KiB buffer fills or at the first such leaf past the file's
-//! keys, so it can cross newer blocks of unrelated files in the same
-//! subvolume on the way. Its work is bounded by the subvolume's tree blocks
-//! written since the cutoff, not by its older metadata or the file's
-//! inherited items; with a zero cutoff it is the file's own leaves plus one.
+//! keys. Beyond the file's own newer leaves it reads at most that one leaf and
+//! the newer interior nodes on the way, which can cover unrelated files in the
+//! same subvolume when their remaining children are all older. Its work is
+//! therefore bounded by the subvolume's tree blocks written since the cutoff,
+//! not by its older metadata or the file's inherited items; with a zero cutoff
+//! it is the file's own leaves and their interior path, plus one leaf.
 //! A reflink can still place old items in newer blocks, which the search
 //! then reads and filters by item generation.
 //!

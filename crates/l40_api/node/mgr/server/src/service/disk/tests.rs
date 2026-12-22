@@ -81,6 +81,10 @@ fn extent_usage_counts_each_inode_once_and_never_follows_symlinks() {
         )
         .is_err()
     );
+    let subvolumes = tempfile::tempdir_in(&root).unwrap();
+    detects_an_exchanged_root(subvolumes.path(), |path| {
+        pplx_space_btrfs::create_subvolume(path).unwrap()
+    });
     let gone = path.join("gone").to_string_lossy().into_owned();
     assert!(
         btrfs_extent_usage(
@@ -98,9 +102,17 @@ fn extent_usage_counts_each_inode_once_and_never_follows_symlinks() {
 fn a_measured_root_exchanged_during_the_walk_is_an_error_not_missing() {
     let temporary = tempfile::tempdir().unwrap();
     let base = temporary.path().canonicalize().unwrap();
+    detects_an_exchanged_root(&base, |path| std::fs::create_dir(path).unwrap());
+}
+
+/// Measures `base/instance`, then exchanges it with `base/clone` as
+/// commit_exchange does, then removes it. Subvolume roots share an inode
+/// number, so on btrfs only the device number tells them apart.
+#[cfg(target_os = "linux")]
+fn detects_an_exchanged_root(base: &Path, create: impl Fn(&Path)) {
     let (instance, clone) = (base.join("instance"), base.join("clone"));
-    std::fs::create_dir(&instance).unwrap();
-    std::fs::create_dir(&clone).unwrap();
+    create(&instance);
+    create(&clone);
     let root = super::super::trusted_paths::open_directory(&instance).unwrap();
     let path = instance.to_str().unwrap();
     let usage = || BtrfsDiskUsage {
@@ -113,7 +125,6 @@ fn a_measured_root_exchanged_during_the_walk_is_an_error_not_missing() {
             .unwrap()
             .is_some()
     );
-    // As commit_exchange swaps `instance/` with its clone.
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         &instance,
@@ -129,4 +140,27 @@ fn a_measured_root_exchanged_during_the_walk_is_an_error_not_missing() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn an_inode_whose_link_count_drops_during_the_walk_counts_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let (file, link) = (directory.path().join("file"), directory.path().join("link"));
+    std::fs::write(&file, vec![1; 8192]).unwrap();
+    std::fs::hard_link(&file, &link).unwrap();
+    let mut usage = BtrfsDiskUsage {
+        written_bytes: None,
+        allocated_bytes: 0,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let opened = std::fs::File::open(&file).unwrap();
+    measure_inode(&opened, None, deadline, 0, &mut usage, &mut seen).unwrap();
+    let once = usage.allocated_bytes;
+    assert!(once > 0);
+    // The walk reaches the other name after one link went away (nlink 1).
+    std::fs::remove_file(&file).unwrap();
+    let opened = std::fs::File::open(&link).unwrap();
+    measure_inode(&opened, None, deadline, 0, &mut usage, &mut seen).unwrap();
+    assert_eq!(usage.allocated_bytes, once);
 }

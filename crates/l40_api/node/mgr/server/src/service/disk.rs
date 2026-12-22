@@ -161,9 +161,13 @@ fn finish_measurement(
 ) -> Result<Option<BtrfsDiskUsage>, String> {
     let still_measured = super::trusted_paths::open_directory(Path::new(path))
         .map_err(super::trusted_paths::io_error)
+        // Stat `root` after the reopen: deleting a subvolume frees and zeroes
+        // its device number even while it is open, so a reused number cannot
+        // match, and a zero (deleted) root matches nothing.
         .and_then(|current| Ok((current.metadata()?, root.metadata()?)))
-        // The open `root` keeps its subvolume's device number from reuse.
-        .map(|(current, root)| (current.dev(), current.ino()) == (root.dev(), root.ino()));
+        .map(|(current, root)| {
+            root.dev() != 0 && (current.dev(), current.ino()) == (root.dev(), root.ino())
+        });
     match (measured, still_measured) {
         (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         (_, Ok(false)) => Err(format!(
@@ -189,9 +193,10 @@ fn measure_inode(
     let metadata = file.metadata()?;
     if metadata.is_file() {
         // Count each inode once, whatever its link count when visited, since
-        // links can come and go during the walk. btrfs gives each subvolume
-        // its own device number, so (dev, ino) is unique. One entry per file
-        // node-manager placed here, visited within the walk's deadline.
+        // links can come and go during the walk. btrfs gives each live
+        // subvolume its own device number, so (dev, ino) is unique among
+        // them. One entry per file node-manager placed here, visited within
+        // the walk's deadline.
         if !seen.insert((metadata.dev(), metadata.ino())) {
             return Ok(());
         }
