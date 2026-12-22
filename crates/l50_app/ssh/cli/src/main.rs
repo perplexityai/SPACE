@@ -1,3 +1,4 @@
+mod client;
 mod proxy;
 
 use pplx_space_sbx_mgr_client::proto::{GetEnvRequest, StateRequest};
@@ -19,15 +20,22 @@ const GUEST_IP: std::net::Ipv4Addr = pplx_space_net_common::guest_link::GUEST;
     name = "space-ssh",
     about = "SSH into a running sandbox",
     version,
-    disable_version_flag = true
+    disable_version_flag = true,
+    // `space-ssh <id> setup` still runs `setup` in that sandbox.
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    client: Option<client::ClientCommand>,
+
     /// Print version.
     #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
     _version: (),
 
     /// Sandbox ID (`sbx_...` in --proxy mode, or UUID prefix / short random label)
-    id: String,
+    #[arg(required = true)]
+    id: Option<String>,
 
     /// SSH user (Linux: user; Windows: Administrator; otherwise SSH configuration)
     #[arg(long)]
@@ -53,7 +61,19 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    if let Some(command) = cli.client.take() {
+        // No `init_logging`, for the reason given for `--proxy` below.
+        pplx_space_rustls_provider::install_default_rustls_crypto_provider();
+        if let Err(error) = client::run(command).await {
+            eprintln!("space-ssh: {error}");
+            exit(1);
+        }
+        // As for `--proxy`: a pending read of stdin must not keep this alive.
+        exit(0);
+    }
+    let id = cli.id.clone().unwrap_or_default();
 
     if cli.proxy {
         // Install the workspace rustls crypto provider so `wss://` works even
@@ -70,7 +90,12 @@ async fn main() {
             eprintln!("ERROR: --api-url or SPACE_API_URL is required in --proxy mode");
             exit(1);
         };
-        if let Err(err) = proxy::run_proxy(api_url, cli.id.trim()).await {
+        let api_key = std::env::var("SPACE_API_KEY").unwrap_or_default();
+        if api_key.trim().is_empty() {
+            eprintln!("ERROR: SPACE_API_KEY environment variable is required for --proxy");
+            exit(1);
+        }
+        if let Err(err) = proxy::run_proxy(api_url, id.trim(), &api_key).await {
             eprintln!("ERROR: {err}");
             exit(1);
         }
@@ -87,10 +112,10 @@ async fn main() {
         "cannot connect to sbx-manager (is space-sbx-manager running?)",
     );
 
-    let selector: SandboxSelector = match cli.id.parse() {
+    let selector: SandboxSelector = match id.parse() {
         Ok(sel) => sel,
         Err(err) => {
-            eprintln!("ERROR: invalid sandbox selector '{}': {err}", cli.id);
+            eprintln!("ERROR: invalid sandbox selector '{id}': {err}");
             exit(1);
         }
     };
@@ -117,14 +142,14 @@ async fn main() {
     }) {
         Some(OneOrMany::One(sandbox)) => sandbox,
         Some(OneOrMany::Many(matches)) => {
-            eprintln!("Ambiguous sandbox id '{}', matches:", cli.id);
+            eprintln!("Ambiguous sandbox id '{id}', matches:");
             for sandbox in &matches {
                 eprintln!("  {}", sandbox_label(&sandbox.sandbox_id));
             }
             exit(1);
         }
         None => {
-            pplx_space_common_cli::exit_message(format!("No sandbox matching '{}'", cli.id));
+            pplx_space_common_cli::exit_message(format!("No sandbox matching '{id}'"));
         }
     };
     let sandbox = client

@@ -181,12 +181,12 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
     # :lib leaves out the test-support feature that Gazelle lists for the
     # package's tests; :lib_test_hooks keeps it.
     strip_test_support = True,
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -521,7 +521,7 @@ space_rust_test(
         "CARGO_MANIFEST_DIR": "crates/l40_api/api",
     },
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     shard_count = 4,
@@ -529,7 +529,7 @@ space_rust_test(
         "service-postgres",
         "service-redis",
     ],
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",
@@ -836,9 +836,9 @@ space_rust_binary(
     crate_root = "examples/stable_openapi.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [":lib"],
 )

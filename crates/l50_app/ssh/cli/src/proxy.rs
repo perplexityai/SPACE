@@ -1,7 +1,7 @@
 //! Secret-free `ProxyCommand` WebSocket SSH byte relay.
 //!
-//! Reads the SPACE API key exclusively from `SPACE_API_KEY` (never from argv
-//! or `~/.ssh/config`), connects to `GET /v1/sandboxes/{sandbox_id}/ssh/relay`
+//! The SPACE API key comes from `SPACE_API_KEY` or the saved login, never from
+//! argv or `~/.ssh/config`. Connects to `GET /v1/sandboxes/{sandbox_id}/ssh/relay`
 //! over WebSocket and bridges stdin/stdout. OpenSSH verifies the host key against
 //! the one in the certificate response, through `known_hosts`.
 
@@ -11,10 +11,10 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::{self, Message};
 
 /// The relay URI for `api_url`. The URI is parsed once and the connection is
 /// made to that parsed value, so the host that passed the plaintext check is
@@ -60,6 +60,27 @@ fn build_relay_ws_uri(api_url: &str, sandbox_id: &str) -> Result<Uri, String> {
         .map_err(|error| format!("invalid relay URL: {error}"))
 }
 
+/// Whether the API key may be sent to `api_url`.
+pub fn check_api_url(api_url: &str) -> Result<(), String> {
+    build_relay_ws_uri(api_url, "sbx").map(drop)
+}
+
+/// The API says in the body why it refused, for example a suspended sandbox.
+fn relay_refusal(error: &tungstenite::Error) -> String {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        message: String,
+    }
+    if let tungstenite::Error::Http(response) = error
+        && let Some(body) = response.body()
+        && let Ok(refusal) = serde_json::from_slice::<Refusal>(body)
+    {
+        // It can quote the guest, so escape it for the terminal.
+        return format!("the API refused: {:?}", refusal.message);
+    }
+    format!("failed to connect SSH relay WebSocket: {error}")
+}
+
 /// How often the proxy checks that the `ssh` it serves still runs.
 const SSH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -77,35 +98,30 @@ fn reader_is_gone(output: BorrowedFd<'_>) -> bool {
 /// Relay until either side ends. An `ssh` that was killed cannot stop this
 /// process, and its closed pipe goes unseen while the API has not answered yet
 /// or the sandbox is not taking input, so the pipe is watched separately.
-pub async fn run_proxy(api_url: &str, sandbox_id: &str) -> Result<(), String> {
+pub async fn run_proxy(api_url: &str, sandbox_id: &str, api_key: &str) -> Result<(), String> {
     let ssh_exited = async {
         while !reader_is_gone(std::io::stdout().as_fd()) {
             tokio::time::sleep(SSH_CHECK_INTERVAL).await;
         }
     };
     tokio::select! {
-        result = relay(api_url, sandbox_id) => result,
+        result = relay(api_url, sandbox_id, api_key) => result,
         () = ssh_exited => Ok(()),
     }
 }
 
-async fn relay(api_url: &str, sandbox_id: &str) -> Result<(), String> {
+async fn relay(api_url: &str, sandbox_id: &str, api_key: &str) -> Result<(), String> {
     let ws_uri = build_relay_ws_uri(api_url, sandbox_id)?;
-    let api_key = std::env::var("SPACE_API_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| "SPACE_API_KEY environment variable is required for --proxy".to_string())?;
-
     let mut request = ws_uri
         .into_client_request()
         .map_err(|e| format!("invalid relay WebSocket URL: {e}"))?;
     let auth_header = HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))
-        .map_err(|e| format!("invalid SPACE_API_KEY header value: {e}"))?;
+        .map_err(|_| "the API key has characters a header cannot hold".to_string())?;
     request.headers_mut().insert(AUTHORIZATION, auth_header);
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(request)
         .await
-        .map_err(|e| format!("failed to connect SSH relay WebSocket: {e}"))?;
+        .map_err(|e| relay_refusal(&e))?;
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let mut stdin = tokio::io::stdin();

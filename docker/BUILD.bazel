@@ -517,7 +517,7 @@ guest_update_catalog_dir(
     required_since = "//ci:guest-update-required-since",
     spaced = "//bazel/guest:spaced",
     spaced_svc = "//bazel/guest:spaced-svc",
-    version = "0.8.2",
+    version = "0.8.3",
 )
 
 pkg_tar(

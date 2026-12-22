@@ -13,9 +13,9 @@ space_rust_binary(
     crate_root = "src/main.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/cli:lib",
@@ -47,9 +47,9 @@ space_rust_test(
     crate_root = "src/main.rs",
     edition = "2024",
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/common/cli:lib",
@@ -81,9 +81,9 @@ space_rust_test(
     edition = "2024",
     rustc_env = {
         "CARGO_BIN_EXE_space-buildmgr": "$(rootpath :space-buildmgr)",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l40_api/build/mgr/client:lib",

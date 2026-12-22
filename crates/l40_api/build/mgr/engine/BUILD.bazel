@@ -90,9 +90,9 @@ space_rust_library(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",
@@ -297,14 +297,14 @@ space_rust_test(
     nonroot_flaky = True,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
     tags = [
         "no-remote-exec",
         "privileged-btrfs",
         "service-postgres",
     ],
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/content/digest:lib",
@@ -474,13 +474,13 @@ space_rust_test(
     },
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
     tags = [
         "privileged-rbe",
         "service-postgres",
     ],
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [":lib"],
 )
@@ -564,9 +564,9 @@ space_rust_binary(
     edition = "2024",
     rustc_env = {
         "CARGO_MANIFEST_DIR": "crates/l40_api/build/mgr/engine",
-        "CARGO_PKG_VERSION": "0.8.2",
+        "CARGO_PKG_VERSION": "0.8.3",
     },
-    version = "0.8.2",
+    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/template/runtime:lib",
