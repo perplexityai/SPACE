@@ -90,36 +90,34 @@ pub enum MountAccess {
     Write,
 }
 
-/// Reads only a JSON string. The derived reader of an enum also reads an
-/// object whose one member has the name of a variant.
+/// Reads only the JSON strings `"read"` and `"write"`, and refuses every other
+/// string with one fixed text. The derived reader of an enum puts such a
+/// string into its refusal, and it also reads an object whose one member has
+/// the name of a variant.
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for MountAccess {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Name {
-            Read,
-            Write,
-        }
-
         struct Text;
 
         impl serde::de::Visitor<'_> for Text {
-            type Value = Name;
+            type Value = MountAccess;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a mount access string")
             }
 
-            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Name, E> {
-                serde::Deserialize::deserialize(serde::de::value::StrDeserializer::new(text))
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<MountAccess, E> {
+                match text {
+                    "read" => Ok(MountAccess::Read),
+                    "write" => Ok(MountAccess::Write),
+                    _ => Err(E::custom(
+                        "unknown mount access, expected `read` or `write`",
+                    )),
+                }
             }
         }
 
-        Ok(match deserializer.deserialize_str(Text)? {
-            Name::Read => Self::Read,
-            Name::Write => Self::Write,
-        })
+        deserializer.deserialize_str(Text)
     }
 }
 
