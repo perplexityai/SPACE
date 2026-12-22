@@ -1,0 +1,22 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Non-partial B-tree index on `data_plane_sessions.sandbox_id` backing the
+-- `data_plane_sessions_sandbox_id_fkey` (`ON DELETE CASCADE`) foreign key.
+-- Existing composite indexes lead with `org_id`, so deleting rows from
+-- `sandboxes` (tombstone retention and foreground deletes) forces PostgreSQL's
+-- RI trigger to scan all leaf pages of `data_plane_sessions_org_sandbox_idx`
+-- per deleted sandbox. `sandbox_id` is immutable after INSERT, so existing HOT
+-- updates on `data_plane_sessions` are unaffected.
+--
+-- Non-partial by design: the migration guard forbids partial indexes (see
+-- db/README.md).
+--
+-- CONCURRENTLY avoids blocking concurrent session writes during the index
+-- build; IF NOT EXISTS is omitted so an aborted build leaving an INVALID index
+-- is not silently recorded as applied. If a concurrent build fails, quiesce
+-- space-db-migrator, confirm no session is still building on
+-- public.data_plane_sessions, run this migration's down statement by hand, and
+-- rerun `space-db-migrator control-plane up`.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_data_plane_sessions_sandbox_id
+    ON public.data_plane_sessions USING btree (sandbox_id);
