@@ -190,18 +190,29 @@ where
 
 /// The inherited policy a donor is checked against before its claim. A donor
 /// whose gateway is running is hydrated with that policy right after the
-/// claim, so while it can't be resolved the adoption waits for a retry. Any
-/// other donor takes its policy when its gateway starts.
+/// claim, so while it can't be resolved the adoption waits for a retry, with
+/// the failure's metadata kept. A default that doesn't match its own
+/// reference is answered as that mismatch. Any other donor takes its policy
+/// when its gateway starts.
 pub(super) fn inherited_policy_to_check(
     resolved: Result<super::network_policy::EffectiveNetworkPolicy, Status>,
     live_gateway: bool,
 ) -> Result<Option<pplx_space_net_common::NetworkPolicy>, Status> {
     match resolved {
         Ok(resolved) => Ok(Some(resolved.policy)),
-        Err(status) if live_gateway => Err(Status::unavailable(format!(
-            "the pool donor's inherited network policy is not resolvable yet: {}",
-            status.message()
-        ))),
+        Err(status)
+            if live_gateway && pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&status) =>
+        {
+            Err(status)
+        }
+        Err(status) if live_gateway => Err(Status::with_metadata(
+            tonic::Code::Unavailable,
+            format!(
+                "the pool donor's inherited network policy is not resolvable yet: {}",
+                status.message()
+            ),
+            status.metadata().clone(),
+        )),
         Err(status) => {
             tracing::info!(
                 %status,

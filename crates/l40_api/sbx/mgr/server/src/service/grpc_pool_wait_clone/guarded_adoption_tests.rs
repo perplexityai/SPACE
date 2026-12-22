@@ -170,6 +170,10 @@ async fn a_guarded_inheriting_adoption_without_its_default_is_unavailable_before
         .unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error:?}"
+    );
     assert!(donor_is_in_the_pool(&service, &id));
 }
 
@@ -309,4 +313,50 @@ async fn a_guarded_inheriting_adoption_skips_a_donor_of_another_template() {
         assert_eq!(donor.pool_template.as_deref(), Some("seed"), "{case}");
         assert_eq!(donor.user, TEMPLATE_MANAGER_SANDBOX_OWNER, "{case}");
     }
+}
+
+/// A template default whose policy doesn't match its own reference is
+/// answered as that mismatch, with its markers, as a guarded Create answers
+/// it, and the donor stays in the pool.
+#[tokio::test]
+async fn a_guarded_inheriting_adoption_answers_a_default_mismatch_with_its_markers() {
+    use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
+    let requested = policy("api.example.test");
+    let conn = crate::db::test_conn();
+    let id = insert_pool_donor(&conn);
+    let served = pplx_space_template_mgr_client::proto::GetTemplateResponse {
+        network_policy: Some((&requested).into()),
+        network_policy_generation: 3,
+        network_policy_authority: crate::db::PolicyAuthority::Cluster.as_proto_i32(),
+        network_policy_ref: EffectiveNetworkPolicyRef::cluster(
+            EffectiveNetworkPolicyRefScope::Template,
+            "seed",
+            3,
+            network_policy_hash(&policy("other.example.test")),
+        )
+        .unwrap()
+        .to_string(),
+        ..Default::default()
+    };
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            template_resolver: Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+                move || Ok(tonic::Response::new(served.clone())),
+            )),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+
+    let error = service
+        .adopt_pool_sandbox(internal_request(adoption(network_policy_hash(&requested))))
+        .await
+        .unwrap_err();
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error)
+            && pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        "{error:?}"
+    );
+    assert!(donor_is_in_the_pool(&service, &id));
 }
