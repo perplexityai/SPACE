@@ -45,6 +45,7 @@ sh_binary(
         ":kind_tools",
         "//:kind_host_inputs",
     ],
+    visibility = ["//bazel/systemtest/plugin:__pkg__"],
 )
 
 py_library(
@@ -97,9 +98,7 @@ py_binary(
     deps = [":deploy"],
 )
 
-# Everything a Kind test reads that is not a Bazel output. The tests run on the
-# host against the checkout (`SPACE_REPO_ROOT`), so these are declared here to
-# keep the dependency graph honest rather than read through runfiles.
+# Runfiles shared by the smoke binary and the Kind fixture.
 _KIND_HOST_DATA = [
     ":kind_tools",
     "//:kind_packaged_charts",
@@ -216,7 +215,6 @@ _KIND_DIRECT_SMOKE_ENV = {
             "SPACE_KIND_PRECREATED_CLUSTER",
             "SPACE_KIND_PRECREATE_DONE_FILE",
             "SPACE_KIND_SKIP_TEARDOWN",
-            "SPACE_REPO_ROOT",
             "SPACE_RUNNER_FINGERPRINT",
         ],
         fixtures = [":kind_direct_cluster"],
@@ -349,7 +347,6 @@ _KIND_KUBERNETES_SMOKE_ENV_INHERIT = [
     "SPACE_KIND_PRECREATED_CLUSTER",
     "SPACE_KIND_PRECREATE_DONE_FILE",
     "SPACE_KIND_SKIP_TEARDOWN",
-    "SPACE_REPO_ROOT",
     "SPACE_RUNNER_FINGERPRINT",
 ]
 

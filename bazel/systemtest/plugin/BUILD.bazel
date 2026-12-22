@@ -20,6 +20,8 @@ go_library(
 go_binary(
     name = "plugin",
     data = [
+        "//bazel/systemtest:precreate",
+        "//bazel/systemtest:stack",
         "//infra/space/observability/charts:packaged_charts",
     ] + select({
         "@platforms//os:linux": ["//docker:kind_service_image_tarballs"],

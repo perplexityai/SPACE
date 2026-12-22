@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Fixture processes outlive CreateFixture's RPC context, not DestroyFixture.
@@ -128,7 +129,10 @@ func (s *fixtureServices) startObservability(dir string) error {
 }
 
 func (s *fixtureServices) installObservability() error {
-	if err := ownedCommand(s.ctx, s.root, s.env, s.log, "bash", "infra/space/kind/scripts/install-observability.sh").Run(); err != nil {
+	start := time.Now()
+	err := ownedCommand(s.ctx, s.root, s.env, s.log, "bash", "infra/space/kind/scripts/install-observability.sh").Run()
+	fmt.Fprintf(s.log, "[kind-stage] observability seconds=%.3f\n", time.Since(start).Seconds())
+	if err != nil {
 		return err
 	}
 	for _, f := range []forward{

@@ -117,19 +117,21 @@ jobs:
 
           # Load first so cluster creation can overlap service builds.
           source bazel/systemtest/load-kind-nodes.sh --config="$KIND_BAZEL_CONFIG"
+          bazel run --config="$KIND_BAZEL_CONFIG" --remote_download_outputs=toplevel \
+            --script_path="$RUNNER_TEMP/precreate" //bazel/systemtest:precreate
           bash ci/scripts/background-step.sh start kind-precreate bash -c '
             set -euo pipefail
             precreate_done="$1"
             exec >bazel-kind-diagnostics/precreate-cluster.log 2>&1
             trap '\''rc=$?; printf "%s\n" "${rc}" >"${precreate_done}.tmp" && mv -f "${precreate_done}.tmp" "${precreate_done}"'\'' EXIT
             t0=$SECONDS
-            bash infra/space/kind/scripts/prepare-cluster.sh
-            echo "=== [$(date -u +%FT%TZ)] precreate: prepare-cluster.sh finished ($((SECONDS - t0))s) ==="
+            "$RUNNER_TEMP/precreate"
+            echo "[kind-stage] precreate seconds=$((SECONDS - t0))"
           ' _ "${precreate_done}"
 
       - name: Run Bazel-native Kind Direct systemtest
         env:
-          SPACE_REPO_ROOT: ${{ github.workspace }}
+
           SPACE_KIND_SKIP_TEARDOWN: "1"
           # Only the target's env_inherit names reach the test; fixture
           # settings live on the kind_cluster target in bazel/systemtest.

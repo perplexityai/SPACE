@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -93,6 +94,8 @@ def job(name: str) -> None:
 
 
 def initialize() -> None:
+    cluster = os.environ["SPACE_KIND_CLUSTER"]
+    shell("check-node-vendor.sh", cluster)
     for filename in ("namespace", "runtimeclass", "priorityclasses"):
         kubectl("apply", "-f", str(KIND / "manifests" / (filename + ".yaml")))
     for pool, label in (
@@ -107,9 +110,6 @@ def initialize() -> None:
             label + "=true",
             "--overwrite",
         )
-    cluster = os.environ["SPACE_KIND_CLUSTER"]
-    shell("check-kind-node-image.sh", cluster, "--fresh")
-    shell("check-node-vendor.sh", cluster)
     if os.environ["SPACE_KIND_SUBSTRATE"] == "direct":
         shell("register-direct-nodes.sh", "seed-ids")
 
@@ -204,8 +204,13 @@ def deploy(groups: dict[str, list[dict]], staged: Future[None]) -> None:
             staged.result()
             internal_ready.result()
             bucket.result()
+            start = time.monotonic()
             apply(seed)
             job("space-seed-publish")
+            print(
+                f"[kind-stage] seed-publish seconds={time.monotonic() - start:.3f}",
+                flush=True,
+            )
 
         published = pool.submit(publish)
         infrastructure.result()

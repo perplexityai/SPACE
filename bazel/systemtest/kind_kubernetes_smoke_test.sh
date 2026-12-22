@@ -63,13 +63,14 @@ if [[ "${SPACE_SYSTEMTEST_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-repo_root="${SPACE_REPO_ROOT:-${BUILD_WORKSPACE_DIRECTORY:-}}"
-if [[ -z "${repo_root}" || ! -f "${repo_root}/scripts/tests/lib/kind-typed-shard.sh" ]]; then
-  echo "ERROR: set SPACE_REPO_ROOT to the SPACE repository checkout" >&2
-  exit 1
+cd "${RUNFILES_DIR:?}/_main"
+for tool in kind kubectl grpcurl helm jq python3; do
+  export PATH="$PWD/bazel/system_tools/$tool/bin:$PATH"
+done
+export SPACE_TILT_STATE_DIR="${KUBECONFIG%/*}"
+if [[ -f "$SPACE_TILT_STATE_DIR/observability.status" ]]; then
+  export SPACE_KIND_BACKENDS_STATUS="$SPACE_TILT_STATE_DIR/observability.status"
 fi
-
-cd "${repo_root}"
 
 export SPACE_API_URL
 export SPACE_DATA_PLANE_URL
@@ -90,7 +91,7 @@ collect_failure_telemetry() {
 
 # 1. Run the baseline Kind E2E smoke once per matrix (shard 1/N) against the
 # already-bootstrapped cluster. Shards 2..N and single-scenario runs skip it
-# because the rules_systemtest Kind fixture already ran up.sh + full
+# because the rules_systemtest Kind fixture already ran full
 # image provenance verification on this fresh cluster.
 if [[ "${SMOKE_SHARD:-}" == 1/* ]]; then
   baseline_log="${log_dir}/smoke-kind-e2e.log"
@@ -113,9 +114,7 @@ smoke_tmp="$(mktemp -d "${TEST_TMPDIR:-/tmp}/space-smoke-XXXXXX")"
 trap 'rm -rf "${smoke_tmp}"' EXIT
 export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
 export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
-# The rules_systemtest Kind fixture just ran up.sh (including full mode and
-# image-provenance verification) on this fresh cluster; skip
-# repeating bootstrap_kind_stack inside space_smoke's suite startup.
+# The fresh fixture already checked live image provenance and deployment modes.
 export SPACE_SMOKE_FIXTURE_VERIFIED=1
 
 # Only the Bazel baseline selects this manual-tier scenario. It uses the
