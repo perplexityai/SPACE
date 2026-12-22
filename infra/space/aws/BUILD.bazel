@@ -165,6 +165,41 @@ iac_script_run(
     visibility = ["//visibility:public"],
 )
 
+py_test(
+    name = "reference_deployment_run_test",
+    size = "small",
+    srcs = ["reference_deployment_run_test.py"],
+    args = [
+        "--cluster-terraform",
+        "$(rlocationpath :reference_cluster_terraform)",
+        "--addons-terraform",
+        "$(rlocationpath :reference_addons_terraform)",
+        "--workflow",
+        "$(rlocationpath //:.github/workflows/reference-deployment.yml)",
+    ] + select({
+        "//bazel:linux_x86_64": [
+            "--cluster-check-nodes",
+            "$(rlocationpath :reference_cluster_check_nodes)",
+            "--addons-verify",
+            "$(rlocationpath :reference_addons_verify)",
+        ],
+        "//conditions:default": [],
+    }),
+    data = [
+        ":reference_addons_terraform",
+        ":reference_cluster_terraform",
+        "//:.github/workflows/reference-deployment.yml",
+    ] + select({
+        "//bazel:linux_x86_64": [
+            ":reference_addons_verify",
+            ":reference_cluster_check_nodes",
+        ],
+        "//conditions:default": [],
+    }),
+    main = "reference_deployment_run_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)
+
 # Functional tests: `terraform init` downloads the locked providers from the
 # Terraform registry, so these run on the CI host in the infrastructure
 # workflows (--test_tag_filters=functional_test), never in the default
