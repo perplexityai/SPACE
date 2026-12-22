@@ -98,12 +98,18 @@ fn exact_grants_ignore_unreachable_exemptions_but_reject_conflicting_ones() {
     let conflict =
         TlsInterceptionExemptions::from_config(r#"[{"wildcard_domain":"*.example.test"}]"#)
             .unwrap();
-    assert!(compose_checked(Some(&conflict), Some(policy.clone()), None).is_err());
+    assert!(matches!(
+        compose_checked(Some(&conflict), Some(policy.clone()), None),
+        Err(crate::NetworkPolicyProtoError::InvalidEndpoint)
+    ));
     policy
         .egress
         .allow
         .push(EgressDestinationV1::Domain("other.test".parse().unwrap()));
-    assert!(compose_checked(None, Some(policy), None).is_err());
+    assert!(matches!(
+        compose_checked(None, Some(policy), None),
+        Err(crate::NetworkPolicyProtoError::InvalidEndpoint)
+    ));
 }
 
 #[test]

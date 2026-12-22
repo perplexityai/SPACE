@@ -36,7 +36,7 @@ async fn exact_endpoints_filter_reused_http2_connection_before_origin() {
     );
     let mut invalid = proto::NetworkPolicyV1::from(&policy);
     invalid.tls_interception = 0;
-    assert!(NetworkPolicyV1::try_from(&invalid).is_err());
+    NetworkPolicyV1::try_from(&invalid).unwrap_err();
     let state = crate::state::GatewayNetworkState::pending_policy();
     let (_, _, provider) = crate::certificates::local_provider_with_policy(
         state.clone(),
@@ -47,13 +47,11 @@ async fn exact_endpoints_filter_reused_http2_connection_before_origin() {
     let cache = state.dns_allow_cache();
     let dst = "93.184.216.34:443".parse().unwrap();
     let scan = ClientHelloScan::ServerName(host.clone());
-    assert!(egress::admit_tcp(dst, &scan, &policy, cache).is_err());
+    egress::admit_tcp(dst, &scan, &policy, cache).unwrap_err();
     cache.observe_response(&a_response("allowed.test", [93, 184, 216, 34], 60), &policy);
-    assert!(egress::admit_tcp(dst, &scan, &policy, cache).is_ok());
-    assert!(
-        egress::admit_tcp("93.184.216.34:8443".parse().unwrap(), &scan, &policy, cache).is_err()
-    );
-    assert!(egress::admit_tcp(dst, &ClientHelloScan::NotTls, &policy, cache).is_err());
+    egress::admit_tcp(dst, &scan, &policy, cache).unwrap();
+    egress::admit_tcp("93.184.216.34:8443".parse().unwrap(), &scan, &policy, cache).unwrap_err();
+    egress::admit_tcp(dst, &ClientHelloScan::NotTls, &policy, cache).unwrap_err();
     assert!(!egress::admit_udp(cache, dst, &policy).is_allowed());
     let lease = provider.get(host, 443).await.unwrap();
     let binding = HostBinding::new("test", dst, state);
@@ -113,7 +111,10 @@ async fn exact_endpoints_filter_reused_http2_connection_before_origin() {
         rx.try_recv().unwrap(),
         (http::Method::POST, "/v2/write".to_owned())
     );
-    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
     client.abort();
     gateway.abort();
     recorder.abort();
