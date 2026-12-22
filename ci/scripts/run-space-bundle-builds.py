@@ -922,9 +922,8 @@ class BundleBuilder:
 
     @staticmethod
     def require_trusted_cache_writer() -> None:
-        # Imports are optional and may come from anywhere that can read the
-        # repository. Only main pushes of this repository write it; the
-        # workflow, not this check, withholds the token's write permission.
+        # Imports require only read access. Callers must restrict write
+        # permission to trusted main pushes independently of this check.
         trusted = (
             os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("GITHUB_EVENT_NAME") == "push"
@@ -1781,11 +1780,8 @@ class BundleBuilder:
         if not self.should_use_registry_cache():
             return
         if self.cache_repository():
-            # One rolling tag per feature, refreshed by every main push, as for
-            # the image cache: a dependency change still imports the toolchain
-            # layers, any input change is re-exported by the next main push,
-            # and every superseded version is untagged, so pruning untagged
-            # versions bounds the repository.
+            # One rolling tag per feature preserves toolchain layers across
+            # dependency changes. Writers must prune superseded versions.
             self.maybe_append_cache_import(command, feature, "rust")
             self.maybe_append_cache_export(command, feature, "rust", targets=[])
             return

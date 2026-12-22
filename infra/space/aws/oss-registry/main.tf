@@ -13,9 +13,7 @@ data "aws_iam_openid_connect_provider" "github" {
 }
 
 locals {
-  # One repository per bundle image that .github/workflows/artifact-ci.yml
-  # builds. The names are the build script's repository names
-  # (ci/space-helm-release-images.json, falling back to `space/<feature>`).
+  # One space/<feature> repository per image in bazel/main_ci_artifacts.bzl.
   image_repositories = toset([
     "space/api",
     "space/builder",

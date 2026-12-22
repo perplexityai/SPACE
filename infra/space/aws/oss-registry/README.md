@@ -1,7 +1,7 @@
 # OSS account image registry
 
 Eight **private** ECR repositories, one for each image
-`.github/workflows/artifact-ci.yml` builds (`space/worker`, `space/builder`,
+`.github/workflows/bazel-main-artifacts-ci.yml` builds (`space/worker`, `space/builder`,
 `space/api`, `space/data-plane`, `space/cluster-controller`,
 `space/openshell-driver`, `space/ui`, `space/rollout-mng`), and the `space-oss-image-push` role that `main` CI
 assumes to push to them. They serve SPACE's own deployments in the OSS AWS

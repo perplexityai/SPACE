@@ -1,5 +1,5 @@
 variable "region" {
-  description = "Region for the repositories. `artifact-ci.yml` reads the `SPACE_ECR_REGION` repository variable, which must match when it isn't `us-east-1`."
+  description = "Region for the repositories. `main-ci.yml` reads the `SPACE_ECR_REGION` repository variable, which must match when it isn't `us-east-1`."
   type        = string
   default     = "us-east-1"
 }

@@ -109,14 +109,6 @@ jobs:
     permissions:
       contents: read
 
-  artifacts:
-    if: github.repository == 'perplexityai/SPACE'
-    uses: ./.github/workflows/artifact-ci.yml
-    # Refresh the layer cache without publishing images.
-    permissions:
-      contents: read
-      packages: write
-
   main-artifacts:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-main-artifacts-ci.yml
@@ -271,7 +263,6 @@ jobs:
       - bazel_host_tests
       - bazel_dependency_vetting
       - bazel_gateway_traffic
-      - artifacts
       - main-artifacts
       - publish-images
       - bazel_guest_kernel
@@ -285,7 +276,6 @@ jobs:
           BAZEL_HOST_TESTS_RESULT: ${{ needs.bazel_host_tests.result }}
           BAZEL_DEPENDENCY_VETTING_RESULT: ${{ needs.bazel_dependency_vetting.result }}
           BAZEL_GATEWAY_TRAFFIC_RESULT: ${{ needs.bazel_gateway_traffic.result }}
-          ARTIFACTS_RESULT: ${{ needs.artifacts.result }}
           VERIFIED_RESULT: ${{ needs.main-artifacts.result }}
           PUBLISH_RESULT: ${{ needs.publish-images.result }}
           PUBLISH_ENABLED: ${{ vars.SPACE_ECR_PUSH_ROLE_ARN != '' }}
@@ -300,7 +290,6 @@ jobs:
             "${BAZEL_HOST_TESTS_RESULT}" \
             "${BAZEL_DEPENDENCY_VETTING_RESULT}" \
             "${BAZEL_GATEWAY_TRAFFIC_RESULT}" \
-            "${ARTIFACTS_RESULT}" \
             "${VERIFIED_RESULT}" \
             "${BAZEL_GUEST_KERNEL_RESULT}" \
             "${KIND_DIRECT_RESULT}" \

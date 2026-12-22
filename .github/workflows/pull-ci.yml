@@ -75,7 +75,7 @@ jobs:
           groups: |
             guest=//bazel/guest_kernel:guest_kernel_smoke_*test,//scripts/tests:test_firecracker_kernel_build,//ci/scripts:test_guest_kernel_ci
             probe=//bazel:image_exec_test
-            artifacts=//bazel:main_ci_artifacts,//bazel:main_ci_artifact_tests,//bazel:release_features_test,//bazel:main_ci_artifact_parity_test,//bazel:image_exec_test
+            artifacts=//bazel:main_ci_artifacts,//bazel:main_ci_artifact_tests,//bazel:release_features_test,//bazel:image_exec_test
       - id: selection
         env:
           DECISIONS: ${{ steps.gate.outputs.groups_json }}
@@ -286,7 +286,7 @@ jobs:
                 --jq ".workflow_runs[] | select(.id > ${RUN_ID} and .path == \".github/workflows/pull-ci.yml\"
                   and any(.pull_requests[]; .number == ${PR_NUMBER} and .base.sha == \"${BASE_SHA}\")) | .id")"
               for candidate in ${candidates}; do
-                # A shadow job can fail or still be running after the required
+                # An advisory job can fail or still be running after the required
                 # check passes. Look for that exact check across all job pages.
                 if ! jobs="$(gh api --paginate --slurp "repos/${REPO}/actions/runs/${candidate}/jobs?filter=latest&per_page=100")"; then
                   echo "::warning::Could not fetch jobs for a newer run; checking remaining candidates."
