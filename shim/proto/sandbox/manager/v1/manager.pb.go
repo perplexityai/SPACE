@@ -3116,9 +3116,9 @@ type CreateResponse struct {
 	EffectiveShape *SandboxEffectiveShape `protobuf:"bytes,11,opt,name=effective_shape,json=effectiveShape,proto3,oneof" json:"effective_shape,omitempty"`
 	// On a create with expected_policy_ref, the reference of the policy the
 	// create left the sandbox holding: its override, or the template default
-	// it holds after the call, which can be newer than the hint and which a
-	// later default replaces as it does for any inheriting sandbox. On reuse,
-	// the existing sandbox's current reference.
+	// the create checked or a newer one it took, which a later default
+	// replaces as it does for any inheriting sandbox. On reuse, the existing
+	// sandbox's current reference.
 	// Empty otherwise, and from a Sandbox Manager that predates the field,
 	// which a guarded caller treats as not guarded.
 	AcceptedPolicyRef string `protobuf:"bytes,12,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
@@ -11824,10 +11824,10 @@ type AdoptPoolSandboxResponse struct {
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,2,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// On an adoption with expected_policy_sha256, the reference of the policy
 	// the adoption left the sandbox holding: its override, named under the
-	// sandbox's ID, or the template default it holds after the claim, which
-	// can be newer than the default the digest was compared with and which a
-	// later default replaces as it does for any inheriting sandbox. Empty
-	// otherwise, and from a Sandbox Manager that predates the field.
+	// sandbox's ID, or the template default the adoption checked or a newer
+	// one it took after the claim, which a later default replaces as it does
+	// for any inheriting sandbox. Empty otherwise, and from a Sandbox Manager
+	// that predates the field.
 	AcceptedPolicyRef string `protobuf:"bytes,3,opt,name=accepted_policy_ref,json=acceptedPolicyRef,proto3" json:"accepted_policy_ref,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
