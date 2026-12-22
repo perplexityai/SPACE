@@ -1229,13 +1229,6 @@ async fn create_volume_keeps_a_forged_owner_key_in_its_own_org(
     Ok(())
 }
 
-/// The handler shows the volume that the store returns, in each mount state,
-/// and has no expiry rule of its own. The store here is a stand-in: at 31
-/// days it returns a row that the real store would not. The real store hides
-/// a volume from 720 hours, so no caller reads an expired one:
-/// `postgres::an_http_read_hides_a_volume_from_720_hours_by_the_database_clock`
-/// here, and `every_verb_expires_a_volume_at_exactly_720_hours` in
-/// `pplx-space-volume-store`.
 /// What a create of 51200 MiB stored as its request fingerprint before the
 /// request had a `lifetime` field: the SHA-256 of `{"limit_mib":51200}`.
 const FINGERPRINT_OF_51200_MIB: &str =
@@ -1376,6 +1369,13 @@ fn create_volume_description_offers_the_one_lifetime() {
     assert_eq!(schema["required"], json!(["limit_mib"]));
 }
 
+/// The handler shows the volume that the store returns, in each mount state,
+/// and has no expiry rule of its own. The store here is a stand-in: at 31
+/// days it returns a row that the real store would not. The real store hides
+/// a volume from 720 hours, so no caller reads an expired one:
+/// `postgres::an_http_read_hides_a_volume_from_720_hours_by_the_database_clock`
+/// here, and `every_verb_expires_a_volume_at_exactly_720_hours` in
+/// `pplx-space-volume-store`.
 #[tokio::test]
 async fn get_volume_exposes_mount_state_and_shows_a_stored_volume_at_any_age() -> TestDbResult<()> {
     let db = pg_test_db().await?;
