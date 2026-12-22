@@ -46,9 +46,10 @@ pub async fn get_operation(
 ) -> Result<Json<PublicOperationRecord>, PublicApiError> {
     let operation_id = parse_operation_id(&operation_id)?;
     let store = PublicOperationStore::new(state.pool.clone());
-    let Some(operation) = store.fetch_operation(org.id, operation_id).await? else {
+    let Some(mut operation) = store.fetch_operation(org.id, operation_id).await? else {
         return Err(PublicApiError::not_found("operation not found"));
     };
+    crate::fork_operation_executor::normalize_legacy_native_fork_operation(&mut operation);
 
     Ok(Json(operation))
 }

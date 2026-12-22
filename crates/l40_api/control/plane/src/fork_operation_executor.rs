@@ -1795,6 +1795,44 @@ fn public_error_code_for_fork_target_status(status_code: i32) -> PublicErrorCode
     }
 }
 
+/// Normalize a legacy batch-level `Succeeded` fork operation record that holds a
+/// failed child target outcome (written by an older `space-cluster-controller`
+/// during a mixed-version rollout or rollback) into a terminal Native `Failed`
+/// operation record.
+pub(crate) fn normalize_legacy_native_fork_operation(
+    operation: &mut pplx_space_public_api::PublicOperationRecord,
+) {
+    if operation.kind != pplx_space_public_api::OperationKind::ForkSandbox
+        || operation.state != OperationState::Succeeded
+    {
+        return;
+    }
+    let Some(PublicOperationResult::Fork(fork_result)) = operation.result.as_ref() else {
+        return;
+    };
+    let failed_outcome =
+        fork_result.results.iter().find_map(|entry| {
+            match serde_json::from_value::<ForkTargetOutcome>(entry.clone()).ok()? {
+                ForkTargetOutcome::Failed { code, message } => Some((code, message)),
+                ForkTargetOutcome::Succeeded { .. } => None,
+            }
+        });
+    let Some((code, message)) = failed_outcome else {
+        return;
+    };
+    let public_code = public_error_code_for_fork_target_status(code);
+    let public_message = if matches!(public_code, PublicErrorCode::Internal) {
+        "sandbox fork failed".to_string()
+    } else {
+        message
+    };
+    operation.state = OperationState::Failed;
+    operation.progress_message = public_message.clone();
+    operation.terminal_error_code = Some(public_code);
+    operation.terminal_error = Some(serde_json::json!({ "message": public_message }));
+    operation.result = None;
+}
+
 #[cfg(test)]
 fn copy_artifact_error(error: DurableSnapshotError) -> ForkExecutionError {
     match error {
